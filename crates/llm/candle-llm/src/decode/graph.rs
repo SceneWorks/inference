@@ -536,6 +536,30 @@ pub fn graph_demoted_step_admission_bytes(
     graph_token_row_bytes(geometry, total_positions, geometry.hidden_size)
 }
 
+/// Bytes admission charges for the bucketed tree-verify CUDA graphs (`TREE_GRAPH_BUCKETS = [8, 16]`,
+/// i.e. `9 + 17 = 26` token-rows across both buckets when `tree_rows > 8`, or `9` rows when
+/// `tree_rows <= 8`). Returns `Some(0)` when `tree_rows == 0` and `None` on overflow (`SW-7354`).
+pub fn graph_workspace_tree_admission_bytes(
+    geometry: &core_llm::LlmMemoryGeometry,
+    total_positions: u64,
+    hidden_row: u64,
+    tree_rows: usize,
+) -> Option<u64> {
+    if tree_rows == 0 {
+        return Some(0);
+    }
+    let max_rows = tree_rows.min(core_llm::MAX_TREE_ROWS as usize);
+    let mut rows = 0u64;
+    for &bucket in &crate::models::qwen35::TREE_GRAPH_BUCKETS {
+        let padded = u64::try_from(bucket + 1).ok()?;
+        rows = rows.checked_add(padded)?;
+        if max_rows <= bucket {
+            break;
+        }
+    }
+    graph_token_row_bytes(geometry, total_positions, hidden_row)?.checked_mul(rows)
+}
+
 /// One captured token-row's working set (see [`graph_workspace_admission_bytes`]), its staged
 /// hidden row `hidden_row` elements wide.
 fn graph_token_row_bytes(
@@ -686,6 +710,13 @@ impl ShapeKey {
     }
 }
 
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TreeShapeKey {
+    bucket: usize,
+    want_hidden: bool,
+}
+
 /// The step model wrapper: replays a captured graph for a step shape it has verified, runs the
 /// eager step otherwise, and records which on the per-thread [`GraphTally`]. One runner serves
 /// **one** cache (the graphs are captured against that cache's buffer addresses); a cache built
@@ -695,15 +726,20 @@ impl ShapeKey {
 pub struct GraphRunner<'m, M: StepModel> {
     model: &'m M,
     inner: RefCell<Inner>,
+    tree_graphs: bool,
 }
 
 struct Inner {
-    /// The identity of the cache the graphs belong to.
+    /// The identity of the cache the linear graphs belong to.
     cache_identity: Option<usize>,
+    /// The identity of the cache + tree workspace the bucketed tree graphs belong to.
+    tree_cache_identity: Option<usize>,
     #[cfg(feature = "cuda")]
     cuda: cuda::State,
-    /// Set once a refusal was recorded for this runner (recorded once, not per step).
+    /// Set once a refusal was recorded for linear graphs on this runner.
     refused: Option<&'static str>,
+    /// Set once a refusal was recorded for tree graphs on this runner.
+    tree_refused: Option<&'static str>,
     /// The census of the last capture attempt (for evidence and tests).
     last_census: Option<GraphCensus>,
 }
@@ -720,12 +756,23 @@ impl<'m, M: StepModel> GraphRunner<'m, M> {
             model,
             inner: RefCell::new(Inner {
                 cache_identity: None,
+                tree_cache_identity: None,
                 #[cfg(feature = "cuda")]
                 cuda: cuda::State::default(),
                 refused: None,
+                tree_refused: None,
                 last_census: None,
             }),
+            tree_graphs: true,
         }
+    }
+
+    /// Disable CUDA-graph capture/replay for tree verify steps (leaving linear graphs enabled)
+    /// so [`REASON_TREE_VERIFY`] fallback can be tested directly.
+    #[cfg(test)]
+    pub(crate) fn without_tree_graphs(mut self) -> Self {
+        self.tree_graphs = false;
+        self
     }
 
     /// The wrapped model.
@@ -743,7 +790,7 @@ impl<'m, M: StepModel> GraphRunner<'m, M> {
         GraphWorkspace::default()
     }
 
-    /// How many graphs this runner currently holds (one per verified step shape).
+    /// How many graphs this runner currently holds (one per verified step or tree bucket shape).
     pub fn captured_graphs(&self) -> usize {
         #[cfg(feature = "cuda")]
         {
@@ -767,50 +814,31 @@ impl<'m, M: StepModel> GraphRunner<'m, M> {
     pub fn reset(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.cache_identity = None;
+        inner.tree_cache_identity = None;
         inner.refused = None;
+        inner.tree_refused = None;
         inner.last_census = None;
         #[cfg(feature = "cuda")]
         inner.cuda.clear();
     }
 
     /// Why this runner cannot capture on `cache` at all (checked before any capture, E5), or
-    /// `None` when it can: the device and build first ([`device_refusal`]), then the context's
-    /// event tracking, the cache's declaration and the model's.
+    /// `None` when it can: the device and build first ([`stream_capture_refusal`]), then the cache's
+    /// declaration and the model's.
     fn capability_refusal(&self, cache: &M::Cache) -> Option<&'static str> {
-        if !cuda_graphs_enabled() {
-            return Some(REASON_DISABLED);
-        }
-        if let Some(reason) = device_refusal(self.model.device()) {
+        if let Some(reason) = stream_capture_refusal(self.model.device()) {
             return Some(reason);
         }
-        #[cfg(not(feature = "cuda"))]
-        {
-            // `device_refusal` refuses every device in a build without CUDA.
-            let _ = cache;
-            Some(REASON_CUDA_FEATURE_OFF)
+        // The cache's declaration first: it names the state a cache change lifts (a
+        // ring-less DeltaNet cache's replaced state, a growing KV), the gate ahead of the
+        // model's own (positions).
+        if let Err(reason) = cache.graph_support() {
+            return Some(reason);
         }
-        #[cfg(feature = "cuda")]
-        {
-            if let Device::Cuda(dev) = self.model.device() {
-                if dev
-                    .cuda_stream()
-                    .context()
-                    .is_managing_stream_synchronization()
-                {
-                    return Some(REASON_EVENT_TRACKING);
-                }
-            }
-            // The cache's declaration first: it names the state a cache change lifts (a
-            // ring-less DeltaNet cache's replaced state, a growing KV), the gate ahead of the
-            // model's own (positions).
-            if let Err(reason) = cache.graph_support() {
-                return Some(reason);
-            }
-            if let Err(reason) = self.model.graph_support() {
-                return Some(reason);
-            }
-            None
+        if let Err(reason) = self.model.graph_support() {
+            return Some(reason);
         }
+        None
     }
 }
 
@@ -883,7 +911,9 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
             let identity = cache.graph_identity();
             if inner.cache_identity != Some(identity) {
                 inner.cache_identity = Some(identity);
+                inner.tree_cache_identity = None;
                 inner.refused = None;
+                inner.tree_refused = None;
                 #[cfg(feature = "cuda")]
                 inner.cuda.clear();
             }
@@ -915,12 +945,55 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
         self.model.tree_unsupported(cache)
     }
 
-    /// A tree verify step always runs eager (feature SW-F328): it is counted as an eager step with
-    /// the reason [`REASON_TREE_VERIFY`], never as a replay. The graphs the runner holds stay
-    /// valid — the tree writes and keeps its branch in the same stable buffers.
+    /// Bucketed CUDA-graphed tree verification on hybrid models supporting
+    /// [`tree_graph_bucket`](StepModel::tree_graph_bucket); cleanly falls back to eager
+    /// [`forward_tree`](StepModel::forward_tree) with [`REASON_TREE_VERIFY`] on CausalLm, CPU,
+    /// disabled tree graphs, static capacity edge cases, or capture refusal, keeping linear graphs
+    /// intact.
     fn forward_tree(&self, cache: &mut M::Cache, tree: &TreeVerify<'_>) -> Result<TreeOutput> {
-        note_eager(Some(REASON_TREE_VERIFY));
-        self.model.forward_tree(cache, tree)
+        if !self.tree_graphs || self.capability_refusal(cache).is_some() {
+            note_eager(Some(REASON_TREE_VERIFY));
+            return self.model.forward_tree(cache, tree);
+        }
+        let Some(bucket) = self.model.tree_graph_bucket(cache, tree)? else {
+            note_eager(Some(REASON_TREE_VERIFY));
+            return self.model.forward_tree(cache, tree);
+        };
+        self.model.prepare_tree_workspace(cache, bucket)?;
+        {
+            let mut inner = self.inner.borrow_mut();
+            let linear_id = cache.graph_identity();
+            if inner.cache_identity != Some(linear_id) {
+                inner.cache_identity = Some(linear_id);
+                inner.refused = None;
+                inner.tree_cache_identity = None;
+                inner.tree_refused = None;
+                #[cfg(feature = "cuda")]
+                inner.cuda.clear();
+            }
+            let tree_id = cache.tree_graph_identity();
+            if inner.tree_cache_identity != Some(tree_id) {
+                inner.tree_cache_identity = Some(tree_id);
+                inner.tree_refused = None;
+                #[cfg(feature = "cuda")]
+                inner.cuda.clear_tree();
+            }
+            if inner.tree_refused.is_some() {
+                drop(inner);
+                note_eager(Some(REASON_TREE_VERIFY));
+                return self.model.forward_tree(cache, tree);
+            }
+        }
+        #[cfg(feature = "cuda")]
+        {
+            cuda::tree_step(self, cache, tree, bucket)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = bucket;
+            note_eager(Some(REASON_TREE_VERIFY));
+            self.model.forward_tree(cache, tree)
+        }
     }
 }
 
@@ -980,10 +1053,39 @@ fn stage_tokens(staging: &Tensor, tokens: &StepTokens<'_>, device: &Device) -> R
     Ok(())
 }
 
+/// Stream capture capability gate shared between [`GraphRunner`] and auxiliary draft graph runners
+/// (SW-7353): returns `None` iff CUDA graphs are enabled, `device` supports stream capture, and
+/// cudarc event tracking is inactive.
+pub(crate) fn stream_capture_refusal(device: &Device) -> Option<&'static str> {
+    if !cuda_graphs_enabled() {
+        return Some(REASON_DISABLED);
+    }
+    if let Some(reason) = device_refusal(device) {
+        return Some(reason);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        Some(REASON_CUDA_FEATURE_OFF)
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if let Device::Cuda(dev) = device {
+            if dev
+                .cuda_stream()
+                .context()
+                .is_managing_stream_synchronization()
+            {
+                return Some(REASON_EVENT_TRACKING);
+            }
+        }
+        None
+    }
+}
+
 #[cfg(feature = "cuda")]
 // Every `unsafe` block here carries the invariant it relies on (sc-27399, sc-27400).
 #[warn(clippy::undocumented_unsafe_blocks)]
-mod cuda {
+pub(crate) mod cuda {
     //! The device half: stream capture, the census, instantiation, replay and the self-checks.
 
     use std::collections::{HashMap, HashSet};
@@ -1009,7 +1111,7 @@ mod cuda {
 
     /// A graph as `cuStreamEndCapture` returned it: recorded, not yet instantiated. Destroyed on
     /// drop unless [`instantiate`](Self::instantiate) took it.
-    pub(super) struct Recorded {
+    pub(crate) struct Recorded {
         graph: sys::CUgraph,
         stream: Arc<CudaStream>,
         device: CudaDevice,
@@ -1028,7 +1130,7 @@ mod cuda {
 
     impl Recorded {
         /// Count the graph's nodes by kind (see [`GraphCensus`]).
-        pub(super) fn census(&self) -> GraphCensus {
+        pub(crate) fn census(&self) -> GraphCensus {
             let mut c = GraphCensus::default();
             let mut count = 0usize;
             // SAFETY: `self.graph` is the live recorded graph this wrapper owns; a null node
@@ -1126,7 +1228,7 @@ mod cuda {
         }
 
         /// Instantiate (flags 0) and upload; the recorded graph is consumed either way.
-        pub(super) fn instantiate(mut self) -> std::result::Result<Graph, Abandoned> {
+        pub(crate) fn instantiate(mut self) -> std::result::Result<Graph, Abandoned> {
             let mut exec: sys::CUgraphExec = std::ptr::null_mut();
             // SAFETY: `self.graph` is the live recorded graph this wrapper owns and `exec` is a
             // live out-parameter; flags 0 is a valid instantiation. On failure `exec` stays null
@@ -1159,7 +1261,7 @@ mod cuda {
     /// through a flag enum with no zero value, so this wrapper drives the driver directly:
     /// `cuGraphInstantiateWithFlags(0)`, explicit upload, executable destroyed before the graph,
     /// and the device's graph-memory pool trimmed once both are gone.)
-    pub(super) struct Graph {
+    pub(crate) struct Graph {
         graph: sys::CUgraph,
         exec: sys::CUgraphExec,
         stream: Arc<CudaStream>,
@@ -1175,7 +1277,7 @@ mod cuda {
 
     impl Graph {
         /// Replay the graph on its stream (asynchronous, stream-ordered like any launch).
-        pub(super) fn launch(&self) -> std::result::Result<(), sys::CUresult> {
+        pub(crate) fn launch(&self) -> std::result::Result<(), sys::CUresult> {
             #[cfg(test)]
             if FAIL_NEXT_LAUNCH.with(|f| f.replace(false)) {
                 return Err(sys::CUresult::CUDA_ERROR_LAUNCH_FAILED);
@@ -1248,9 +1350,29 @@ mod cuda {
         Graph(Captured),
     }
 
+    pub(super) struct CapturedTree {
+        graph: Graph,
+        logits: Tensor,
+        hidden: Option<Tensor>,
+        mask_bytes: usize,
+        replays: u64,
+    }
+
+    impl CapturedTree {
+        fn staging_bytes(&self) -> usize {
+            tensor_bytes(&self.logits).saturating_add(self.hidden.as_ref().map_or(0, tensor_bytes))
+        }
+    }
+
+    pub(super) enum TreeShape {
+        Warmed,
+        Graph(CapturedTree),
+    }
+
     #[derive(Default)]
     pub(super) struct State {
         shapes: HashMap<ShapeKey, Shape>,
+        tree_shapes: HashMap<TreeShapeKey, TreeShape>,
         graph_reserved_bytes: usize,
     }
 
@@ -1258,7 +1380,12 @@ mod cuda {
         /// Drop every graph and staging tensor (each graph trims the pool as it goes).
         pub(super) fn clear(&mut self) {
             self.shapes.clear();
+            self.tree_shapes.clear();
             self.graph_reserved_bytes = 0;
+        }
+
+        pub(super) fn clear_tree(&mut self) {
+            self.tree_shapes.clear();
         }
 
         pub(super) fn graphs(&self) -> usize {
@@ -1266,10 +1393,15 @@ mod cuda {
                 .values()
                 .filter(|s| matches!(s, Shape::Graph(_)))
                 .count()
+                + self
+                    .tree_shapes
+                    .values()
+                    .filter(|s| matches!(s, TreeShape::Graph(_)))
+                    .count()
         }
 
         pub(super) fn workspace(&self) -> GraphWorkspace {
-            let staging_bytes = self
+            let linear_staging = self
                 .shapes
                 .values()
                 .map(|s| match s {
@@ -1277,8 +1409,16 @@ mod cuda {
                     Shape::Warmed => 0,
                 })
                 .fold(0usize, usize::saturating_add);
+            let tree_staging = self
+                .tree_shapes
+                .values()
+                .map(|s| match s {
+                    TreeShape::Graph(c) => c.staging_bytes(),
+                    TreeShape::Warmed => 0,
+                })
+                .fold(0usize, usize::saturating_add);
             GraphWorkspace {
-                staging_bytes,
+                staging_bytes: linear_staging.saturating_add(tree_staging),
                 graph_reserved_bytes: self.graph_reserved_bytes,
             }
         }
@@ -1334,7 +1474,7 @@ mod cuda {
     }
 
     /// Why a capture attempt was abandoned.
-    pub(super) struct Abandoned(pub(super) &'static str);
+    pub(crate) struct Abandoned(pub(crate) &'static str);
 
     /// An open stream capture on this thread. [`end`](Self::end) ends it; dropping it without
     /// that — the step panicked — ends it too and destroys whatever was recorded, so the stream
@@ -1399,7 +1539,7 @@ mod cuda {
     /// set, end capture. The closure's device work is **recorded, not run**. Returns the recorded
     /// graph, or the reason capture was abandoned (the capture is always ended — also when `f`
     /// panics — and cudarc's recorded error state drained, so the stream is usable afterwards).
-    pub(super) fn capture<T>(
+    pub(crate) fn capture<T>(
         dev: &CudaDevice,
         f: impl FnOnce() -> Result<T>,
     ) -> std::result::Result<(Recorded, T), Abandoned> {
@@ -1451,7 +1591,7 @@ mod cuda {
 
     /// Bit-exact equality of two tensors of the same shape and dtype, decided on the device with
     /// one scalar transfer (counted as a host sync — this runs only at capture / verification).
-    pub(super) fn bit_identical(a: &Tensor, b: &Tensor) -> Result<bool> {
+    pub(crate) fn bit_identical(a: &Tensor, b: &Tensor) -> Result<bool> {
         if a.dims() != b.dims() || a.dtype() != b.dtype() {
             return Ok(false);
         }
@@ -1873,6 +2013,266 @@ mod cuda {
             }
         }
     }
+
+    fn trim_tree_output(out: TreeOutput, active_rows: usize) -> Result<TreeOutput> {
+        let logits = out.step.logits.narrow(1, 0, active_rows)?;
+        let hidden = match out.step.hidden {
+            Some(h) => Some(h.narrow(1, 0, active_rows)?),
+            None => None,
+        };
+        Ok(TreeOutput {
+            step: StepOutput { logits, hidden },
+            mask_bytes: out.mask_bytes,
+        })
+    }
+
+    fn refuse_tree<M: StepModel>(runner: &GraphRunner<'_, M>, reason: &'static str) {
+        let mut inner = runner.inner.borrow_mut();
+        inner.cuda.clear_tree();
+        inner.tree_refused = Some(reason);
+    }
+
+    fn fall_back_tree<M: StepModel>(
+        runner: &GraphRunner<'_, M>,
+        cache: &mut M::Cache,
+        tree: &TreeVerify<'_>,
+        base: i32,
+        reason: &'static str,
+    ) -> Result<TreeOutput> {
+        refuse_tree(runner, reason);
+        cache.abort_tree(base)?;
+        if let Device::Cuda(dev) = runner.model.device() {
+            if let Err(e) = dev.cuda_stream().context().check_err() {
+                eprintln!(
+                    "[cuda-graph] drained a recorded driver error after tree `{reason}`: {e:?}"
+                );
+            }
+        }
+        let out = runner.model.forward_tree(cache, tree)?;
+        note_eager(Some(REASON_TREE_VERIFY));
+        Ok(out)
+    }
+
+    fn replay_tree<M: StepModel>(
+        runner: &GraphRunner<'_, M>,
+        cache: &mut M::Cache,
+        tree: &TreeVerify<'_>,
+        key: TreeShapeKey,
+    ) -> std::result::Result<TreeOutput, &'static str> {
+        let inner = runner.inner.borrow();
+        let Some(TreeShape::Graph(c)) = inner.cuda.tree_shapes.get(&key) else {
+            return Err(REASON_LAUNCH_FAILED);
+        };
+        if let Err(e) = runner.model.stage_tree_verify(cache, tree, key.bucket) {
+            eprintln!("[cuda-graph] staging the tree replay failed: {e}");
+            return Err(REASON_STAGING_FAILED);
+        }
+        if let Err(e) = c.graph.launch() {
+            eprintln!("[cuda-graph] tree graph launch failed: {e:?}");
+            return Err(REASON_LAUNCH_FAILED);
+        }
+        if let Err(e) = runner
+            .model
+            .attach_tree_replay(cache, tree, key.bucket, true)
+        {
+            eprintln!("[cuda-graph] attaching tree replay metadata failed: {e}");
+            return Err(REASON_STAGING_FAILED);
+        }
+        let mask_bytes = c.mask_bytes;
+        match copy_outputs(&c.logits, c.hidden.as_ref()) {
+            Ok(step) => {
+                note_replayed();
+                Ok(TreeOutput { step, mask_bytes })
+            }
+            Err(e) => {
+                eprintln!("[cuda-graph] copying the replayed tree outputs failed: {e}");
+                Err(REASON_STAGING_FAILED)
+            }
+        }
+    }
+
+    /// Bucketed CUDA tree verify step: warm-up, capture + self-check, first-replay check, replay.
+    pub(super) fn tree_step<M: StepModel>(
+        runner: &GraphRunner<'_, M>,
+        cache: &mut M::Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+    ) -> Result<TreeOutput> {
+        let Device::Cuda(dev) = runner.model.device() else {
+            note_eager(Some(REASON_TREE_VERIFY));
+            return runner.model.forward_tree(cache, tree);
+        };
+        let dev = dev.clone();
+        let model = runner.model;
+        let active_rows = tree.tree.rows();
+        let key = TreeShapeKey {
+            bucket,
+            want_hidden: tree.want_hidden,
+        };
+        enum Plan {
+            WarmUp,
+            Capture,
+            VerifyReplay,
+            Replay,
+        }
+        let plan = {
+            let inner = runner.inner.borrow();
+            match inner.cuda.tree_shapes.get(&key) {
+                None => Plan::WarmUp,
+                Some(TreeShape::Warmed) => Plan::Capture,
+                Some(TreeShape::Graph(c)) if c.replays == 0 => Plan::VerifyReplay,
+                Some(TreeShape::Graph(_)) => Plan::Replay,
+            }
+        };
+        let base = cache.len();
+        if base <= 0 {
+            note_eager(Some(REASON_TREE_VERIFY));
+            return model.forward_tree(cache, tree);
+        }
+        match plan {
+            Plan::WarmUp => {
+                model.stage_tree_verify(cache, tree, bucket)?;
+                let _htod = dev.enable_cuda_graph_htod_cache();
+                let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
+                model.attach_tree_replay(cache, tree, bucket, false)?;
+                note_eager(None);
+                runner
+                    .inner
+                    .borrow_mut()
+                    .cuda
+                    .tree_shapes
+                    .insert(key, TreeShape::Warmed);
+                trim_tree_output(out, active_rows)
+            }
+            Plan::Capture => {
+                model.stage_tree_verify(cache, tree, bucket)?;
+                let htod = dev.enable_cuda_graph_htod_cache();
+                let eager_padded = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
+                cache.abort_tree(base)?;
+                note_eager(None);
+
+                let staged = (|| -> Result<(Tensor, Option<Tensor>)> {
+                    let logits = eager_padded.step.logits.zeros_like()?;
+                    let hidden = match &eager_padded.step.hidden {
+                        Some(h) => Some(h.zeros_like()?),
+                        None => None,
+                    };
+                    Ok((logits, hidden))
+                })();
+                let (logits, hidden) = match staged {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(htod);
+                        eprintln!("[cuda-graph] staging the tree capture failed: {e}");
+                        return fall_back_tree(runner, cache, tree, base, REASON_STAGING_FAILED);
+                    }
+                };
+                let reserved_before = reserved_graph_mem(&dev).unwrap_or(0);
+                let captured = capture(&dev, || {
+                    let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
+                    stage_outputs(&logits, hidden.as_ref(), out.step)
+                });
+                drop(htod);
+                let recorded = match captured {
+                    Ok((recorded, ())) => recorded,
+                    Err(Abandoned(reason)) => {
+                        return fall_back_tree(runner, cache, tree, base, reason);
+                    }
+                };
+                let census = recorded.census();
+                runner.inner.borrow_mut().last_census = Some(census);
+                if let Some(reason) = census.refusal() {
+                    eprintln!(
+                        "[cuda-graph] refusing the captured {bucket}-bucket tree ({reason}): {}",
+                        census.describe()
+                    );
+                    drop(recorded);
+                    return fall_back_tree(runner, cache, tree, base, reason);
+                }
+                let graph = match recorded.instantiate() {
+                    Ok(g) => g,
+                    Err(Abandoned(reason)) => {
+                        return fall_back_tree(runner, cache, tree, base, reason);
+                    }
+                };
+                cache.abort_tree(base)?;
+                if let Err(e) = graph.launch() {
+                    eprintln!("[cuda-graph] first tree graph launch failed: {e:?}");
+                    drop(graph);
+                    return fall_back_tree(runner, cache, tree, base, REASON_LAUNCH_FAILED);
+                }
+                let launched = StepOutput {
+                    logits: logits.clone(),
+                    hidden: hidden.clone(),
+                };
+                let what = format!("the capture check of the {bucket}-bucket tree step");
+                if let Some(reason) = self_check(&launched, &eager_padded.step, &what) {
+                    drop(graph);
+                    return fall_back_tree(runner, cache, tree, base, reason);
+                }
+                cache.abort_tree(base)?;
+                model.stage_tree_verify(cache, tree, bucket)?;
+                let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
+                model.attach_tree_replay(cache, tree, bucket, false)?;
+                note_eager(None);
+                let reserved_after = reserved_graph_mem(&dev).unwrap_or(reserved_before);
+                let mut inner = runner.inner.borrow_mut();
+                inner.cuda.graph_reserved_bytes = inner
+                    .cuda
+                    .graph_reserved_bytes
+                    .saturating_add(reserved_after.saturating_sub(reserved_before) as usize);
+                inner.cuda.tree_shapes.insert(
+                    key,
+                    TreeShape::Graph(CapturedTree {
+                        graph,
+                        logits,
+                        hidden,
+                        mask_bytes: eager_padded.mask_bytes,
+                        replays: 0,
+                    }),
+                );
+                trim_tree_output(out, active_rows)
+            }
+            Plan::VerifyReplay => {
+                model.stage_tree_verify(cache, tree, bucket)?;
+                let eager_padded = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
+                cache.abort_tree(base)?;
+                note_eager(None);
+
+                let replayed_padded = match replay_tree(runner, cache, tree, key) {
+                    Ok(out) => out,
+                    Err(reason) => return fall_back_tree(runner, cache, tree, base, reason),
+                };
+                let what = format!("the first replay of the {bucket}-bucket tree step");
+                if let Some(reason) = self_check(&replayed_padded.step, &eager_padded.step, &what) {
+                    return fall_back_tree(runner, cache, tree, base, reason);
+                }
+                cache.abort_tree(base)?;
+                model.stage_tree_verify(cache, tree, bucket)?;
+                let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
+                model.attach_tree_replay(cache, tree, bucket, false)?;
+                note_eager(None);
+                note_captured();
+                if let Some(TreeShape::Graph(c)) =
+                    runner.inner.borrow_mut().cuda.tree_shapes.get_mut(&key)
+                {
+                    c.replays = 1;
+                }
+                trim_tree_output(out, active_rows)
+            }
+            Plan::Replay => match replay_tree(runner, cache, tree, key) {
+                Ok(out) => {
+                    if let Some(TreeShape::Graph(c)) =
+                        runner.inner.borrow_mut().cuda.tree_shapes.get_mut(&key)
+                    {
+                        c.replays = c.replays.wrapping_add(1);
+                    }
+                    trim_tree_output(out, active_rows)
+                }
+                Err(reason) => fall_back_tree(runner, cache, tree, base, reason),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2159,6 +2559,24 @@ mod tests {
             ..geometry
         };
         assert_eq!(graph_workspace_admission_bytes(&huge, 100, 4), None);
+
+        // Tree graph buckets: <=8 candidates prices bucket 8 (9 rows), 9..=16 prices 8+16 (26 rows).
+        assert_eq!(
+            graph_workspace_tree_admission_bytes(&geometry, 100, geometry.hidden_size, 0),
+            Some(0)
+        );
+        assert_eq!(
+            graph_workspace_tree_admission_bytes(&geometry, 100, geometry.hidden_size, 8),
+            Some(9 * 7_444)
+        );
+        assert_eq!(
+            graph_workspace_tree_admission_bytes(&geometry, 100, geometry.hidden_size, 16),
+            Some(26 * 7_444)
+        );
+        assert_eq!(
+            graph_workspace_tree_admission_bytes(&huge, 100, geometry.hidden_size, 16),
+            None
+        );
     }
 
     #[test]
@@ -2964,6 +3382,7 @@ mod cuda_tests {
             Ok(Proposal {
                 drafts: Some(Drafts::Host(drafts)),
                 dists: Vec::new(),
+                ..Proposal::default()
             })
         }
         fn commit(&mut self, _: i32, _: &[i32], _: Option<&Tensor>, _: i32) -> Result<()> {

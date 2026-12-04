@@ -25,7 +25,7 @@ use core_llm::{
     SpeculativePlan, SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, TextLlm,
     TextLlmCapabilities, TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter,
     Tokenizer, ToolCallSegmenter, Usage, VideoRef, PREFIX_DOCUMENT_UNALIGNED,
-    PREFIX_PROPOSER_INCOMPATIBLE,
+    PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 use serde_json::Value;
 
@@ -45,8 +45,9 @@ use crate::gguf::GgufCheckpoint;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
 use crate::models::{
-    CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Qwen35Cache, Qwen35Config, Qwen35Model,
-    Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
+    BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
+    Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel,
+    VlmDecode,
 };
 use crate::primitives::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
 use crate::primitives::nn::input_ids;
@@ -308,8 +309,8 @@ fn tree_advertisement(
 /// SW-F328, E6) on the engine with `drafts` drafts per verify step and a bound of `tree_rows`
 /// candidate rows: the static KV positions past the linear overshoot the tree writes
 /// ([`tree_extra_positions`](crate::decode::tree_extra_positions)) and their logit and hidden
-/// rows, the ancestor mask over the whole context, and — on the hybrid — every row's transient
-/// recurrent state (one full state per linear layer per row, held until the branch is kept).
+/// rows, the ancestor mask over the whole context, and — on the hybrid — compact rank-1 tree
+/// replay metadata (`cat`, `k`, `v`, `g`, `beta`) held until the branch is kept.
 /// Only a `proposer` that builds branching trees carries that workspace
 /// ([`core_llm::tree_workspace_rows`]); any other's one branch is capped at `drafts` candidates
 /// and verified on the linear path the linear route already prices. A block draft's eager tree
@@ -360,7 +361,7 @@ fn tree_request_bytes(
         .checked_mul(context.checked_add(rows)?)?
         .checked_mul(4)?;
     let states = match model {
-        Decoder::Qwen35(m) => u64::try_from(m.recurrent_state_bytes(rows as usize)).ok()?,
+        Decoder::Qwen35(m) => u64::try_from(m.tree_replay_bytes(rows as usize)).ok()?,
         Decoder::Causal(_) => 0,
     };
     extra
@@ -642,8 +643,53 @@ struct Qwen35Vision {
     /// placeholder the processor expands to `frame_seqlen` copies. Only reachable when the loaded
     /// config carried a `video_token_id` (which also flips `supports_video` on).
     video_token_id: i32,
+    /// Optional `<|vision_start|>` delimiter token id used to anchor pre-vision text prefixes.
+    vision_start_token_id: Option<i32>,
     spatial_merge_size: i32,
     device: Device,
+}
+
+fn resolve_vision_start_token_id(
+    cfg_value: Option<&serde_json::Value>,
+    tokenizer: &Tokenizer,
+) -> Option<i32> {
+    cfg_value
+        .and_then(|v| v.get("vision_start_token_id"))
+        .and_then(|x| x.as_i64())
+        .map(|x| x as i32)
+        .or_else(|| {
+            tokenizer
+                .encode("<|vision_start|>", false)
+                .ok()
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| i32::try_from(ids[0]).ok())
+        })
+}
+
+type SlicedMultimodalSuffix<'a> = (Tensor, [&'a [i32]; 3], &'a [bool]);
+
+fn slice_multimodal_suffix(
+    m: &MultimodalPrefill,
+    cursor: usize,
+) -> crate::error::Result<SlicedMultimodalSuffix<'_>> {
+    let total = m.expanded_ids.len();
+    let (t, h, w, _) = &m.positions;
+    let embeds = if cursor == 0 {
+        m.embeds.clone()
+    } else {
+        m.embeds.narrow(1, cursor, total.saturating_sub(cursor))?
+    };
+    let pos = [&t[cursor..], &h[cursor..], &w[cursor..]];
+    let mask = &m.visual_pos_mask[cursor..];
+    Ok((embeds, pos, mask))
+}
+
+fn prefix_path_for(
+    prefix_on: bool,
+    multimodal_without_prefix: bool,
+    gemma4_mm: bool,
+) -> (&'static str, Option<&'static str>) {
+    core_llm::prefix_path_before_lookup(prefix_on, multimodal_without_prefix || gemma4_mm)
 }
 
 impl Qwen35Vision {
@@ -1160,6 +1206,8 @@ struct ResidentDraft {
 /// A block draft resident beside its Qwen3.5/3.8 target (SW-F360, SW-7197).
 struct ResidentBlockDraft {
     model: crate::models::BlockDraft,
+    /// Optional draft-only quantized shadow copy of a dense BF16 target's `lm_head` (SW-7353 AC2).
+    shadow_head: Option<crate::models::block_draft::DraftShadowHead>,
     /// What the decode report names it by (E8).
     report: core_llm::DecodeDraft,
 }
@@ -1170,8 +1218,9 @@ const BLOCK_DRAFT_NOT_LOADED: &str = "speculative: `block_draft` has no block dr
 
 /// The load estimate of a named block draft (SW-F360 E8), from the shared pricing at its
 /// requested precision: on the device its resident arrays plus twice its largest load group's
-/// window ([`core_llm::BlockDraftConfig::load_bytes`]) and the CUDA row padding of each GGML
-/// projection; on the host one group's BF16 sources and their f32 quantizer inputs. `None` when
+/// window ([`core_llm::BlockDraftConfig::load_bytes_with_shadow_head`]) and the CUDA row padding
+/// of each GGML projection (plus any dense-target quantized shadow `lm_head`); on the host one
+/// group's BF16 sources and their f32 quantizer inputs (plus shadow staging). `None` when
 /// `spec.source` is not a block draft.
 fn block_draft_load_estimate(
     spec: &LoadSpec,
@@ -1184,33 +1233,65 @@ fn block_draft_load_estimate(
         let cfg = core_llm::BlockDraftConfig::read(dir).map_err(refused)?;
         let precision =
             core_llm::BlockDraftPrecision::from_request(spec.draft_quantize).map_err(refused)?;
-        let padding = ggml_device_bytes(
-            0,
-            match precision {
-                core_llm::BlockDraftPrecision::Q8 => candle_core::quantized::GgmlDType::Q8_0,
-                core_llm::BlockDraftPrecision::Q4 => candle_core::quantized::GgmlDType::Q4K,
-            },
-        )
-        .unwrap_or(0);
+        let shadow =
+            core_llm::BlockDraftPrecision::from_shadow_head_request(spec.draft_lm_head_quantize)
+                .map_err(refused)?;
+        let effective_shadow = spec.quantize.is_none().then_some(shadow).flatten();
+        let ggml_pad = |p| {
+            ggml_device_bytes(
+                0,
+                match p {
+                    core_llm::BlockDraftPrecision::Q8 => candle_core::quantized::GgmlDType::Q8_0,
+                    core_llm::BlockDraftPrecision::Q4 => candle_core::quantized::GgmlDType::Q4K,
+                },
+            )
+            .unwrap_or(0)
+        };
         let device = cfg
-            .load_bytes(precision)
-            .saturating_add(padding.saturating_mul(cfg.quantized_matrices().len() as u64));
+            .load_bytes_with_shadow_head(precision, effective_shadow)
+            .saturating_add(
+                ggml_pad(precision).saturating_mul(cfg.quantized_matrices().len() as u64),
+            )
+            .saturating_add(effective_shadow.map_or(0, ggml_pad));
         let window = cfg
             .load_groups()
             .iter()
             .map(|g| g.window)
             .max()
             .unwrap_or(0);
-        // DSpine's refinement reads the target head's candidate rows in place through one 8-byte
-        // address per vocabulary row (`HeadRows::Indexed`, SW-7197), uploaded beside the draft.
+        let shadow_staging = if effective_shadow.is_some() {
+            (cfg.vocab_size as u64)
+                .min(core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS as u64)
+                .saturating_mul(cfg.hidden_size as u64)
+                .saturating_mul(4)
+        } else {
+            0
+        };
+        // DSpine's refinement reads the target or shadow head's candidate rows in place through
+        // one 8-byte address per vocabulary row (`HeadRows::Indexed`, SW-7197), uploaded beside the
+        // draft.
         let device = match cfg.format {
             core_llm::BlockDraftFormat::DSpine => {
                 device.saturating_add((cfg.vocab_size as u64).saturating_mul(8))
             }
             core_llm::BlockDraftFormat::DFlash2 => device,
         };
-        // A host load holds the draft itself on the host too.
-        let host = window.saturating_mul(3) + if cuda { 0 } else { device };
+        // A host load holds the draft (and any shadow head) on the host too; on CUDA,
+        // `DraftShadowHead::from_dense_weight` builds one aligned quantized host buffer before
+        // uploading to device.
+        let shadow_host = if cuda {
+            effective_shadow.map_or(0, |p| {
+                cfg.shadow_lm_head_resident_bytes(Some(p))
+                    .saturating_add(ggml_pad(p))
+            })
+        } else {
+            0
+        };
+        let host = window
+            .saturating_mul(3)
+            .saturating_add(shadow_staging)
+            .saturating_add(shadow_host)
+            + if cuda { 0 } else { device };
         let payload = core_llm::checkpoint_payload_bytes(dir)?;
         Ok(LoadMemoryEstimate {
             payload_bytes: payload,
@@ -1230,19 +1311,14 @@ fn block_draft_load_estimate(
 fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
     LoadSpec {
         source: source.to_string(),
-        projector_source: None,
         quantize: spec.quantize,
         cuda_graphs: spec.cuda_graphs,
         // A draft keeps no cross-turn prefix cache of its own (sc-24437), and no companion head.
         prefix_cache_bytes: Some(0),
-        draft_source: None,
         draft_quantize: spec.draft_quantize,
-        mtp_head_source: None,
-        adapter: None,
-        weights_source: None,
+        draft_lm_head_quantize: spec.draft_lm_head_quantize,
         cancel: spec.cancel.clone(),
-        source_seal: None,
-        prepared_pins: None,
+        ..Default::default()
     }
 }
 
@@ -1767,14 +1843,29 @@ impl LlamaProvider {
         )
     }
 
-    /// Peak request-time snapshot bytes needed to capture `boundary`.
-    fn boundary_snapshot_bytes(&self, boundary: PlannedBoundary, mtp: bool) -> Option<u64> {
-        match &self.model {
+    /// Peak request-time snapshot bytes needed to capture `boundary`, including optional co-cached
+    /// block-draft KV.
+    fn boundary_snapshot_bytes_for(
+        &self,
+        boundary: PlannedBoundary,
+        mtp: bool,
+        block_draft: bool,
+    ) -> Option<u64> {
+        let base = match &self.model {
             Decoder::Qwen35(_) => {
-                self.prefix_snapshot_bytes(boundary.position, Some(boundary.position), mtp)
+                self.prefix_snapshot_bytes(boundary.position, Some(boundary.position), mtp)?
             }
-            Decoder::Causal(_) => self.prefix_snapshot_bytes(boundary.position, None, false),
-        }
+            Decoder::Causal(_) => self.prefix_snapshot_bytes(boundary.position, None, false)?,
+        };
+        let draft = if block_draft && matches!(&self.model, Decoder::Qwen35(_)) {
+            self.block_draft
+                .as_ref()
+                .and_then(|bd| bd.model.snapshot_bytes_for_len(boundary.position))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        base.checked_add(draft)
     }
 
     /// An upper bound on the bytes of the prefix-cache snapshot a text request on the engine
@@ -2161,6 +2252,10 @@ impl LlamaProvider {
             let cfg = core_llm::BlockDraftConfig::read(source_path).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
+            let shadow_precision = core_llm::BlockDraftPrecision::from_shadow_head_request(
+                spec.draft_lm_head_quantize,
+            )
+            .map_err(refused)?;
             let tcfg = target.config();
             let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
                 hidden_size: tcfg.hidden_size as usize,
@@ -2172,7 +2267,14 @@ impl LlamaProvider {
                 return Err(core_llm::block_draft_refusal_reason(&mismatches));
             }
             let label = cfg.format.label();
-            if format == core_llm::BlockDraftFormat::DSpine {
+            let shadow_head = match shadow_precision {
+                Some(sp) => target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                    core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                        .to_string()
+                })?,
+                None => None,
+            };
+            if format == core_llm::BlockDraftFormat::DSpine && shadow_head.is_none() {
                 // The refinement's row access to the target's head (its CUDA address table), built
                 // now so a request never builds it; priced with the draft's load.
                 target.head_rows().map_err(|e| {
@@ -2192,6 +2294,7 @@ impl LlamaProvider {
             .map_err(refused)?;
             Ok(ResidentBlockDraft {
                 model,
+                shadow_head,
                 report: core_llm::DecodeDraft {
                     source: source.clone(),
                     format: label.into(),
@@ -2201,15 +2304,24 @@ impl LlamaProvider {
         })();
         let report = match outcome {
             Ok(draft) => {
-                let max_depth = core_llm::verify_depth_bound(&self.descriptor.capabilities);
-                self.descriptor
-                    .capabilities
-                    .speculative
-                    .push(core_llm::block_draft_capabilities(
-                        max_depth,
+                let resident = self.load_record.target_quantization();
+                let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
+                let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
+                    base_bound.max(
+                        u32::try_from(crate::primitives::MAX_DEVICE_STEP_TOKENS - 1)
+                            .unwrap_or(base_bound),
+                    )
+                } else {
+                    base_bound
+                };
+                self.descriptor.capabilities.speculative.push(
+                    core_llm::block_draft_capabilities_for_tier(
+                        verify_bound,
                         draft.model.config().max_depth(),
                         recommended_depths(self.model.device()),
-                    ));
+                        resident,
+                    ),
+                );
                 self.block_draft = Some(draft);
                 DraftReport::resident(source)
             }
@@ -2353,11 +2465,18 @@ impl LlamaProvider {
                 let Decoder::Qwen35(target) = &self.model else {
                     return None;
                 };
-                let draft = &self.block_draft.as_ref()?.model;
+                let block = self.block_draft.as_ref()?;
+                let draft = &block.model;
                 // Built at the DSpine attach; a DFlash2 draft never reads it.
-                let head = (draft.config().format == core_llm::BlockDraftFormat::DSpine)
-                    .then(|| target.head_rows().ok())
-                    .flatten();
+                let head = if draft.config().format == core_llm::BlockDraftFormat::DSpine {
+                    block
+                        .shadow_head
+                        .as_ref()
+                        .map(|s| s.head_rows())
+                        .or_else(|| target.head_rows().ok())
+                } else {
+                    None
+                };
                 block_draft_request_bytes(
                     draft,
                     head,
@@ -2595,8 +2714,17 @@ impl LlamaProvider {
                 };
                 // Off CUDA the compute dtype is f32 and the host rule's three payloads cover it.
                 let (cast, held) = if cuda {
+                    let horiz_window = qwen35_horiz_dense_window_bytes(
+                        &decoder,
+                        decoder_root.as_deref(),
+                        format,
+                        &tensors,
+                    )
+                    .ok_or_else(overflow)?;
                     (
-                        snapshot_cast_copy_bytes(&tensors, &consumed).ok_or_else(overflow)?,
+                        snapshot_cast_copy_bytes(&tensors, &consumed)
+                            .and_then(|b| b.checked_add(horiz_window))
+                            .ok_or_else(overflow)?,
                         stored_block_bytes(&tensors)
                             .and_then(|b| b.checked_add(modelopt_host_bytes(&tensors)?))
                             .ok_or_else(overflow)?,
@@ -2742,7 +2870,7 @@ impl LlamaProvider {
             let q = crate::sensenova_loop::tier(&cfg_value, requested).map_err(to_core)?;
             crate::sensenova_loop::validate_snapshot(dir, q).map_err(to_core)?;
         }
-        let (weights, prism) = if is_prism {
+        let (mut weights, prism) = if is_prism {
             let checkpoint =
                 crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
                     .map_err(to_core)?;
@@ -2792,8 +2920,13 @@ impl LlamaProvider {
                 .map_err(to_core)?
             } else {
                 let prefix = qwen35_dense_prefix(|key| weights.contains(key))?;
-                Qwen35Model::from_weights_format(&weights, prefix, qcfg, format.as_ref())
-                    .map_err(to_core)?
+                Qwen35Model::from_weights_format_consuming(
+                    &mut weights,
+                    prefix,
+                    qcfg,
+                    format.as_ref(),
+                )
+                .map_err(to_core)?
             };
             if is_prism || format.is_some() || m.is_quantized() {
                 descriptor.capabilities.supports_lora_adapter = false;
@@ -2806,14 +2939,15 @@ impl LlamaProvider {
             let mtp = if cfg.sensenova_loop.is_some() {
                 None
             } else {
+                let has_mtp = weights.keys().any(|key| key.starts_with("mtp."));
                 match core_llm::native_mtp_plan(
                     cfg.mtp_num_hidden_layers,
                     cfg.mtp_use_dedicated_embeddings,
-                    weights.keys().any(|key| key.starts_with("mtp.")),
+                    has_mtp,
                 )? {
                     core_llm::NativeMtp::Absent => None,
                     core_llm::NativeMtp::Build => Some(
-                        Qwen35Mtp::from_weights_format(&weights, &m, format.as_ref())
+                        Qwen35Mtp::from_weights_format_consuming(&mut weights, &m, format.as_ref())
                             .map_err(to_core)?,
                     ),
                     core_llm::NativeMtp::Fallback(why) => {
@@ -2884,6 +3018,10 @@ impl LlamaProvider {
                 .get("video_token_id")
                 .and_then(|x| x.as_i64())
                 .map(|x| x as i32);
+            let vision_start_token_id = cfg_value
+                .get("vision_start_token_id")
+                .and_then(|x| x.as_i64())
+                .map(|x| x as i32);
             descriptor.capabilities.supports_vision = true;
             descriptor.capabilities.supports_video = video_token_id.is_some();
             Some(Qwen35Vision {
@@ -2893,6 +3031,7 @@ impl LlamaProvider {
                 // Fall back to the canonical Qwen3-VL id when absent so the field is always valid;
                 // `supports_video` already gates whether the video path is reachable.
                 video_token_id: video_token_id.unwrap_or(151656),
+                vision_start_token_id,
                 spatial_merge_size: vcfg.spatial_merge_size,
                 device: device.clone(),
             })
@@ -2925,6 +3064,12 @@ impl LlamaProvider {
         };
 
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        let mut vision = vision;
+        if let Some(ref mut vis) = vision {
+            if vis.vision_start_token_id.is_none() {
+                vis.vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
+            }
+        }
         let stop_tokens = eos_token_ids(dir);
         let (
             template,
@@ -3093,6 +3238,7 @@ impl LlamaProvider {
                 };
                 let image_token_id = one_token("<|image_pad|>")?;
                 let video_token_id = one_token("<|video_pad|>")?;
+                let vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
                 descriptor.capabilities.supports_vision = true;
                 descriptor.capabilities.supports_video = true;
                 Some(Qwen35Vision {
@@ -3100,6 +3246,7 @@ impl LlamaProvider {
                     processor: Qwen35ImageProcessor::default(),
                     image_token_id,
                     video_token_id,
+                    vision_start_token_id,
                     spatial_merge_size: loaded.config.spatial_merge_size,
                     device: device.clone(),
                 })

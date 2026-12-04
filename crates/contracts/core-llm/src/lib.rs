@@ -116,9 +116,12 @@ pub use adapter::{
     QWEN38_PI_BASE_MODEL_ID, QWEN38_PI_BASE_REVISION,
 };
 pub use block_draft::{
-    block_draft_capabilities, block_draft_refusal_reason, BlockDraftConfig, BlockDraftFormat,
-    BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision, BlockDraftRefusal, BlockDraftTarget,
-    BLOCK_DRAFT_GROUP_SIZE, BLOCK_DRAFT_RECOMMENDED_DEPTH, DFLASH2_CONVS,
+    block_draft_capabilities, block_draft_capabilities_for_tier, block_draft_refusal_reason,
+    BlockDraftConfig, BlockDraftFormat, BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision,
+    BlockDraftRefusal, BlockDraftTarget, BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH,
+    BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH, BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH,
+    BLOCK_DRAFT_GROUP_SIZE, BLOCK_DRAFT_RECOMMENDED_DEPTH, BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS,
+    DFLASH2_CONVS,
 };
 pub use cancel::{
     active_load_cancel, check_load_canceled, install_load_cancel, CancelFlag, LoadCancelGuard,
@@ -128,7 +131,8 @@ pub use capabilities::{
     TextLlmCapabilities, TextLlmDescriptor, TreeVerifyCapabilities,
 };
 pub use constraint::{
-    Constraint, ConstraintDecodeTable, ConstraintKind, JsonConstraint, JsonState,
+    mask_has_any_allowed, pack_allow_mask, pack_allow_mask_into, Constraint, ConstraintDecodeTable,
+    ConstraintKind, JsonConstraint, JsonState,
 };
 pub use defaults::{speculative_default, DecodeBackend, DecodeDefaults, RecommendedDepths};
 pub use detok::IncrementalDetok;
@@ -164,17 +168,18 @@ pub use output::{
 };
 pub use paging::BlockAllocator;
 pub use prefix::{
-    plan_prefix_boundaries, plan_prefix_boundaries_with_exact, prefix_cache_budget,
-    prefix_path_before_lookup, render_prefix_boundary, requested_prefix_cache_bytes,
-    resolve_boundary_candidates, resolve_document_boundary, BoundaryCandidates, BoundaryPlan,
-    CheckpointTelemetry, InsertOutcome, NearTailConfig, PlannedAdmission, PlannedBoundary,
-    PrefixAdmission, PrefixHit, PrefixId, PrefixIndex, PrefixInsert, PrefixInsertOutcome,
-    PrefixKind, PrefixLookup, PrefixMatch, PrefixPlannedContext, PrefixReuse, PrefixStats,
-    PrefixStore, PrefixStoreOutcome, MAX_CHECKPOINTS_PER_REQUEST, PREFIX_CANCELLED_NOT_STORED,
-    PREFIX_COMPRESSED_IMPORT_DECLINED, PREFIX_COMPRESSED_NOT_STORED, PREFIX_COPY_FAILED,
-    PREFIX_DOCUMENT_UNALIGNED, PREFIX_MULTIMODAL_BYPASS, PREFIX_NOT_ADMITTED,
-    PREFIX_PAGED_NOT_SNAPSHOTTED, PREFIX_PARTIAL_ADMISSION_TRIMMED, PREFIX_PROPOSER_INCOMPATIBLE,
-    PREFIX_PROTECTED_CAP_DEMOTED, PREFIX_PROTECTED_PRESERVED,
+    plan_prefix_boundaries, plan_prefix_boundaries_with_exact, pre_vision_lookup_key,
+    pre_vision_split_point, prefix_cache_budget, prefix_path_before_lookup, render_prefix_boundary,
+    requested_prefix_cache_bytes, resolve_boundary_candidates, resolve_document_boundary,
+    valid_pre_vision_mrope_prefix, BoundaryCandidates, BoundaryPlan, CheckpointTelemetry,
+    InsertOutcome, NearTailConfig, PlannedAdmission, PlannedBoundary, PrefixAdmission, PrefixHit,
+    PrefixId, PrefixIndex, PrefixInsert, PrefixInsertOutcome, PrefixKind, PrefixLookup,
+    PrefixMatch, PrefixPlannedContext, PrefixReuse, PrefixStats, PrefixStore, PrefixStoreOutcome,
+    MAX_CHECKPOINTS_PER_REQUEST, PREFIX_CANCELLED_NOT_STORED, PREFIX_COMPRESSED_IMPORT_DECLINED,
+    PREFIX_COMPRESSED_NOT_STORED, PREFIX_COPY_FAILED, PREFIX_DOCUMENT_UNALIGNED,
+    PREFIX_MULTIMODAL_BYPASS, PREFIX_NOT_ADMITTED, PREFIX_PAGED_NOT_SNAPSHOTTED,
+    PREFIX_PARTIAL_ADMISSION_TRIMMED, PREFIX_PROPOSER_INCOMPATIBLE, PREFIX_PROTECTED_CAP_DEMOTED,
+    PREFIX_PROTECTED_PRESERVED,
 };
 pub use prepare::{
     check_prepare_output, detect_format, ModelFormat, PrepareReport, PrepareSpec,
@@ -198,9 +203,9 @@ pub use registry::{
 };
 pub use report::{
     prefix_budget_fallback, AdaptiveCostSummary, AdaptiveEventKind, AdaptiveSpeculativeEvent,
-    AdaptiveSpeculativeReport, BackendCapabilities, CudaGraphsReport, DecodeDraft, DecodeReport,
-    DraftReport, DraftTime, FeatureSupport, FusedTally, LoadReport, PathReport,
-    PrefixCheckpointReport, ProjectionReport, TreeVerifyReport,
+    AdaptiveSpeculativeReport, BackendCapabilities, CudaGraphsReport, DecodeDraft,
+    DecodePhaseTimings, DecodeReport, DraftReport, DraftTime, FeatureSupport, FusedTally,
+    LoadReport, PathReport, PrefixCheckpointReport, ProjectionReport, TreeVerifyReport,
 };
 pub use request::{
     HostSampleReason, LoadSpec, MtpMode, PrefixCheckpointMode, PrefixCheckpointPolicy,
@@ -225,8 +230,8 @@ pub use seal::{
 pub use source::{FileStatFingerprint, OffloadPolicy, ResolvedFileIdentity, WeightsSource};
 pub use speculative::tree::{
     build_lattice_tree, ngram_propose_tree, resolve_tree_verify, resolve_tree_verify_with,
-    tree_workspace_rows, DraftLattice, DraftTree, LatticeSampler, LatticeTreeError, TreePlan,
-    TreeResolution, TreeWalk, MAX_TREE_ROWS,
+    select_tree_graph_bucket, tree_workspace_rows, DraftLattice, DraftTree, LatticeSampler,
+    LatticeTreeError, TreePlan, TreeResolution, TreeWalk, MAX_TREE_ROWS, TREE_GRAPH_BUCKETS,
 };
 pub use speculative::{
     accept_greedy_run, accept_token, auto_block_draft_decision, auto_block_draft_tier,
@@ -242,11 +247,12 @@ pub use speculative::{
     SpeculativePlan, SpeculativeResolution, StepCost, StepObservation, WallClock,
     ACCEPTANCE_PROBE_VERIFIES, ADAPTIVE_COOLDOWN_VERIFIES, ADAPTIVE_GROW_ACCEPTANCE_RATIO,
     ADAPTIVE_LOOKUP_DRY_STEPS, ADAPTIVE_LOOKUP_TRIGGER_MATCHES, ADAPTIVE_MAX_DEPTH_CHANGES,
-    ADAPTIVE_MAX_SWITCHES, ADAPTIVE_PROBE_MIN_TIMED_STEPS, ADAPTIVE_PROBE_STEPS,
-    ADAPTIVE_SHRINK_ACCEPTANCE_RATIO, ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN,
-    ADAPTIVE_UNTIMED_SWITCH_GAIN, AUTO_BLOCK_DRAFT_DECISIONS, AUTO_BLOCK_DRAFT_NOT_ADMITTED,
-    AUTO_DRAFT_MODEL_NOT_ADMITTED, CANDLE_MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT,
-    CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_AT_ONE_DRAFT,
+    ADAPTIVE_MAX_SWITCHES, ADAPTIVE_MAX_TREE_RESIZES, ADAPTIVE_PROBE_MIN_TIMED_STEPS,
+    ADAPTIVE_PROBE_STEPS, ADAPTIVE_SHRINK_ACCEPTANCE_RATIO, ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN,
+    ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO, ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO,
+    ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO, ADAPTIVE_UNTIMED_SWITCH_GAIN,
+    AUTO_BLOCK_DRAFT_DECISIONS, AUTO_BLOCK_DRAFT_NOT_ADMITTED, AUTO_DRAFT_MODEL_NOT_ADMITTED,
+    CANDLE_MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT, CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_AT_ONE_DRAFT,
     CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_PER_EXTRA_DRAFT, CAPTIONER_NO_PREFIX_CACHE,
     CAPTIONER_NO_PROPOSER, CLEAR_LOSS_CONFIDENCE_Z, CLEAR_LOSS_GAIN, CLEAR_LOSS_MIN_TIMED_STEPS,
     DRAFT_MODEL_NOT_LOADED, DRAFT_MODEL_RECOMMENDED_DEPTH, MAX_DRAFT_CATCHUP_TOKENS,

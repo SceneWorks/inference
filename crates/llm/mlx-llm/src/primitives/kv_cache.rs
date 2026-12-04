@@ -400,6 +400,15 @@ impl ContiguousKvCache {
             .transpose()
     }
 
+    /// Borrow every populated layer's raw `(keys, values)` block buffers directly (without
+    /// creating `[.., ..offset]` slice views that bump refcounts and block in-place donation).
+    pub(crate) fn push_raw_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        for slot in self.layers.iter().flatten() {
+            out.push(&slot.keys);
+            out.push(&slot.values);
+        }
+    }
+
     /// Every populated layer's K and V block-buffer addresses (evaluated first), in layer order —
     /// equal before and after an update exactly when the update wrote the buffers in place.
     #[cfg(test)]

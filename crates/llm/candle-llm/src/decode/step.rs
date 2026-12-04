@@ -316,9 +316,65 @@ pub trait StepModel {
     /// attending only the cached prefix and its own ancestors at the RoPE position of its depth.
     /// Every row's logits come back (`[1, rows, vocab]`); the cache holds every row until
     /// [`DecodeCache::commit_tree`] keeps one branch or [`DecodeCache::abort_tree`] drops them.
-    /// Always eager: a tree step is never captured as a CUDA graph.
     fn forward_tree(&self, cache: &mut Self::Cache, tree: &TreeVerify<'_>) -> Result<TreeOutput> {
         let _ = (cache, tree);
+        Err(Error::Unsupported(TREE_MODEL_UNSUPPORTED.into()))
+    }
+
+    /// Padded candidate bucket size (`<= MAX_TREE_ROWS`) supported for CUDA-graphed tree
+    /// verification on `cache`, or `None` when eager unpadded [`forward_tree`](Self::forward_tree)
+    /// should run instead (feature SW-F391).
+    fn tree_graph_bucket(
+        &self,
+        cache: &Self::Cache,
+        tree: &TreeVerify<'_>,
+    ) -> Result<Option<usize>> {
+        let _ = (cache, tree);
+        Ok(None)
+    }
+
+    /// Allocate or verify fixed-address per-cache tree-graph workspace buffers on `cache` outside
+    /// any CUDA graph capture (before querying [`DecodeCache::tree_graph_identity`]).
+    fn prepare_tree_workspace(&self, cache: &mut Self::Cache, bucket: usize) -> Result<()> {
+        let _ = (cache, bucket);
+        Ok(())
+    }
+
+    /// Stage padded tree metadata (`ids`, `rope_pos`, `parents`, `vis`, and `DevicePositions`)
+    /// into `cache`'s fixed workspace buffers for `bucket` (`bucket + 1` rows) outside capture.
+    fn stage_tree_verify(
+        &self,
+        cache: &mut Self::Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+    ) -> Result<()> {
+        let _ = (cache, tree, bucket);
+        Err(Error::Unsupported(TREE_MODEL_UNSUPPORTED.into()))
+    }
+
+    /// Run one bucketed tree verify forward on `cache` reading only pre-staged device buffers
+    /// (zero host uploads, zero dynamic intermediate state allocations; capture-safe). Returns
+    /// padded `bucket + 1` output rows.
+    fn forward_tree_bucket(
+        &self,
+        cache: &mut Self::Cache,
+        bucket: usize,
+        want_hidden: bool,
+    ) -> Result<TreeOutput> {
+        let _ = (cache, bucket, want_hidden);
+        Err(Error::Unsupported(TREE_MODEL_UNSUPPORTED.into()))
+    }
+
+    /// Advance host-side KV offsets and attach compact rank-1 tree replay metadata to each layer
+    /// cache after [`forward_tree_bucket`](Self::forward_tree_bucket) runs eagerly or replays.
+    fn attach_tree_replay(
+        &self,
+        cache: &mut Self::Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+        is_graph_replay: bool,
+    ) -> Result<()> {
+        let _ = (cache, tree, bucket, is_graph_replay);
         Err(Error::Unsupported(TREE_MODEL_UNSUPPORTED.into()))
     }
 }
@@ -454,6 +510,17 @@ struct CommitOnly<'a, 'c> {
 impl ConstraintMask for CommitOnly<'_, '_> {
     fn allowed(&mut self) -> &[bool] {
         self.inner.allowed()
+    }
+
+    fn allowed_packed(&mut self, vocab: usize) -> std::borrow::Cow<'_, [u32]> {
+        self.inner.allowed_packed(vocab)
+    }
+
+    fn allowed_packed_cached(
+        &mut self,
+        vocab: usize,
+    ) -> (std::borrow::Cow<'_, [u32]>, Option<u64>, bool) {
+        self.inner.allowed_packed_cached(vocab)
     }
 
     fn accept(&mut self, token: i32) {

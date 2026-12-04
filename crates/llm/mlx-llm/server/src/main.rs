@@ -1278,6 +1278,11 @@ mod tests {
                             host_synchronized_calls: 4,
                             total: std::time::Duration::from_millis(6),
                         }),
+                        phase_timings: Some(core_llm::DecodePhaseTimings {
+                            target_verify: std::time::Duration::new(0, 12_000_000),
+                            decide_host: std::time::Duration::new(0, 3_000_000),
+                            commit: std::time::Duration::new(0, 1_500_000),
+                        }),
                     }),
                     ..Default::default()
                 })
@@ -1310,6 +1315,7 @@ mod tests {
                 "draft": null,
                 "mean_accepted_length": 1.5,
                 "sampler": "host:penalty",
+                "sampler_path": "host:penalty",
                 "kv_cache": "growing",
                 "attention": "gqa",
                 "graph_path": "eager",
@@ -1336,6 +1342,10 @@ mod tests {
                 "prefix_hit_tokens": 5,
                 "fallbacks": ["speculative: x"],
                 "draft_time": {"calls": 4, "host_synchronized_calls": 4, "total_ms": 6.0},
+                "draft_ms": 6.0,
+                "target_verify_ms": 12.0,
+                "decide_host_ms": 3.0,
+                "commit_ms": 1.5,
             })
         );
     }

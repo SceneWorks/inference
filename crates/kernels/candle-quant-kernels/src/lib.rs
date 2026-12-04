@@ -72,6 +72,7 @@ const _: fn() = || {
 pub mod act_quant;
 pub mod adaln;
 pub mod adaln_chain;
+pub mod block_draft_kernels;
 pub mod convrot;
 pub mod convrot_int8;
 pub mod cublaslt;
@@ -85,6 +86,7 @@ pub mod fused_decode;
 pub mod fused_path;
 pub mod gated_delta;
 pub mod gdn_prep;
+pub mod gdn_tree_kernels;
 pub mod media_rope;
 pub mod moe_gemv;
 pub mod nvfp4;
@@ -97,6 +99,7 @@ pub mod nvrtc;
 pub mod sage_attention;
 pub mod sm120_gate;
 pub mod sol_attention;
+pub mod speculative_verify_kernels;
 pub mod training_attention;
 pub mod vae_norm_silu_pad;
 pub mod veda_int8;
@@ -107,6 +110,14 @@ pub mod yue2_stable_conv;
 pub use act_quant::{
     check_act_quant, ActQuantPlan, ActQuantRefusal, DeviceQuantized, Fp8ScaleRule, Int8Output,
     ACT_QUANT_FP8_PATH, ACT_QUANT_INT8_PATH, ACT_QUANT_SRC,
+};
+pub use block_draft_kernels::{
+    check_convolve2, check_dflash_block_attention, check_greedy_chain, check_topk, convolve2,
+    dflash_block_attention, dflash_block_attn_reference, dflash_block_attn_workspace_bytes,
+    dflash_group_tile, greedy_chain, top_k_ascending, write_ring_rows_at, Convolve2Plan,
+    DFlashAttnPlan, DFlashAttnSpec, GreedyChainPlan, TopKPlan, BLOCK_DRAFT_KERNELS_SRC,
+    BLOCK_DRAFT_TOPK_COLS_PER_BLOCK, BLOCK_DRAFT_TOPK_MAX, DFLASH_ATTN_CHUNK,
+    DFLASH_ATTN_MAX_GROUP_TILE, DFLASH_ATTN_MAX_HEAD_DIM,
 };
 pub use cublaslt::{
     compute_cap_meets_fp8_floor, compute_cap_meets_nvfp4_floor, quantize_activation_fp8,
@@ -135,6 +146,13 @@ pub use gated_delta::{
 pub use gdn_prep::{
     gdn_conv_silu, gdn_gates, gdn_prep_available, gdn_prep_unavailable_label, gdn_qkv,
     gdn_qkv_serves_key_dim, GDN_PREP_SRC,
+};
+pub use gdn_tree_kernels::{
+    check_tree_attn_mask, check_tree_conv_silu, check_tree_recurrence, gdn_tree_attn_mask,
+    gdn_tree_available, gdn_tree_conv_silu, gdn_tree_conv_silu_into, gdn_tree_max_rows_for_dk,
+    gdn_tree_recurrence, gdn_tree_rows_per_block, gdn_tree_serves_key_dim,
+    gdn_tree_unavailable_label, tree_conv_windows_from_parents, TreeConvPlan, TreeMaskPlan,
+    TreeRecurrencePlan, GDN_TREE_KERNELS_SRC, GDN_TREE_MAX_CONV_K, GDN_TREE_SHARED_LIMIT_BYTES,
 };
 pub use moe_gemv::{
     ggml_kernel, indexed_workspace_bytes, IndexedExperts, IndexedFormat, MoeGemvError,
@@ -187,8 +205,11 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     w4a8_gemm::W4A8_GEMM_SRC,
     flux3_quant::FLUX3_QUANT_SRC,
     DECODE_ATTENTION_SRC,
+    BLOCK_DRAFT_KERNELS_SRC,
+    SPECULATIVE_VERIFY_KERNELS_SRC,
     GATED_DELTA_SRC,
     GDN_PREP_SRC,
+    GDN_TREE_KERNELS_SRC,
     MOE_GEMV_SRC,
     yue2_stable_conv::YUE2_STABLE_CONV_SRC,
     veda_int8::SOURCE,
@@ -200,6 +221,13 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     vae_norm_silu_pad::VAE_NORM_SILU_PAD_SRC,
 ];
 pub use sm120_gate::{skip_without_sm120, sm120_required, REQUIRE_SM120_ENV};
+pub use speculative_verify_kernels::{
+    available as speculative_verify_available, check_mask_prepare, check_shape_and_sample,
+    check_verify_linear, check_verify_tree, prepare_masked_penalized_f32, shape_and_sample_f32,
+    verify_linear_f32, verify_tree_f32, MaskPreparePlan, ShapeSamplePlan, VerifyLinearPlan,
+    VerifyTreePlan, SPECULATIVE_VERIFY_KERNELS_SRC, SPEC_MAX_TREE_ROWS, SPEC_MAX_VOCAB,
+    SPEC_NO_INDEX,
+};
 
 /// Poison-tolerant `Mutex` lock for the handle's overwrite-on-miss caches — the same recovery
 /// `candle_gen::lock_recover` documents (sc-9015): every cache on [`cublaslt::CublasLt`] is a

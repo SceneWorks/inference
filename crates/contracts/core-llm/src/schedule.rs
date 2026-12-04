@@ -191,6 +191,18 @@ impl Scheduler {
         None
     }
 
+    /// Retire `id` with [`FinishReason::Stop`] after a host-side stop predicate (such as a request
+    /// `stop` string matcher) trips on the just-emitted token. Takes precedence over
+    /// [`FinishReason::Length`] if the same token filled the budget, matching the single-sequence
+    /// decode loop. No-op for an unknown id or a sequence already retired with `Stop`.
+    pub fn retire_stopped(&mut self, id: SeqId) {
+        if let Some(s) = self.seqs.get_mut(id.0) {
+            if s.finish != Some(FinishReason::Stop) {
+                s.finish = Some(FinishReason::Stop);
+            }
+        }
+    }
+
     /// The tokens generated so far for `id` (excludes the prompt and any stop token).
     pub fn generated(&self, id: SeqId) -> &[i32] {
         self.state(id)
@@ -335,5 +347,16 @@ mod tests {
         assert_eq!(s.finish_reason(ghost), None);
         assert_eq!(s.generated(ghost), &[] as &[i32]);
         assert_eq!(s.offset(ghost), 0);
+    }
+
+    #[test]
+    fn retire_stopped_overrides_budget_filling_finish() {
+        let mut s = Scheduler::new();
+        let a = s.admit(SeqSpec::new(vec![1], 2, vec![]));
+        assert_eq!(s.record(a, 10), None);
+        assert_eq!(s.record(a, 11), Some(FinishReason::Length));
+        s.retire_stopped(a);
+        assert_eq!(s.finish_reason(a), Some(FinishReason::Stop));
+        assert_eq!(s.generated(a), &[10, 11]);
     }
 }

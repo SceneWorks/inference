@@ -40,7 +40,10 @@ use core_llm::{build_lattice_tree, DraftLattice, DraftTree, ProposerKind};
 use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Proposer};
 use crate::decode::step::{StepModel, StepOutput, StepRequest, TreeOutput, TreeVerify};
 use crate::error::{Error, Result};
-use crate::models::{BlockDraft, BlockDraftContext, Qwen35Cache, Qwen35Model};
+use crate::models::block_draft::{DraftShadowHead, TargetHead};
+use crate::models::{
+    BlockDraft, BlockDraftContext, BlockDraftPrefixSnapshot, Qwen35Cache, Qwen35Model,
+};
 use crate::primitives::attention::AttnFormulation;
 use crate::primitives::input_ids;
 
@@ -119,6 +122,51 @@ impl StepModel for TappedQwen35<'_> {
             StepModel::forward_tree(self.model, cache, tree)
         }
     }
+
+    fn tree_graph_bucket(
+        &self,
+        cache: &Qwen35Cache,
+        tree: &TreeVerify<'_>,
+    ) -> Result<Option<usize>> {
+        StepModel::tree_graph_bucket(self.model, cache, tree)
+    }
+
+    fn prepare_tree_workspace(&self, cache: &mut Qwen35Cache, bucket: usize) -> Result<()> {
+        StepModel::prepare_tree_workspace(self.model, cache, bucket)
+    }
+
+    fn stage_tree_verify(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+    ) -> Result<()> {
+        StepModel::stage_tree_verify(self.model, cache, tree, bucket)
+    }
+
+    fn forward_tree_bucket(
+        &self,
+        cache: &mut Qwen35Cache,
+        bucket: usize,
+        want_hidden: bool,
+    ) -> Result<TreeOutput> {
+        if want_hidden {
+            self.model
+                .forward_tree_bucket_tapped(cache, bucket, &self.layers)
+        } else {
+            StepModel::forward_tree_bucket(self.model, cache, bucket, false)
+        }
+    }
+
+    fn attach_tree_replay(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+        is_graph_replay: bool,
+    ) -> Result<()> {
+        StepModel::attach_tree_replay(self.model, cache, tree, bucket, is_graph_replay)
+    }
 }
 
 /// A block draft as the engine's proposer over a [`TappedQwen35`] target, whichever its format:
@@ -132,7 +180,11 @@ impl StepModel for TappedQwen35<'_> {
 pub struct BlockDraftProposer<'d> {
     draft: &'d BlockDraft,
     target: &'d Qwen35Model,
+    shadow: Option<&'d DraftShadowHead>,
     context: Option<BlockDraftContext>,
+    resume: Option<BlockDraftContext>,
+    capture_at: Vec<usize>,
+    captured: Vec<BlockDraftPrefixSnapshot>,
     /// The last proposal's per-row candidates (top-`K` ids of each scored draft row, ascending).
     candidates: Vec<Vec<i32>>,
     /// The last proposal's `[rows, K, K]` score table, row-major: row `i`'s candidates scored for
@@ -151,11 +203,127 @@ impl<'d> BlockDraftProposer<'d> {
         Self {
             draft,
             target,
+            shadow: None,
             context: None,
+            resume: None,
+            capture_at: Vec::new(),
+            captured: Vec::new(),
             candidates: Vec::new(),
             table: Vec::new(),
             rope_delta: 0,
             draft_forwards: 0,
+        }
+    }
+
+    /// Seed the next [`warm`](Proposer::warm) from a cached prefix draft context whose
+    /// `next_position()` matches the start of the newly prefilled suffix.
+    pub fn resume_from(mut self, context: Option<BlockDraftContext>) -> Self {
+        self.resume = context;
+        self
+    }
+
+    /// Capture compact prefix-cache snapshots at each prompt position in `lens` strictly inside
+    /// the warmed span during the next [`warm`](Proposer::warm).
+    pub fn capture_at_many(mut self, lens: &[usize]) -> Self {
+        self.capture_at = lens.to_vec();
+        self
+    }
+
+    /// Take all snapshots captured during warm-up.
+    pub fn take_captured_all(&mut self) -> Vec<BlockDraftPrefixSnapshot> {
+        std::mem::take(&mut self.captured)
+    }
+
+    /// Warm a leading pure-text span `prompt` (with `hidden` covering the newly prefilled tail)
+    /// while capturing any inner `self.capture_at` boundaries plus the endpoint snapshot at
+    /// `prompt.len()` when complete, returning `(live_context_at_end, captured_snapshots)`.
+    pub(crate) fn warm_prefix_and_capture_end(
+        &mut self,
+        prompt: &[i32],
+        prompt_hidden: &Tensor,
+    ) -> Result<(BlockDraftContext, Vec<BlockDraftPrefixSnapshot>)> {
+        self.warm_inner(prompt, Some(prompt_hidden), true)?;
+        let ctx = self.context.take().ok_or_else(|| {
+            Error::Msg("BlockDraftProposer: missing context after prefix warm".into())
+        })?;
+        let captured = self.take_captured_all();
+        Ok((ctx, captured))
+    }
+
+    fn warm_inner(
+        &mut self,
+        prompt: &[i32],
+        prompt_hidden: Option<&Tensor>,
+        capture_end: bool,
+    ) -> Result<()> {
+        let hidden = prompt_hidden.ok_or_else(|| {
+            Error::Msg("BlockDraftProposer: the target returned no tapped prompt rows".into())
+        })?;
+        let rows = hidden.dim(1)?;
+        let hidden_start = prompt.len().checked_sub(rows).ok_or_else(|| {
+            Error::Msg(format!(
+                "BlockDraftProposer: {rows} tapped rows for a {}-token prompt",
+                prompt.len()
+            ))
+        })?;
+        let (mut context, complete_history) = match self.resume.take() {
+            Some(ctx) if ctx.next_position() as usize == hidden_start => (ctx, true),
+            _ => (
+                self.draft.new_context(hidden_start as i32),
+                hidden_start == 0,
+            ),
+        };
+        let keep = self.draft.config().context_rows();
+        let can_capture_at = |len: usize| {
+            complete_history || keep.is_some_and(|k| len.saturating_sub(k) >= hidden_start)
+        };
+        self.captured.clear();
+        let mut splits: Vec<usize> = std::mem::take(&mut self.capture_at)
+            .into_iter()
+            .filter(|&b| b > hidden_start && b < prompt.len())
+            .collect();
+        splits.sort_unstable();
+        splits.dedup();
+
+        let mut cursor = hidden_start;
+        for b_len in splits {
+            if b_len > cursor {
+                let slice = hidden.narrow(1, cursor - hidden_start, b_len - cursor)?;
+                self.draft.append_context(&mut context, &slice)?;
+                cursor = b_len;
+            }
+            if can_capture_at(b_len) {
+                self.captured.push(self.draft.snapshot_context(&context)?);
+            }
+        }
+        if prompt.len() > cursor {
+            let tail = if cursor == hidden_start {
+                hidden.clone()
+            } else {
+                hidden.narrow(1, cursor - hidden_start, prompt.len() - cursor)?
+            };
+            self.draft.append_context(&mut context, &tail)?;
+        }
+        if capture_end && can_capture_at(prompt.len()) {
+            self.captured.push(self.draft.snapshot_context(&context)?);
+        }
+        self.context = Some(context);
+        self.candidates.clear();
+        self.table.clear();
+        Ok(())
+    }
+
+    /// Attach a draft-only quantized shadow `lm_head` used solely for draft proposal scoring; target
+    /// verification continues to use `target`'s unmodified BF16 `lm_head` (SW-7353 AC2).
+    pub fn with_shadow_head(mut self, shadow: Option<&'d DraftShadowHead>) -> Self {
+        self.shadow = shadow;
+        self
+    }
+
+    fn draft_head(&self) -> &'d dyn TargetHead {
+        match self.shadow {
+            Some(shadow) => shadow,
+            None => self.target,
         }
     }
 
@@ -223,11 +391,41 @@ impl<'d> BlockDraftProposer<'d> {
                 context.next_position(),
             )));
         }
-        let (candidates, table) = draft.propose(context, &embeds, depth, ctx.cur, target)?;
+        let head = self.draft_head();
+        let (candidates, table) = draft.propose(context, &embeds, depth, ctx.cur, head)?;
         self.draft_forwards += 1;
         self.candidates = candidates;
         self.table = table;
         Ok(StepModel::vocab_size(target))
+    }
+
+    /// Run one draft proposal completely on the device (`[1, depth]` `U32`), clearing host-side
+    /// `candidates` and `table` so plain greedy proposals issue zero host syncs (SW-7353 AC1).
+    fn run_draft_device(&mut self, ctx: &ProposeContext<'_>) -> Result<Tensor> {
+        let position = ctx.position - self.rope_delta;
+        let (draft, target) = (self.draft, self.target);
+        let cfg = draft.config();
+        let depth = ctx.max_drafts.min(cfg.block_size - 1);
+        let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
+        let masks = Tensor::full(cfg.mask_token_id as u32, (1, len - 1), target.device())?;
+        let block_ids = Tensor::cat(&[ctx.cur_ids, &masks], 1)?;
+        let embeds = target.embed_input_ids(&block_ids)?;
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| Error::Msg("BlockDraftProposer: propose before warm".into()))?;
+        if context.next_position() != position {
+            return Err(Error::Msg(format!(
+                "BlockDraftProposer: the context ends at {}, the anchor sits at {position}",
+                context.next_position(),
+            )));
+        }
+        let head = self.draft_head();
+        let drafted = draft.propose_device(context, &embeds, depth, ctx.cur_ids, ctx.cur, head)?;
+        self.draft_forwards += 1;
+        self.candidates.clear();
+        self.table.clear();
+        Ok(drafted)
     }
 }
 
@@ -241,24 +439,7 @@ impl Proposer for BlockDraftProposer<'_> {
     }
 
     fn warm(&mut self, prompt: &[i32], prompt_hidden: Option<&Tensor>) -> Result<()> {
-        let hidden = prompt_hidden.ok_or_else(|| {
-            Error::Msg("BlockDraftProposer: the target returned no tapped prompt rows".into())
-        })?;
-        // The rows are the prompt's last ones: the window's tail of a long prompt, or the suffix
-        // past a prefix-cache hit.
-        let rows = hidden.dim(1)?;
-        let start = prompt.len().checked_sub(rows).ok_or_else(|| {
-            Error::Msg(format!(
-                "BlockDraftProposer: {rows} tapped rows for a {}-token prompt",
-                prompt.len()
-            ))
-        })?;
-        let mut context = self.draft.new_context(start as i32);
-        self.draft.append_context(&mut context, hidden)?;
-        self.context = Some(context);
-        self.candidates.clear();
-        self.table.clear();
-        Ok(())
+        self.warm_inner(prompt, prompt_hidden, false)
     }
 
     fn propose(
@@ -266,6 +447,21 @@ impl Proposer for BlockDraftProposer<'_> {
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
+        if ctx.max_drafts.min(self.draft.config().block_size - 1) == 0 {
+            return Ok(Proposal {
+                drafts: Some(Drafts::Host(Vec::new())),
+                dists: Vec::new(),
+                ..Proposal::default()
+            });
+        }
+        if sampler.device_greedy() {
+            let drafts = self.run_draft_device(ctx)?;
+            return Ok(Proposal {
+                drafts: Some(Drafts::Device(drafts)),
+                dists: Vec::new(),
+                ..Proposal::default()
+            });
+        }
         let width = self.run_draft(ctx)?;
         // Walk the chain: row `i`'s scores are its candidates rescored for the sender chosen at
         // row `i - 1` (row 0's sender is the anchor, the same for every column).
@@ -294,6 +490,7 @@ impl Proposer for BlockDraftProposer<'_> {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            ..Proposal::default()
         })
     }
 

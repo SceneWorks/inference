@@ -1025,7 +1025,7 @@ mod tests {
         };
         for (name, params, sampler) in [
             ("greedy", greedy, "device"),
-            ("penalized", penalized, "host:penalty"),
+            ("penalized", penalized, "device"),
             ("stochastic", stochastic, "device"),
         ] {
             let (expected, finish) = pre_engine_loop(

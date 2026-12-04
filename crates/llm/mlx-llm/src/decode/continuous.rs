@@ -60,10 +60,12 @@ use core_llm::{
 use crate::decode::batch::BatchRequest;
 use crate::decode::cancel::CancelFlag;
 use crate::decode::prefix::{PagedPrefixCache, PagedPrefixLookup};
-use crate::decode::stream::{default_seed, FinishReason, GenerationOutput, StreamEvent};
-use crate::decode::{record_lane_token, BufferRelease, LaneStep};
+use crate::decode::stream::{
+    default_seed, ConstraintMask, FinishReason, GenerationOutput, StreamEvent,
+};
+use crate::decode::{record_lane_token_with_stop, BufferRelease, LaneStep};
 use crate::error::{Error, Result};
-use crate::models::CausalLm;
+use crate::models::{CausalLm, Qwen35Cache, Qwen35Model};
 use crate::primitives::kv_cache::KvCache;
 use crate::primitives::nn::input_ids;
 use crate::primitives::sampler::{draw_token, SamplingParams, SplitMix64};
@@ -194,27 +196,74 @@ pub struct ContinuousOutput {
     pub prefix_refused: Option<String>,
 }
 
-/// Per-sequence host state for one in-flight slot, alongside its own paged cache.
-struct Lane {
+/// Prefill output of one slot admitted into the hybrid `Qwen35Model` continuous loop.
+pub(crate) struct PrefilledHybridSlot {
+    pub cache: Qwen35Cache,
+    pub logits: Array,
+    pub history: Vec<i32>,
+    pub position_delta: i32,
+}
+
+pub(crate) enum HybridPrefillError {
+    Backend(Error),
+    Core(core_llm::Error),
+}
+
+pub(crate) type HybridPrefillFn<'a> = Box<
+    dyn FnOnce(&Qwen35Model) -> std::result::Result<PrefilledHybridSlot, HybridPrefillError> + 'a,
+>;
+
+/// One request slot scheduled into [`generate_continuous_qwen35_slots`]. Prefill is deferred until
+/// slot admission so at most one slot's vision/prefill workspace is live at a time.
+pub(crate) struct HybridContinuousSlot<'a> {
+    pub request: BatchRequest,
+    /// Admitted prompt length (expanded multimodal token count when known) used if the slot
+    /// retires before `prefill` executes (`max_new_tokens == 0` or pre-admission cancel).
+    pub prompt_len: usize,
+    pub cancel: CancelFlag,
+    pub constraint: Option<&'a mut dyn ConstraintMask>,
+    pub should_stop: Option<&'a dyn Fn() -> bool>,
+    pub prefill: HybridPrefillFn<'a>,
+}
+
+/// Per-request result and telemetry returned by [`generate_continuous_qwen35_slots`].
+#[derive(Clone, Debug)]
+pub(crate) struct HybridContinuousOutput {
+    pub output: GenerationOutput,
+    pub resolved_seed: Option<u64>,
+    pub prompt_len: usize,
+    pub target_forwards: u64,
+    pub prefill_forwards: u64,
+    pub decode_steps: u64,
+}
+
+/// Per-sequence host state for one in-flight slot, alongside its backend cache.
+struct Lane<'a, C> {
     seq: SeqId,
     /// Request index == admission index == `seq.0`; kept explicit for the `on_event` callback.
     req_index: usize,
-    selection: PagedCacheSelection,
+    cache: C,
     rng: SplitMix64,
     params: SamplingParams,
     /// Prompt + generated tokens (the repetition-penalty window the sampler reads).
     history: Vec<i32>,
     /// The token to feed at the next decode step (the most recently sampled token).
     next_token: i32,
+    /// M-RoPE delta added to `cache.offset()` for post-vision decode positions (0 for text).
+    position_delta: i32,
+    constraint: Option<&'a mut dyn ConstraintMask>,
+    should_stop: Option<&'a dyn Fn() -> bool>,
 }
 
-impl Lane {
-    fn cache(&mut self) -> &mut dyn KvCache {
-        self.selection.cache_mut()
+type CausalLane<'a> = Lane<'a, PagedCacheSelection>;
+
+impl CausalLane<'_> {
+    fn kv_cache(&mut self) -> &mut dyn KvCache {
+        self.cache.cache_mut()
     }
 
     fn packed(&mut self) -> Option<&mut PagedPackedKvCache> {
-        self.selection
+        self.cache
             .cache_mut()
             .as_any_mut()
             .downcast_mut::<PagedPackedKvCache>()
@@ -411,12 +460,20 @@ impl<'a> KvRun<'a> {
         }
     }
 
-    /// Offer the sequence `lane` holds (`tokens` truncated to its offset) to the prefix store.
-    fn store_sequence(&mut self, lane: &mut Lane, tokens: &[i32]) -> Result<()> {
+    /// Offer the sequence `selection` holds (`tokens` truncated to its offset) to the prefix store.
+    fn store_sequence(
+        &mut self,
+        selection: &mut PagedCacheSelection,
+        tokens: &[i32],
+    ) -> Result<()> {
         let Some((store, identity)) = self.store.as_mut() else {
             return Ok(());
         };
-        if let Some(cache) = lane.packed() {
+        if let Some(cache) = selection
+            .cache_mut()
+            .as_any_mut()
+            .downcast_mut::<PagedPackedKvCache>()
+        {
             store.insert(identity, tokens, cache)?;
         }
         Ok(())
@@ -453,13 +510,13 @@ impl<'a> KvRun<'a> {
     /// the prefix store's entries). When some holder of the pool's pages is not in hand (a
     /// caller's pool with sequences outside this run), only the capacity above the highest live
     /// page is returned.
-    fn compact<'l>(&mut self, lanes: impl IntoIterator<Item = &'l mut Lane>) -> Result<()> {
+    fn compact(&mut self, lanes: &mut [&mut CausalLane<'_>]) -> Result<()> {
         let Some(pool) = self.packed_pool.clone() else {
             return Ok(());
         };
         let mut holders = lanes
-            .into_iter()
-            .filter_map(Lane::packed)
+            .iter_mut()
+            .filter_map(|l| l.packed())
             .filter(|cache| Rc::ptr_eq(cache.pool(), &pool))
             .collect::<Vec<_>>();
         if let Some((store, _)) = self.store.as_mut() {
@@ -500,6 +557,355 @@ impl Drop for KvRun<'_> {
         if let Err(error) = self.trim() {
             eprintln!("generate_continuous: trimming the page pool failed: {error}");
         }
+    }
+}
+
+type PreparedLane<'a, C, L> = Result<Option<(Lane<'a, C>, L)>>;
+
+trait ContinuousDriver<'a> {
+    type Cache;
+    type Logits;
+
+    fn cancelled(&self, ri: usize) -> bool;
+
+    fn prepare_lane(
+        &mut self,
+        ri: usize,
+        seq: SeqId,
+        sched: &mut Scheduler,
+    ) -> PreparedLane<'a, Self::Cache, Self::Logits>;
+
+    fn after_prefill(&mut self, _lane: &mut Lane<'a, Self::Cache>) -> Result<()> {
+        Ok(())
+    }
+
+    fn retire_lane(&mut self, _lane: Lane<'a, Self::Cache>) -> Result<()> {
+        Ok(())
+    }
+
+    fn on_cancel_drain(&mut self, _lane: Lane<'a, Self::Cache>) -> Result<()> {
+        Ok(())
+    }
+
+    fn compact(&mut self, _lanes: &mut [&mut Lane<'a, Self::Cache>]) -> Result<()> {
+        Ok(())
+    }
+
+    fn step_logits(&mut self, lanes: &mut [Lane<'a, Self::Cache>]) -> Result<Vec<Self::Logits>>;
+
+    fn sample_logits(
+        &self,
+        logits: Self::Logits,
+        history: &[i32],
+        params: &SamplingParams,
+        rng: &mut SplitMix64,
+        mask: Option<&[bool]>,
+    ) -> Result<i32>;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_driver_lane<'a, D: ContinuousDriver<'a>>(
+    driver: &mut D,
+    seq_ids: &[SeqId],
+    ri: usize,
+    sched: &mut Scheduler,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Option<Lane<'a, D::Cache>>> {
+    let seq = seq_ids[ri];
+    if !sched.is_active(seq) {
+        on_event(
+            ri,
+            StreamEvent::Done {
+                reason: FinishReason::MaxTokens,
+                generated: 0,
+            },
+        );
+        return Ok(None);
+    }
+    if driver.cancelled(ri) {
+        on_event(
+            ri,
+            StreamEvent::Done {
+                reason: FinishReason::Cancelled,
+                generated: 0,
+            },
+        );
+        return Ok(None);
+    }
+    let Some((mut lane, logits)) = driver.prepare_lane(ri, seq, sched)? else {
+        return Ok(None);
+    };
+    let tok = {
+        let mask = lane.constraint.as_mut().map(|c| c.allowed());
+        driver.sample_logits(logits, &lane.history, &lane.params, &mut lane.rng, mask)?
+    };
+    driver.after_prefill(&mut lane)?;
+    core_llm::report_generation_phase_for(
+        lane.req_index,
+        Some(core_llm::GenerationPhase::Generating),
+    );
+    match record_lane_token_with_stop(
+        sched,
+        lane.seq,
+        lane.req_index,
+        tok,
+        &mut lane.history,
+        &mut lane.next_token,
+        lane.constraint.as_deref_mut(),
+        lane.should_stop,
+        on_event,
+    ) {
+        LaneStep::Continue => Ok(Some(lane)),
+        LaneStep::Done => {
+            driver.retire_lane(lane)?;
+            Ok(None)
+        }
+    }
+}
+
+fn run_continuous<'a, D: ContinuousDriver<'a>>(
+    requests: &[BatchRequest],
+    max_batch: usize,
+    cancel: &CancelFlag,
+    driver: &mut D,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<(Scheduler, Vec<SeqId>)> {
+    let mut emit = |index, event| emit_lane_event(index, event, on_event);
+    let on_event: &mut dyn FnMut(usize, StreamEvent) = &mut emit;
+
+    let mut sched = Scheduler::new();
+    let seq_ids: Vec<SeqId> = requests
+        .iter()
+        .map(|r| {
+            sched.admit(SeqSpec::new(
+                r.prompt_ids.clone(),
+                r.max_new_tokens,
+                r.stop_tokens.clone(),
+            ))
+        })
+        .collect();
+
+    let mut lanes: Vec<Lane<'a, D::Cache>> = Vec::new();
+    let mut next_req = 0usize;
+
+    while lanes.len() < max_batch && next_req < requests.len() {
+        if let Some(lane) = admit_driver_lane(driver, &seq_ids, next_req, &mut sched, on_event)? {
+            lanes.push(lane);
+        }
+        next_req += 1;
+    }
+
+    let mut release = BufferRelease::new();
+
+    while !lanes.is_empty() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let lanes_before = lanes.len();
+        let mut kept = Vec::with_capacity(lanes.len());
+        for lane in std::mem::take(&mut lanes) {
+            if driver.cancelled(lane.req_index) {
+                on_event(
+                    lane.req_index,
+                    StreamEvent::Done {
+                        reason: FinishReason::Cancelled,
+                        generated: sched.generated(lane.seq).len(),
+                    },
+                );
+                driver.retire_lane(lane)?;
+            } else {
+                kept.push(lane);
+            }
+        }
+        let cancelled = kept.len() < lanes_before;
+        lanes = kept;
+        if cancelled {
+            let mut refs: Vec<&mut Lane<'a, D::Cache>> = lanes.iter_mut().collect();
+            driver.compact(&mut refs)?;
+        }
+        if lanes.is_empty() {
+            while lanes.len() < max_batch && next_req < requests.len() {
+                if let Some(lane) =
+                    admit_driver_lane(driver, &seq_ids, next_req, &mut sched, on_event)?
+                {
+                    lanes.push(lane);
+                }
+                next_req += 1;
+            }
+            continue;
+        }
+
+        let per_lane = driver.step_logits(&mut lanes)?;
+        let mut slots = std::mem::take(&mut lanes)
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>();
+        for (i, logits) in per_lane.into_iter().enumerate() {
+            let mut lane = slots[i].take().expect("each lane is sampled once");
+            let tok = {
+                let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                driver.sample_logits(logits, &lane.history, &lane.params, &mut lane.rng, mask)?
+            };
+            core_llm::report_generation_phase_for(
+                lane.req_index,
+                Some(core_llm::GenerationPhase::Generating),
+            );
+            match record_lane_token_with_stop(
+                &mut sched,
+                lane.seq,
+                lane.req_index,
+                tok,
+                &mut lane.history,
+                &mut lane.next_token,
+                lane.constraint.as_deref_mut(),
+                lane.should_stop,
+                on_event,
+            ) {
+                LaneStep::Continue => slots[i] = Some(lane),
+                LaneStep::Done => {
+                    driver.retire_lane(lane)?;
+                    let mut remaining = Vec::new();
+                    for s in slots.iter_mut().flatten() {
+                        remaining.push(s);
+                    }
+                    driver.compact(&mut remaining)?;
+                }
+            }
+        }
+        lanes = slots.into_iter().flatten().collect();
+        release.advance(1);
+
+        let mut admitted_retired = false;
+        while lanes.len() < max_batch && next_req < requests.len() {
+            match admit_driver_lane(driver, &seq_ids, next_req, &mut sched, on_event)? {
+                Some(lane) => lanes.push(lane),
+                None => admitted_retired = true,
+            }
+            next_req += 1;
+        }
+        if admitted_retired {
+            let mut refs: Vec<&mut Lane<'a, D::Cache>> = lanes.iter_mut().collect();
+            driver.compact(&mut refs)?;
+        }
+    }
+
+    if cancel.is_cancelled() {
+        for lane in &lanes {
+            on_event(
+                lane.req_index,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: sched.generated(lane.seq).len(),
+                },
+            );
+        }
+        for (ri, &seq) in seq_ids.iter().enumerate().skip(next_req) {
+            let reason = match sched.finish_reason(seq) {
+                Some(CoreFinish::Length) => FinishReason::MaxTokens,
+                _ => FinishReason::Cancelled,
+            };
+            on_event(
+                ri,
+                StreamEvent::Done {
+                    reason,
+                    generated: 0,
+                },
+            );
+        }
+    }
+    for lane in lanes {
+        driver.on_cancel_drain(lane)?;
+    }
+    Ok((sched, seq_ids))
+}
+
+struct CausalDriver<'m, 'r> {
+    model: &'m CausalLm,
+    requests: &'r [BatchRequest],
+    exactness: BatchExactness,
+    run: &'r mut KvRun<'m>,
+}
+
+impl<'a> ContinuousDriver<'a> for CausalDriver<'a, '_> {
+    type Cache = PagedCacheSelection;
+    type Logits = Array;
+
+    fn cancelled(&self, ri: usize) -> bool {
+        self.run.cancelled(ri)
+    }
+
+    fn prepare_lane(
+        &mut self,
+        ri: usize,
+        seq: SeqId,
+        _sched: &mut Scheduler,
+    ) -> PreparedLane<'a, PagedCacheSelection, Array> {
+        let r = &self.requests[ri];
+        let mut selection = self.run.select(self.model, ri, r);
+        let reused = self.run.reuse_prefix(&mut selection, &r.prompt_ids)?;
+        self.run.reused[ri] = reused;
+        self.run.reserve_prefill(&selection, r.prompt_ids.len())?;
+        core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Prefilling));
+        let logits = self.model.decode_logits(
+            &input_ids(&r.prompt_ids[reused..]),
+            selection.cache_mut(),
+            reused as i32,
+        )?;
+        Ok(Some((
+            Lane {
+                seq,
+                req_index: ri,
+                cache: selection,
+                rng: SplitMix64::new(r.seed.unwrap_or_else(default_seed)),
+                params: r.sampling.for_prompt(r.prompt_ids.len()),
+                history: r.prompt_ids.clone(),
+                next_token: 0,
+                position_delta: 0,
+                constraint: None,
+                should_stop: None,
+            },
+            logits,
+        )))
+    }
+
+    fn after_prefill(&mut self, lane: &mut CausalLane<'a>) -> Result<()> {
+        let prompt_len = self.requests[lane.req_index].prompt_ids.len();
+        self.run
+            .store_sequence(&mut lane.cache, &lane.history[..prompt_len])?;
+        Ok(())
+    }
+
+    fn retire_lane(&mut self, mut lane: CausalLane<'a>) -> Result<()> {
+        let mut tokens = lane.history.clone();
+        tokens.truncate(lane.kv_cache().offset().max(0) as usize);
+        self.run.store_sequence(&mut lane.cache, &tokens)?;
+        self.run.reports[lane.req_index] = Some(lane.cache.report()?);
+        drop(lane);
+        self.run.trim()
+    }
+
+    fn on_cancel_drain(&mut self, lane: CausalLane<'a>) -> Result<()> {
+        self.run.reports[lane.req_index] = Some(lane.cache.report()?);
+        Ok(())
+    }
+
+    fn compact(&mut self, lanes: &mut [&mut CausalLane<'a>]) -> Result<()> {
+        self.run.compact(lanes)
+    }
+
+    fn step_logits(&mut self, lanes: &mut [CausalLane<'a>]) -> Result<Vec<Array>> {
+        step_logits_causal(self.model, lanes, self.exactness)
+    }
+
+    fn sample_logits(
+        &self,
+        logits: Array,
+        history: &[i32],
+        params: &SamplingParams,
+        rng: &mut SplitMix64,
+        mask: Option<&[bool]>,
+    ) -> Result<i32> {
+        draw_token(&logits, history, params, rng, mask)
     }
 }
 
@@ -547,23 +953,7 @@ pub fn generate_continuous_kv(
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
 ) -> Result<Vec<ContinuousOutput>> {
-    // Every terminal path (including cancellation outside record_token) retires its observer
-    // before forwarding Done. The batch guard still clears all lanes on an engine error.
-    let mut emit = |index, event| emit_lane_event(index, event, on_event);
-    let on_event: &mut dyn FnMut(usize, StreamEvent) = &mut emit;
-    if requests.is_empty() {
-        return Err(Error::Msg("generate_continuous: no requests".into()));
-    }
-    if config.max_batch == 0 {
-        return Err(Error::Msg(
-            "generate_continuous: max_batch must be > 0".into(),
-        ));
-    }
-    if config.block_size == 0 {
-        return Err(Error::Msg(
-            "generate_continuous: block_size must be > 0".into(),
-        ));
-    }
+    validate_continuous_args(requests, config, cancel)?;
     if kv.page_tokens == 0 || !kv.page_tokens.is_multiple_of(PACKED_METAL_QUANT_GROUP_SIZE) {
         return Err(Error::Msg(format!(
             "generate_continuous: page_tokens must be a positive multiple of \
@@ -578,171 +968,18 @@ pub fn generate_continuous_kv(
                 .into(),
         ));
     }
-    for (i, r) in requests.iter().enumerate() {
-        if r.prompt_ids.is_empty() {
-            return Err(Error::Msg(format!(
-                "generate_continuous: request {i} has an empty prompt"
-            )));
-        }
-    }
-    if cancel.is_cancelled() {
-        return Err(Error::Canceled); // typed pre-inference cancel
-    }
 
     let mut run = KvRun::new(model, config, kv, requests.len());
+    let (sched, seq_ids) = {
+        let mut driver = CausalDriver {
+            model,
+            requests,
+            exactness: config.exactness,
+            run: &mut run,
+        };
+        run_continuous(requests, config.max_batch, cancel, &mut driver, on_event)?
+    };
 
-    // Admit every request to the scheduler up front (stable SeqId == request index); only `max_batch`
-    // are prefilled into a live lane at a time, the rest wait at `next_req`.
-    let mut sched = Scheduler::new();
-    let seq_ids: Vec<SeqId> = requests
-        .iter()
-        .map(|r| {
-            sched.admit(SeqSpec::new(
-                r.prompt_ids.clone(),
-                r.max_new_tokens,
-                r.stop_tokens.clone(),
-            ))
-        })
-        .collect();
-
-    let mut lanes: Vec<Lane> = Vec::new();
-    let mut next_req = 0usize;
-
-    // Fill the initial slots (prefill is per-sequence: each prompt at its own length, no left-pad).
-    while lanes.len() < config.max_batch && next_req < requests.len() {
-        if let Some(lane) = admit_lane(
-            model, &mut run, requests, &seq_ids, next_req, &mut sched, on_event,
-        )? {
-            lanes.push(lane);
-        }
-        next_req += 1;
-    }
-    // The initial lanes' prefills are done, evaluated (`admit_lane` samples each lane's first token
-    // from its prefill logits, which forces the graph), and *dropped* — each lane's logits are a
-    // local of `admit_lane` and die on return, so nothing prefill-sized outlives this point. The
-    // release is still taken on the loop's first `advance`, keeping one rule across every loop.
-    // Later admit-on-retire prefills are covered by the per-step release cadence.
-    let mut release = BufferRelease::new();
-
-    // Decode loop: step every live lane, retire finished ones, refill freed slots from the queue.
-    // Cancel is checked once at the top of each step (before another forward), so a mid-stream cancel
-    // stops promptly without abandoning a forward that has already been computed.
-    while !lanes.is_empty() {
-        if cancel.is_cancelled() {
-            break;
-        }
-        // A request cancelled on its own leaves the batch before the next step.
-        let lanes_before = lanes.len();
-        let mut kept = Vec::with_capacity(lanes.len());
-        for lane in std::mem::take(&mut lanes) {
-            if run.cancelled(lane.req_index) {
-                on_event(
-                    lane.req_index,
-                    StreamEvent::Done {
-                        reason: FinishReason::Cancelled,
-                        generated: sched.generated(lane.seq).len(),
-                    },
-                );
-                retire_lane(&mut run, lane)?;
-            } else {
-                kept.push(lane);
-            }
-        }
-        let cancelled = kept.len() < lanes_before;
-        lanes = kept;
-        if cancelled {
-            run.compact(lanes.iter_mut())?;
-        }
-        if lanes.is_empty() {
-            // Refill below; nothing to step this iteration.
-            while lanes.len() < config.max_batch && next_req < requests.len() {
-                if let Some(lane) = admit_lane(
-                    model, &mut run, requests, &seq_ids, next_req, &mut sched, on_event,
-                )? {
-                    lanes.push(lane);
-                }
-                next_req += 1;
-            }
-            continue;
-        }
-
-        let per_lane = step_logits(model, &mut lanes, config.exactness)?;
-
-        // Slots, so a retirement can compact the pool across every lane still in the batch (the
-        // ones already stepped and the ones still to sample) before the next lane's event.
-        let mut slots = std::mem::take(&mut lanes)
-            .into_iter()
-            .map(Some)
-            .collect::<Vec<_>>();
-        for (i, logits) in per_lane.into_iter().enumerate() {
-            let mut lane = slots[i].take().expect("each lane is sampled once");
-            let tok = draw_token(&logits, &lane.history, &lane.params, &mut lane.rng, None)?;
-            match record_token(&mut sched, &mut lane, tok, on_event) {
-                LaneStep::Continue => slots[i] = Some(lane),
-                LaneStep::Done => {
-                    retire_lane(&mut run, lane)?;
-                    run.compact(slots.iter_mut().flatten())?;
-                }
-            }
-        }
-        lanes = slots.into_iter().flatten().collect();
-        // After sampling: the step's graphs have been evaluated, so their transients are freeable.
-        release.advance(1);
-
-        // Admit-on-retire: refill every freed slot from the waiting requests.
-        let mut admitted_retired = false;
-        while lanes.len() < config.max_batch && next_req < requests.len() {
-            match admit_lane(
-                model, &mut run, requests, &seq_ids, next_req, &mut sched, on_event,
-            )? {
-                Some(lane) => lanes.push(lane),
-                None => admitted_retired = true,
-            }
-            next_req += 1;
-        }
-        if admitted_retired {
-            run.compact(lanes.iter_mut())?;
-        }
-    }
-
-    // A cancel breaks the loop with live lanes still decoding and requests still waiting in the
-    // queue; neither has emitted a `Done` yet (a request that retired normally emitted its `Done` as
-    // it finished). Emit exactly one `Done` for each so every request signals completion. The final
-    // tokens / reason are already recorded in `sched`; these two ranges are disjoint from the
-    // already-retired requests and from each other (lane indices are `< next_req`, the queue is
-    // `next_req..`), so no request is signalled twice.
-    if cancel.is_cancelled() {
-        for lane in &lanes {
-            on_event(
-                lane.req_index,
-                StreamEvent::Done {
-                    reason: FinishReason::Cancelled,
-                    generated: sched.generated(lane.seq).len(),
-                },
-            );
-        }
-        for (ri, &seq) in seq_ids.iter().enumerate().skip(next_req) {
-            // Never admitted, so never generated: Cancelled — unless it was a zero-budget request the
-            // scheduler retired at admission, whose own `MaxTokens` (empty output) we keep.
-            let reason = match sched.finish_reason(seq) {
-                Some(CoreFinish::Length) => FinishReason::MaxTokens,
-                _ => FinishReason::Cancelled,
-            };
-            on_event(
-                ri,
-                StreamEvent::Done {
-                    reason,
-                    generated: 0,
-                },
-            );
-        }
-    }
-    // Cancelled lanes report what they ran; their pages go back as they drop.
-    for lane in lanes {
-        run.reports[lane.req_index] = Some(lane.selection.report()?);
-    }
-
-    // Assemble per-request outputs in request order from the scheduler's record.
     let prefix_refused = run.prefix_refused();
     seq_ids
         .iter()
@@ -753,15 +990,7 @@ pub fn generate_continuous_kv(
                 None => run.planned_report(model, ri, &requests[ri])?,
             };
             Ok(ContinuousOutput {
-                output: GenerationOutput {
-                    tokens: sched.generated(seq).to_vec(),
-                    finish_reason: match sched.finish_reason(seq) {
-                        Some(CoreFinish::Stop) => FinishReason::StopToken,
-                        Some(CoreFinish::Length) => FinishReason::MaxTokens,
-                        // `None` ⇒ still active when a cancel broke the loop (or never admitted).
-                        _ => FinishReason::Cancelled,
-                    },
-                },
+                output: generation_output(&sched, seq),
                 kv_cache,
                 reused_prefix_tokens: run.reused[ri],
                 prefix_refused: prefix_refused.clone(),
@@ -770,86 +999,240 @@ pub fn generate_continuous_kv(
         .collect()
 }
 
-/// Prefill request `ri` into a fresh lane and sample its first token. Returns `None` if the request
-/// retired immediately (zero budget, or a stop/length on the first token), in which case the
-/// scheduler already holds its final state.
-#[allow(clippy::too_many_arguments)]
-fn admit_lane(
-    model: &CausalLm,
-    run: &mut KvRun<'_>,
+/// Generate for many requests on the hybrid [`Qwen35Model`] decoder with **iteration-level
+/// continuous batching** (`B >= 1`): interleaved Gated DeltaNet recurrent states and full-attention
+/// KV caches per sequence, batched projections/convs/recurrence/MLPs in [`BatchExactness::Throughput`]
+/// mode or per-sequence forwards in [`BatchExactness::Exact`] mode.
+pub fn generate_continuous_qwen35(
+    model: &Qwen35Model,
     requests: &[BatchRequest],
-    seq_ids: &[SeqId],
-    ri: usize,
-    sched: &mut Scheduler,
+    config: &ContinuousConfig,
+    cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
-) -> Result<Option<Lane>> {
-    let r = &requests[ri];
-    let seq = seq_ids[ri];
-    if !sched.is_active(seq) {
-        // The scheduler retires a zero-budget request (`max_new_tokens == 0`) at admission, so it is
-        // already inactive here: emit its terminal event and skip the prefill entirely.
-        on_event(
-            ri,
-            StreamEvent::Done {
-                reason: FinishReason::MaxTokens,
-                generated: 0,
-            },
-        );
-        return Ok(None);
-    }
-    if run.cancelled(ri) {
-        // Cancelled while it waited: never prefilled, never generated.
-        on_event(
-            ri,
-            StreamEvent::Done {
-                reason: FinishReason::Cancelled,
-                generated: 0,
-            },
-        );
-        return Ok(None);
-    }
-
-    let mut selection = run.select(model, ri, r);
-    let reused = run.reuse_prefix(&mut selection, &r.prompt_ids)?;
-    run.reused[ri] = reused;
-    run.reserve_prefill(&selection, r.prompt_ids.len())?;
-    core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Prefilling));
-    // batch-1 prefill of the positions no stored prefix covers
-    let logits = model.decode_logits(
-        &input_ids(&r.prompt_ids[reused..]),
-        selection.cache_mut(),
-        reused as i32,
-    )?;
-    let mut lane = Lane {
-        seq,
-        req_index: ri,
-        selection,
-        rng: SplitMix64::new(r.seed.unwrap_or_else(default_seed)),
-        params: r.sampling.for_prompt(r.prompt_ids.len()),
-        history: r.prompt_ids.clone(),
-        next_token: 0,
-    };
-    let tok = draw_token(&logits, &lane.history, &lane.params, &mut lane.rng, None)?;
-    // Later requests sharing this prompt's prefix start on its pages while it decodes.
-    run.store_sequence(&mut lane, &r.prompt_ids)?;
-    Ok(match record_token(sched, &mut lane, tok, on_event) {
-        LaneStep::Continue => Some(lane),
-        LaneStep::Done => {
-            retire_lane(run, lane)?;
-            None
-        }
-    })
+) -> Result<Vec<GenerationOutput>> {
+    let slots = requests
+        .iter()
+        .map(|r| {
+            let prompt_ids = r.prompt_ids.clone();
+            let prompt_len = prompt_ids.len();
+            HybridContinuousSlot {
+                request: r.clone(),
+                prompt_len,
+                cancel: CancelFlag::new(),
+                constraint: None,
+                should_stop: None,
+                prefill: Box::new(move |m| {
+                    let mut cache = m.new_cache();
+                    let logits = m
+                        .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                        .map_err(HybridPrefillError::Backend)?;
+                    Ok(PrefilledHybridSlot {
+                        cache,
+                        logits,
+                        history: prompt_ids,
+                        position_delta: 0,
+                    })
+                }),
+            }
+        })
+        .collect();
+    generate_continuous_qwen35_slots(model, slots, config, cancel, on_event)?
+        .into_iter()
+        .map(|slot_res| match slot_res {
+            Ok(o) => Ok(o.output),
+            Err(HybridPrefillError::Backend(err)) => Err(err),
+            Err(HybridPrefillError::Core(err)) => Err(Error::Msg(err.to_string())),
+        })
+        .collect()
 }
 
-/// A finished lane: offer its sequence to the prefix store, record its report, release its pages.
-fn retire_lane(run: &mut KvRun<'_>, mut lane: Lane) -> Result<()> {
-    // The cache holds the prompt and every fed token: the history up to its offset.
-    let mut tokens = lane.history.clone();
-    tokens.truncate(lane.cache().offset().max(0) as usize);
-    run.store_sequence(&mut lane, &tokens)?;
-    run.reports[lane.req_index] = Some(lane.selection.report()?);
-    drop(lane);
-    run.trim()
+/// Provider continuous entry point for hybrid [`Qwen35Model`] supporting lazy per-slot multimodal
+/// prefill, independent per-slot constraints, stop-string predicates, and per-slot cancellation.
+/// Per-slot deferred prefill failures are isolated in the returned `Vec` so already-completed and
+/// healthy active slots finish cleanly.
+pub(crate) fn generate_continuous_qwen35_slots<'a>(
+    model: &Qwen35Model,
+    slots: Vec<HybridContinuousSlot<'a>>,
+    config: &ContinuousConfig,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<std::result::Result<HybridContinuousOutput, HybridPrefillError>>> {
+    if !model.is_continuous_capable() {
+        return Err(Error::Unsupported(
+            "generate_continuous_qwen35 requires a continuous-capable Qwen35Model".into(),
+        ));
+    }
+    let requests: Vec<BatchRequest> = slots.iter().map(|s| s.request.clone()).collect();
+    validate_continuous_args(&requests, config, cancel)?;
+
+    let prompt_lens = slots.iter().map(|s| s.prompt_len).collect();
+    let cancels = slots.iter().map(|s| s.cancel.clone()).collect();
+    let n = slots.len();
+    let mut driver = Qwen35Driver {
+        model,
+        slots: slots.into_iter().map(Some).collect(),
+        cancels,
+        resolved_seeds: vec![None; n],
+        prompt_lens,
+        prefill_forwards: vec![0; n],
+        decode_steps: vec![0; n],
+        slot_errors: (0..n).map(|_| None).collect(),
+        exactness: config.exactness,
+    };
+    let (sched, seq_ids) =
+        run_continuous(&requests, config.max_batch, cancel, &mut driver, on_event)?;
+
+    Ok(seq_ids
+        .iter()
+        .enumerate()
+        .map(|(ri, &seq)| {
+            if let Some(err) = driver.slot_errors[ri].take() {
+                return Err(err);
+            }
+            Ok(HybridContinuousOutput {
+                output: generation_output(&sched, seq),
+                resolved_seed: driver.resolved_seeds[ri].or_else(|| {
+                    (sched.finish_reason(seq) == Some(CoreFinish::Length))
+                        .then(|| requests[ri].seed.unwrap_or_else(default_seed))
+                }),
+                prompt_len: driver.prompt_lens[ri],
+                target_forwards: driver.prefill_forwards[ri] + driver.decode_steps[ri],
+                prefill_forwards: driver.prefill_forwards[ri],
+                decode_steps: driver.decode_steps[ri],
+            })
+        })
+        .collect())
+}
+
+struct Qwen35Driver<'m, 'a> {
+    model: &'m Qwen35Model,
+    slots: Vec<Option<HybridContinuousSlot<'a>>>,
+    cancels: Vec<CancelFlag>,
+    resolved_seeds: Vec<Option<u64>>,
+    prompt_lens: Vec<usize>,
+    prefill_forwards: Vec<u64>,
+    decode_steps: Vec<u64>,
+    slot_errors: Vec<Option<HybridPrefillError>>,
+    exactness: BatchExactness,
+}
+
+impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
+    type Cache = Qwen35Cache;
+    type Logits = Array;
+
+    fn cancelled(&self, ri: usize) -> bool {
+        self.cancels.get(ri).is_some_and(CancelFlag::is_cancelled)
+    }
+
+    fn prepare_lane(
+        &mut self,
+        ri: usize,
+        seq: SeqId,
+        _sched: &mut Scheduler,
+    ) -> PreparedLane<'a, Qwen35Cache, Array> {
+        let slot = self.slots[ri].take().expect("slot admitted once");
+        core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Prefilling));
+        let prefilled = match (slot.prefill)(self.model) {
+            Ok(prefilled) => prefilled,
+            Err(err) => {
+                core_llm::report_generation_phase_for(ri, None);
+                self.slot_errors[ri] = Some(err);
+                return Ok(None);
+            }
+        };
+        // Materialize prefill logits + DeltaNet live slices now so large prefill conv traces are
+        // released before another slot prefills.
+        {
+            let mut to_eval = vec![&prefilled.logits];
+            prefilled.cache.push_live_delta_arrays(&mut to_eval);
+            if let Err(err) = MlxExecPolicy::new().materialize_all(to_eval) {
+                core_llm::report_generation_phase_for(ri, None);
+                self.slot_errors[ri] = Some(HybridPrefillError::Backend(err.into()));
+                return Ok(None);
+            }
+        }
+        let seed = slot.request.seed.unwrap_or_else(default_seed);
+        let prompt_len = prefilled.history.len();
+        self.resolved_seeds[ri] = Some(seed);
+        self.prompt_lens[ri] = prompt_len;
+        self.prefill_forwards[ri] = 1;
+        Ok(Some((
+            Lane {
+                seq,
+                req_index: ri,
+                cache: prefilled.cache,
+                rng: SplitMix64::new(seed),
+                params: slot.request.sampling.for_prompt(prompt_len),
+                history: prefilled.history,
+                next_token: 0,
+                position_delta: prefilled.position_delta,
+                constraint: slot.constraint,
+                should_stop: slot.should_stop,
+            },
+            prefilled.logits,
+        )))
+    }
+
+    fn step_logits(&mut self, lanes: &mut [Lane<'a, Qwen35Cache>]) -> Result<Vec<Array>> {
+        for lane in lanes.iter() {
+            self.decode_steps[lane.req_index] += 1;
+        }
+        step_logits_qwen35(self.model, lanes, self.exactness)
+    }
+
+    fn sample_logits(
+        &self,
+        logits: Array,
+        history: &[i32],
+        params: &SamplingParams,
+        rng: &mut SplitMix64,
+        mask: Option<&[bool]>,
+    ) -> Result<i32> {
+        draw_token(&logits, history, params, rng, mask)
+    }
+}
+
+fn validate_continuous_args(
+    requests: &[BatchRequest],
+    config: &ContinuousConfig,
+    cancel: &CancelFlag,
+) -> Result<()> {
+    if requests.is_empty() {
+        return Err(Error::Msg("generate_continuous: no requests".into()));
+    }
+    if config.max_batch == 0 {
+        return Err(Error::Msg(
+            "generate_continuous: max_batch must be > 0".into(),
+        ));
+    }
+    if config.block_size == 0 {
+        return Err(Error::Msg(
+            "generate_continuous: block_size must be > 0".into(),
+        ));
+    }
+    for (i, r) in requests.iter().enumerate() {
+        if r.prompt_ids.is_empty() {
+            return Err(Error::Msg(format!(
+                "generate_continuous: request {i} has an empty prompt"
+            )));
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled); // typed pre-inference cancel
+    }
+    Ok(())
+}
+
+fn generation_output(sched: &Scheduler, seq: SeqId) -> GenerationOutput {
+    GenerationOutput {
+        tokens: sched.generated(seq).to_vec(),
+        finish_reason: match sched.finish_reason(seq) {
+            Some(CoreFinish::Stop) => FinishReason::StopToken,
+            Some(CoreFinish::Length) => FinishReason::MaxTokens,
+            // `None` ⇒ still active when a cancel broke the loop (or never admitted).
+            _ => FinishReason::Cancelled,
+        },
+    }
 }
 
 /// The shared terminal boundary for active, queued, and cancelled lanes. Clear before the
@@ -861,22 +1244,20 @@ fn emit_lane_event(index: usize, event: StreamEvent, on_event: &mut dyn FnMut(us
     on_event(index, event);
 }
 
-/// One decode step's logits, one `[1, vocab]` per live lane (in lane order). `Exact` builds each
-/// sequence's own batch-1 forward and evaluates them together (a single device round-trip for the
-/// step); `Throughput` runs one batched forward with per-sequence attention and splits the rows.
-fn step_logits(
+/// One decode step's logits, one `[1, vocab]` per live causal lane (in lane order).
+fn step_logits_causal(
     model: &CausalLm,
-    lanes: &mut [Lane],
+    lanes: &mut [CausalLane<'_>],
     exactness: BatchExactness,
 ) -> Result<Vec<Array>> {
     match exactness {
         BatchExactness::Exact => {
             let mut logits = Vec::with_capacity(lanes.len());
             for lane in lanes.iter_mut() {
-                let off = lane.cache().offset();
+                let off = lane.kv_cache().offset();
                 logits.push(model.decode_logits(
                     &input_ids(&[lane.next_token]),
-                    lane.cache(),
+                    lane.kv_cache(),
                     off,
                 )?);
             }
@@ -887,9 +1268,12 @@ fn step_logits(
             let b = lanes.len();
             let feed: Vec<i32> = lanes.iter().map(|l| l.next_token).collect();
             let ids = Array::from_slice(&feed, &[b as i32, 1]);
-            let positions: Vec<i32> = lanes.iter_mut().map(|lane| lane.cache().offset()).collect();
+            let positions: Vec<i32> = lanes
+                .iter_mut()
+                .map(|lane| lane.kv_cache().offset())
+                .collect();
             let mut caches: Vec<&mut dyn KvCache> =
-                lanes.iter_mut().map(|lane| lane.cache()).collect();
+                lanes.iter_mut().map(|lane| lane.kv_cache()).collect();
             let logits = model.decode_logits_per_seq_dyn(&ids, &mut caches, &positions)?; // [b, vocab]
             (0..b as i32)
                 .map(|i| {
@@ -901,28 +1285,57 @@ fn step_logits(
     }
 }
 
-/// Record `tok` for `lane` through the scheduler and emit its stream events, identically to the
-/// single-sequence loop: a stop token retires the lane (excluded, no `Token` event); otherwise the
-/// token is emitted + kept, and a filled budget retires the lane after including it.
-fn record_token(
-    sched: &mut Scheduler,
-    lane: &mut Lane,
-    tok: i32,
-    on_event: &mut dyn FnMut(usize, StreamEvent),
-) -> LaneStep {
-    core_llm::report_generation_phase_for(
-        lane.req_index,
-        Some(core_llm::GenerationPhase::Generating),
-    );
-    record_lane_token(
-        sched,
-        lane.seq,
-        lane.req_index,
-        tok,
-        &mut lane.history,
-        &mut lane.next_token,
-        on_event,
-    )
+/// One decode step's logits for hybrid [`Qwen35Model`] lanes, evaluating both logits and updated
+/// live DeltaNet slices in one device barrier.
+fn step_logits_qwen35(
+    model: &Qwen35Model,
+    lanes: &mut [Lane<'_, Qwen35Cache>],
+    exactness: BatchExactness,
+) -> Result<Vec<Array>> {
+    match exactness {
+        BatchExactness::Exact => {
+            let mut logits = Vec::with_capacity(lanes.len());
+            for lane in lanes.iter_mut() {
+                let pos = lane.cache.offset() + lane.position_delta;
+                logits.push(model.decode_logits(
+                    &input_ids(&[lane.next_token]),
+                    &mut lane.cache,
+                    pos,
+                )?);
+            }
+            let mut to_eval: Vec<&Array> = logits.iter().collect();
+            for lane in lanes.iter() {
+                lane.cache.push_live_delta_arrays(&mut to_eval);
+            }
+            MlxExecPolicy::new().materialize_all(to_eval)?;
+            Ok(logits)
+        }
+        BatchExactness::Throughput => {
+            let b = lanes.len();
+            let feed: Vec<i32> = lanes.iter().map(|l| l.next_token).collect();
+            let ids = Array::from_slice(&feed, &[b as i32, 1]);
+            let positions: Vec<i32> = lanes
+                .iter()
+                .map(|lane| lane.cache.offset() + lane.position_delta)
+                .collect();
+            let mut caches: Vec<&mut Qwen35Cache> =
+                lanes.iter_mut().map(|lane| &mut lane.cache).collect();
+            let batched = model.decode_logits_per_seq(&ids, &mut caches, &positions)?; // [b, vocab]
+            {
+                let mut to_eval = vec![&batched];
+                for c in caches.iter() {
+                    c.push_live_delta_arrays(&mut to_eval);
+                }
+                MlxExecPolicy::new().materialize_all(to_eval)?;
+            }
+            (0..b as i32)
+                .map(|i| {
+                    let idx = Array::from_slice(&[i], &[1]);
+                    Ok(batched.take_axis(&idx, 0)?) // [1, vocab]
+                })
+                .collect()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1005,6 +1418,320 @@ mod progress_tests {
             );
             assert_eq!(phases.lock().unwrap()[1].last(), Some(&None));
         }
+    }
+}
+
+#[cfg(test)]
+mod hybrid_batch_cpu_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct FakeCache {
+        slot: usize,
+        offset: i32,
+        delta: i32,
+    }
+
+    struct FakeConstraint {
+        allowed: Vec<bool>,
+        accepted: Vec<i32>,
+    }
+
+    impl ConstraintMask for FakeConstraint {
+        fn allowed(&mut self) -> &[bool] {
+            &self.allowed
+        }
+
+        fn accept(&mut self, token: i32) {
+            self.accepted.push(token);
+        }
+    }
+
+    struct MockSlot<'a> {
+        req: BatchRequest,
+        delta: i32,
+        constraint: Option<&'a mut dyn ConstraintMask>,
+        should_stop: Option<&'a dyn Fn() -> bool>,
+    }
+
+    struct MockDriver<'a> {
+        slots: Vec<Option<MockSlot<'a>>>,
+        cancels: Vec<CancelFlag>,
+        step_log: Vec<Vec<(usize, i32)>>,
+        next_emit_by_slot: Vec<Vec<i32>>,
+        vocab: usize,
+    }
+
+    impl<'a> ContinuousDriver<'a> for MockDriver<'a> {
+        type Cache = FakeCache;
+        type Logits = Vec<f32>;
+
+        fn cancelled(&self, ri: usize) -> bool {
+            self.cancels.get(ri).is_some_and(CancelFlag::is_cancelled)
+        }
+
+        fn prepare_lane(
+            &mut self,
+            ri: usize,
+            seq: SeqId,
+            _sched: &mut Scheduler,
+        ) -> PreparedLane<'a, FakeCache, Vec<f32>> {
+            let slot = self.slots[ri].take().unwrap();
+            let mut logits = vec![-100.0f32; self.vocab];
+            let first = self.next_emit_by_slot[ri].remove(0) as usize;
+            logits[first] = 10.0;
+            Ok(Some((
+                Lane {
+                    seq,
+                    req_index: ri,
+                    cache: FakeCache {
+                        slot: ri,
+                        offset: slot.req.prompt_ids.len() as i32,
+                        delta: slot.delta,
+                    },
+                    rng: SplitMix64::new(slot.req.seed.unwrap_or(0)),
+                    params: slot.req.sampling.for_prompt(slot.req.prompt_ids.len()),
+                    history: slot.req.prompt_ids.clone(),
+                    next_token: 0,
+                    position_delta: slot.delta,
+                    constraint: slot.constraint,
+                    should_stop: slot.should_stop,
+                },
+                logits,
+            )))
+        }
+
+        fn step_logits(&mut self, lanes: &mut [Lane<'a, FakeCache>]) -> Result<Vec<Vec<f32>>> {
+            let mut step_entries = Vec::with_capacity(lanes.len());
+            let mut out = Vec::with_capacity(lanes.len());
+            for lane in lanes.iter_mut() {
+                lane.cache.offset += 1;
+                step_entries.push((lane.cache.slot, lane.cache.offset + lane.cache.delta));
+                let mut logits = vec![-100.0f32; self.vocab];
+                let tok = self.next_emit_by_slot[lane.cache.slot].remove(0) as usize;
+                logits[tok] = 10.0;
+                out.push(logits);
+            }
+            self.step_log.push(step_entries);
+            Ok(out)
+        }
+
+        fn sample_logits(
+            &self,
+            logits: Vec<f32>,
+            _history: &[i32],
+            _params: &SamplingParams,
+            _rng: &mut SplitMix64,
+            mask: Option<&[bool]>,
+        ) -> Result<i32> {
+            let best = logits
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| mask.is_none_or(|m| m.get(idx).copied().unwrap_or(false)))
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i as i32)
+                .unwrap_or(0);
+            Ok(best)
+        }
+    }
+
+    fn req(prompt: Vec<i32>, max_new_tokens: usize, stop_tokens: Vec<i32>) -> BatchRequest {
+        BatchRequest {
+            prompt_ids: prompt,
+            sampling: SamplingParams::default(),
+            seed: Some(1),
+            max_new_tokens,
+            stop_tokens,
+        }
+    }
+
+    #[test]
+    fn continuous_driver_handles_staggered_eviction_refill_constraints_stops_and_cancel() {
+        let mut mask0 = FakeConstraint {
+            allowed: vec![false, true, true, true, true, true, true, true],
+            accepted: Vec::new(),
+        };
+        let stop_cell = Cell::new(false);
+        let cancel2 = CancelFlag::new();
+        cancel2.cancel();
+        let cancel_mid = CancelFlag::new();
+
+        let requests = vec![
+            req(vec![10, 11], 2, vec![7]), // slot 0: constrained, finishes on len 2 ([1, 2])
+            req(vec![20, 21, 22, 23], 5, vec![7]), // slot 1: stops early via should_stop on step 1
+            req(vec![30], 3, vec![7]),     // slot 2: pre-cancelled before admission
+            req(vec![40, 41], 0, vec![7]), // slot 3: zero-budget
+            req(vec![50, 51, 52], 3, vec![7]), // slot 4: refills freed slot, finishes on EOS 7 after [4, 5]
+            req(vec![60, 61], 5, vec![7]), // slot 5: cancelled mid-stream after emitting 1 token
+        ];
+
+        let stop_fn = || stop_cell.get();
+        let mut driver = MockDriver {
+            cancels: vec![
+                CancelFlag::new(),
+                CancelFlag::new(),
+                cancel2,
+                CancelFlag::new(),
+                CancelFlag::new(),
+                cancel_mid.clone(),
+            ],
+            slots: vec![
+                Some(MockSlot {
+                    req: requests[0].clone(),
+                    delta: 0,
+                    constraint: Some(&mut mask0),
+                    should_stop: None,
+                }),
+                Some(MockSlot {
+                    req: requests[1].clone(),
+                    delta: -2,
+                    constraint: None,
+                    should_stop: Some(&stop_fn),
+                }),
+                Some(MockSlot {
+                    req: requests[2].clone(),
+                    delta: 0,
+                    constraint: None,
+                    should_stop: None,
+                }),
+                Some(MockSlot {
+                    req: requests[3].clone(),
+                    delta: 0,
+                    constraint: None,
+                    should_stop: None,
+                }),
+                Some(MockSlot {
+                    req: requests[4].clone(),
+                    delta: 0,
+                    constraint: None,
+                    should_stop: None,
+                }),
+                Some(MockSlot {
+                    req: requests[5].clone(),
+                    delta: 0,
+                    constraint: None,
+                    should_stop: None,
+                }),
+            ],
+            step_log: Vec::new(),
+            next_emit_by_slot: vec![
+                vec![1, 2],
+                vec![3, 4, 5],
+                vec![6, 6],
+                vec![],
+                vec![4, 5, 7],
+                vec![6, 6, 6],
+            ],
+            vocab: 8,
+        };
+
+        let mut done_events: Vec<(usize, FinishReason, usize)> = Vec::new();
+        let mut step_hits = 0usize;
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &CancelFlag::new(),
+            &mut driver,
+            &mut |ri, ev| match ev {
+                StreamEvent::Token { id, .. } => {
+                    if ri == 1 && id == 4 {
+                        stop_cell.set(true);
+                    }
+                    if ri == 5 && id == 6 {
+                        cancel_mid.cancel();
+                    }
+                    step_hits += 1;
+                }
+                StreamEvent::Done { reason, generated } => {
+                    done_events.push((ri, reason, generated));
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sched.generated(seq_ids[0]), &[1, 2]);
+        assert_eq!(sched.finish_reason(seq_ids[0]), Some(CoreFinish::Length));
+
+        assert_eq!(sched.generated(seq_ids[1]), &[3, 4]);
+        assert_eq!(sched.finish_reason(seq_ids[1]), Some(CoreFinish::Stop));
+
+        assert!(sched.generated(seq_ids[2]).is_empty());
+        assert_eq!(sched.finish_reason(seq_ids[2]), None);
+
+        assert!(sched.generated(seq_ids[3]).is_empty());
+        assert_eq!(sched.finish_reason(seq_ids[3]), Some(CoreFinish::Length));
+
+        assert_eq!(sched.generated(seq_ids[4]), &[4, 5]);
+        assert_eq!(sched.finish_reason(seq_ids[4]), Some(CoreFinish::Stop));
+
+        assert_eq!(sched.generated(seq_ids[5]), &[6]);
+        assert_eq!(sched.finish_reason(seq_ids[5]), None);
+        assert!(step_hits > 0);
+
+        assert!(driver
+            .step_log
+            .iter()
+            .flatten()
+            .any(|&(slot, pos)| slot == 1 && pos == 3));
+        assert_eq!(done_events.len(), 6);
+        assert!(done_events.contains(&(1, FinishReason::Stopped, 2)));
+        assert!(done_events.contains(&(2, FinishReason::Cancelled, 0)));
+        assert!(done_events.contains(&(3, FinishReason::MaxTokens, 0)));
+        assert!(done_events.contains(&(4, FinishReason::StopToken, 2)));
+        assert!(done_events.contains(&(5, FinishReason::Cancelled, 1)));
+        drop(driver);
+        assert_eq!(mask0.accepted, vec![1, 2]);
+    }
+
+    #[test]
+    fn continuous_driver_cancels_active_and_queued_lanes_on_global_cancel() {
+        let requests = vec![
+            req(vec![10, 11], 5, vec![7]),
+            req(vec![20, 21], 5, vec![7]),
+            req(vec![30, 31], 5, vec![7]),
+        ];
+        let global_cancel = CancelFlag::new();
+        let mut driver = MockDriver {
+            cancels: vec![CancelFlag::new(); 3],
+            slots: requests
+                .iter()
+                .map(|r| {
+                    Some(MockSlot {
+                        req: r.clone(),
+                        delta: 0,
+                        constraint: None,
+                        should_stop: None,
+                    })
+                })
+                .collect(),
+            step_log: Vec::new(),
+            next_emit_by_slot: vec![vec![1, 2, 3], vec![4, 5, 6], vec![1, 2]],
+            vocab: 8,
+        };
+        let mut done_events = Vec::new();
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &global_cancel,
+            &mut driver,
+            &mut |ri, ev| match ev {
+                StreamEvent::Token { step, .. } if step == 1 && ri == 0 => {
+                    global_cancel.cancel();
+                }
+                StreamEvent::Done { reason, generated } => {
+                    done_events.push((ri, reason, generated));
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+        assert_eq!(sched.generated(seq_ids[0]), &[1, 2]);
+        assert_eq!(sched.generated(seq_ids[1]), &[4, 5]);
+        assert!(sched.generated(seq_ids[2]).is_empty());
+        assert_eq!(done_events.len(), 3);
+        assert!(done_events.contains(&(0, FinishReason::Cancelled, 2)));
+        assert!(done_events.contains(&(1, FinishReason::Cancelled, 2)));
+        assert!(done_events.contains(&(2, FinishReason::Cancelled, 0)));
     }
 }
 

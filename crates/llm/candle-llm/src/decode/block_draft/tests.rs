@@ -237,10 +237,20 @@ fn greedy_block_draft_is_the_plain_loop() {
                         "{label}: one committed token per pass plus the accepted drafts"
                     );
                     assert!(proposer.draft_forwards > 0, "{label}");
-                    assert!(proposer
-                        .candidates()
-                        .iter()
-                        .all(|row| row.len() == 4 && row.windows(2).all(|w| w[0] < w[1])));
+                    if name != "greedy" {
+                        assert!(
+                            !proposer.candidates().is_empty()
+                                && proposer.candidates().iter().all(
+                                    |row| row.len() == 4 && row.windows(2).all(|w| w[0] < w[1])
+                                ),
+                            "{label}"
+                        );
+                    } else {
+                        assert!(
+                            proposer.candidates().is_empty(),
+                            "{label}: greedy stays on device without host candidate copy"
+                        );
+                    }
                     if device.is_cuda() && name == "greedy" {
                         assert!(
                             r.cuda_graphs.replayed > 0,
@@ -301,10 +311,12 @@ fn a_greedy_block_draft_drafts_the_same_with_cuda_graphs_on_and_off() {
         let run = |graphs: bool| {
             let _scope = crate::decode::cuda_graphs_scope(Some(graphs));
             let mut proposer = BlockDraftProposer::new(&draft, &model);
-            run_block(&target, &mut proposer, &prompt, &cfg, 5, None).0
+            let out = run_block(&target, &mut proposer, &prompt, &cfg, 5, None).0;
+            let stats = draft.draft_graph_stats(proposer.context().unwrap());
+            (out, stats)
         };
-        let on = run(true);
-        let off = run(false);
+        let (on, on_draft_graphs) = run(true);
+        let (off, off_draft_graphs) = run(false);
         let label = format!("{format:?}");
         assert_eq!(on.output.tokens, off.output.tokens, "{label}: the tokens");
         let counts = |r: &SpeculativeRun| {
@@ -321,11 +333,18 @@ fn a_greedy_block_draft_drafts_the_same_with_cuda_graphs_on_and_off() {
         );
         assert!(on.record.proposed_tokens > 0, "{label}: the draft proposes");
         assert_eq!(off.record.cuda_graphs.replayed, 0, "{label}: graphs off");
+        assert_eq!(off_draft_graphs.1, 0, "{label}: draft graphs off");
         assert!(
             on.record.cuda_graphs.replayed > 0,
             "{label}: the verify steps replay ({:?})",
             on.record.cuda_graphs
         );
+        if format == BlockDraftFormat::DFlash2 {
+            assert!(
+                on_draft_graphs.0 > 0 && on_draft_graphs.1 > 0 && on_draft_graphs.2.is_none(),
+                "{label}: DFlash2 draft block/append steps capture and replay ({on_draft_graphs:?})"
+            );
+        }
     }
 
     #[cfg(feature = "model-inference-proof")]

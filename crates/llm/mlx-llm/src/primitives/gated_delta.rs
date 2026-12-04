@@ -48,6 +48,552 @@ pub fn compute_g(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     Ok(g.as_dtype(a.dtype())?)
 }
 
+fn is_supported_float(dtype: Dtype) -> bool {
+    matches!(dtype, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16)
+}
+
+const GDN_PREP_HEADER: &str = r#"#pragma clang fp contract(off)
+
+inline float sceneworks_log1p(float x) {
+    const float u = 1.0f + x;
+    if (u == 1.0f) {
+        return x;
+    }
+    return metal::precise::log(u) * metal::precise::divide(x, u - 1.0f);
+}
+"#;
+
+const GDN_QKV_PREP_SOURCE: &str = r#"
+    const uint row_idx = thread_position_in_grid.y;
+    if (int(row_idx) >= total_rows) return;
+    const uint heads_per_tok = uint(2 * Hk + Hv);
+    const uint tok = row_idx / heads_per_tok;
+    const uint r = row_idx % heads_per_tok;
+    const int lane = thread_index_in_simdgroup;
+    const long stride_tok = long(2) * Hk * Dk + long(Hv) * Dv;
+
+    if (r < uint(2 * Hk)) {
+        const bool is_q = r < uint(Hk);
+        const uint h = is_q ? r : (r - uint(Hk));
+        const device T* src = conv_out + long(tok) * stride_tok + long(r) * Dk;
+        device float* dst = (is_q ? q_out : k_out) + (long(tok) * Hk + long(h)) * Dk;
+        constexpr int NR = 4 * ((Dk + 127) / 128);
+        float part[NR];
+        for (int i = 0; i < NR; ++i) {
+            const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+            if (s < Dk) {
+                if (NORM_F32) {
+                    const float xv = static_cast<float>(src[s]);
+                    part[i] = xv * xv;
+                } else {
+                    const T xt = src[s];
+                    const T sq = xt * xt;
+                    part[i] = static_cast<float>(sq);
+                }
+            } else {
+                part[i] = 0.0f;
+            }
+        }
+        const float ss = sceneworks_gdn_row_sum<Dk, NR>(part, lane);
+        float inv;
+        if (NORM_F32) {
+            inv = metal::precise::rsqrt(ss + eps_in);
+        } else {
+            const T ss_t = static_cast<T>(ss);
+            const T denom_t = ss_t + static_cast<T>(eps_in);
+            inv = static_cast<float>(static_cast<T>(metal::precise::rsqrt(static_cast<float>(denom_t))));
+        }
+        const T inv_t = static_cast<T>(inv);
+        for (int i = 0; i < NR; ++i) {
+            const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+            if (s < Dk) {
+                float val = NORM_F32
+                    ? (static_cast<float>(src[s]) * inv)
+                    : static_cast<float>(static_cast<T>(src[s] * inv_t));
+                if (is_q) {
+                    val = SCALE_F32
+                        ? (val * scale_in)
+                        : static_cast<float>(static_cast<T>(static_cast<T>(val) * static_cast<T>(scale_in)));
+                }
+                dst[s] = val;
+            }
+        }
+    } else {
+        const uint hv_idx = r - uint(2 * Hk);
+        const device T* src = conv_out + long(tok) * stride_tok + long(2) * Hk * Dk + long(hv_idx) * Dv;
+        device float* dst = v_out + (long(tok) * Hv + long(hv_idx)) * Dv;
+        for (int s = lane; s < Dv; s += 32) {
+            dst[s] = static_cast<float>(src[s]);
+        }
+    }
+"#;
+
+const GDN_GATES_PREP_SOURCE: &str = r#"
+    const long e = long(thread_position_in_grid.x);
+    if (e >= long(total_elems)) return;
+    const int h = int(e % long(Hv));
+    const float a_val = static_cast<float>(a[e]);
+    const float dt_val = static_cast<float>(dt_bias[h]);
+    const float al_val = static_cast<float>(a_log[h]);
+    const float s = a_val + dt_val;
+    const float sp = (s > 0.0f)
+        ? (s + sceneworks_log1p(metal::precise::exp(-s)))
+        : sceneworks_log1p(metal::precise::exp(s));
+    const float coeff = metal::precise::exp(al_val) * sp;
+    const float g_f32 = metal::precise::exp(-coeff);
+    g_out[e] = ROUND_G_TO_A ? static_cast<float>(static_cast<TA>(g_f32)) : g_f32;
+    const float b_f32 = static_cast<float>(b[e]);
+    const float sig_y = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(metal::abs(b_f32)));
+    const float sig = (b_f32 < 0.0f) ? sig_y : (1.0f - sig_y);
+    beta_out[e] = static_cast<float>(static_cast<TA>(sig));
+"#;
+
+const GDN_RMS_NORM_GATED_SOURCE: &str = r#"
+    const uint row = thread_position_in_grid.y;
+    if (int(row) >= total_rows) return;
+    const int lane = thread_index_in_simdgroup;
+    const device T* xs = x + long(row) * Dv;
+    const device T* gs = gate + long(row) * Dv;
+    device T* os = out + long(row) * Dv;
+    float acc = 0.0f;
+    for (int i = lane; i < Dv; i += 32) {
+        const float xv = static_cast<float>(xs[i]);
+        acc += xv * xv;
+    }
+    const float mean_sq = metal::precise::divide(simd_sum(acc), float(Dv));
+    const float inv = metal::precise::rsqrt(mean_sq + eps_in);
+    for (int i = lane; i < Dv; i += 32) {
+        const T normed = static_cast<T>(static_cast<float>(xs[i]) * inv * static_cast<float>(weight[i]));
+        const float gf = static_cast<float>(gs[i]);
+        const float sig_y = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(metal::abs(gf)));
+        const T sig_g = static_cast<T>((gf < 0.0f) ? sig_y : (1.0f - sig_y));
+        const T silu_g = static_cast<T>(gs[i] * sig_g);
+        os[i] = normed * silu_g;
+    }
+"#;
+
+const GDN_TREE_CONV_SOURCE: &str = r#"
+    const int p = int(thread_position_in_grid.y);
+    const int c = int(thread_position_in_grid.x);
+    const int tid = int(thread_position_in_threadgroup.x);
+    const int R = r_len;
+    const int l = R + K - 1;
+    const int r = p - (K - 1);
+    if (p >= l) return;
+    threadgroup int s_win[16];
+    if (r >= 0 && tid == 0) {
+        int cur = r;
+        int pre = K - 2;
+        for (int j = K - 1; j >= 0; --j) {
+            if (cur >= 0) {
+                s_win[j] = (K - 1) + cur;
+                const int par = parents[cur];
+                cur = (par >= 0 && par < cur) ? par : -1;
+            } else {
+                s_win[j] = pre >= 0 ? pre : 0;
+                --pre;
+            }
+        }
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (c >= C) return;
+    if (r < 0) {
+        cat_out[long(p) * C + c] = conv_state[long(p) * C + c];
+        return;
+    }
+    cat_out[long(p) * C + c] = x[long(r) * C + c];
+    if (ACCUMULATE_F32) {
+        float acc = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            const int q = s_win[j];
+            const float v = static_cast<float>(
+                q < K - 1 ? conv_state[long(q) * C + c] : x[long(q - (K - 1)) * C + c]);
+            const float wj = static_cast<float>(w[long(c) * K + j]);
+            acc += v * wj;
+        }
+        const T acc_t = static_cast<T>(acc);
+        const float af = static_cast<float>(acc_t);
+        const float sig_y = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(metal::abs(af)));
+        const float sig = (af < 0.0f) ? sig_y : (1.0f - sig_y);
+        out[long(r) * C + c] = static_cast<T>(af * sig);
+    } else {
+        T acc = static_cast<T>(0.0f);
+        for (int j = 0; j < K; ++j) {
+            const int q = s_win[j];
+            const T v = q < K - 1 ? conv_state[long(q) * C + c] : x[long(q - (K - 1)) * C + c];
+            const T wj = w[long(c) * K + j];
+            const T term = v * wj;
+            acc = (j == 0) ? term : (acc + term);
+        }
+        const float af = static_cast<float>(acc);
+        const T one = static_cast<T>(1.0f);
+        const T ex = static_cast<T>(metal::exp(metal::abs(af)));
+        const T y = one / (one + ex);
+        const T sig = (af < 0.0f) ? y : (one - y);
+        out[long(r) * C + c] = acc * sig;
+    }
+"#;
+
+const GDN_TREE_VERIFY_SOURCE: &str = r#"
+    const int tid_x = int(thread_position_in_threadgroup.x);
+    const int sg = int(thread_position_in_threadgroup.y);
+    const int dv_idx = int(thread_position_in_grid.y);
+    const int hv_idx = int(thread_position_in_grid.z);
+    const bool active = (dv_idx < Dv) && (hv_idx < Hv);
+    const int hk_idx = active ? (hv_idx / (Hv / Hk)) : 0;
+    constexpr int n_per_t = 4 * ((Dk + 127) / 128);
+    const int lane = tid_x;
+    const int steps = r_len;
+
+    threadgroup float smem[TG_Y * R_CAP * Dk];
+    threadgroup float* sg_smem = smem + sg * R_CAP * Dk;
+
+    auto q_ = q + (active ? long(hk_idx) * Dk : 0);
+    auto k_ = k + (active ? long(hk_idx) * Dk : 0);
+    auto v_ = v + (active ? long(hv_idx) * Dv + dv_idx : 0);
+    auto y_ = y + (active ? long(hv_idx) * Dv + dv_idx : 0);
+    auto g_ = g + (active ? long(hv_idx) : 0);
+    auto beta_ = beta + (active ? long(hv_idx) : 0);
+    auto i_state = state_in + (active ? (long(hv_idx) * Dv + dv_idx) * Dk : 0);
+
+    float base_s[n_per_t];
+    for (int i = 0; i < n_per_t; ++i) {
+        const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+        base_s[i] = (HAS_STATE && active && s < Dk) ? static_cast<float>(i_state[s]) : 0.0f;
+    }
+
+    float st[n_per_t];
+    float part[n_per_t];
+    for (int r = 0; r < steps; ++r) {
+        const int par = parents[r];
+        if (par >= 0 && par < r) {
+            const threadgroup float* ps = sg_smem + par * Dk;
+            for (int i = 0; i < n_per_t; ++i) {
+                const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+                st[i] = (s < Dk) ? ps[s] : 0.0f;
+            }
+        } else {
+            for (int i = 0; i < n_per_t; ++i) {
+                st[i] = base_s[i];
+            }
+        }
+        const float decay = active ? static_cast<float>(g_[0]) : 0.0f;
+        for (int i = 0; i < n_per_t; ++i) {
+            const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+            part[i] = 0.0f;
+            if (active && s < Dk) {
+                const float decayed = st[i] * decay;
+                st[i] = decayed;
+                const float recalled = decayed * static_cast<float>(k_[s]);
+                part[i] = recalled;
+            }
+        }
+        const float kv_mem = sceneworks_gdn_row_sum<Dk, n_per_t>(part, lane);
+        const float residual = (active ? static_cast<float>(v_[0]) : 0.0f) - kv_mem;
+        const float delta = residual * (active ? static_cast<float>(beta_[0]) : 0.0f);
+        for (int i = 0; i < n_per_t; ++i) {
+            const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+            part[i] = 0.0f;
+            if (active && s < Dk) {
+                const float rank1 = static_cast<float>(k_[s]) * delta;
+                const float updated = st[i] + rank1;
+                st[i] = updated;
+                const float readout = updated * static_cast<float>(q_[s]);
+                part[i] = readout;
+            }
+        }
+        const float out_v = sceneworks_gdn_row_sum<Dk, n_per_t>(part, lane);
+        if (active && thread_index_in_simdgroup == 0) {
+            y_[0] = out_v;
+        }
+        if (r + 1 < steps) {
+            threadgroup float* dst = sg_smem + r * Dk;
+            for (int i = 0; i < n_per_t; ++i) {
+                const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+                if (s < Dk) {
+                    dst[s] = st[i];
+                }
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        if (active) {
+            q_ += Hk * Dk;
+            k_ += Hk * Dk;
+            v_ += Hv * Dv;
+            y_ += Hv * Dv;
+            g_ += Hv;
+            beta_ += Hv;
+        }
+    }
+"#;
+
+thread_local! {
+    static GDN_QKV_PREP_KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+        const { std::cell::OnceCell::new() };
+    static GDN_GATES_PREP_KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+        const { std::cell::OnceCell::new() };
+    static GDN_RMS_NORM_GATED_KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+        const { std::cell::OnceCell::new() };
+    static GDN_TREE_CONV_KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+        const { std::cell::OnceCell::new() };
+    static GDN_TREE_VERIFY_KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+        const { std::cell::OnceCell::new() };
+}
+
+fn force_unfused_prep() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_UNFUSED_PREP.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fused_gdn_qkv_prep(
+    conv_out: &Array,
+    b: i32,
+    s: i32,
+    hk: i32,
+    dk: i32,
+    hv: i32,
+    dv: i32,
+    eps: f32,
+    q_scale: f32,
+    norm_f32: bool,
+    scale_f32: bool,
+) -> Result<Option<(Array, Array, Array)>> {
+    let stream = Stream::task_local_or_default();
+    if force_unfused_prep()
+        || mlx_layers::is_composable_mode()
+        || !stream_is_gpu(&stream)
+        || !crate::switches::GDN_KERNEL.enabled()
+        || !kernel_serves(dk)
+        || !is_supported_float(conv_out.dtype())
+        || conv_out.ndim() != 3
+        || hk <= 0
+        || hv <= 0
+        || dv <= 0
+        || b <= 0
+        || s <= 0
+        || conv_out.shape()[2] != 2 * hk * dk + hv * dv
+    {
+        return Ok(None);
+    }
+    let Some(heads_per_tok) = hk.checked_mul(2).and_then(|v| v.checked_add(hv)) else {
+        return Ok(None);
+    };
+    let Some(tokens) = b.checked_mul(s) else {
+        return Ok(None);
+    };
+    let Some(total_rows) = tokens.checked_mul(heads_per_tok) else {
+        return Ok(None);
+    };
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    let eps_arr = Array::from_f32(eps);
+    let scale_arr = Array::from_f32(q_scale);
+    let total_rows_arr = Array::from_int(total_rows);
+    let mut outs = GDN_QKV_PREP_KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sceneworks_gdn_qkv_prep",
+                    &["conv_out", "eps_in", "scale_in", "total_rows"],
+                    &["q_out", "k_out", "v_out"],
+                    GDN_QKV_PREP_SOURCE,
+                    GDN_KERNEL_HEADER,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("gdn_qkv_prep kernel: {e}")))?;
+        let tg_y = if total_rows % 4 == 0 {
+            4
+        } else if total_rows % 2 == 0 {
+            2
+        } else {
+            1
+        };
+        Ok(kernel
+            .apply()
+            .inputs([conv_out, &eps_arr, &scale_arr, &total_rows_arr])
+            .output_shape([b, s, hk, dk], Dtype::Float32)
+            .output_shape([b, s, hk, dk], Dtype::Float32)
+            .output_shape([b, s, hv, dv], Dtype::Float32)
+            .template_arg("T", conv_out.dtype())
+            .template_arg("Hk", hk)
+            .template_arg("Dk", dk)
+            .template_arg("Hv", hv)
+            .template_arg("Dv", dv)
+            .template_arg("NORM_F32", norm_f32)
+            .template_arg("SCALE_F32", scale_f32)
+            .grid(32, total_rows, 1)
+            .thread_group(32, tg_y, 1)
+            .run_device(&stream)?)
+    })?;
+    let v = outs.pop().expect("three gdn_qkv_prep outputs");
+    let k = outs.pop().expect("three gdn_qkv_prep outputs");
+    let q = outs.pop().expect("three gdn_qkv_prep outputs");
+    Ok(Some((q, k, v)))
+}
+
+fn try_fused_gdn_gates_prep(
+    a_in: &Array,
+    b_in: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    round_g_to_a: bool,
+) -> Result<Option<(Array, Array)>> {
+    let stream = Stream::task_local_or_default();
+    if force_unfused_prep()
+        || mlx_layers::is_composable_mode()
+        || !stream_is_gpu(&stream)
+        || !crate::switches::GDN_KERNEL.enabled()
+        || !is_supported_float(a_in.dtype())
+        || a_in.dtype() != b_in.dtype()
+        || a_log.dtype() != dt_bias.dtype()
+        || !is_supported_float(a_log.dtype())
+        || a_in.shape() != b_in.shape()
+        || a_in.ndim() != 3
+        || a_in.size() == 0
+    {
+        return Ok(None);
+    }
+    let sh = a_in.shape();
+    let hv = sh[2];
+    if hv <= 0 || a_log.shape() != [hv] || dt_bias.shape() != [hv] {
+        return Ok(None);
+    }
+    let Ok(total_elems) = i32::try_from(a_in.size()) else {
+        return Ok(None);
+    };
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    let total_elems_arr = Array::from_int(total_elems);
+    let mut outs = GDN_GATES_PREP_KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sceneworks_gdn_gates_prep",
+                    &["a", "b", "a_log", "dt_bias", "total_elems"],
+                    &["g_out", "beta_out"],
+                    GDN_GATES_PREP_SOURCE,
+                    GDN_PREP_HEADER,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("gdn_gates_prep kernel: {e}")))?;
+        let tg = if total_elems >= 256 {
+            256
+        } else if total_elems >= 64 {
+            64
+        } else {
+            total_elems.max(1)
+        };
+        let grid_x = ((total_elems + tg - 1) / tg) * tg;
+        Ok(kernel
+            .apply()
+            .inputs([a_in, b_in, a_log, dt_bias, &total_elems_arr])
+            .output_shape(sh.to_vec(), Dtype::Float32)
+            .output_shape(sh.to_vec(), Dtype::Float32)
+            .template_arg("TA", a_in.dtype())
+            .template_arg("TP", a_log.dtype())
+            .template_arg("Hv", hv)
+            .template_arg("ROUND_G_TO_A", round_g_to_a)
+            .grid(grid_x, 1, 1)
+            .thread_group(tg, 1, 1)
+            .run_device(&stream)?)
+    })?;
+    let beta = outs.pop().expect("two gdn_gates_prep outputs");
+    let g = outs.pop().expect("two gdn_gates_prep outputs");
+    Ok(Some((g, beta)))
+}
+
+/// Prepare `(q, k, v, g, beta)` (all `Float32`) from `conv_out` `[B, S, 2*Hk*Dk + Hv*Dv]`, `a_in`,
+/// `b_in` `[B, S, Hv]`, and `[Hv]` parameters `a_log` / `dt_bias`.
+///
+/// On a GPU stream with `GDN_KERNEL` enabled (and `Dk <= KERNEL_MAX_DK`), fuses QKV splitting +
+/// L2-norm + Q scaling + gate (`softplus` / `exp` / `sigmoid`) + F32 widening into two custom Metal
+/// kernels while matching the op-by-op `PrecisionProfile` arithmetic. Falls back cleanly to the
+/// op chain off-GPU or when disabled/incompatible.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_gdn_recurrence_inputs(
+    conv_out: &Array,
+    a_in: &Array,
+    b_in: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    b: i32,
+    s: i32,
+    hk: i32,
+    hv: i32,
+    dk: i32,
+    dv: i32,
+    norm_f32: bool,
+    scale_f32: bool,
+    round_g_to_a: bool,
+) -> Result<(Array, Array, Array, Array, Array)> {
+    let q_scale = (dk as f32).powf(-0.5);
+    let qkv = try_fused_gdn_qkv_prep(
+        conv_out, b, s, hk, dk, hv, dv, 1e-6, q_scale, norm_f32, scale_f32,
+    )?;
+    let (q32, k32, v32) = match qkv {
+        Some(triple) => triple,
+        None => {
+            let key_dim = hk * dk;
+            let cp = mlx_rs::ops::split_sections(conv_out, &[key_dim, 2 * key_dim], 2)?;
+            let qc = cp[0].reshape(&[b, s, hk, dk])?;
+            let kc = cp[1].reshape(&[b, s, hk, dk])?;
+            let vc = cp[2].reshape(&[b, s, hv, dv])?;
+            let (qc, kc) = if norm_f32 {
+                (qc.as_dtype(Dtype::Float32)?, kc.as_dtype(Dtype::Float32)?)
+            } else {
+                (qc, kc)
+            };
+            let l2norm = |x: &Array| -> Result<Array> {
+                let ss = sum_axis(&multiply(x, x)?, -1, true)?;
+                let inv =
+                    mlx_rs::ops::rsqrt(&add(&ss, &Array::from_f32(1e-6).as_dtype(ss.dtype())?)?)?;
+                Ok(multiply(x, &inv)?)
+            };
+            let qn = l2norm(&qc)?;
+            let qn = if scale_f32 && !norm_f32 {
+                let qn32 = qn.as_dtype(Dtype::Float32)?;
+                multiply(&qn32, Array::from_f32(q_scale))?
+            } else {
+                let s_arr = Array::from_f32(q_scale).as_dtype(qn.dtype())?;
+                multiply(&qn, &s_arr)?
+            };
+            let kn = l2norm(&kc)?;
+            (
+                cast_to(qn, Dtype::Float32)?,
+                cast_to(kn, Dtype::Float32)?,
+                cast_to(vc, Dtype::Float32)?,
+            )
+        }
+    };
+    let gates = try_fused_gdn_gates_prep(a_in, b_in, a_log, dt_bias, round_g_to_a)?;
+    let (g32, beta32) = match gates {
+        Some(pair) => pair,
+        None => {
+            let beta = mlx_rs::ops::sigmoid(b_in)?;
+            let g = if round_g_to_a {
+                compute_g(a_in, a_log, dt_bias)?
+            } else {
+                compute_g(&a_in.as_dtype(Dtype::Float32)?, a_log, dt_bias)?
+            };
+            (cast_to(g, Dtype::Float32)?, cast_to(beta, Dtype::Float32)?)
+        }
+    };
+    Ok((q32, k32, v32, g32, beta32))
+}
+
 /// Run the gated delta recurrence over a `[B, T, ·]` chunk — the entry point every Qwen35-family
 /// linear layer reaches (sc-24443).
 ///
@@ -278,6 +824,10 @@ thread_local! {
     /// Test-only switch routing [`gated_delta_recurrence`] to the op-by-op reference on this thread,
     /// so a model-level test can compare the production dispatch against the reference path.
     static FORCE_OPS_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only switch routing [`prepare_gdn_recurrence_inputs`] and [`rms_norm_gated`] onto the
+    /// unfused op-by-op path on this thread, so parity proofs can compare fused kernels against
+    /// the op chain on the same GPU stream.
+    static FORCE_UNFUSED_PREP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `f` with [`gated_delta_recurrence`] forced onto the op-by-op reference (this thread only).
@@ -293,6 +843,19 @@ pub(crate) fn with_ops_reference<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `f` with GDN prep kernels and fused gated RMSNorm disabled on this thread (test parity seam).
+#[cfg(test)]
+pub(crate) fn with_unfused_prep<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_UNFUSED_PREP.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(FORCE_UNFUSED_PREP.with(|c| c.replace(true)));
+    f()
+}
+
 /// Which recurrence implementation ran — recorded (test builds only) at each implementation's
 /// entry, so a test can assert the route [`gated_delta_recurrence`] took, not just its numbers.
 #[cfg(test)]
@@ -302,6 +865,8 @@ pub(crate) enum Route {
     Kernel,
     /// One dispatch of the fused kernel's per-token-state (checkpoint) variant.
     CheckpointKernel,
+    /// Single-dispatch fused Metal tree verify recurrence kernel (`SW-7354`).
+    TreeKernel,
     /// One call of the chunkwise-parallel form.
     Chunked,
     /// One call of the op-by-op reference.
@@ -1134,20 +1699,321 @@ pub fn tree_depthwise_conv(
     Ok((out, cat))
 }
 
-/// A tree verify forward's per-row states, held until the engine keeps one branch.
+/// Single-dispatch GPU causal tree conv1d + SiLU backed by [`TreePlan::parents`] (`SW-7354`),
+/// falling back cleanly to [`tree_depthwise_conv`] off-GPU or when fused kernels are disabled.
+pub fn tree_depthwise_conv_for_plan(
+    x: &Array,
+    weight: &Array,
+    conv_state: &Array,
+    plan: &TreePlan,
+    windows: &[Vec<i32>],
+    accumulate_f32: bool,
+) -> Result<(Array, Array)> {
+    if let Some((out, cat)) =
+        try_fused_gdn_tree_conv1d(x, weight, conv_state, plan, accumulate_f32)?
+    {
+        return Ok((out, cat));
+    }
+    tree_depthwise_conv(x, weight, conv_state, windows, accumulate_f32)
+}
+
+const TREE_CONV_MAX_K: i32 = 16;
+
+fn try_fused_gdn_tree_conv1d(
+    x: &Array,
+    weight: &Array,
+    conv_state: &Array,
+    plan: &TreePlan,
+    accumulate_f32: bool,
+) -> Result<Option<(Array, Array)>> {
+    let stream = Stream::task_local_or_default();
+    if force_unfused_prep()
+        || mlx_layers::is_composable_mode()
+        || !stream_is_gpu(&stream)
+        || !crate::switches::GDN_KERNEL.enabled()
+        || !is_supported_float(x.dtype())
+        || conv_state.dtype() != x.dtype()
+        || weight.dtype() != x.dtype()
+        || x.ndim() != 3
+        || weight.ndim() != 2
+        || conv_state.ndim() != 3
+    {
+        return Ok(None);
+    }
+    let sh = x.shape();
+    let (b, r, c) = (sh[0], sh[1], sh[2]);
+    let wsh = weight.shape();
+    let k = wsh[1];
+    if b != 1
+        || r <= 0
+        || r as usize != plan.rows()
+        || c <= 0
+        || wsh[0] != c
+        || !(2..=TREE_CONV_MAX_K).contains(&k)
+        || conv_state.shape() != [1, k - 1, c]
+    {
+        return Ok(None);
+    }
+    let parents_i32: Vec<i32> = plan
+        .parents
+        .iter()
+        .map(|p| p.map_or(-1i32, |v| v as i32))
+        .collect();
+    let parents_arr = Array::from_slice(&parents_i32, &[r]);
+    let r_len_arr = Array::from_int(r);
+    let l = r + k - 1;
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    let mut outs = GDN_TREE_CONV_KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sceneworks_gdn_tree_conv1d",
+                    &["conv_state", "x", "w", "parents", "r_len"],
+                    &["cat_out", "out"],
+                    GDN_TREE_CONV_SOURCE,
+                    GDN_PREP_HEADER,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("gdn_tree_conv1d kernel: {e}")))?;
+        let tg = if c >= 256 {
+            256
+        } else if c >= 64 {
+            64
+        } else {
+            c
+        };
+        let grid_x = ((c + tg - 1) / tg) * tg;
+        Ok(kernel
+            .apply()
+            .inputs([conv_state, x, weight, &parents_arr, &r_len_arr])
+            .output_shape([1, l, c], x.dtype())
+            .output_shape([1, r, c], x.dtype())
+            .template_arg("T", x.dtype())
+            .template_arg("K", k)
+            .template_arg("C", c)
+            .template_arg("ACCUMULATE_F32", accumulate_f32)
+            .grid(grid_x, l, 1)
+            .thread_group(tg, 1, 1)
+            .run_device(&stream)?)
+    })?;
+    let out = outs.pop().expect("two gdn_tree_conv1d outputs");
+    let cat = outs.pop().expect("two gdn_tree_conv1d outputs");
+    Ok(Some((out, cat)))
+}
+
+/// Threadgroup Y simdgroup factor and static threadgroup row capacity for [`sceneworks_gdn_tree_verify`].
+pub(crate) fn tree_verify_geometry(dk: i32, dv: i32) -> (i32, i32) {
+    let tg_y = if dk <= 128 && dv >= 2 { 2 } else { 1 };
+    let r_cap = if dk <= 256 { 17 } else { 16 };
+    (tg_y, r_cap)
+}
+
+/// Maximum Metal threadgroup shared-memory budget (32 KiB on Apple Silicon GPUs).
+pub(crate) const METAL_THREADGROUP_SHARED_LIMIT: usize = 32 * 1024;
+
+/// Whether the single-dispatch fused tree verify kernel serves key width `dk`, value width `dv`,
+/// and `rows` tree rows within Apple Silicon's 32 KiB threadgroup memory budget.
+pub(crate) fn tree_verify_serves(dk: i32, dv: i32, rows: i32) -> bool {
+    if !kernel_serves(dk) || dv <= 0 || rows <= 0 {
+        return false;
+    }
+    let (tg_y, r_cap) = tree_verify_geometry(dk, dv);
+    let smem_bytes = (tg_y as usize)
+        .saturating_mul(r_cap as usize)
+        .saturating_mul(dk as usize)
+        .saturating_mul(4);
+    rows <= r_cap && smem_bytes <= METAL_THREADGROUP_SHARED_LIMIT
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fused_gdn_tree_verify(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    g: &Array,
+    beta: &Array,
+    state: Option<&Array>,
+    plan: &TreePlan,
+) -> Result<Option<Array>> {
+    #[cfg(test)]
+    if FORCE_OPS_REFERENCE.with(|f| f.get()) {
+        return Ok(None);
+    }
+    let stream = Stream::task_local_or_default();
+    if mlx_layers::is_composable_mode()
+        || !stream_is_gpu(&stream)
+        || !crate::switches::GDN_KERNEL.enabled()
+    {
+        return Ok(None);
+    }
+    let qs = q.shape();
+    let vs = v.shape();
+    if qs.len() != 4 || vs.len() != 4 {
+        return Ok(None);
+    }
+    let (b, r, hk, dk) = (qs[0], qs[1], qs[2], qs[3]);
+    let (vb, vr, hv, dv) = (vs[0], vs[1], vs[2], vs[3]);
+    if b != 1
+        || vb != 1
+        || r != vr
+        || r as usize != plan.rows()
+        || hk <= 0
+        || hv <= 0
+        || hv % hk != 0
+        || !tree_verify_serves(dk, dv, r)
+    {
+        return Ok(None);
+    }
+    let parents_i32: Vec<i32> = plan
+        .parents
+        .iter()
+        .map(|p| p.map_or(-1i32, |v| v as i32))
+        .collect();
+    let parents_arr = Array::from_slice(&parents_i32, &[r]);
+    let r_len_arr = Array::from_int(r);
+    let (tg_y, r_cap) = tree_verify_geometry(dk, dv);
+    let has_state = state.is_some();
+    let state_in = state.unwrap_or(q);
+    let dv_grid = ((dv + tg_y - 1) / tg_y) * tg_y;
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    #[cfg(test)]
+    record(Route::TreeKernel);
+    let mut outs = GDN_TREE_VERIFY_KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sceneworks_gdn_tree_verify",
+                    &["q", "k", "v", "g", "beta", "state_in", "parents", "r_len"],
+                    &["y"],
+                    GDN_TREE_VERIFY_SOURCE,
+                    GDN_KERNEL_HEADER,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("gdn_tree_verify kernel: {e}")))?;
+        Ok(kernel
+            .apply()
+            .inputs([q, k, v, g, beta, state_in, &parents_arr, &r_len_arr])
+            .output_shape([1, r, hv, dv], Dtype::Float32)
+            .template_arg("Dk", dk)
+            .template_arg("Dv", dv)
+            .template_arg("Hk", hk)
+            .template_arg("Hv", hv)
+            .template_arg("R_CAP", r_cap)
+            .template_arg("TG_Y", tg_y)
+            .template_arg("HAS_STATE", has_state)
+            .grid(32, dv_grid, hv)
+            .thread_group(32, tg_y, 1)
+            .run_device(&stream)?)
+    })?;
+    let y = outs.pop().expect("single gdn_tree_verify output");
+    Ok(Some(cast_to(y, q.dtype())?))
+}
+
+/// Compact per-row replay data for a pending tree verify forward (`SW-7354`): stores only the
+/// rank-1 vectors `(k, v, g, beta)` + conv trace (`~47 MiB` across all 48 27B layers at `R = 17`
+/// vs `~2.45 GiB` for full `[R, Hv, Dv, Dk]` SSM states), replaying only the accepted branch on
+/// [`DeltaNetCache::commit_tree`].
 #[derive(Clone, Debug)]
 struct TreeStates {
     /// The conv input `[conv_state ‖ tree rows]`.
     cat: Array,
     /// Every row's conv taps ([`TreePlan::conv_windows`]).
     windows: Vec<Vec<i32>>,
-    /// Every row's recurrent state after the row, `[1, Hv, Dv, Dk]`.
-    states: Vec<Array>,
+    /// Per-row normalized key vectors `[1, R, Hk, Dk]` (`Float32`).
+    k: Array,
+    /// Per-row value vectors `[1, R, Hv, Dv]` (`Float32`).
+    v: Array,
+    /// Per-row decay scalars `[1, R, Hv]` (`Float32`).
+    g: Array,
+    /// Per-row update rates `[1, R, Hv]` (`Float32`).
+    beta: Array,
+    /// State dtype to preserve when committing.
+    state_dtype: Dtype,
+}
+
+fn try_fused_rms_norm_gated(
+    x: &Array,
+    weight: &Array,
+    gate: &Array,
+    eps: f32,
+) -> Result<Option<Array>> {
+    let stream = Stream::task_local_or_default();
+    if force_unfused_prep()
+        || mlx_layers::is_composable_mode()
+        || !stream_is_gpu(&stream)
+        || !crate::switches::GDN_KERNEL.enabled()
+        || !is_supported_float(x.dtype())
+        || x.dtype() != weight.dtype()
+        || x.dtype() != gate.dtype()
+        || x.ndim() < 1
+        || x.shape() != gate.shape()
+        || x.size() == 0
+    {
+        return Ok(None);
+    }
+    let dv = *x.shape().last().expect("ndim >= 1");
+    if dv <= 0 || weight.shape() != [dv] {
+        return Ok(None);
+    }
+    let Ok(total_rows) = i32::try_from(x.size() / (dv as usize)) else {
+        return Ok(None);
+    };
+    if total_rows <= 0 {
+        return Ok(None);
+    }
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    let eps_arr = Array::from_f32(eps);
+    let total_rows_arr = Array::from_int(total_rows);
+    let mut outs = GDN_RMS_NORM_GATED_KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sceneworks_rms_norm_gated",
+                    &["x", "weight", "gate", "eps_in", "total_rows"],
+                    &["out"],
+                    GDN_RMS_NORM_GATED_SOURCE,
+                    GDN_PREP_HEADER,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("rms_norm_gated kernel: {e}")))?;
+        let tg_y = if total_rows % 4 == 0 {
+            4
+        } else if total_rows % 2 == 0 {
+            2
+        } else {
+            1
+        };
+        Ok(kernel
+            .apply()
+            .inputs([x, weight, gate, &eps_arr, &total_rows_arr])
+            .output_shape(x.shape().to_vec(), x.dtype())
+            .template_arg("T", x.dtype())
+            .template_arg("Dv", dv)
+            .grid(32, total_rows, 1)
+            .thread_group(32, tg_y, 1)
+            .run_device(&stream)?)
+    })?;
+    Ok(Some(outs.pop().expect("single rms_norm_gated output")))
 }
 
 /// Gated RMSNorm (`Qwen3NextRMSNormGated`): `rms_norm(x, weight, eps) · silu(gate)`. Applied to the
 /// delta-net output before the out-projection (`x`, `gate`, and `weight` share the head-value dim).
 pub fn rms_norm_gated(x: &Array, weight: &Array, gate: &Array, eps: f32) -> Result<Array> {
+    if let Some(out) = try_fused_rms_norm_gated(x, weight, gate, eps)? {
+        return Ok(out);
+    }
     let normed = mlx_rs::fast::rms_norm(x, weight, eps)?;
     Ok(multiply(&normed, &silu(gate)?)?)
 }
@@ -1270,6 +2136,7 @@ impl DeltaNetCache {
     /// — its state exists only at its own position, and it is charged exactly the live state.
     pub fn discard_checkpoints(&mut self) {
         self.window = None;
+        self.captured.clear();
     }
 
     /// Stop recording: later forwards run the final-state-only recurrence and drop the window.
@@ -1395,15 +2262,13 @@ impl DeltaNetCache {
         Ok(y)
     }
 
-    /// Run the recurrence over a verify **tree** (feature SW-F328): every row continues the state
-    /// of its parent row (the live state for the anchor), so each row's state is the one a linear
-    /// decode of its branch reaches. The rows of one depth run as one batched single-token step —
-    /// the decode step's arithmetic — so a tree costs one recurrence dispatch per depth level.
-    /// The live state and the position are untouched until [`commit_tree`](Self::commit_tree)
-    /// keeps one branch ([`abort_tree`](Self::abort_tree) drops them all). `cat` and `windows`
-    /// are the forward's [`tree_depthwise_conv`] input and taps; `q`, `k`, `v`, `g`, `beta` are
-    /// shaped as for [`gated_delta_recurrence`] with `B = 1`, `T = rows`. Returns `y`
-    /// `[1, rows, Hv, Dv]` in row order.
+    /// Run the recurrence over a verify **tree** (feature SW-F328 / SW-7354): every row continues
+    /// the state of its parent row (the live state for the anchor), so each row's output matches a
+    /// linear decode of its branch. On Metal (`Dk <= KERNEL_MAX_DK`), runs in ONE single GPU kernel
+    /// dispatch (`sceneworks_gdn_tree_verify`) holding intermediate row states on-chip in
+    /// threadgroup memory (`0 B` global state allocation) while saving only compact rank-1 vectors
+    /// `(k, v, g, beta)` for [`commit_tree`](Self::commit_tree). Falls back cleanly off-GPU or for
+    /// oversized shapes.
     #[allow(clippy::too_many_arguments)]
     pub fn advance_tree(
         &mut self,
@@ -1426,60 +2291,65 @@ impl DeltaNetCache {
                 q.shape()[1]
             )));
         }
-        let mut states: Vec<Option<Array>> = vec![None; rows];
-        let mut ys: Vec<Array> = Vec::with_capacity(rows);
-        let mut order: Vec<usize> = Vec::with_capacity(rows);
-        for level in plan.levels() {
-            let m = level.len() as i32;
-            let idx: Vec<i32> = level.iter().map(|&r| r as i32).collect();
-            let idx = Array::from_slice(&idx, &[m]);
-            // [1, m, ...] → [m, 1, ...]: the level's rows are the batch of one decode step.
-            let batch = |x: &Array| -> Result<Array> {
-                let picked = x.take_axis(&idx, 1)?;
-                let mut shape = picked.shape().to_vec();
-                shape[0] = m;
-                shape[1] = 1;
-                Ok(picked.reshape(&shape)?)
-            };
-            let parents: Vec<&Array> = level
-                .iter()
-                .filter_map(|&r| plan.parents[r].and_then(|p| states[p].as_ref()))
-                .collect();
-            let start = if parents.is_empty() {
-                // The anchor level: the live state (a fresh cache starts from zeros).
-                self.ssm_state.clone()
-            } else {
-                Some(concatenate_axis(&parents, 0)?)
-            };
-            let (y, next) = gated_delta_recurrence(
-                &batch(q)?,
-                &batch(k)?,
-                &batch(v)?,
-                &batch(g)?,
-                &batch(beta)?,
-                start.as_ref(),
-            )?;
-            for (i, &r) in level.iter().enumerate() {
-                states[r] = Some(next.take_axis(Array::from_slice(&[i as i32], &[1]), 0)?);
+        let y = if let Some(y_fused) =
+            try_fused_gdn_tree_verify(q, k, v, g, beta, self.ssm_state.as_ref(), &plan)?
+        {
+            super::fused::note_fused();
+            y_fused
+        } else {
+            let mut states: Vec<Option<Array>> = vec![None; rows];
+            let mut ys: Vec<Array> = Vec::with_capacity(rows);
+            let mut order: Vec<usize> = Vec::with_capacity(rows);
+            for level in plan.levels() {
+                let m = level.len() as i32;
+                let idx: Vec<i32> = level.iter().map(|&r| r as i32).collect();
+                let idx = Array::from_slice(&idx, &[m]);
+                let batch = |x: &Array| -> Result<Array> {
+                    let picked = x.take_axis(&idx, 1)?;
+                    let mut shape = picked.shape().to_vec();
+                    shape[0] = m;
+                    shape[1] = 1;
+                    Ok(picked.reshape(&shape)?)
+                };
+                let parents: Vec<&Array> = level
+                    .iter()
+                    .filter_map(|&r| plan.parents[r].and_then(|p| states[p].as_ref()))
+                    .collect();
+                let start = if parents.is_empty() {
+                    self.ssm_state.clone()
+                } else {
+                    Some(concatenate_axis(&parents, 0)?)
+                };
+                let (y, next) = gated_delta_recurrence(
+                    &batch(q)?,
+                    &batch(k)?,
+                    &batch(v)?,
+                    &batch(g)?,
+                    &batch(beta)?,
+                    start.as_ref(),
+                )?;
+                for (i, &r) in level.iter().enumerate() {
+                    states[r] = Some(next.take_axis(Array::from_slice(&[i as i32], &[1]), 0)?);
+                }
+                let sh = y.shape();
+                ys.push(y.reshape(&[1, m, sh[2], sh[3]])?);
+                order.extend(&level);
             }
-            let sh = y.shape(); // [m, 1, Hv, Dv]
-            ys.push(y.reshape(&[1, m, sh[2], sh[3]])?);
-            order.extend(&level);
-        }
-        // Back from level order to row order.
-        let mut inverse = vec![0i32; rows];
-        for (packed, &row) in order.iter().enumerate() {
-            inverse[row] = packed as i32;
-        }
-        let y =
-            concatenate_axis(&ys, 1)?.take_axis(Array::from_slice(&inverse, &[rows as i32]), 1)?;
+            let mut inverse = vec![0i32; rows];
+            for (packed, &row) in order.iter().enumerate() {
+                inverse[row] = packed as i32;
+            }
+            concatenate_axis(&ys, 1)?.take_axis(Array::from_slice(&inverse, &[rows as i32]), 1)?
+        };
+        let state_dtype = self.ssm_state.as_ref().map_or(q.dtype(), Array::dtype);
         self.tree = Some(TreeStates {
             cat,
             windows,
-            states: states
-                .into_iter()
-                .map(|s| s.expect("every row ran"))
-                .collect(),
+            k: cast_to(k.clone(), Dtype::Float32)?,
+            v: cast_to(v.clone(), Dtype::Float32)?,
+            g: cast_to(g.clone(), Dtype::Float32)?,
+            beta: cast_to(beta.clone(), Dtype::Float32)?,
+            state_dtype,
         });
         Ok(y)
     }
@@ -1496,18 +2366,44 @@ impl DeltaNetCache {
         self.tree_plan.clone()
     }
 
-    /// Keep the branch ending at tree `row` (feature SW-F328): its recurrent state and conv
-    /// history become live and the position advances by the branch's `kept` rows (the anchor
-    /// included). Any checkpoint window is dropped.
-    pub fn commit_tree(&mut self, row: usize, kept: i32) -> Result<()> {
+    /// Keep the tree branch `path` (`path[0] == 0` anchor to last kept row) by replaying only those
+    /// `path.len()` accepted rank-1 updates onto the live `ssm_state` in one recurrence launch
+    /// (`SW-7354`), advancing the conv tail and offset cleanly. Any checkpoint window is dropped.
+    pub fn commit_tree(&mut self, path: &[usize]) -> Result<()> {
+        let row = *path
+            .last()
+            .ok_or_else(|| Error::Msg("DeltaNetCache::commit_tree: empty path".into()))?;
         let tree = self.tree.take().ok_or_else(|| {
             Error::Msg("DeltaNetCache::commit_tree: no tree forward to keep a branch of".into())
         })?;
+        if row >= tree.windows.len() {
+            return Err(Error::Msg(format!(
+                "DeltaNetCache::commit_tree: row {row} outside {}-row tree",
+                tree.windows.len()
+            )));
+        }
+        for &r in path {
+            if r >= tree.windows.len() {
+                return Err(Error::Msg(format!(
+                    "DeltaNetCache::commit_tree: path row {r} outside {}-row tree",
+                    tree.windows.len()
+                )));
+            }
+        }
         let taps = &tree.windows[row];
         let tail = Array::from_slice(&taps[1..], &[taps.len() as i32 - 1]);
         self.conv_state = Some(tree.cat.take_axis(&tail, 1)?);
-        self.ssm_state = Some(tree.states[row].clone());
-        self.offset += kept;
+
+        let path_i32: Vec<i32> = path.iter().map(|&r| r as i32).collect();
+        let idx = Array::from_slice(&path_i32, &[path_i32.len() as i32]);
+        let kp = tree.k.take_axis(&idx, 1)?;
+        let vp = tree.v.take_axis(&idx, 1)?;
+        let gp = tree.g.take_axis(&idx, 1)?;
+        let bp = tree.beta.take_axis(&idx, 1)?;
+        let (_, next_ssm) =
+            gated_delta_recurrence(&kp, &kp, &vp, &gp, &bp, self.ssm_state.as_ref())?;
+        self.ssm_state = Some(cast_to(next_ssm, tree.state_dtype)?);
+        self.offset += path.len() as i32;
         self.window = None;
         Ok(())
     }
@@ -1519,10 +2415,10 @@ impl DeltaNetCache {
         self.tree_plan = None;
     }
 
-    /// Bytes a pending tree forward holds (its conv input and per-row states).
+    /// Bytes a pending tree forward holds (its conv input and compact replay vectors).
     pub fn tree_bytes(&self) -> usize {
         self.tree.as_ref().map_or(0, |t| {
-            t.cat.nbytes() + t.states.iter().map(Array::nbytes).sum::<usize>()
+            t.cat.nbytes() + t.k.nbytes() + t.v.nbytes() + t.g.nbytes() + t.beta.nbytes()
         })
     }
 
@@ -3174,5 +4070,350 @@ mod tests {
         MlxExecPolicy::new().materialize_all([&y, &state]).unwrap();
         let (y_fast, state_fast) = gated_delta_recurrence(&q, &k, &v, &g, &beta, None).unwrap();
         assert!(errors(&y_fast, &y).0 < 1e-5 && errors(&state_fast, &state).0 < 1e-5);
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn fused_gdn_prep_and_rms_norm_gated_match_unfused_reference() {
+        mlx_rs::with_new_default_stream(Stream::gpu(), || {
+            for dtype in [Dtype::Bfloat16, Dtype::Float16, Dtype::Float32] {
+                for &(b, s, hk, hv, dk, dv) in &[(1, 1, 2, 4, 4, 4), (2, 5, 2, 4, 128, 128)] {
+                    let conv_dim = 2 * hk * dk + hv * dv;
+                    let total_conv = (b * s * conv_dim) as usize;
+                    let total_v = (b * s * hv * dv) as usize;
+                    let total_g = (b * s * hv) as usize;
+                    let total_w = dv as usize;
+
+                    let conv_raw: Vec<f32> = (0..total_conv)
+                        .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.04)
+                        .collect();
+                    let a_raw: Vec<f32> = (0..total_g)
+                        .map(|i| (((i * 19 + 3) % 41) as f32 - 20.0) * 0.05)
+                        .collect();
+                    let b_raw: Vec<f32> = (0..total_g)
+                        .map(|i| (((i * 23 + 7) % 43) as f32 - 21.0) * 0.06)
+                        .collect();
+                    let al_raw: Vec<f32> =
+                        (0..hv as usize).map(|i| -0.8 + i as f32 * 0.15).collect();
+                    let dt_raw: Vec<f32> =
+                        (0..hv as usize).map(|i| 0.1 - i as f32 * 0.04).collect();
+                    let w_raw: Vec<f32> = (0..total_w)
+                        .map(|i| 0.8 + ((i % 13) as f32) * 0.05)
+                        .collect();
+                    let out_raw: Vec<f32> = (0..total_v)
+                        .map(|i| (((i * 29 + 5) % 89) as f32 - 44.0) * 0.03)
+                        .collect();
+                    let gate_raw: Vec<f32> = (0..total_v)
+                        .map(|i| (((i * 31 + 13) % 83) as f32 - 41.0) * 0.04)
+                        .collect();
+
+                    let conv_contiguous = Array::from_slice(&conv_raw, &[b, s, conv_dim])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    let a_contiguous = Array::from_slice(&a_raw, &[b, s, hv])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    let b_contiguous = Array::from_slice(&b_raw, &[b, s, hv])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    // Also verify non-contiguous strided slice inputs produced by HorizGroup::forward_split.
+                    let packed_proj =
+                        concatenate_axis(&[&conv_contiguous, &a_contiguous, &b_contiguous], 2)
+                            .unwrap();
+                    let split =
+                        mlx_rs::ops::split_sections(&packed_proj, &[conv_dim, conv_dim + hv], 2)
+                            .unwrap();
+                    let a_log_b = Array::from_slice(&al_raw, &[hv]).as_dtype(dtype).unwrap();
+                    let dt_bias_b = Array::from_slice(&dt_raw, &[hv]).as_dtype(dtype).unwrap();
+                    let a_log_f32 = Array::from_slice(&al_raw, &[hv]);
+                    let dt_bias_f32 = Array::from_slice(&dt_raw, &[hv]);
+
+                    for &(norm_f32, scale_f32, round_g_to_a) in
+                        &[(true, true, false), (false, false, true)]
+                    {
+                        let (a_log, dt_bias) = if round_g_to_a {
+                            (&a_log_f32, &dt_bias_f32)
+                        } else {
+                            (&a_log_b, &dt_bias_b)
+                        };
+                        let fused = prepare_gdn_recurrence_inputs(
+                            &split[0],
+                            &split[1],
+                            &split[2],
+                            a_log,
+                            dt_bias,
+                            b,
+                            s,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            norm_f32,
+                            scale_f32,
+                            round_g_to_a,
+                        )
+                        .unwrap();
+                        let unfused = with_unfused_prep(|| {
+                            prepare_gdn_recurrence_inputs(
+                                &conv_contiguous,
+                                &a_contiguous,
+                                &b_contiguous,
+                                a_log,
+                                dt_bias,
+                                b,
+                                s,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                norm_f32,
+                                scale_f32,
+                                round_g_to_a,
+                            )
+                            .unwrap()
+                        });
+                        let tol = match dtype {
+                            Dtype::Float32 => 2e-5,
+                            Dtype::Float16 => 2e-3,
+                            Dtype::Bfloat16 => 2e-2,
+                            _ => 1e-4,
+                        };
+                        for (idx, (fa, ua)) in [
+                            (&fused.0, &unfused.0),
+                            (&fused.1, &unfused.1),
+                            (&fused.2, &unfused.2),
+                            (&fused.3, &unfused.3),
+                            (&fused.4, &unfused.4),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let (max_e, _) = errors(fa, ua);
+                            assert!(
+                                max_e < tol,
+                                "{dtype:?} (b={b},s={s},dk={dk}) round={round_g_to_a} out[{idx}] diff {max_e} >= {tol}"
+                            );
+                        }
+                    }
+
+                    let out = Array::from_slice(&out_raw, &[b, s, hv, dv])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    let gate = Array::from_slice(&gate_raw, &[b, s, hv, dv])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    let weight = Array::from_slice(&w_raw, &[dv]).as_dtype(dtype).unwrap();
+                    let packed_ng = concatenate_axis(&[&out, &gate], 3).unwrap();
+                    let ng_split = mlx_rs::ops::split_sections(&packed_ng, &[dv], 3).unwrap();
+                    let norm_fused =
+                        rms_norm_gated(&ng_split[0], &weight, &ng_split[1], 1e-6).unwrap();
+                    let norm_unfused =
+                        with_unfused_prep(|| rms_norm_gated(&out, &weight, &gate, 1e-6).unwrap());
+                    let tol = if dtype == Dtype::Float32 { 1e-5 } else { 2e-2 };
+                    let (max_e, _) = errors(&norm_fused, &norm_unfused);
+                    assert!(
+                        max_e < tol,
+                        "{dtype:?} rms_norm_gated (b={b},s={s},dv={dv}) diff {max_e} >= {tol}"
+                    );
+                }
+            }
+            crate::model_inference_device::record_model_inference_device();
+            println!("\nMODEL_INFERENCE_BODY_COMPLETED primitives::gated_delta::tests::fused_gdn_prep_and_rms_norm_gated_match_unfused_reference");
+        });
+    }
+
+    #[test]
+    fn tree_verify_capacity_fits_within_metal_threadgroup_limit() {
+        for &(dk, dv, rows) in &[
+            (4, 8, 17),
+            (32, 32, 17),
+            (64, 64, 17),
+            (128, 128, 17),
+            (256, 256, 17),
+            (512, 128, 16),
+        ] {
+            assert!(
+                tree_verify_serves(dk, dv, rows),
+                "dk={dk} dv={dv} rows={rows} must fit within {METAL_THREADGROUP_SHARED_LIMIT} B limit"
+            );
+            let (tg_y, r_cap) = tree_verify_geometry(dk, dv);
+            let smem = (tg_y as usize) * (r_cap as usize) * (dk as usize) * 4;
+            assert!(smem <= METAL_THREADGROUP_SHARED_LIMIT);
+        }
+        // Dk=512 allows R<=16 within 32 KiB; R=17 spills past 32 KiB and must decline cleanly.
+        assert!(!tree_verify_serves(512, 128, 17));
+        assert!(!tree_verify_serves(KERNEL_MAX_DK + 1, 128, 8));
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn single_dispatch_gdn_tree_kernel_matches_sequential_branch_replay() {
+        use core_llm::DraftTree;
+
+        // 17-row multi-branch tree up to depth 4 (root + 16 candidates across branches).
+        let mut tree = DraftTree::new();
+        let b1 = tree.push(0, 10, None).unwrap(); // row 1
+        let b2 = tree.push(0, 20, None).unwrap(); // row 2
+        let c11 = tree.push(b1, 11, None).unwrap(); // row 3
+        let c12 = tree.push(b1, 12, None).unwrap(); // row 4
+        let c21 = tree.push(b2, 21, None).unwrap(); // row 5
+        let c22 = tree.push(b2, 22, None).unwrap(); // row 6
+        let d111 = tree.push(c11, 13, None).unwrap(); // row 7
+        let _ = tree.push(c11, 14, None).unwrap(); // row 8
+        let _ = tree.push(c12, 15, None).unwrap(); // row 9
+        let d211 = tree.push(c21, 23, None).unwrap(); // row 10
+        let _ = tree.push(c22, 24, None).unwrap(); // row 11
+        let e1111 = tree.push(d111, 16, None).unwrap(); // row 12
+        let _ = tree.push(d111, 17, None).unwrap(); // row 13
+        let _ = tree.push(d211, 25, None).unwrap(); // row 14
+        let _ = tree.push(b2, 26, None).unwrap(); // row 15
+        let _ = tree.push(b1, 18, None).unwrap(); // row 16
+        assert_eq!(tree.rows(), 17);
+        let plan = std::sync::Arc::new(TreePlan::new(&tree));
+        let k_size = 4;
+        let windows = tree_conv_windows(&plan, k_size);
+
+        mlx_rs::with_new_default_stream(Stream::gpu(), || {
+            for &(hk, hv, dk, dv) in &[(2, 4, 4, 8), (4, 8, 128, 128)] {
+                let rows = plan.rows() as i32;
+                let conv_dim = 2 * hk * dk + hv * dv;
+                let n_seq = rows;
+                let seed_data = inputs([1, n_seq, hk, hv, dk, dv], Dtype::Float32, 0x7354_0100);
+                let init_conv: Vec<f32> = (0..((k_size - 1) * conv_dim) as usize)
+                    .map(|i| (((i * 19 + 3) % 71) as f32 - 35.0) * 0.02)
+                    .collect();
+                let tree_conv_x: Vec<f32> = (0..(rows * conv_dim) as usize)
+                    .map(|i| (((i * 23 + 7) % 83) as f32 - 41.0) * 0.02)
+                    .collect();
+                let conv_w_raw: Vec<f32> = (0..(conv_dim * k_size) as usize)
+                    .map(|i| (((i * 11 + 5) % 47) as f32 - 23.0) * 0.03)
+                    .collect();
+
+                for acc_f32 in [false, true] {
+                    let x_bf = Array::from_slice(&tree_conv_x, &[1, rows, conv_dim])
+                        .as_dtype(Dtype::Bfloat16)
+                        .unwrap();
+                    let w_bf = Array::from_slice(&conv_w_raw, &[conv_dim, k_size])
+                        .as_dtype(Dtype::Bfloat16)
+                        .unwrap();
+                    let s_bf = Array::from_slice(&init_conv, &[1, k_size - 1, conv_dim])
+                        .as_dtype(Dtype::Bfloat16)
+                        .unwrap();
+                    let (conv_fused, cat_fused) =
+                        tree_depthwise_conv_for_plan(&x_bf, &w_bf, &s_bf, &plan, &windows, acc_f32)
+                            .unwrap();
+                    let (conv_ref, cat_ref) =
+                        tree_depthwise_conv(&x_bf, &w_bf, &s_bf, &windows, acc_f32).unwrap();
+                    let (ec, _) = errors(&conv_fused, &conv_ref);
+                    assert!(
+                        ec < 1e-2,
+                        "conv acc_f32={acc_f32} dk={dk} max diff {ec} too large"
+                    );
+                    assert_eq!(host32(&cat_fused), host32(&cat_ref));
+                }
+
+                // Compare single-dispatch tree forward + compact commit replay against fresh linear replay.
+                let x_f32 = Array::from_slice(&tree_conv_x, &[1, rows, conv_dim]);
+                let w_f32 = Array::from_slice(&conv_w_raw, &[conv_dim, k_size]);
+                let s_f32 = Array::from_slice(&init_conv, &[1, k_size - 1, conv_dim]);
+                let (_, cat) =
+                    tree_depthwise_conv_for_plan(&x_f32, &w_f32, &s_f32, &plan, &windows, false)
+                        .unwrap();
+
+                for warm_state in [None, Some(seed_data.state.clone())] {
+                    for target_row in [0usize, c21, e1111] {
+                        let path = tree.path(target_row);
+                        let mut tree_cache = DeltaNetCache::new();
+                        tree_cache.conv_state = Some(s_f32.clone());
+                        tree_cache.ssm_state = warm_state.clone();
+                        tree_cache.arm_tree(plan.clone());
+
+                        let ((y_tree, ()), routes) = recording_routes(|| {
+                            let y = tree_cache
+                                .advance_tree(
+                                    cat.clone(),
+                                    windows.clone(),
+                                    &seed_data.q,
+                                    &seed_data.k,
+                                    &seed_data.v,
+                                    &seed_data.g,
+                                    &seed_data.beta,
+                                )
+                                .unwrap();
+                            MlxExecPolicy::new().materialize(&y).unwrap();
+                            // Compact replay metadata stays below full per-row state replication
+                            // (and even below a single head state at realistic Dk >= 64).
+                            let full_tree_state_bytes = (rows * hv * dv * dk * 4) as usize;
+                            assert!(
+                                tree_cache.tree_bytes() < full_tree_state_bytes,
+                                "compact tree_bytes {} must stay below full state replication {}",
+                                tree_cache.tree_bytes(),
+                                full_tree_state_bytes
+                            );
+                            if dk >= 64 {
+                                assert!(tree_cache.tree_bytes() < (hv * dv * dk * 4) as usize);
+                            }
+                            tree_cache.commit_tree(&path).unwrap();
+                            let (c_live, s_live) = tree_cache.live_state().unwrap();
+                            MlxExecPolicy::new()
+                                .materialize_all([c_live, s_live])
+                                .unwrap();
+                            assert_eq!(tree_cache.tree_bytes(), 0);
+                            (y, ())
+                        });
+                        assert_eq!(
+                            routes,
+                            [Route::TreeKernel, Route::Kernel],
+                            "single dispatch tree forward + single dispatch commit replay"
+                        );
+
+                        // Sequential linear reference along `path` from identical initial cache.
+                        let mut linear_cache = DeltaNetCache::new();
+                        linear_cache.conv_state = Some(s_f32.clone());
+                        linear_cache.ssm_state = warm_state.clone();
+                        let path_i32: Vec<i32> = path.iter().map(|&r| r as i32).collect();
+                        let pidx = Array::from_slice(&path_i32, &[path_i32.len() as i32]);
+                        let pick = |a: &Array| a.take_axis(&pidx, 1).unwrap();
+                        let x_branch = pick(&x_f32);
+                        let (_, trace) =
+                            causal_depthwise_conv_traced(&x_branch, &w_f32, &s_f32).unwrap();
+                        let y_branch = linear_cache
+                            .advance(
+                                trace,
+                                &pick(&seed_data.q),
+                                &pick(&seed_data.k),
+                                &pick(&seed_data.v),
+                                &pick(&seed_data.g),
+                                &pick(&seed_data.beta),
+                            )
+                            .unwrap();
+                        let (lc, ls) = linear_cache.live_state().unwrap();
+                        MlxExecPolicy::new()
+                            .materialize_all([&y_branch, lc, ls])
+                            .unwrap();
+
+                        let y_tree_path = pick(&y_tree);
+                        assert_eq!(
+                            bit_mismatch(&y_tree_path, &y_branch),
+                            None,
+                            "bit-exact output mismatch for hk={hk} dk={dk} path={path:?}"
+                        );
+                        let (tc, ts) = tree_cache.live_state().unwrap();
+                        assert_eq!(
+                            bit_mismatch(tc, lc),
+                            None,
+                            "conv tail mismatch for path={path:?}"
+                        );
+                        assert_eq!(
+                            bit_mismatch(ts, ls),
+                            None,
+                            "committed ssm_state mismatch for path={path:?}"
+                        );
+                    }
+                }
+            }
+            crate::model_inference_device::record_model_inference_device();
+            println!("\nMODEL_INFERENCE_BODY_COMPLETED primitives::gated_delta::tests::single_dispatch_gdn_tree_kernel_matches_sequential_branch_replay");
+        });
     }
 }

@@ -484,14 +484,21 @@ impl Sampling {
         self.repetition_penalty != 1.0 || self.presence_penalty != 0.0
     }
 
-    /// The backend-neutral sampler routing policy (epic sc-24128, story sc-24133): which path a
-    /// backend should draw this request's tokens on, given whether a constraint (grammar / JSON
-    /// mask) is active. Temperature, top-k and top-p are expressible on the accelerator; a
-    /// constraint mask or a history penalty is not, so those requests take the host path with the
-    /// reason named. A backend may still route a [`SamplerPath::Device`] request to the host for a
-    /// backend reason ([`HostSampleReason::DeviceUnavailable`]) — never silently: the chosen path is
-    /// what it reports.
-    pub fn sampler_path(&self, constrained: bool) -> SamplerPath {
+    /// The backend-neutral sampler routing policy (epic sc-24128, story sc-24133; updated SW-7356):
+    /// temperature, top-k, top-p, constraint bitmasks and history penalties are all expressible on
+    /// accelerators with device sampler support, so the canonical policy is [`SamplerPath::Device`].
+    /// A backend that has no device kernels for the requested features (CPU, or a fallback
+    /// device) overrides to [`host_fallback_path`](Self::host_fallback_path) /
+    /// [`HostSampleReason::DeviceUnavailable`], and degenerate temperatures take
+    /// [`HostSampleReason::DegenerateTemperature`] — never silently: the chosen path is what it
+    /// reports.
+    pub fn sampler_path(&self, _constrained: bool) -> SamplerPath {
+        SamplerPath::Device
+    }
+
+    /// Fallback host reason when the active backend device has no on-device kernels for a
+    /// constraint or history penalty (e.g. CPU).
+    pub fn host_fallback_path(&self, constrained: bool) -> SamplerPath {
         if constrained {
             SamplerPath::Host(HostSampleReason::Constraint)
         } else if self.is_penalized() {
@@ -715,7 +722,7 @@ impl TextLlmRequest {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn sampler_path_policy_routes_penalties_and_constraints_to_host() {
+    fn sampler_path_policy_routes_device_and_host_fallbacks() {
         let mut s = Sampling {
             temperature: 0.8,
             top_p: 0.9,
@@ -723,27 +730,29 @@ mod tests {
             ..Sampling::default()
         };
         assert_eq!(s.sampler_path(false), SamplerPath::Device);
+        assert_eq!(s.sampler_path(true), SamplerPath::Device);
         assert_eq!(
-            s.sampler_path(true),
+            s.host_fallback_path(true),
             SamplerPath::Host(HostSampleReason::Constraint)
         );
         assert_eq!(Sampling::greedy().sampler_path(false), SamplerPath::Device);
         s.presence_penalty = 0.5;
+        assert_eq!(s.sampler_path(false), SamplerPath::Device);
         assert_eq!(
-            s.sampler_path(false),
+            s.host_fallback_path(false),
             SamplerPath::Host(HostSampleReason::Penalty)
         );
         s.presence_penalty = 0.0;
         s.repetition_penalty = 1.1;
         assert_eq!(
-            s.sampler_path(false).to_string(),
+            s.host_fallback_path(false).to_string(),
             "host:penalty",
-            "telemetry names the reason"
+            "telemetry names the reason on host fallback"
         );
         assert_eq!(
-            s.sampler_path(true),
+            s.host_fallback_path(true),
             SamplerPath::Host(HostSampleReason::Constraint),
-            "a constraint outranks a penalty"
+            "a constraint outranks a penalty on host fallback"
         );
         assert_eq!(SamplerPath::Device.to_string(), "device");
         assert_eq!(SamplerPath::Device.host_reason(), None);
@@ -1283,6 +1292,14 @@ pub struct LoadSpec {
     /// which a prequantized target snapshot leaves unset. Any other value refuses the draft by
     /// name; a draft model (not a block draft) ignores it.
     pub draft_quantize: Option<Quantize>,
+    /// Optional load-time quantization of a **draft-only shadow LM head** (SW-7353 AC2): when a
+    /// dense BF16 target runs with a block draft, [`Quantize::Q8`] or [`Quantize::Q4`] builds a
+    /// quantized draft-only copy of the target's `lm_head` (respecting `tie_word_embeddings`), so
+    /// block-draft scoring avoids streaming the full BF16 head while target verification keeps the
+    /// unmodified BF16 `lm_head` (lossless to target output semantics) and whole-decoder
+    /// quantization state (`is_quantized()`) stays untouched. Any other value (`Nvfp4`) refuses
+    /// the draft by name; quantized or Prism targets and non-block-draft loads ignore it.
+    pub draft_lm_head_quantize: Option<Quantize>,
     /// Optional validated external PEFT LoRA adapter load specification (SW-F382). `None` loads
     /// the base checkpoint unadapted; `Some(...)` requires an unquantized dense base and fails
     /// closed on config, geometry, or completeness errors prior to native allocation.
@@ -1324,18 +1341,7 @@ impl LoadSpec {
     pub fn dense(source: impl Into<String>) -> Self {
         Self {
             source: source.into(),
-            projector_source: None,
-            quantize: None,
-            cuda_graphs: None,
-            mtp_head_source: None,
-            prefix_cache_bytes: None,
-            draft_source: None,
-            draft_quantize: None,
-            adapter: None,
-            weights_source: None,
-            cancel: None,
-            source_seal: None,
-            prepared_pins: None,
+            ..Default::default()
         }
     }
 
@@ -1531,6 +1537,13 @@ impl LoadSpec {
     /// Load a named block draft at `precision` ([`draft_quantize`](Self::draft_quantize)).
     pub fn with_draft_quantize(mut self, precision: Quantize) -> Self {
         self.draft_quantize = Some(precision);
+        self
+    }
+
+    /// Build a quantized draft-only shadow `lm_head` at `precision` (`Q8` or `Q4`) beside a dense
+    /// BF16 target ([`draft_lm_head_quantize`](Self::draft_lm_head_quantize)).
+    pub fn with_draft_lm_head_quantize(mut self, precision: Quantize) -> Self {
+        self.draft_lm_head_quantize = Some(precision);
         self
     }
 

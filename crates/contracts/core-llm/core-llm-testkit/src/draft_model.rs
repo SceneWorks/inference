@@ -1134,16 +1134,18 @@ pub fn qwen3vl_image_prompts() -> Vec<BenchPrompt> {
         .collect();
     let image = ImageRef::new(w, h, pixels).expect("a 256 × 256 RGB image");
     let text = "t3 t9 t4 t11 t3 t9 t4 t11 t3 t9";
-    let prompt = |id: &str, content: Vec<Content>| BenchPrompt {
-        id: id.into(),
-        class: PromptClass::Predictable,
-        messages: vec![Message {
-            role: Role::User,
-            content,
-            thinking: None,
-            tool_calls: Vec::new(),
-        }],
-        prefix_checkpoints: None,
+    let prompt = |id: &str, content: Vec<Content>| {
+        BenchPrompt::conversation(
+            id,
+            PromptClass::Predictable,
+            vec![Message {
+                role: Role::User,
+                content,
+                thinking: None,
+                tool_calls: Vec::new(),
+            }],
+            None,
+        )
     };
     vec![
         prompt(

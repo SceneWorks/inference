@@ -80,11 +80,16 @@ pub struct RecommendedDepths {
     pub prompt_lookup: u32,
     /// A draft model.
     pub draft_model: u32,
-    /// A block draft (SW-F360).
+    /// A block draft on quantized/default tiers (SW-F360).
     pub block_draft: u32,
+    /// A block draft on dense BF16 targets (SW-7353: deeper linear depth in `4..=12`).
+    pub block_draft_bf16: u32,
 }
 
 impl RecommendedDepths {
+    /// Default recommended depths across proposers.
+    pub const DEFAULT: Self = RECOMMENDED_DEPTHS;
+
     /// The recommended depth for `proposer`.
     pub const fn get(&self, proposer: SpeculativeProposer) -> u32 {
         match proposer {
@@ -93,6 +98,38 @@ impl RecommendedDepths {
             SpeculativeProposer::DraftModel => self.draft_model,
             SpeculativeProposer::BlockDraft => self.block_draft,
         }
+    }
+
+    /// Recommended linear block-draft depth for a target's resident quantization tier (SW-7353):
+    /// dense (`bf16`) targets run a deeper linear block (`block_draft_bf16`, clamped to `[4, 12]`);
+    /// quantized / unknown tiers keep [`block_draft`](Self::block_draft).
+    pub const fn block_draft_for_tier(&self, resident: crate::ResidentQuantization) -> u32 {
+        match resident {
+            crate::ResidentQuantization::Dense => {
+                if self.block_draft_bf16 < crate::BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH {
+                    crate::BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH
+                } else if self.block_draft_bf16 > crate::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH {
+                    crate::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH
+                } else {
+                    self.block_draft_bf16
+                }
+            }
+            _ => self.block_draft,
+        }
+    }
+
+    /// Return a copy of `self` with the dense BF16 linear block-draft depth set to `depth`,
+    /// clamped into `[BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH, BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH]`
+    /// (`4..=12`).
+    pub const fn with_block_draft_bf16(mut self, depth: u32) -> Self {
+        self.block_draft_bf16 = if depth < crate::BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH {
+            crate::BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH
+        } else if depth > crate::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH {
+            crate::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH
+        } else {
+            depth
+        };
+        self
     }
 }
 
@@ -103,6 +140,7 @@ const RECOMMENDED_DEPTHS: RecommendedDepths = RecommendedDepths {
     prompt_lookup: PROMPT_LOOKUP_RECOMMENDED_DEPTH,
     draft_model: DRAFT_MODEL_RECOMMENDED_DEPTH,
     block_draft: crate::BLOCK_DRAFT_RECOMMENDED_DEPTH,
+    block_draft_bf16: crate::BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH,
 };
 
 /// The prefix-cache budget every row reserves when `LoadSpec::prefix_cache_bytes` is unset: 1 GiB,

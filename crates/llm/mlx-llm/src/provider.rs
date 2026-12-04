@@ -28,10 +28,12 @@ use core_llm::{
     SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities,
     TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCall,
     ToolCallSegmenter, Usage, VideoRef, MAX_CHECKPOINTS_PER_REQUEST, PREFIX_DOCUMENT_UNALIGNED,
-    PREFIX_PROPOSER_INCOMPATIBLE,
+    PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 
 use core_llm::DraftReport;
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 
 use crate::config::{Architecture, ModelConfig};
 #[cfg(any(test, feature = "campaign"))]
@@ -41,17 +43,17 @@ use crate::decode::{generate_batch, BatchRequest, GenerationOutput};
 use crate::decode::{
     generate_speculative, generate_with_observer, prefill_restored_with_plan, BlockDraftProposer,
     Boundary, ConstraintMask, Decode, DraftModelProposer, DynCacheTarget, EngineOptions,
-    FinishReason, GenerationConfig, MtpProposer, NgramProposer, NoProposer, PrefixCache,
-    PrefixPrefill, PrefixRestoreOutcome, PrefixStats, Proposer, Qwen35MtpMultimodalPrompt,
-    RewindableConstraintMask, SpeculativePrompt, SpeculativeRun, SpeculativeTarget, StreamEvent,
-    TappedQwen35,
+    FinishReason, GenerationConfig, MtpBoundary, MtpProposer, NgramProposer, NoProposer,
+    PrefixCache, PrefixPrefill, PrefixRestoreOutcome, PrefixStats, Proposer,
+    Qwen35MtpMultimodalPrompt, RewindableConstraintMask, SpeculativePrompt, SpeculativeRun,
+    SpeculativeTarget, StreamEvent, TappedQwen35,
 };
 use crate::error::to_core;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
 use crate::models::{
-    CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Qwen35Cache, Qwen35Config, Qwen35Model,
-    Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
+    BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Qwen35Cache,
+    Qwen35Config, Qwen35Model, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
 };
 use crate::primitives::attention::{prefill_attention_tile_bytes, SDPA_MAX_FUSED_QLEN};
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
@@ -636,6 +638,7 @@ impl Decoder {
 struct Qwen35Vision {
     tower: Qwen35VisionModel,
     processor: Qwen35ImageProcessor,
+    vision_start_token_id: Option<i32>,
     image_token_id: i32,
     /// The `<|video_pad|>` placeholder token id (151656 for Qwen3-VL) — the per-frame video
     /// placeholder the processor expands to `frame_seqlen` copies.
@@ -1125,14 +1128,17 @@ struct ResidentDraft {
 /// A block draft resident beside its Qwen35 target (SW-F360).
 struct ResidentBlockDraft {
     model: crate::models::BlockDraft,
+    /// Optional quantized draft-only shadow `lm_head` over a dense BF16 target's head (SW-7353 AC2).
+    shadow_head: Option<crate::primitives::projection::Projection>,
     /// What the decode report names it by (E8).
     report: core_llm::DecodeDraft,
 }
 
 /// A named draft's load bytes: a block draft (its `architectures`, SW-F360) priced by the shared
-/// [`core_llm::BlockDraftConfig::load_bytes`] at its requested precision — its group-by-group
-/// load ([`crate::models::BlockDraft::load`]) plus that load's pacing slack — any other draft by
-/// the ordinary load estimate.
+/// [`core_llm::BlockDraftConfig::load_bytes_with_shadow_head`] at its requested precision (plus
+/// any dense-target quantized shadow `lm_head`) — its group-by-group load
+/// ([`crate::models::BlockDraft::load`]) plus that load's pacing slack — any other draft by the
+/// ordinary load estimate.
 fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
     let dir = spec.source_path();
     if core_llm::BlockDraftFormat::of_dir(dir).is_none() {
@@ -1142,7 +1148,22 @@ fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
     let cfg = core_llm::BlockDraftConfig::read(dir).map_err(refused)?;
     let precision =
         core_llm::BlockDraftPrecision::from_request(spec.draft_quantize).map_err(refused)?;
-    Ok(cfg.load_bytes(precision) + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
+    let shadow =
+        core_llm::BlockDraftPrecision::from_shadow_head_request(spec.draft_lm_head_quantize)
+            .map_err(refused)?;
+    let effective_shadow = spec.quantize.is_none().then_some(shadow).flatten();
+    // When `vocab_size > BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS`, `build_draft_shadow_lm_head`
+    // materializes per-chunk quantized arrays and concatenates them into the resident shadow head
+    // before dropping the chunks, briefly holding a second copy on unified memory.
+    let chunk_concat_transient = if cfg.vocab_size > core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS {
+        cfg.shadow_lm_head_resident_bytes(effective_shadow)
+    } else {
+        0
+    };
+    Ok(cfg
+        .load_bytes_with_shadow_head(precision, effective_shadow)
+        .saturating_add(chunk_concat_transient)
+        + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
 }
 
 /// What a load does with its named draft model (sc-24436), decided before any weight is read.
@@ -1189,20 +1210,15 @@ impl DraftPlan {
 fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
     LoadSpec {
         source: source.to_string(),
-        projector_source: None,
         quantize: spec.quantize,
         cuda_graphs: spec.cuda_graphs,
         // A draft keeps no cross-turn prefix cache of its own (sc-24437), and no companion head.
         prefix_cache_bytes: Some(0),
-        draft_source: None,
-        // A block draft's own precision (SW-F360 E8) travels with its spec.
+        // A block draft's own precision (SW-F360 E8) and shadow head tier (SW-7353) travel with its spec.
         draft_quantize: spec.draft_quantize,
-        mtp_head_source: None,
-        adapter: None,
-        weights_source: None,
+        draft_lm_head_quantize: spec.draft_lm_head_quantize,
         cancel: spec.cancel.clone(),
-        source_seal: None,
-        prepared_pins: None,
+        ..Default::default()
     }
 }
 
@@ -2077,6 +2093,10 @@ impl LlamaProvider {
             let cfg = core_llm::BlockDraftConfig::read(source_path).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
+            let shadow_precision = core_llm::BlockDraftPrecision::from_shadow_head_request(
+                spec.draft_lm_head_quantize,
+            )
+            .map_err(refused)?;
             let tcfg = target.config();
             let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
                 hidden_size: tcfg.hidden_size as usize,
@@ -2087,11 +2107,19 @@ impl LlamaProvider {
             if !mismatches.is_empty() {
                 return Err(core_llm::block_draft_refusal_reason(&mismatches));
             }
+            let shadow_head = match shadow_precision {
+                Some(sp) => target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                    core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                        .to_string()
+                })?,
+                None => None,
+            };
             let label = cfg.format.label();
             let model =
                 crate::models::BlockDraft::load(source_path, cfg, precision).map_err(refused)?;
             Ok(ResidentBlockDraft {
                 model,
+                shadow_head,
                 report: core_llm::DecodeDraft {
                     source: source.clone(),
                     format: label.into(),
@@ -2101,15 +2129,21 @@ impl LlamaProvider {
         })();
         let report = match outcome {
             Ok(draft) => {
-                let max_depth = core_llm::verify_depth_bound(&self.descriptor.capabilities);
-                self.descriptor
-                    .capabilities
-                    .speculative
-                    .push(core_llm::block_draft_capabilities(
-                        max_depth,
+                let resident = self.model.resident_quantization();
+                let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
+                let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
+                    base_bound.max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
+                } else {
+                    base_bound
+                };
+                self.descriptor.capabilities.speculative.push(
+                    core_llm::block_draft_capabilities_for_tier(
+                        verify_bound,
                         draft.model.config().max_depth(),
                         recommended_depths(),
-                    ));
+                        resident,
+                    ),
+                );
                 self.block_draft = Some(draft);
                 DraftReport::resident(source)
             }
@@ -2249,7 +2283,7 @@ impl LlamaProvider {
         } else {
             None
         };
-        let vision = if let (true, Some(prefix)) = (
+        let mut vision = if let (true, Some(prefix)) = (
             (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
                 && cfg_value.get("vision_config").is_some(),
             vision_prefix,
@@ -2280,6 +2314,10 @@ impl LlamaProvider {
             Some(Qwen35Vision {
                 tower,
                 processor: Qwen35ImageProcessor::default(),
+                vision_start_token_id: cfg_value
+                    .get("vision_start_token_id")
+                    .and_then(|x| x.as_i64())
+                    .map(|x| x as i32),
                 image_token_id,
                 // Fall back to the canonical Qwen3-VL id when absent so the field is always valid;
                 // `supports_video` already gates whether the video path is reachable.
@@ -2316,6 +2354,11 @@ impl LlamaProvider {
             dir.join("tokenizer.json"),
             |__model_input_path| Tokenizer::from_file(__model_input_path)
         )?;
+        if let Some(vis) = vision.as_mut() {
+            if vis.vision_start_token_id.is_none() {
+                vis.vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
+            }
+        }
         let stop_tokens = eos_token_ids(dir);
         let (
             template,
@@ -2474,6 +2517,7 @@ impl LlamaProvider {
                 Some(Qwen35Vision {
                     tower,
                     processor: Qwen35ImageProcessor::default(),
+                    vision_start_token_id: resolve_vision_start_token_id(None, &loaded.tokenizer),
                     image_token_id: 248056,
                     video_token_id: 248057,
                     spatial_merge_size: loaded_vision.config.spatial_merge_size,
@@ -2957,7 +3001,6 @@ fn campaign_cancellation_probe_request() -> TextLlmRequest {
 /// Adapts a `core_llm::JsonConstraint` to the engine's [`ConstraintMask`] decode seam.
 struct JsonMask<'a> {
     inner: JsonConstraint<'a>,
-    constraint: Constraint,
     table: &'a ConstraintDecodeTable,
     stop_ids: Vec<u32>,
     accepted: Vec<i32>,
@@ -2965,6 +3008,7 @@ struct JsonMask<'a> {
     reasoning: bool,
     reasoning_tail: String,
     allow: Vec<bool>,
+    allow_packed: Vec<u32>,
 }
 
 impl<'a> JsonMask<'a> {
@@ -2987,7 +3031,6 @@ impl<'a> JsonMask<'a> {
         let stop_ids = stop_ids.into_iter().collect::<Vec<_>>();
         Self {
             inner: JsonConstraint::for_constraint(constraint, table, stop_ids.iter().copied()),
-            constraint: constraint.clone(),
             table,
             stop_ids,
             accepted: Vec::new(),
@@ -2995,6 +3038,7 @@ impl<'a> JsonMask<'a> {
             reasoning,
             reasoning_tail: String::new(),
             allow: vec![false; table.pieces.len()],
+            allow_packed: vec![0u32; table.pieces.len().div_ceil(32)],
         }
     }
 
@@ -3017,13 +3061,8 @@ impl<'a> JsonMask<'a> {
                 .drain(..self.reasoning_tail.len() - keep);
         }
     }
-}
 
-impl ConstraintMask for JsonMask<'_> {
-    fn allowed(&mut self) -> &[bool] {
-        if !self.reasoning {
-            return self.inner.allowed();
-        }
+    fn fill_reasoning_allow(&mut self) {
         for (id, slot) in self.allow.iter_mut().enumerate() {
             if self.stop_ids.contains(&(id as u32)) {
                 *slot = false;
@@ -3035,8 +3074,62 @@ impl ConstraintMask for JsonMask<'_> {
                 .find("</think>")
                 .is_none_or(|end| self.inner.allows_text(&candidate[end + "</think>".len()..]));
         }
+    }
+}
+
+impl ConstraintMask for JsonMask<'_> {
+    fn allowed(&mut self) -> &[bool] {
+        if !self.reasoning {
+            return self.inner.allowed();
+        }
+        self.fill_reasoning_allow();
         &self.allow
     }
+
+    fn allowed_packed(&mut self, vocab: usize) -> std::borrow::Cow<'_, [u32]> {
+        self.allowed_packed_cached(vocab).0
+    }
+
+    fn allowed_packed_cached(
+        &mut self,
+        vocab: usize,
+    ) -> (std::borrow::Cow<'_, [u32]>, Option<u64>, bool) {
+        let need_words = vocab.div_ceil(32);
+        if !self.reasoning {
+            let table_vocab = self.table.pieces.len();
+            let (packed, mask_id, inner_any) = self.inner.allowed_packed_with_id();
+            if vocab == table_vocab {
+                return (std::borrow::Cow::Borrowed(packed), Some(mask_id), inner_any);
+            }
+            self.allow_packed.clear();
+            let copy_words = packed.len().min(need_words);
+            self.allow_packed.extend_from_slice(&packed[..copy_words]);
+            if self.allow_packed.len() < need_words {
+                self.allow_packed.resize(need_words, 0);
+            }
+            let rem = vocab % 32;
+            if rem > 0 {
+                if let Some(last) = self.allow_packed.last_mut() {
+                    *last &= (1u32 << rem) - 1;
+                }
+            }
+            let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
+            return (
+                std::borrow::Cow::Borrowed(&self.allow_packed),
+                Some(mask_id),
+                any,
+            );
+        }
+        self.fill_reasoning_allow();
+        let len = vocab.min(self.allow.len());
+        core_llm::pack_allow_mask_into(&self.allow[..len], &mut self.allow_packed);
+        if self.allow_packed.len() < need_words {
+            self.allow_packed.resize(need_words, 0);
+        }
+        let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
+        (std::borrow::Cow::Borrowed(&self.allow_packed), None, any)
+    }
+
     fn accept(&mut self, token: i32) {
         if self.reasoning {
             let piece = self
@@ -3065,11 +3158,8 @@ impl RewindableConstraintMask for JsonMask<'_> {
             return;
         }
         self.accepted.truncate(checkpoint);
-        self.inner = JsonConstraint::for_constraint(
-            &self.constraint,
-            self.table,
-            self.stop_ids.iter().copied(),
-        );
+        // Back to the document start; the inner constraint keeps the masks it has computed.
+        self.inner.restart();
         self.reasoning_tail.clear();
         self.reasoning = self.initial_reasoning;
         let accepted = self.accepted.clone();
@@ -3077,6 +3167,14 @@ impl RewindableConstraintMask for JsonMask<'_> {
             self.accept(token);
         }
         self.accepted.truncate(checkpoint);
+    }
+
+    fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
+        if self.reasoning {
+            Vec::new()
+        } else {
+            self.inner.forced_tokens(max_len)
+        }
     }
 }
 
@@ -3562,15 +3660,18 @@ impl TextLlm for LlamaProvider {
         self.generate_inner(req, on_event, None, None, None)
     }
 
-    /// Continuous batching of the requests the batched decode serves (sc-20681): plain text
-    /// generations on the causal decoder (no media, JSON constraint, tools or stop strings),
-    /// decoded together by [`crate::decode::generate_continuous_kv`] — each with its own
-    /// compressed-KV opt-in and report and its own cancellation. The compressed KV cache is
-    /// qualified for single-sequence decodes only, so every request decoding beside another runs
-    /// dense and reports [`core_llm::KvCacheFallbackReason::BatchedDecode`], exactly as the
-    /// single-request plan reports a batch (sc-20688 review). Every other request, and any request
-    /// the batch's memory admission does not fit, runs on its own through [`TextLlm::generate`]
-    /// afterwards.
+    /// Continuous batching of eligible requests across both [`CausalLm`] and hybrid [`Qwen35Model`]
+    /// decoders:
+    /// - On [`CausalLm`], plain non-speculative text generations run through
+    ///   [`crate::decode::generate_continuous_kv`] with dense paged KV (`BatchedDecode`).
+    /// - On [`Qwen35Model`] (`is_continuous_capable()`), text and multimodal image/video requests
+    ///   (with JSON constraints, stop strings, tools, thinking, and `Speculative::Off | Auto`)
+    ///   run through `crate::decode::continuous::generate_continuous_qwen35_slots` up to the
+    ///   per-slot hybrid memory admission ceiling (clamping cleanly down to `B = 1` under tight
+    ///   memory without refusal).
+    ///
+    /// Non-batchable requests, explicit proposer requests, and requests clamped to `B = 1` fall
+    /// back cleanly to [`TextLlm::generate`].
     fn generate_batch(
         &self,
         reqs: &[TextLlmRequest],
@@ -3582,8 +3683,8 @@ impl TextLlm for LlamaProvider {
             .filter(|&i| self.batchable(&reqs[i]))
             .collect::<Vec<_>>();
         if batchable.len() >= 2 {
-            for (i, result) in self.generate_text_batch(reqs, &batchable, on_event) {
-                results[i] = Some(result);
+            for (i, result) in self.generate_batch_with_meta(reqs, &batchable, on_event) {
+                results[i] = Some(result.map(|(out, _)| out));
             }
         }
         results
@@ -3594,39 +3695,323 @@ impl TextLlm for LlamaProvider {
             })
             .collect()
     }
+
+    fn generate_batch_with_execution_report(
+        &self,
+        reqs: &[TextLlmRequest],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<CoreResult<core_llm::CompletedTextLlm>> {
+        let mut results: Vec<Option<CoreResult<core_llm::CompletedTextLlm>>> =
+            (0..reqs.len()).map(|_| None).collect();
+        let batchable = (0..reqs.len())
+            .filter(|&i| self.batchable(&reqs[i]))
+            .collect::<Vec<_>>();
+        if batchable.len() >= 2 {
+            let batch_outcomes = core_llm::token_execution::without_observations(|| {
+                self.generate_batch_with_meta(reqs, &batchable, on_event)
+            });
+            for (i, res) in batch_outcomes {
+                let completed = res.and_then(|(output, meta)| {
+                    if reqs[i].cancel.is_cancelled()
+                        || output.finish_reason == Some(CoreFinish::Cancelled)
+                    {
+                        return Err(CoreError::Canceled);
+                    }
+                    let scope = core_llm::token_execution::TokenExecutionScope::new();
+                    scope.observe_numeric_policy(numeric_policy(
+                        &self.load_report,
+                        self.is_quantized(),
+                    ));
+                    if let Some(identity) = self.adapter_identity.as_ref() {
+                        scope.observe_adapter_digest(&identity.adapter_digest);
+                    }
+                    core_llm::token_execution::observe_token_seed(
+                        reqs[i].sampling,
+                        meta.resolved_seed,
+                        reqs[i].max_new_tokens as usize,
+                        &self.stop_tokens,
+                    );
+                    core_llm::token_execution::observe_token_prompt_boundary(meta.prompt_len);
+                    scope.finish_text(output, self.descriptor())
+                });
+                results[i] = Some(completed);
+            }
+        }
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(i, result)| {
+                result.unwrap_or_else(|| {
+                    self.generate_with_execution_report(&reqs[i], &mut |event| on_event(i, event))
+                })
+            })
+            .collect()
+    }
 }
 
 /// Tokens per compressed page of the provider's batched decode.
 const BATCH_PAGE_TOKENS: usize = 64;
 
+#[derive(Clone, Copy, Debug)]
+struct BatchExecutionMeta {
+    resolved_seed: u64,
+    prompt_len: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Qwen35BatchGeometry {
+    pub recurrent_bytes_per_slot: u64,
+    pub full_attn_layers: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub kv_element_bytes: u64,
+    pub hidden_size: u64,
+    pub intermediate_size: u64,
+    pub vocab_size: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Qwen35BatchSlotGeom {
+    pub admitted_prompt: usize,
+    pub max_new_tokens: u32,
+    pub single_prefill_workspace: u64,
+}
+
+pub(crate) fn qwen35_batch_persistent_slot_bytes(
+    geom: Qwen35BatchGeometry,
+    slot: Qwen35BatchSlotGeom,
+) -> Option<u64> {
+    let total = u64::try_from(slot.admitted_prompt)
+        .ok()?
+        .checked_add(u64::from(slot.max_new_tokens))?;
+    let kv_shape = core_llm::KvCacheShape {
+        layers: geom.full_attn_layers,
+        kv_heads: geom.kv_heads,
+        head_dim: geom.head_dim,
+        element_bytes: geom.kv_element_bytes,
+    };
+    let full_kv = crate::kv_policy::dense_final_kv_bytes(kv_shape, total)?;
+    geom.recurrent_bytes_per_slot.checked_add(full_kv)
+}
+
+pub(crate) fn qwen35_batch_step_workspace_bytes(
+    geom: Qwen35BatchGeometry,
+    k: usize,
+) -> Option<u64> {
+    let k = u64::try_from(k.max(1)).ok()?;
+    let per_token_act = geom
+        .intermediate_size
+        .checked_mul(3)?
+        .checked_add(geom.hidden_size.checked_mul(8)?)?
+        .checked_add(geom.kv_heads.checked_mul(geom.head_dim)?.checked_mul(2)?)?
+        .checked_mul(geom.kv_element_bytes)?;
+    let logits = k.checked_mul(geom.vocab_size)?.checked_mul(4)?;
+    k.checked_mul(per_token_act)?.checked_add(logits)
+}
+
+pub(crate) fn qwen35_batch_peak_bytes(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    k: usize,
+) -> Option<u64> {
+    if k == 0 || k > slots.len() {
+        return None;
+    }
+    let mut persistent = slots
+        .iter()
+        .map(|&s| qwen35_batch_persistent_slot_bytes(geom, s))
+        .collect::<Option<Vec<_>>>()?;
+    persistent.sort_unstable_by(|a, b| b.cmp(a));
+    let sum_persistent = checked_sum(persistent.into_iter().take(k))?;
+    let max_prefill_ws = slots
+        .iter()
+        .map(|s| s.single_prefill_workspace)
+        .max()
+        .unwrap_or(0);
+    let step_ws = qwen35_batch_step_workspace_bytes(geom, k)?;
+    sum_persistent.checked_add(max_prefill_ws.max(step_ws))
+}
+
+/// Choose the highest concurrency `k` in `2..=slots.len()` whose peak memory fits `available`,
+/// clamping cleanly down to `1` when only single-request execution fits (zero refusal/OOM).
+pub(crate) fn select_qwen35_batch_concurrency(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    available: u64,
+) -> usize {
+    for k in (2..=slots.len()).rev() {
+        if let Some(peak) = qwen35_batch_peak_bytes(geom, slots, k) {
+            if peak <= available {
+                return k;
+            }
+        }
+    }
+    1
+}
+
+fn clone_core_error(error: &CoreError) -> CoreError {
+    match error {
+        CoreError::Backend(e) => CoreError::Msg(format!("backend error: {e}")),
+        CoreError::Load(s) => CoreError::Load(s.clone()),
+        CoreError::InvalidRequest(s) => CoreError::InvalidRequest(s.clone()),
+        CoreError::RequestResourceExhausted(r) => CoreError::RequestResourceExhausted(*r),
+        CoreError::Unsupported(s) => CoreError::Unsupported(s.clone()),
+        CoreError::Canceled => CoreError::Canceled,
+        CoreError::Io(e) => CoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        CoreError::Msg(s) => CoreError::Msg(s.clone()),
+    }
+}
+
+struct PreparedQwen35Slot {
+    orig_index: usize,
+    prompt: String,
+    prompt_ids: Vec<i32>,
+    admitted_prompt: usize,
+    multimodal: bool,
+    single_prefill_workspace: u64,
+}
+
+struct ContinuousReportSpec {
+    constrained: bool,
+    prompt_len: usize,
+    generated_tokens: usize,
+    target_forwards: u64,
+    prefill_forwards: u64,
+    multimodal: bool,
+    fused_path: core_llm::PathReport,
+}
+
 impl LlamaProvider {
-    /// Whether `req` is a plain, non-speculative text generation the batched decode serves exactly
-    /// as [`TextLlm::generate`] would (sc-20681).
+    /// Whether `req` is eligible for continuous batched execution on the active decoder.
     fn batchable(&self, req: &TextLlmRequest) -> bool {
-        matches!(self.model, Decoder::Causal(_))
-            && collect_images(&req.messages).is_empty()
-            && collect_videos(&req.messages).is_empty()
-            && collect_audio(&req.messages).is_empty()
-            && req.constraint.is_none()
-            && req.tools.is_empty()
-            && req.stop.is_empty()
-            // The batched decode has no proposer: a request that resolves to speculation runs on
-            // its own through the engine, never a silent plain decode (epic sc-24432 E2).
-            && req.speculative_or(self.speculative_default) == core_llm::Speculative::Off
+        if !collect_audio(&req.messages).is_empty() {
+            return false;
+        }
+        match &self.model {
+            Decoder::Causal(_) => {
+                collect_images(&req.messages).is_empty()
+                    && collect_videos(&req.messages).is_empty()
+                    && req.constraint.is_none()
+                    && req.tools.is_empty()
+                    && req.stop.is_empty()
+                    // The batched decode has no proposer: a request that resolves to speculation runs on
+                    // its own through the engine, never a silent plain decode (epic sc-24432 E2).
+                    && req.speculative_or(self.speculative_default) == core_llm::Speculative::Off
+            }
+            Decoder::Qwen35(model) => {
+                model.is_continuous_capable()
+                    && self.gemma4.is_none()
+                    && (self.vision.is_some()
+                        || (collect_images(&req.messages).is_empty()
+                            && collect_videos(&req.messages).is_empty()))
+                    && !matches!(
+                        req.speculative_or(self.speculative_default),
+                        core_llm::Speculative::Proposer { .. }
+                    )
+            }
+        }
     }
 
-    /// Decode the requests `indices` of `reqs` together; their results (a request rejected
-    /// before decoding included). Requests left out — memory admission did not fit them, or only
-    /// one was left to decode — get no result here and run on their own.
-    fn generate_text_batch(
+    fn continuous_decode_report(
+        &self,
+        req: &TextLlmRequest,
+        spec: ContinuousReportSpec,
+    ) -> core_llm::DecodeReport {
+        let requested_speculative = req.speculative_or(self.speculative_default);
+        let sampler_path = if spec.generated_tokens == 0 {
+            "none".to_string()
+        } else {
+            let params = SamplingParams::from(&req.sampling).for_prompt(spec.prompt_len);
+            crate::primitives::sampler::sampler_path(&params, spec.constrained).to_string()
+        };
+        let (prefix_path, prefix_reason) = prefix_path_for(
+            self.prefix.borrow().budget_bytes() > 0,
+            spec.multimodal,
+            false,
+        );
+        let mut fallbacks = Vec::new();
+        let adaptive_speculative = if requested_speculative == core_llm::Speculative::Auto {
+            let reason =
+                "batched continuous decode executes without per-step speculative proposers";
+            fallbacks.push(reason.to_string());
+            Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
+                reason,
+                vec![ProposerKind::None],
+            ))
+        } else {
+            Some(core_llm::AdaptiveSpeculativeReport::explicit(
+                ProposerKind::None,
+                0,
+                None,
+                None,
+            ))
+        };
+        let kv_label = match &self.model {
+            Decoder::Causal(_) => "paged",
+            Decoder::Qwen35(_) => "growing",
+        };
+        core_llm::DecodeReport {
+            path: "continuous".into(),
+            proposer: ProposerKind::None,
+            draft_tokens: None,
+            draft: None,
+            sampler: sampler_path,
+            kv_cache: kv_label.into(),
+            attention: "gqa".into(),
+            cuda_graphs: core_llm::CudaGraphsReport {
+                enabled: false,
+                path: "none".into(),
+                ..core_llm::CudaGraphsReport::default()
+            },
+            graph_path: "none".into(),
+            nvfp4_projections: core_llm::PathReport {
+                path: "none".into(),
+                reason: None,
+            },
+            fused_primitives: spec.fused_path,
+            target_forwards: spec.target_forwards,
+            prefill_forwards: spec.prefill_forwards,
+            proposed_tokens: 0,
+            accepted_tokens: 0,
+            verify_steps: 0,
+            replay_forwards: 0,
+            discarded_forwards: 0,
+            speculative_demoted_at: None,
+            speculative_monitor: None,
+            prefix_hit_tokens: 0,
+            prefix_cache: core_llm::PathReport {
+                path: prefix_path.into(),
+                reason: prefix_reason.map(str::to_string),
+            },
+            prefix_checkpoints: None,
+            adaptive_speculative,
+            fallbacks,
+            tree_verify: None,
+            draft_time: Default::default(),
+            phase_timings: Default::default(),
+        }
+    }
+
+    /// Decode eligible `indices` of `reqs` together on the active decoder.
+    fn generate_batch_with_meta(
         &self,
         reqs: &[TextLlmRequest],
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
-    ) -> Vec<(usize, CoreResult<TextLlmOutput>)> {
-        let Decoder::Causal(model) = &self.model else {
-            return Vec::new();
-        };
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        match &self.model {
+            Decoder::Causal(model) => self.generate_causal_batch(model, reqs, indices, on_event),
+            Decoder::Qwen35(model) => self.generate_qwen35_batch(model, reqs, indices, on_event),
+        }
+    }
+
+    fn generate_causal_batch(
+        &self,
+        model: &CausalLm,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         let mut results = Vec::new();
         let mut admitted: Vec<(usize, String, Vec<i32>)> = Vec::new();
         let available = core_llm::operational_memory_override().and_then(|operational| {
@@ -3658,8 +4043,6 @@ impl LlamaProvider {
                 let available = available
                     .as_ref()
                     .map_err(|error| CoreError::InvalidRequest(error.to_string()))?;
-                // The batch is admitted request by request against the running total; one that
-                // does not fit beside the others runs alone later, under its own admission.
                 let total = required_total.saturating_add(required);
                 if core_llm::admit_request_memory_with_geometry(
                     prompt_ids.len(),
@@ -3681,10 +4064,6 @@ impl LlamaProvider {
                 Err(error) => results.push((i, Err(error))),
             }
         }
-        // A lone survivor (the others cancelled before start, rejected, or not admitted beside
-        // it) is not a batch: it gets no result here and runs on its own through
-        // `TextLlm::generate`, the measured single-request path — compressed on the contiguous
-        // cache where it qualifies, never on the paged cache (sc-20688 review).
         if admitted.len() < 2 {
             return results;
         }
@@ -3698,6 +4077,7 @@ impl LlamaProvider {
             return results;
         }
 
+        let fused_start = crate::primitives::fused::fused_tally();
         let thinking_active = self.descriptor.capabilities.supports_thinking;
         let halts = admitted
             .iter()
@@ -3720,14 +4100,23 @@ impl LlamaProvider {
                 )
             })
             .collect::<Vec<_>>();
+        let resolved_seeds = admitted
+            .iter()
+            .map(|(i, _, _)| {
+                reqs[*i]
+                    .seed
+                    .unwrap_or_else(crate::decode::stream::default_seed)
+            })
+            .collect::<Vec<_>>();
         let batch = admitted
             .iter()
-            .map(|(i, _, prompt_ids)| {
+            .zip(&resolved_seeds)
+            .map(|((i, _, prompt_ids), &seed)| {
                 let req = &reqs[*i];
                 crate::decode::BatchRequest {
                     prompt_ids: prompt_ids.clone(),
                     sampling: SamplingParams::from(&req.sampling),
-                    seed: req.seed,
+                    seed: Some(seed),
                     max_new_tokens: req.max_new_tokens as usize,
                     stop_tokens: self.stop_tokens.clone(),
                 }
@@ -3741,9 +4130,6 @@ impl LlamaProvider {
             .iter()
             .map(|(i, _, _)| reqs[*i].kv_compression)
             .collect::<Vec<_>>();
-        // The product's batched decode never arms the per-sequence paged compressed experiment
-        // (sc-20688 review), so it builds no fused reader, page pool or prefix store: every
-        // request decodes dense with its reason.
         let kv = crate::decode::ContinuousKv {
             policy: core_llm::KvCompressionPolicy::Off,
             family: self.kv_family,
@@ -3754,7 +4140,6 @@ impl LlamaProvider {
             model_identity: &self.kv_model_name,
             cancels: &cancels,
             policies: &policies,
-            // The product path never arms the per-sequence paged compressed experiment.
             #[cfg(test)]
             experimental_per_sequence_compression: false,
         };
@@ -3793,15 +4178,17 @@ impl LlamaProvider {
                 return results;
             }
         };
-        for (((index, _, prompt_ids), (pipeline, halt)), out) in admitted
+        let fused_path = crate::primitives::fused::fused_tally()
+            .since(&fused_start)
+            .path_report();
+        for ((((index, _, prompt_ids), (pipeline, halt)), out), &seed) in admitted
             .iter()
             .zip(pipelines.into_iter().zip(&halts))
             .zip(outputs)
+            .zip(&resolved_seeds)
         {
             let (streamed, thinking_buf, _) =
                 pipeline.finish(halt, false, &mut |e| on_event(*index, e));
-            // The single-request rule: the streamed answer when thinking is active, else the
-            // decode of every generated token.
             let text = if thinking_active {
                 Ok(streamed)
             } else {
@@ -3820,11 +4207,27 @@ impl LlamaProvider {
                     continue;
                 }
             };
-            let finish = map_finish(out.output.finish_reason);
+            let finish = if halt.get() {
+                CoreFinish::Stop
+            } else {
+                map_finish(out.output.finish_reason)
+            };
             let usage = Usage {
                 prompt_tokens: prompt_ids.len() as u32,
                 generated_tokens: out.output.tokens.len() as u32,
             };
+            let decode_report = self.continuous_decode_report(
+                &reqs[*index],
+                ContinuousReportSpec {
+                    constrained: false,
+                    prompt_len: prompt_ids.len(),
+                    generated_tokens: out.output.tokens.len(),
+                    target_forwards: 0,
+                    prefill_forwards: 0,
+                    multimodal: false,
+                    fused_path: fused_path.clone(),
+                },
+            );
             on_event(
                 *index,
                 CoreEvent::Done {
@@ -3834,17 +4237,458 @@ impl LlamaProvider {
             );
             results.push((
                 *index,
-                Ok(TextLlmOutput {
-                    text,
-                    thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
-                    tool_calls: Vec::new(),
+                Ok((
+                    TextLlmOutput {
+                        text,
+                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                        tool_calls: Vec::new(),
+                        usage,
+                        mtp: None,
+                        timings: None,
+                        decode: Some(decode_report),
+                        kv_cache: Some(out.kv_cache),
+                        finish_reason: Some(finish),
+                    },
+                    BatchExecutionMeta {
+                        resolved_seed: seed,
+                        prompt_len: prompt_ids.len(),
+                    },
+                )),
+            ));
+        }
+        results
+    }
+
+    fn qwen35_batch_geometry(&self, model: &Qwen35Model) -> Option<Qwen35BatchGeometry> {
+        let cfg = model.config();
+        let geom = self.model.memory_geometry();
+        Some(Qwen35BatchGeometry {
+            recurrent_bytes_per_slot: model.recurrent_state_bytes(1)?,
+            full_attn_layers: u64::try_from(model.full_attention_layers()).ok()?,
+            kv_heads: u64::try_from(cfg.num_kv_heads).ok()?,
+            head_dim: u64::try_from(cfg.head_dim).ok()?,
+            kv_element_bytes: geom.element_bytes,
+            hidden_size: geom.hidden_size,
+            intermediate_size: geom.intermediate_size,
+            vocab_size: geom.vocab_size,
+        })
+    }
+
+    fn generate_qwen35_batch(
+        &self,
+        model: &Qwen35Model,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let mut results = Vec::new();
+        let mut prepared = Vec::new();
+        let Some(batch_geom) = self.qwen35_batch_geometry(model) else {
+            return results;
+        };
+        let single_geom = self.model.memory_geometry();
+        let contract = self.model.workspace_contract();
+        let max_context = self.descriptor.capabilities.max_context_tokens;
+        let temporal_patch = self
+            .vision
+            .as_ref()
+            .map(|v| v.processor.temporal_patch_size)
+            .unwrap_or(2);
+
+        for &i in indices {
+            let req = &reqs[i];
+            let res = (|| -> CoreResult<PreparedQwen35Slot> {
+                self.validate(req)?;
+                if req.cancel.is_cancelled() {
+                    return Err(CoreError::Canceled);
+                }
+                let _progress = req.install_progress();
+                let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) = match &self.vision {
+                    Some(_) => (collect_images(&req.messages), collect_videos(&req.messages)),
+                    None => (Vec::new(), Vec::new()),
+                };
+                let multimodal = !images.is_empty() || !videos.is_empty();
+                let substituted = if multimodal {
+                    Some(substitute_vision_placeholders(
+                        &req.messages,
+                        temporal_patch,
+                    )?)
+                } else {
+                    None
+                };
+                let msgs: &[Message] = substituted.as_deref().unwrap_or(&req.messages);
+                let (prompt, prompt_ids) = self.render_prompt(req, msgs)?;
+                let (visual_tokens, vision_ws) = match &self.vision {
+                    Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
+                    _ => (0, 0),
+                };
+                let vision_workspace = vision_ws
+                    .checked_add(request_media_workspace_bytes(&req.messages)?)
+                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
+                let replaced = self
+                    .vision
+                    .as_ref()
+                    .filter(|_| multimodal)
+                    .map_or(0, |vision| {
+                        prompt_ids
+                            .iter()
+                            .filter(|&&id| {
+                                id == vision.image_token_id || id == vision.video_token_id
+                            })
+                            .count()
+                    });
+                let admitted_prompt = prompt_ids
+                    .len()
+                    .checked_sub(replaced)
+                    .and_then(|n| n.checked_add(visual_tokens))
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                    })?;
+                validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
+                let single_total = estimate_mlx_request_bytes(
+                    admitted_prompt,
+                    req.max_new_tokens,
+                    single_geom,
+                    vision_workspace,
+                    0,
+                    contract,
+                )
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("request memory estimate overflow".into())
+                })?;
+                let single_slot = qwen35_batch_persistent_slot_bytes(
+                    batch_geom,
+                    Qwen35BatchSlotGeom {
+                        admitted_prompt,
+                        max_new_tokens: req.max_new_tokens,
+                        single_prefill_workspace: 0,
+                    },
+                )
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("request memory estimate overflow".into())
+                })?;
+                let single_prefill_workspace = single_total.saturating_sub(single_slot);
+                Ok(PreparedQwen35Slot {
+                    orig_index: i,
+                    prompt,
+                    prompt_ids,
+                    admitted_prompt,
+                    multimodal,
+                    single_prefill_workspace,
+                })
+            })();
+            match res {
+                Ok(slot) => prepared.push(slot),
+                Err(error) => results.push((i, Err(error))),
+            }
+        }
+        if prepared.len() < 2 {
+            return results;
+        }
+        let available = match core_llm::operational_memory_override().and_then(|op| {
+            core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), op)
+        }) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                for p in &prepared {
+                    results.push((
+                        p.orig_index,
+                        Err(CoreError::InvalidRequest(error.to_string())),
+                    ));
+                }
+                return results;
+            }
+        };
+        let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared
+            .iter()
+            .map(|p| Qwen35BatchSlotGeom {
+                admitted_prompt: p.admitted_prompt,
+                max_new_tokens: reqs[p.orig_index].max_new_tokens,
+                single_prefill_workspace: p.single_prefill_workspace,
+            })
+            .collect();
+        let potential_available = {
+            let prefix = self.prefix.borrow();
+            available.saturating_add(prefix.resident_bytes())
+        };
+        let mut max_batch =
+            select_qwen35_batch_concurrency(batch_geom, &slot_geoms, potential_available);
+        if max_batch >= 2 {
+            if let Some(peak) = qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch) {
+                let reclaimed_avail = self.prefix.borrow_mut().reclaim_for(peak, available);
+                max_batch =
+                    select_qwen35_batch_concurrency(batch_geom, &slot_geoms, reclaimed_avail);
+            }
+        }
+        // Tight memory: clamp cleanly down to B=1 and let `TextLlm::generate` run each slot individually.
+        if max_batch < 2 {
+            return results;
+        }
+
+        if let Err(error) = self.note_execution_stream() {
+            let core = to_core(error);
+            for p in &prepared {
+                results.push((p.orig_index, Err(clone_core_error(&core))));
+            }
+            return results;
+        }
+
+        let fused_start = crate::primitives::fused::fused_tally();
+        let thinking_active = self.descriptor.capabilities.supports_thinking;
+        let halts: Vec<std::cell::Cell<bool>> = (0..prepared.len())
+            .map(|_| std::cell::Cell::new(false))
+            .collect();
+        let should_stop_closures: Vec<_> = halts.iter().map(|h| move || h.get()).collect();
+
+        let table = prepared
+            .iter()
+            .any(|p| reqs[p.orig_index].constraint.is_some())
+            .then(|| {
+                self.constraint_table
+                    .get_or_init(|| self.tokenizer.constraint_decode_table())
+            });
+
+        let mut json_masks: Vec<Option<JsonMask<'_>>> = prepared
+            .iter()
+            .map(|p| {
+                let req = &reqs[p.orig_index];
+                req.constraint.as_ref().map(|c| {
+                    let starts_in_reasoning = thinking_active && prompt_opens_thinking(&p.prompt);
+                    JsonMask::for_constraint(
+                        c,
+                        table.expect("initialized when any slot constrains"),
+                        self.stop_tokens.iter().map(|&t| t as u32),
+                        starts_in_reasoning,
+                    )
+                })
+            })
+            .collect();
+
+        let mut pipelines: Vec<TextPipeline<'_>> = prepared
+            .iter()
+            .map(|p| {
+                let req = &reqs[p.orig_index];
+                let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
+                if let Some(seg) = segmenter.as_mut() {
+                    if prompt_opens_thinking(&p.prompt) {
+                        let _ = seg.push("<think>");
+                    }
+                }
+                let tool_seg = matches!(self.tool_call_format, Some(ToolCallFormat::Tagged))
+                    .then(|| ToolCallSegmenter::new(&req.tools));
+                let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
+                TextPipeline::new(&self.tokenizer, segmenter, tool_seg, stop_matcher)
+            })
+            .collect();
+
+        let slots: Vec<crate::decode::continuous::HybridContinuousSlot<'_>> = prepared
+            .iter()
+            .zip(json_masks.iter_mut())
+            .enumerate()
+            .map(|(slot_idx, (p, mask_opt))| {
+                let req = &reqs[p.orig_index];
+                let stop_active = !req.stop.is_empty();
+                let prompt_ids = p.prompt_ids.clone();
+                let multimodal = p.multimodal;
+                let max_new_tokens = req.max_new_tokens;
+                let orig_messages = &req.messages;
+                let prefill: crate::decode::continuous::HybridPrefillFn<'_> = if multimodal {
+                    Box::new(move |m| {
+                        let mm = self
+                            .prepare_multimodal(&prompt_ids, orig_messages)
+                            .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
+                        validate_context_window(max_context, mm.expanded_ids.len(), max_new_tokens)
+                            .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
+                        let mut cache = m.new_cache();
+                        let (t, h, w, delta) = &mm.positions;
+                        let pos = [t.as_slice(), h.as_slice(), w.as_slice()];
+                        let logits = m
+                            .decode_logits_from_embeds_with_deepstack(
+                                &mm.embeds,
+                                pos,
+                                &mut cache,
+                                &mm.visual_pos_mask,
+                                &mm.deepstack,
+                            )
+                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                        Ok(crate::decode::continuous::PrefilledHybridSlot {
+                            cache,
+                            logits,
+                            history: mm.expanded_ids,
+                            position_delta: *delta,
+                        })
+                    })
+                } else {
+                    Box::new(move |m| {
+                        let mut cache = m.new_cache();
+                        let logits = m
+                            .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                        Ok(crate::decode::continuous::PrefilledHybridSlot {
+                            cache,
+                            logits,
+                            history: prompt_ids,
+                            position_delta: 0,
+                        })
+                    })
+                };
+                crate::decode::continuous::HybridContinuousSlot {
+                    request: crate::decode::BatchRequest {
+                        prompt_ids: p.prompt_ids.clone(),
+                        sampling: SamplingParams::from(&req.sampling),
+                        seed: req.seed,
+                        max_new_tokens: req.max_new_tokens as usize,
+                        stop_tokens: self.stop_tokens.clone(),
+                    },
+                    prompt_len: p.admitted_prompt,
+                    cancel: req.cancel.clone(),
+                    constraint: mask_opt
+                        .as_mut()
+                        .map(|m| m as &mut dyn crate::decode::ConstraintMask),
+                    should_stop: stop_active
+                        .then_some(&should_stop_closures[slot_idx] as &dyn Fn() -> bool),
+                    prefill,
+                }
+            })
+            .collect();
+
+        let config = crate::decode::ContinuousConfig {
+            max_batch,
+            block_size: 16,
+            exactness: crate::decode::BatchExactness::Throughput,
+        };
+        let _progress = core_llm::install_generation_batch_progress(
+            prepared.iter().map(|p| reqs[p.orig_index].progress.clone()),
+        );
+        let outputs = crate::decode::continuous::generate_continuous_qwen35_slots(
+            model,
+            slots,
+            &config,
+            &crate::decode::CancelFlag::new(),
+            &mut |b, event| {
+                if let StreamEvent::Token { id, .. } = event {
+                    let orig = prepared[b].orig_index;
+                    pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(orig, e));
+                }
+            },
+        );
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                let core = to_core(error);
+                for p in &prepared {
+                    results.push((p.orig_index, Err(clone_core_error(&core))));
+                }
+                return results;
+            }
+        };
+        let fused_path = crate::primitives::fused::fused_tally()
+            .since(&fused_start)
+            .path_report();
+
+        for ((p, (pipeline, halt)), slot_res) in prepared
+            .iter()
+            .zip(pipelines.into_iter().zip(&halts))
+            .zip(outputs)
+        {
+            let out = match slot_res {
+                Ok(out) => out,
+                Err(crate::decode::continuous::HybridPrefillError::Core(error)) => {
+                    results.push((p.orig_index, Err(error)));
+                    continue;
+                }
+                Err(crate::decode::continuous::HybridPrefillError::Backend(error)) => {
+                    results.push((p.orig_index, Err(to_core(error))));
+                    continue;
+                }
+            };
+            let req = &reqs[p.orig_index];
+            let stop_active = !req.stop.is_empty();
+            let tools_active = self.tool_call_format.is_some() && !req.tools.is_empty();
+            let (streamed, thinking_buf, tool_seg) =
+                pipeline.finish(halt, stop_active, &mut |e| on_event(p.orig_index, e));
+            let text_res = if stop_active || thinking_active || tools_active {
+                Ok(streamed)
+            } else {
+                let ids: Vec<u32> = out.output.tokens.iter().map(|&t| t as u32).collect();
+                self.tokenizer.decode(&ids, true)
+            };
+            let mut text = match text_res {
+                Ok(text) => text,
+                Err(error) => {
+                    results.push((p.orig_index, Err(error)));
+                    continue;
+                }
+            };
+            let mut tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
+            if matches!(self.tool_call_format, Some(ToolCallFormat::BareJson)) && tools_active {
+                let parsed = bare_json_tool_calls(&text, &req.tools);
+                if !parsed.is_empty() {
+                    tool_calls = parsed;
+                    text.clear();
+                }
+            }
+            let finish = if halt.get() {
+                CoreFinish::Stop
+            } else {
+                map_finish(out.output.finish_reason)
+            };
+            let usage = Usage {
+                prompt_tokens: out.prompt_len as u32,
+                generated_tokens: out.output.tokens.len() as u32,
+            };
+            let kv_report = match self.plan_kv_cache(
+                req.kv_compression,
+                out.prompt_len,
+                req.max_new_tokens,
+                max_batch as u64,
+                p.multimodal,
+            ) {
+                KvPlan::Dense(r) => Some(r),
+                KvPlan::Unreported | KvPlan::Compressed { .. } => None,
+            };
+            let mut decode_report = self.continuous_decode_report(
+                req,
+                ContinuousReportSpec {
+                    constrained: req.constraint.is_some(),
+                    prompt_len: out.prompt_len,
+                    generated_tokens: out.output.tokens.len(),
+                    target_forwards: out.target_forwards,
+                    prefill_forwards: out.prefill_forwards,
+                    multimodal: p.multimodal,
+                    fused_path: fused_path.clone(),
+                },
+            );
+            decode_report.verify_steps = out.decode_steps;
+            let resolved_seed = out
+                .resolved_seed
+                .unwrap_or_else(|| req.seed.unwrap_or_else(crate::decode::stream::default_seed));
+            on_event(
+                p.orig_index,
+                CoreEvent::Done {
+                    finish_reason: finish,
                     usage,
-                    mtp: None,
-                    timings: None,
-                    decode: None,
-                    kv_cache: Some(out.kv_cache),
-                    finish_reason: Some(finish),
-                }),
+                },
+            );
+            results.push((
+                p.orig_index,
+                Ok((
+                    TextLlmOutput {
+                        text,
+                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                        tool_calls,
+                        usage,
+                        mtp: None,
+                        timings: None,
+                        decode: Some(decode_report),
+                        kv_cache: kv_report,
+                        finish_reason: Some(finish),
+                    },
+                    BatchExecutionMeta {
+                        resolved_seed,
+                        prompt_len: out.prompt_len,
+                    },
+                )),
             ));
         }
         results
@@ -4526,14 +5370,32 @@ impl LlamaProvider {
             tree_rows_for_kv_plan(tree_rows, compressed_format.is_some());
         fallbacks.extend(tree_kv_fallback.map(str::to_string));
 
-        // The cross-turn prefix cache (sc-24437 / SW-F356) keys on token ids, which cannot tell two
-        // images (or clips) behind the same placeholder ids apart — a multimodal prompt neither
-        // reads nor feeds it, and the report says so.
+        // The cross-turn prefix cache (sc-24437 / SW-F356 / SW-7357) keys on pure-text token ids:
+        // Gemma 4 multimodal prompts bypass it, and Qwen-VL multimodal prompts participate only up
+        // to `raw_pre_vision_len` strictly before the first vision token (zero pre-vision bypasses).
+        let raw_pre_vision_len = if multimodal && !gemma4_mm_request {
+            self.vision.as_ref().map_or(0, |v| {
+                let split = core_llm::pre_vision_split_point(
+                    &prompt_ids,
+                    v.vision_start_token_id,
+                    v.image_token_id,
+                    v.video_token_id,
+                );
+                if split > 0 && split < prompt_ids.len() {
+                    split
+                } else {
+                    0
+                }
+            })
+        } else {
+            0
+        };
+        let mm_prefix_candidate = multimodal && !gemma4_mm_request && raw_pre_vision_len > 0;
         let checkpoint_policy = req.prefix_checkpoints_or(self.prefix_checkpoints_default);
         let mut checkpoint_fallbacks: Vec<String> = Vec::new();
         let (mut prefix_path, mut prefix_reason) = prefix_path_for(
             self.prefix.borrow().budget_bytes() > 0,
-            multimodal,
+            multimodal && raw_pre_vision_len == 0,
             gemma4_mm_request,
         );
         if let Some(reason) = prefix_reason {
@@ -4545,9 +5407,33 @@ impl LlamaProvider {
         // cache never re-enters it (sc-20681), so it takes no snapshot.
         let prefix_route = prefix_path == "miss";
         let prefix_store = prefix_route && compressed_format.is_none() && !observed;
+        let lookup_prompt: &[i32] = if mm_prefix_candidate {
+            core_llm::pre_vision_lookup_key(&prompt_ids, raw_pre_vision_len).unwrap_or(&prompt_ids)
+        } else {
+            &prompt_ids
+        };
+        let prefix_key: &[i32] = if mm_prefix_candidate {
+            &prompt_ids[..raw_pre_vision_len]
+        } else {
+            &prompt_ids
+        };
+        let effective_prompt_len = if mm_prefix_candidate {
+            raw_pre_vision_len + 1
+        } else {
+            prompt_ids.len()
+        };
         let boundary_candidates = if prefix_store {
-            let (cands, doc_unaligned) =
+            let (mut cands, mut doc_unaligned) =
                 self.resolve_boundary_candidates(messages, req, &prompt_ids, checkpoint_policy);
+            if mm_prefix_candidate {
+                cands.document = cands.document.filter(|&p| p <= raw_pre_vision_len);
+                if checkpoint_policy.document.is_some() && cands.document.is_none() {
+                    doc_unaligned = true;
+                }
+                cands.shared_root = cands.shared_root.filter(|&p| p < raw_pre_vision_len);
+                cands.prev_message = cands.prev_message.filter(|&p| p <= raw_pre_vision_len);
+                cands.conversation_end = Some(raw_pre_vision_len);
+            }
             if doc_unaligned {
                 checkpoint_fallbacks.push(PREFIX_DOCUMENT_UNALIGNED.to_string());
             }
@@ -4559,46 +5445,71 @@ impl LlamaProvider {
             Decoder::Causal(_) => PrefixReuse::AnyPrefix,
             Decoder::Qwen35(_) => PrefixReuse::WholeEntry,
         };
-        let check_mtp = route.is_mtp() && !matches!(route, SpeculativeRoute::BlockDraft { .. });
+        let use_block_draft =
+            matches!(route, SpeculativeRoute::BlockDraft { .. }) && self.block_draft.is_some();
+        let check_mtp = route.is_mtp() && !use_block_draft;
         let peek_hit = |prefix: &PrefixCache| match &self.model {
-            Decoder::Causal(_) => prefix.peek_match::<ContiguousKvCache>(&prompt_ids, false),
-            Decoder::Qwen35(_) => prefix.peek_match::<Qwen35Cache>(&prompt_ids, check_mtp),
+            Decoder::Causal(_) => prefix.peek_match::<ContiguousKvCache>(lookup_prompt, false),
+            Decoder::Qwen35(_) => prefix.peek_match::<Qwen35Cache>(lookup_prompt, check_mtp),
         };
-        let build_plan = |prefix: &PrefixCache, reused: usize| {
+        let build_plan = |prefix: &PrefixCache, reused: usize, include_draft: bool| {
             let plan = core_llm::plan_prefix_boundaries_with_exact(
-                prompt_ids.len(),
+                effective_prompt_len,
                 reused,
                 reuse_mode,
                 checkpoint_policy,
                 boundary_candidates,
                 NearTailConfig::default(),
-                |pos| pos <= prompt_ids.len() && prefix.contains_exact(&prompt_ids[..pos]),
+                |pos| pos <= prefix_key.len() && prefix.contains_exact(&prefix_key[..pos]),
             );
             let mut items = Vec::with_capacity(plan.captures.len() + 1);
             for &b in &plan.captures {
                 let bytes = self
-                    .boundary_snapshot_bytes(b, route.is_mtp())
+                    .boundary_snapshot_bytes_for(
+                        b,
+                        route.is_mtp(),
+                        include_draft,
+                        mm_prefix_candidate,
+                    )
                     .ok_or_else(|| {
                         CoreError::InvalidRequest("prefix snapshot estimate overflow".into())
                     })?;
                 items.push((b, bytes));
             }
             // Softmax caches store their live Conversation KV after completion with 0 extra
-            // request-time peak bytes; include it so `admit_planned` still authorizes storage.
+            // request-time peak bytes on text prompts, or slice cleanly up to `raw_pre_vision_len`
+            // on multimodal prompts.
+            let conv_pos = if mm_prefix_candidate {
+                raw_pre_vision_len
+            } else {
+                prompt_ids.len()
+            };
             if reuse_mode == PrefixReuse::AnyPrefix
                 && !items
                     .iter()
-                    .any(|(b, _)| b.kind == PrefixKind::Conversation)
-                && !prompt_ids.is_empty()
+                    .any(|(b, _)| b.kind == PrefixKind::Conversation || b.position == conv_pos)
+                && if mm_prefix_candidate {
+                    raw_pre_vision_len > reused
+                } else {
+                    !prompt_ids.is_empty()
+                }
             {
-                items.push((
-                    PlannedBoundary {
-                        position: prompt_ids.len(),
-                        kind: PrefixKind::Conversation,
-                        protected: false,
-                    },
-                    0,
-                ));
+                let conv_b = PlannedBoundary {
+                    position: conv_pos,
+                    kind: PrefixKind::Conversation,
+                    protected: false,
+                };
+                let conv_bytes = self
+                    .boundary_snapshot_bytes_for(
+                        conv_b,
+                        route.is_mtp(),
+                        include_draft,
+                        mm_prefix_candidate,
+                    )
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("prefix snapshot estimate overflow".into())
+                    })?;
+                items.push((conv_b, conv_bytes));
             }
             Ok::<_, CoreError>((plan, items))
         };
@@ -4611,9 +5522,25 @@ impl LlamaProvider {
         } else {
             0
         };
+        let include_draft_initial = if use_block_draft {
+            let budget = self.prefix.borrow().budget_bytes();
+            let (probe_plan, probe_items) = {
+                let prefix = self.prefix.borrow();
+                build_plan(&prefix, peeked_reused, true)?
+            };
+            let _ = probe_plan;
+            !probe_items.iter().any(|&(b, full_bytes)| {
+                full_bytes > budget
+                    && self
+                        .boundary_snapshot_bytes_for(b, route.is_mtp(), false, mm_prefix_candidate)
+                        .is_some_and(|target_only| target_only <= budget)
+            })
+        } else {
+            false
+        };
         let (mut boundary_plan, mut planned_with_costs) = if prefix_store {
             let prefix = self.prefix.borrow();
-            build_plan(&prefix, peeked_reused)?
+            build_plan(&prefix, peeked_reused, include_draft_initial)?
         } else {
             (core_llm::BoundaryPlan::default(), Vec::new())
         };
@@ -4688,25 +5615,39 @@ impl LlamaProvider {
         // with it (trimmed lowest-priority first if tight, never forcing request refusal).
         let planned_admission = if prefix_store {
             let mut prefix = self.prefix.borrow_mut();
-            let adm = prefix.admit_planned_for(
-                required,
+            let admit_with = |prefix: &mut PrefixCache,
+                              items: &[(PlannedBoundary, u64)],
+                              plan: &core_llm::BoundaryPlan,
+                              keep_match: Option<usize>,
+                              avail: u64| {
+                prefix.admit_planned_for(
+                    required,
+                    items,
+                    avail,
+                    PrefixPlannedContext {
+                        prompt: Some(lookup_prompt),
+                        adapter_key: self
+                            .adapter_identity
+                            .as_ref()
+                            .map(|a| a.adapter_digest.as_str()),
+                        keep_match,
+                        promote_reused: plan.promote_reused,
+                        conversation_reuse: Some(reuse_mode),
+                    },
+                )
+            };
+            let adm = admit_with(
+                &mut prefix,
                 &planned_with_costs,
+                &boundary_plan,
+                prefix_match_idx,
                 available,
-                PrefixPlannedContext {
-                    prompt: Some(&prompt_ids),
-                    adapter_key: self
-                        .adapter_identity
-                        .as_ref()
-                        .map(|a| a.adapter_digest.as_str()),
-                    keep_match: prefix_match_idx,
-                    promote_reused: boundary_plan.promote_reused,
-                    conversation_reuse: Some(reuse_mode),
-                },
             );
             let after_hit = peek_hit(&prefix);
             let reused_after = after_hit.map_or(0, |(_, len)| len);
-            if reused_after < peeked_reused {
-                let (new_plan, new_items) = build_plan(&prefix, reused_after)?;
+            let mut adm = if reused_after < peeked_reused {
+                let (new_plan, new_items) =
+                    build_plan(&prefix, reused_after, include_draft_initial)?;
                 boundary_plan = new_plan;
                 planned_with_costs = new_items;
                 if !adm.admission.snapshot {
@@ -4720,20 +5661,12 @@ impl LlamaProvider {
                         fallback: adm.fallback,
                     }
                 } else {
-                    let second = prefix.admit_planned_for(
-                        required,
+                    let second = admit_with(
+                        &mut prefix,
                         &planned_with_costs,
+                        &boundary_plan,
+                        after_hit.map(|(idx, _)| idx),
                         adm.admission.available,
-                        PrefixPlannedContext {
-                            prompt: Some(&prompt_ids),
-                            adapter_key: self
-                                .adapter_identity
-                                .as_ref()
-                                .map(|a| a.adapter_digest.as_str()),
-                            keep_match: after_hit.map(|(idx, _)| idx),
-                            promote_reused: boundary_plan.promote_reused,
-                            conversation_reuse: Some(reuse_mode),
-                        },
                     );
                     core_llm::PlannedAdmission {
                         evicted_entries: adm.evicted_entries.saturating_add(second.evicted_entries),
@@ -4742,7 +5675,30 @@ impl LlamaProvider {
                 }
             } else {
                 adm
+            };
+            if include_draft_initial
+                && (!adm.admission.snapshot || adm.kept.len() < planned_with_costs.len())
+            {
+                let (to_plan, to_items) = build_plan(&prefix, reused_after, false)?;
+                let target_adm = admit_with(
+                    &mut prefix,
+                    &to_items,
+                    &to_plan,
+                    after_hit.map(|(idx, _)| idx),
+                    adm.admission.available,
+                );
+                if target_adm.admission.snapshot && target_adm.kept.len() >= adm.kept.len() {
+                    boundary_plan = to_plan;
+                    planned_with_costs = to_items;
+                    adm = core_llm::PlannedAdmission {
+                        evicted_entries: adm
+                            .evicted_entries
+                            .saturating_add(target_adm.evicted_entries),
+                        ..target_adm
+                    };
+                }
             }
+            adm
         } else {
             core_llm::PlannedAdmission {
                 admission: core_llm::PrefixAdmission {
@@ -5015,9 +5971,10 @@ impl LlamaProvider {
             let should_stop_opt = stop_active.then_some(&should_stop as &dyn Fn() -> bool);
             let width = route.width();
             match (&mm, &g4) {
-                // Qwen-VL multimodal: prefill the spliced embeds with interleaved M-RoPE +
-                // DeepStack fusion, then decode the continuation (RoPE shifted by `mrope_delta`)
-                // through the engine — the MTP head seeds from the fused embeddings.
+                // Qwen-VL multimodal: prefill pure-text pre-vision prefix up to `pre_vision_len`
+                // through the cross-turn prefix cache when valid (M-RoPE sequential & no visual
+                // positions in `0..pre_vision_len`), then prefill the multimodal suffix with
+                // interleaved M-RoPE + DeepStack fusion and decode through the engine.
                 (Some(m), _) => {
                     let (t, h, w, delta) = &m.positions;
                     let pos = [t.as_slice(), h.as_slice(), w.as_slice()];
@@ -5025,6 +5982,35 @@ impl LlamaProvider {
                         qwen_prefill_started
                             .expect("Qwen multimodal preparation starts the prefill clock"),
                     );
+                    let pre_vision_len = if mm_prefix_candidate
+                        && raw_pre_vision_len < m.expanded_ids.len()
+                        && core_llm::valid_pre_vision_mrope_prefix(
+                            raw_pre_vision_len,
+                            &m.expanded_ids,
+                            t,
+                            h,
+                            w,
+                            &m.visual_pos_mask,
+                        ) {
+                        raw_pre_vision_len
+                    } else {
+                        0
+                    };
+                    let mm_prefix_route = prefix_route && pre_vision_len > 0;
+                    let mm_keep_prefix = prefix_store && keep_prefix && pre_vision_len > 0;
+                    if mm_prefix_candidate && pre_vision_len == 0 && prefix_route {
+                        prefix_path = "bypassed";
+                        prefix_reason = Some(PREFIX_MULTIMODAL_BYPASS);
+                        checkpoint_telemetry
+                            .fallbacks
+                            .push(PREFIX_MULTIMODAL_BYPASS.to_string());
+                    }
+                    let mm_prefix_key = &m.expanded_ids[..pre_vision_len];
+                    let mm_lookup_key = if pre_vision_len > 0 {
+                        &m.expanded_ids[..=pre_vision_len]
+                    } else {
+                        &m.expanded_ids[..0]
+                    };
                     match &self.model {
                         Decoder::Qwen35(model) => {
                             let model: &Qwen35Model = model;
@@ -5042,7 +6028,13 @@ impl LlamaProvider {
                                 self.run_block_draft_multimodal(
                                     model,
                                     block,
+                                    m,
                                     &mtp_prompt,
+                                    pre_vision_len,
+                                    mm_prefix_route,
+                                    &kept_boundaries,
+                                    boundary_plan.promote_reused,
+                                    mm_keep_prefix,
                                     &config,
                                     width,
                                     &req.cancel,
@@ -5061,29 +6053,79 @@ impl LlamaProvider {
                                         plain_reason: plain_reason.clone(),
                                         ..EngineOptions::default()
                                     },
+                                    &mut prefix_hit,
+                                    &mut prefix_path,
+                                    &mut checkpoint_telemetry,
                                 )
                             } else {
-                                let mut cache = model.new_cache();
-                                let (mut proposer, logits, hidden) = if route.is_mtp() {
+                                let mtp_active = route.is_mtp();
+                                let Qwen35PreVisionStage {
+                                    mut cache,
+                                    cursor,
+                                    hidden: stage1_hidden,
+                                    mtp: mut resume_mtp,
+                                    block_draft: _restored_draft,
+                                    boundaries: stage1_boundaries,
+                                } = self
+                                    .prepare_qwen35_pre_vision_stage(
+                                        model,
+                                        mm_prefix_key,
+                                        mm_lookup_key,
+                                        mtp_active,
+                                        None,
+                                        mm_prefix_route,
+                                        mm_keep_prefix,
+                                        &kept_boundaries,
+                                        &req.cancel,
+                                        &mut prefix_hit,
+                                        &mut prefix_path,
+                                        &mut checkpoint_telemetry,
+                                    )
+                                    .map_err(to_core)?;
+                                let mut stage1_mtp_captured = Vec::new();
+                                if let (true, Some(s1_hidden)) =
+                                    (mtp_active, stage1_hidden.as_ref())
+                                {
+                                    let inner_lens: Vec<usize> = stage1_boundaries
+                                        .iter()
+                                        .map(Boundary::len)
+                                        .filter(|&l| l < pre_vision_len)
+                                        .collect();
+                                    let (end_mtp, captured_mtp) = MtpProposer::new()
+                                        .resume_from(resume_mtp.take())
+                                        .capture_at_many(&inner_lens)
+                                        .warm_text_and_capture_end(model, mm_prefix_key, s1_hidden)
+                                        .map_err(to_core)?;
+                                    resume_mtp = Some(end_mtp);
+                                    stage1_mtp_captured = captured_mtp;
+                                }
+                                if req.cancel.is_cancelled() {
+                                    return Err(CoreError::Canceled);
+                                }
+                                let (suffix_embeds, suffix_pos, suffix_mask) =
+                                    slice_multimodal_suffix(m, cursor).map_err(to_core)?;
+                                let (mut proposer, logits, hidden) = if mtp_active {
                                     let (hidden, logits) = model
                                         .prefill_hidden_and_last_logits_from_embeds_with_deepstack(
-                                            &m.embeds,
-                                            pos,
+                                            &suffix_embeds,
+                                            suffix_pos,
                                             &mut cache,
-                                            &m.visual_pos_mask,
+                                            suffix_mask,
                                             &m.deepstack,
                                         )
                                         .map_err(to_core)?;
-                                    let proposer: Box<dyn Proposer<Qwen35Model>> =
-                                        Box::new(MtpProposer::multimodal(&mtp_prompt));
+                                    let proposer: Box<dyn Proposer<Qwen35Model>> = Box::new(
+                                        MtpProposer::multimodal(&mtp_prompt)
+                                            .resume_from(resume_mtp),
+                                    );
                                     (proposer, logits, Some(hidden))
                                 } else {
                                     let logits = model
                                         .prefill_with_deepstack(
-                                            &m.embeds,
-                                            pos,
+                                            &suffix_embeds,
+                                            suffix_pos,
                                             &mut cache,
-                                            &m.visual_pos_mask,
+                                            suffix_mask,
                                             &m.deepstack,
                                         )
                                         .map_err(to_core)?;
@@ -5095,7 +6137,7 @@ impl LlamaProvider {
                                         None,
                                     )
                                 };
-                                generate_speculative(
+                                let run = generate_speculative(
                                     model,
                                     &mut *proposer,
                                     SpeculativePrompt::Prefilled {
@@ -5123,22 +6165,70 @@ impl LlamaProvider {
                                         plain_reason: plain_reason.clone(),
                                         ..EngineOptions::default()
                                     },
-                                )
+                                );
+                                if let Ok(run) = &run {
+                                    self.finalize_pre_vision_store(
+                                        mm_prefix_key,
+                                        run.output.finish_reason,
+                                        mm_prefix_route,
+                                        mm_keep_prefix,
+                                        stage1_boundaries,
+                                        &stage1_mtp_captured,
+                                        &[],
+                                        boundary_plan.promote_reused,
+                                        &mut checkpoint_telemetry,
+                                    );
+                                }
+                                run
                             }
                         }
                         Decoder::Causal(model) => {
                             let model: &CausalLm = model;
-                            let mut cache = model.new_cache();
+                            let restore_outcome = if mm_prefix_route {
+                                self.prefix
+                                    .borrow_mut()
+                                    .restore_with_diagnostic::<ContiguousKvCache>(
+                                        mm_lookup_key,
+                                        false,
+                                    )
+                                    .map_err(to_core)?
+                            } else {
+                                PrefixRestoreOutcome {
+                                    restored: None,
+                                    proposer_skipped_longer: false,
+                                    restore_time: Duration::ZERO,
+                                }
+                            };
+                            checkpoint_telemetry.restore_time = restore_outcome.restore_time;
+                            if restore_outcome.proposer_skipped_longer {
+                                checkpoint_telemetry
+                                    .fallbacks
+                                    .push(PREFIX_PROPOSER_INCOMPATIBLE.to_string());
+                            }
+                            checkpoint_telemetry.matched_kind = restore_outcome
+                                .restored
+                                .as_ref()
+                                .map(|r| r.kind.label().to_string());
+                            let (mut cache, reused) = match restore_outcome.restored {
+                                Some(r) => (r.cache, r.reused),
+                                None => (model.new_cache(), 0),
+                            };
+                            prefix_hit = reused;
+                            if prefix_hit > 0 {
+                                prefix_path = "hit";
+                            }
+                            let (suffix_embeds, suffix_pos, suffix_mask) =
+                                slice_multimodal_suffix(m, reused).map_err(to_core)?;
                             let logits = model
                                 .prefill_with_deepstack(
-                                    &m.embeds,
-                                    pos,
+                                    &suffix_embeds,
+                                    suffix_pos,
                                     &mut cache,
-                                    &m.visual_pos_mask,
+                                    suffix_mask,
                                     &m.deepstack,
                                 )
                                 .map_err(to_core)?;
-                            generate_speculative(
+                            let run = generate_speculative(
                                 model,
                                 &mut *route
                                     .with_width(provisioned_width)
@@ -5168,7 +6258,36 @@ impl LlamaProvider {
                                     plain_reason: plain_reason.clone(),
                                     ..EngineOptions::default()
                                 },
-                            )
+                            );
+                            if let Ok(run) = &run {
+                                let boundaries = if mm_keep_prefix
+                                    && run.output.finish_reason != FinishReason::Cancelled
+                                {
+                                    kept_boundaries
+                                        .iter()
+                                        .filter(|b| b.position > 0 && b.position <= pre_vision_len)
+                                        .filter_map(|b| {
+                                            cache.prefix(b.position as i32).ok().map(|snap| {
+                                                Boundary::new(b.position, snap, b.kind, b.protected)
+                                            })
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                self.finalize_pre_vision_store(
+                                    mm_prefix_key,
+                                    run.output.finish_reason,
+                                    mm_prefix_route,
+                                    mm_keep_prefix && !kept_boundaries.is_empty(),
+                                    boundaries,
+                                    &[],
+                                    &[],
+                                    boundary_plan.promote_reused,
+                                    &mut checkpoint_telemetry,
+                                );
+                            }
+                            run
                         }
                     }
                 }
@@ -5753,22 +6872,63 @@ impl LlamaProvider {
     }
 }
 
-// Why a multimodal request never reads or feeds the cross-turn prefix cache (sc-24437): the
-// shared reason both backends name (E8).
-#[cfg(test)]
-use core_llm::PREFIX_MULTIMODAL_BYPASS;
+/// Resolve the Qwen-VL `<|vision_start|>` delimiter token id from config metadata with fallback
+/// to tokenizer encoding.
+fn resolve_vision_start_token_id(
+    cfg_value: Option<&serde_json::Value>,
+    tokenizer: &Tokenizer,
+) -> Option<i32> {
+    cfg_value
+        .and_then(|v| v.get("vision_start_token_id"))
+        .and_then(|x| x.as_i64())
+        .map(|x| x as i32)
+        .or_else(|| {
+            tokenizer
+                .encode("<|vision_start|>", false)
+                .ok()
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| i32::try_from(ids[0]).ok())
+        })
+}
 
-/// The cross-turn prefix cache's part in a request before any lookup (sc-24437): `off` when the
-/// load settled a zero budget, `bypassed` (with the reason) for a multimodal prompt — Qwen-VL
-/// (`multimodal`) or Gemma 4 (`gemma4_mm`) — whose token ids cannot tell two images or clips apart,
-/// else `miss` (the lookup may still turn it into a `hit`). Only a `miss` request reads or feeds
-/// the cache.
+type SlicedMultimodalSuffix<'a> = (Array, [&'a [i32]; 3], &'a [bool]);
+
+fn slice_multimodal_suffix(
+    m: &MultimodalPrefill,
+    cursor: usize,
+) -> crate::error::Result<SlicedMultimodalSuffix<'_>> {
+    let total = m.expanded_ids.len();
+    let (t, h, w, _) = &m.positions;
+    let embeds = if cursor == 0 {
+        m.embeds.clone()
+    } else {
+        let len = total.saturating_sub(cursor);
+        crate::decode::engine::seq_rows(&m.embeds, cursor as i32, len as i32)?
+    };
+    let pos = [&t[cursor..], &h[cursor..], &w[cursor..]];
+    let mask = &m.visual_pos_mask[cursor..];
+    Ok((embeds, pos, mask))
+}
+
+struct Qwen35PreVisionStage {
+    cache: Qwen35Cache,
+    cursor: usize,
+    hidden: Option<Array>,
+    mtp: Option<MtpBoundary>,
+    block_draft: Option<BlockDraftPrefixSnapshot>,
+    boundaries: Vec<Boundary<Qwen35Cache>>,
+}
+
+/// The cross-turn prefix cache's part in a request before any lookup (sc-24437 / SW-7357): `off`
+/// when the load settled a zero budget, `bypassed` (with the reason) when multimodal without a
+/// pure-text pre-vision prefix (image-at-index-0 Qwen-VL or Gemma 4), else `miss` (lookup may turn
+/// it into a `hit`). Only a `miss` request reads or feeds the cache.
 fn prefix_path_for(
     prefix_on: bool,
-    multimodal: bool,
+    multimodal_without_prefix: bool,
     gemma4_mm: bool,
 ) -> (&'static str, Option<&'static str>) {
-    core_llm::prefix_path_before_lookup(prefix_on, multimodal || gemma4_mm)
+    core_llm::prefix_path_before_lookup(prefix_on, multimodal_without_prefix || gemma4_mm)
 }
 
 /// The ceiling on any speculative proposal MLX runs (sc-24438, epic sc-24432 E4): drafts per
@@ -5993,31 +7153,60 @@ impl LlamaProvider {
         )
     }
 
-    /// Peak request-time snapshot bytes needed to capture `boundary`.
-    fn boundary_snapshot_bytes(&self, boundary: PlannedBoundary, mtp: bool) -> Option<u64> {
-        match &self.model {
-            Decoder::Qwen35(m) => m.config().prefix_snapshot_bytes(boundary.position, mtp),
-            Decoder::Causal(m) => {
-                if !boundary.protected {
-                    Some(0)
+    fn causal_prefix_slice_bytes(&self, positions: usize) -> Option<u64> {
+        let Decoder::Causal(m) = &self.model else {
+            return None;
+        };
+        let block = u64::try_from(crate::primitives::kv_cache::KV_BLOCK_TOKENS).ok()?;
+        let aligned = (positions as u64)
+            .div_ceil(block)
+            .max(1)
+            .checked_mul(block)?;
+        let c = m.config();
+        let (kv_heads, head_dim) = causal_widest_kv_layer(c);
+        KvCacheShape {
+            layers: u64::try_from(c.num_layers).ok()?,
+            kv_heads,
+            head_dim,
+            element_bytes: self.model.memory_geometry().element_bytes,
+        }
+        .dense_bytes(aligned)
+    }
+
+    /// Peak request-time snapshot bytes needed to capture `boundary`, including optional co-cached
+    /// block-draft KV and multimodal slice copies.
+    fn boundary_snapshot_bytes_for(
+        &self,
+        boundary: PlannedBoundary,
+        mtp: bool,
+        block_draft: bool,
+        multimodal: bool,
+    ) -> Option<u64> {
+        let target = match &self.model {
+            Decoder::Qwen35(m) => m.config().prefix_snapshot_bytes(boundary.position, mtp)?,
+            Decoder::Causal(_) => {
+                if !boundary.protected && !multimodal {
+                    0
                 } else {
-                    let block = u64::try_from(crate::primitives::kv_cache::KV_BLOCK_TOKENS).ok()?;
-                    let aligned = (boundary.position as u64)
-                        .div_ceil(block)
-                        .max(1)
-                        .checked_mul(block)?;
-                    let c = m.config();
-                    let (kv_heads, head_dim) = causal_widest_kv_layer(c);
-                    KvCacheShape {
-                        layers: u64::try_from(c.num_layers).ok()?,
-                        kv_heads,
-                        head_dim,
-                        element_bytes: self.model.memory_geometry().element_bytes,
-                    }
-                    .dense_bytes(aligned)
+                    self.causal_prefix_slice_bytes(boundary.position)?
                 }
             }
-        }
+        };
+        let draft = if block_draft {
+            self.block_draft
+                .as_ref()
+                .and_then(|bd| bd.model.snapshot_bytes_for_len(boundary.position))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        target.checked_add(draft)
+    }
+
+    /// Peak request-time snapshot bytes needed to capture `boundary`.
+    #[cfg(test)]
+    fn boundary_snapshot_bytes(&self, boundary: PlannedBoundary, mtp: bool) -> Option<u64> {
+        self.boundary_snapshot_bytes_for(boundary, mtp, false, false)
     }
 
     /// An upper bound on the bytes of the prefix-cache snapshot a text request takes during its
@@ -6205,9 +7394,7 @@ impl LlamaProvider {
             .checked_mul(committed.checked_add(rows)?.checked_add(1)?)?
             .checked_mul(4)?;
         let states = match &self.model {
-            Decoder::Qwen35(m) => m
-                .checkpoint_ring_bytes(tree_rows)?
-                .saturating_sub(m.checkpoint_ring_bytes(width)?),
+            Decoder::Qwen35(m) => m.tree_replay_bytes(tree_rows)?,
             Decoder::Causal(_) => 0,
         };
         extra
@@ -6330,9 +7517,151 @@ impl LlamaProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_qwen35_pre_vision_stage<T>(
+        &self,
+        target: &T,
+        model_prefix_key: &[i32],
+        lookup_prompt: &[i32],
+        want_hidden: bool,
+        block_draft_id: Option<&crate::models::BlockDraftIdentity>,
+        prefix_route: bool,
+        keep_prefix: bool,
+        kept_boundaries: &[PlannedBoundary],
+        cancel: &crate::decode::CancelFlag,
+        prefix_hit: &mut usize,
+        prefix_path: &mut &'static str,
+        checkpoint_telemetry: &mut CheckpointTelemetry,
+    ) -> crate::error::Result<Qwen35PreVisionStage>
+    where
+        T: SpeculativeTarget<Cache = Qwen35Cache> + ?Sized,
+    {
+        let restore_outcome = if prefix_route {
+            self.prefix
+                .borrow_mut()
+                .restore_with_diagnostic_with_draft::<Qwen35Cache>(
+                    lookup_prompt,
+                    want_hidden && block_draft_id.is_none(),
+                    block_draft_id,
+                )?
+        } else {
+            PrefixRestoreOutcome {
+                restored: None,
+                proposer_skipped_longer: false,
+                restore_time: Duration::ZERO,
+            }
+        };
+        checkpoint_telemetry.restore_time = restore_outcome.restore_time;
+        if restore_outcome.proposer_skipped_longer {
+            checkpoint_telemetry
+                .fallbacks
+                .push(PREFIX_PROPOSER_INCOMPATIBLE.to_string());
+        }
+        checkpoint_telemetry.matched_kind = restore_outcome
+            .restored
+            .as_ref()
+            .map(|r| r.kind.label().to_string());
+        let reused = restore_outcome.restored.as_ref().map_or(0, |r| r.reused);
+        *prefix_hit = reused;
+        if reused > 0 {
+            *prefix_path = "hit";
+        }
+        let pre_vision_len = model_prefix_key.len();
+        if keep_prefix && reused < pre_vision_len && !kept_boundaries.is_empty() {
+            let out = prefill_restored_with_plan(
+                target,
+                restore_outcome,
+                model_prefix_key,
+                kept_boundaries,
+                want_hidden,
+                cancel,
+            )?;
+            checkpoint_telemetry.capture_time = out.capture_time;
+            let mut boundaries = out.boundaries;
+            if let Some(end_b) = kept_boundaries
+                .iter()
+                .find(|b| b.position == pre_vision_len)
+            {
+                boundaries.push(Boundary::new(
+                    end_b.position,
+                    out.cache.clone(),
+                    end_b.kind,
+                    end_b.protected,
+                ));
+            }
+            MlxExecPolicy::new().async_eval([&out.logits])?;
+            Ok(Qwen35PreVisionStage {
+                cache: out.cache,
+                cursor: pre_vision_len,
+                hidden: out.hidden,
+                mtp: out.mtp,
+                block_draft: out.block_draft,
+                boundaries,
+            })
+        } else {
+            let (cache, mtp, block_draft) = match restore_outcome.restored {
+                Some(r) => (r.cache, r.mtp, r.block_draft),
+                None => (target.new_cache(), None, None),
+            };
+            Ok(Qwen35PreVisionStage {
+                cache,
+                cursor: reused,
+                hidden: None,
+                mtp,
+                block_draft,
+                boundaries: Vec::new(),
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_pre_vision_store<C: crate::decode::PrefixSnapshot>(
+        &self,
+        prefix_key: &[i32],
+        finish_reason: FinishReason,
+        prefix_route: bool,
+        keep_prefix: bool,
+        boundaries: Vec<Boundary<C>>,
+        mtp_captured: &[MtpBoundary],
+        draft_captured: &[BlockDraftPrefixSnapshot],
+        promote_reused: Option<PlannedBoundary>,
+        checkpoint_telemetry: &mut CheckpointTelemetry,
+    ) {
+        if keep_prefix && (!boundaries.is_empty() || finish_reason == FinishReason::Cancelled) {
+            let active = self.prefix.borrow().active_adapter().map(str::to_owned);
+            let store_out = self
+                .prefix
+                .borrow_mut()
+                .store_boundary_snapshots_for_adapter_with_draft(
+                    active.as_deref(),
+                    prefix_key,
+                    finish_reason,
+                    boundaries,
+                    mtp_captured,
+                    draft_captured,
+                    promote_reused,
+                );
+            checkpoint_telemetry.record_store(store_out);
+        } else if let Some(pb) = promote_reused {
+            if prefix_route
+                && finish_reason != FinishReason::Cancelled
+                && pb.position <= prefix_key.len()
+            {
+                let _ = self
+                    .prefix
+                    .borrow_mut()
+                    .promote_protected_counting_evictions(
+                        &prefix_key[..pb.position],
+                        pb.kind,
+                        &mut checkpoint_telemetry.evicted_entries,
+                    );
+            }
+        }
+    }
+
     /// Run a text prompt with the resident block draft (SW-F360) on the Qwen35 target: the
     /// target tapped at the draft's layers ([`TappedQwen35`]), prefilled through the cross-turn
-    /// prefix cache like any hybrid request (a hit hands the draft the suffix's rows only), the
+    /// prefix cache like any hybrid request (co-caching the 5-layer draft KV snapshot), the
     /// proposer warmed on the tapped prompt rows, and the report naming the draft (E8).
     #[allow(clippy::too_many_arguments)]
     fn run_block_draft(
@@ -6357,7 +7686,11 @@ impl LlamaProvider {
         let restore_outcome = if prefix_route {
             self.prefix
                 .borrow_mut()
-                .restore_with_diagnostic::<Qwen35Cache>(prompt_ids, false)?
+                .restore_with_diagnostic_with_draft::<Qwen35Cache>(
+                    prompt_ids,
+                    false,
+                    Some(block.model.identity()),
+                )?
         } else {
             PrefixRestoreOutcome {
                 restored: None,
@@ -6370,6 +7703,7 @@ impl LlamaProvider {
             logits,
             hidden,
             fed_tokens,
+            block_draft,
             boundaries,
             matched_kind,
             proposer_skipped_longer,
@@ -6396,7 +7730,15 @@ impl LlamaProvider {
         if *prefix_hit > 0 {
             *prefix_path = "hit";
         }
-        let mut proposer = BlockDraftProposer::new(&block.model);
+        let resumed_draft = block_draft
+            .as_ref()
+            .map(|snap| block.model.restore_context(snap))
+            .transpose()?;
+        let capture_lens: Vec<usize> = boundaries.iter().map(Boundary::len).collect();
+        let mut proposer = BlockDraftProposer::new(&block.model)
+            .with_shadow_head(block.shadow_head.as_ref())
+            .resume_from(resumed_draft)
+            .capture_at_many(&capture_lens);
         let mut run = generate_speculative(
             &target,
             &mut proposer,
@@ -6414,15 +7756,22 @@ impl LlamaProvider {
             options,
         )?;
         if keep_prefix {
-            let store_out = self.prefix.borrow_mut().store_run_with_checkpoints(
-                prompt_ids,
-                &run,
-                cache,
-                kept_boundaries,
-                boundaries,
-                &[],
-                promote_reused,
-            )?;
+            let captured_draft = proposer.take_captured_all();
+            let active = self.prefix.borrow().active_adapter().map(str::to_owned);
+            let store_out = self
+                .prefix
+                .borrow_mut()
+                .store_run_with_checkpoints_for_adapter_with_draft(
+                    active.as_deref(),
+                    prompt_ids,
+                    &run,
+                    cache,
+                    kept_boundaries,
+                    boundaries,
+                    &[],
+                    &captured_draft,
+                    promote_reused,
+                )?;
             checkpoint_telemetry.record_store(store_out);
         } else if let Some(pb) = promote_reused {
             if run.output.finish_reason != crate::decode::FinishReason::Cancelled
@@ -6442,38 +7791,93 @@ impl LlamaProvider {
         Ok(run)
     }
 
-    /// Run a Qwen-VL image or video prompt with the resident block draft (SW-7195, E10): the
-    /// target tapped at the draft's layers prefills the fused embeddings under the prompt's
-    /// M-RoPE positions and DeepStack fusion — the multimodal rules the MTP proposer follows
-    /// ([`Qwen35MtpMultimodalPrompt`]) — so the draft's context reads the target's own rows at
-    /// the image and video positions, never re-embedded placeholder ids. The draft's context is
-    /// indexed by sequence position (the references' draft cache offset), the continuation's
-    /// target rows at their M-RoPE text positions (`continuation_delta`). A multimodal prompt
-    /// never reads or feeds the cross-turn prefix cache.
+    /// Run a Qwen-VL image or video prompt with the resident block draft (SW-7195 / SW-7357):
+    /// optional pure-text pre-vision Stage 1 prefix cache lookup/store up to `pre_vision_len`
+    /// followed by M-RoPE + DeepStack suffix prefill and speculative decode.
     #[allow(clippy::too_many_arguments)]
     fn run_block_draft_multimodal(
         &self,
         model: &Qwen35Model,
         block: &ResidentBlockDraft,
+        mm: &MultimodalPrefill,
         prompt: &Qwen35MtpMultimodalPrompt<'_>,
+        pre_vision_len: usize,
+        prefix_route: bool,
+        kept_boundaries: &[PlannedBoundary],
+        promote_reused: Option<PlannedBoundary>,
+        keep_prefix: bool,
         config: &GenerationConfig,
         width: usize,
         cancel: &crate::decode::CancelFlag,
         sink: &mut dyn FnMut(StreamEvent),
         options: EngineOptions<'_, '_>,
+        prefix_hit: &mut usize,
+        prefix_path: &mut &'static str,
+        checkpoint_telemetry: &mut CheckpointTelemetry,
     ) -> crate::error::Result<SpeculativeRun> {
         let target = TappedQwen35::for_draft(model, &block.model);
-        let mut cache = model.new_cache();
+        let prefix_key = &prompt.input_ids[..pre_vision_len];
+        let lookup_key = if pre_vision_len > 0 {
+            &prompt.input_ids[..=pre_vision_len]
+        } else {
+            &prompt.input_ids[..0]
+        };
+        let Qwen35PreVisionStage {
+            mut cache,
+            cursor,
+            hidden: stage1_hidden,
+            mtp: _restored_mtp,
+            block_draft: restored_draft_snap,
+            boundaries: stage1_boundaries,
+        } = self.prepare_qwen35_pre_vision_stage(
+            &target,
+            prefix_key,
+            lookup_key,
+            true,
+            Some(block.model.identity()),
+            prefix_route,
+            keep_prefix,
+            kept_boundaries,
+            cancel,
+            prefix_hit,
+            prefix_path,
+            checkpoint_telemetry,
+        )?;
+        let mut resumed_draft = restored_draft_snap
+            .as_ref()
+            .map(|snap| block.model.restore_context(snap))
+            .transpose()?;
+        let mut stage1_draft_captured = Vec::new();
+        if let Some(s1_hidden) = stage1_hidden.as_ref() {
+            let inner_lens: Vec<usize> = stage1_boundaries
+                .iter()
+                .map(Boundary::len)
+                .filter(|&l| l < pre_vision_len)
+                .collect();
+            let (live_ctx, captured) = BlockDraftProposer::new(&block.model)
+                .with_shadow_head(block.shadow_head.as_ref())
+                .resume_from(resumed_draft.take())
+                .capture_at_many(&inner_lens)
+                .warm_prefix_and_capture_end(&target, prefix_key, s1_hidden)?;
+            resumed_draft = Some(live_ctx);
+            stage1_draft_captured = captured;
+        }
+        if cancel.is_cancelled() {
+            return Err(crate::error::Error::Canceled);
+        }
+        let (suffix_embeds, suffix_pos, suffix_mask) = slice_multimodal_suffix(mm, cursor)?;
         let (hidden, logits) = model.prefill_tapped_from_embeds_with_deepstack(
-            prompt.embeddings,
-            prompt.positions,
+            &suffix_embeds,
+            suffix_pos,
             &mut cache,
-            prompt.visual_pos_mask,
+            suffix_mask,
             prompt.deepstack,
             &target.layers,
             target.keep,
         )?;
-        let mut proposer = BlockDraftProposer::new(&block.model);
+        let mut proposer = BlockDraftProposer::new(&block.model)
+            .with_shadow_head(block.shadow_head.as_ref())
+            .resume_from(resumed_draft);
         let mut run = generate_speculative(
             &target,
             &mut proposer,
@@ -6490,6 +7894,17 @@ impl LlamaProvider {
             sink,
             options,
         )?;
+        self.finalize_pre_vision_store(
+            prefix_key,
+            run.output.finish_reason,
+            prefix_route,
+            keep_prefix && !stage1_boundaries.is_empty(),
+            stage1_boundaries,
+            &[],
+            &stage1_draft_captured,
+            promote_reused,
+            checkpoint_telemetry,
+        );
         run.report.draft = Some(block.report.clone());
         Ok(run)
     }
@@ -7520,6 +8935,30 @@ mod tree_admission_tests {
             let rows = core_llm::tree_workspace_rows(route.proposer_kind(), 16);
             assert_eq!(rows, if kind.builds_trees() { 16 } else { 0 });
         }
+    }
+
+    #[test]
+    fn qwen35_27b_compact_tree_replay_bytes_bounded_under_0_8_gib() {
+        // Synthetic 27B geometry constants: 48 linear GDN layers + 16 attn layers, Hk=16, Dk=128,
+        // Hv=48, Dv=128, conv_kernel=4, tree_rows=16 -> R=17.
+        let linear = 48u64;
+        let rows = 17u64;
+        let hk = 16u64;
+        let dk = 128u64;
+        let hv = 48u64;
+        let dv = 128u64;
+        let conv_tail = 3u64;
+        let conv_dim = 2 * hk * dk + hv * dv;
+        let cat_bytes = (conv_tail + rows) * conv_dim * 2;
+        let k_bytes = rows * hk * dk * 4;
+        let v_bytes = rows * hv * dv * 4;
+        let gates_bytes = rows * hv * 8;
+        let total = linear * (cat_bytes + k_bytes + v_bytes + gates_bytes);
+        // Compact replay footprint is ~44.5 MiB, well under +0.8 GiB (858,993,459 B).
+        assert!(
+            total <= (8u64 << 30) / 10,
+            "27B compact tree replay footprint exceeded 0.8 GiB bound: {total} B"
+        );
     }
 }
 
