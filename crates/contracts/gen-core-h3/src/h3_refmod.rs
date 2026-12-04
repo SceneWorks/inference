@@ -114,6 +114,17 @@ pub fn request_refmod_resolution(
     conditioning: &[Conditioning],
     composition: Option<&RefModComposition>,
 ) -> Result<RefModResolution> {
+    let identity = RefModComposition::default();
+    // The resolver enforces the row, copy and strength limits, so its blocks always satisfy
+    // `Ref2VaReferences::validate_refmods` (at most 16 rows x 10 copies, strengths in (0, 1]).
+    Ok(resolve_composition(
+        &request_stack_entries(conditioning)?,
+        composition.unwrap_or(&identity),
+    )?)
+}
+
+/// The request's RefMods as the resolver's stack entries, each checked to hold an H3 latent.
+pub fn request_stack_entries(conditioning: &[Conditioning]) -> Result<Vec<RefModStackEntry<'_>>> {
     let mut entries = Vec::new();
     for (i, (latent, strength, options)) in request_refmod_entries(conditioning).enumerate() {
         if latent.channels() != REFMOD_LATENT_CHANNELS {
@@ -125,13 +136,7 @@ pub fn request_refmod_resolution(
         }
         entries.push(RefModStackEntry::for_latent(latent, strength, options));
     }
-    let identity = RefModComposition::default();
-    // The resolver enforces the row, copy and strength limits, so its blocks always satisfy
-    // `Ref2VaReferences::validate_refmods` (at most 16 rows x 10 copies, strengths in (0, 1]).
-    Ok(resolve_composition(
-        &entries,
-        composition.unwrap_or(&identity),
-    )?)
+    Ok(entries)
 }
 
 /// The request's effective RefMod blocks, in packed order — one [`RefModReference`] per resolved

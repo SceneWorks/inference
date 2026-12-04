@@ -161,7 +161,7 @@ pub enum FamilyExtensionKind {
     H3Reference,
     /// MiniMax-H3 RefMod composition (`H3Extension::refmods`, SW-6059): retention, signed axes,
     /// scramble seed and the denoising-step curve. Honoured by the H3 video routes and by
-    /// MiniMax-H3-Image, which refuses a non-flat denoising-step curve.
+    /// MiniMax-H3-Image.
     H3RefMods,
     /// LTX-2.3 / LTX-2.5 DFR / duration-head / uncensored-enhancer controls (`LtxExtension`).
     Ltx,

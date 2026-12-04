@@ -1,5 +1,5 @@
 rem SW-7366 - candle/CUDA: H3-Image renders from every RefMod kind -
-rem h3_image_refmod_real::h3_image_renders_from_every_refmod_kind_cuda. Eighteen 1024x1024 bf16 renders
+rem h3_image_refmod_real::h3_image_renders_from_every_refmod_kind_cuda. Twenty-two 1024x1024 bf16 renders
 rem and five RefMod extractions in one process, from images the run renders or draws itself. The
 rem identity score is reported, never gated. Materializes under CANDLE_GEN_MODELS_ROOT - a verified row
 rem is a no-op - the image DiT, VAE and tokenizer, MiniMax-H3's text encoder shards 1-12, vision tower

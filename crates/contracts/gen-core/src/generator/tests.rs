@@ -3661,7 +3661,7 @@ fn refmod_latent_is_default_denied_and_strength_is_floored() {
 /// `extensions.h3.refmods` is accepted on the routes that declare `H3RefMods` (H3 video, SW-6059,
 /// and H3-Image, SW-7366), refused with an actionable message on any other, and its values are
 /// validated even when the request carries no RefMod (a step curve is valid with native references
-/// alone on H3 video; H3-Image's own contract refuses it, see gen-core-h3's `h3_image_refmod`).
+/// alone).
 #[test]
 fn refmod_composition_is_gated_to_the_h3_routes_and_validated() {
     use crate::refmod::{RefModComposition, RefModCurveEnvelope};
@@ -3710,7 +3710,7 @@ fn refmod_composition_is_gated_to_the_h3_routes_and_validated() {
         "minimax_h3_image",
         &req(RefModComposition {
             retention: 0.5,
-            ..Default::default()
+            ..curve_only.clone()
         }),
     )
     .expect("H3-Image accepts a RefMod composition");

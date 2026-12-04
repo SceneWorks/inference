@@ -471,8 +471,9 @@ jobs:
     # `rw-mage` by default; the `-cv-validation` profiles select the `cv-validation` label instead.
     # The label alone decides the Mac.
     runs-on: [self-hosted, macOS, ARM64, "${{ endsWith(inputs.profile, '-cv-validation') && 'cv-validation' || 'rw-mage' }}"]
-    # A cold Mac fetches ~140 GB before the build. The step limits leave time for the upload.
-    timeout-minutes: 600
+    # A cold Mac fetches ~140 GB before the build, and one whose cache is a network mount then
+    # copies it to local disk. The step limits leave time for the upload.
+    timeout-minutes: 660
     env:
       MLX_GEN_MODELS_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
     steps:
@@ -487,6 +488,10 @@ jobs:
       - name: Materialize the probe weights
         timeout-minutes: 220
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/materialize-the-probe-weights.sh
+      # ~135 GB takes ~16 minutes at the share's 150 MB/s; nothing is copied from a local cache.
+      - name: Stage the probe weights on local disk
+        timeout-minutes: 60
+        run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/stage-the-probe-weights-locally.sh
       - name: Set up the MLX build environment
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/set-up-the-mlx-build-environment.sh
       # The Metal lease waits up to 150 minutes and the process guard stops the test after 180.
@@ -494,6 +499,9 @@ jobs:
         timeout-minutes: 345
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 9000 -- /bin/bash -e {0}
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/run-the-refmod-identity-probe.sh
+      - name: Remove the staged weights
+        if: always()
+        run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/remove-the-staged-weights.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

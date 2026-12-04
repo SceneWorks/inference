@@ -99,6 +99,9 @@ pub struct ImageRequestShape {
     /// ([`gen_core_h3::h3_image_refmod`]). A slot is a stored latent: it adds DiT rows, and no
     /// vision, label or VAE-encode work. No reference and no RefMod slot is `text2image`.
     pub refmods: Vec<(usize, usize)>,
+    /// Whether a denoising-step curve re-mixes the slots, which holds their blurred rows as well
+    /// ([`gen_core_h3::h3_image_refmod::image_step_curve_bytes`]).
+    pub step_curve: bool,
 }
 
 impl ImageRequestShape {
@@ -111,12 +114,14 @@ impl ImageRequestShape {
             prompt_tokens: None,
             references: Vec::new(),
             refmods: Vec::new(),
+            step_curve: false,
         }
     }
 
     /// The exact geometry of `req`: its output size, each reference's own size and every RefMod
     /// slot. The prompt is priced at its 4096-token cap.
     pub fn from_request(req: &mlx_gen::GenerationRequest) -> Result<Self> {
+        let slots = gen_core_h3::h3_image_refmod::request_image_slots(req)?;
         Ok(Self {
             width: req.width,
             height: req.height,
@@ -126,7 +131,8 @@ impl ImageRequestShape {
                 .iter()
                 .map(|r| (r.width, r.height))
                 .collect(),
-            refmods: gen_core_h3::h3_image_refmod::request_image_slots(req)?.refmod_grids(),
+            refmods: slots.refmod_grids(),
+            step_curve: slots.step_curve().is_some(),
         })
     }
 
@@ -855,6 +861,17 @@ pub fn estimate(
         context,
         ref_latents,
         count * latent_c * rows.latent.0 * rows.latent.1 * 4,
+        if shape.step_curve {
+            gen_core_h3::h3_image_refmod::image_step_curve_bytes(
+                rows.slots(),
+                rows.image,
+                b.video_patch_dim() as u64,
+                // Held until the last image: each one packs its own rows from them.
+                true,
+            )
+        } else {
+            0
+        },
     ]);
     let denoise_device = sum([
         precompute_weights.max(
@@ -1555,6 +1572,55 @@ mod tests {
             );
             assert_eq!(b.phases[0].host_bytes, 16 * (1024 * 1024 * 3 * 3));
             assert!(b.phases[1].device_bytes > a.phases[1].device_bytes);
+        }
+    }
+
+    /// SW-7368: a denoising-step curve adds the blurred and mixed rows to the denoise phase, with
+    /// native references alone too; a flat curve, or one with no slot to re-mix, adds nothing.
+    #[test]
+    fn a_step_curve_is_priced_in_the_denoise_phase() {
+        use mlx_gen::gen_core::refmod::{RefModComposition, RefModCurveEnvelope};
+        use mlx_gen::gen_core::{Conditioning, Image};
+        let shape = |references: usize, curve: Option<RefModCurveEnvelope>| {
+            let mut req = mlx_gen::gen_core::GenerationRequest {
+                width: 4096,
+                height: 4096,
+                conditioning: vec![Conditioning::MultiReference {
+                    images: vec![
+                        Image {
+                            width: 1024,
+                            height: 1024,
+                            pixels: vec![0; 1024 * 1024 * 3],
+                        };
+                        references
+                    ],
+                }],
+                ..Default::default()
+            };
+            req.extensions.h3_mut().refmods = Some(RefModComposition {
+                step_curve: curve,
+                ..Default::default()
+            });
+            ImageRequestShape::from_request(&req).unwrap()
+        };
+        let fade = Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT);
+        assert_eq!(shape(2, Some(RefModCurveEnvelope::FLAT)), shape(2, None));
+        assert_eq!(shape(0, fade), shape(0, None));
+        let c = contract(LoadShape::DeferredMaterialization);
+        let facts = ImageMemoryFacts::derived(Some(4));
+        let selection = at(&c, MemoryStrategy::BoundedTransformerResidency);
+        let with = estimate(&c, &facts, &shape(2, fade), &selection).unwrap();
+        let without = estimate(&c, &facts, &shape(2, None), &selection).unwrap();
+        // Two 1024 references are 2 x 1024 rows, a 4096 image 16,384, each 96 f32 values.
+        // Five copies: the blurred latents are held through the denoise.
+        let want = (5 * 2 * 1024 + 16_384) * 96 * 4;
+        for (a, b) in with.phases.iter().zip(&without.phases) {
+            let added = if a.phase == MemoryPhase::Denoise {
+                want
+            } else {
+                0
+            };
+            assert_eq!(a.device_bytes, b.device_bytes + added, "{:?}", a.phase);
         }
     }
 }

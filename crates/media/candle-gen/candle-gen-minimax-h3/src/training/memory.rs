@@ -184,6 +184,7 @@ fn request_shape(item: &TrainingItemShape) -> ImageRequestShape {
         prompt_tokens: Some(item.caption_tokens),
         references: item.references.clone(),
         refmods: Vec::new(),
+        step_curve: false,
     }
 }
 
