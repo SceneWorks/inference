@@ -1079,12 +1079,146 @@ fn the_fixed_buffers_hold_what_they_are_priced_at() {
     }
 }
 
-/// The tiny checkpoint and its head, with the attention budget `budget` tokens instead of 12.
+/// How many positions a step works over depends on where it is and not on the longest reply its
+/// request may give. The number covers the step, is little more than it needs, and does not change
+/// often.
+#[test]
+fn a_step_works_over_its_position_and_not_over_the_capacity() {
+    let cfg = tiny_config();
+    let qwen4 = cfg.qwen4.as_ref().unwrap();
+    let size = |tokens| Size::new(qwen4, &cfg, DType::F32, 2, tokens, 4);
+    let context = 1 << 20;
+    let span = |at| size(context).up_to(at).tokens();
+    let mut changes = 0;
+    for at in 0..context - 16 {
+        let (now, needed) = (span(at), at + 16);
+        assert!(now >= needed, "{at}: {now}");
+        assert!(now < needed + 1024.max(needed / 8), "{at}: {now}");
+        assert!(now >= span(at.saturating_sub(1)), "{at}");
+        changes += usize::from(now != span(at.saturating_sub(1)));
+    }
+    assert_eq!(changes, 15 + 6 * 8);
+    // What the profile of SW-F394 asked for, and the last step of a request.
+    assert_eq!([2_062, 2_158, 37_005].map(span), [3_072, 3_072, 40_960]);
+    assert_eq!(size(2_158).up_to(2_062).tokens(), 2_158);
+
+    // The tokens and groups its attention layers choose from.
+    let mut model = model_of(4 * context);
+    model.set_device_positions(true);
+    for capacity in [2_000, 400_000] {
+        let cache = model.new_static_cache(capacity, 0).unwrap();
+        let fixed = cache.qwen4.as_ref().unwrap().fixed.as_ref().unwrap();
+        let [groups, tokens] = fixed.visible(4).unwrap().unwrap();
+        assert_eq!(
+            (groups.dims(), tokens.dims()),
+            (&[4, 256][..], &[4, 1024][..])
+        );
+    }
+}
+
+/// A step reads nothing after the positions it works over, whatever the cache has room for: all of it
+/// is NaN here, and one read would be in every logit. The logits stay those of a decoder that works
+/// out on the host what it reads, through the place where the number grows, after a rejected draft
+/// that reached past it, and after a prefix restored on either side of it.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_step_reads_only_the_span_of_its_position() {
+    let (_guard, device) = proof_device();
+    let tokens = long_tokens(1_080);
+    // The first step that works over 2,048 positions starts here.
+    let grows = 1_009;
+    // The last two read all before them, the first of these up to that place.
+    for budget in [12, 1_024, 2_048] {
+        let (mut host, _) = with_head(&device, DType::F32, budget);
+        host.set_device_positions(false);
+        let expected = run(&host, &mut host.new_cache(), &tokens, &[tokens.len()]);
+        let expected = expected
+            .squeeze(0)
+            .unwrap()
+            .to_device(&Device::Cpu)
+            .unwrap();
+        let (mut model, _) = with_head(&device, DType::F32, budget);
+        model.set_device_positions(true);
+        // One step of `n` tokens, of which `kept` are the reply's and the rest are taken back.
+        let step = |cache: &mut Qwen35Cache, n: usize, kept: usize| {
+            let at = cache.len() as usize;
+            let state = cache.qwen4.as_ref().unwrap();
+            let span = if at < grows { 1_024 } else { 2_048 };
+            let recorded = *state.recorded().unwrap().last().unwrap();
+            assert_eq!(recorded, if span > budget { span } else { 0 });
+            for (from, value) in [(at, 0.0), (span, f32::NAN)] {
+                state.fill_keys_from(from, value).unwrap();
+                for layer in &cache.layers {
+                    if let Qwen35LayerCache::StaticAttn(kv) = layer {
+                        kv.fill_from(from, value).unwrap();
+                    }
+                }
+            }
+            let mut ids = tokens[at..at + n].to_vec();
+            ids[kept..].fill(7);
+            let logits = run(&model, cache, &ids, &[n]);
+            let gap = gap(
+                &logits.narrow(1, 0, kept).unwrap(),
+                &expected.narrow(0, at, kept).unwrap(),
+            );
+            assert!(
+                gap < TOLERANCE,
+                "{budget}, {kept} of {n} tokens at {at}: {gap}"
+            );
+            if kept < n {
+                cache.rollback_to((at + kept) as i32).unwrap();
+            }
+        };
+        for (n, kept) in [(1, 1), (4, 4), (4, 1), (4, 3), (16, 16), (16, 2)] {
+            let mut cache = model.new_static_cache(8_192, 64).unwrap();
+            run(&model, &mut cache, &tokens[..990], &[990]);
+            while (cache.len() as usize) < grows + 2 * n {
+                step(&mut cache, n, kept);
+            }
+            cache.rollback_to(1_000).unwrap();
+            while (cache.len() as usize) < grows + 2 {
+                step(&mut cache, n, kept);
+            }
+        }
+        for at in [1_000, grows - 1, grows, 1_030] {
+            let mut whole = model.new_static_cache(8_192, 16).unwrap();
+            run(&model, &mut whole, &tokens[..at], &[at]);
+            let mut cache = model.new_static_cache(4_096, 16).unwrap();
+            cache
+                .restore_prefix(&whole.prefix_snapshot().unwrap())
+                .unwrap();
+            for (n, kept) in [(4, 1), (1, 1), (4, 4), (16, 9), (1, 1)] {
+                step(&mut cache, n, kept);
+            }
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_step_reads_only_the_span_of_its_position");
+}
+
+/// `n` tokens without an end of text.
+fn long_tokens(n: u32) -> Vec<u32> {
+    (0..n).map(|i| (i * i + 7 * i) % 249).collect()
+}
+
+/// The tiny checkpoint on the CPU with room for `context` positions.
+fn model_of(context: usize) -> Qwen35Model {
+    let weights = Weights::from_dir(fixtures().join("tiny"), &Device::Cpu).unwrap();
+    let mut config = tiny_config();
+    config.max_position_embeddings = context as i32;
+    let prefix = "model.language_model";
+    Qwen35Model::from_weights_dtype(&weights, prefix, config, None, DType::F32).unwrap()
+}
+
+/// The tiny checkpoint and its head, with the attention budget `budget` tokens instead of 12 and a
+/// context of 8,192.
 pub(crate) fn with_head(device: &Device, dtype: DType, budget: usize) -> (Qwen35Model, Qwen35Mtp) {
     let mut weights = Weights::from_dir(fixtures().join("tiny"), device).unwrap();
     let mut config = tiny_config();
     let sparse = &mut config.qwen4.as_mut().unwrap().sparse_attention;
     sparse.budget_tokens = budget;
+    config.max_position_embeddings = 8_192;
     let prefix = "model.language_model";
     let model = Qwen35Model::from_weights_dtype(&weights, prefix, config, None, dtype);
     let model = model.unwrap();
@@ -1208,16 +1342,23 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
         .map(|id| id as i32)
         .collect();
     let end_of_text = tokens[37];
+    // With this prompt the steps outgrow the 1,024 positions they work over.
+    let longest = 1_003;
+    let more = long_tokens(longest - 64).into_iter().map(|id| id as i32);
+    let tokens: Vec<i32> = tokens.into_iter().chain(more).collect();
+    let mut replies = HashMap::new();
     for (budget, stepping) in [(12, false), (2048, false), (12, true), (2048, true)] {
         let (mut model, head) = with_head(&device, DType::F32, budget);
         model.set_device_positions(stepping);
         let mut rejected_after = std::collections::BTreeSet::new();
-        for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64] {
+        for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64, longest as usize] {
             let prompt = &tokens[..length];
             let greedy = config(24, SamplingParams::default(), 0);
             let cancel = CancelFlag::new();
             let (plain, record) =
                 generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
+            let reply = replies.entry((budget, length));
+            assert_eq!(*reply.or_insert_with(|| plain.tokens.clone()), plain.tokens);
             // One token read per step, like any model's, beside what the experts' dispatch reads
             // (on a GPU that of the prompt alone): the lookup gets its ids from the host. Drafts
             // made on the device are read once more, and all but the last already for the head's
@@ -1288,11 +1429,17 @@ fn a_pause_loses_none_of_the_rows_its_head_needs() {
         .into_iter()
         .map(|id| id as i32)
         .collect();
-    let prompt = &tokens[..38];
+    // In the second reply the steps of the pause outgrow the 1,024 positions they work over.
+    let longer = long_tokens(970).into_iter().map(|id| id as i32);
+    let longer: Vec<i32> = longer.chain(tokens[..38].iter().copied()).collect();
     let greedy = config(160, SamplingParams::default(), 0);
-    for budget in [12, 2048] {
-        let what = format!("{budget} tokens attended");
-        let (model, head) = with_head(&device, DType::F32, budget);
+    for (budget, prompt) in [12, 2048]
+        .into_iter()
+        .flat_map(|budget| [(budget, &tokens[..38]), (budget, &longer[78..])])
+    {
+        let what = format!("{budget} tokens attended, prompt of {}", prompt.len());
+        let (mut model, head) = with_head(&device, DType::F32, budget);
+        model.set_device_positions(true);
         let cancel = CancelFlag::new();
         let (plain, _) =
             generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
@@ -1311,7 +1458,8 @@ fn a_pause_loses_none_of_the_rows_its_head_needs() {
         assert_eq!(run.record.speculative_demoted_at, None, "{what}");
         let at: Vec<usize> = proposer.proposed.iter().map(|(at, _)| *at).collect();
         assert!(
-            at.windows(2).any(|w| w[1] > w[0] + 40),
+            at.windows(2)
+                .any(|w| w[1] > w[0] + 40 && (prompt.len() < 100 || (w[0]..w[1]).contains(&1_009))),
             "{what}: no pause in {at:?}"
         );
         assert_head_saw_only(&truth, &model, &head, &proposer.proposed, &what);
@@ -1411,14 +1559,18 @@ fn requests_join_and_leave_a_batch_unchanged() {
         .into_iter()
         .map(|id| id as i32)
         .collect();
+    let more = long_tokens(1_005 - 64).into_iter().map(|id| id as i32);
+    let tokens: Vec<i32> = tokens.into_iter().chain(more).collect();
     let sampled = SamplingParams {
         temperature: 0.9,
         top_p: 0.95,
         ..SamplingParams::default()
     };
     for budget in [12, 2048] {
-        let (model, _) = with_head(&device, DType::F32, budget);
-        let requests: Vec<BatchRequest> = [1, 9, 64, 38, 12, 39, 3, 50]
+        let (mut model, _) = with_head(&device, DType::F32, budget);
+        model.set_device_positions(true);
+        // The last one's steps outgrow the 1,024 positions they work over when it runs alone.
+        let requests: Vec<BatchRequest> = [1, 9, 64, 38, 12, 39, 3, 50, 1_003, 1_005]
             .into_iter()
             .enumerate()
             .map(|(i, length)| BatchRequest {
