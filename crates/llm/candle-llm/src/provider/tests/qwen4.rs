@@ -804,7 +804,8 @@ fn a_head_that_does_not_fit_is_left_out() {
     assert!(load_in(without / 2).is_err());
 }
 
-/// A request whose memory has no room for drafting with the head runs without it and names that.
+/// A request whose memory has no room for drafting with the head runs without it and names that, as
+/// does one to a model without a head.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_request_without_room_for_the_head_runs_without_it() {
@@ -852,6 +853,20 @@ fn a_request_without_room_for_the_head_runs_without_it() {
         assert_eq!(ids, plain);
     }
 
+    // A model that has no head says so too, and `auto` drafts from the prompt.
+    let absent = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
+    let provider = load_exact(absent.path());
+    let (out, _) = run(&provider, &ask(Speculative::Auto));
+    assert_eq!(out.decode.unwrap().proposer, ProposerKind::PromptLookup);
+    let mtp = Speculative::proposer(SpeculativeProposer::Mtp, 3);
+    let report = run(&provider, &ask(mtp)).0.decode.unwrap();
+    assert_eq!(report.proposer, ProposerKind::None);
+    assert!(
+        report.fallbacks.len() == 1 && report.fallbacks[0].contains("mtp"),
+        "{:?}",
+        report.fallbacks
+    );
+
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_request_without_room_for_the_head_runs_without_it");
 }
@@ -874,7 +889,7 @@ fn a_second_turn_continues_from_the_first() {
         _ => unreachable!(),
     };
     for budget in [12, 2048] {
-        let dir = snapshot_with_budget(budget, true);
+        let dir = snapshot_with_budget(budget, false);
         for speculative in [
             Speculative::Off,
             Speculative::proposer(SpeculativeProposer::Mtp, 3),
@@ -937,7 +952,7 @@ fn a_second_turn_continues_from_the_first() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn batched_and_constrained_requests_decode() {
     for budget in [12, 2048] {
-        let dir = snapshot_with_budget(budget, true);
+        let dir = snapshot_with_budget(budget, false);
         let provider = load_exact(dir.path());
         let mut requests: Vec<TextLlmRequest> = kinds().into_iter().map(|(_, r)| r).collect();
         requests.push(reference("video").0);

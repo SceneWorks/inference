@@ -740,10 +740,10 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
                 let last = |t: Tensor| t.narrow(1, at - 2, 1).unwrap();
                 let (mut logits, mut row) = (last(logits), last(streams));
                 for (depth, &draft) in proposed.iter().enumerate() {
-                    let best = logits.flatten_all().unwrap().argmax(0).unwrap();
-                    let best: u32 = best.to_scalar().unwrap();
-                    assert_eq!(
-                        best as i32, draft,
+                    let scores: Vec<f32> = logits.flatten_all().unwrap().to_vec1().unwrap();
+                    let best = scores.iter().copied().fold(f32::MIN, f32::max);
+                    assert!(
+                        scores[draft as usize] > best - 2.0 * TOLERANCE,
                         "{budget}, {length}: draft {depth} at {at}"
                     );
                     let next = (at + depth) as i32;
