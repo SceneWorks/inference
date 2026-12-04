@@ -4119,7 +4119,11 @@ impl LlamaProvider {
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         match &self.model {
             Decoder::Causal(model) => self.generate_causal_batch(model, reqs, indices, on_event),
-            Decoder::Qwen35(model) => self.generate_qwen35_batch(model, reqs, indices, on_event),
+            Decoder::Qwen35(model) => {
+                let results = self.generate_qwen35_batch(model, reqs, indices, on_event);
+                self.release_qwen4_request();
+                results
+            }
         }
     }
 
@@ -5242,14 +5246,24 @@ impl LlamaProvider {
         packed: Option<&crate::decode::observe::CompressedKvArm>,
         prefix_cache: Option<&mut crate::decode::PrefixCache>,
     ) -> CoreResult<TextLlmOutput> {
-        self.generate_resolving(
+        let output = self.generate_resolving(
             req,
             on_event,
             observer,
             packed,
             prefix_cache,
             AutoResolveFlags::default(),
-        )
+        );
+        self.release_qwen4_request();
+        output
+    }
+
+    /// Return what a finished Qwen4 request left in MLX's buffer cache, its K/V of the whole context
+    /// among it: the process would hold that until the next request.
+    fn release_qwen4_request(&self) {
+        if self.model.qwen4().is_some() {
+            mlx_rs::memory::clear_cache();
+        }
     }
 
     /// Whether `auto` runs this provider's resident block draft ahead of MTP (SW-7200): the

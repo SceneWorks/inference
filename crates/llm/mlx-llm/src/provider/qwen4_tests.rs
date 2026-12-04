@@ -750,6 +750,19 @@ fn a_request_is_priced_linearly_in_its_context() {
     );
 }
 
+/// The default prefix cache holds a chat of 40,000 tokens on the published model.
+#[test]
+fn the_default_prefix_cache_holds_a_long_chat() {
+    let cfg = Qwen35Config::from_json(&published_config()).unwrap();
+    let budget = core_llm::defaults::MLX.prefix_cache_bytes;
+    for head in [false, true] {
+        let bytes = cfg.prefix_snapshot_bytes(40_000, head).unwrap();
+        println!("head {head}: {:.2} GiB", bytes as f64 / GIB);
+        // The ten layers' keys and values alone, in the bf16 they are cached in.
+        assert!((40_000 * 20_480..budget).contains(&bytes), "{bytes}");
+    }
+}
+
 /// Only the layers that attend keep K/V.
 #[test]
 fn the_geometry_counts_the_layers_that_attend() {
@@ -1489,6 +1502,112 @@ fn a_second_turn_continues_from_the_first() {
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::a_second_turn_continues_from_the_first");
     });
+}
+
+/// Three turns of a conversation longer than two pieces of a prompt, in a prefix cache that holds one
+/// snapshot of it: each prefills only what follows the turn before, with reasoning, a tool call and
+/// its result between them. Where `exact`, each replies as a cold run does, and a finished request
+/// leaves nothing in MLX's buffer cache.
+fn continue_a_long_conversation(speculative: Speculative, exact: bool) {
+    let dir = snapshot_with_budget(12, false);
+    edit_config(dir.path(), |config| {
+        config["max_position_embeddings"] = json!(8192);
+    });
+    let provider = |prefix_cache_bytes| {
+        let spec = LoadSpec {
+            prefix_cache_bytes,
+            ..LoadSpec::dense(dir.path().display().to_string())
+        };
+        LlamaProvider::load(&spec).unwrap()
+    };
+    let find = ToolSpec::new("find", "", json!({"type": "object", "properties": {}}));
+    let mut request = TextLlmRequest {
+        messages: vec![
+            Message::system("Be brief."),
+            Message::user("a ".repeat(2300)),
+        ],
+        tools: vec![find],
+        thinking: ThinkingMode::Enabled,
+        ..asking(&text_request(""), speculative)
+    };
+    let ends = |request: &TextLlmRequest, provider: &LlamaProvider| {
+        let (_, ids) = provider.render_prompt(request, &request.messages).unwrap();
+        let policy = request.prefix_checkpoints_or(provider.prefix_checkpoints_default);
+        provider
+            .resolve_boundary_candidates(&request.messages, request, &ids, policy)
+            .0
+    };
+
+    let roomy = provider(None);
+    run(&roomy, &request);
+    let freed = mlx_rs::memory::get_cache_memory() as u64;
+    // It holds the system message's snapshot too, and neither takes more than its price.
+    let held = roomy.prefix_cache_resident_bytes();
+    // The request's own K/V went back with it.
+    assert!(
+        !exact || freed < held / 8,
+        "{freed} bytes freed, {held} held"
+    );
+    let kept = ends(&request, &roomy);
+    let price = |end| {
+        roomy
+            .prefix_snapshot_bytes(end, speculative != Speculative::Off)
+            .unwrap()
+    };
+    let priced = price(kept.shared_root) + price(kept.conversation_end);
+    assert!(held <= priced, "{held} bytes held, {priced} priced");
+    let (provider, cold) = (provider(Some(held + held / 4)), provider(Some(0)));
+    let mut reused = 0;
+    let later = [
+        vec![
+            Message::assistant("")
+                .with_thinking("Look it up.")
+                .with_tool_calls(vec![ToolCall::new("find", serde_json::Map::new())]),
+            Message::text(Role::Tool, "found ".repeat(20)),
+        ],
+        vec![
+            Message::assistant("It is there.").with_thinking("Found."),
+            Message::user("And now?"),
+        ],
+        Vec::new(),
+    ];
+    for more in later {
+        let (reply, ids) = run(&provider, &request);
+        let report = reply.decode.unwrap();
+        assert!(reply.usage.prompt_tokens > 4096, "{:?}", reply.usage);
+        assert_eq!(report.prefix_hit_tokens, reused, "{report:?}");
+        assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+        if exact {
+            assert_eq!(ids, run(&cold, &request).1, "{speculative:?}");
+        }
+        reused = ends(&request, &provider).conversation_end.unwrap() as u64;
+        request.messages.extend(more);
+    }
+}
+
+/// Every turn of a long conversation prefills what is new, and replies as a cold run does.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn every_turn_of_a_long_conversation_prefills_what_is_new() {
+    fp32_on_cpu(|| {
+        continue_a_long_conversation(Speculative::Off, true);
+        continue_a_long_conversation(Speculative::proposer(SpeculativeProposer::Mtp, 3), true);
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::every_turn_of_a_long_conversation_prefills_what_is_new");
+    });
+}
+
+/// The same on the GPU in the published bf16, whose snapshots take half as much and whose replies may
+/// follow how the prompt was divided.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn metal_prefills_what_is_new_in_a_long_conversation() {
+    continue_a_long_conversation(Speculative::Off, false);
+    continue_a_long_conversation(Speculative::proposer(SpeculativeProposer::Mtp, 3), false);
+    crate::model_inference_device::record_model_inference_device();
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::metal_prefills_what_is_new_in_a_long_conversation");
 }
 
 /// Up to eight requests run together, each as it would alone: text, an image and a video of
