@@ -2355,11 +2355,15 @@ impl LlamaProvider {
         descriptor.capabilities.supports_thinking = supports_thinking;
         descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;
         if supports_reasoning_effort {
-            descriptor.capabilities.reasoning_efforts = vec![
-                ReasoningEffort::XHigh,
-                ReasoningEffort::Medium,
-                ReasoningEffort::Low,
-            ];
+            descriptor.capabilities.reasoning_efforts = if is_prism {
+                vec![ReasoningEffort::XHigh, ReasoningEffort::Medium]
+            } else {
+                vec![
+                    ReasoningEffort::XHigh,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::Low,
+                ]
+            };
         }
         if is_prism {
             descriptor.capabilities.model_sampling_defaults = Some(bonsai_sampling_defaults());
@@ -2474,11 +2478,8 @@ impl LlamaProvider {
         descriptor.capabilities.supports_thinking = thinking;
         descriptor.capabilities.supports_reasoning_effort = reasoning;
         if reasoning {
-            descriptor.capabilities.reasoning_efforts = vec![
-                ReasoningEffort::XHigh,
-                ReasoningEffort::Medium,
-                ReasoningEffort::Low,
-            ];
+            descriptor.capabilities.reasoning_efforts =
+                vec![ReasoningEffort::XHigh, ReasoningEffort::Medium];
         }
         descriptor.capabilities.model_sampling_defaults = Some(bonsai_sampling_defaults());
         descriptor.capabilities.supports_preserve_thinking = preserve;
@@ -4705,6 +4706,9 @@ impl LlamaProvider {
             &RenderOptions {
                 add_generation_prompt: true,
                 enable_thinking: req.enable_thinking_kwarg(),
+                // Bonsai's official model card does not recommend `low` as an effective distinct
+                // level, so it is omitted from the selectable capability list. The frozen template
+                // still accepts and renders `low`; preserve that compatibility input verbatim.
                 reasoning_effort: req.reasoning_effort,
                 preserve_thinking: req.preserve_thinking,
                 tools: &req.tools,

@@ -93,8 +93,9 @@ pub struct TextLlmCapabilities {
     /// from [`supports_thinking`](Self::supports_thinking): a generic thinking template can honor
     /// `enable_thinking` without recognizing Qwen's effort levels.
     pub supports_reasoning_effort: bool,
-    /// Reasoning efforts this loaded model takes, for a UI to offer. A request for another one is
-    /// refused. Empty leaves the check to the model's chat template.
+    /// Reasoning efforts a UI should offer for this loaded model. This is an advertised selection
+    /// surface, not the parser's compatibility set: a provider may accept a legacy effort as an
+    /// alias while omitting it here when the model does not implement that effort distinctly.
     pub reasoning_efforts: Vec<ReasoningEffort>,
     /// Model-card sampling recommendations, when the loaded artifact publishes them. Providers do
     /// not silently replace an explicit request with these values.
@@ -245,16 +246,11 @@ impl TextLlmCapabilities {
             )));
         }
 
-        if let Some(effort) = req.reasoning_effort {
-            if !self.reasoning_efforts.is_empty() && !self.reasoning_efforts.contains(&effort) {
-                let offered: Vec<&str> =
-                    self.reasoning_efforts.iter().map(|e| e.as_str()).collect();
-                return reject(format!(
-                    "this model has no `{}` reasoning_effort; it takes {}",
-                    effort.as_str(),
-                    offered.join(", ")
-                ));
-            }
+        // Only `high`: a model may take another level it does not advertise, as Bonsai takes `low`.
+        if req.reasoning_effort == Some(ReasoningEffort::High)
+            && !self.reasoning_efforts.contains(&ReasoningEffort::High)
+        {
+            return reject("this model has no `high` reasoning_effort".into());
         }
 
         if req.preserve_thinking.is_some() && !self.supports_preserve_thinking {
@@ -419,16 +415,6 @@ mod tests {
         req.reasoning_effort = Some(ReasoningEffort::XHigh);
         req.preserve_thinking = Some(true);
         qwen.validate_request("qwen38", &req).unwrap();
-
-        // `high` is Qwen4's.
-        req.reasoning_effort = Some(ReasoningEffort::High);
-        let err = qwen.validate_request("qwen38", &req).unwrap_err();
-        assert!(matches!(err, Error::InvalidRequest(_)));
-        assert!(
-            err.to_string()
-                .ends_with("no `high` reasoning_effort; it takes xhigh, medium, low"),
-            "{err}"
-        );
         assert_eq!(
             qwen.reasoning_efforts,
             [
@@ -437,6 +423,30 @@ mod tests {
                 ReasoningEffort::Low
             ]
         );
+    }
+
+    #[test]
+    fn high_effort_is_refused_unless_advertised_and_no_other_level_is() {
+        use ReasoningEffort::{High, Low, Medium, XHigh};
+        let validate = |advertised: &[ReasoningEffort], effort| {
+            let caps = TextLlmCapabilities {
+                supports_thinking: true,
+                supports_reasoning_effort: true,
+                reasoning_efforts: advertised.to_vec(),
+                ..Default::default()
+            };
+            let mut req = request();
+            req.reasoning_effort = Some(effort);
+            caps.validate_request("test", &req)
+        };
+        let (qwen38, bonsai, qwen4) = ([XHigh, Medium, Low], [XHigh, Medium], [XHigh, High, Low]);
+        for advertised in [&qwen38[..], &bonsai, &[]] {
+            let err = validate(advertised, High).unwrap_err();
+            assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+            assert!(err.to_string().contains("`high`"), "{err}");
+        }
+        validate(&bonsai, Low).unwrap();
+        validate(&qwen4, High).unwrap();
     }
 
     /// E2: an explicit legacy `mtp: enabled` on a model without a head is admitted — it decodes
