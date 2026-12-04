@@ -3285,19 +3285,9 @@ fn admission_includes_the_cuda_graph_workspace_when_the_runner_is_on() {
     };
     let off = DecodeRoute::PLAIN_ENGINE;
     assert!(graph_term(k) > graph_term(0) && graph_term(0) > 0);
-    // sc-24446: an MTP route also prices the plain step a demoted request captures (its
-    // verify steps ask for hidden rows, so that shape is outside the priced set) — one
-    // token-row over the same reach; a route without hidden-row steps does not.
-    let demoted = crate::decode::graph_demoted_step_admission_bytes(
-        &decoder.step_memory_geometry(k as usize),
-        (prompt as u64) + u64::from(budget) + u64::from(k),
-    )
-    .unwrap();
-    assert!(demoted > 0);
-    assert_eq!(
-        price(mtp, true) - price(mtp, false),
-        graph_term(k) + demoted
-    );
+    // A paused MTP request's plain steps ask for hidden rows as its verify steps do (SW-7386), so
+    // they add no shape to those priced.
+    assert_eq!(price(mtp, true) - price(mtp, false), graph_term(k));
     let lookup = DecodeRoute::Engine {
         proposer: ProposerKind::PromptLookup,
         drafts: k,
