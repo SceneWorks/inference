@@ -356,6 +356,7 @@ fn load_memory_requirements_remain_checked() {
         copy: 0,
         held: 0,
         host: HostRule::Gguf,
+        headroom_limit: None,
     };
     for cuda in [true, false] {
         assert!(
@@ -1816,6 +1817,7 @@ fn admission_prices_the_working_set_beside_the_resident_source() {
         copy,
         held: 0,
         host: HostRule::Gguf,
+        headroom_limit: None,
     };
     let working = map + map / 4 + cast + copy;
     assert_eq!(bound(true, gguf), (2 * payload, Some(working)));
@@ -2739,7 +2741,7 @@ fn prepare_tier(src: &std::path::Path, quantize: core_llm::Quantize) -> tempfile
 /// `quantized(key)` names as GGML blocks (`U8`) — a fraction of the dense bytes — and writes
 /// every other tensor exactly as read; it loads with no request (its persisted block drives
 /// it) to the logits of a load-time quantization of the source, and admission prices its
-/// device copy exactly as that load-time copy.
+/// device copy exactly as that load-time copy, less the padding a stack of experts spares.
 fn assert_family_tier(
     tag: &str,
     src: &std::path::Path,
@@ -2801,8 +2803,21 @@ fn assert_family_tier(
             .unwrap()
             .quantized_copy_bytes
     };
+    // A stored stack of experts stays one allocation; a load-time copy makes one per matrix, each
+    // with CUDA's row padding.
+    let spared: u64 = source
+        .iter()
+        .filter(|(key, header)| quantized(key) && header.shape.len() == 3)
+        .map(|(key, header)| {
+            let shape = &stored[key].shape;
+            let (dtype, ..) = crate::primitives::quant::ggml_block_storage(true, shape).unwrap();
+            let per_expert = 1 + usize::from(key.ends_with("gate_up_proj"));
+            let padding = crate::primitives::projection::ggml_device_bytes(0, dtype).unwrap();
+            (header.shape[0] * per_expert - 1) as u64 * padding
+        })
+        .sum();
     assert_eq!(
-        copy(tier.path(), None),
+        copy(tier.path(), None) + spared,
         copy(src, Some(quantize)),
         "{tag}: stored blocks priced as the load-time copy"
     );
@@ -7343,6 +7358,7 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         block_size: 16,
         index_bytes_per_slot: 0,
         index_bytes_per_token: 0,
+        encoder_bytes: 0,
     };
     let slots: Vec<Qwen35BatchSlotGeom> = (0..8)
         .map(|i| Qwen35BatchSlotGeom {

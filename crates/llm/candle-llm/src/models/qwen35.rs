@@ -319,7 +319,7 @@ impl<const N: usize> HorizGroup<N> {
             {
                 return Ok(None);
             }
-            let Some(t) = w.plain(part.key) else {
+            let Some(t) = w.plain(part.key)? else {
                 return Ok(None);
             };
             raw_tensors.push(t);
@@ -469,7 +469,7 @@ impl<const N: usize> HorizGroup<N> {
                 keyed_projection(w, part.key, dtype, fmt.as_ref(), modelopt, device)?
             } else {
                 match w
-                    .plain(part.key)
+                    .plain(part.key)?
                     .filter(|t| prism.is_none() && is_ggml_block_tensor(t))
                 {
                     Some(t) => {
@@ -829,12 +829,26 @@ enum QwenEmbedding {
 }
 
 impl QwenEmbedding {
+    /// The rows of `ids` on the device of `ids`, wherever the table is
+    /// ([`Qwen35Config::embedding_device`]).
     fn forward(&self, ids: &Tensor) -> Result<Tensor> {
-        match self {
-            Self::Dense(weight) => __model_proof_output!(embed(weight, ids)),
-            Self::Q8(table) => __model_proof_output!(table.forward(ids)),
-            Self::Prism(weight) => __model_proof_output!(weight.embedding(ids)),
-        }
+        let device = ids.device();
+        // Ids on the device of a table in system memory are read back first.
+        let beside = |table: &Device| {
+            if table.is_cpu() && !device.is_cpu() {
+                crate::primitives::host_sync::note_host_sync();
+            }
+            ids.to_device(table)
+        };
+        let rows = || -> Result<Tensor> {
+            let rows = match self {
+                Self::Dense(weight) => embed(weight, &beside(weight.device())?)?,
+                Self::Q8(table) => table.forward(&beside(table.device())?)?,
+                Self::Prism(weight) => weight.embedding(ids)?,
+            };
+            Ok(rows.to_device(device)?)
+        };
+        __model_proof_output!(rows())
     }
 }
 
@@ -1027,7 +1041,39 @@ impl Qwen35Config {
         let stem = key.strip_suffix(".weight").unwrap_or(key);
         match (format, self.stored_overrides.get(stem)) {
             (Some(ProjectionFormat::Ggml(_)), Some(spec)) => Some(ProjectionFormat::Ggml(*spec)),
+            (Some(ProjectionFormat::Ggml(_)), None) if self.is_qwen4_vocabulary_matrix(key) => {
+                Some(crate::prepare::REMAINING_MATRIX_SPEC.into())
+            }
             (format, _) => format.cloned(),
+        }
+    }
+
+    /// Whether `key` is a matrix every quantized Qwen4 tier holds at
+    /// [`REMAINING_MATRIX_SPEC`](crate::prepare::REMAINING_MATRIX_SPEC): the token embedding or the
+    /// LM head, prepared or quantized at load. (Published Qwen4 models do not tie the two.)
+    pub(crate) fn is_qwen4_vocabulary_matrix(&self, key: &str) -> bool {
+        self.qwen4.is_some()
+            && !self.tie_word_embeddings
+            && (key == "lm_head.weight"
+                || key
+                    .strip_suffix("embed_tokens.weight")
+                    .is_some_and(|root| matches!(root, "model.language_model." | "model.")))
+    }
+
+    /// Whether a CUDA load leaves the token embedding in system RAM. A Qwen4 decoder has the token
+    /// ids on the host before every forward anyway and uploads their lookup rows from there, so
+    /// the embedding's rows go along and the table's bytes are free for the context. A tied table
+    /// is also the LM head and stays on the device.
+    pub(crate) fn embedding_on_host(&self) -> bool {
+        self.qwen4.is_some() && !self.tie_word_embeddings
+    }
+
+    /// The device the token embedding of a decoder on `device` is held on.
+    fn embedding_device(&self, device: &Device) -> Device {
+        if self.embedding_on_host() {
+            Device::Cpu
+        } else {
+            device.clone()
         }
     }
 
@@ -3550,17 +3596,34 @@ fn build_ffn(
     };
     let mut experts = Vec::with_capacity(moe.num_experts as usize);
     if w.contains(&lp("mlp.experts.0.gate_proj.weight")) {
-        for e in 0..moe.num_experts as usize {
-            let part = |p: &str| {
-                let key = lp(&format!("mlp.experts.{e}.{p}_proj.weight"));
-                consume(key.clone());
-                proj_q(key)
-            };
-            experts.push(SwiGlu {
-                gate: part("gate")?,
-                up: part("up")?,
-                down: part("down")?,
-            });
+        let part = |p: &str| -> Result<Vec<Projection>> {
+            let keys: Vec<String> = (0..moe.num_experts)
+                .map(|e| lp(&format!("mlp.experts.{e}.{p}_proj.weight")))
+                .collect();
+            let blocks = keys
+                .iter()
+                .map(|key| Ok(w.plain(key)?.filter(|t| is_ggml_block_tensor(t))))
+                .collect::<Result<Option<Vec<_>>>>()?;
+            // Blocks of one shape are one matrix, as a fused stack is.
+            if let Some(blocks) = blocks.filter(|b| b.iter().all(|t| t.dims() == b[0].dims())) {
+                return Projection::load_stored_block_parts(
+                    &keys[0],
+                    &Tensor::cat(&blocks, 0)?,
+                    keys.len(),
+                    cfg.tensor_format(&keys[0], format).as_ref(),
+                    device,
+                );
+            }
+            keys.into_iter()
+                .map(|key| {
+                    consume(key.clone());
+                    proj_q(key)
+                })
+                .collect()
+        };
+        let (gate, up, down) = (part("gate")?, part("up")?, part("down")?);
+        for ((gate, up), down) in gate.into_iter().zip(up).zip(down) {
+            experts.push(SwiGlu { gate, up, down });
         }
     } else {
         let ne = moe.num_experts as usize;
@@ -3614,8 +3677,8 @@ fn build_ffn(
 }
 
 /// Slice each expert's contiguous [out,in] rows before materializing its matrix. A scalar FP8
-/// stack carries the same publisher scales for every expert. Stored GGML blocks retain their
-/// additional trailing block dimensions and the original per-expert reconstruction path.
+/// stack carries the same publisher scales for every expert. Stored GGML blocks stay one matrix,
+/// whose rows the experts are.
 fn stacked_expert_projections(
     w: &Weights,
     key: &str,
@@ -3655,22 +3718,21 @@ fn stacked_expert_projections(
     } else {
         w.require(key)?.clone()
     };
-    let stored = is_ggml_block_tensor(&raw);
-    let stack = if stored { raw } else { raw.to_dtype(dtype)? };
+    if is_ggml_block_tensor(&raw) {
+        let (blocks, bytes) = (raw.dim(2)?, raw.dim(3)?);
+        let matrix = raw.reshape((experts * full_rows, blocks, bytes))?;
+        return Projection::load_stored_block_parts(key, &matrix, experts * parts, format, device);
+    }
+    let stack = raw.to_dtype(dtype)?;
     for expert in 0..experts {
         let block = stack.narrow(0, expert, 1)?.squeeze(0)?;
         for part in 0..parts {
             let slice = block.narrow(0, part * rows, rows)?;
-            let projection = if stored {
-                Projection::load_stored_blocks(key, &slice, None, format, device)?
-            } else {
-                Projection::load_as(
-                    slice.contiguous()?,
-                    None,
-                    if encoded { None } else { format },
-                )?
-            };
-            projections.push(projection);
+            projections.push(Projection::load_as(
+                slice.contiguous()?,
+                None,
+                if encoded { None } else { format },
+            )?);
         }
     }
     Ok(projections)
@@ -3897,6 +3959,7 @@ impl Qwen35Mtp {
         for key in consumed.into_inner() {
             w.remove_tensor(&key);
         }
+        w.release_blocks();
         Ok(out)
     }
 
@@ -4235,8 +4298,9 @@ impl Qwen35Mtp {
     }
 
     /// [`step`](Self::step) over a `[1, 1]` id tensor already on the device — how the greedy
-    /// proposer feeds each draft's device argmax straight into the next draft step without a host
-    /// transfer (sc-24130).
+    /// proposer feeds each draft's device argmax straight into the next draft step (sc-24130). That
+    /// needs no host transfer, unless the embedding is in system memory
+    /// ([`Qwen35Config::embedding_device`]): the step then waits for the id, one host sync.
     pub fn step_ids(
         &self,
         ids: &Tensor,
@@ -6972,9 +7036,9 @@ impl Qwen35Model {
             // A matrix the plain tiers keep dense (`in_proj_a` / `in_proj_b`, the LM head, the
             // embedding) is read as stored GGML blocks when a fully quantized tier (SW-7201) stores it
             // so, in its per-tensor format.
-            let stored = |key: &str| -> Option<&Tensor> {
-                w.plain(key)
-                    .filter(|t| prism.is_none() && is_ggml_block_tensor(t))
+            let stored = |key: &str| -> Result<Option<&Tensor>> {
+                Ok(w.plain(key)?
+                    .filter(|t| prism.is_none() && is_ggml_block_tensor(t)))
             };
             let load_stored = |key: &str, t: &Tensor| -> Result<Projection> {
                 let stem = key.strip_suffix(".weight").unwrap_or(key);
@@ -6985,7 +7049,7 @@ impl Qwen35Model {
             let embed_key = join("embed_tokens.weight");
             let embed_tokens = match prism.and_then(|registry| registry.get(&embed_key)) {
                 Some(weight) => QwenEmbedding::Prism(weight.clone()),
-                None => match stored(&embed_key) {
+                None => match stored(&embed_key)? {
                     Some(t) => {
                         // The table's stored blocks must be what the config says they are.
                         let stem = embed_key.strip_suffix(".weight").unwrap_or(&embed_key);
@@ -7005,11 +7069,34 @@ impl Qwen35Model {
                         }
                         QwenEmbedding::Q8(std::sync::Arc::new(
                             crate::primitives::quant::Q8RowEmbedding::from_stored(
-                                stem, t, &device,
+                                stem,
+                                t,
+                                &cfg.embedding_device(&device),
                             )?,
                         ))
                     }
-                    None => QwenEmbedding::Dense(req(embed_key.clone())?),
+                    // A Qwen4 tier's table is Q8, so a load-time tier's is too.
+                    None if cfg.is_qwen4_vocabulary_matrix(&embed_key)
+                        && matches!(dense_format, Some(ProjectionFormat::Ggml(_))) =>
+                    {
+                        let table = req(embed_key.clone())?
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?;
+                        let blocks = candle_core::quantized::QTensor::quantize(
+                            &table,
+                            crate::prepare::REMAINING_MATRIX_SPEC.dtype,
+                        )?;
+                        QwenEmbedding::Q8(std::sync::Arc::new(
+                            crate::primitives::quant::Q8RowEmbedding::from_stored(
+                                &embed_key,
+                                &crate::primitives::quant::to_ggml_block_tensor(&blocks)?,
+                                &cfg.embedding_device(&device),
+                            )?,
+                        ))
+                    }
+                    None => QwenEmbedding::Dense(
+                        req(embed_key.clone())?.to_device(&cfg.embedding_device(&device))?,
+                    ),
                 },
             };
             let norm = match &cfg.qwen4 {
@@ -7043,7 +7130,7 @@ impl Qwen35Model {
                             // A tied stored table is the head's own blocks, as stored.
                             QwenEmbedding::Q8(_) => load_stored(
                                 &embed_key,
-                                stored(&embed_key).expect("a Q8 table is stored"),
+                                stored(&embed_key)?.expect("a Q8 table is stored"),
                             )?,
                             QwenEmbedding::Prism(_) => return Err(Error::Config(
                                 "Prism tied embeddings require an explicit lm_head packed tensor"
@@ -7052,7 +7139,7 @@ impl Qwen35Model {
                         }
                     } else if cfg.sensenova_loop.is_some() {
                         keyed_projection(w, &head_key, dtype, format, false, &device)?
-                    } else if let Some(t) = stored(&head_key) {
+                    } else if let Some(t) = stored(&head_key)? {
                         load_stored(&head_key, t)?
                     } else if let Some(head) =
                         w.checkpoint_projection(&head_key, dtype, &device, None)?
@@ -7063,12 +7150,16 @@ impl Qwen35Model {
                     {
                         head
                     } else {
-                        Projection::load_as(req(head_key)?, None, dense_format)?
+                        let format = cfg.tensor_format(&head_key, dense_format);
+                        Projection::load_as(req(head_key)?, None, format.as_ref())?
                     },
                 ))
             };
             (embed_tokens, norm, lm_head)
         };
+        if let WeightsAccess::Consuming(w) = &mut w_access {
+            w.release_blocks();
+        }
 
         let key_dim = (cfg.linear_key_head_dim * cfg.linear_num_key_heads) as usize;
         let value_dim = (cfg.linear_value_head_dim * cfg.linear_num_value_heads) as usize;
@@ -7249,6 +7340,7 @@ impl Qwen35Model {
                 for key in layer_consumed.into_inner() {
                     wm.remove_tensor(&key);
                 }
+                wm.release_blocks();
             }
         }
 
@@ -7268,7 +7360,7 @@ impl Qwen35Model {
             .as_ref()
             .map(|qwen4| {
                 let mixer = join("hyper_connection_mixer");
-                qwen4::Decoder::load(w_access.as_ref(), &mixer, &cfg, qwen4, dtype)
+                qwen4::Decoder::load(w_access.as_ref(), &mixer, &cfg, qwen4, dtype, dense_format)
             })
             .transpose()?;
         Ok(Self {

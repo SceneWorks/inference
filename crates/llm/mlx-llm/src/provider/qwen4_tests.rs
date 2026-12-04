@@ -5,6 +5,9 @@ use super::*;
 use crate::models::qwen35::qwen4::tests::{max_difference, testdata, TOLERANCE};
 use crate::primitives::kv_cache::testing::{host, on_cpu};
 use core_llm::{PromptSegment, Speculative, ThinkingMode, ToolSpec};
+#[cfg(unix)]
+use core_llm_testkit::qwen4::write_headers;
+use core_llm_testkit::qwen4::{tensor_bytes, tensor_shapes, TensorShapes};
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -308,15 +311,469 @@ fn an_unknown_qwen4_variant_is_refused_before_any_weight_is_read() {
     }
 }
 
-#[test]
-fn a_qwen4_tier_is_refused_before_anything_is_written() {
+/// A random checkpoint in the published layout whose matrices are as wide as the groups of 64 a tier
+/// is quantized in, which the tiny checkpoint's are not. `a_tensor_per_expert`: in the layout
+/// Transformers saves a model in.
+fn snapshot_to_quantize(a_tensor_per_expert: bool) -> tempfile::TempDir {
     let dir = snapshot();
-    let out = dir.path().join("q8");
-    for quantize in [None, Some(crate::primitives::projection::QuantSpec::q8())] {
-        let error = crate::snapshot::write_hf_snapshot(dir.path(), &out, quantize).unwrap_err();
-        assert!(error.to_string().contains("Qwen4 tiers"), "{error}");
-        assert!(!out.exists());
+    let path = dir.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (field, value) in [
+        ("hidden_size", 64),
+        ("moe_intermediate_size", 64),
+        ("shared_expert_intermediate_size", 64),
+        ("linear_value_head_dim", 16),
+    ] {
+        config["text_config"][field] = json!(value);
     }
+    config["vision_config"]["out_hidden_size"] = json!(64);
+    std::fs::write(&path, config.to_string()).unwrap();
+
+    // The hash constants do not depend on the widths.
+    let mut constants = HashMap::new();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|e| e == "safetensors") {
+            constants.extend(Array::load_safetensors(&file).unwrap());
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    std::fs::remove_file(dir.path().join("model.safetensors.index.json")).unwrap();
+    let mut rng = crate::primitives::sampler::SplitMix64::new(7378);
+    let mut tensors = Vec::new();
+    for (name, (dtype, shape)) in tensor_shapes(&config) {
+        let shape: Vec<i32> = shape.iter().map(|&n| n as i32).collect();
+        if dtype == "I64" {
+            let value = constants.remove(&name).unwrap();
+            tensors.push((name, value));
+            continue;
+        }
+        use crate::primitives::sampler::TokenRng as _;
+        let values: Vec<half::bf16> = (0..shape.iter().product())
+            .map(|_| half::bf16::from_f32((rng.next_f32() - 0.5) * 0.4))
+            .collect();
+        let Some((stem, bank)) = name.split_once(".experts.").filter(|_| a_tensor_per_expert)
+        else {
+            tensors.push((name, Array::from_slice(&values, &shape)));
+            continue;
+        };
+        for (expert, values) in values.chunks((shape[1] * shape[2]) as usize).enumerate() {
+            let projections: &[&str] = match bank {
+                "gate_up_proj" => &["gate_proj", "up_proj"],
+                _ => &["down_proj"],
+            };
+            let rows = shape[1] / projections.len() as i32;
+            let parts = values.chunks((rows * shape[2]) as usize);
+            for (projection, values) in projections.iter().zip(parts) {
+                let name = format!("{stem}.experts.{expert}.{projection}.weight");
+                tensors.push((name, Array::from_slice(values, &[rows, shape[2]])));
+            }
+        }
+    }
+    Array::save_safetensors(
+        tensors.iter().map(|(name, value)| (name.as_str(), value)),
+        None,
+        dir.path().join("model.safetensors"),
+    )
+    .unwrap();
+    dir
+}
+
+/// The tier `quantize` of `source`, in `out`.
+fn prepare(source: &Path, out: &Path, quantize: Quantize) -> core_llm::PrepareReport {
+    let spec = core_llm::PrepareSpec::quantized(source, out, quantize);
+    assert!(crate::prepare::can_prepare(&spec));
+    crate::prepare::prepare(&spec).unwrap()
+}
+
+/// The logits of the last token of the image request, the prompt running in one piece.
+fn image_logits(provider: &LlamaProvider) -> Vec<f32> {
+    let req = Requests::open().request("image");
+    let (_, ids) = provider.render_prompt(&req, &req.messages).unwrap();
+    let mm = provider.prepare_multimodal(&ids, &req.messages).unwrap();
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("Qwen4 runs on the Qwen3.5 decoder")
+    };
+    let (t, h, w, _) = &mm.positions;
+    let logits = model
+        .prefill_with_deepstack(
+            &mm.expanded_ids,
+            &mm.embeds,
+            [t, h, w],
+            &mut model.new_cache(),
+            &mm.visual_pos_mask,
+            &mm.deepstack,
+        )
+        .unwrap();
+    host(&logits)
+}
+
+/// A prepared tier holds what quantizing the bf16 source while loading it makes, from a fused and
+/// from a per-expert source, down to the rounded rows of the lookup table: the logits are the same
+/// bits.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_prepared_tier_answers_as_a_tier_quantized_at_load() {
+    on_cpu(|| {
+        let mut tiers = Vec::new();
+        for source in [false, true].map(snapshot_to_quantize) {
+            // MLX has no bf16 product by a chosen expert on the CPU.
+            let bf16 = crate::models::qwen35::with_compute_dtype(Dtype::Float32, || {
+                image_logits(&load(source.path()))
+            });
+            for quantize in [Quantize::Q8, Quantize::Q4] {
+                let parent = tempfile::tempdir().unwrap();
+                let out = parent.path().join("tier");
+                prepare(source.path(), &out, quantize);
+                let prepared = image_logits(&load(&out));
+                let mut spec = LoadSpec::dense(source.path().display().to_string());
+                spec.quantize = Some(quantize);
+                let mut at_load = LlamaProvider::load(&spec).unwrap();
+                at_load.vision.as_mut().unwrap().processor.min_pixels = 64;
+                let drafted = asking(
+                    &text_request("Hello there."),
+                    Speculative::proposer(SpeculativeProposer::Mtp, 3),
+                );
+                let [drafts, same] = [&load(&out), &at_load].map(|provider| {
+                    let (reply, ids) = run(provider, &drafted);
+                    let report = reply.decode.unwrap();
+                    assert_eq!(report.proposer, core_llm::ProposerKind::Mtp);
+                    (ids, report.proposed_tokens, report.accepted_tokens)
+                });
+                assert!(drafts.1 > 0 && drafts == same);
+                let rounding = max_difference(&prepared, &bf16);
+                println!("{quantize:?}: {rounding} from bf16");
+                assert!(rounding > 1e-3);
+                let gap = max_difference(&prepared, &image_logits(&at_load));
+                assert_eq!(gap, 0.0, "{quantize:?}");
+                tiers.push(prepared);
+            }
+        }
+        // The two layouts are one model.
+        assert_eq!(max_difference(&tiers[0], &tiers[2]), 0.0);
+        assert_eq!(max_difference(&tiers[1], &tiers[3]), 0.0);
+        assert!(max_difference(&tiers[0], &tiers[1]) > 1e-3);
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::a_prepared_tier_answers_as_a_tier_quantized_at_load");
+    });
+}
+
+/// The tensors and the config of the tier `quantize` of the model `config` describes.
+fn tier_shapes(
+    config: &serde_json::Value,
+    quantize: Quantize,
+) -> (TensorShapes, serde_json::Value) {
+    let (bits, table_block) = match quantize {
+        Quantize::Q4 => (4, 18),
+        _ => (8, 34),
+    };
+    let body = [
+        ".q_proj.weight",
+        ".k_proj.weight",
+        ".v_proj.weight",
+        ".o_proj.weight",
+        ".in_proj_qkv.weight",
+        ".in_proj_z.weight",
+        ".out_proj.weight",
+        ".gate_proj.weight",
+        ".up_proj.weight",
+        ".down_proj.weight",
+        ".experts.gate_up_proj",
+        ".experts.down_proj",
+        "mtp.fc_embedding.weight",
+        "mtp.fc_hidden.weight",
+    ];
+    let mut tier = TensorShapes::new();
+    for (name, (dtype, mut shape)) in tensor_shapes(config) {
+        let width = *shape.last().unwrap();
+        let bits = if core_llm::qwen4::is_table_tensor(&name) {
+            if dtype == "BF16" {
+                shape.pop();
+                shape.extend([width.div_ceil(32), table_block]);
+                tier.insert(name, ("U8", shape));
+            } else {
+                tier.insert(name, (dtype, shape));
+            }
+            continue;
+        } else if name == "lm_head.weight" || name.ends_with(".embed_tokens.weight") {
+            8
+        } else if !name.starts_with("model.visual.") && body.iter().any(|end| name.ends_with(end)) {
+            bits
+        } else {
+            tier.insert(name, (dtype, shape));
+            continue;
+        };
+        let stem = name.strip_suffix(".weight").unwrap_or(&name);
+        let mut part = |part: &str, dtype, width| {
+            *shape.last_mut().unwrap() = width;
+            tier.insert(format!("{stem}.{part}"), (dtype, shape.clone()));
+        };
+        part("weight", "U32", width * bits / 32);
+        part("scales", "BF16", width / 64);
+        part("biases", "BF16", width / 64);
+    }
+    let mut config = config.clone();
+    let mut block = json!({"group_size": 64, "bits": bits});
+    if bits == 4 {
+        for module in [
+            "language_model.lm_head",
+            "language_model.model.embed_tokens",
+        ] {
+            block[module] = json!({"group_size": 64, "bits": 8});
+        }
+    }
+    config["quantization"] = block.clone();
+    config["text_config"]["quantization"] = block;
+    (tier, config)
+}
+
+/// Every part of a tier in its own format: the body and the MTP head in the tier's, the embedding
+/// and the LM head at 8 bits, the lookup table in rows of the tier's, and the rest, the vision
+/// encoder included, as it was.
+#[test]
+fn a_prepared_tier_stores_every_part_at_its_own_width() {
+    on_cpu(|| {
+        for source in [false, true].map(snapshot_to_quantize) {
+            let source_bytes = std::fs::read(source.path().join("model.safetensors")).unwrap();
+            let published: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(source.path().join("config.json")).unwrap())
+                    .unwrap();
+            let bf16 = Array::load_safetensors(source.path().join("model.safetensors")).unwrap();
+            for quantize in [Quantize::Q4, Quantize::Q8] {
+                let parent = tempfile::tempdir().unwrap();
+                let out = parent.path().join("tier");
+                let report = prepare(source.path(), &out, quantize);
+                let (shapes, config) = tier_shapes(&published, quantize);
+                let read = |name: &str| -> serde_json::Value {
+                    serde_json::from_slice(&std::fs::read(out.join(name)).unwrap()).unwrap()
+                };
+                assert_eq!(read("config.json"), config);
+                assert_eq!(report.num_tensors, shapes.len());
+                assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
+                let index = read("model.safetensors.index.json");
+                let total: u64 = shapes.values().map(|(d, s)| tensor_bytes(d, s)).sum();
+                assert_eq!(index["metadata"]["total_size"], total);
+                let mut stored = 0;
+                for (name, file) in index["weight_map"].as_object().unwrap() {
+                    let tensors =
+                        Array::load_safetensors(out.join(file.as_str().unwrap())).unwrap();
+                    let tensor = &tensors[name];
+                    let (dtype, shape) = &shapes[name];
+                    let dims: Vec<usize> = tensor.shape().iter().map(|&n| n as usize).collect();
+                    assert_eq!(&dims, shape, "{name}");
+                    assert_eq!(
+                        tensor_bytes(dtype, shape),
+                        tensor.nbytes() as u64,
+                        "{name} {dtype} {:?}",
+                        tensor.dtype()
+                    );
+                    if *dtype == "BF16" && !name.ends_with("s.scales") {
+                        if let Some(original) = bf16.get(name) {
+                            assert_eq!(host(tensor), host(original), "{name}");
+                        }
+                    }
+                    stored += 1;
+                }
+                assert_eq!(stored, shapes.len());
+                for name in ["tokenizer.json", "generation_config.json"] {
+                    assert!(out.join(name).is_file(), "{name}");
+                }
+            }
+            // Preparing a tier leaves its source alone.
+            let after = std::fs::read(source.path().join("model.safetensors")).unwrap();
+            assert_eq!(source_bytes, after);
+        }
+    });
+}
+
+#[test]
+fn what_is_not_a_qwen4_tier_is_refused_before_anything_is_written() {
+    let source = snapshot_to_quantize(false);
+    let parent = tempfile::tempdir().unwrap();
+    let out = parent.path().join("tier");
+    let refused = |report: crate::error::Result<crate::snapshot::SnapshotReport>, why: &str| {
+        let error = report.unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    };
+    let q4 = QuantSpec::q4();
+    use crate::snapshot::{
+        write_hf_snapshot, write_hf_snapshot_tier, write_hf_snapshot_without_native_mtp,
+    };
+    // The published snapshot is the bf16 tier, and `prepare` hands it back.
+    let dir = source.path();
+    refused(write_hf_snapshot(dir, &out, None), "is the bf16 tier");
+    let report = crate::prepare::prepare(&core_llm::PrepareSpec::dense(dir, &out)).unwrap();
+    assert!(report.passthrough && report.out_dir == dir && !out.exists());
+    refused(
+        write_hf_snapshot_without_native_mtp(dir, &out, Some(q4)),
+        "keeps the MTP head",
+    );
+    refused(
+        write_hf_snapshot_tier(dir, &out, q4, false),
+        "prepare the plain Q4 or Q8",
+    );
+    let tier = tempfile::tempdir().unwrap();
+    let tier = tier.path().join("q8");
+    on_cpu(|| prepare(dir, &tier, Quantize::Q8));
+    refused(
+        write_hf_snapshot(&tier, &out, Some(q4)),
+        "already quantized",
+    );
+}
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+fn published_config() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../../testdata/qwen4/config.json")).unwrap()
+}
+
+/// Load admission of the published sizes, from headers alone: every weight but the lookup table's
+/// once, and what converting one layer holds beside them. A load that quantizes is charged the tier
+/// it makes and the bf16 layer it makes it from.
+#[cfg(unix)]
+#[test]
+fn the_published_model_is_charged_what_it_holds() {
+    let published = published_config();
+    // GiB of the snapshot, and of its weights without the lookup table.
+    for (quantize, disk, resident) in [
+        (Some(Quantize::Q4), 31.40, 20.67),
+        (Some(Quantize::Q8), 56.98, 36.72),
+        (None, 105.84, 67.69),
+    ] {
+        let (tensors, config) = match quantize {
+            Some(quantize) => tier_shapes(&published, quantize),
+            None => (tensor_shapes(&published), published.clone()),
+        };
+        let bytes = |table: bool| -> u64 {
+            let kept = tensors
+                .iter()
+                .filter(|(name, _)| table || !core_llm::qwen4::is_table_tensor(name));
+            kept.map(|(_, (dtype, shape))| tensor_bytes(dtype, shape))
+                .sum()
+        };
+        let (stored, held) = (bytes(true), bytes(false));
+        println!(
+            "{quantize:?}: {stored} bytes, {held} without the table ({:.2}, {:.2} GiB)",
+            stored as f64 / GIB,
+            held as f64 / GIB
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write_headers(dir.path(), &config, &tensors, 5_000_000_000);
+        let spec = LoadSpec::dense(dir.path().display().to_string());
+        let charged = crate::load_memory::required_bytes(&spec).unwrap();
+        println!("    charged {charged}");
+        let beside = charged.checked_sub(held).unwrap() as f64 / GIB;
+        assert!(
+            (0.3..2.0).contains(&beside),
+            "{beside} GiB beside the weights"
+        );
+        assert!((stored as f64 / GIB - disk).abs() < 0.01);
+        assert!((held as f64 / GIB - resident).abs() < 0.01);
+
+        // Without its MTP head the load is charged that much less.
+        let head = tensors.iter().filter(|(name, _)| name.starts_with("mtp."));
+        let head: u64 = head
+            .map(|(_, (dtype, shape))| tensor_bytes(dtype, shape))
+            .sum();
+        let without = crate::load_memory::required_bytes_without_qwen4_head(&spec).unwrap();
+        let less = charged - without.unwrap();
+        assert!((head..head + (1 << 26)).contains(&less), "{head}, {less}");
+
+        // Refused from the headers: the weights are holes nobody reads.
+        let error = with_load_budget(held / 2, || LlamaProvider::load(&spec));
+        let error = error.err().unwrap().to_string();
+        assert!(error.contains("load admission"), "{error}");
+
+        if quantize.is_some() {
+            let source = tempfile::tempdir().unwrap();
+            write_headers(
+                source.path(),
+                &published,
+                &tensor_shapes(&published),
+                5_000_000_000,
+            );
+            let mut spec = LoadSpec::dense(source.path().display().to_string());
+            spec.quantize = quantize;
+            let at_load = crate::load_memory::required_bytes(&spec).unwrap();
+            println!("    quantized while loading: {at_load}");
+            let layer = (at_load.checked_sub(held).unwrap()) as f64 / GIB;
+            assert!(
+                (2.0..8.0).contains(&layer),
+                "{layer} GiB beside the weights"
+            );
+        }
+    }
+}
+
+/// A request's price follows the K/V cache, not the square of the prompt.
+#[test]
+fn a_request_is_priced_linearly_in_its_context() {
+    let cfg = Qwen35Config::from_json(&published_config()).unwrap();
+    // Ten of the forty layers attend.
+    let geometry = LlmMemoryGeometry {
+        query_heads: 16,
+        kv_heads: 2,
+        head_dim: 256,
+        layers: 10,
+        element_bytes: 2,
+        score_element_bytes: 4,
+        hidden_size: 2048,
+        intermediate_size: 512,
+        vocab_size: 248_320,
+        recurrent_bytes: 30 * 32 * 128 * 132 * 4,
+    };
+    let price = |prompt: usize, mtp| {
+        let contract = MlxWorkspaceContract::Qwen4(&cfg);
+        let bytes = estimate_mlx_request_bytes(prompt, 1024, geometry, 0, mtp, contract).unwrap();
+        println!("{prompt} tokens, MTP {mtp}: {:.2} GiB", bytes as f64 / GIB);
+        bytes
+    };
+    let [short, medium, long, longest] =
+        [2_048, 16_384, 100_000, 1_000_000].map(|prompt| price(prompt, 0));
+    assert!((short as f64) < 4.0 * GIB, "{short}");
+    assert!((long as f64) < 9.0 * GIB, "{long}");
+    let per_token = |from: (u64, u64), to: (u64, u64)| (to.1 - from.1) / (to.0 - from.0);
+    let first = per_token((16_384, medium), (100_000, long));
+    let later = per_token((100_000, long), (1_000_000, longest));
+    // 20 KiB of it is the K/V of ten layers, which a growing cache holds twice.
+    assert!((40_960..60_000).contains(&first), "{first} bytes a token");
+    assert!(later < 2 * first, "{first} then {later} bytes a token");
+
+    // The MTP head adds the cache of one more attention layer.
+    let head = price(100_000, 4) - long;
+    assert!(
+        (2 * 100_000 * 2_048..3 * 101_024 * 2_048).contains(&head),
+        "{head}"
+    );
+}
+
+/// Only the layers that attend keep K/V.
+#[test]
+fn the_geometry_counts_the_layers_that_attend() {
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
+    let layers = config["text_config"]["layer_types"].as_array().unwrap();
+    let attends = layers.iter().filter(|kind| *kind == "full_attention");
+    let attends = attends.count() as u64;
+    assert!(attends > 0 && attends < layers.len() as u64);
+    assert_eq!(provider.model.memory_geometry().layers, attends);
+}
+
+/// The vision tower attends in bounded tiles, so an image's price does not follow the square of its
+/// patches.
+#[test]
+fn a_large_image_is_priced_by_the_attention_it_tiles() {
+    let cfg = Qwen35VisionConfig::from_json(&published_config()).unwrap();
+    let [small, large, largest] =
+        [64, 8_192, 65_536].map(|patches| vision_attention_bytes(&cfg, patches).unwrap());
+    println!("{small} {large} {largest}");
+    assert!(small < large);
+    assert!(largest < 2 * large && (large as f64) < 2.0 * GIB);
 }
 
 #[test]

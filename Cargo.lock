@@ -1453,6 +1453,7 @@ dependencies = [
 name = "core-llm"
 version = "0.0.0"
 dependencies = [
+ "half",
  "libc",
  "memmap2",
  "minijinja",

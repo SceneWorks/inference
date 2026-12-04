@@ -25,7 +25,7 @@ impl Router {
     fn load(w: &Weights, prefix: &str, hidden: usize) -> Result<Self> {
         let read = |suffix: &str, shape: &[usize]| {
             let key = format!("{prefix}.{suffix}");
-            let tensor = w.plain(&key).ok_or_else(|| {
+            let tensor = w.plain(&key)?.ok_or_else(|| {
                 Error::Config(format!(
                     "SenseNova-Loop requires the published F32 router coefficient {key}"
                 ))

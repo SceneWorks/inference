@@ -5,7 +5,9 @@
 //! fp32 while the weights are bf16.
 use std::ops::Range;
 
-use core_llm::qwen4::{NgramHasher, NgramTable, Qwen4Moe, ResidualStreams, SparseAttention};
+use core_llm::qwen4::{
+    NgramHasher, NgramTable, Qwen4Moe, ResidualStreams, RowBlocks, SparseAttention,
+};
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::indexing::{TryIndexMutOp, TryIndexOp};
@@ -45,9 +47,9 @@ pub(super) fn prefill_piece(x: &Array, piece: &Range<i32>) -> Result<Array> {
 
 /// Queries attended together once they select their keys: each brings its own copy of the selected
 /// keys and values, 4 MB per query on `Qwen/Qwen4-35B-A3B`.
-const SPARSE_TILE: usize = 32;
+pub(crate) const SPARSE_TILE: usize = 32;
 /// Queries after which those copies are computed and freed.
-const SPARSE_EVAL_TILES: usize = 4;
+pub(crate) const SPARSE_EVAL_TILES: usize = 4;
 
 /// Reads the streams into one block's input and writes the block's output back to each of them
 /// (the reference's `GatedResidual`).
@@ -167,6 +169,7 @@ impl Lookup {
         prefix: &str,
         cfg: &Qwen4Moe,
         index: usize,
+        table_format: Option<RowBlocks>,
         precision: PrecisionProfile,
     ) -> Result<Self> {
         let layer = cfg.ngram.layers[index];
@@ -182,7 +185,9 @@ impl Lookup {
         Ok(Self {
             layer,
             hasher: NgramHasher::new(cfg, index),
-            table: NgramTable::open(dir, cfg, index).map_err(core)?,
+            table: NgramTable::open(dir, cfg, index)
+                .map_err(core)?
+                .rounded_to(table_format),
             embed_dim: cfg.ngram.embed_dim as i32,
             streams: cfg.residual_streams.count as i32,
             key: dense(w, &format!("{root}.key_proj"))?,
@@ -314,16 +319,18 @@ pub(super) struct Streams {
 }
 
 impl Streams {
+    /// `table_format` is the format of the tier a load quantizes to, whose table rows it then reads.
     pub(super) fn load(
         w: &Weights,
         prefix: &str,
         cfg: &Qwen4Moe,
+        table_format: Option<RowBlocks>,
         precision: PrecisionProfile,
     ) -> Result<Self> {
         Ok(Self {
             count: cfg.residual_streams.count as i32,
             lookups: (0..cfg.ngram.layers.len())
-                .map(|index| Lookup::load(w, prefix, cfg, index, precision))
+                .map(|index| Lookup::load(w, prefix, cfg, index, table_format, precision))
                 .collect::<Result<_>>()?,
         })
     }

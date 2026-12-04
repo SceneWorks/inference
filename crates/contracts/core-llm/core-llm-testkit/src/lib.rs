@@ -32,6 +32,7 @@ pub mod comparison;
 pub mod defaults;
 pub mod draft_model;
 pub mod kv_compression;
+pub mod qwen4;
 pub mod speculative;
 pub use kv_compression::{
     check_kv_policy_conformance, kv_policy_cases, kv_policy_conformance, KvBackendDecision,

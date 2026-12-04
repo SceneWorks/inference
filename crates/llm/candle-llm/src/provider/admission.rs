@@ -92,9 +92,16 @@ pub(super) fn qwen4_native_mtp(dir: &Path, qwen4: &Qwen4Moe) -> CoreResult<core_
 }
 
 /// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a Qwen4
-/// snapshot, without its lookup table, and without its MTP head unless `head`.
+/// snapshot, without its lookup table, without its MTP head unless `head`, and without its vision
+/// encoder, which is read when a request first needs it ([`VisionTower`]). Refuses a snapshot without
+/// one of the files its index names.
 pub(super) fn qwen4_checkpoint_bytes(dir: &Path, head: bool) -> CoreResult<(u64, u64)> {
-    let skip = |name: &str| core_llm::qwen4::is_table_tensor(name) || !head && is_mtp_tensor(name);
+    core_llm::qwen4::weight_shards(dir)?;
+    let skip = |name: &str| {
+        core_llm::qwen4::is_table_tensor(name)
+            || is_vision_tensor(name)
+            || !head && is_mtp_tensor(name)
+    };
     let mut bytes = (0u64, 0u64);
     for shard in snapshot_shards(dir)? {
         let read = file_bytes_without(&shard, skip)
@@ -124,6 +131,8 @@ pub(super) fn qwen4_checkpoint_bytes(dir: &Path, head: bool) -> CoreResult<(u64,
 /// peaking above the dense bound. The 25 percent headroom still covers the transient f32 copy of
 /// the largest tensor the quantizer reads, and the CUDA pool's fragmentation around it.
 ///
+/// A Qwen4 load that does not quantize needs less headroom ([`qwen4_headroom_bytes`]).
+///
 /// A llama-family GGUF ([`gguf_working_set`]) holds its dense f32 map as the source and, on a
 /// host device, prices the host domain by the same working set: there the f32 map *is* host
 /// memory.
@@ -135,14 +144,14 @@ pub(super) fn load_memory_requirements(
     working: LoadWorkingSet,
 ) -> Option<(u64, Option<u64>)> {
     let projector_bound = projector.checked_mul(4)?;
+    let headroom = working.source / 4;
     let working_bytes = working
         .source
-        .checked_add(working.source / 4)?
+        .checked_add(working.headroom_limit.map_or(headroom, |l| l.min(headroom)))?
         .checked_add(working.cast)?
         .checked_add(working.copy)?;
     let host = match (working.host, cuda) {
-        // Plus the stored GGML blocks the weight reader keeps on the host until the decoder is
-        // built (sc-19375).
+        // Plus the stored GGML blocks the weight reader has read onto the host at once (sc-19375).
         (HostRule::Dense, true) => staging.checked_add(working.held)?,
         (HostRule::Dense, false) => payload.checked_mul(3)?,
         (HostRule::Packed, _) | (HostRule::Gguf, true) => payload.checked_mul(2)?,
@@ -169,7 +178,7 @@ pub struct LoadMemoryEstimate {
     /// host device a llama-family GGUF's whole working set (the f32 map it dequantizes into plus
     /// its quantized copy).
     pub host_required_bytes: u64,
-    /// Device bytes a CUDA load needs (`None` on a host device): `source_bytes`, 25 percent
+    /// Device bytes a CUDA load needs (`None` on a host device): `source_bytes`, at most 25 percent
     /// headroom over it, `cast_copy_bytes`, `quantized_copy_bytes`, any external projector's
     /// bound and `graph_param_cache_bytes`.
     pub device_required_bytes: Option<u64>,
@@ -224,12 +233,14 @@ pub(super) struct LoadWorkingSet {
     pub(super) cast: u64,
     /// The quantized projection copy, built beside the source.
     pub(super) copy: u64,
-    /// Payload bytes held on the **host** rather than the device until the decoder is built: a
-    /// prepared tier's stored GGML blocks, which the weight reader keeps host-side so each
-    /// `QTensor` is built once on the device (sc-19375). Not part of `source`.
+    /// The most **host** bytes held at once of what is read there rather than onto the device: a
+    /// prepared tier's stored GGML blocks, from which each `QTensor` is built once on the device
+    /// (sc-19375), and a ModelOpt snapshot's packed triples. Not part of `source`.
     pub(super) held: u64,
     /// How the host domain is priced.
     pub(super) host: HostRule,
+    /// The headroom over the source, where the load is known to need less than a quarter of it.
+    pub(super) headroom_limit: Option<u64>,
 }
 
 impl LoadWorkingSet {
@@ -247,14 +258,15 @@ impl LoadWorkingSet {
             } else {
                 HostRule::Dense
             },
+            headroom_limit: None,
         }
     }
 
-    /// Move `bytes` of the resident source to the host ([`LoadWorkingSet::held`]).
-    pub(super) fn holding_on_host(self, bytes: u64) -> Self {
+    /// Move `bytes` of the resident source to the host, which holds at most `held` for them.
+    pub(super) fn holding_on_host(self, bytes: u64, held: u64) -> Self {
         Self {
             source: self.source.saturating_sub(bytes),
-            held: bytes,
+            held,
             ..self
         }
     }
@@ -262,21 +274,116 @@ impl LoadWorkingSet {
 
 /// The payload bytes of a snapshot's stored GGML block tensors
 /// ([`ggml_block_storage`](crate::primitives::quant::ggml_block_storage)) — what
-/// [`Weights::from_dir`] reads onto the host instead of the device (sc-19375). `None` on
-/// overflow.
+/// [`Weights::from_dir`] leaves in its files and reads onto the host instead of the device
+/// (sc-19375). `None` on overflow.
 pub(super) fn stored_block_bytes(tensors: &SnapshotTensors) -> Option<u64> {
     tensors
         .values()
-        .filter(|t| {
-            crate::primitives::quant::ggml_block_storage(t.dtype == "U8", &t.shape).is_some()
-        })
-        .try_fold(0u64, |total, t| {
-            let bytes = t
-                .shape
-                .iter()
-                .try_fold(1u64, |n, &d| n.checked_mul(d as u64))?;
-            total.checked_add(bytes)
-        })
+        .filter(|t| is_stored_block(t))
+        .try_fold(0u64, |total, t| total.checked_add(t.elements()?))
+}
+
+/// The most host bytes a Qwen3.5 load holds of its stored GGML blocks: it frees them after the
+/// embedding and the LM head, after each layer, and after the MTP head
+/// ([`Weights::release_blocks`](crate::primitives::Weights::release_blocks)). Twice the largest of
+/// these, because the blocks of several tensors are joined into one matrix. `None` on overflow.
+pub(super) fn stored_block_window_bytes(tensors: &SnapshotTensors) -> Option<u64> {
+    let held = bytes_by_layer(tensors, |t| match is_stored_block(t) {
+        true => t.elements(),
+        false => Some(0),
+    })?;
+    held.into_values().max().unwrap_or(0).checked_mul(2)
+}
+
+/// Refuse the snapshot in `dir` if it stores GGML blocks and its `config` does not say so: what the
+/// blocks take on the device is priced from the format the config names. The rows of a Qwen4 lookup
+/// table stay in their files and are not priced.
+pub(super) fn refuse_undeclared_blocks(dir: &Path, config: &Value) -> CoreResult<()> {
+    let decoder = PricedDecoder::from_config(Some(config));
+    if decoder.is_packed() || decoder.format(None).is_some() {
+        return Ok(());
+    }
+    let tensors = snapshot_tensor_headers(dir)?;
+    let blocks = tensors
+        .iter()
+        .filter(|(name, t)| is_stored_block(t) && !core_llm::qwen4::is_table_tensor(name));
+    match blocks.map(|(name, _)| name).min() {
+        None => Ok(()),
+        Some(name) => Err(CoreError::Load(format!(
+            "`{name}` is stored as GGML blocks, but config.json has no quantization block with \
+             `bits` 4 or 8 and `storage: \"ggml\"`"
+        ))),
+    }
+}
+
+fn is_stored_block(tensor: &TensorHeader) -> bool {
+    crate::primitives::quant::ggml_block_storage(tensor.dtype == "U8", &tensor.shape).is_some()
+}
+
+/// The sums of `bytes` over the tensors of each decoder layer, over those of the MTP head, and over
+/// the rest, which have no name here.
+fn bytes_by_layer(
+    tensors: &SnapshotTensors,
+    bytes: impl Fn(&TensorHeader) -> Option<u64>,
+) -> Option<std::collections::HashMap<&str, u64>> {
+    let mut layers = std::collections::HashMap::<&str, u64>::new();
+    for (name, tensor) in tensors {
+        let layer = match name.split_once("layers.") {
+            _ if is_mtp_tensor(name) => "mtp",
+            Some((_, rest)) => rest.split('.').next().unwrap_or_default(),
+            None => "",
+        };
+        let held = layers.entry(layer).or_default();
+        *held = held.checked_add(bytes(tensor)?)?;
+    }
+    Some(layers)
+}
+
+/// The headroom a Qwen4 load needs beside its source when it does not quantize: three times its
+/// largest layer. A dense load copies a layer's experts into stacks and frees what it read when the
+/// layer is built, so it holds one layer twice at most. The other two are for what the CUDA
+/// allocator rounds up and keeps of the tensors a layer freed. The vision encoder, whose f32 cast
+/// is most of what other loads' headroom is for, is read later.
+pub(super) fn qwen4_headroom_bytes(tensors: &SnapshotTensors) -> Option<u64> {
+    // Qwen4 stores its dense tensors as BF16, and blocks are not read onto the device.
+    let mut held = bytes_by_layer(tensors, |t| match t.dtype.as_str() {
+        "U8" => Some(0),
+        _ => t.elements()?.checked_mul(2),
+    })?;
+    held.remove("");
+    held.into_values().max().unwrap_or(0).checked_mul(3)
+}
+
+/// Bytes of the token embedding a CUDA load keeps in system memory
+/// ([`Qwen35Config::embedding_on_host`](crate::models::qwen35::Qwen35Config::embedding_on_host)):
+/// one code byte per weight and the row scales under a GGML `format`, the bf16 table otherwise.
+/// `None` on overflow.
+pub(super) fn host_embedding_bytes(
+    decoder: &PricedDecoder,
+    root: Option<&str>,
+    format: Option<CopyFormat>,
+    tensors: &SnapshotTensors,
+) -> Option<u64> {
+    let (PricedDecoder::Qwen35(cfg, _), Some(root)) = (decoder, root) else {
+        return Some(0);
+    };
+    let embedding = tensors.get(&format!("{root}.embed_tokens.weight"));
+    let Some(embedding) = embedding.filter(|_| cfg.embedding_on_host()) else {
+        return Some(0);
+    };
+    let stored =
+        crate::primitives::quant::ggml_block_storage(embedding.dtype == "U8", &embedding.shape);
+    let dims = stored
+        .map(|(_, rows, cols)| (rows, cols))
+        .or_else(|| embedding.dims2());
+    let Some((rows, cols)) = dims else {
+        return Some(0);
+    };
+    if stored.is_some() || matches!(format, Some(CopyFormat::Ggml(_))) {
+        crate::primitives::quant::Q8RowEmbedding::device_bytes(rows, cols)
+    } else {
+        (rows as u64).checked_mul(cols as u64)?.checked_mul(2)
+    }
 }
 
 /// The payload bytes of a ModelOpt NVFP4 snapshot's projection triples (SW-7099) — the packed
@@ -452,6 +559,11 @@ impl TensorHeader {
             [rows, cols] => Some((rows, cols)),
             _ => None,
         }
+    }
+
+    fn elements(&self) -> Option<u64> {
+        let mut dims = self.shape.iter();
+        dims.try_fold(1u64, |n, &d| n.checked_mul(d as u64))
     }
 }
 
@@ -1012,25 +1124,16 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                     .rsplit_once(".mlp.experts.")
                     .map(|(_, name)| name)
                     .filter(|name| matches!(*name, "gate_up_proj" | "down_proj"));
-                // A prepared tier's stored GGML blocks (sc-19375) are rebuilt slice by slice
-                // exactly as stored, at the blocks each slice holds.
+                // A prepared tier's stored GGML blocks (sc-19375) are rebuilt exactly as stored. The
+                // experts of a stack are rows of one matrix.
                 if let Some((dtype, rows, cols)) = crate::primitives::quant::ggml_block_storage(
                     tensor.dtype == "U8",
                     &tensor.shape,
                 ) {
                     consumed.insert(key.as_str());
-                    let slices = match (stacked, cfg.moe) {
-                        (Some("gate_up_proj"), Some(moe)) => 2 * moe.num_experts as usize,
-                        (Some("down_proj"), Some(moe)) => moe.num_experts as usize,
-                        (Some(_), _) => continue,
-                        (None, _) => 1,
-                    };
-                    let slice = ggml_device_bytes(
-                        (rows.checked_div(slices)? as u64).checked_mul(cols as u64)?,
-                        dtype,
-                    )?;
-                    for _ in 0..slices {
-                        add(slice)?;
+                    if stacked.is_none() || cfg.moe.is_some() {
+                        let elements = (rows as u64).checked_mul(cols as u64)?;
+                        add(ggml_device_bytes(elements, dtype)?)?;
                     }
                     continue;
                 }
@@ -1084,7 +1187,9 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                             "linear_attn.in_proj_a.weight" | "linear_attn.in_proj_b.weight"
                         )
                 });
-                if *key == embed_key {
+                if *key == embed_key && cfg.embedding_on_host() {
+                    continue;
+                } else if *key == embed_key {
                     add(crate::primitives::quant::Q8RowEmbedding::device_bytes(
                         rows, cols,
                     )?)?;
@@ -1108,6 +1213,12 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 if !cfg.tie_word_embeddings && !format.keeps_dense(rows, cols) {
                     consumed.insert("lm_head.weight");
                 }
+                let format = match format {
+                    CopyFormat::Ggml(_) if cfg.is_qwen4_vocabulary_matrix(&head) => {
+                        CopyFormat::Ggml(QuantSpec::q8())
+                    }
+                    other => other,
+                };
                 add(format.projection_bytes(rows, cols)?)?;
             }
         }
@@ -1353,6 +1464,7 @@ pub(super) fn gguf_working_set(
         copy,
         held: 0,
         host: HostRule::Gguf,
+        headroom_limit: None,
     })
 }
 

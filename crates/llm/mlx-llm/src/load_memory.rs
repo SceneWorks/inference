@@ -263,12 +263,23 @@ impl SnapshotFacts {
     pub(crate) fn required(&self, quant: Option<QuantSpec>) -> Result<u64> {
         let cell = LoadCell::of(&self.config, &self.headers, quant);
         let main = self.main_verified_arrays(&cell)?;
-        let arrays = if cell.is_in(MATERIALIZED_VERIFIED) {
-            let is_qwen35 = matches!(
-                cell.model_type.as_str(),
-                "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
-            );
-            let materialized = materialized_bound_for(&self.headers, quant, is_qwen35)?;
+        // The published Qwen4 checkpoint is 68 GiB beside its lookup table, so the two-copy floor
+        // refuses it on the Macs that hold it. It loads in the Qwen3.5 decoder's materialize-at-load
+        // order, whose bound counts every array of every tier. A source with a codec of its own is
+        // outside that bound here as it is for the other families.
+        let qwen4 =
+            cell.conversion.is_some() && matches!(Qwen4Moe::from_config(&self.config), Ok(Some(_)));
+        let arrays = if qwen4 || cell.is_in(MATERIALIZED_VERIFIED) {
+            let is_qwen35 = qwen4
+                || matches!(
+                    cell.model_type.as_str(),
+                    "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
+                );
+            // A Qwen4 load that quantizes stores the embedding and the LM head at 8 bits.
+            let vocabulary = quant
+                .filter(|_| qwen4)
+                .map(|spec| QuantSpec { bits: 8, ..spec });
+            let materialized = materialized_bound_for(&self.headers, quant, vocabulary, is_qwen35)?;
             main.map_or(materialized, |main| main.min(materialized))
         } else if let Some(main) = main {
             main
@@ -1009,12 +1020,14 @@ fn qwen35_horiz_fused_name(name: &str) -> bool {
 /// Each buffer is charged one 16 KiB page of rounding (three for a quantized triple).
 #[cfg(test)]
 fn materialized_bound(headers: &[Value], quant: Option<QuantSpec>) -> Result<u64> {
-    materialized_bound_for(headers, quant, false)
+    materialized_bound_for(headers, quant, None, false)
 }
 
+/// `vocabulary` is the format a load gives the embedding and the LM head, when it quantizes them.
 fn materialized_bound_for(
     headers: &[Value],
     quant: Option<QuantSpec>,
+    vocabulary: Option<QuantSpec>,
     qwen35_horiz_fusion: bool,
 ) -> Result<u64> {
     let r = ALLOCATION_ROUNDING;
@@ -1037,7 +1050,11 @@ fn materialized_bound_for(
             let cast = t.float() && t.dtype != "BF16" && !t.quant_part();
             let per_expert = expert_index(t.name).is_some();
             let vector = t.shape.len() <= 1;
-            let quantized = quantized_at_load(&t, quant)?;
+            let quantized =
+                match vocabulary.filter(|_| crate::snapshot::is_vocabulary_matrix(t.name)) {
+                    Some(spec) => Some(quantized_bytes(t.elements, spec)?),
+                    None => quantized_at_load(&t, quant)?,
+                };
             let horiz_fused = qwen35_horiz_fusion
                 && !t.quant_part()
                 && !vector
@@ -1554,7 +1571,7 @@ mod tests {
                 );
                 assert_eq!(
                     required(&dir, Some(quantize)),
-                    materialized_bound_for(&facts.headers, Some(q), model_type == "qwen3_5")
+                    materialized_bound_for(&facts.headers, Some(q), None, model_type == "qwen3_5")
                         .unwrap()
                         + H,
                     "{model_type} {quantize:?}"

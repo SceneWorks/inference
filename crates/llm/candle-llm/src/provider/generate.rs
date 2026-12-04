@@ -617,7 +617,10 @@ impl LlamaProvider {
         // Price the request before image/video preprocessing or any model forward allocates native
         // tensors. The visual geometry path is pure integer math over request dimensions.
         let (visual_tokens, vision_workspace) = match &self.vision {
-            Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
+            Some(vision) if multimodal => {
+                let (tokens, encoding) = vision.estimate_workspace(&images, &videos)?;
+                (tokens, encoding.saturating_add(vision.tower.load_bytes()))
+            }
             _ => (0, 0),
         };
         let vision_workspace = vision_workspace
@@ -998,6 +1001,17 @@ impl LlamaProvider {
             Ok::<_, CoreError>((plan, items))
         };
         let available = request_available_memory(self.model.device())?;
+        // A Qwen4 encoder that a short request cannot keep is freed once it has run.
+        let without_tower = self
+            .vision
+            .as_ref()
+            .filter(|_| required > available)
+            .and_then(|vision| {
+                let freed =
+                    vision.required_freeing_tower(required, vision_workspace, visual_tokens)?;
+                Some((vision, freed)).filter(|_| freed < required)
+            });
+        let required = without_tower.map_or(required, |(_, freed)| freed);
         let (boundary_plan, planned_with_costs, planned_admission) = if prefix_store {
             let mut prefix = self.prefix_cache();
             let hit = prefix.peek_match_for_adapter(adapter_key, lookup_prompt, prefix_mtp);
@@ -1241,6 +1255,10 @@ impl LlamaProvider {
         } else {
             None
         };
+        if let Some((vision, _)) = without_tower {
+            sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
+            vision.tower.release();
+        }
         let g4 = if gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             Some(self.prepare_gemma4(&prompt_ids, &req.messages)?)
@@ -2697,7 +2715,7 @@ struct Qwen35PreVisionStage {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct BatchExecutionMeta {
+pub(super) struct BatchExecutionMeta {
     resolved_seed: u64,
     prompt_len: usize,
 }
@@ -2718,6 +2736,8 @@ pub(crate) struct Qwen35BatchGeometry {
     pub intermediate_size: u64,
     pub vocab_size: u64,
     pub block_size: u64,
+    /// The vision encoder, where a slot loads it. It stays loaded beside every slot.
+    pub encoder_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2833,6 +2853,7 @@ pub(crate) fn qwen35_batch_peak_bytes(
     recurrent
         .checked_add(geom.index_bytes_per_token.checked_mul(top_k_tokens)?)?
         .checked_add(pool)?
+        .checked_add(geom.encoder_bytes)?
         .checked_add(max_prefill_ws.max(step_ws))
 }
 
@@ -2866,14 +2887,15 @@ fn clone_core_error(error: &CoreError) -> CoreError {
     }
 }
 
-struct PreparedQwen35Slot {
+pub(super) struct PreparedQwen35Slot {
     orig_index: usize,
     prompt: String,
     prompt_ids: Vec<i32>,
-    admitted_prompt: usize,
     multimodal: bool,
-    single_prefill_workspace: u64,
+    pub(super) geom: Qwen35BatchSlotGeom,
 }
+
+type Qwen35BatchResults = Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)>;
 
 struct ContinuousReportSpec {
     constrained: bool,
@@ -3275,6 +3297,7 @@ impl LlamaProvider {
             intermediate_size: geom.intermediate_size,
             vocab_size: geom.vocab_size,
             block_size: BATCH_BLOCK_SIZE as u64,
+            encoder_bytes: 0,
         })
     }
 
@@ -3316,18 +3339,21 @@ impl LlamaProvider {
         )
     }
 
-    fn generate_qwen35_batch(
+    /// The requests `indices` of `reqs` as slots of one batch, what the batch is priced by, and the
+    /// requests that failed. `None` on overflow.
+    pub(super) fn prepare_qwen35_batch(
         &self,
         model: &Qwen35Model,
         reqs: &[TextLlmRequest],
         indices: &[usize],
-        on_event: &mut dyn FnMut(usize, CoreEvent),
-    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+    ) -> Option<(
+        Qwen35BatchGeometry,
+        Vec<PreparedQwen35Slot>,
+        Qwen35BatchResults,
+    )> {
         let mut results = Vec::new();
         let mut prepared = Vec::new();
-        let Some(batch_geom) = self.qwen35_batch_geometry(model) else {
-            return results;
-        };
+        let mut batch_geom = self.qwen35_batch_geometry(model)?;
         let max_context = self.descriptor.capabilities.max_context_tokens;
         let temporal_patch = self
             .vision
@@ -3406,9 +3432,12 @@ impl LlamaProvider {
                     orig_index: i,
                     prompt,
                     prompt_ids,
-                    admitted_prompt,
                     multimodal,
-                    single_prefill_workspace,
+                    geom: Qwen35BatchSlotGeom {
+                        admitted_prompt,
+                        max_new_tokens: req.max_new_tokens,
+                        single_prefill_workspace,
+                    },
                 })
             })();
             match res {
@@ -3416,6 +3445,27 @@ impl LlamaProvider {
                 Err(error) => results.push((i, Err(error))),
             }
         }
+        if let Some(vision) = &self.vision {
+            if prepared.iter().any(|slot| slot.multimodal) {
+                batch_geom.encoder_bytes = vision.tower.load_bytes();
+            }
+        }
+        Some((batch_geom, prepared, results))
+    }
+
+    fn generate_qwen35_batch(
+        &self,
+        model: &Qwen35Model,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Qwen35BatchResults {
+        let Some((batch_geom, prepared, mut results)) =
+            self.prepare_qwen35_batch(model, reqs, indices)
+        else {
+            return Vec::new();
+        };
+        let max_context = self.descriptor.capabilities.max_context_tokens;
         if prepared.len() < 2 {
             return results;
         }
@@ -3428,14 +3478,7 @@ impl LlamaProvider {
                 return results;
             }
         };
-        let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared
-            .iter()
-            .map(|p| Qwen35BatchSlotGeom {
-                admitted_prompt: p.admitted_prompt,
-                max_new_tokens: reqs[p.orig_index].max_new_tokens,
-                single_prefill_workspace: p.single_prefill_workspace,
-            })
-            .collect();
+        let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared.iter().map(|p| p.geom).collect();
         let potential_available = {
             let prefix = self.prefix_cache();
             available.saturating_add(prefix.resident_bytes())
@@ -3551,7 +3594,7 @@ impl LlamaProvider {
                         max_new_tokens: req.max_new_tokens as usize,
                         stop_tokens: self.stop_tokens.clone(),
                     },
-                    prompt_len: p.admitted_prompt,
+                    prompt_len: p.geom.admitted_prompt,
                     cancel: req.cancel.clone(),
                     constraint: mask_opt
                         .as_mut()
