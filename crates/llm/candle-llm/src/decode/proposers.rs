@@ -430,7 +430,9 @@ pub struct NgramProposer {
 
 impl Default for NgramProposer {
     fn default() -> Self {
-        Self { max_ngram: 3 }
+        Self {
+            max_ngram: core_llm::PROMPT_LOOKUP_MAX_NGRAM,
+        }
     }
 }
 

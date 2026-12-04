@@ -34,12 +34,12 @@ use serde_json::Value;
 use crate::config::{Architecture, ModelConfig};
 use crate::decode::{
     cuda_graphs_enabled, generate_from_prefill_with_stop, generate_speculative_adaptive,
-    graph_demoted_step_admission_bytes, graph_workspace_admission_bytes_with_hidden_row,
-    prefill_restored_with_plan, tree_extra_positions, AdaptiveEngineConfig, BlockDraftProposer,
-    Boundary, ConstraintMask, CountingDecode, Decode, DecodePath, DecodeRecord, DraftModelProposer,
-    FinishReason, GenerationConfig, GraphRunner, GraphTally, MtpProposer, NgramProposer,
-    NoProposer, PrefixCache, PrefixRestoreOutcome, PrefixStats, Proposer, RequestSpan,
-    RewindableConstraintMask, SpeculativePrompt, StepModel, StreamEvent, TappedQwen35,
+    graph_workspace_admission_bytes_with_hidden_row, prefill_restored_with_plan,
+    tree_extra_positions, AdaptiveEngineConfig, BlockDraftProposer, Boundary, ConstraintMask,
+    CountingDecode, Decode, DecodePath, DecodeRecord, DraftModelProposer, FinishReason,
+    GenerationConfig, GraphRunner, GraphTally, MtpProposer, NgramProposer, NoProposer, PrefixCache,
+    PrefixRestoreOutcome, PrefixStats, Proposer, RequestSpan, RewindableConstraintMask,
+    SpeculativePrompt, StepModel, StreamEvent, TappedQwen35,
 };
 use crate::device::select_device;
 use crate::error::to_core;
@@ -407,10 +407,8 @@ fn tree_request_bytes(
 /// plus the verify overshoot, and the `1 ..= K + 1` step token counts — `1` with no proposer), or
 /// `0` when the runner is off (`cuda_graphs`). A route whose steps ask for hidden rows
 /// (`hidden_row`: the staged row's width — `hidden_size` for MTP, the tapped layers'
-/// `layers × hidden` for a block draft, SW-7197) stages that row per token, and also prices the
-/// plain step it takes once `auto` demotes it (sc-24446, [`graph_demoted_step_admission_bytes`])
-/// — whether a request is demoted is decided mid-request, so every such route carries it. `None`
-/// on overflow (the caller fails closed).
+/// `layers × hidden` for a block draft, SW-7197) stages that row per token, on the plain steps of a
+/// paused request too. `None` on overflow (the caller fails closed).
 fn engine_graph_workspace(
     model: &Decoder,
     drafts: u32,
@@ -423,18 +421,12 @@ fn engine_graph_workspace(
     }
     let geometry = model.step_memory_geometry(drafts as usize);
     let reach = positions.checked_add(u64::from(drafts))?;
-    let demoted = if hidden_row.is_some() {
-        graph_demoted_step_admission_bytes(&geometry, reach)?
-    } else {
-        0
-    };
     graph_workspace_admission_bytes_with_hidden_row(
         &geometry,
         reach,
         drafts.checked_add(1)?,
         hidden_row.unwrap_or(geometry.hidden_size),
-    )?
-    .checked_add(demoted)
+    )
 }
 
 /// What the Gemma 4 soft-token splice re-admits once the expanded prompt (`capacity` = expanded

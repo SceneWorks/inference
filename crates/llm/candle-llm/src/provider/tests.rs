@@ -3330,19 +3330,9 @@ fn admission_includes_the_cuda_graph_workspace_when_the_runner_is_on() {
     };
     let off = DecodeRoute::PLAIN_ENGINE;
     assert!(graph_term(k) > graph_term(0) && graph_term(0) > 0);
-    // sc-24446: an MTP route also prices the plain step a demoted request captures (its
-    // verify steps ask for hidden rows, so that shape is outside the priced set) — one
-    // token-row over the same reach; a route without hidden-row steps does not.
-    let demoted = crate::decode::graph_demoted_step_admission_bytes(
-        &decoder.step_memory_geometry(k as usize),
-        (prompt as u64) + u64::from(budget) + u64::from(k),
-    )
-    .unwrap();
-    assert!(demoted > 0);
-    assert_eq!(
-        price(mtp, true) - price(mtp, false),
-        graph_term(k) + demoted
-    );
+    // A paused MTP request's plain steps ask for hidden rows as its verify steps do (SW-7386), so
+    // they add no shape to those priced.
+    assert_eq!(price(mtp, true) - price(mtp, false), graph_term(k));
     let lookup = DecodeRoute::Engine {
         proposer: ProposerKind::PromptLookup,
         drafts: k,
@@ -4857,9 +4847,10 @@ fn a_too_deep_request_runs_at_the_advertised_max_and_names_the_clamp() {
 
 /// sc-24446 (E5): `auto` reaches the engine with its acceptance monitor and an explicit
 /// proposer does not. On the synthetic Qwen3.5 snapshot `auto` resolves to its MTP head, whose
-/// random weights never draft a token the target accepts (asserted as the premise): `auto` is
-/// demoted at the end of its first window and the report says where, while the same proposer
-/// asked for explicitly runs to the end. Both stream exactly `off`'s tokens.
+/// random weights never draft a token the target accepts (asserted as the premise): `auto` leaves
+/// it within its first window for prompt lookup, which the looping reply makes right (SW-7237), and
+/// the report says where, while the same proposer asked for explicitly runs to the end. Both stream
+/// exactly `off`'s tokens.
 #[test]
 #[ignore = "model inference; explicit model workflow only"]
 fn auto_is_monitored_and_an_explicit_proposer_is_not() {
@@ -4888,14 +4879,20 @@ fn auto_is_monitored_and_an_explicit_proposer_is_not() {
         (ProposerKind::Mtp, ProposerKind::Mtp)
     );
     assert_eq!(asked.speculative_demoted_at, None, "{asked:?}");
-    // The fixture head never pays at this depth (accepted 0 over the whole explicit run), so
-    // `auto` is demoted at the end of its first window and stops proposing.
     assert_eq!(asked.accepted_tokens, 0, "fixture premise: {asked:?}");
-    assert_eq!(
-        auto.speculative_demoted_at,
-        Some(1 + u64::from(core_llm::ACCEPTANCE_PROBE_VERIFIES)),
-        "{auto:?}"
+    let asked_adaptive = asked.adaptive_speculative.as_ref().unwrap();
+    assert!(!asked_adaptive.adaptive && asked_adaptive.proposer_switches == 0);
+    let adaptive = auto.adaptive_speculative.as_ref().unwrap();
+    assert_eq!(adaptive.final_proposer, ProposerKind::PromptLookup);
+    assert!(
+        adaptive.events.iter().any(|e| {
+            e.kind == core_llm::AdaptiveEventKind::ProbeStarted
+                && e.from_proposer == ProposerKind::Mtp
+                && e.verify_step <= u64::from(core_llm::ACCEPTANCE_PROBE_VERIFIES)
+        }),
+        "{adaptive:?}"
     );
+    assert!(auto.accepted_tokens > 0 && auto.verify_steps < asked.verify_steps);
     assert!(auto.proposed_tokens < asked.proposed_tokens);
 
     #[cfg(feature = "model-inference-proof")]

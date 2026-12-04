@@ -53,7 +53,7 @@ use candle_core::Tensor;
 use core_llm::speculative::tree::{greedy_tree_step, sampled_tree_step, walk_tree, TreeStep};
 use core_llm::speculative::{accept_token, greedy_commit, Acceptance};
 use core_llm::{
-    ngram_peek_match_len, AdaptiveAction, AdaptiveSpeculativeController, AdaptiveSpeculativeReport,
+    ngram_peek_match_len, AdaptiveSpeculativeController, AdaptiveSpeculativeReport,
     AdaptiveStepInput, AutoSpeculativePlan, DecodeClock, DecodePhaseTimings, DraftTree,
     PlainDecode, ProposerKind, SamplerPath, Speculative, StepCost, TreeVerifyReport, TreeWalk,
     MAX_DRAFT_CATCHUP_TOKENS, MAX_MTP_CATCHUP_TOKENS, NGRAM_PEEK_WINDOW_TOKENS,
@@ -534,7 +534,8 @@ pub trait Proposer {
     /// target's hidden rows `[1, 1 + accepted.len(), hidden]` for `[cur, accepted…]` when
     /// [`wants_hidden`](Self::wants_hidden); `position` the RoPE position of `accepted[0]`
     /// (`cur`'s + 1). Rejected drafts are simply absent — the proposer drops any state it built
-    /// for them.
+    /// for them. A block draft is also handed the steps the target ran without a proposal this way,
+    /// many at once, as one accepted run.
     fn commit(
         &mut self,
         cur: i32,
@@ -543,16 +544,16 @@ pub trait Proposer {
         position: i32,
     ) -> Result<()>;
 
-    /// Bring the proposer up to date with steps the target ran **without** a proposal — the
-    /// plain probe `auto`'s timed acceptance monitor runs before the first proposal (sc-24446,
-    /// [`core_llm::AcceptanceMonitor::probing`]) or an inactive `prompt_lookup` stretch under
-    /// adaptive `auto` (SW-7237): `tokens` were fed at RoPE positions `position..`, each paired
-    /// with its predecessor's target hidden row in `preceding_hidden` (`[1, tokens.len(), hidden]`,
-    /// when [`wants_hidden`](Self::wants_hidden)). Called once, before the next
-    /// [`propose`](Self::propose), inside the engine's `switch_overhead_ns` timing seam. Each
-    /// inactive step was also [`commit`](Self::commit)ted (no drafts from this proposer). The
-    /// default does nothing — right for a proposer whose state is the history alone (n-gram) or
-    /// that [`commit`](Self::commit) keeps current on a step without a proposal (a block draft);
+    /// Bring the proposer up to date with steps the target ran **without** a proposal — the plain
+    /// probe `auto`'s timed acceptance monitor runs before the first proposal (sc-24446,
+    /// [`core_llm::AcceptanceMonitor::probing`]), an inactive `prompt_lookup` stretch under
+    /// adaptive `auto` (SW-7237), or a pause of drafting (SW-7386): `tokens` were fed at RoPE
+    /// positions `position..`, each paired with its predecessor's target hidden row in
+    /// `preceding_hidden` (`[1, tokens.len(), hidden]`, when [`wants_hidden`](Self::wants_hidden)).
+    /// Called before the next [`propose`](Self::propose), and during a long stretch each time the
+    /// backlog is full, inside the engine's `switch_overhead_ns` timing seam. The default does
+    /// nothing — right for a proposer whose state is the history alone (n-gram) or that gets those
+    /// steps through [`commit`](Self::commit) (a block draft);
     /// [`MtpProposer`](super::proposers::MtpProposer) and
     /// [`DraftModelProposer`](super::proposers::DraftModelProposer) replay their inactive backlog
     /// here so catch-up cost is charged as switching overhead.
@@ -710,14 +711,15 @@ pub struct AdaptiveEngineConfig {
 /// window of [`ACCEPTANCE_PROBE_VERIFIES`](core_llm::ACCEPTANCE_PROBE_VERIFIES) verify steps
 /// decides whether the proposer is paying for itself: on the window's measured gain against the
 /// request's own plain-step cost, or — where timing cannot decide — on the static break-even
-/// ([`core_llm::demotion_threshold`] against [`PlainDecode::Candle`]). The first losing window
-/// demotes the run to this engine's ordinary token-at-a-time steps for the rest of the request —
-/// exactly the steps a [`NoProposer`] run takes (`K = 0`, through the same stepper, so a
-/// CUDA-graph runner replays them as it would a plain run's): no further step proposes, asks for
-/// hidden rows or commits to the proposer (an MTP head or a draft model then runs no forward of
-/// its own). The output is unchanged — a step without drafts is the plain draw — and the record
-/// names where and on what ([`DecodeRecord::speculative_demoted_at`],
-/// [`DecodeRecord::speculative_monitor`]).
+/// ([`core_llm::demotion_threshold`] against [`PlainDecode::Candle`]). A losing one pauses
+/// drafting: the run goes on with the plain probe's steps (`K = 0`, through the same stepper, so a
+/// CUDA-graph runner replays them), which still ask for the hidden rows a proposer needs. It hands
+/// them to the proposer in pieces of at most [`MAX_MTP_CATCHUP_TOKENS`] tokens (a draft model
+/// [`MAX_DRAFT_CATCHUP_TOKENS`]) and before it drafts again, which the controller decides
+/// ([`AdaptiveSpeculativeController::observe_plain`], SW-7386). The output is unchanged — a step
+/// without drafts is the plain draw — and the record names where the run paused for good, and on
+/// what ([`DecodeRecord::speculative_demoted_at`], [`DecodeRecord::speculative_monitor`]), and
+/// every pause and return ([`DecodeRecord::adaptive_speculative`]).
 ///
 /// ## Tree verification (feature SW-F328)
 /// `tree_rows > 0` (with drafts) asks the proposer for a candidate **tree** of at most that many
@@ -1194,7 +1196,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     let mut lookup_proposer = crate::decode::proposers::NgramProposer::default();
     let mut probed: Vec<(i32, Option<Tensor>)> = Vec::new();
     let mut probe_position = 0i32;
-    let mut demoted = controller.is_demoted();
+    let demoted = controller.is_demoted();
     let elapsed_ns =
         |start: Option<std::time::Duration>| -> u64 { clock_elapsed_ns(clock.as_deref(), start) };
     'outer: while generated.len() < config.max_new_tokens && finish != FinishReason::Stopped {
@@ -1208,6 +1210,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         }
         let step_plan = controller.next_step();
         let probing = step_plan.probing_plain;
+        let paused = step_plan.paused;
         let use_lookup = !demoted
             && !probing
             && step_plan.proposer == ProposerKind::PromptLookup
@@ -1248,35 +1251,31 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             forced.truncate(stop + 1);
         }
         let forced_jump = !forced.is_empty();
-        if !forced_jump && use_primary && !probed.is_empty() {
+        // A block draft is committed every step it is not paused for; the others once they propose.
+        let proposer_needs_steps = match kind {
+            ProposerKind::BlockDraft => !paused,
+            _ => use_primary && !forced_jump,
+        };
+        if proposer_needs_steps && !probed.is_empty() {
             let cu_clock = clock.as_ref().map(|c| c.now());
             catch_up(&mut *proposer, &mut probed, probe_position)?;
             catchup_ns = elapsed_ns(cu_clock);
             proposal_ns = proposal_ns.saturating_add(catchup_ns);
         }
-        let keep_primary_hidden =
-            wants_hidden && !demoted && (probing || use_primary || controller.can_switch_to(kind));
-        // On a hidden-row primary route (`Mtp` / `BlockDraft`), keep `want_hidden = true` on
-        // linear `forward_step` calls while not demoted (even if `PromptLookup` runs after the
-        // primary retired): CUDA graph admission prices `(1..=K+1, want_hidden=true)` plus the
-        // demoted plain step `(1, want_hidden=false)`, so keeping `want_hidden = true` reuses the
-        // priced graph shapes instead of capturing unpriced `(1+k, want_hidden=false)` shapes.
+        // A hidden-row route (`Mtp` / `BlockDraft`) asks every step for its rows, whoever proposes,
+        // and while drafting is paused too: the proposer may need them later, and the CUDA graphs
+        // admission prices (`(1..=K+1, want_hidden=true)`) serve them all.
         let step_want_hidden = wants_hidden && !demoted;
         let base = cache.len();
         let position = base + position_delta;
-        let forced_mtp_defer = forced_jump
-            && kind == ProposerKind::Mtp
-            && !demoted
-            && (use_primary || controller.can_switch_to(ProposerKind::Mtp));
-        let record_catchup = !demoted
-            && (probing
-                || forced_mtp_defer
-                || (use_lookup
-                    && ((wants_hidden
-                        && kind == ProposerKind::Mtp
-                        && controller.can_switch_to(ProposerKind::Mtp))
-                        || (kind == ProposerKind::DraftModel
-                            && controller.can_switch_to(ProposerKind::DraftModel)))));
+        let forced_mtp_defer = forced_jump && kind == ProposerKind::Mtp && !demoted;
+        let record_catchup = match kind {
+            ProposerKind::BlockDraft => paused,
+            ProposerKind::Mtp | ProposerKind::DraftModel => {
+                probing || paused || forced_mtp_defer || use_lookup
+            }
+            ProposerKind::PromptLookup | ProposerKind::None => false,
+        };
         let prev_hidden_for_catchup = if record_catchup && wants_hidden {
             previous_hidden.clone()
         } else {
@@ -1632,8 +1631,13 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 if probed.is_empty() {
                     probe_position = position;
                 }
-                probed.push((cur, prev_hidden_for_catchup));
-                if !probing && accepted > 0 {
+                // A block draft reads the row of the token itself, the others its predecessor's.
+                let row = match kind {
+                    ProposerKind::BlockDraft => kept_hidden.clone(),
+                    _ => prev_hidden_for_catchup,
+                };
+                probed.push((cur, row));
+                if accepted > 0 {
                     for (i, &tok) in draft_ids[..accepted].iter().enumerate() {
                         let pred = match kept_hidden.as_ref() {
                             Some(h) => Some(h.narrow(1, i, 1)?),
@@ -1642,28 +1646,21 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                         probed.push((tok, pred));
                     }
                 }
-                if forced_mtp_defer {
-                    if probed.len() >= MAX_MTP_CATCHUP_TOKENS {
-                        let cu_clock = clock.as_ref().map(|c| c.now());
-                        catch_up(&mut *proposer, &mut probed, probe_position)?;
-                        commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(cu_clock));
-                    }
-                } else if !probing {
-                    let catchup_limit = match kind {
-                        ProposerKind::Mtp => Some(MAX_MTP_CATCHUP_TOKENS),
-                        ProposerKind::DraftModel => Some(MAX_DRAFT_CATCHUP_TOKENS),
-                        _ => None,
-                    };
-                    if catchup_limit.is_some_and(|limit| probed.len() > limit) {
-                        probed.clear();
-                        controller.retire_proposer(kind);
-                    }
+                let most = match kind {
+                    ProposerKind::DraftModel => MAX_DRAFT_CATCHUP_TOKENS,
+                    _ => MAX_MTP_CATCHUP_TOKENS,
+                };
+                if probed.len() >= most {
+                    let cu_clock = clock.as_ref().map(|c| c.now());
+                    catch_up(&mut *proposer, &mut probed, probe_position)?;
+                    commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(cu_clock));
                 }
             }
             if !forced_mtp_defer
                 && (use_primary
                     || probing
-                    || (use_lookup && kind != ProposerKind::Mtp && controller.can_switch_to(kind)))
+                    || (use_lookup && kind != ProposerKind::Mtp)
+                    || (paused && kind == ProposerKind::DraftModel))
             {
                 let commit_clock = clock.as_ref().map(|c| c.now());
                 proposer.commit(
@@ -1674,11 +1671,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 )?;
                 commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(commit_clock));
             }
-            if keep_primary_hidden {
-                previous_hidden = last_row(kept_hidden.as_ref())?;
-            } else {
-                previous_hidden = None;
-            }
+            previous_hidden = last_row(kept_hidden.as_ref())?;
         }
         record_phase_step(
             &mut stats.phase_timings,
@@ -1710,7 +1703,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             0
         };
         controller.note_step_tree_rows(verified_tree_rows);
-        let action = controller.observe_step(AdaptiveStepInput {
+        controller.observe_step(AdaptiveStepInput {
             accepted,
             drafts: num_drafts,
             committed: committed.len(),
@@ -1726,7 +1719,6 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             },
             lookup_peek_len,
         });
-        let demote_now = action == AdaptiveAction::DemoteToPlain;
 
         // 5. Commit through the shared event path.
         let mut emitted = 0usize;
@@ -1775,21 +1767,15 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 break 'outer;
             }
         }
-        if demote_now {
-            demoted = true;
-            stats.demoted_at = Some(generated.len());
-            previous_hidden = None;
-            probed.clear();
+        if paused {
+            controller.observe_plain(&history, generated.len() as u64);
         }
     }
     stats.monitor = controller.last_monitor_decision();
-    // A window that demotes on the step that also ends the run (its budget, a stop token, the
-    // caller's stop, a cancel) leaves the loop before the demotion is recorded above: the run was
-    // still demoted there, so the report's `speculative_demoted_at` and its monitor decision
-    // agree (sc-24446).
-    if stats.demoted_at.is_none() && stats.monitor.is_some_and(|d| d.demoted) {
-        stats.demoted_at = Some(generated.len());
-    }
+    // The step that paused drafting can end the run inside its committed tokens.
+    stats.demoted_at = controller
+        .paused_at()
+        .map(|at| (at as usize).min(generated.len()));
 
     Ok(done(
         generated,
@@ -1819,8 +1805,9 @@ fn record_phase_step(
     }
 }
 
-/// Hand the plain probe's steps to the proposer ([`Proposer::catch_up`]): each probed token with
-/// its predecessor's hidden row (when the proposer asked for rows), fed from `position`.
+/// Hand the proposer the steps the target ran without it, fed from `position`: each token with the
+/// hidden row it needs (when the proposer asked for rows). A block draft's are its next context
+/// rows ([`Proposer::commit`]); the others replay them ([`Proposer::catch_up`]).
 fn catch_up<P: Proposer + ?Sized>(
     proposer: &mut P,
     probed: &mut Vec<(i32, Option<Tensor>)>,
@@ -1828,11 +1815,15 @@ fn catch_up<P: Proposer + ?Sized>(
 ) -> Result<()> {
     let tokens: Vec<i32> = probed.iter().map(|(token, _)| *token).collect();
     let rows: Option<Vec<&Tensor>> = probed.iter().map(|(_, row)| row.as_ref()).collect();
-    let preceding = match rows {
+    let rows = match rows {
         Some(rows) if !rows.is_empty() => Some(Tensor::cat(&rows, 1)?),
         _ => None,
     };
-    proposer.catch_up(&tokens, preceding.as_ref(), position)?;
+    if proposer.kind() == ProposerKind::BlockDraft {
+        proposer.commit(tokens[0], &tokens[1..], rows.as_ref(), position + 1)?;
+    } else {
+        proposer.catch_up(&tokens, rows.as_ref(), position)?;
+    }
     probed.clear();
     Ok(())
 }
@@ -2328,7 +2319,7 @@ fn tree_walk(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
 
@@ -3289,13 +3280,12 @@ mod tests {
     /// appended under [`BlockDraftProposer`](crate::decode::BlockDraftProposer)'s own continuity
     /// rule ([`context_continuation`](crate::decode::block_draft::context_continuation)) from the
     /// warm-up and each commit, and checked to end at the anchor at every proposal. It proposes
-    /// [`Ramp`]'s own continuation. `replay_probe` replays the probe's rows in `catch_up` — the
-    /// double append the proposer once made.
+    /// [`Ramp`]'s own continuation, or a wrong one for the proposals in `wrong`.
     struct ContextRows {
         vocab: i32,
         positions: Vec<i32>,
         proposals: usize,
-        replay_probe: bool,
+        wrong: std::ops::Range<usize>,
     }
 
     impl ContextRows {
@@ -3332,9 +3322,10 @@ mod tests {
                 Some(ctx.position),
                 "the context ends at the anchor"
             );
+            let off = i32::from(self.wrong.contains(&self.proposals));
             self.proposals += 1;
             let drafts = (1..=ctx.max_drafts as i32)
-                .map(|i| (ctx.position + i) % self.vocab)
+                .map(|i| (ctx.position + i + off) % self.vocab)
                 .collect();
             Ok(Proposal {
                 drafts: Some(Drafts::Host(drafts)),
@@ -3351,82 +3342,51 @@ mod tests {
         ) -> Result<()> {
             self.append(rows.expect("a committed step's rows"), position - 1)
         }
-        fn catch_up(&mut self, _: &[i32], rows: Option<&Tensor>, position: i32) -> Result<()> {
-            if self.replay_probe {
-                self.append(rows.expect("the probe's rows"), position - 1)?;
-            }
-            Ok(())
+        fn catch_up(&mut self, _: &[i32], _: Option<&Tensor>, _: i32) -> Result<()> {
+            panic!("a block draft holds every committed step already")
         }
     }
 
     /// PR #1485 review 3: under `auto` on a timed clock the engine runs a plain probe before the
     /// first proposal, and commits every probe step — with its row — to the proposer. A block
-    /// draft's context is therefore current when the first proposal comes: the run proposes past
-    /// the probe with every position's row held exactly once, and replaying the probe's rows on
-    /// top (the proposer's former `catch_up`) is refused as a discontinuous append.
+    /// draft's context is therefore current when the first proposal comes, and the engine replays
+    /// nothing on top. While drafting is paused (SW-7386) the engine commits the plain steps in
+    /// pieces, and the context is current again at each try.
     #[test]
-    fn a_block_draft_context_needs_no_catch_up_after_the_auto_probe() {
+    fn a_block_draft_context_holds_every_position_once() {
         let model = PositionRows(Ramp {
             vocab: 16,
             forwards: Cell::new(0),
             step_start_only: false,
         });
-        let budget = core_llm::PLAIN_PROBE_MAX_STEPS as usize + 12;
-        let config = greedy(budget);
-        let expected = run(&model, &mut NoProposer, &PROMPT, &config, 0)
-            .output
-            .tokens;
-        let mut proposer = ContextRows {
-            vocab: 16,
-            positions: Vec::new(),
-            proposals: 0,
-            replay_probe: false,
-        };
-        let run = timed_run(&model, &mut proposer, &config, 3, 1.0);
-        assert_eq!(run.output.tokens, expected);
-        assert!(proposer.proposals > 0, "proposals past the probe");
-        assert_eq!(run.record.speculative_demoted_at, None);
-        // Every committed position's row, once and in order: the prompt's, then each step's.
-        let fed = (PROMPT.len() + run.output.tokens.len() - 1) as i32;
-        assert_eq!(proposer.positions, (0..fed).collect::<Vec<_>>());
-
-        let mut replaying = ContextRows {
-            vocab: 16,
-            positions: Vec::new(),
-            proposals: 0,
-            replay_probe: true,
-        };
-        let clock = std::rc::Rc::new(StepClock::default());
-        let timed = Timed {
-            inner: &model,
-            clock: clock.clone(),
-            plain: std::time::Duration::from_millis(10),
-            ratio: 1.0,
-        };
-        let refused = core_llm::with_decode_clock(Some(clock), || {
-            generate_speculative_monitored(
-                &timed,
-                &mut replaying,
-                SpeculativePrompt::Tokens(&PROMPT),
-                &config,
-                3,
-                &CancelFlag::new(),
-                &mut |_| {},
-                None,
-                None,
-                None,
-                AUTO,
-                0,
-            )
-        });
-        let Err(err) = refused else {
-            panic!("a replayed probe is refused")
-        };
-        assert!(
-            err.to_string().contains("do not continue a context"),
-            "{err}"
-        );
-        assert_eq!(replaying.proposals, 0, "refused before the first proposal");
+        for (budget, ratio, wrong) in [
+            (core_llm::PLAIN_PROBE_MAX_STEPS as usize + 12, 1.0, 0..0),
+            (400, 1.5, 0..32),
+        ] {
+            let config = greedy(budget);
+            let expected = run(&model, &mut NoProposer, &PROMPT, &config, 0)
+                .output
+                .tokens;
+            let mut proposer = ContextRows {
+                vocab: 16,
+                positions: Vec::new(),
+                proposals: 0,
+                wrong: wrong.clone(),
+            };
+            let run = timed_run(&model, &mut proposer, &config, 3, ratio);
+            assert_eq!(run.output.tokens, expected);
+            assert!(proposer.proposals > wrong.end, "proposals past the probe");
+            assert_eq!(run.record.speculative_demoted_at, None);
+            let paused = run
+                .record
+                .adaptive_speculative
+                .as_ref()
+                .is_some_and(|a| a.events.iter().any(|e| e.to_proposer == ProposerKind::None));
+            assert_eq!(paused, !wrong.is_empty());
+            // Every committed position's row, once and in order: the prompt's, then each step's.
+            let fed = (PROMPT.len() + run.output.tokens.len() - 1) as i32;
+            assert_eq!(proposer.positions, (0..fed).collect::<Vec<_>>());
+        }
     }
 
     /// A [`Ramp`] whose every forward records one fused primitive leaf and one NVFP4 decode-GEMV
@@ -4517,10 +4477,22 @@ mod tests {
         }
     }
 
-    /// One engine run of `model` timed by a [`StepClock`] at verify cost `ratio`.
+    /// [`timed_run_from`] from [`PROMPT`].
     fn timed_run<M: StepModel, P: Proposer + ?Sized>(
         model: &M,
         proposer: &mut P,
+        config: &GenerationConfig,
+        drafts: usize,
+        ratio: f64,
+    ) -> SpeculativeRun {
+        timed_run_from(model, proposer, &PROMPT, config, drafts, ratio)
+    }
+
+    /// One `auto` engine run of `model` timed by a [`StepClock`] at verify cost `ratio`.
+    pub(crate) fn timed_run_from<M: StepModel, P: Proposer + ?Sized>(
+        model: &M,
+        proposer: &mut P,
+        prompt: &[i32],
         config: &GenerationConfig,
         drafts: usize,
         ratio: f64,
@@ -4536,7 +4508,7 @@ mod tests {
             generate_speculative_monitored(
                 &timed,
                 proposer,
-                SpeculativePrompt::Tokens(&PROMPT),
+                SpeculativePrompt::Tokens(prompt),
                 config,
                 drafts,
                 &CancelFlag::new(),
@@ -4657,6 +4629,10 @@ mod tests {
     /// committed token per probe-window verify step.
     const DEMOTED_AT: usize = 1 + WINDOW;
 
+    /// Plain tokens too few for a paused lookup to return (SW-7386): it compares eight steps of its
+    /// own with the text first. The fixture's text loops, so a lookup that returns drafts well.
+    const UNWATCHED: usize = 7;
+
     /// sc-24446: a run whose budget ends it on the very step that closes the demoting window
     /// still records where it was demoted — `speculative_demoted_at` agrees with the monitor's
     /// demoting decision.
@@ -4705,10 +4681,11 @@ mod tests {
         );
     }
 
-    /// sc-24446: under `auto` an MTP-kind proposer below its break-even is demoted at the end of
-    /// its first window — never proposed to, committed to or asked for hidden rows again — and the
-    /// rest of the run is the engine's ordinary token-at-a-time steps: the reference loop's greedy
-    /// tokens, the demotion on the record and its report, the forward accounting intact.
+    /// sc-24446: under `auto` an MTP-kind proposer below its break-even is paused at the end of
+    /// its first window — not proposed to or committed to again in a run too short for another try
+    /// (SW-7386) — and the rest of the run is the engine's ordinary token-at-a-time steps: the
+    /// reference loop's greedy tokens, the demotion on the record and its report, the forward
+    /// accounting intact.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn auto_demotes_a_losing_proposer_to_the_plain_steps() {
@@ -4744,11 +4721,10 @@ mod tests {
         // Every token after the first is one verify step; every forward is the prefill or one.
         assert_eq!(run.stats.verify_steps, 39);
         assert_forward_accounting("mtp kind", &run);
-        // The prefill and the first window ask for hidden rows; no step after the demotion does.
+        // Every step asks for the hidden rows a later try needs: the same shape throughout.
         let hidden = logged.hidden.into_inner();
         assert_eq!(hidden.len(), run.stats.forwards);
-        assert!(hidden[..1 + WINDOW].iter().all(|&h| h), "{hidden:?}");
-        assert!(hidden[1 + WINDOW..].iter().all(|&h| !h), "{hidden:?}");
+        assert!(hidden.iter().all(|&h| h), "{hidden:?}");
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::auto_demotes_a_losing_proposer_to_the_plain_steps");
@@ -4757,14 +4733,15 @@ mod tests {
     /// E5 (sc-24446): prompt lookup under `auto` is demoted on Candle below its measured
     /// break-even (cuda-campaign-a; 0.21 accepted drafts per verify at depth 4): a never-accepting
     /// lookup at the end of its first window, with the reference loop's tokens; a lookup accepting
-    /// 3 drafts per 16-verify window (0.1875) is demoted at its first window too, one accepting 4
-    /// (0.25) is kept to the end.
+    /// 2 drafts per 16-verify window (0.125, below the break-even of every depth that could accept
+    /// them) is demoted at its first window too; one accepting 3 together (0.1875) goes on at depth
+    /// 3, whose break-even is 0.17 (SW-7386); one accepting 4 (0.25) is kept as it is.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn auto_demotes_prompt_lookup_on_candle_below_its_threshold() {
         let (_cfg, model) = text_model();
         let vocab = model.vocab_size();
-        let config = greedy(40);
+        let config = greedy(DEMOTED_AT + UNWATCHED);
         let expected = reference(&model, &PROMPT, &config).tokens;
         let mut wrong = Scripted::new(&expected, Script::Wrong, ProposerKind::PromptLookup, vocab);
         let run = monitored(&model, &mut wrong, &config, 4, AUTO);
@@ -4774,9 +4751,14 @@ mod tests {
         assert_eq!(run.stats.accepted, 0);
         assert_forward_accounting("lookup", &run);
 
-        let config = greedy(96);
-        let expected = reference(&model, &PROMPT, &config).tokens;
-        for (right, demoted) in [(3, true), (4, false)] {
+        for (right, depth) in [(2, 0), (3, 3), (4, 4)] {
+            let demoted = depth == 0;
+            let config = greedy(if demoted {
+                1 + right + WINDOW + UNWATCHED
+            } else {
+                96
+            });
+            let expected = reference(&model, &PROMPT, &config).tokens;
             let script = Script::Partial {
                 every: WINDOW,
                 right,
@@ -4791,6 +4773,8 @@ mod tests {
                 demoted.then_some(first_window),
                 "{right} right"
             );
+            let adaptive = run.record.adaptive_speculative.as_ref().unwrap();
+            assert_eq!(adaptive.final_depth, depth, "{right} right: {adaptive:?}");
             if !demoted {
                 assert!(run.stats.verify_steps > 3 * WINDOW, "{:?}", run.stats);
                 assert!(partial.proposals + 1 >= run.stats.verify_steps);
@@ -4828,8 +4812,7 @@ mod tests {
         assert_eq!(run.stats.accepted, 2 * WINDOW);
         assert_forward_accounting("late loser", &run);
         let hidden = logged.hidden.into_inner();
-        assert!(hidden[..1 + 2 * WINDOW].iter().all(|&h| h), "{hidden:?}");
-        assert!(hidden[1 + 2 * WINDOW..].iter().all(|&h| !h), "{hidden:?}");
+        assert!(hidden.iter().all(|&h| h), "{hidden:?}");
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_late_loser_is_demoted_at_its_first_failing_window");
@@ -4983,13 +4966,15 @@ mod tests {
         let bonsai = Script::Pattern(|n| if n % 4 == 1 { 3 } else { 0 });
         let mut dear = Scripted::new(&expected, bonsai, ProposerKind::Mtp, vocab);
         dear.wants_hidden = true;
-        let run = timed_run(&model, &mut dear, &config, 3, 2.0);
+        // The first token, the probe's plain tokens, then one window: 16 steps + 4 × 3 accepted.
+        // The run ends before the next try (SW-7386).
+        let demoted_at = 1 + PROBE + WINDOW + 12;
+        let run = timed_run(&model, &mut dear, &greedy(demoted_at + 40), 3, 2.0);
         assert_eq!(
-            run.output.tokens, expected,
+            run.output.tokens,
+            expected[..demoted_at + 40],
             "the probe and the demotion are output-neutral"
         );
-        // The first token, the probe's plain tokens, then one window: 16 steps + 4 × 3 accepted.
-        let demoted_at = 1 + PROBE + WINDOW + 12;
         assert_eq!(run.record.speculative_demoted_at, Some(demoted_at as u64));
         assert_eq!((dear.proposals, dear.commits), (WINDOW, PROBE + WINDOW));
         let d = run
@@ -5036,16 +5021,19 @@ mod tests {
     /// The timed monitor on Candle prompt lookup: a lookup accepting nothing is demoted on its
     /// measured gain at its window's end when its verify step costs 1.15 plain steps (gain 0.87)
     /// and kept when it costs one (the
-    /// static 0.21 would have demoted both) — and, being history-only, needs no hidden rows to
-    /// catch up.
+    /// static 0.21 would have demoted both) — and, being history-only, is never caught up.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn a_timed_lookup_is_judged_on_its_measured_cost() {
         let (_cfg, model) = text_model();
         let vocab = model.vocab_size();
-        let config = greedy(64);
-        let expected = reference(&model, &PROMPT, &config).tokens;
         for (ratio, demoted) in [(1.15, true), (1.0, false)] {
+            let config = greedy(if demoted {
+                1 + PROBE + WINDOW + UNWATCHED
+            } else {
+                64
+            });
+            let expected = reference(&model, &PROMPT, &config).tokens;
             let mut wrong =
                 Scripted::new(&expected, Script::Wrong, ProposerKind::PromptLookup, vocab);
             let run = timed_run(&model, &mut wrong, &config, 4, ratio);
@@ -5060,10 +5048,7 @@ mod tests {
                 (d.basis, d.demoted),
                 (core_llm::DemotionBasis::Measured, demoted)
             );
-            assert_eq!(
-                wrong.caught_up,
-                vec![(expected[..PROBE].to_vec(), None, PROMPT.len() as i32)]
-            );
+            assert!(wrong.caught_up.is_empty(), "lookup reads the history");
         }
 
         #[cfg(feature = "model-inference-proof")]
@@ -5085,7 +5070,7 @@ mod tests {
         let vocab = model.vocab_size();
         let first =
             core_llm::SHAPE_WARMUP_STEPS as usize + core_llm::CLEAR_LOSS_MIN_TIMED_STEPS as usize;
-        let config = greedy(64);
+        let config = greedy(1 + PROBE + first + UNWATCHED);
         let expected = reference(&model, &PROMPT, &config).tokens;
 
         let mut wrong = Scripted::new(&expected, Script::Wrong, ProposerKind::PromptLookup, vocab);
@@ -5108,8 +5093,9 @@ mod tests {
         let bonsai = Script::Pattern(|n| if n % 4 == 1 { 3 } else { 0 });
         let mut head = Scripted::new(&expected, bonsai, ProposerKind::Mtp, vocab);
         head.wants_hidden = true;
-        let run = timed_run(&model, &mut head, &config, 3, 2.6);
-        assert_eq!(run.output.tokens, expected);
+        // Too short for another try after the pause (SW-7386).
+        let run = timed_run(&model, &mut head, &greedy(1 + PROBE + WINDOW + 52), 3, 2.6);
+        assert_eq!(run.output.tokens, expected[..1 + PROBE + WINDOW + 52]);
         let at = run.record.speculative_demoted_at.expect("demoted") as usize;
         assert!(
             at <= 1 + PROBE + WINDOW + 12,
@@ -5286,6 +5272,154 @@ mod tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_demoted_mtp_head_decodes_the_rest_plainly");
     }
 
+    /// A proposer that logs what it drafts at each position, and proposes the plain continuation
+    /// `expected` instead once `right_from` tokens are generated.
+    struct Logged<P> {
+        inner: P,
+        expected: Vec<i32>,
+        right_from: usize,
+        drafted: std::collections::BTreeMap<usize, Vec<i32>>,
+    }
+
+    impl<P: Proposer> Proposer for Logged<P> {
+        fn kind(&self) -> ProposerKind {
+            self.inner.kind()
+        }
+        fn wants_hidden(&self) -> bool {
+            self.inner.wants_hidden()
+        }
+        fn vocab_size(&self) -> Option<usize> {
+            self.inner.vocab_size()
+        }
+        fn warm(&mut self, prompt: &[i32], hidden: Option<&Tensor>) -> Result<()> {
+            self.inner.warm(prompt, hidden)
+        }
+        fn propose(
+            &mut self,
+            ctx: &ProposeContext<'_>,
+            sampler: &mut DraftSampler<'_, '_>,
+        ) -> Result<Proposal> {
+            let proposal = self.inner.propose(ctx, sampler)?;
+            let drafts = match proposal.drafts.as_ref().expect("a linear proposal") {
+                Drafts::Host(drafts) => drafts.clone(),
+                Drafts::Device(ids) => {
+                    let ids: Vec<u32> = ids.flatten_all()?.to_vec1()?;
+                    ids.into_iter().map(|id| id as i32).collect()
+                }
+            };
+            let at = ctx.history.len() - PROMPT.len();
+            self.drafted.insert(at, drafts);
+            if at < self.right_from {
+                return Ok(proposal);
+            }
+            let right = self.expected[at..].iter().copied().take(ctx.max_drafts);
+            Ok(Proposal {
+                drafts: Some(Drafts::Host(right.collect())),
+                ..Proposal::default()
+            })
+        }
+        fn commit(
+            &mut self,
+            cur: i32,
+            accepted: &[i32],
+            hidden: Option<&Tensor>,
+            position: i32,
+        ) -> Result<()> {
+            self.inner.commit(cur, accepted, hidden, position)
+        }
+        fn catch_up(&mut self, tokens: &[i32], rows: Option<&Tensor>, at: i32) -> Result<()> {
+            self.inner.catch_up(tokens, rows, at)
+        }
+    }
+
+    /// SW-7386: `proposer` losing, paused and tried again under `auto` drafts at every position
+    /// what it drafts there when it proposes at each step — its state missed nothing — and the
+    /// output is the plain loop's. With `right_from` the drafts are right from there on: the run
+    /// then ends drafting.
+    fn assert_state_survives_a_pause<M: StepModel, P: Proposer>(
+        case: &str,
+        model: &M,
+        proposer: impl Fn() -> P,
+        right_from: Option<usize>,
+    ) {
+        // The fixture holds 128 positions.
+        let mut config = greedy(112);
+        // Without a penalty the fixture soon repeats one token.
+        config.sampling.repetition_penalty = 1.5;
+        config.sampling.repetition_context = 64;
+        let plain = run(model, &mut NoProposer, &PROMPT, &config, 0);
+        let expected = plain.output.tokens;
+        let logged = |right_from| Logged {
+            inner: proposer(),
+            expected: expected.clone(),
+            right_from,
+            drafted: Default::default(),
+        };
+        let mut always = logged(usize::MAX);
+        let fixed = run(model, &mut always, &PROMPT, &config, 2);
+        assert_eq!(fixed.output.tokens, expected, "{case}");
+        let mut paused = logged(right_from.unwrap_or(usize::MAX));
+        // A step that costs more than its tokens could ever gain keeps losing.
+        let ratio = if right_from.is_some() { 1.5 } else { 3.5 };
+        let auto = timed_run(model, &mut paused, &config, 2, ratio);
+        assert_eq!(auto.output.tokens, expected, "{case}");
+        assert_eq!(
+            auto.record.speculative_demoted_at.is_none(),
+            right_from.is_some(),
+            "{case}"
+        );
+        let positions: Vec<usize> = paused.drafted.keys().copied().collect();
+        let pause = positions
+            .windows(2)
+            .find(|w| w[1] > w[0] + 40)
+            .unwrap_or_else(|| panic!("{case}: no pause in {positions:?}"))[1];
+        let compared: Vec<&Vec<i32>> = paused
+            .drafted
+            .range(pause..107)
+            .filter_map(|(at, drafts)| {
+                let fixed = always.drafted.get(at)?;
+                assert_eq!(drafts, fixed, "{case}: after {at} tokens");
+                Some(drafts)
+            })
+            .collect();
+        assert!(compared.len() >= 2, "{case}: {positions:?}");
+        assert!(
+            compared.iter().any(|drafts| *drafts != compared[0]),
+            "{case}: fixture premise: the drafts depend on the state"
+        );
+    }
+
+    /// SW-7386: the real proposers come out of a pause with the state they would have had.
+    #[test]
+    #[ignore = "model inference; explicit model workflow only"]
+    fn real_proposers_keep_their_state_across_a_pause() {
+        use crate::decode::{BlockDraftProposer, TappedQwen35};
+        use crate::models::block_draft::tests::{tiny_draft, tiny_target};
+
+        let (_cfg, model, mtp) = text_model_with_mtp();
+        let head = || MtpProposer::new(&mtp);
+        assert_state_survives_a_pause("mtp", &model, head, Some(60));
+
+        let (_cfg, target) = text_model();
+        let (_cfg, draft) = text_model_with_layers(6);
+        let draft = || DraftModelProposer::new(&draft, PROMPT.len() + 112, 2);
+        assert_state_survives_a_pause("draft model", &target, draft, None);
+
+        let model = tiny_target();
+        for format in [
+            core_llm::BlockDraftFormat::DSpine,
+            core_llm::BlockDraftFormat::DFlash2,
+        ] {
+            let draft = tiny_draft(format, None);
+            let target = TappedQwen35::for_draft(&model, &draft);
+            let block = || BlockDraftProposer::new(&draft, &model);
+            assert_state_survives_a_pause(&format!("{format:?}"), &target, block, Some(60));
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::real_proposers_keep_their_state_across_a_pause");
+    }
+
     #[test]
     fn draft_sampler_sparse_candidates_match_dense_host_without_allocating_vocab() {
         use crate::primitives::host_sync::sampler_counters;
@@ -5433,67 +5567,69 @@ mod tests {
             .is_none());
     }
 
+    /// A JSON constraint the engine can rewind.
+    pub(super) struct RewindableJson<'a> {
+        inner: core_llm::JsonConstraint<'a>,
+        accepted: Vec<i32>,
+        packed: Vec<u32>,
+    }
+    impl<'a> RewindableJson<'a> {
+        pub(super) fn new(
+            constraint: &core_llm::Constraint,
+            table: &'a core_llm::ConstraintDecodeTable,
+            stop: u32,
+        ) -> Self {
+            Self {
+                inner: core_llm::JsonConstraint::for_constraint(constraint, table, [stop]),
+                accepted: Vec::new(),
+                packed: vec![0u32; table.pieces.len().div_ceil(32)],
+            }
+        }
+    }
+    impl ConstraintMask for RewindableJson<'_> {
+        fn allowed(&mut self) -> &[bool] {
+            self.inner.allowed()
+        }
+        fn allowed_packed_cached(&mut self, vocab: usize) -> (Cow<'_, [u32]>, Option<u64>, bool) {
+            let (p, id, any) = self.inner.allowed_packed_with_id();
+            let need = vocab.div_ceil(32);
+            if p.len() == need {
+                return (Cow::Borrowed(p), Some(id), any);
+            }
+            self.packed.clear();
+            self.packed.extend_from_slice(&p[..p.len().min(need)]);
+            self.packed.resize(need, 0);
+            let any = core_llm::mask_has_any_allowed(&self.packed, vocab);
+            (Cow::Borrowed(&self.packed), Some(id), any)
+        }
+        fn accept(&mut self, token: i32) {
+            self.inner.accept(token as u32);
+            self.accepted.push(token);
+        }
+    }
+    impl RewindableConstraintMask for RewindableJson<'_> {
+        fn checkpoint(&self) -> usize {
+            self.accepted.len()
+        }
+        fn rewind(&mut self, checkpoint: usize) {
+            if checkpoint == self.accepted.len() {
+                return;
+            }
+            self.accepted.truncate(checkpoint);
+            self.inner.restart();
+            for &t in &self.accepted {
+                self.inner.accept(t as u32);
+            }
+        }
+        fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
+            self.inner.forced_tokens(max_len)
+        }
+    }
+
     #[test]
     fn forced_tokens_jump_forward_preserves_exact_distribution_and_cuts_forwards() {
-        use core_llm::{Constraint, ConstraintDecodeTable, JsonConstraint, JsonSchema};
+        use core_llm::{Constraint, ConstraintDecodeTable, JsonSchema};
         use std::collections::HashSet;
-
-        struct RewindableJson<'a> {
-            inner: JsonConstraint<'a>,
-            accepted: Vec<i32>,
-            packed: Vec<u32>,
-        }
-        impl<'a> RewindableJson<'a> {
-            fn new(constraint: &Constraint, table: &'a ConstraintDecodeTable, stop: u32) -> Self {
-                Self {
-                    inner: JsonConstraint::for_constraint(constraint, table, [stop]),
-                    accepted: Vec::new(),
-                    packed: vec![0u32; table.pieces.len().div_ceil(32)],
-                }
-            }
-        }
-        impl ConstraintMask for RewindableJson<'_> {
-            fn allowed(&mut self) -> &[bool] {
-                self.inner.allowed()
-            }
-            fn allowed_packed_cached(
-                &mut self,
-                vocab: usize,
-            ) -> (Cow<'_, [u32]>, Option<u64>, bool) {
-                let (p, id, any) = self.inner.allowed_packed_with_id();
-                let need = vocab.div_ceil(32);
-                if p.len() == need {
-                    return (Cow::Borrowed(p), Some(id), any);
-                }
-                self.packed.clear();
-                self.packed.extend_from_slice(&p[..p.len().min(need)]);
-                self.packed.resize(need, 0);
-                let any = core_llm::mask_has_any_allowed(&self.packed, vocab);
-                (Cow::Borrowed(&self.packed), Some(id), any)
-            }
-            fn accept(&mut self, token: i32) {
-                self.inner.accept(token as u32);
-                self.accepted.push(token);
-            }
-        }
-        impl RewindableConstraintMask for RewindableJson<'_> {
-            fn checkpoint(&self) -> usize {
-                self.accepted.len()
-            }
-            fn rewind(&mut self, checkpoint: usize) {
-                if checkpoint == self.accepted.len() {
-                    return;
-                }
-                self.accepted.truncate(checkpoint);
-                self.inner.restart();
-                for &t in &self.accepted {
-                    self.inner.accept(t as u32);
-                }
-            }
-            fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
-                self.inner.forced_tokens(max_len)
-            }
-        }
 
         // Schema with deterministic chains AND consecutive two-way branches ({3,4} then {5,6})
         // so both forced jump-forward AND non-forced propose/catch_up/rollback execute:

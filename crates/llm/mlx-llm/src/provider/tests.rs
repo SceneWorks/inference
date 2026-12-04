@@ -1324,9 +1324,9 @@ fn speculative_requests_emit_the_off_tokens_and_off_is_the_plain_loop() {
 
 /// sc-24446 (E5): `auto` reaches the engine with its acceptance monitor and an explicit
 /// proposer does not. The synthetic hybrid's random MTP head never drafts a token the target
-/// accepts, so `auto` (MTP at the recommended depth) is demoted after its first window and
-/// the report says where, while the same proposer asked for explicitly runs to the end; both
-/// stream exactly `off`'s tokens.
+/// accepts, so `auto` (MTP at the recommended depth) leaves it within its first window for prompt
+/// lookup, which the looping reply makes right (SW-7237), and the report says where, while the same
+/// proposer asked for explicitly runs to the end; both stream exactly `off`'s tokens.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn auto_is_demoted_and_an_explicit_proposer_is_not() {
@@ -1343,7 +1343,7 @@ fn auto_is_demoted_and_an_explicit_proposer_is_not() {
         core_llm::with_decode_clock(None, || run(&provider, &request(Speculative::Auto)));
     let explicit = Speculative::proposer(SpeculativeProposer::Mtp, MLX_ROW.recommended_depths.mtp);
     let (asked, asked_ids) = run(&provider, &request(explicit));
-    assert_eq!(auto_ids, off_ids, "a demoted run decodes plainly");
+    assert_eq!(auto_ids, off_ids);
     assert_eq!(asked_ids, off_ids);
     let auto = auto.decode.unwrap();
     let asked = asked.decode.unwrap();
@@ -1351,23 +1351,22 @@ fn auto_is_demoted_and_an_explicit_proposer_is_not() {
         (auto.proposer, asked.proposer),
         (ProposerKind::Mtp, ProposerKind::Mtp)
     );
-    assert_eq!(
-        (auto.accepted_tokens, asked.accepted_tokens),
-        (0, 0),
-        "the fixture head never pays"
-    );
-    assert_eq!(
-        auto.speculative_demoted_at,
-        Some(1 + u64::from(core_llm::ACCEPTANCE_PROBE_VERIFIES)),
-        "{auto:?}"
-    );
     assert_eq!(asked.speculative_demoted_at, None, "{asked:?}");
+    assert_eq!(asked.accepted_tokens, 0, "the fixture head never pays");
+    let asked_adaptive = asked.adaptive_speculative.as_ref().unwrap();
+    assert!(!asked_adaptive.adaptive && asked_adaptive.proposer_switches == 0);
+    let adaptive = auto.adaptive_speculative.as_ref().unwrap();
+    assert_eq!(adaptive.final_proposer, ProposerKind::PromptLookup);
     assert!(
-        auto.proposed_tokens < asked.proposed_tokens,
-        "auto stopped proposing: {} vs {}",
-        auto.proposed_tokens,
-        asked.proposed_tokens
+        adaptive.events.iter().any(|e| {
+            e.kind == core_llm::AdaptiveEventKind::ProbeStarted
+                && e.from_proposer == ProposerKind::Mtp
+                && e.verify_step <= u64::from(core_llm::ACCEPTANCE_PROBE_VERIFIES)
+        }),
+        "{adaptive:?}"
     );
+    assert!(auto.accepted_tokens > 0 && auto.verify_steps < asked.verify_steps);
+    assert!(auto.proposed_tokens < asked.proposed_tokens);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::auto_is_demoted_and_an_explicit_proposer_is_not");
 }

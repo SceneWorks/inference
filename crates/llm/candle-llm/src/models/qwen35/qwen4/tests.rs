@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::*;
+use crate::decode::engine::tests::timed_run_from;
 use crate::decode::engine::tree_tests::{chi_square, dense};
 use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Proposer};
+use crate::decode::graph::GraphRunner;
 use crate::decode::step::{generate_step, StepTokens};
 use crate::decode::{
     generate_speculative, CancelFlag, GenerationConfig, MtpProposer, SpeculativePrompt, StepModel,
@@ -1101,12 +1103,14 @@ fn config(max_new_tokens: usize, sampling: SamplingParams, seed: u64) -> Generat
 }
 
 /// The head, whose drafts are exchanged for ones that are right for a known number of tokens: for
-/// none, for one, and so on in turn. What the head itself proposed is kept.
+/// none, for one, and so on in turn, and from token `right_from` of `truth` on for all of them. What
+/// the head itself proposed is kept.
 struct Corrected<'a> {
     head: MtpProposer<'a>,
     /// The prompt and the reply.
     truth: &'a [i32],
     wrong: i32,
+    right_from: usize,
     proposed: Vec<(usize, Vec<i32>)>,
 }
 
@@ -1130,7 +1134,10 @@ impl Proposer for Corrected<'_> {
         };
         let ids: Vec<u32> = ids.flatten_all()?.to_vec1()?;
         let at = ctx.history.len();
-        let kept = self.proposed.len() % (ids.len() + 1);
+        let kept = match at {
+            _ if at >= self.right_from => ids.len(),
+            _ => self.proposed.len() % (ids.len() + 1),
+        };
         let drafts = (0..ids.len())
             .map(|i| match self.truth.get(at + i) {
                 Some(&token) if i < kept => token,
@@ -1147,6 +1154,44 @@ impl Proposer for Corrected<'_> {
     }
     fn commit(&mut self, cur: i32, accepted: &[i32], kept: Option<&Tensor>, at: i32) -> Result<()> {
         self.head.commit(cur, accepted, kept, at)
+    }
+    fn catch_up(&mut self, tokens: &[i32], rows: Option<&Tensor>, at: i32) -> Result<()> {
+        self.head.catch_up(tokens, rows, at)
+    }
+}
+
+/// What `head` proposed at each of `proposed` is what a head proposes that saw nothing but the tokens
+/// of `truth` before it.
+fn assert_head_saw_only(
+    truth: &[i32],
+    model: &Qwen35Model,
+    head: &Qwen35Mtp,
+    proposed: &[(usize, Vec<i32>)],
+    what: &str,
+) {
+    // `truth[..at]` is committed, and its last token is the first that is fed. The target's hidden
+    // rows for all of it but that one warm the head.
+    let all = input_ids(truth, model.device()).unwrap();
+    let mut cache = model.new_cache();
+    let (_, rows) = model.forward_with_hidden(&all, &mut cache, 0).unwrap();
+    for (at, proposed) in proposed {
+        let mut cache = head.new_cache();
+        let seen = rows.narrow(1, 0, at - 1).unwrap();
+        let (logits, streams) = head
+            .forward_sequence(&truth[1..*at], &seen, 1, &mut cache)
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+        let last = |t: Tensor| t.narrow(1, at - 2, 1).unwrap();
+        let (mut logits, mut row) = (last(logits), last(streams));
+        for (depth, &draft) in proposed.iter().enumerate() {
+            let scores: Vec<f32> = logits.flatten_all().unwrap().to_vec1().unwrap();
+            let best = scores.iter().copied().fold(f32::MIN, f32::max);
+            assert!(
+                scores[draft as usize] > best - 2.0 * TOLERANCE,
+                "{what}: draft {depth} at {at}"
+            );
+            let next = (at + depth) as i32;
+            (logits, row) = head.step(draft, &row, depth + 1, next, &mut cache).unwrap();
+        }
     }
 }
 
@@ -1203,6 +1248,7 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
                 head: MtpProposer::new(&head),
                 truth: &truth,
                 wrong: end_of_text,
+                right_from: usize::MAX,
                 proposed: Vec::new(),
             };
             let run = generate_speculative(
@@ -1218,37 +1264,71 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
             .unwrap();
             assert_eq!(run.output.tokens, plain.tokens, "{budget}, {length} tokens");
             assert!(run.record.accepted_tokens > 0);
-            // `truth[..at]` is committed, and its last token is the first that is fed. The target's
-            // hidden rows for all of it but that one warm the head.
-            let all = input_ids(&truth, &device).unwrap();
-            let mut cache = model.new_cache();
-            let (_, rows) = model.forward_with_hidden(&all, &mut cache, 0).unwrap();
             for (step, (at, proposed)) in proposer.proposed.iter().enumerate() {
                 rejected_after.insert((at + step % (proposed.len() + 1)) % 4);
-                let mut cache = head.new_cache();
-                let seen = rows.narrow(1, 0, at - 1).unwrap();
-                let (logits, streams) = head
-                    .forward_sequence(&truth[1..*at], &seen, 1, &mut cache)
-                    .unwrap_or_else(|e| panic!("{at}: {e}"));
-                let last = |t: Tensor| t.narrow(1, at - 2, 1).unwrap();
-                let (mut logits, mut row) = (last(logits), last(streams));
-                for (depth, &draft) in proposed.iter().enumerate() {
-                    let scores: Vec<f32> = logits.flatten_all().unwrap().to_vec1().unwrap();
-                    let best = scores.iter().copied().fold(f32::MIN, f32::max);
-                    assert!(
-                        scores[draft as usize] > best - 2.0 * TOLERANCE,
-                        "{budget}, {length}: draft {depth} at {at}"
-                    );
-                    let next = (at + depth) as i32;
-                    (logits, row) = head.step(draft, &row, depth + 1, next, &mut cache).unwrap();
-                }
             }
+            let what = format!("{budget}, {length} tokens");
+            assert_head_saw_only(&truth, &model, &head, &proposer.proposed, &what);
         }
         assert_eq!(rejected_after.len(), 4, "{rejected_after:?}");
     }
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::rejected_drafts_leave_no_trace_in_the_model_or_its_head");
+}
+
+/// SW-7386: `auto` pauses a head that loses. The plain steps of the pause ask for the rows the head
+/// needs, which are the residual streams before the final mix, and the head gets them before it drafts
+/// again: it then proposes what a head proposes that drafted all along, and the reply is the plain one.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_pause_loses_none_of_the_rows_its_head_needs() {
+    let (_guard, device) = proof_device();
+    let tokens: Vec<i32> = ids_of(&reference(), "long")
+        .into_iter()
+        .map(|id| id as i32)
+        .collect();
+    let prompt = &tokens[..38];
+    let greedy = config(160, SamplingParams::default(), 0);
+    for budget in [12, 2048] {
+        let what = format!("{budget} tokens attended");
+        let (model, head) = with_head(&device, DType::F32, budget);
+        let cancel = CancelFlag::new();
+        let (plain, _) =
+            generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
+        let truth = [prompt, &plain.tokens].concat();
+        let mut proposer = Corrected {
+            head: MtpProposer::new(&head),
+            truth: &truth,
+            wrong: tokens[37],
+            right_from: prompt.len() + 60,
+            proposed: Vec::new(),
+        };
+        // A step over drafts costs 3.5 plain ones: the first ones lose, and the right ones gain.
+        let runner = GraphRunner::new(&model);
+        let run = timed_run_from(&runner, &mut proposer, prompt, &greedy, 3, 3.5);
+        assert_eq!(run.output.tokens, plain.tokens, "{what}");
+        assert_eq!(run.record.speculative_demoted_at, None, "{what}");
+        let at: Vec<usize> = proposer.proposed.iter().map(|(at, _)| *at).collect();
+        assert!(
+            at.windows(2).any(|w| w[1] > w[0] + 40),
+            "{what}: no pause in {at:?}"
+        );
+        assert_head_saw_only(&truth, &model, &head, &proposer.proposed, &what);
+        if device.is_cuda() {
+            // One graph per number of tokens: a step of the pause replays the plain probe's.
+            let graphs = run.record.cuda_graphs;
+            assert_eq!(graphs.fallback_reason, None, "{what}");
+            assert!(
+                (1..=4).contains(&graphs.captured) && graphs.replayed > 48,
+                "{what}: {}",
+                graphs.describe()
+            );
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_pause_loses_none_of_the_rows_its_head_needs");
 }
 
 /// Sampled tokens follow the model's own distribution when the head drafts them: the first three
