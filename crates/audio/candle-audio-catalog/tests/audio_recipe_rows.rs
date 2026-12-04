@@ -276,6 +276,14 @@ fn audio_routes_close_cleanly_without_stale_missing_render_plan_or_false_image_r
             );
             assert!(apps_from_record[TrajectoryObserverFeature::ID].applicable);
             assert!(apps_from_desc[TrajectoryObserverFeature::ID].applicable);
+            assert!(
+                apps_from_record[gen_core::ChainedDenoisePassesFeature::ID].applicable,
+                "{route_id}: diffusion/flow audio route must support chained_denoise_passes"
+            );
+            assert!(
+                apps_from_desc[gen_core::ChainedDenoisePassesFeature::ID].applicable,
+                "{route_id}: descriptor probe must agree on chained_denoise_passes applicability"
+            );
             // Zero stale `missing_render_plan` anywhere on the 10 newly adopted rows.
             for (feat_id, app) in &apps_from_record {
                 assert!(
@@ -308,6 +316,18 @@ fn audio_routes_close_cleanly_without_stale_missing_render_plan_or_false_image_r
                     .map(|r| r.code)
                     .collect::<Vec<_>>(),
                 vec![FeatureInapplicabilityCode::MissingRenderPlan]
+            );
+            assert!(!apps_from_record[gen_core::ChainedDenoisePassesFeature::ID].applicable);
+            assert_eq!(
+                apps_from_record[gen_core::ChainedDenoisePassesFeature::ID]
+                    .reasons
+                    .iter()
+                    .map(|r| r.code)
+                    .collect::<Vec<_>>(),
+                vec![
+                    FeatureInapplicabilityCode::NonDiffusionRoute,
+                    FeatureInapplicabilityCode::MissingRenderPlan,
+                ]
             );
             assert!(!exported.supports_audio_denoise_runner());
             assert!(exported.is_non_diffusion_audio());

@@ -46,6 +46,7 @@ fn attention_backed_route(route_id: &str, modality: Modality) -> FeatureRouteStr
         family: "test_transformer_family".to_string(),
         backend: "mlx".to_string(),
         modality,
+        is_diffusion_route: modality != Modality::Vector,
         has_render_plan: true,
         has_packed_image_trajectory: modality == Modality::Image,
         supports_spatial_unpack_repack: modality == Modality::Image,
@@ -142,8 +143,8 @@ fn head_chunked_attention_registers_as_equivalent_and_flips_structurally_hook4()
     let registry = FeatureRegistry::standard();
     assert_eq!(
         registry.specs().len(),
-        11,
-        "standard FeatureRegistry must contain 11 specs after HeadChunkedAttentionFeature adoption"
+        12,
+        "standard FeatureRegistry must contain 12 specs after HeadChunkedAttentionFeature and ChainedDenoisePassesFeature adoption"
     );
 
     let spec = registry

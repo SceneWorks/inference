@@ -746,7 +746,9 @@ mod tests {
         assert!(sub.has_render_plan);
         assert_eq!(sub.parent_provider_id.as_deref(), Some("test_audio_flow"));
         for feat in &sub.features {
-            if feat.feature_id != gen_core::TrajectoryObserverFeature::ID {
+            if feat.feature_id != gen_core::TrajectoryObserverFeature::ID
+                && feat.feature_id != gen_core::ChainedDenoisePassesFeature::ID
+            {
                 assert!(
                     !feat.reasons.iter().any(|r| r.code == "missing_render_plan"),
                     "audio feature route {} must not emit missing_render_plan on {}",

@@ -1669,6 +1669,26 @@ impl Capabilities {
                 req,
             )?;
         }
+        if let Some(spec) = &req.features.chained_denoise_passes {
+            if req.features.phases.is_some() {
+                return Err(Error::Unsupported(format!(
+                    "{id}: chained_denoise_passes conflicts with multi-phase denoise (phases)"
+                )));
+            }
+            spec.validate_structure(id)?;
+            if !self.supports_guidance {
+                if let Some((index, _)) = spec
+                    .passes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, pass)| pass.guidance.is_some())
+                {
+                    return Err(Error::Unsupported(format!(
+                        "{id}: chained_denoise_passes pass {index} sets guidance on a route without a guidance axis"
+                    )));
+                }
+            }
+        }
         if let Some(source) = &req.source_image {
             if !self.supports_low_res_start {
                 return Err(Error::Unsupported(format!(

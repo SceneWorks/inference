@@ -19,6 +19,8 @@
 //!    here — its "combine" is the plain guided output plus the unconditional estimate forwarded to the
 //!    solver, so it needs none of these reductions.
 
+use serde::{Deserialize, Serialize};
+
 use crate::sampling::LatentOps;
 use crate::Result;
 
@@ -81,7 +83,8 @@ impl GuidanceMethod {
 /// Captures the mathematical combine variant a model family uses so execution plans,
 /// diagnostics, and conformance tests can inspect the active operator without duplicating
 /// inline combine math across backends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GuidanceOperator {
     /// Standard classifier-free guidance: `uncond + scale · (cond − uncond)`.
     PlainCfg,
@@ -115,7 +118,8 @@ impl GuidanceOperator {
 }
 
 /// Named guidance combine variants for shared and model-family CFG operators (`PIPE-8`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CombineVariant {
     /// Standard classifier-free guidance: `uncond + scale · (cond − uncond)`.
     PlainCfg,
