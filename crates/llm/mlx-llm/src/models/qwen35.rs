@@ -35,6 +35,7 @@ use mlx_rs::ops::{
 };
 use mlx_rs::{Array, Dtype};
 
+use crate::decode::step_profile;
 use crate::error::{Error, Result};
 use crate::models::deepstack::{self, deepstack_fused_decoder_layers};
 use crate::primitives::attention::{sdpa_capped, AttnMask};
@@ -1464,7 +1465,9 @@ impl GatedDeltaNet {
     fn forward(&self, x: &Array, cache: &mut DeltaNetCache) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
+        let part = step_profile::part("DeltaNet: projections");
         let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
+        step_profile::end(part, &[&mixed, &z, &a_in, &b_in])?;
 
         // Short conv over the q‖k‖v channels (only these are convolved), seeded by the cache tail,
         // then a *contiguous* split into q [key_dim] ‖ k [key_dim] ‖ v [value_dim] and reshape to heads.
@@ -1474,6 +1477,7 @@ impl GatedDeltaNet {
         };
         // A tree verify forward (feature SW-F328) convolves each row over its own branch.
         let tree = cache.armed_tree();
+        let part = step_profile::part("DeltaNet: convolution");
         let (conv_out, conv) = match &tree {
             Some(plan) => {
                 let windows = tree_conv_windows(plan, self.conv_kernel);
@@ -1493,17 +1497,25 @@ impl GatedDeltaNet {
                 (out, Ok(trace))
             }
         };
+        step_profile::end(part, &[&conv_out])?;
+        let part = step_profile::part("DeltaNet: preparation");
         let (q32, k32, v32, g32, beta32) =
             self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s)?;
+        step_profile::end(part, &[&q32, &k32, &v32, &g32, &beta32])?;
+        let part = step_profile::part("DeltaNet: recurrence");
         let y = match conv {
             Ok(trace) => cache.advance(trace, &q32, &k32, &v32, &g32, &beta32)?,
             Err((cat, windows)) => {
                 cache.advance_tree(cat, windows, &q32, &k32, &v32, &g32, &beta32)?
             }
         };
+        step_profile::end(part, &[&y])?;
 
         // Gated RMS-norm with z (back in the layer dtype), then the output projection.
-        self.finish_output(&y, &z, dt, b, s)
+        let part = step_profile::part("DeltaNet: output");
+        let out = self.finish_output(&y, &z, dt, b, s)?;
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 
     /// Batched forward for continuous batching (`caches.len() == B`): linear projections and the
@@ -1637,6 +1649,7 @@ impl Qwen35Attention {
     }
 
     fn finish_output(&self, out: &Array, gate: &Array, b: i32, s: i32) -> Result<Array> {
+        let part = step_profile::part("attention: output");
         let merged =
             out.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;
@@ -1646,14 +1659,19 @@ impl Qwen35Attention {
         } else {
             multiply(&merged, &sigmoid(gate)?)?
         };
-        self.o_proj.forward(&gated)
+        let out = self.o_proj.forward(&gated)?;
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 
     fn forward(&self, x: &Array, cos: &Array, sin: &Array, cache: &mut AttnKv) -> Result<Array> {
+        let part = step_profile::part("attention: projections and cache");
         let (q, k, v, gate, b, s) = self.project_qkv_gate(x, cos, sin)?;
         let (k_all, v_all) = cache.update(&k, &v)?;
+        step_profile::end(part, &[&q, &k_all, &v_all, &gate])?;
         if let Some(index) = &self.index {
             let state = cache.index.as_mut().ok_or_else(no_index)?;
+            let part = step_profile::part("attention: index and selected tokens");
             let projected = index.project(x)?;
             let out = index.attend(
                 &projected,
@@ -1664,6 +1682,7 @@ impl Qwen35Attention {
                 self.scale,
                 state,
             )?;
+            step_profile::end(part, &[&out])?;
             return self.finish_output(&out, &gate, b, s);
         }
         // A tree verify forward (feature SW-F328) attends through its ancestor-only mask.
@@ -1671,7 +1690,9 @@ impl Qwen35Attention {
             .tree_mask
             .as_ref()
             .map_or(AttnMask::Causal, AttnMask::Additive);
+        let part = step_profile::part("attention: all tokens");
         let out = sdpa_capped(&q, &k_all, &v_all, self.scale, None, mask)?; // [B,H,S,hd]
+        step_profile::end(part, &[&out])?;
         self.finish_output(&out, &gate, b, s)
     }
 
@@ -2112,11 +2133,14 @@ impl DecoderLayer {
                 post_ln,
                 routed,
             } => {
-                let attention = |x: &Array| mix(&self.precision.norm(x, input_ln, self.eps)?);
-                let ffn = |x: &Array| {
-                    self.ffn
-                        .forward(&self.precision.norm(x, post_ln, self.eps)?, self.precision)
+                let normed = |x: &Array, weight: &Array| {
+                    let part = step_profile::part("layer norm");
+                    let out = self.precision.norm(x, weight, self.eps)?;
+                    step_profile::end(part, &[&out])?;
+                    Ok::<_, Error>(out)
                 };
+                let attention = |x: &Array| mix(&normed(x, input_ln)?);
+                let ffn = |x: &Array| self.ffn.forward(&normed(x, post_ln)?, self.precision);
                 if let Some(block) = routed {
                     return block.forward(x, attention, ffn);
                 }
@@ -3403,6 +3427,7 @@ impl Qwen35Model {
         let x = streams.enter_layer(visit, x, &mut [state], self.eps)?;
         let h = layer.forward(&x, cos, sin, &mut cache.layers[visit])?;
         if visit + 1 == self.layers.len() {
+            let _part = step_profile::part("hand the index keys to the GPU");
             // Nothing reads an index key before the context outgrows the budget. Started here, its
             // graph does not pile up over the tokens until then.
             MlxExecPolicy::new().async_eval(cache.stream_arrays())?;
@@ -3422,15 +3447,19 @@ impl Qwen35Model {
 
     /// The LM head's input for the last layer's output.
     fn output_norm(&self, h: &Array) -> Result<Array> {
-        match &self.norm {
-            OutputNorm::Rms(weight) => self.precision.norm(h, weight, self.eps),
-            OutputNorm::Streams(mixer) => Ok(mixer.read(h, self.eps)?.0),
-        }
+        let part = step_profile::part("output norm");
+        let out = match &self.norm {
+            OutputNorm::Rms(weight) => self.precision.norm(h, weight, self.eps)?,
+            OutputNorm::Streams(mixer) => mixer.read(h, self.eps)?.0,
+        };
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 
     /// Record `input_ids` for Qwen4's lookup. This waits for an id that is still being sampled,
     /// because the table is read on the CPU.
     fn push_tokens(&self, input_ids: &Array, cache: &mut Qwen35Cache) -> Result<()> {
+        step_profile::step(input_ids.shape()[1]);
         cache.check_plan(&self.cfg)?;
         if self.streams.is_none() {
             return Ok(());
@@ -5457,6 +5486,7 @@ impl crate::models::VlmDecode for Qwen35Model {
 
 /// Token ids on the CPU, waiting for any that are still being sampled.
 fn host_ids(input_ids: &Array) -> Result<Vec<i32>> {
+    let _part = step_profile::part("wait for the table's tokens");
     let ids = crate::primitives::nn::contiguous(&input_ids.as_dtype(Dtype::Int32)?)?;
     MlxExecPolicy::new().materialize(&ids)?;
     Ok(ids.as_slice::<i32>().to_vec())

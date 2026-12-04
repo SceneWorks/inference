@@ -16,6 +16,7 @@ use mlx_rs::ops::{
 use mlx_rs::{Array, Dtype};
 
 use super::{compute, PrecisionProfile, Qwen35Config};
+use crate::decode::step_profile;
 use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa, AttnMask};
 use crate::primitives::gated_delta::dilated_causal_depthwise_conv;
@@ -90,6 +91,7 @@ impl StreamMixer {
 
     /// The block input `[B, S, hidden]`, and the normalized streams the write-back reads.
     pub(super) fn read(&self, x: &Array, eps: f32) -> Result<(Array, Array)> {
+        let part = step_profile::part("streams: read");
         let dtype = x.dtype();
         let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
         let normed = stream_norm(x, &self.norm, self.streams, eps)?;
@@ -98,11 +100,14 @@ impl StreamMixer {
         let weights = PrecisionProfile::SenseNovaFrozenHf.silu(&weights)?;
         let weights = sigmoid(&self.up.forward(&weights)?)?.reshape(normed.shape())?;
         let mixed = multiply(&weights, &normed)?.as_dtype(Dtype::Float32)?;
-        Ok((mean_axis(&mixed, -2, false)?.as_dtype(dtype)?, flat))
+        let input = mean_axis(&mixed, -2, false)?.as_dtype(dtype)?;
+        step_profile::end(part, &[&input, &flat])?;
+        Ok((input, flat))
     }
 
     /// `x` with the block's output added to each stream.
     pub(super) fn write(&self, x: &Array, normed: &Array, output: &Array) -> Result<Array> {
+        let part = step_profile::part("streams: write");
         let inject = self
             .inject
             .as_ref()
@@ -112,7 +117,9 @@ impl StreamMixer {
         let two = Array::from_f32(2.0).as_dtype(dtype)?;
         let weights = multiply(&two, &sigmoid(&divide(&inject.forward(normed)?, &count)?)?)?;
         let update = multiply(&output.expand_dims(-2)?, &weights.expand_dims(-1)?)?;
-        Ok(add(x, &update.reshape(x.shape())?)?)
+        let out = add(x, &update.reshape(x.shape())?)?;
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 }
 
@@ -230,10 +237,12 @@ impl Lookup {
             let mut history = self.hasher.history_after(before);
             rows.extend(self.hasher.rows(&mut history, new));
         }
+        let part = step_profile::part("table: read");
         let values = self
             .table
             .read(&rows)
             .map_err(|e| Error::Msg(e.to_string()))?;
+        drop(part);
         let shape = [states.len() as i32, len as i32, self.embed_dim];
         Ok(Array::from_slice(&values, &shape).as_dtype(compute())?)
     }
@@ -376,7 +385,9 @@ impl Streams {
                     .iter_mut()
                     .map(|state| &mut state.lookups[index].rows)
                     .collect();
+                let part = step_profile::part("table: rows into the streams");
                 x = add(&x, &lookup.forward(&x, &rows, pasts, eps)?)?;
+                step_profile::end(part, &[&x])?;
             }
         }
         Ok(x)

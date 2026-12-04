@@ -309499,6 +309499,39 @@
       "model-inference-proof"
     ],
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::qwen4_tests::a_profiled_request_replies_as_an_unprofiled_one",
+    "source": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::a_profiled_request_replies_as_an_unprofiled_one; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::a_profiled_request_replies_as_an_unprofiled_one",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::a_profiled_request_replies_as_an_unprofiled_one",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "fqn": "provider::qwen4_tests::what_qwen4_does_not_run_is_named_and_decodes_plainly",
     "source": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs",
     "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::what_qwen4_does_not_run_is_named_and_decodes_plainly; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",

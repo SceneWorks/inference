@@ -26,6 +26,7 @@ use mlx_rs::ops::{
 };
 use mlx_rs::{ops::indexing::IndexOp, Array, Dtype};
 
+use crate::decode::step_profile;
 use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::primitives::nn::linear;
@@ -653,17 +654,24 @@ impl SparseMoe {
         let dtype = x.dtype();
         let xf = x.reshape(&[b * s, h])?;
 
+        let part = step_profile::part("experts: routing");
         let (inds, weights) = self.route(&xf)?;
+        step_profile::end(part, &[&inds, &weights])?;
+        let part = step_profile::part("experts: the chosen ones");
         let y = self.experts(&xf, &inds)?; // [t, k, h]
         let w = weights.as_dtype(dtype)?.expand_dims(-1)?; // [t, k, 1]
         let routed = sum_axis(&multiply(&y, &w)?, 1, false)?; // [t, h]
+        step_profile::end(part, &[&routed])?;
 
+        let part = step_profile::part("experts: the shared one");
         let shared = self.shared.forward(&xf)?;
         let shared = match &self.shared_gate {
             Some(g) => multiply(&shared, &sigmoid(&g.forward(&xf)?)?)?,
             None => shared,
         };
-        Ok(add(&routed, &shared)?.reshape(&[b, s, h])?)
+        let out = add(&routed, &shared)?.reshape(&[b, s, h])?;
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 }
 
