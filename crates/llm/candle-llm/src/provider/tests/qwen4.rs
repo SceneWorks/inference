@@ -3,7 +3,7 @@
 
 use core_llm::{
     PrepareSpec, PromptSegment, Quantize, Role, Sampling, Speculative, SpeculativeProposer,
-    TextLlm, TextLlmRequest, ThinkingMode, ToolSpec,
+    TextLlm, TextLlmRequest, ThinkingMode, ToolCall, ToolSpec,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -222,11 +222,9 @@ fn a_qwen4_snapshot_loads_with_its_own_capabilities() {
     );
     assert_eq!(capabilities.max_context_tokens, 1024);
     assert_eq!(provider.stop_tokens, [IM_END as i32, END_OF_TEXT as i32]);
-    assert!(capabilities.proposer(SpeculativeProposer::Mtp).is_none());
-    assert_eq!(
-        provider.load_report().unwrap().fallbacks,
-        [QWEN4_MTP_FALLBACK.to_string()]
-    );
+    let mtp = capabilities.proposer(SpeculativeProposer::Mtp).unwrap();
+    assert_eq!(mtp.recommended_depth, core_llm::MTP_RECOMMENDED_DEPTH);
+    assert!(provider.load_report().unwrap().fallbacks.is_empty());
 }
 
 /// The published config, which no tiny geometry stands in for.
@@ -253,7 +251,8 @@ fn what_qwen4_does_not_support_yet_is_refused_by_name() {
     let dir = snapshot();
     let source = dir.path().display().to_string();
     // A companion predictor and a block draft leave the model loaded without them.
-    let mut provider = load(dir.path());
+    let headless = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
+    let mut provider = load(headless.path());
     provider.attach_mtp_head(Some(dir.path()));
     provider.attach_block_draft(
         &LoadSpec::dense(source.clone()),
@@ -384,6 +383,19 @@ fn a_prepared_tier_answers_as_a_tier_quantized_at_load() {
             let prepared = load(&out);
             let mut at_load = LlamaProvider::load(&spec_at(source.path(), Some(quantize))).unwrap();
             at_load.vision.as_mut().unwrap().processor.min_pixels = 64;
+            let [drafted, same] = [&prepared, &at_load].map(|provider| {
+                let (out, ids) = run(
+                    provider,
+                    &TextLlmRequest {
+                        speculative: Some(Speculative::proposer(SpeculativeProposer::Mtp, 3)),
+                        ..request(vec![Content::text("Hello there.")])
+                    },
+                );
+                let report = out.decode.unwrap();
+                assert_eq!(report.proposer, ProposerKind::Mtp);
+                (ids, report.proposed_tokens, report.accepted_tokens)
+            });
+            assert!(drafted.1 > 0 && drafted == same);
             let [prepared, at_load] = [prepared, at_load].map(|p| logits_of(&p, "image"));
             let rounding = largest_gap(&prepared, &bf16);
             println!("{quantize:?}: {rounding} from bf16");
@@ -492,9 +504,18 @@ fn a_request_short_of_memory_frees_the_vision_encoder() {
         assert_eq!(tower.load_bytes() == 0, tower.freeable_bytes().unwrap() > 0);
         tower.load_bytes() == 0
     };
-    let image = reference("image").0;
-    let text = request(vec![Content::text("Hello there.")]);
-    let ask = |request: &TextLlmRequest| provider.generate(request, &mut |_| {});
+    // Without drafts, whose routes are priced apart from each other, and without what the request
+    // before left in the prefix cache, which a short one also frees.
+    let plain = |request| TextLlmRequest {
+        speculative: Some(Speculative::Off),
+        ..request
+    };
+    let image = plain(reference("image").0);
+    let text = plain(request(vec![Content::text("Hello there.")]));
+    let ask = |request: &TextLlmRequest| {
+        provider.clear_prefix_cache();
+        provider.generate(request, &mut |_| {})
+    };
     // The least memory a request runs in, which a refusal names.
     let least = |request: &TextLlmRequest| {
         let Err(CoreError::RequestResourceExhausted(refused)) =
@@ -544,8 +565,7 @@ fn tier_shapes(config: &Value, quantize: Quantize) -> (TensorShapes, Value) {
         Quantize::Q4 => (QuantSpec::q4(), 18),
         _ => (QuantSpec::q8(), 34),
     };
-    let mut cfg = Qwen35Config::from_json(config).unwrap();
-    cfg.mtp_num_hidden_layers = 1;
+    let cfg = Qwen35Config::from_json(config).unwrap();
     let mut tensors = tensor_shapes(config);
     for (name, (dtype, shape)) in &mut tensors {
         let cols = *shape.last().unwrap();
@@ -628,22 +648,30 @@ fn the_published_model_is_charged_what_it_holds() {
         assert!((gib(&|name| !core_llm::qwen4::is_table_tensor(name)) - resident).abs() < 0.01);
         let embedding = gib(&|name| name.contains("embed_tokens"));
         let mtp = gib(&|name| name.starts_with("mtp."));
-        let on_the_card = resident - embedding - gib(&is_vision_tensor) - mtp;
+        let without_head = resident - embedding - gib(&is_vision_tensor) - mtp;
 
         let dir = tempfile::tempdir().unwrap();
         write_headers(dir.path(), &config, &tensors, 5_000_000_000);
         let spec = spec_at(dir.path(), None);
-        let price = LlamaProvider::load_memory_estimate(&spec, true).unwrap();
-        let device = price.device_required_bytes.unwrap() as f64 / GIB;
-        println!("{quantize:?}: {on_the_card:.2} GiB on the card, charged {device:.2}; {price:?}");
-        // A dense load keeps a quarter of its source as headroom, a prepared one a quarter of the
-        // little it does not store in blocks.
-        let headroom = match quantize {
-            Some(_) => 0.6,
-            None => 0.25 * resident + embedding,
-        } + mtp;
-        assert!((on_the_card..on_the_card + headroom).contains(&device));
-        assert!(price.host_required_bytes as f64 / GIB > embedding);
+        for (head, on_the_card) in [(true, without_head + mtp), (false, without_head)] {
+            let price = LlamaProvider::load_memory_estimate_for_device_with_adapter(
+                &spec, true, true, None, None, head,
+            );
+            let price = price.unwrap();
+            let device = price.device_required_bytes.unwrap() as f64 / GIB;
+            println!(
+                "{quantize:?}: {on_the_card:.2} GiB on the card, charged {device:.2}; {price:?}"
+            );
+            // Beside its weights, a dense load holds the embedding and one layer's experts (1.5
+            // GiB) once more. A tier's load copies nothing, and has a quarter of the little it does
+            // not store in blocks.
+            let (least, most) = match quantize {
+                Some(_) => (0.0, 0.6),
+                None => (embedding + 2.0 * 1.5, embedding + 2.0 * 1.7),
+            };
+            assert!((on_the_card + least..on_the_card + most).contains(&device));
+            assert!(price.host_required_bytes as f64 / GIB > embedding);
+        }
 
         // Refused from the headers: the weights are holes nobody reads.
         let refused = with_load_budget(1 << 30, || LlamaProvider::load(&spec));
@@ -764,6 +792,14 @@ fn taken_apart() -> (tempfile::TempDir, HashMap<String, Tensor>) {
     (dir, tensors)
 }
 
+/// A [`snapshot`] whose tensors went through `edit`, in one file.
+fn snapshot_with(edit: impl FnOnce(&mut HashMap<String, Tensor>)) -> tempfile::TempDir {
+    let (dir, mut tensors) = taken_apart();
+    edit(&mut tensors);
+    candle_core::safetensors::save(&tensors, dir.path().join("model.safetensors")).unwrap();
+    dir
+}
+
 /// A snapshot whose lookup table is 4 TiB, in the same file as the other weights: what it is made of
 /// is a hole in a sparse file. Nothing can hold the table in memory, whole or a shard at a time.
 #[cfg(unix)]
@@ -843,136 +879,6 @@ fn a_lookup_table_is_never_loaded() {
     }
 }
 
-/// The shape the published checkpoint gives the tensor `name`, of a layer or a vision block by its
-/// name within it.
-#[cfg(unix)]
-fn published_shape(name: &str) -> Vec<u64> {
-    let (head, tail) = name.rsplit_once('.').unwrap();
-    let bias = tail == "bias";
-    let shape: &[u64] = match head {
-        "lm_head" | "model.language_model.embed_tokens" => &[248_320, 2048],
-        "mlp.experts" if tail == "gate_up_proj" => &[256, 1024, 2048],
-        "mlp.experts" => &[256, 2048, 512],
-        "mlp.gate" => &[256, 2048],
-        "mlp.shared_expert.down_proj" => &[2048, 512],
-        "mlp.shared_expert.gate_proj" | "mlp.shared_expert.up_proj" => &[512, 2048],
-        "mlp.shared_expert_gate" => &[1, 2048],
-        "linear_attn" => &[32],
-        "linear_attn.in_proj_a" | "linear_attn.in_proj_b" => &[32, 2048],
-        "linear_attn.in_proj_qkv" => &[8192, 2048],
-        "linear_attn.in_proj_z" => &[4096, 2048],
-        "linear_attn.conv1d" => &[8192, 1, 4],
-        "linear_attn.norm" => &[128],
-        "linear_attn.out_proj" => &[2048, 4096],
-        "self_attn.indexer.index_qk_proj" => &[640, 2048],
-        "self_attn.indexer.k_layernorm" | "self_attn.indexer.q_layernorm" => &[128],
-        "self_attn.k_norm" | "self_attn.q_norm" => &[256],
-        "self_attn.k_proj" | "self_attn.v_proj" => &[512, 2048],
-        "self_attn.o_proj" => &[2048, 4096],
-        "self_attn.q_proj" => &[8192, 2048],
-        "ple.conv1d" => &[8192, 1, 4],
-        "ple.key_proj" => &[8192, 2048],
-        "ple.value_proj" => &[2048, 2048],
-        "ple.norm_conv" | "ple.norm_key" | "ple.norm_query" => &[8192],
-        "attn.proj" => &[1152, 1152],
-        "attn.qkv" => &[3456, 1152],
-        "mlp.linear_fc1" => &[4304, 1152],
-        "mlp.linear_fc2" => &[1152, 4304],
-        "norm1" | "norm2" | "model.visual.merger.norm" => &[1152],
-        "model.visual.merger.linear_fc1" => &[4608, 4608],
-        "model.visual.merger.linear_fc2" => &[2048, 4608],
-        "model.visual.patch_embed.proj" => &[1152, 3, 2, 16, 16],
-        "model.visual.pos_embed" => &[2304, 1152],
-        _ if head.ends_with("block_inject_weight") => &[4, 8192],
-        _ if head.ends_with("input_mix_weight_down") => &[256, 8192],
-        _ if head.ends_with("input_mix_weight_up") => &[8192, 256],
-        _ if head.ends_with("hc_norm") => &[8192],
-        _ => panic!("{name}"),
-    };
-    shape[..if bias { 1 } else { shape.len() }].to_vec()
-}
-
-/// The published checkpoint as far as its admission reads it: the config, and the header of every
-/// tensor over a hole in a sparse file. It leaves out the MTP head, which only a load that drafts
-/// with it holds. The names are the tiny checkpoint's, whose layers alternate the same way.
-#[cfg(unix)]
-fn published_headers() -> tempfile::TempDir {
-    use std::io::Write;
-    let (dir, tiny) = taken_apart();
-    std::fs::copy(testdata("config.json"), dir.path().join("config.json")).unwrap();
-    let (mut header, mut end) = (serde_json::Map::new(), 0);
-    let mut put = |name: String, shape: Vec<u64>| {
-        let start = end;
-        end += 2 * shape.iter().product::<u64>();
-        header.insert(
-            name,
-            json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, end]}),
-        );
-    };
-    for name in tiny.keys() {
-        let numbered = ["model.language_model.layers.", "model.visual.blocks."]
-            .into_iter()
-            .find_map(|stack| {
-                let (index, part) = name.strip_prefix(stack)?.split_once('.')?;
-                Some((stack, index.parse::<usize>().unwrap(), part))
-            });
-        match numbered {
-            _ if name.starts_with("mtp.") => {}
-            Some((_, _, part)) if part.starts_with("ple.ple_embedding.") => {}
-            None => put(name.clone(), published_shape(name)),
-            Some((_, _, part)) if part.starts_with("ple.") => {
-                put(name.clone(), published_shape(part));
-            }
-            Some(("model.visual.blocks.", 0, part)) => {
-                for block in 0..27 {
-                    let name = format!("model.visual.blocks.{block}.{part}");
-                    put(name, published_shape(part));
-                }
-            }
-            Some((stack @ "model.language_model.layers.", kind @ (0 | 3), part)) => {
-                for layer in (0..40).filter(|layer| (layer % 4 == 3) == (kind == 3)) {
-                    put(format!("{stack}{layer}.{part}"), published_shape(part));
-                }
-            }
-            Some(_) => {}
-        }
-    }
-    put(
-        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight".into(),
-        vec![1 << 36, 8],
-    );
-    let header = serde_json::Value::from(header).to_string();
-    let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
-    file.write_all(&(header.len() as u64).to_le_bytes())
-        .unwrap();
-    file.write_all(header.as_bytes()).unwrap();
-    file.set_len(8 + header.len() as u64 + end).unwrap();
-    dir
-}
-
-/// The published model is admitted at what it holds, its weights without the lookup table, plus the
-/// headroom that covers the copies a load makes of one layer's experts and of the vision tower.
-#[cfg(unix)]
-#[test]
-fn the_published_checkpoint_is_admitted_at_its_weights_without_the_table() {
-    const WEIGHTS: u64 = 70_968_356_576;
-    const LAYER_EXPERTS: u64 = 1_610_612_736;
-    const VISION_TOWER: u64 = 893_142_496;
-    let dir = published_headers();
-    let price = LlamaProvider::load_memory_estimate(&spec_at(dir.path(), None), true).unwrap();
-    let mut header = [0; 8];
-    let mut file = std::fs::File::open(dir.path().join("model.safetensors")).unwrap();
-    std::io::Read::read_exact(&mut file, &mut header).unwrap();
-    assert_eq!(
-        price.payload_bytes,
-        8 + u64::from_le_bytes(header) + WEIGHTS
-    );
-    let device = price.device_required_bytes.unwrap();
-    println!("{} bytes held, {device} admitted", price.payload_bytes);
-    assert!(device > WEIGHTS + LAYER_EXPERTS + 2 * VISION_TOWER);
-    assert!(device < WEIGHTS / 4 * 5 + (1 << 30), "{device}");
-}
-
 /// And it decodes: the rows it reads are holes, so the reply is that of a small table of zeros.
 #[cfg(unix)]
 #[test]
@@ -998,93 +904,496 @@ fn a_table_larger_than_any_memory_decodes() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_table_larger_than_any_memory_decodes");
 }
 
-/// `auto` finds no predictor to run and drafts from the prompt, an explicit `mtp` runs plain and
-/// says so, and no draft changes a token. The prefix cache is passed over by name.
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn speculative_requests_give_the_plain_reply() {
-    let dir = snapshot();
-    let provider = load(dir.path());
-    let ask = |speculative| TextLlmRequest {
-        max_new_tokens: 48,
-        speculative: Some(speculative),
-        ..request(vec![Content::text("abcabcabcabcabcabc")])
-    };
-    let plain = provider
-        .generate(&ask(Speculative::Off), &mut |_| {})
-        .unwrap();
-    let report = plain.decode.unwrap();
-    assert_eq!(report.proposer, ProposerKind::None);
-    assert_eq!(
-        report.prefix_cache.reason.as_deref(),
-        Some(QWEN4_PREFIX_BYPASS)
-    );
-    let mut accepted = 0;
-    for speculative in [
-        Speculative::Auto,
-        Speculative::proposer(SpeculativeProposer::PromptLookup, 1),
-        Speculative::proposer(SpeculativeProposer::PromptLookup, 4),
-        Speculative::proposer(SpeculativeProposer::PromptLookup, PROMPT_LOOKUP_MAX_DEPTH),
-    ] {
-        let out = provider.generate(&ask(speculative), &mut |_| {}).unwrap();
-        assert_eq!(out.text, plain.text, "{speculative:?}");
-        let report = out.decode.unwrap();
-        assert_eq!(report.proposer, ProposerKind::PromptLookup);
-        assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
-        println!(
-            "{speculative:?}: {} of {}",
-            report.accepted_tokens, report.proposed_tokens
-        );
-        accepted += report.accepted_tokens;
-    }
-    assert!(accepted > 0);
-    let mtp = Speculative::proposer(SpeculativeProposer::Mtp, 2);
-    let out = provider.generate(&ask(mtp), &mut |_| {}).unwrap();
-    assert_eq!(out.text, plain.text);
-    let report = out.decode.unwrap();
-    assert_eq!(report.proposer, ProposerKind::None);
-    assert!(
-        report.fallbacks[0].contains("mtp"),
-        "{:?}",
-        report.fallbacks
-    );
-
-    #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::speculative_requests_give_the_plain_reply");
-}
-
-/// Two requests at once run one after the other, each as it would alone, and a JSON reply is JSON.
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn batched_and_constrained_requests_decode() {
-    let dir = snapshot();
-    let provider = load(dir.path());
+/// What differs between the requests the tests below compare: text, an image, and a JSON reply,
+/// with reasoning before the answer and without.
+fn kinds() -> Vec<(String, TextLlmRequest)> {
     let schema = json!({
         "type": "object",
         "properties": {"a": {"type": "boolean"}, "b": {"type": "boolean"}},
         "required": ["a", "b"],
         "additionalProperties": false
     });
-    let requests = [
-        request(vec![Content::text("One.")]),
-        TextLlmRequest {
-            max_new_tokens: 32,
-            constraint: Some(Constraint::JsonSchema(
-                core_llm::JsonSchema::compile(&schema).unwrap(),
-            )),
-            ..request(vec![Content::text("Two.")])
-        },
-    ];
-    let together = provider.generate_batch(&requests, &mut |_, _| {});
-    for (request, together) in requests.iter().zip(together) {
-        let alone = provider.generate(request, &mut |_| {}).unwrap();
-        assert_eq!(together.unwrap().text, alone.text);
-        if request.constraint.is_some() {
-            let value: serde_json::Value = serde_json::from_str(&alone.text).unwrap();
-            assert!(
-                value["a"].is_boolean() && value["b"].is_boolean(),
-                "{value}"
-            );
+    let schema = Constraint::JsonSchema(core_llm::JsonSchema::compile(&schema).unwrap());
+    let text = request(vec![Content::text("abcabcabcabcabcabc")]);
+    let json = TextLlmRequest {
+        constraint: Some(schema),
+        ..text.clone()
+    };
+    let mut kinds = Vec::new();
+    for (name, request) in [
+        ("text", text),
+        ("image", reference("image").0),
+        ("json", json),
+    ] {
+        for thinking in [ThinkingMode::Disabled, ThinkingMode::Enabled] {
+            let request = TextLlmRequest {
+                max_new_tokens: 64,
+                thinking,
+                ..request.clone()
+            };
+            kinds.push((format!("{name}, thinking {thinking:?}"), request));
+        }
+    }
+    kinds
+}
+
+/// A [`snapshot`] whose attention selects `budget` tokens, and whose model is eager to stop
+/// reasoning, so that an answer follows its thoughts. The tiny budget is 12 tokens, which every
+/// prompt here passes; 2048 is the published one, which none does.
+///
+/// The random head's drafts are right by chance only. Where `head_agrees`, every block adds a tenth
+/// of what it did, so a reply depends on the last token more than on the others, and the head mixes
+/// the next token's embedding as the target does: its drafts are right if it gets the right token.
+fn snapshot_with_budget(budget: usize, head_agrees: bool) -> tempfile::TempDir {
+    let dir = snapshot_with(|tensors| {
+        let scaled = |tensor: &Tensor, by: &[f32]| {
+            let by = Tensor::new(by, &Device::Cpu)?.unsqueeze(1)?;
+            let tensor = tensor.to_dtype(DType::F32)?.broadcast_mul(&by)?;
+            tensor.to_dtype(DType::BF16)
+        };
+        let by: Vec<f32> = (0..256)
+            .map(|id| if id == THINK_END { 3.0 } else { 1.0 })
+            .collect();
+        let head = tensors.get_mut("lm_head.weight").unwrap();
+        *head = scaled(head, &by).unwrap();
+        if !head_agrees {
+            return;
+        }
+        for (name, tensor) in tensors.iter_mut() {
+            let adds = [
+                "o_proj.weight",
+                "out_proj.weight",
+                "down_proj",
+                "down_proj.weight",
+            ];
+            let adds = adds.iter().any(|end| name.ends_with(&format!(".{end}")))
+                || name == "mtp.fc_hidden.weight";
+            if adds && !name.contains("visual") {
+                *tensor = scaled(tensor, &[0.1]).unwrap();
+            }
+        }
+        for part in ["hc_norm", "input_mix_weight_down", "input_mix_weight_up"] {
+            let mixer = format!("hyper_connection_mixer.{part}.weight");
+            let target = tensors[&format!("model.language_model.{mixer}")].clone();
+            tensors.insert(format!("mtp.{mixer}"), target);
+        }
+        let same = Tensor::eye(32, DType::BF16, &Device::Cpu).unwrap();
+        tensors.insert("mtp.fc_embedding.weight".into(), same);
+    });
+    edit_config(dir.path(), |config| {
+        config["indexer_budget"] = json!(budget)
+    });
+    dir
+}
+
+fn edit_config(dir: &std::path::Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let path = dir.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    edit(&mut config["text_config"]);
+    std::fs::write(&path, config.to_string()).unwrap();
+}
+
+/// [`load`], computing in f32 on a GPU too. This model's logits lie so close together that in bf16
+/// the widths of two forwards, which a GPU multiplies with different kernels, can decide a token.
+fn load_exact(dir: &std::path::Path) -> LlamaProvider {
+    let mut provider = load(dir);
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    if model.compute_dtype() != DType::F32 {
+        let mut weights = Weights::from_dir(dir, model.device()).unwrap();
+        let exact = Qwen35Model::from_weights_dtype(
+            &weights,
+            "model.language_model",
+            model.config().clone(),
+            None,
+            DType::F32,
+        )
+        .unwrap();
+        if provider.mtp.is_some() {
+            let head = Qwen35Mtp::from_weights_format_consuming(&mut weights, &exact, None);
+            provider.mtp = Some(head.unwrap());
+        }
+        provider.model = Decoder::Qwen35(exact);
+    }
+    provider
+}
+
+/// A reply and the tokens it was streamed as.
+fn run(provider: &LlamaProvider, request: &TextLlmRequest) -> (TextLlmOutput, Vec<u32>) {
+    let mut ids = Vec::new();
+    let reply = provider.generate(request, &mut |event| {
+        if let CoreEvent::Token { id, .. } = event {
+            ids.push(id);
+        }
+    });
+    (reply.unwrap(), ids)
+}
+
+/// Greedy replies are the plain ones token for token whichever proposer drafts, below the attention
+/// budget and above it.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn speculative_requests_give_the_plain_reply() {
+    let mtp = |depth| Speculative::proposer(SpeculativeProposer::Mtp, depth);
+    let lookup = |depth| Speculative::proposer(SpeculativeProposer::PromptLookup, depth);
+    for (budget, head_agrees) in [(12, false), (12, true), (2048, false), (2048, true)] {
+        let dir = snapshot_with_budget(budget, head_agrees);
+        let provider = load_exact(dir.path());
+        let mut accepted = HashMap::new();
+        for (name, request) in kinds() {
+            // Every run prefills the whole prompt: what a reused one does has its own test.
+            let fresh = |speculative| {
+                provider.clear_prefix_cache();
+                run(
+                    &provider,
+                    &TextLlmRequest {
+                        speculative: Some(speculative),
+                        ..request.clone()
+                    },
+                )
+            };
+            let (plain, expected) = fresh(Speculative::Off);
+            assert_eq!(plain.decode.unwrap().proposer, ProposerKind::None);
+            assert!(expected.len() > 8, "{name}: {}", expected.len());
+            if request.thinking == ThinkingMode::Enabled {
+                assert!(plain.thinking.is_some_and(|t| !t.is_empty()), "{name}");
+            }
+            if request.constraint.is_some() {
+                let value: serde_json::Value = serde_json::from_str(&plain.text).unwrap();
+                assert!(value["a"].is_boolean() && value["b"].is_boolean());
+            }
+            for speculative in [
+                Speculative::Auto,
+                mtp(1),
+                mtp(3),
+                mtp(MTP_MAX_DEPTH),
+                lookup(1),
+                lookup(PROMPT_LOOKUP_MAX_DEPTH),
+            ] {
+                let (out, ids) = fresh(speculative);
+                let report = out.decode.unwrap();
+                assert_eq!(ids, expected, "{budget}, {name}, {speculative:?}");
+                assert_eq!(out.text, plain.text);
+                assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+                let drafted_by = match speculative {
+                    Speculative::Proposer {
+                        proposer: SpeculativeProposer::PromptLookup,
+                        ..
+                    } => ProposerKind::PromptLookup,
+                    _ => ProposerKind::Mtp,
+                };
+                assert_eq!(report.proposer, drafted_by, "{name}, {speculative:?}");
+                if drafted_by == ProposerKind::Mtp {
+                    assert!(report.proposed_tokens > 0, "{name}, {speculative:?}");
+                }
+                if drafted_by == ProposerKind::Mtp && head_agrees {
+                    assert!(
+                        report.accepted_tokens * 5 > report.proposed_tokens,
+                        "{name}"
+                    );
+                }
+                println!(
+                    "{budget}, {head_agrees}, {name}, {speculative:?}: {} of {}",
+                    report.accepted_tokens, report.proposed_tokens
+                );
+                *accepted.entry(format!("{drafted_by:?}")).or_insert(0) += report.accepted_tokens;
+            }
+        }
+        assert!(accepted.values().all(|&n| n > 0), "{accepted:?}");
+        if head_agrees {
+            // In the type the provider computes in, where a draft can be off by a rounding.
+            let provider = load(dir.path());
+            for (name, request) in kinds().into_iter().take(4).step_by(2) {
+                let speculative = Some(mtp(3));
+                let request = TextLlmRequest {
+                    speculative,
+                    ..request
+                };
+                let report = run(&provider, &request).0.decode.unwrap();
+                let (accepted, proposed) = (report.accepted_tokens, report.proposed_tokens);
+                assert!(accepted * 2 > proposed, "{name}: {accepted} of {proposed}");
+            }
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::speculative_requests_give_the_plain_reply");
+}
+
+/// A checkpoint whose head cannot run, or is not there, loads without reading or pricing it and
+/// says why.
+#[test]
+fn a_head_that_will_not_run_is_neither_loaded_nor_priced() {
+    let price = |dir: &std::path::Path| {
+        let price = LlamaProvider::load_memory_estimate(&spec_at(dir, None), false).unwrap();
+        price.payload_bytes
+    };
+    let mut head_bytes = 0;
+    let whole = snapshot_with(|tensors| {
+        let head = tensors.iter().filter(|(name, _)| is_mtp_tensor(name));
+        head_bytes = head.map(|(_, t)| t.elem_count() as u64 * 2).sum();
+    });
+    let absent = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
+    let layers = snapshot_with(|_| ());
+    edit_config(layers.path(), |config| {
+        config["mtp_num_hidden_layers"] = json!(2);
+        config["mtp"]["num_hidden_layers"] = json!(2);
+        config["mtp"]["layer_types"] = json!(["full_attention", "full_attention"]);
+    });
+    let embeddings = snapshot_with(|_| ());
+    edit_config(embeddings.path(), |config| {
+        config["mtp_use_dedicated_embeddings"] = json!(true);
+    });
+    let device = Device::Cpu;
+    let held = |dir: &std::path::Path| load(dir).load_record().census.unwrap().projections;
+    for (dir, why) in [
+        (&absent, "stores no `mtp.*` tensor"),
+        (&layers, "declares 2 predictor layers"),
+        (&embeddings, "dedicated MTP embeddings"),
+    ] {
+        let provider = load(dir.path());
+        let fallbacks = provider.load_report().unwrap().fallbacks;
+        assert!(
+            fallbacks.len() == 1 && fallbacks[0].contains(why),
+            "{why}: {fallbacks:?}"
+        );
+        let capabilities = &provider.descriptor().capabilities;
+        assert!(provider.mtp.is_none());
+        assert!(capabilities.proposer(SpeculativeProposer::Mtp).is_none());
+        assert_eq!(
+            held(dir.path()).dense.count,
+            held(absent.path()).dense.count
+        );
+        // The other sizes differ by the file's header alone.
+        let without = price(whole.path()) - head_bytes;
+        assert!(price(dir.path()).abs_diff(without) < 8192, "{why}");
+        assert!(head_bytes > 16384);
+    }
+    let weights = Weights::from_dir_without(whole.path(), &device, is_mtp_tensor).unwrap();
+    assert!(weights.keys().count() > 100 && !weights.keys().any(is_mtp_tensor));
+}
+
+/// With room for the model and none for its head, the model loads without it and says so. With
+/// less, the load is refused as it is without a head.
+#[test]
+fn a_head_that_does_not_fit_is_left_out() {
+    let cuda = crate::device::select_device().unwrap().is_cuda();
+    let whole = snapshot_with(|_| ());
+    let absent = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
+    let required = |dir: &std::path::Path| {
+        let price = LlamaProvider::load_memory_estimate(&spec_at(dir, None), cuda).unwrap();
+        price
+            .device_required_bytes
+            .unwrap_or(price.host_required_bytes)
+    };
+    let (with, without) = (required(whole.path()), required(absent.path()));
+    assert!(with > without);
+    let load_in = |bytes: u64| {
+        let _memory = super::prefix_cache::MemoryOverride::set(bytes);
+        LlamaProvider::load(&spec_at(whole.path(), None))
+    };
+    assert!(load_in(with).unwrap().mtp.is_some());
+    let provider = load_in(with - 1).unwrap();
+    assert!(provider.mtp.is_none());
+    let fallbacks = provider.load_report().unwrap().fallbacks;
+    assert!(
+        fallbacks.len() == 1 && fallbacks[0].starts_with("mtp: no room for the head"),
+        "{fallbacks:?}"
+    );
+    assert!(load_in(without / 2).is_err());
+}
+
+/// A request whose memory has no room for drafting with the head runs without it and names that, as
+/// does one to a model without a head.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_request_without_room_for_the_head_runs_without_it() {
+    let dir = snapshot_with_budget(12, false);
+    let provider = load_exact(dir.path());
+    let ask = |speculative| TextLlmRequest {
+        speculative: Some(speculative),
+        max_new_tokens: 24,
+        ..request(vec![Content::text("abcde ".repeat(100))])
+    };
+    let prompt = provider
+        .render_request(&ask(Speculative::Off), &ask(Speculative::Off).messages)
+        .unwrap()
+        .1
+        .len();
+    let price = |proposer, drafts| {
+        let route = DecodeRoute::Engine { proposer, drafts };
+        provider.request_bytes(route, prompt, 24, 0).unwrap()
+    };
+    let lookup = price(ProposerKind::PromptLookup, PROMPT_LOOKUP_MAX_DEPTH);
+    let mtp = price(ProposerKind::Mtp, 1);
+    // The head is warmed from the four streams of every prompt token.
+    assert!(mtp > lookup + prompt as u64 * 4 * 32 * 2, "{mtp}, {lookup}");
+    let plain = run(&provider, &ask(Speculative::Off)).1;
+    for speculative in [
+        Speculative::Auto,
+        Speculative::proposer(SpeculativeProposer::Mtp, 3),
+    ] {
+        provider.clear_prefix_cache();
+        let (out, ids) = {
+            let _memory = super::prefix_cache::MemoryOverride::set(lookup);
+            run(&provider, &ask(speculative))
+        };
+        let report = out.decode.unwrap();
+        assert_ne!(report.proposer, ProposerKind::Mtp);
+        assert_eq!(
+            report.fallbacks,
+            [core_llm::MTP_NOT_ADMITTED],
+            "{speculative:?}"
+        );
+        assert_eq!(ids, plain);
+        provider.clear_prefix_cache();
+        let (out, ids) = run(&provider, &ask(speculative));
+        assert_eq!(out.decode.unwrap().proposer, ProposerKind::Mtp);
+        assert_eq!(ids, plain);
+    }
+
+    // A model that has no head says so too, and `auto` drafts from the prompt.
+    let absent = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
+    let provider = load_exact(absent.path());
+    let (out, _) = run(&provider, &ask(Speculative::Auto));
+    assert_eq!(out.decode.unwrap().proposer, ProposerKind::PromptLookup);
+    let mtp = Speculative::proposer(SpeculativeProposer::Mtp, 3);
+    let report = run(&provider, &ask(mtp)).0.decode.unwrap();
+    assert_eq!(report.proposer, ProposerKind::None);
+    assert!(
+        report.fallbacks.len() == 1 && report.fallbacks[0].contains("mtp"),
+        "{:?}",
+        report.fallbacks
+    );
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_request_without_room_for_the_head_runs_without_it");
+}
+
+/// The second turn of a conversation continues from what the first one left and replies as a cold
+/// run does: with a tool call and its result between them, and with an image in the first turn,
+/// whose text before the image is what the cache keeps. The reused part ends at every place in a
+/// group of four tokens.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_second_turn_continues_from_the_first() {
+    let tools = vec![ToolSpec::new(
+        "find",
+        "",
+        json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+    )];
+    let arguments = json!({"name": "a"}).as_object().unwrap().clone();
+    let image = match reference("image").0.messages[0].content[1].clone() {
+        Content::Image(image) => image,
+        _ => unreachable!(),
+    };
+    for budget in [12, 2048] {
+        let dir = snapshot_with_budget(budget, false);
+        for speculative in [
+            Speculative::Off,
+            Speculative::proposer(SpeculativeProposer::Mtp, 3),
+            Speculative::Auto,
+        ] {
+            for with_image in [false, true] {
+                let mut places = std::collections::BTreeSet::new();
+                for extra in 0..4 {
+                    let provider = load_exact(dir.path());
+                    let mut asked =
+                        vec![Content::text("Find it. ".to_string() + &"x".repeat(extra))];
+                    if with_image {
+                        asked.push(Content::Image(image.clone()));
+                        asked.push(Content::text("What is it?"));
+                    }
+                    let first = TextLlmRequest {
+                        tools: tools.clone(),
+                        speculative: Some(speculative),
+                        ..request(asked)
+                    };
+                    let (reply, _) = run(&provider, &first);
+                    assert_eq!(reply.decode.unwrap().prefix_hit_tokens, 0);
+                    let mut second = first.clone();
+                    second.messages.extend([
+                        Message::assistant(reply.text)
+                            .with_tool_calls(vec![ToolCall::new("find", arguments.clone())]),
+                        Message::text(Role::Tool, "found"),
+                        Message::user("And now?"),
+                    ]);
+                    let (warm, ids) = run(&provider, &second);
+                    let report = warm.decode.unwrap();
+                    assert!(report.prefix_hit_tokens > 12, "{report:?}");
+                    assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+                    if speculative != Speculative::Off {
+                        assert_eq!(report.proposer, ProposerKind::Mtp);
+                        assert!(report.proposed_tokens > 0);
+                    }
+                    places.insert(report.prefix_hit_tokens % 4);
+
+                    provider.clear_prefix_cache();
+                    let (cold, expected) = run(&provider, &second);
+                    assert_eq!(cold.decode.unwrap().prefix_hit_tokens, 0);
+                    assert_eq!(
+                        ids, expected,
+                        "{budget}, {speculative:?}, {with_image}, {extra}"
+                    );
+                }
+                assert_eq!(places.len(), 4, "{speculative:?}, {with_image}: {places:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_second_turn_continues_from_the_first");
+}
+
+/// Up to eight requests run together, each as it would alone: text and images of different lengths,
+/// JSON and reasoning, some leaving early and others taking their place.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn batched_and_constrained_requests_decode() {
+    for budget in [12, 2048] {
+        let dir = snapshot_with_budget(budget, false);
+        let provider = load_exact(dir.path());
+        let mut requests: Vec<TextLlmRequest> = kinds().into_iter().map(|(_, r)| r).collect();
+        requests.push(reference("video").0);
+        for (n, length) in [3usize, 41, 2, 77, 10].into_iter().enumerate() {
+            requests.push(TextLlmRequest {
+                max_new_tokens: 3 + 11 * n as u32,
+                speculative: Some(Speculative::Auto),
+                ..request(vec![Content::text("xyzw ".repeat(length))])
+            });
+        }
+        // This one does not fit the context, and the others do not notice.
+        let refused = requests.len() - 2;
+        requests[refused].messages = vec![Message::user("a ".repeat(1500))];
+
+        for together in [requests.clone(), requests[..2].to_vec()] {
+            let mut streamed = vec![Vec::new(); together.len()];
+            let replies = provider.generate_batch(&together, &mut |slot, event| {
+                if let CoreEvent::Token { id, .. } = event {
+                    streamed[slot].push(id);
+                }
+            });
+            for (slot, (request, reply)) in together.iter().zip(replies).enumerate() {
+                if slot == refused {
+                    let refusal = reply.unwrap_err().to_string();
+                    assert!(refusal.contains("context"), "{refusal}");
+                    continue;
+                }
+                let reply = reply.unwrap();
+                assert_eq!(reply.decode.unwrap().path, "continuous", "slot {slot}");
+                provider.clear_prefix_cache();
+                let plain = TextLlmRequest {
+                    speculative: Some(Speculative::Off),
+                    ..request.clone()
+                };
+                let (alone, ids) = run(&provider, &plain);
+                assert_eq!(streamed[slot], ids, "{budget}, slot {slot}");
+                assert_eq!(reply.text, alone.text);
+                assert_eq!(reply.thinking, alone.thinking);
+                assert_eq!(reply.usage.prompt_tokens, alone.usage.prompt_tokens);
+            }
         }
     }
 
@@ -1104,9 +1413,20 @@ fn a_quantized_load_decodes_like_the_dense_one() {
         let census = provider.load_record().census.unwrap().projections;
         if quantize.is_some() {
             // Three small matrices around each of the 16 blocks and two behind the last, two
-            // attention indexes, the lookup's two, and the recurrent layers' `a` and `b`.
-            assert_eq!(census.dense.count, 3 * 16 + 2 + 2 + 2 + 6);
+            // attention indexes, the lookup's two, and the recurrent layers' `a` and `b`. The MTP
+            // head adds its two blocks', two behind them and an attention index.
+            assert_eq!(
+                census.dense.count,
+                (3 * 16 + 2 + 2 + 2 + 6) + (3 * 2 + 2 + 1)
+            );
             assert!(census.ggml.params > 3 * census.dense.params);
+            let drafted = TextLlmRequest {
+                speculative: Some(Speculative::proposer(SpeculativeProposer::Mtp, 3)),
+                ..request(vec![Content::text("Hello there.")])
+            };
+            let report = provider.generate(&drafted, &mut |_| {}).unwrap();
+            let report = report.decode.unwrap();
+            assert!(report.proposer == ProposerKind::Mtp && report.proposed_tokens > 0);
         }
         let Decoder::Qwen35(model) = &provider.model else {
             panic!("not the hybrid decoder");

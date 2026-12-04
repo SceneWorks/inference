@@ -517,11 +517,7 @@ impl QuantizedTensors {
         }
         match Architecture::from_config(config)? {
             Architecture::Qwen35 => {
-                let mut cfg = Qwen35Config::from_json(config)?;
-                // A Qwen4 tier stores the MTP head as it does the body.
-                if let Some(mtp) = cfg.qwen4.as_ref().and_then(|qwen4| qwen4.mtp) {
-                    cfg.mtp_num_hidden_layers = mtp.layers;
-                }
+                let cfg = Qwen35Config::from_json(config)?;
                 let prefix = crate::provider::qwen35_dense_prefix(has_key)
                     .map_err(|e| Error::Unsupported(format!("prepare: {e}")))?;
                 Ok(Self::Qwen35 {

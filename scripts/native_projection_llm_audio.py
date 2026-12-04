@@ -53,7 +53,7 @@ AUDIO_ROUTES = {
 
 TEXT_ROUTES = {
     "provider": [
-        ("provider", "load_dir", "Weights::from_dir"), ("models/llama", "projection_from_weights", "checkpoint_projection"),
+        ("provider", "load_dir", "Weights::from_dir_without"), ("models/llama", "projection_from_weights", "checkpoint_projection"),
         ("models/qwen35", "keyed_projection", "checkpoint_projection"),
         ("models/qwen35", "stacked_expert_projections", "native_projection_slice"),
         ("models/block_draft", "proj", "native_linear"), ("models/gemma4_mm", "from_weights", "linear"),
