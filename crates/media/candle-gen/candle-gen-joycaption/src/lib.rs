@@ -105,14 +105,7 @@ pub fn load_joycaption(spec: &LoadSpec) -> Result<JoyCaptioner> {
                     reg.load_for_model_with(
                         &CoreLoadSpec {
                             source: root.to_string_lossy().into_owned(),
-                            projector_source: None,
-                            quantize: None,
-                            cuda_graphs: None,
-                            mtp_head_source: None,
-                            prefix_cache_bytes: None,
-                            draft_source: None,
-                            draft_quantize: None,
-                            adapter: None,
+                            ..Default::default()
                         },
                         &ModelRequirements::default().with_vision(),
                     )

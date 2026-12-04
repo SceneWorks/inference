@@ -774,43 +774,22 @@ impl<'m, M: StepModel> GraphRunner<'m, M> {
     }
 
     /// Why this runner cannot capture on `cache` at all (checked before any capture, E5), or
-    /// `None` when it can: the device and build first ([`device_refusal`]), then the context's
-    /// event tracking, the cache's declaration and the model's.
+    /// `None` when it can: the device and build first ([`stream_capture_refusal`]), then the cache's
+    /// declaration and the model's.
     fn capability_refusal(&self, cache: &M::Cache) -> Option<&'static str> {
-        if !cuda_graphs_enabled() {
-            return Some(REASON_DISABLED);
-        }
-        if let Some(reason) = device_refusal(self.model.device()) {
+        if let Some(reason) = stream_capture_refusal(self.model.device()) {
             return Some(reason);
         }
-        #[cfg(not(feature = "cuda"))]
-        {
-            // `device_refusal` refuses every device in a build without CUDA.
-            let _ = cache;
-            Some(REASON_CUDA_FEATURE_OFF)
+        // The cache's declaration first: it names the state a cache change lifts (a
+        // ring-less DeltaNet cache's replaced state, a growing KV), the gate ahead of the
+        // model's own (positions).
+        if let Err(reason) = cache.graph_support() {
+            return Some(reason);
         }
-        #[cfg(feature = "cuda")]
-        {
-            if let Device::Cuda(dev) = self.model.device() {
-                if dev
-                    .cuda_stream()
-                    .context()
-                    .is_managing_stream_synchronization()
-                {
-                    return Some(REASON_EVENT_TRACKING);
-                }
-            }
-            // The cache's declaration first: it names the state a cache change lifts (a
-            // ring-less DeltaNet cache's replaced state, a growing KV), the gate ahead of the
-            // model's own (positions).
-            if let Err(reason) = cache.graph_support() {
-                return Some(reason);
-            }
-            if let Err(reason) = self.model.graph_support() {
-                return Some(reason);
-            }
-            None
+        if let Err(reason) = self.model.graph_support() {
+            return Some(reason);
         }
+        None
     }
 }
 
@@ -980,10 +959,39 @@ fn stage_tokens(staging: &Tensor, tokens: &StepTokens<'_>, device: &Device) -> R
     Ok(())
 }
 
+/// Stream capture capability gate shared between [`GraphRunner`] and auxiliary draft graph runners
+/// (SW-7353): returns `None` iff CUDA graphs are enabled, `device` supports stream capture, and
+/// cudarc event tracking is inactive.
+pub(crate) fn stream_capture_refusal(device: &Device) -> Option<&'static str> {
+    if !cuda_graphs_enabled() {
+        return Some(REASON_DISABLED);
+    }
+    if let Some(reason) = device_refusal(device) {
+        return Some(reason);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        Some(REASON_CUDA_FEATURE_OFF)
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if let Device::Cuda(dev) = device {
+            if dev
+                .cuda_stream()
+                .context()
+                .is_managing_stream_synchronization()
+            {
+                return Some(REASON_EVENT_TRACKING);
+            }
+        }
+        None
+    }
+}
+
 #[cfg(feature = "cuda")]
 // Every `unsafe` block here carries the invariant it relies on (sc-27399, sc-27400).
 #[warn(clippy::undocumented_unsafe_blocks)]
-mod cuda {
+pub(crate) mod cuda {
     //! The device half: stream capture, the census, instantiation, replay and the self-checks.
 
     use std::collections::{HashMap, HashSet};
@@ -1009,7 +1017,7 @@ mod cuda {
 
     /// A graph as `cuStreamEndCapture` returned it: recorded, not yet instantiated. Destroyed on
     /// drop unless [`instantiate`](Self::instantiate) took it.
-    pub(super) struct Recorded {
+    pub(crate) struct Recorded {
         graph: sys::CUgraph,
         stream: Arc<CudaStream>,
         device: CudaDevice,
@@ -1028,7 +1036,7 @@ mod cuda {
 
     impl Recorded {
         /// Count the graph's nodes by kind (see [`GraphCensus`]).
-        pub(super) fn census(&self) -> GraphCensus {
+        pub(crate) fn census(&self) -> GraphCensus {
             let mut c = GraphCensus::default();
             let mut count = 0usize;
             // SAFETY: `self.graph` is the live recorded graph this wrapper owns; a null node
@@ -1126,7 +1134,7 @@ mod cuda {
         }
 
         /// Instantiate (flags 0) and upload; the recorded graph is consumed either way.
-        pub(super) fn instantiate(mut self) -> std::result::Result<Graph, Abandoned> {
+        pub(crate) fn instantiate(mut self) -> std::result::Result<Graph, Abandoned> {
             let mut exec: sys::CUgraphExec = std::ptr::null_mut();
             // SAFETY: `self.graph` is the live recorded graph this wrapper owns and `exec` is a
             // live out-parameter; flags 0 is a valid instantiation. On failure `exec` stays null
@@ -1159,7 +1167,7 @@ mod cuda {
     /// through a flag enum with no zero value, so this wrapper drives the driver directly:
     /// `cuGraphInstantiateWithFlags(0)`, explicit upload, executable destroyed before the graph,
     /// and the device's graph-memory pool trimmed once both are gone.)
-    pub(super) struct Graph {
+    pub(crate) struct Graph {
         graph: sys::CUgraph,
         exec: sys::CUgraphExec,
         stream: Arc<CudaStream>,
@@ -1175,7 +1183,7 @@ mod cuda {
 
     impl Graph {
         /// Replay the graph on its stream (asynchronous, stream-ordered like any launch).
-        pub(super) fn launch(&self) -> std::result::Result<(), sys::CUresult> {
+        pub(crate) fn launch(&self) -> std::result::Result<(), sys::CUresult> {
             #[cfg(test)]
             if FAIL_NEXT_LAUNCH.with(|f| f.replace(false)) {
                 return Err(sys::CUresult::CUDA_ERROR_LAUNCH_FAILED);
@@ -1334,7 +1342,7 @@ mod cuda {
     }
 
     /// Why a capture attempt was abandoned.
-    pub(super) struct Abandoned(pub(super) &'static str);
+    pub(crate) struct Abandoned(pub(crate) &'static str);
 
     /// An open stream capture on this thread. [`end`](Self::end) ends it; dropping it without
     /// that — the step panicked — ends it too and destroys whatever was recorded, so the stream
@@ -1399,7 +1407,7 @@ mod cuda {
     /// set, end capture. The closure's device work is **recorded, not run**. Returns the recorded
     /// graph, or the reason capture was abandoned (the capture is always ended — also when `f`
     /// panics — and cudarc's recorded error state drained, so the stream is usable afterwards).
-    pub(super) fn capture<T>(
+    pub(crate) fn capture<T>(
         dev: &CudaDevice,
         f: impl FnOnce() -> Result<T>,
     ) -> std::result::Result<(Recorded, T), Abandoned> {
@@ -1451,7 +1459,7 @@ mod cuda {
 
     /// Bit-exact equality of two tensors of the same shape and dtype, decided on the device with
     /// one scalar transfer (counted as a host sync — this runs only at capture / verification).
-    pub(super) fn bit_identical(a: &Tensor, b: &Tensor) -> Result<bool> {
+    pub(crate) fn bit_identical(a: &Tensor, b: &Tensor) -> Result<bool> {
         if a.dims() != b.dims() || a.dtype() != b.dtype() {
             return Ok(false);
         }

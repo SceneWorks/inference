@@ -1088,6 +1088,14 @@ pub struct LoadSpec {
     /// which a prequantized target snapshot leaves unset. Any other value refuses the draft by
     /// name; a draft model (not a block draft) ignores it.
     pub draft_quantize: Option<Quantize>,
+    /// Optional load-time quantization of a **draft-only shadow LM head** (SW-7353 AC2): when a
+    /// dense BF16 target runs with a block draft, [`Quantize::Q8`] or [`Quantize::Q4`] builds a
+    /// quantized draft-only copy of the target's `lm_head` (respecting `tie_word_embeddings`), so
+    /// block-draft scoring avoids streaming the full BF16 head while target verification keeps the
+    /// unmodified BF16 `lm_head` (lossless to target output semantics) and whole-decoder
+    /// quantization state (`is_quantized()`) stays untouched. Any other value (`Nvfp4`) refuses
+    /// the draft by name; quantized or Prism targets and non-block-draft loads ignore it.
+    pub draft_lm_head_quantize: Option<Quantize>,
     /// Optional validated external PEFT LoRA adapter load specification (SW-F382). `None` loads
     /// the base checkpoint unadapted; `Some(...)` requires an unquantized dense base and fails
     /// closed on config, geometry, or completeness errors prior to native allocation.
@@ -1114,14 +1122,7 @@ impl LoadSpec {
     pub fn dense(source: impl Into<String>) -> Self {
         Self {
             source: source.into(),
-            projector_source: None,
-            quantize: None,
-            cuda_graphs: None,
-            mtp_head_source: None,
-            prefix_cache_bytes: None,
-            draft_source: None,
-            draft_quantize: None,
-            adapter: None,
+            ..Default::default()
         }
     }
 
@@ -1148,6 +1149,13 @@ impl LoadSpec {
     /// Load a named block draft at `precision` ([`draft_quantize`](Self::draft_quantize)).
     pub fn with_draft_quantize(mut self, precision: Quantize) -> Self {
         self.draft_quantize = Some(precision);
+        self
+    }
+
+    /// Build a quantized draft-only shadow `lm_head` at `precision` (`Q8` or `Q4`) beside a dense
+    /// BF16 target ([`draft_lm_head_quantize`](Self::draft_lm_head_quantize)).
+    pub fn with_draft_lm_head_quantize(mut self, precision: Quantize) -> Self {
+        self.draft_lm_head_quantize = Some(precision);
         self
     }
 

@@ -7064,6 +7064,7 @@ fn qwen35_provider_with_block_draft(format: core_llm::BlockDraftFormat) -> Llama
         ));
     provider.block_draft = Some(ResidentBlockDraft {
         model,
+        shadow_head: None,
         report: core_llm::DecodeDraft {
             source: format!("tiny-{}", format.label()),
             format: format.label().into(),
@@ -7469,15 +7470,253 @@ fn auto_block_draft_decision_is_keyed_on_the_resident_draft_and_target() {
         assert!(!provider.model.is_quantized(), "the tiny target is dense");
         assert_eq!(provider.auto_block_draft_key(), Some((format, R::Dense)));
         let recorded =
-            core_llm::auto_block_draft_decision(core_llm::DecodeBackend::Mlx, format, "bf16");
-        assert_eq!(
-            provider.auto_prefers_block_draft(),
-            recorded.is_some_and(|d| d.prefer)
-        );
+            core_llm::auto_block_draft_decision(core_llm::DecodeBackend::Mlx, format, "bf16")
+                .expect("bf16 entry recorded cleanly in AUTO_BLOCK_DRAFT_DECISIONS");
+        assert!(!recorded.prefer, "live real-weight BF16 bench pending");
+        assert_eq!(provider.auto_prefers_block_draft(), recorded.prefer);
     }
     let without = qwen35_mtp_provider();
     assert_eq!(without.auto_block_draft_key(), None);
     assert!(!without.auto_prefers_block_draft());
+}
+
+fn write_tiny_block_draft_dir(config: &serde_json::Value) -> tempfile::TempDir {
+    use core_llm::{BlockDraftConfig, BlockDraftFormat};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    let cfg = BlockDraftConfig::from_json(config).unwrap();
+    let tensors: std::collections::HashMap<String, Array> = match cfg.format {
+        BlockDraftFormat::DFlash2 => crate::models::dflash2::tests::tiny_tensors(&cfg),
+        BlockDraftFormat::DSpine => crate::models::dspine::tests::tiny_tensors(&cfg),
+    };
+    let stored: Vec<(String, Array)> = tensors
+        .into_iter()
+        .map(|(name, a)| {
+            let a = if a.dtype() == Dtype::Float32 {
+                a.as_dtype(Dtype::Bfloat16).unwrap()
+            } else {
+                a
+            };
+            (name, a)
+        })
+        .collect();
+    let refs: Vec<_> = stored.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    Array::save_safetensors(refs, None, dir.path().join("model.safetensors")).unwrap();
+    dir
+}
+
+/// SW-7353 AC2/AC3: dense BF16 targets raise the MLX block-draft verify bound up to
+/// `BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH` (`12`) and recommend deeper configurable BF16 depth
+/// (`4..=12`, default `8`) compared to quantized tiers (`4`), while respecting `block_size - 1`.
+#[test]
+fn bf16_dense_target_recommends_deeper_block_draft_depth_and_higher_verify_bound() {
+    use std::collections::HashMap;
+    let qwen_dir = crate::test_fixture::Fixture::new("mlx-bd-depth-qwen-", None);
+    let (tensors, config) = crate::snapshot::tests::tiny_qwen35(false);
+    let weights: HashMap<String, Array> = tensors.into_iter().collect();
+    crate::test_fixture::write_snapshot(&qwen_dir, &config, &weights, 8);
+
+    let mut b16_json = crate::models::dflash2::tests::tiny_config_json();
+    b16_json["vocab_size"] = 8.into();
+    b16_json["dflash_config"]["mask_token_id"] = 7.into();
+    b16_json["dflash_config"]["block_size"] = 16.into();
+    let b16_dir = write_tiny_block_draft_dir(&b16_json);
+
+    let dense_spec =
+        LoadSpec::dense(qwen_dir.to_string_lossy()).with_draft(b16_dir.path().to_string_lossy());
+    let dense = LlamaProvider::load(&dense_spec).unwrap();
+    let dense_caps = dense
+        .descriptor
+        .capabilities
+        .proposer(SpeculativeProposer::BlockDraft)
+        .unwrap();
+    assert_eq!(
+        dense_caps.max_depth,
+        core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH
+    );
+    assert_eq!(
+        dense_caps.recommended_depth,
+        core_llm::BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH
+    );
+    assert!((core_llm::BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH
+        ..=core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
+        .contains(&dense_caps.recommended_depth));
+
+    let mut b6_json = b16_json.clone();
+    b6_json["dflash_config"]["block_size"] = 6.into();
+    let b6_dir = write_tiny_block_draft_dir(&b6_json);
+    let b6 = LlamaProvider::load(
+        &LoadSpec::dense(qwen_dir.to_string_lossy()).with_draft(b6_dir.path().to_string_lossy()),
+    )
+    .unwrap();
+    let b6_caps = b6
+        .descriptor
+        .capabilities
+        .proposer(SpeculativeProposer::BlockDraft)
+        .unwrap();
+    assert_eq!((b6_caps.max_depth, b6_caps.recommended_depth), (5, 5));
+
+    let mut q8_spec = dense_spec;
+    q8_spec.quantize = Some(Quantize::Q8);
+    let q8 = LlamaProvider::load(&q8_spec).unwrap();
+    let q8_caps = q8
+        .descriptor
+        .capabilities
+        .proposer(SpeculativeProposer::BlockDraft)
+        .unwrap();
+    assert!(
+        dense_caps.recommended_depth > q8_caps.recommended_depth,
+        "BF16 recommended depth ({}) should exceed Q8 ({})",
+        dense_caps.recommended_depth,
+        q8_caps.recommended_depth
+    );
+}
+
+/// SW-7353 AC2/AC3: optional quantized draft-only shadow `lm_head` (`Q4`/`Q8`) is priced in
+/// MLX draft admission (refusing `Nvfp4`, skipping on quantized targets), respects
+/// `tie_word_embeddings`, and NEVER trips target quantization guards or `apply_qwen_lora_adapter`.
+#[test]
+fn draft_shadow_lm_head_is_priced_and_preserves_target_lora_eligibility() {
+    use core_llm::adapter::{LlmAdapterSpec, QwenLoraProjection};
+    use core_llm::{BlockDraftFormat, BlockDraftPrecision, ResidentQuantization, TextLlm};
+    use std::collections::HashMap;
+
+    // 1. Direct Qwen35Model shadow head test (both tied and untied) leaves target dense.
+    for tied in [false, true] {
+        let mut v = crate::models::qwen35::tests::cfg_json();
+        v["text_config"]["hidden_size"] = 64.into();
+        v["text_config"]["intermediate_size"] = 128.into();
+        v["text_config"]["tie_word_embeddings"] = tied.into();
+        let cfg = Qwen35Config::from_json(&v).unwrap();
+        let mut map = crate::models::qwen35::tests::synthetic_weights(&cfg).into_map();
+        if tied {
+            map.remove("lm_head.weight");
+        }
+        let target = Qwen35Model::from_weights(
+            &crate::primitives::Weights::from_map(map),
+            "model.language_model",
+            cfg,
+        )
+        .unwrap();
+        assert!(!target.is_quantized());
+        assert!(target.resident_quant().is_none());
+        let shadow = target
+            .build_draft_shadow_lm_head(BlockDraftPrecision::Q8)
+            .unwrap()
+            .expect("dense target builds Q8 shadow head");
+        assert!(shadow.is_quantized());
+        assert!(!target.is_quantized());
+        assert!(target.resident_quant().is_none());
+        let probe_ids = Array::from_slice(&[0i32, 1, 2], &[3]);
+        let target_rows = target
+            .lm_head_rows(&probe_ids)
+            .unwrap()
+            .as_dtype(Dtype::Float32)
+            .unwrap();
+        let shadow_rows = shadow
+            .rows(&probe_ids)
+            .unwrap()
+            .as_dtype(Dtype::Float32)
+            .unwrap();
+        let max_err = target_rows
+            .as_slice::<f32>()
+            .iter()
+            .zip(shadow_rows.as_slice::<f32>())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.05, "tied={tied} max_err={max_err}");
+    }
+
+    // 2. Admission pricing + full LlamaProvider::load with shadow lm_head + PEFT LoRA adapter.
+    let qwen_dir = crate::test_fixture::Fixture::new("mlx-bd-shadow-qwen-", None);
+    let (tensors, config) = crate::snapshot::tests::tiny_qwen35(false);
+    let weights: HashMap<String, Array> = tensors.into_iter().collect();
+    crate::test_fixture::write_snapshot(&qwen_dir, &config, &weights, 8);
+    let adapter_dir = crate::test_fixture::Fixture::new("mlx-bd-shadow-lora-", None);
+    crate::test_fixture::write_seeded_qwen_peft_adapter(
+        &adapter_dir,
+        &config,
+        &crate::test_fixture::SeededQwenAdapterOptions {
+            targets: &[QwenLoraProjection::MlpGateProj],
+            rank: 2,
+            lora_alpha: 4.0,
+            use_rslora: false,
+            dtype: Dtype::Float32,
+            seed: 0x7353,
+        },
+    );
+
+    let slack = crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES;
+    for mut draft_cfg_json in [
+        crate::models::dflash2::tests::tiny_config_json(),
+        crate::models::dspine::tests::tiny_config_json(),
+    ] {
+        draft_cfg_json["vocab_size"] = 8.into();
+        draft_cfg_json["dflash_config"]["mask_token_id"] = 7.into();
+        let format = BlockDraftFormat::from_config(&draft_cfg_json).unwrap();
+        let draft_dir = write_tiny_block_draft_dir(&draft_cfg_json);
+        let cfg = core_llm::BlockDraftConfig::from_json(&draft_cfg_json).unwrap();
+
+        let price = |target_q: Option<Quantize>, shadow_q: Option<Quantize>| {
+            let mut s = LoadSpec::dense(draft_dir.path().to_string_lossy());
+            s.quantize = target_q;
+            s.draft_lm_head_quantize = shadow_q;
+            draft_required_bytes(&s)
+        };
+        assert_eq!(
+            price(None, None).unwrap(),
+            cfg.load_bytes(BlockDraftPrecision::Q8) + slack
+        );
+        assert_eq!(
+            price(None, Some(Quantize::Q4)).unwrap(),
+            cfg.load_bytes_with_shadow_head(BlockDraftPrecision::Q8, Some(BlockDraftPrecision::Q4))
+                + slack
+        );
+        assert_eq!(
+            price(None, Some(Quantize::Q8)).unwrap(),
+            cfg.load_bytes_with_shadow_head(BlockDraftPrecision::Q8, Some(BlockDraftPrecision::Q8))
+                + slack
+        );
+        assert!(price(None, Some(Quantize::Nvfp4))
+            .unwrap_err()
+            .to_string()
+            .contains("block draft: precision:"));
+        assert_eq!(
+            price(Some(Quantize::Q8), Some(Quantize::Q8)).unwrap(),
+            cfg.load_bytes(BlockDraftPrecision::Q8) + slack
+        );
+
+        let load_spec = LoadSpec::dense(qwen_dir.to_string_lossy())
+            .with_draft(draft_dir.path().to_string_lossy())
+            .with_draft_lm_head_quantize(Quantize::Q8)
+            .with_adapter_spec(LlmAdapterSpec::from_source(adapter_dir.to_string_lossy()));
+        let provider = LlamaProvider::load(&load_spec).unwrap();
+        let block = provider.block_draft.as_ref().unwrap();
+        assert_eq!(block.report.format, format.label());
+        assert!(
+            block.shadow_head.as_ref().is_some_and(|p| p.is_quantized()),
+            "dense target keeps quantized draft shadow lm_head"
+        );
+        assert!(!provider.is_quantized());
+        assert_eq!(
+            provider.model.resident_quantization(),
+            ResidentQuantization::Dense
+        );
+        assert!(provider.descriptor().capabilities.supports_lora_adapter);
+        assert!(provider.adapter_identity().is_some());
+
+        let mut q8_spec = LoadSpec::dense(qwen_dir.to_string_lossy())
+            .with_draft(draft_dir.path().to_string_lossy())
+            .with_draft_lm_head_quantize(Quantize::Q8);
+        q8_spec.quantize = Some(Quantize::Q8);
+        let q8_provider = LlamaProvider::load(&q8_spec).unwrap();
+        assert!(q8_provider
+            .block_draft
+            .as_ref()
+            .unwrap()
+            .shadow_head
+            .is_none());
+    }
 }
 
 #[test]

@@ -34,6 +34,10 @@ use std::path::Path;
 use candle_core::quantized::QTensor;
 use candle_core::{DType, Device, Tensor, D};
 use candle_nn::ops::sigmoid;
+use candle_quant_kernels::block_draft_kernels::{
+    available as block_draft_kernels_available, convolve2, dflash_block_attention, greedy_chain,
+    top_k_ascending as kernel_top_k_ascending, write_ring_rows_at, DFlashAttnSpec,
+};
 
 use core_llm::{
     BlockDraftConfig, BlockDraftFormat, BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision,
@@ -42,6 +46,8 @@ use core_llm::{
 
 use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa_gqa, AttnMask, MASK_NEG};
+use crate::primitives::device_positions::{DeviceRope, MAX_DEVICE_STEP_TOKENS};
+use crate::primitives::head_rows::HeadRows;
 use crate::primitives::nn::{rms_norm, silu};
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::rope::{apply_rope, Rope};
@@ -349,6 +355,39 @@ impl DraftLayer {
         self.o_proj.forward(&attn)
     }
 
+    /// Attend `[1, T, hidden]` against a static circular context ring (`ctx_k`, `ctx_v`) and
+    /// device counter `state[0]` via [`dflash_block_attention`], avoiding mask uploads and
+    /// context concatenation so the step can be CUDA-graph captured (SW-7353).
+    #[allow(clippy::too_many_arguments)]
+    fn attend_dflash_ring(
+        &self,
+        cfg: &BlockDraftConfig,
+        x: &Tensor,
+        ctx_k: &Tensor,
+        ctx_v: &Tensor,
+        state: &Tensor,
+        rope: (&Tensor, &Tensor),
+        causal: bool,
+    ) -> Result<Tensor> {
+        let (cos, sin) = rope;
+        let (nq, hd, t) = (cfg.num_attention_heads, cfg.head_dim, x.dim(1)?);
+        let q = self.q_proj.forward(x)?.reshape((1, t, nq, hd))?;
+        let q = rms_norm(&q, &self.q_norm, f64::from(cfg.rms_norm_eps))?;
+        let q = apply_rope(&q, cos, sin, false)?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let (k, v) = self.key_values(cfg, x, cos, sin)?;
+        let spec = DFlashAttnSpec {
+            scale: (hd as f32).powf(-0.5),
+            window: cfg.sliding_window,
+            causal,
+        };
+        let attn = dflash_block_attention(&q, ctx_k, ctx_v, &k, &v, state, spec)?
+            .transpose(1, 2)?
+            .reshape((1, t, nq * hd))?;
+        self.o_proj.forward(&attn)
+    }
+
     /// The SwiGLU MLP over already-normalized rows.
     pub(crate) fn mlp(&self, normed: &Tensor) -> Result<Tensor> {
         let gate = silu(&self.gate_proj.forward(normed)?)?;
@@ -357,23 +396,183 @@ impl DraftLayer {
     }
 }
 
+/// Static circular ring context storage for CUDA / graph-captured DFlash2 execution.
+#[derive(Clone, Debug)]
+struct StaticRing {
+    keys: Vec<Tensor>,
+    values: Vec<Tensor>,
+    cap: usize,
+    appended: usize,
+    state: Tensor,
+    rope_pos: Tensor,
+    staged_state: std::cell::Cell<Option<usize>>,
+    staged_rope: std::cell::Cell<Option<(i32, usize)>>,
+    snapshot: std::cell::OnceCell<Vec<Tensor>>,
+}
+
+impl StaticRing {
+    fn new(
+        layers: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        cap: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        let mut keys = Vec::with_capacity(layers);
+        let mut values = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            keys.push(Tensor::zeros((1, kv_heads, cap, head_dim), dtype, device)?);
+            values.push(Tensor::zeros((1, kv_heads, cap, head_dim), dtype, device)?);
+        }
+        Ok(Self {
+            keys,
+            values,
+            cap,
+            appended: 0,
+            state: Tensor::zeros(1, DType::U32, device)?,
+            rope_pos: Tensor::zeros(MAX_DEVICE_STEP_TOKENS, DType::F32, device)?,
+            staged_state: std::cell::Cell::new(None),
+            staged_rope: std::cell::Cell::new(None),
+            snapshot: std::cell::OnceCell::new(),
+        })
+    }
+
+    fn rows(&self) -> usize {
+        self.appended.min(self.cap)
+    }
+
+    fn invalidate_snapshot(&mut self) {
+        self.snapshot = std::cell::OnceCell::new();
+    }
+
+    fn stage_state(&self, value: usize, device: &Device) -> Result<()> {
+        if crate::decode::graph::capturing() || self.staged_state.get() == Some(value) {
+            return Ok(());
+        }
+        self.staged_state.set(None);
+        self.state
+            .slice_set(&Tensor::new(&[value as u32], device)?, 0, 0)?;
+        self.staged_state.set(Some(value));
+        Ok(())
+    }
+
+    fn stage_rope(&self, start: i32, len: usize, device: &Device) -> Result<()> {
+        if len > MAX_DEVICE_STEP_TOKENS {
+            return Err(Error::Msg(format!(
+                "BlockDraft static ring: rope len {len} > {MAX_DEVICE_STEP_TOKENS}"
+            )));
+        }
+        if crate::decode::graph::capturing() || self.staged_rope.get() == Some((start, len)) {
+            return Ok(());
+        }
+        self.staged_rope.set(None);
+        let mut pos = vec![0f32; MAX_DEVICE_STEP_TOKENS];
+        for (i, slot) in pos[..len].iter_mut().enumerate() {
+            *slot = (start + i as i32) as f32;
+        }
+        self.rope_pos.slice_set(
+            &Tensor::from_vec(pos, MAX_DEVICE_STEP_TOKENS, device)?,
+            0,
+            0,
+        )?;
+        self.staged_rope.set(Some((start, len)));
+        Ok(())
+    }
+
+    fn rope_positions(&self, len: usize) -> Result<Tensor> {
+        Ok(self.rope_pos.narrow(0, 0, len)?)
+    }
+
+    fn materialize_ring_tensors(&self) -> Vec<Tensor> {
+        let (filled, oldest) = if self.appended <= self.cap {
+            (self.appended, 0usize)
+        } else {
+            (self.cap, self.appended % self.cap)
+        };
+        let slice_layer = |bufs: &[Tensor]| -> Vec<Tensor> {
+            bufs.iter()
+                .map(|t| {
+                    if filled == 0 {
+                        t.narrow(2, 0, 0).expect("empty ring slice")
+                    } else if oldest == 0 {
+                        t.narrow(2, 0, filled).expect("prefix ring slice")
+                    } else {
+                        let tail = t.narrow(2, oldest, self.cap - oldest).expect("ring tail");
+                        let head = t.narrow(2, 0, oldest).expect("ring head");
+                        Tensor::cat(&[&tail, &head], 2).expect("ring cat")
+                    }
+                })
+                .collect()
+        };
+        let mut out = slice_layer(&self.keys);
+        out.extend(slice_layer(&self.values));
+        out
+    }
+}
+
 /// The draft's context: per layer, the roped keys and the values of the target rows it has read,
 /// at most [`BlockDraftConfig::context_rows`] of them (E5).
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct BlockDraftContext {
     keys: Vec<Tensor>,
     values: Vec<Tensor>,
     /// The absolute position the next context row (and so the next block's anchor) occupies.
     next: i32,
+    ring: Option<StaticRing>,
+    #[cfg(feature = "cuda")]
+    graphs: std::cell::RefCell<dflash_graphs::DFlash2GraphState>,
+}
+
+impl Clone for BlockDraftContext {
+    fn clone(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            values: self.values.clone(),
+            next: self.next,
+            ring: self.ring.clone(),
+            #[cfg(feature = "cuda")]
+            graphs: std::cell::RefCell::new(dflash_graphs::DFlash2GraphState::default()),
+        }
+    }
 }
 
 impl BlockDraftContext {
-    /// An empty context at absolute position `start` (the position of the first row it is fed).
+    /// An empty dynamic context at absolute position `start`.
     pub fn new(start: i32) -> Self {
         Self {
             next: start,
             ..Self::default()
         }
+    }
+
+    /// An empty preallocated static circular ring context for `cfg` at absolute position `start`.
+    /// Falls back to a dynamic context if `cfg.context_rows()` is `None`.
+    pub fn new_ring(
+        cfg: &BlockDraftConfig,
+        device: &Device,
+        dtype: DType,
+        start: i32,
+    ) -> Result<Self> {
+        let Some(cap) = cfg.context_rows() else {
+            return Ok(Self::new(start));
+        };
+        let ring = StaticRing::new(
+            cfg.num_hidden_layers,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            cap,
+            dtype,
+            device,
+        )?;
+        Ok(Self {
+            keys: Vec::new(),
+            values: Vec::new(),
+            next: start,
+            ring: Some(ring),
+            #[cfg(feature = "cuda")]
+            graphs: std::cell::RefCell::new(dflash_graphs::DFlash2GraphState::default()),
+        })
     }
 
     /// The absolute position of the next row — the next block's anchor.
@@ -383,12 +582,24 @@ impl BlockDraftContext {
 
     /// Context rows held (bounded by the window).
     pub fn rows(&self) -> usize {
-        self.keys.first().map_or(0, |k| k.dim(2).unwrap_or(0))
+        if let Some(ring) = &self.ring {
+            ring.rows()
+        } else {
+            self.keys.first().map_or(0, |k| k.dim(2).unwrap_or(0))
+        }
     }
 
-    /// Every layer's keys then values (equivalence tests compare these).
+    /// Every layer's keys then values (equivalence tests compare these in chronological order).
     pub fn tensors(&self) -> impl Iterator<Item = &Tensor> {
-        self.keys.iter().chain(&self.values)
+        let (first, second): (&[Tensor], &[Tensor]) = match &self.ring {
+            None => (&self.keys, &self.values),
+            Some(ring) => (
+                ring.snapshot
+                    .get_or_init(|| ring.materialize_ring_tensors()),
+                &[],
+            ),
+        };
+        first.iter().chain(second)
     }
 
     fn layer(&self, i: usize) -> Option<(&Tensor, &Tensor)> {
@@ -404,6 +615,7 @@ pub(crate) struct DraftBody {
     pub(crate) hidden_norm: Tensor,
     pub(crate) norm: Tensor,
     pub(crate) rope: Rope,
+    pub(crate) device_rope: DeviceRope,
     pub(crate) device: Device,
     pub(crate) dtype: DType,
 }
@@ -415,11 +627,14 @@ impl DraftBody {
         cfg: BlockDraftConfig,
         precision: Option<BlockDraftPrecision>,
     ) -> Result<Self> {
+        let rope = Rope::standard(cfg.head_dim as i32, cfg.rope_theta);
+        let device_rope = DeviceRope::new(&rope, r.device)?;
         Ok(Self {
             fc: r.proj("fc.weight", quant_spec(precision))?,
             hidden_norm: r.dense("hidden_norm.weight")?,
             norm: r.dense("norm.weight")?,
-            rope: Rope::standard(cfg.head_dim as i32, cfg.rope_theta),
+            rope,
+            device_rope,
             device: r.device.clone(),
             dtype: r.dtype,
             precision,
@@ -436,6 +651,65 @@ impl DraftBody {
         self.rope.cos_sin(n as i32, start, self.dtype, &self.device)
     }
 
+    /// One device-staged ring append pass (`taps` already in `self.dtype`, `n <= cap`), using
+    /// staged `ring.state` (`appended` before write) and `ring.rope_pos` (`next..next+n`).
+    fn append_ring_device_ops(
+        &self,
+        layers: &[&DraftLayer],
+        ring: &StaticRing,
+        taps: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<()> {
+        let x = rms_norm(&self.fc.forward(taps)?, &self.hidden_norm, self.eps())?;
+        for (i, layer) in layers.iter().enumerate() {
+            let (k, v) = layer.key_values(&self.cfg, &x, cos, sin)?;
+            write_ring_rows_at(&ring.keys[i], &k, &ring.state, 2)?;
+            write_ring_rows_at(&ring.values[i], &v, &ring.state, 2)?;
+        }
+        Ok(())
+    }
+
+    /// Eagerly append `taps` `[1, n, tap_width]` into a static ring (`StaticRing`).
+    fn append_ring_eager(
+        &self,
+        layers: &[&DraftLayer],
+        ctx: &mut BlockDraftContext,
+        taps: &Tensor,
+    ) -> Result<()> {
+        let n = taps.dim(1)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let ring = ctx
+            .ring
+            .as_mut()
+            .ok_or_else(|| Error::Msg("append_ring_eager requires StaticRing".into()))?;
+        let skipped = n.saturating_sub(ring.cap);
+        if skipped > 0 {
+            ring.appended += skipped;
+            ctx.next += skipped as i32;
+        }
+        let kept = n - skipped;
+        let taps = rows_from(taps, skipped, 1)?.to_dtype(self.dtype)?;
+        ring.stage_state(ring.appended, &self.device)?;
+        let (cos, sin) = if kept <= MAX_DEVICE_STEP_TOKENS {
+            ring.stage_rope(ctx.next, kept, &self.device)?;
+            let pos = ring.rope_positions(kept)?;
+            self.device_rope.cos_sin(&pos, self.dtype)?
+        } else {
+            self.cos_sin(kept, ctx.next)?
+        };
+        ring.invalidate_snapshot();
+        self.append_ring_device_ops(layers, ring, &taps, &cos, &sin)?;
+        let Some(ring) = ctx.ring.as_mut() else {
+            unreachable!()
+        };
+        ring.appended += kept;
+        ctx.next += kept as i32;
+        Ok(())
+    }
+
     /// Append target rows `taps` `[1, n, tap_width]` — positions `ctx.next..` — to the context
     /// through `layers`' key/value side, then drop rows no later block can see.
     pub(crate) fn append(
@@ -444,6 +718,9 @@ impl DraftBody {
         ctx: &mut BlockDraftContext,
         taps: &Tensor,
     ) -> Result<()> {
+        if ctx.ring.is_some() {
+            return self.append_ring_eager(layers, ctx, taps);
+        }
         let n = taps.dim(1)?;
         if n == 0 {
             return Ok(());
@@ -514,38 +791,27 @@ impl DraftBody {
     }
 }
 
-/// The top-`k` ids of each row of `logits` `[n, V]` (f32, on the device), ascending per row:
-/// `k` device argmaxes, each masking its winner, then one transfer of the `[n, k]` ids. Returns
-/// the ids on the host and as a `[n, k]` `u32` tensor on the device.
+/// Top-`k` token indices (ascending per row) and matching `f32` values on the device via the fused
+/// CUDA warp/block kernel (or CPU reference on CPU devices).
+fn top_k_ascending_device(logits: &Tensor, k: usize) -> Result<(Tensor, Tensor)> {
+    Ok(kernel_top_k_ascending(logits, k)?)
+}
+
+/// Host wrapper over [`top_k_ascending_device`] returning `(Vec<Vec<i32>>, cand_u32_tensor)`.
+#[cfg(test)]
 fn top_k_ascending(logits: &Tensor, k: usize) -> Result<(Vec<Vec<i32>>, Tensor)> {
-    let (n, width) = logits.dims2()?;
-    let k = k.min(width);
-    let device = logits.device();
-    let columns = Tensor::arange(0u32, width as u32, device)?.unsqueeze(0)?;
-    let blocked = Tensor::full(f32::NEG_INFINITY, (n, width), device)?;
-    let mut rest = logits.clone();
-    let mut picks = Vec::with_capacity(k);
-    for _ in 0..k {
-        let best = rest.argmax_keepdim(1)?; // [n, 1] u32
-        let hit = columns.broadcast_eq(&best)?;
-        rest = hit.where_cond(&blocked, &rest)?;
-        picks.push(best);
-    }
-    let ids = Tensor::cat(&picks, 1)?.to_vec2::<u32>()?;
-    let rows: Vec<Vec<i32>> = ids
+    let (cand, _) = top_k_ascending_device(logits, k)?;
+    let rows: Vec<Vec<i32>> = cand
+        .to_vec2::<u32>()?
         .into_iter()
-        .map(|mut row| {
-            row.sort_unstable();
-            row.into_iter().map(|t| t as i32).collect()
-        })
+        .map(|row| row.into_iter().map(|t| t as i32).collect())
         .collect();
-    let flat: Vec<u32> = rows.iter().flatten().map(|&t| t as u32).collect();
-    let on_device = Tensor::from_vec(flat, (n, k), device)?;
-    Ok((rows, on_device))
+    Ok((rows, cand))
 }
 
 /// The ids every scored row's candidates are scored against: the anchor for row 0, row `i - 1`'s
 /// candidates for row `i` — `[n · k]` `u32` on the device.
+#[cfg(test)]
 fn senders(anchor: i32, cand: &Tensor) -> Result<Tensor> {
     let (n, k) = cand.dims2()?;
     let anchor = Tensor::full(anchor as u32, (1, k), cand.device())?;
@@ -555,6 +821,90 @@ fn senders(anchor: i32, cand: &Tensor) -> Result<Tensor> {
         anchor
     };
     Ok(senders.flatten_all()?)
+}
+
+/// Device-only equivalent of `senders` using a pre-staged `[1, 1]` `U32` `anchor_id` tensor.
+fn senders_device(anchor_id: &Tensor, cand: &Tensor) -> Result<Tensor> {
+    let (n, k) = cand.dims2()?;
+    let anchor = anchor_id.reshape((1, 1))?.broadcast_as((1, k))?;
+    let senders = if n > 1 {
+        Tensor::cat(&[&anchor, &cand.narrow(0, 0, n - 1)?], 0)?
+    } else {
+        anchor
+    };
+    Ok(senders.flatten_all()?.contiguous()?)
+}
+
+/// Quantized draft-only shadow `lm_head` built from a dense BF16 target's head (respecting
+/// `tie_word_embeddings`), completely outside the target decoder's quantization guards and census
+/// (`is_quantized()`, `apply_qwen_lora_adapter()`, `weight_census()`) so target verification remains
+/// unmodified BF16 and lossless (SW-7353 AC2).
+pub struct DraftShadowHead {
+    proj: Projection,
+    rows: HeadRows,
+}
+
+impl DraftShadowHead {
+    /// Quantize a dense `[vocab, hidden]` weight (and optional bias) row-wise in chunks of
+    /// [`core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS`] rows onto `device` at `precision`.
+    pub fn from_dense_weight(
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        precision: BlockDraftPrecision,
+        device: &Device,
+    ) -> Result<Self> {
+        let (vocab, hidden) = weight.dims2()?;
+        let spec = quant_spec(Some(precision)).expect("block draft precision");
+        let ggml_dtype = spec.dtype_for_in_dim(hidden);
+        let chunk_rows = core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS.max(1);
+        let mut all_bytes = Vec::new();
+        for start in (0..vocab).step_by(chunk_rows) {
+            let take = (vocab - start).min(chunk_rows);
+            let slice = weight
+                .narrow(0, start, take)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?;
+            let qt = QTensor::quantize(&slice, ggml_dtype)?;
+            all_bytes.extend_from_slice(&qt.data()?);
+        }
+        let mut words = vec![0u64; all_bytes.len().div_ceil(8)];
+        // SAFETY: `words` owns `words.len() * 8 >= all_bytes.len()` initialized bytes and `u8` has
+        // alignment 1; `aligned` does not outlive `words`.
+        let aligned = unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), all_bytes.len())
+        };
+        aligned.copy_from_slice(&all_bytes);
+        let qtensor = candle_core::quantized::ggml_file::qtensor_from_ggml(
+            ggml_dtype,
+            aligned,
+            vec![vocab, hidden],
+            device,
+        )?;
+        let bias = bias.map(|b| b.to_device(device)).transpose()?;
+        let proj = Projection::load_qtensor(qtensor, bias)?;
+        let rows = HeadRows::new(&proj)?;
+        Ok(Self { proj, rows })
+    }
+
+    /// Quantized projection underlying this shadow head.
+    pub fn projection(&self) -> &Projection {
+        &self.proj
+    }
+
+    /// Row accessor for DSpine candidate refinement over the shadow head.
+    pub fn head_rows(&self) -> &HeadRows {
+        &self.rows
+    }
+}
+
+impl TargetHead for DraftShadowHead {
+    fn logits(&self, rows: &Tensor) -> Result<Tensor> {
+        self.proj.forward(rows)
+    }
+
+    fn scores(&self, rows: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        self.rows.scores(&self.proj, rows, ids)
+    }
 }
 
 /// A proposal's per-row candidates (ascending) and its `[rows, K, K]` row-major score table.
@@ -834,23 +1184,21 @@ impl DSpineDraft {
         Ok((normed, out, (f, rms.squeeze(D::Minus1)?, q)))
     }
 
-    /// The exact-sender refinement table (the reference's `sampled_table`): each draft row's
-    /// top-`K` candidates under the target's LM head `head`, and their scores for every candidate
-    /// sender of the row before — the refined rows scored by the same head.
-    fn table(
+    /// Device-only refinement table (`cand [n, K] U32`, `table [n, K, K] F32`).
+    fn table_device(
         &self,
         block: &DSpineBlock,
-        anchor: i32,
+        anchor_ids: &Tensor,
         head: &dyn TargetHead,
-    ) -> Result<BlockProposal> {
+    ) -> Result<(Tensor, Tensor)> {
         let (b, body) = (&self.bridge, &self.body);
         let n = block.rows.dim(0)?;
-        let logits = f32(&head.logits(&block.rows)?)?;
-        let (candidates, cand) = top_k_ascending(&logits, body.cfg.head_topk)?;
+        let logits = head.logits(&block.rows)?;
+        let (cand, _) = top_k_ascending_device(&logits, body.cfg.head_topk)?;
         let k = cand.dim(1)?;
         let sqrt_c = (self.code_size as f64).sqrt();
-        let e = (f32(&b.codebook.index_select(&senders(anchor, &cand)?, 0)?)? * sqrt_c)?
-            .reshape((n, k, ()))?;
+        let s_ids = senders_device(anchor_ids, &cand)?;
+        let e = (f32(&b.codebook.index_select(&s_ids, 0)?)? * sqrt_c)?.reshape((n, k, ()))?;
         let gate = sigmoid(
             &mm(&e, &b.predecessor_gate_f32)?
                 .broadcast_add(&block.query.unsqueeze(1)?)?
@@ -865,12 +1213,27 @@ impl DSpineDraft {
             .broadcast_div(&norm)?
             .broadcast_mul(&f32(&body.norm)?)?
             .to_dtype(body.dtype)?;
-        // Row `i`'s `K` refined rows read only its `K` candidates' head rows: `[n, K, K]`.
-        let table = head
-            .scores(&normalized, &cand)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        Ok((candidates, table))
+        let table = head.scores(&normalized, &cand)?;
+        Ok((cand, table))
+    }
+
+    /// The exact-sender refinement table (the reference's `sampled_table`): each draft row's
+    /// top-`K` candidates under the target's LM head `head`, and their scores for every candidate
+    /// sender of the row before — the refined rows scored by the same head.
+    fn table(
+        &self,
+        block: &DSpineBlock,
+        anchor: i32,
+        head: &dyn TargetHead,
+    ) -> Result<BlockProposal> {
+        let anchor_t = Tensor::new(&[anchor as u32], &self.body.device)?;
+        let (cand, table) = self.table_device(block, &anchor_t, head)?;
+        let candidates: Vec<Vec<i32>> = cand
+            .to_vec2::<u32>()?
+            .into_iter()
+            .map(|row| row.into_iter().map(|t| t as i32).collect())
+            .collect();
+        Ok((candidates, table.flatten_all()?.to_vec1::<f32>()?))
     }
 }
 
@@ -883,11 +1246,15 @@ struct DynamicConv {
 
 /// The reference's `_grouped_dynamic_convolve`: `hidden` `[1, T, H]` viewed as `G` groups of
 /// `group_size` channels; output row `t` sums, over taps `o`, `(base[o] + dynamic[t, o, g]) ·
-/// hidden[t - o]` (zero before the block).
+/// hidden[t - o]` (zero before the block). Fuses the common 2-tap `F32`/`BF16` path without
+/// per-tap zero-pad `cat` allocations (SW-7353 AC1).
 fn convolve(hidden: &Tensor, dynamic: &Tensor, base: &Tensor, group_size: usize) -> Result<Tensor> {
+    let taps = base.dim(0)?;
+    if taps == 2 && matches!(hidden.dtype(), DType::F32 | DType::BF16) {
+        return Ok(convolve2(hidden, base, dynamic, group_size, 0)?);
+    }
     let (_, t, h) = hidden.dims3()?;
     let groups = h / group_size;
-    let taps = base.dim(0)?;
     let blocks = hidden.reshape((1, t, groups, group_size))?;
     let mut out = blocks.zeros_like()?;
     for offset in 0..taps {
@@ -928,6 +1295,11 @@ impl DynamicConv {
             self.kernel_projection
                 .forward(hidden)?
                 .reshape((1, t, 2, taps, h / group_size))?;
+        if taps == 2 && matches!(hidden.dtype(), DType::F32 | DType::BF16) {
+            let base = self.base_kernel.get(0)?;
+            let out = convolve2(hidden, &base, &dynamic, group_size, 0)?;
+            return Ok((out, dynamic));
+        }
         let first = dynamic.narrow(2, 0, 1)?.squeeze(2)?;
         let second = dynamic.narrow(2, 1, 1)?.squeeze(2)?;
         let base = self.base_kernel.get(0)?;
@@ -936,7 +1308,14 @@ impl DynamicConv {
 
     /// `finish`: the second-stage convolution of the sublayer's output with `prepare`'s taps.
     fn finish(&self, hidden: &Tensor, second: &Tensor, group_size: usize) -> Result<Tensor> {
-        convolve(hidden, second, &self.base_kernel.get(1)?, group_size)
+        let base = self.base_kernel.get(1)?;
+        if second.rank() == 5
+            && base.dim(0)? == 2
+            && matches!(hidden.dtype(), DType::F32 | DType::BF16)
+        {
+            return Ok(convolve2(hidden, &base, second, group_size, 1)?);
+        }
+        convolve(hidden, second, &base, group_size)
     }
 }
 
@@ -1031,11 +1410,58 @@ impl DFlash2Draft {
         })
     }
 
-    /// One parallel block forward over `embeds` `[1, T, hidden]` at positions `ctx.next..`: the
-    /// final-normalized draft rows (block rows `1..`) `[T - 1, hidden]`.
-    fn block(&self, ctx: &BlockDraftContext, embeds: &Tensor) -> Result<Tensor> {
+    /// One parallel block forward over `embeds` `[1, T, hidden]` (already in `self.body.dtype` on
+    /// ring/device execution), using `DeviceRope` + static-ring `dflash_block_attention` when `ring`
+    /// is present and `t <= MAX_DEVICE_STEP_TOKENS`, returning normalized draft rows `[T - 1, hidden]`.
+    fn block_ring_core(
+        &self,
+        ring: &StaticRing,
+        embeds: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        let body = &self.body;
+        let (taps, groups, eps) = (self.taps, self.group_size, body.eps());
+        let mut x = embeds.clone();
+        if self.embedding_scale != 1.0 {
+            x = (x * f64::from(self.embedding_scale))?;
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
+            let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
+            let attn = layer.body.attend_dflash_ring(
+                &body.cfg,
+                &h,
+                &ring.keys[i],
+                &ring.values[i],
+                &ring.state,
+                (cos, sin),
+                self.causal,
+            )?;
+            x = (&x + layer.attention_conv.finish(&attn, &second, groups)?)?;
+            let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
+            let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
+            let mlp = layer.body.mlp(&h)?;
+            x = (&x + layer.mlp_conv.finish(&mlp, &second, groups)?)?;
+        }
+        Ok(rms_norm(&rows_from(&x, 1, 1)?, &body.norm, eps)?.squeeze(0)?)
+    }
+
+    fn block_eager(&self, ctx: &BlockDraftContext, embeds: &Tensor) -> Result<Tensor> {
         let body = &self.body;
         let t = embeds.dim(1)?;
+        if let Some(ring) = &ctx.ring {
+            ring.stage_state(ring.appended, &body.device)?;
+            let (cos, sin) = if t <= MAX_DEVICE_STEP_TOKENS {
+                ring.stage_rope(ctx.next, t, &body.device)?;
+                let pos = ring.rope_positions(t)?;
+                body.device_rope.cos_sin(&pos, body.dtype)?
+            } else {
+                body.cos_sin(t, ctx.next)?
+            };
+            let embeds = embeds.to_dtype(body.dtype)?;
+            return self.block_ring_core(ring, &embeds, &cos, &sin);
+        }
         let (cos, sin) = body.cos_sin(t, ctx.next)?;
         let additive = body.mask(ctx, t, self.causal)?;
         let mask = additive.as_ref().map_or(AttnMask::None, AttnMask::Additive);
@@ -1059,27 +1485,59 @@ impl DFlash2Draft {
         Ok(rms_norm(&rows_from(&x, 1, 1)?, &body.norm, eps)?.squeeze(0)?)
     }
 
-    /// The candidate-path selector's table for the draft `rows` `[n, hidden]`.
-    fn table(&self, rows: &Tensor, anchor: i32, head: &dyn TargetHead) -> Result<BlockProposal> {
+    /// One parallel block forward over `embeds` `[1, T, hidden]` at positions `ctx.next..`: the
+    /// final-normalized draft rows (block rows `1..`) `[T - 1, hidden]`. Captures fixed-`T`
+    /// steps in a CUDA graph when `ctx` carries a `StaticRing` on CUDA and CUDA graphs are on.
+    fn block(&self, ctx: &BlockDraftContext, embeds: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if ctx.ring.is_some() {
+            return dflash_graphs::block_step(self, ctx, embeds);
+        }
+        self.block_eager(ctx, embeds)
+    }
+
+    /// Device-only candidate-path selector table: returns `(cand [n, K] U32, table [n, K, K] F32)`.
+    fn table_device(
+        &self,
+        rows: &Tensor,
+        anchor_ids: &Tensor,
+        head: &dyn TargetHead,
+    ) -> Result<(Tensor, Tensor)> {
         let n = rows.dim(0)?;
-        let mut logits = f32(&head.logits(rows)?)?;
-        if self.output_multiplier != 1.0 {
-            logits = (logits * f64::from(self.output_multiplier))?;
-        }
-        if let Some(cap) = self.softcap {
-            logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
-        }
-        let (candidates, cand) = top_k_ascending(&logits, self.body.cfg.head_topk)?;
+        let raw_logits = head.logits(rows)?;
+        let (cand, unary) = if self.output_multiplier != 1.0 || self.softcap.is_some() {
+            let mut logits = f32(&raw_logits)?;
+            if self.output_multiplier != 1.0 {
+                logits = (logits * f64::from(self.output_multiplier))?;
+            }
+            if let Some(cap) = self.softcap {
+                logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
+            }
+            top_k_ascending_device(&logits, self.body.cfg.head_topk)?
+        } else {
+            top_k_ascending_device(&raw_logits, self.body.cfg.head_topk)?
+        };
         let k = cand.dim(1)?;
-        let unary = logits.gather(&cand, 1)?; // [n, k]
         let gather = |book: &Tensor, ids: &Tensor| -> Result<Tensor> {
             Ok(f32(&book.index_select(&ids.flatten_all()?, 0)?)?.reshape((n, k, ()))?)
         };
         let hidden = f32(&self.selector.forward(rows)?)?.unsqueeze(1)?;
-        let weighted =
-            gather(&self.predecessor, &senders(anchor, &cand)?)?.broadcast_mul(&hidden)?;
+        let s_ids = senders_device(anchor_ids, &cand)?;
+        let weighted = gather(&self.predecessor, &s_ids)?.broadcast_mul(&hidden)?;
         let edges = weighted.matmul(&gather(&self.successor, &cand)?.transpose(1, 2)?)?;
         let table = edges.broadcast_add(&unary.unsqueeze(1)?)?;
+        Ok((cand, table))
+    }
+
+    /// The candidate-path selector's table for the draft `rows` `[n, hidden]`.
+    fn table(&self, rows: &Tensor, anchor: i32, head: &dyn TargetHead) -> Result<BlockProposal> {
+        let anchor_t = Tensor::new(&[anchor as u32], &self.body.device)?;
+        let (cand, table) = self.table_device(rows, &anchor_t, head)?;
+        let candidates: Vec<Vec<i32>> = cand
+            .to_vec2::<u32>()?
+            .into_iter()
+            .map(|row| row.into_iter().map(|t| t as i32).collect())
+            .collect();
         Ok((candidates, table.flatten_all()?.to_vec1::<f32>()?))
     }
 }
@@ -1171,15 +1629,36 @@ impl BlockDraft {
         )
     }
 
-    /// An empty context at absolute position `start`.
+    /// An empty context at absolute position `start`. DFlash2 on CUDA uses a preallocated static
+    /// circular ring (`StaticRing`) so attention masks and context concatenation are eliminated and
+    /// `append_context` + fixed-size `block` forwards capture cleanly in CUDA graphs (SW-7353).
     pub fn new_context(&self, start: i32) -> BlockDraftContext {
+        if let Self::DFlash2(d) = self {
+            if d.body.device.is_cuda()
+                && d.body.cfg.context_rows().is_some()
+                && block_draft_kernels_available(&d.body.device).is_ok()
+            {
+                if let Ok(ctx) =
+                    BlockDraftContext::new_ring(&d.body.cfg, &d.body.device, d.body.dtype, start)
+                {
+                    return ctx;
+                }
+            }
+        }
         BlockDraftContext::new(start)
     }
 
     /// Append target rows `taps` `[1, n, tap_width]` — positions `ctx.next..` — to the context,
     /// then drop rows no later block can see.
     pub fn append_context(&self, ctx: &mut BlockDraftContext, taps: &Tensor) -> Result<()> {
-        self.body().append(&self.layers(), ctx, taps)
+        let layers = self.layers();
+        #[cfg(feature = "cuda")]
+        if let Self::DFlash2(d) = self {
+            if ctx.ring.is_some() {
+                return dflash_graphs::append_step(d, &layers, ctx, taps);
+            }
+        }
+        self.body().append(&layers, ctx, taps)
     }
 
     /// One proposal for the block `embeds` `[1, T, hidden]` (the target's embedding of
@@ -1208,6 +1687,626 @@ impl BlockDraft {
             ))),
             Self::DSpine(d) => d.table(&d.block(ctx, embeds, anchor)?, anchor, head),
             Self::DFlash2(d) => d.table(&d.block(ctx, embeds)?.narrow(0, 0, n)?, anchor, head),
+        }
+    }
+
+    /// Device-only greedy linear walk (`[1, n] U32`) with zero host sync bubble: runs `block`,
+    /// `top_k_ascending`, `table_device`, and `greedy_chain` end-to-end on the device (SW-7353 AC1).
+    pub fn propose_device(
+        &self,
+        ctx: &BlockDraftContext,
+        embeds: &Tensor,
+        n: usize,
+        anchor_ids: &Tensor,
+        anchor: i32,
+        head: &dyn TargetHead,
+    ) -> Result<Tensor> {
+        let t = embeds.dim(1)?;
+        if n == 0 || n >= t {
+            return Err(Error::Msg(format!(
+                "block draft: {n} rows scored of a {t}-row block"
+            )));
+        }
+        let (cand, table) = match self {
+            Self::DSpine(_) if n != t - 1 => {
+                return Err(Error::Msg(format!(
+                    "block draft: a causal draft scores its whole block ({} rows), not {n}",
+                    t - 1
+                )));
+            }
+            Self::DSpine(d) => d.table_device(&d.block(ctx, embeds, anchor)?, anchor_ids, head)?,
+            Self::DFlash2(d) => {
+                d.table_device(&d.block(ctx, embeds)?.narrow(0, 0, n)?, anchor_ids, head)?
+            }
+        };
+        Ok(greedy_chain(&cand, &table)?)
+    }
+
+    /// Context-scoped DFlash2 CUDA graph telemetry (`(captured, replayed, refusal)`).
+    #[cfg(test)]
+    pub fn draft_graph_stats(&self, ctx: &BlockDraftContext) -> (u64, u64, Option<&'static str>) {
+        let _ = self;
+        #[cfg(feature = "cuda")]
+        {
+            return ctx.graphs.borrow().stats();
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = ctx;
+            (0, 0, None)
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod dflash_graphs {
+    use std::collections::HashMap;
+
+    use candle_core::{Device, Tensor};
+
+    use super::{BlockDraftContext, DFlash2Draft, DraftLayer, Result, StaticRing};
+    use crate::decode::graph::{
+        cuda::{bit_identical, capture, Abandoned, Graph},
+        stream_capture_refusal, REASON_LAUNCH_FAILED, REASON_REPLAY_MISMATCH,
+        REASON_SELF_CHECK_FAILED, REASON_STAGING_FAILED,
+    };
+    use crate::primitives::device_positions::MAX_DEVICE_STEP_TOKENS;
+
+    enum AppendEntry {
+        Warmed,
+        Graph {
+            graph: Graph,
+            taps_stage: Tensor,
+            replays: u64,
+        },
+    }
+
+    enum BlockEntry {
+        Warmed,
+        Graph {
+            graph: Graph,
+            embeds_stage: Tensor,
+            out_stage: Tensor,
+            replays: u64,
+        },
+    }
+
+    #[derive(Default)]
+    pub(super) struct DFlash2GraphState {
+        append_shapes: HashMap<usize, AppendEntry>,
+        block_shapes: HashMap<usize, BlockEntry>,
+        refused: Option<&'static str>,
+        captured: u64,
+        replayed: u64,
+    }
+
+    impl DFlash2GraphState {
+        fn clear_with(&mut self, reason: &'static str) {
+            self.append_shapes.clear();
+            self.block_shapes.clear();
+            self.refused = Some(reason);
+        }
+
+        pub(super) fn stats(&self) -> (u64, u64, Option<&'static str>) {
+            (self.captured, self.replayed, self.refused)
+        }
+    }
+
+    fn read_ring_rows(ring: &StaticRing, start: usize, n: usize) -> Result<Vec<Tensor>> {
+        let slot = start % ring.cap;
+        let collect = |bufs: &[Tensor]| -> Result<Vec<Tensor>> {
+            let mut out = Vec::with_capacity(bufs.len());
+            for t in bufs {
+                let rows = if slot + n <= ring.cap {
+                    t.narrow(2, slot, n)?.contiguous()?
+                } else {
+                    let first = ring.cap - slot;
+                    let a = t.narrow(2, slot, first)?;
+                    let b = t.narrow(2, 0, n - first)?;
+                    Tensor::cat(&[&a, &b], 2)?.contiguous()?
+                };
+                out.push(rows);
+            }
+            Ok(out)
+        };
+        let mut res = collect(&ring.keys)?;
+        res.extend(collect(&ring.values)?);
+        Ok(res)
+    }
+
+    fn restore_ring_rows(ring: &StaticRing, start: usize, saved: &[Tensor]) -> Result<()> {
+        let layers = ring.keys.len();
+        ring.stage_state(start, ring.state.device())?;
+        for (i, k_dst) in ring.keys.iter().enumerate() {
+            super::write_ring_rows_at(k_dst, &saved[i], &ring.state, 2)?;
+            super::write_ring_rows_at(&ring.values[i], &saved[layers + i], &ring.state, 2)?;
+        }
+        Ok(())
+    }
+
+    fn clear_ring_rows(ring: &StaticRing, start: usize, template: &[Tensor]) -> Result<()> {
+        let zeros: Vec<Tensor> = template
+            .iter()
+            .map(Tensor::zeros_like)
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        restore_ring_rows(ring, start, &zeros)
+    }
+
+    fn slices_bit_identical(a: &[Tensor], b: &[Tensor]) -> Result<bool> {
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        for (x, y) in a.iter().zip(b) {
+            if !bit_identical(x, y)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn drain_cuda_err(dev: &candle_core::CudaDevice) {
+        let _ = dev.cuda_stream().context().check_err();
+    }
+
+    pub(super) fn append_step(
+        dflash: &DFlash2Draft,
+        layers: &[&DraftLayer],
+        ctx: &mut BlockDraftContext,
+        taps: &Tensor,
+    ) -> Result<()> {
+        let body = &dflash.body;
+        let n = taps.dim(1)?;
+        let cap = ctx.ring.as_ref().map_or(0, |r| r.cap);
+        if n == 0
+            || n > MAX_DEVICE_STEP_TOKENS
+            || n >= cap
+            || stream_capture_refusal(&body.device).is_some()
+            || ctx.graphs.borrow().refused.is_some()
+        {
+            return body.append(layers, ctx, taps);
+        }
+        let Device::Cuda(dev) = &body.device else {
+            return body.append(layers, ctx, taps);
+        };
+        let dev = dev.clone();
+        let mode = {
+            let state = ctx.graphs.borrow();
+            match state.append_shapes.get(&n) {
+                None => 0u8,
+                Some(AppendEntry::Warmed) => 1u8,
+                Some(AppendEntry::Graph { replays: 0, .. }) => 2u8,
+                Some(AppendEntry::Graph { .. }) => 3u8,
+            }
+        };
+        match mode {
+            0 => {
+                if let Some(ring) = ctx.ring.as_ref() {
+                    ring.stage_state(ring.appended, &body.device)?;
+                    ring.stage_rope(ctx.next, n, &body.device)?;
+                }
+                let _htod = dev.enable_cuda_graph_htod_cache();
+                body.append(layers, ctx, taps)?;
+                ctx.graphs
+                    .borrow_mut()
+                    .append_shapes
+                    .insert(n, AppendEntry::Warmed);
+                Ok(())
+            }
+            1 => {
+                let pre_next = ctx.next;
+                let pre_appended = ctx.ring.as_ref().expect("ring").appended;
+                if let Some(ring) = ctx.ring.as_ref() {
+                    ring.stage_state(pre_appended, &body.device)?;
+                    ring.stage_rope(pre_next, n, &body.device)?;
+                }
+                let _htod = dev.enable_cuda_graph_htod_cache();
+                body.append(layers, ctx, taps)?;
+                let eager_rows = {
+                    let ring = ctx.ring.as_ref().expect("ring");
+                    read_ring_rows(ring, pre_appended, n)?
+                };
+                ctx.next = pre_next;
+                if let Some(ring) = ctx.ring.as_mut() {
+                    ring.appended = pre_appended;
+                    ring.invalidate_snapshot();
+                    ring.stage_state(pre_appended, &body.device)?;
+                    ring.stage_rope(pre_next, n, &body.device)?;
+                }
+                let taps_stage =
+                    Tensor::zeros((1, n, body.cfg.tap_width()), body.dtype, &body.device)?;
+                let taps_cast = taps.to_dtype(body.dtype)?.contiguous()?;
+                taps_stage.slice_set(&taps_cast, 0, 0)?;
+                let recorded = {
+                    let ring = ctx.ring.as_ref().expect("ring");
+                    capture(&dev, || {
+                        let pos = ring.rope_positions(n)?;
+                        let (cos, sin) = body.device_rope.cos_sin(&pos, body.dtype)?;
+                        body.append_ring_device_ops(layers, ring, &taps_stage, &cos, &sin)
+                    })
+                };
+                drop(_htod);
+                let graph = match recorded {
+                    Ok((rec, ())) => {
+                        let census = rec.census();
+                        if let Some(reason) = census.refusal() {
+                            drop(rec);
+                            drain_cuda_err(&dev);
+                            ctx.graphs.borrow_mut().clear_with(reason);
+                            return body.append(layers, ctx, taps);
+                        }
+                        match rec.instantiate() {
+                            Ok(g) => g,
+                            Err(Abandoned(reason)) => {
+                                drain_cuda_err(&dev);
+                                ctx.graphs.borrow_mut().clear_with(reason);
+                                return body.append(layers, ctx, taps);
+                            }
+                        }
+                    }
+                    Err(Abandoned(reason)) => {
+                        drain_cuda_err(&dev);
+                        ctx.graphs.borrow_mut().clear_with(reason);
+                        return body.append(layers, ctx, taps);
+                    }
+                };
+                clear_ring_rows(ctx.ring.as_ref().expect("ring"), pre_appended, &eager_rows)?;
+                if graph.launch().is_err() {
+                    drop(graph);
+                    restore_ring_rows(ctx.ring.as_ref().expect("ring"), pre_appended, &eager_rows)?;
+                    let ring = ctx.ring.as_mut().expect("ring");
+                    ring.appended = pre_appended + n;
+                    ctx.next = pre_next + n as i32;
+                    ring.invalidate_snapshot();
+                    ctx.graphs.borrow_mut().clear_with(REASON_LAUNCH_FAILED);
+                    return Ok(());
+                }
+                let replayed_rows = {
+                    let ring = ctx.ring.as_ref().expect("ring");
+                    read_ring_rows(ring, pre_appended, n)?
+                };
+                match slices_bit_identical(&replayed_rows, &eager_rows) {
+                    Ok(true) => {
+                        let ring = ctx.ring.as_mut().expect("ring");
+                        ring.appended = pre_appended + n;
+                        ctx.next = pre_next + n as i32;
+                        ring.invalidate_snapshot();
+                        let mut gstate = ctx.graphs.borrow_mut();
+                        gstate.captured += 1;
+                        gstate.append_shapes.insert(
+                            n,
+                            AppendEntry::Graph {
+                                graph,
+                                taps_stage,
+                                replays: 0,
+                            },
+                        );
+                        Ok(())
+                    }
+                    Ok(false) => {
+                        drop(graph);
+                        restore_ring_rows(
+                            ctx.ring.as_ref().expect("ring"),
+                            pre_appended,
+                            &eager_rows,
+                        )?;
+                        let ring = ctx.ring.as_mut().expect("ring");
+                        ring.appended = pre_appended + n;
+                        ctx.next = pre_next + n as i32;
+                        ring.invalidate_snapshot();
+                        ctx.graphs.borrow_mut().clear_with(REASON_REPLAY_MISMATCH);
+                        Ok(())
+                    }
+                    Err(_) => {
+                        drop(graph);
+                        restore_ring_rows(
+                            ctx.ring.as_ref().expect("ring"),
+                            pre_appended,
+                            &eager_rows,
+                        )?;
+                        let ring = ctx.ring.as_mut().expect("ring");
+                        ring.appended = pre_appended + n;
+                        ctx.next = pre_next + n as i32;
+                        ring.invalidate_snapshot();
+                        ctx.graphs.borrow_mut().clear_with(REASON_SELF_CHECK_FAILED);
+                        Ok(())
+                    }
+                }
+            }
+            2 => {
+                let pre_next = ctx.next;
+                let pre_appended = ctx.ring.as_ref().expect("ring").appended;
+                body.append(layers, ctx, taps)?;
+                let eager_rows = {
+                    let ring = ctx.ring.as_ref().expect("ring");
+                    read_ring_rows(ring, pre_appended, n)?
+                };
+                ctx.next = pre_next;
+                if let Some(ring) = ctx.ring.as_mut() {
+                    ring.appended = pre_appended;
+                    ring.invalidate_snapshot();
+                    ring.stage_state(pre_appended, &body.device)?;
+                    ring.stage_rope(pre_next, n, &body.device)?;
+                    clear_ring_rows(ring, pre_appended, &eager_rows)?;
+                }
+                let ok = {
+                    let mut gstate = ctx.graphs.borrow_mut();
+                    let Some(AppendEntry::Graph {
+                        graph,
+                        taps_stage,
+                        replays,
+                    }) = gstate.append_shapes.get_mut(&n)
+                    else {
+                        return Ok(());
+                    };
+                    let staged = taps
+                        .to_dtype(body.dtype)
+                        .and_then(|c| taps_stage.slice_set(&c.contiguous()?, 0, 0));
+                    if staged.is_err() {
+                        Err(REASON_STAGING_FAILED)
+                    } else if graph.launch().is_err() {
+                        Err(REASON_LAUNCH_FAILED)
+                    } else {
+                        *replays = 1;
+                        gstate.replayed += 1;
+                        Ok(())
+                    }
+                };
+                if let Err(reason) = ok {
+                    restore_ring_rows(ctx.ring.as_ref().expect("ring"), pre_appended, &eager_rows)?;
+                    let ring = ctx.ring.as_mut().expect("ring");
+                    ring.appended = pre_appended + n;
+                    ctx.next = pre_next + n as i32;
+                    ring.invalidate_snapshot();
+                    ctx.graphs.borrow_mut().clear_with(reason);
+                    return Ok(());
+                }
+                let got = {
+                    let ring = ctx.ring.as_ref().expect("ring");
+                    read_ring_rows(ring, pre_appended, n)?
+                };
+                if !slices_bit_identical(&got, &eager_rows).unwrap_or(false) {
+                    restore_ring_rows(ctx.ring.as_ref().expect("ring"), pre_appended, &eager_rows)?;
+                    ctx.graphs.borrow_mut().clear_with(REASON_REPLAY_MISMATCH);
+                }
+                let ring = ctx.ring.as_mut().expect("ring");
+                ring.appended = pre_appended + n;
+                ctx.next = pre_next + n as i32;
+                ring.invalidate_snapshot();
+                Ok(())
+            }
+            _ => {
+                let pre_next = ctx.next;
+                let pre_appended = ctx.ring.as_ref().expect("ring").appended;
+                let ring = ctx.ring.as_mut().expect("ring");
+                ring.stage_state(pre_appended, &body.device)?;
+                ring.stage_rope(pre_next, n, &body.device)?;
+                let launch_res = {
+                    let mut gstate = ctx.graphs.borrow_mut();
+                    let Some(AppendEntry::Graph {
+                        graph,
+                        taps_stage,
+                        replays,
+                    }) = gstate.append_shapes.get_mut(&n)
+                    else {
+                        return body.append(layers, ctx, taps);
+                    };
+                    let taps_cast = taps.to_dtype(body.dtype)?.contiguous()?;
+                    taps_stage.slice_set(&taps_cast, 0, 0)?;
+                    let res = graph.launch();
+                    if res.is_ok() {
+                        *replays = replays.wrapping_add(1);
+                        gstate.replayed += 1;
+                    }
+                    res
+                };
+                if launch_res.is_err() {
+                    ctx.graphs.borrow_mut().clear_with(REASON_LAUNCH_FAILED);
+                    return body.append(layers, ctx, taps);
+                }
+                let ring = ctx.ring.as_mut().expect("ring");
+                ring.appended = pre_appended + n;
+                ctx.next = pre_next + n as i32;
+                ring.invalidate_snapshot();
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn block_step(
+        dflash: &DFlash2Draft,
+        ctx: &BlockDraftContext,
+        embeds: &Tensor,
+    ) -> Result<Tensor> {
+        let body = &dflash.body;
+        let t = embeds.dim(1)?;
+        if t < 2
+            || t > MAX_DEVICE_STEP_TOKENS
+            || ctx.ring.is_none()
+            || stream_capture_refusal(&body.device).is_some()
+            || ctx.graphs.borrow().refused.is_some()
+        {
+            return dflash.block_eager(ctx, embeds);
+        }
+        let Device::Cuda(dev) = &body.device else {
+            return dflash.block_eager(ctx, embeds);
+        };
+        let dev = dev.clone();
+        let mode = {
+            let state = ctx.graphs.borrow();
+            match state.block_shapes.get(&t) {
+                None => 0u8,
+                Some(BlockEntry::Warmed) => 1u8,
+                Some(BlockEntry::Graph { replays: 0, .. }) => 2u8,
+                Some(BlockEntry::Graph { .. }) => 3u8,
+            }
+        };
+        match mode {
+            0 => {
+                if let Some(ring) = ctx.ring.as_ref() {
+                    ring.stage_state(ring.appended, &body.device)?;
+                    ring.stage_rope(ctx.next, t, &body.device)?;
+                }
+                let _htod = dev.enable_cuda_graph_htod_cache();
+                let out = dflash.block_eager(ctx, embeds)?;
+                ctx.graphs
+                    .borrow_mut()
+                    .block_shapes
+                    .insert(t, BlockEntry::Warmed);
+                Ok(out)
+            }
+            1 => {
+                let ring = ctx.ring.as_ref().expect("ring");
+                ring.stage_state(ring.appended, &body.device)?;
+                ring.stage_rope(ctx.next, t, &body.device)?;
+                let _htod = dev.enable_cuda_graph_htod_cache();
+                let eager_out = dflash.block_eager(ctx, embeds)?;
+                let embeds_stage =
+                    Tensor::zeros((1, t, body.cfg.hidden_size), body.dtype, &body.device)?;
+                let out_stage =
+                    Tensor::zeros((t - 1, body.cfg.hidden_size), body.dtype, &body.device)?;
+                embeds_stage.slice_set(&embeds.to_dtype(body.dtype)?.contiguous()?, 0, 0)?;
+                let recorded = capture(&dev, || {
+                    let pos = ring.rope_positions(t)?;
+                    let (cos, sin) = body.device_rope.cos_sin(&pos, body.dtype)?;
+                    let out = dflash.block_ring_core(ring, &embeds_stage, &cos, &sin)?;
+                    out_stage.slice_set(&out.contiguous()?, 0, 0)?;
+                    Ok(())
+                });
+                drop(_htod);
+                let graph = match recorded {
+                    Ok((rec, ())) => {
+                        let census = rec.census();
+                        if let Some(reason) = census.refusal() {
+                            drop(rec);
+                            drain_cuda_err(&dev);
+                            ctx.graphs.borrow_mut().clear_with(reason);
+                            return Ok(eager_out);
+                        }
+                        match rec.instantiate() {
+                            Ok(g) => g,
+                            Err(Abandoned(reason)) => {
+                                drain_cuda_err(&dev);
+                                ctx.graphs.borrow_mut().clear_with(reason);
+                                return Ok(eager_out);
+                            }
+                        }
+                    }
+                    Err(Abandoned(reason)) => {
+                        drain_cuda_err(&dev);
+                        ctx.graphs.borrow_mut().clear_with(reason);
+                        return Ok(eager_out);
+                    }
+                };
+                if graph.launch().is_err() {
+                    drop(graph);
+                    ctx.graphs.borrow_mut().clear_with(REASON_LAUNCH_FAILED);
+                    return Ok(eager_out);
+                }
+                match bit_identical(&out_stage, &eager_out) {
+                    Ok(true) => {
+                        let mut gstate = ctx.graphs.borrow_mut();
+                        gstate.captured += 1;
+                        gstate.block_shapes.insert(
+                            t,
+                            BlockEntry::Graph {
+                                graph,
+                                embeds_stage,
+                                out_stage,
+                                replays: 0,
+                            },
+                        );
+                        Ok(eager_out)
+                    }
+                    Ok(false) => {
+                        drop(graph);
+                        ctx.graphs.borrow_mut().clear_with(REASON_REPLAY_MISMATCH);
+                        Ok(eager_out)
+                    }
+                    Err(_) => {
+                        drop(graph);
+                        ctx.graphs.borrow_mut().clear_with(REASON_SELF_CHECK_FAILED);
+                        Ok(eager_out)
+                    }
+                }
+            }
+            2 => {
+                let eager_out = dflash.block_eager(ctx, embeds)?;
+                let ring = ctx.ring.as_ref().expect("ring");
+                ring.stage_state(ring.appended, &body.device)?;
+                ring.stage_rope(ctx.next, t, &body.device)?;
+                let ok = {
+                    let mut gstate = ctx.graphs.borrow_mut();
+                    let Some(BlockEntry::Graph {
+                        graph,
+                        embeds_stage,
+                        out_stage,
+                        replays,
+                    }) = gstate.block_shapes.get_mut(&t)
+                    else {
+                        return Ok(eager_out);
+                    };
+                    let staged = embeds
+                        .to_dtype(body.dtype)
+                        .and_then(|c| embeds_stage.slice_set(&c.contiguous()?, 0, 0));
+                    if staged.is_err() {
+                        Err(REASON_STAGING_FAILED)
+                    } else if graph.launch().is_err() {
+                        Err(REASON_LAUNCH_FAILED)
+                    } else if !bit_identical(out_stage, &eager_out).unwrap_or(false) {
+                        Err(REASON_REPLAY_MISMATCH)
+                    } else {
+                        *replays = 1;
+                        gstate.replayed += 1;
+                        Ok(())
+                    }
+                };
+                if let Err(reason) = ok {
+                    ctx.graphs.borrow_mut().clear_with(reason);
+                }
+                Ok(eager_out)
+            }
+            _ => {
+                let ring = ctx.ring.as_ref().expect("ring");
+                ring.stage_state(ring.appended, &body.device)?;
+                ring.stage_rope(ctx.next, t, &body.device)?;
+                let out = {
+                    let mut gstate = ctx.graphs.borrow_mut();
+                    let Some(BlockEntry::Graph {
+                        graph,
+                        embeds_stage,
+                        out_stage,
+                        replays,
+                    }) = gstate.block_shapes.get_mut(&t)
+                    else {
+                        drop(gstate);
+                        return dflash.block_eager(ctx, embeds);
+                    };
+                    let staged = embeds
+                        .to_dtype(body.dtype)
+                        .and_then(|c| embeds_stage.slice_set(&c.contiguous()?, 0, 0));
+                    if staged.is_err() {
+                        Err(REASON_STAGING_FAILED)
+                    } else if graph.launch().is_err() {
+                        Err(REASON_LAUNCH_FAILED)
+                    } else {
+                        match out_stage.copy() {
+                            Ok(copy) => {
+                                *replays = replays.wrapping_add(1);
+                                gstate.replayed += 1;
+                                Ok(copy)
+                            }
+                            Err(_) => Err(REASON_STAGING_FAILED),
+                        }
+                    }
+                };
+                match out {
+                    Ok(copy) => Ok(copy),
+                    Err(reason) => {
+                        ctx.graphs.borrow_mut().clear_with(reason);
+                        dflash.block_eager(ctx, embeds)
+                    }
+                }
+            }
         }
     }
 }

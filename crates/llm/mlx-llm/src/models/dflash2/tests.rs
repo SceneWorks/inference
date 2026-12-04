@@ -358,3 +358,119 @@ fn the_dynamic_convolution_is_the_reference_grouped_causal_sum() {
         }
     }
 }
+
+/// SW-7353 AC1: Fused 2-tap Metal dynamic convolution (both 4D single-stage and 5D two-stage
+/// inputs, in F32 & BF16 on GPU streams, plus CPU-stream fallback) and on-device greedy chain
+/// selection (`greedy_chain_device` GPU Metal kernel vs CPU ops) match host references cleanly.
+#[test]
+fn fused_convolve2_metal_and_greedy_chain_match_reference() {
+    use crate::models::block_draft::{greedy_chain_device, greedy_chain_ops};
+
+    let mut rng = SplitMix64::new(0x7353_AA11);
+    let (b, h, gs, taps) = (1usize, 32usize, 8usize, 2usize);
+    let groups = h / gs;
+    let gpu = Stream::gpu();
+    let cpu = Stream::cpu();
+
+    for dt in [Dtype::Float32, Dtype::Bfloat16] {
+        let tol = if dt == Dtype::Float32 { 1e-5 } else { 2e-2 };
+        for t in [1usize, 5] {
+            let mut draw =
+                |n: usize| -> Vec<f32> { (0..n).map(|_| rng.next_f32() - 0.5).collect() };
+            let x_data = draw(b * t * h);
+            let d4_data = draw(b * t * taps * groups);
+            let b2_data = draw(taps * h);
+            let d5_data = draw(b * t * 2 * taps * groups);
+            let b3_data = draw(2 * taps * h);
+
+            let x = Array::from_slice(&x_data, &[b as i32, t as i32, h as i32])
+                .as_dtype(dt)
+                .unwrap();
+            let d4 = Array::from_slice(&d4_data, &[b as i32, t as i32, taps as i32, groups as i32])
+                .as_dtype(dt)
+                .unwrap();
+            let b2 = Array::from_slice(&b2_data, &[taps as i32, h as i32])
+                .as_dtype(dt)
+                .unwrap();
+            let d5 = Array::from_slice(
+                &d5_data,
+                &[b as i32, t as i32, 2, taps as i32, groups as i32],
+            )
+            .as_dtype(dt)
+            .unwrap();
+            let b3 = Array::from_slice(&b3_data, &[2, taps as i32, h as i32])
+                .as_dtype(dt)
+                .unwrap();
+
+            // 1. Single-stage 4D Metal kernel on GPU vs reference fallback on CPU stream.
+            let gpu_out = mlx_rs::with_new_default_stream(gpu.clone(), || {
+                let kernel = convolve_metal(&x, &d4, &b2, gs, 1, 0)
+                    .unwrap()
+                    .expect("GPU stream runs fused 2-tap Metal kernel");
+                (kernel, convolve(&x, &d4, &b2, gs).unwrap())
+            });
+            let cpu_fallback = mlx_rs::with_new_default_stream(cpu.clone(), || {
+                assert!(convolve_metal(&x, &d4, &b2, gs, 1, 0).unwrap().is_none());
+                convolve(&x, &d4, &b2, gs).unwrap()
+            });
+            for got_arr in [&gpu_out.0, &gpu_out.1] {
+                let got_f = f32(got_arr).unwrap();
+                let want_f = f32(&cpu_fallback).unwrap();
+                for (i, (g, w)) in got_f
+                    .as_slice::<f32>()
+                    .iter()
+                    .zip(want_f.as_slice::<f32>())
+                    .enumerate()
+                {
+                    assert!((g - w).abs() <= tol, "{dt:?} t={t} i={i}: {g} vs {w}");
+                }
+            }
+
+            // 2. Two-stage 5D Metal kernel (stages 0 and 1 without at()/concatenate_axis).
+            for stage in [0i32, 1] {
+                let got = mlx_rs::with_new_default_stream(gpu.clone(), || {
+                    convolve_metal(&x, &d5, &b3, gs, 2, stage)
+                        .unwrap()
+                        .expect("GPU stream runs 2-stage 5D Metal kernel")
+                });
+                let want = mlx_rs::with_new_default_stream(cpu.clone(), || {
+                    let stage_d = at(&d5, stage, 2).unwrap();
+                    let stage_b = b3.try_index(stage).unwrap();
+                    convolve_reference(&x, &stage_d, &stage_b, gs).unwrap()
+                });
+                let got_f = f32(&got).unwrap();
+                let want_f = f32(&want).unwrap();
+                for (i, (g, w)) in got_f
+                    .as_slice::<f32>()
+                    .iter()
+                    .zip(want_f.as_slice::<f32>())
+                    .enumerate()
+                {
+                    assert!(
+                        (g - w).abs() <= tol,
+                        "{dt:?} 5D stage={stage} t={t} i={i}: {g} vs {w}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. On-device greedy linear chain selection (GPU Metal kernel & CPU ops fallback).
+    let cand = Array::from_slice(&[10i32, 20, 30, 40, 11, 21, 31, 41], &[2, 4]);
+    let table = Array::from_slice(
+        &[
+            // row 0 sender 0 picks col 2 (id 30); tie at col 3 broken lower
+            1.0f32, 2.0, 9.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            // row 1 sender 2 picks col 1 (id 21)
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 8.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0,
+        ],
+        &[2, 4, 4],
+    );
+    let gpu_chain =
+        mlx_rs::with_new_default_stream(gpu, || greedy_chain_device(&cand, &table).unwrap());
+    let cpu_chain =
+        mlx_rs::with_new_default_stream(cpu, || greedy_chain_ops(&cand, &table, 2).unwrap());
+    assert_eq!(gpu_chain.shape(), [1, 2]);
+    assert_eq!(gpu_chain.as_slice::<i32>(), &[30, 21]);
+    assert_eq!(cpu_chain.as_slice::<i32>(), &[30, 21]);
+}

@@ -1125,14 +1125,17 @@ struct ResidentDraft {
 /// A block draft resident beside its Qwen35 target (SW-F360).
 struct ResidentBlockDraft {
     model: crate::models::BlockDraft,
+    /// Optional quantized draft-only shadow `lm_head` over a dense BF16 target's head (SW-7353 AC2).
+    shadow_head: Option<crate::primitives::projection::Projection>,
     /// What the decode report names it by (E8).
     report: core_llm::DecodeDraft,
 }
 
 /// A named draft's load bytes: a block draft (its `architectures`, SW-F360) priced by the shared
-/// [`core_llm::BlockDraftConfig::load_bytes`] at its requested precision — its group-by-group
-/// load ([`crate::models::BlockDraft::load`]) plus that load's pacing slack — any other draft by
-/// the ordinary load estimate.
+/// [`core_llm::BlockDraftConfig::load_bytes_with_shadow_head`] at its requested precision (plus
+/// any dense-target quantized shadow `lm_head`) — its group-by-group load
+/// ([`crate::models::BlockDraft::load`]) plus that load's pacing slack — any other draft by the
+/// ordinary load estimate.
 fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
     let dir = Path::new(&spec.source);
     if core_llm::BlockDraftFormat::of_dir(dir).is_none() {
@@ -1142,7 +1145,12 @@ fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
     let cfg = core_llm::BlockDraftConfig::read(dir).map_err(refused)?;
     let precision =
         core_llm::BlockDraftPrecision::from_request(spec.draft_quantize).map_err(refused)?;
-    Ok(cfg.load_bytes(precision) + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
+    let shadow =
+        core_llm::BlockDraftPrecision::from_shadow_head_request(spec.draft_lm_head_quantize)
+            .map_err(refused)?;
+    let effective_shadow = spec.quantize.is_none().then_some(shadow).flatten();
+    Ok(cfg.load_bytes_with_shadow_head(precision, effective_shadow)
+        + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
 }
 
 /// What a load does with its named draft model (sc-24436), decided before any weight is read.
@@ -1189,16 +1197,14 @@ impl DraftPlan {
 fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
     LoadSpec {
         source: source.to_string(),
-        projector_source: None,
         quantize: spec.quantize,
         cuda_graphs: spec.cuda_graphs,
         // A draft keeps no cross-turn prefix cache of its own (sc-24437), and no companion head.
         prefix_cache_bytes: Some(0),
-        draft_source: None,
-        // A block draft's own precision (SW-F360 E8) travels with its spec.
+        // A block draft's own precision (SW-F360 E8) and shadow head tier (SW-7353) travel with its spec.
         draft_quantize: spec.draft_quantize,
-        mtp_head_source: None,
-        adapter: None,
+        draft_lm_head_quantize: spec.draft_lm_head_quantize,
+        ..Default::default()
     }
 }
 
@@ -2068,6 +2074,10 @@ impl LlamaProvider {
             let cfg = core_llm::BlockDraftConfig::read(Path::new(&source)).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
+            let shadow_precision = core_llm::BlockDraftPrecision::from_shadow_head_request(
+                spec.draft_lm_head_quantize,
+            )
+            .map_err(refused)?;
             let tcfg = target.config();
             let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
                 hidden_size: tcfg.hidden_size as usize,
@@ -2078,11 +2088,19 @@ impl LlamaProvider {
             if !mismatches.is_empty() {
                 return Err(core_llm::block_draft_refusal_reason(&mismatches));
             }
+            let shadow_head = match shadow_precision {
+                Some(sp) => target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                    core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                        .to_string()
+                })?,
+                None => None,
+            };
             let label = cfg.format.label();
             let model = crate::models::BlockDraft::load(Path::new(&source), cfg, precision)
                 .map_err(refused)?;
             Ok(ResidentBlockDraft {
                 model,
+                shadow_head,
                 report: core_llm::DecodeDraft {
                     source: source.clone(),
                     format: label.into(),
@@ -2092,15 +2110,21 @@ impl LlamaProvider {
         })();
         let report = match outcome {
             Ok(draft) => {
-                let max_depth = core_llm::verify_depth_bound(&self.descriptor.capabilities);
-                self.descriptor
-                    .capabilities
-                    .speculative
-                    .push(core_llm::block_draft_capabilities(
-                        max_depth,
+                let resident = self.model.resident_quantization();
+                let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
+                let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
+                    base_bound.max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
+                } else {
+                    base_bound
+                };
+                self.descriptor.capabilities.speculative.push(
+                    core_llm::block_draft_capabilities_for_tier(
+                        verify_bound,
                         draft.model.config().max_depth(),
                         recommended_depths(),
-                    ));
+                        resident,
+                    ),
+                );
                 self.block_draft = Some(draft);
                 DraftReport::resident(source)
             }
@@ -6387,7 +6411,8 @@ impl LlamaProvider {
         if *prefix_hit > 0 {
             *prefix_path = "hit";
         }
-        let mut proposer = BlockDraftProposer::new(&block.model);
+        let mut proposer =
+            BlockDraftProposer::new(&block.model).with_shadow_head(block.shadow_head.as_ref());
         let mut run = generate_speculative(
             &target,
             &mut proposer,
@@ -6464,7 +6489,8 @@ impl LlamaProvider {
             &target.layers,
             target.keep,
         )?;
-        let mut proposer = BlockDraftProposer::new(&block.model);
+        let mut proposer =
+            BlockDraftProposer::new(&block.model).with_shadow_head(block.shadow_head.as_ref());
         let mut run = generate_speculative(
             &target,
             &mut proposer,

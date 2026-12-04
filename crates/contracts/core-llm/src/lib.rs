@@ -110,9 +110,12 @@ pub use adapter::{
     QWEN38_PI_BASE_MODEL_ID, QWEN38_PI_BASE_REVISION,
 };
 pub use block_draft::{
-    block_draft_capabilities, block_draft_refusal_reason, BlockDraftConfig, BlockDraftFormat,
-    BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision, BlockDraftRefusal, BlockDraftTarget,
-    BLOCK_DRAFT_GROUP_SIZE, BLOCK_DRAFT_RECOMMENDED_DEPTH, DFLASH2_CONVS,
+    block_draft_capabilities, block_draft_capabilities_for_tier, block_draft_refusal_reason,
+    BlockDraftConfig, BlockDraftFormat, BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision,
+    BlockDraftRefusal, BlockDraftTarget, BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH,
+    BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH, BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH,
+    BLOCK_DRAFT_GROUP_SIZE, BLOCK_DRAFT_RECOMMENDED_DEPTH, BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS,
+    DFLASH2_CONVS,
 };
 pub use cancel::CancelFlag;
 pub use capabilities::{

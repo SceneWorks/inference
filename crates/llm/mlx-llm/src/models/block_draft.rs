@@ -12,8 +12,10 @@
 //! convolutions and candidate-path selector ([`DFlash2Draft`]). Either way a proposal is the same
 //! `[rows, K]` candidate ids and `[rows, K, K]` score table the proposer walks.
 
+use mlx_rs::fast::MetalKernel;
+use mlx_rs::ops::indexing::{argmax_axis, TryIndexOp};
 use mlx_rs::ops::{concatenate_axis, multiply};
-use mlx_rs::{Array, Dtype};
+use mlx_rs::{Array, Dtype, Stream};
 
 use core_llm::{
     BlockDraftConfig, BlockDraftFormat, BlockDraftHead, BlockDraftPrecision, BlockDraftRefusal,
@@ -393,4 +395,122 @@ impl BlockDraft {
             }
         }
     }
+
+    /// On-device plain-greedy linear proposal (SW-7353 AC1): walks `[n, K]` candidates and
+    /// `[n, K, K]` table strictly on-device (`[1, n]` `Int32`) without synchronizing or copying
+    /// candidates/table back to the host.
+    pub fn propose_device(
+        &self,
+        ctx: &BlockDraftContext,
+        embeds: &Array,
+        n: usize,
+        anchor: i32,
+        head: &dyn Fn(&Array) -> Result<Array>,
+        head_rows: &dyn Fn(&Array) -> Result<Array>,
+    ) -> Result<Array> {
+        let (cand, table) = self.propose(ctx, embeds, n, anchor, head, head_rows)?;
+        greedy_chain_device(&cand, &table)
+    }
+}
+
+/// Walk `cand` (`[n, K] Int32`, ascending per row) and `table` (`[n, K, K] Float32`) on-device
+/// into the greedy linear path `[1, n] Int32`, matching host `sample_among` tie-breaking cleanly.
+pub(crate) fn greedy_chain_device(cand: &Array, table: &Array) -> Result<Array> {
+    let cs = cand.shape();
+    let ts = table.shape();
+    if cs.len() != 2 || ts.len() != 3 || ts[0] != cs[0] || ts[1] != cs[1] || ts[2] != cs[1] {
+        return Err(Error::Msg(format!(
+            "greedy_chain_device: mismatched shapes cand={cs:?} table={ts:?}"
+        )));
+    }
+    let (n, k) = (cs[0], cs[1]);
+    if n <= 0 || k <= 0 {
+        return Ok(Array::zeros::<i32>(&[1, 0])?);
+    }
+    let cand_i32 = if cand.dtype() == Dtype::Int32 {
+        cand.clone()
+    } else {
+        cand.as_dtype(Dtype::Int32)?
+    };
+    let table_f32 = if table.dtype() == Dtype::Float32 {
+        table.clone()
+    } else {
+        f32(table)?
+    };
+    let stream = Stream::task_local_or_default();
+    if crate::primitives::stream_is_gpu(&stream) {
+        let cand_c = crate::primitives::contiguous(&cand_i32)?;
+        let table_c = crate::primitives::contiguous(&table_f32)?;
+        const SOURCE: &str = r#"
+        if (thread_position_in_grid.x != 0) return;
+        int sender = 0;
+        for (int row = 0; row < N; row++) {
+            const device float* scores = table + (row * K + sender) * K;
+            int best_col = 0;
+            float best_val = scores[0];
+            for (int col = 1; col < K; col++) {
+                float v = scores[col];
+                if (v > best_val || (isnan(best_val) && !isnan(v))) {
+                    best_val = v;
+                    best_col = col;
+                }
+            }
+            out[row] = cand[row * K + best_col];
+            sender = best_col;
+        }
+"#;
+        thread_local! {
+            static KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+                const { std::cell::OnceCell::new() };
+        }
+        mlx_layers::exec_policy::prepare_retained_compilation_thread();
+        let mut outputs = KERNEL.with(|cell| -> Result<Vec<Array>> {
+            let kernel = cell
+                .get_or_init(|| {
+                    MetalKernel::with_options(
+                        "sc_block_draft_greedy_chain_v1",
+                        &["cand", "table"],
+                        &["out"],
+                        SOURCE,
+                        "",
+                        true,
+                        false,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(|e| Error::Msg(format!("block_draft greedy_chain kernel: {e}")))?;
+            Ok(kernel
+                .apply()
+                .inputs([&cand_c, &table_c])
+                .output_shape([1, n], Dtype::Int32)
+                .template_arg("N", n)
+                .template_arg("K", k)
+                .grid(1, 1, 1)
+                .thread_group(1, 1, 1)
+                .run_device(&stream)?)
+        })?;
+        return outputs.pop().ok_or_else(|| {
+            Error::Msg("block_draft greedy_chain kernel returned no output".into())
+        });
+    }
+    greedy_chain_ops(&cand_i32, &table_f32, n)
+}
+
+pub(crate) fn greedy_chain_ops(cand: &Array, table: &Array, n: i32) -> Result<Array> {
+    let mut sender = Array::from_int(0i32);
+    let mut picked = Vec::with_capacity(n as usize);
+    for row in 0..n {
+        let row_table = table.try_index(row)?;
+        let scores = row_table.take_axis(&sender.reshape(&[1])?, 0)?;
+        let chosen = argmax_axis(&scores, -1, None)?
+            .reshape(&[])?
+            .as_dtype(Dtype::Int32)?;
+        let cand_row = cand.try_index(row)?;
+        let tok = cand_row.take_axis(&chosen.reshape(&[1])?, 0)?;
+        picked.push(tok);
+        sender = chosen;
+    }
+    let refs: Vec<&Array> = picked.iter().collect();
+    Ok(concatenate_axis(&refs, 0)?.reshape(&[1, n])?)
 }

@@ -29,11 +29,11 @@ pub use continuous::{
     ContinuousOutput,
 };
 pub use engine::{
-    generate_speculative, CacheRollback, CheckpointRingRollback, DraftSampler, DynCacheTarget,
-    EngineOptions, LogitsScope, MlxSampler, NoDraftRollback, NoProposer, Pipelining, Proposal,
-    ProposeContext, Proposer, RewindableConstraintMask, Rollback, SampledToken, SnapshotRollback,
-    SpeculativePrompt, SpeculativeRun, SpeculativeTarget, StepTarget, TargetOutput, TokenSampler,
-    TruncateRollback,
+    generate_speculative, CacheRollback, CheckpointRingRollback, DraftSampler, Drafts,
+    DynCacheTarget, EngineOptions, LogitsScope, MlxSampler, NoDraftRollback, NoProposer,
+    Pipelining, Proposal, ProposeContext, Proposer, RewindableConstraintMask, Rollback,
+    SampledToken, SnapshotRollback, SpeculativePrompt, SpeculativeRun, SpeculativeTarget,
+    StepTarget, TargetOutput, TokenSampler, TruncateRollback,
 };
 pub use prefix::{
     generate_cached, generate_cached_with, prefill_restored, prefill_restored_with_plan,

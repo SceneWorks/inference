@@ -2321,8 +2321,21 @@ pub fn parse_bench_format(format: &str) -> Result<Option<Quantize>, String> {
     }
 }
 
+fn parse_bench_draft_quantize(
+    name: &str,
+    value: Option<String>,
+) -> Result<Option<Quantize>, String> {
+    match value.as_deref() {
+        None | Some("") | Some("none") | Some("off") => Ok(None),
+        Some("q8") => Ok(Some(Quantize::Q8)),
+        Some("q4") => Ok(Some(Quantize::Q4)),
+        Some(other) => Err(format!("{name} must be none, q8 or q4, got {other}")),
+    }
+}
+
 /// The load an entry point benchmarks: `snapshot` with the `SPECULATIVE_BENCH_FORMAT`,
-/// `SPECULATIVE_BENCH_DRAFT`, `SPECULATIVE_BENCH_MTP_HEAD` and
+/// `SPECULATIVE_BENCH_DRAFT`, `SPECULATIVE_BENCH_DRAFT_QUANTIZE`,
+/// `SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE`, `SPECULATIVE_BENCH_MTP_HEAD` and
 /// `SPECULATIVE_BENCH_PREFIX_CACHE_BYTES` knobs read through `var` (see
 /// [`run_speculative_bench_from_env`]). The prefix cache defaults to **off** (`Some(0)`), so a row's
 /// TTFT is a cold prefill comparable with the pre-epic baseline; `default` asks for the backend
@@ -2343,7 +2356,14 @@ pub fn bench_load_spec(
         quantize: parse_bench_format(&format)?,
         mtp_head_source: var("SPECULATIVE_BENCH_MTP_HEAD"),
         draft_source: var("SPECULATIVE_BENCH_DRAFT"),
-        draft_quantize: None,
+        draft_quantize: parse_bench_draft_quantize(
+            "SPECULATIVE_BENCH_DRAFT_QUANTIZE",
+            var("SPECULATIVE_BENCH_DRAFT_QUANTIZE"),
+        )?,
+        draft_lm_head_quantize: parse_bench_draft_quantize(
+            "SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE",
+            var("SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE"),
+        )?,
         prefix_cache_bytes,
         ..LoadSpec::dense(snapshot)
     })

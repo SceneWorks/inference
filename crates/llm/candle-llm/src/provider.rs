@@ -1160,6 +1160,8 @@ struct ResidentDraft {
 /// A block draft resident beside its Qwen3.5/3.8 target (SW-F360, SW-7197).
 struct ResidentBlockDraft {
     model: crate::models::BlockDraft,
+    /// Optional draft-only quantized shadow copy of a dense BF16 target's `lm_head` (SW-7353 AC2).
+    shadow_head: Option<crate::models::block_draft::DraftShadowHead>,
     /// What the decode report names it by (E8).
     report: core_llm::DecodeDraft,
 }
@@ -1170,8 +1172,9 @@ const BLOCK_DRAFT_NOT_LOADED: &str = "speculative: `block_draft` has no block dr
 
 /// The load estimate of a named block draft (SW-F360 E8), from the shared pricing at its
 /// requested precision: on the device its resident arrays plus twice its largest load group's
-/// window ([`core_llm::BlockDraftConfig::load_bytes`]) and the CUDA row padding of each GGML
-/// projection; on the host one group's BF16 sources and their f32 quantizer inputs. `None` when
+/// window ([`core_llm::BlockDraftConfig::load_bytes_with_shadow_head`]) and the CUDA row padding
+/// of each GGML projection (plus any dense-target quantized shadow `lm_head`); on the host one
+/// group's BF16 sources and their f32 quantizer inputs (plus shadow staging). `None` when
 /// `spec.source` is not a block draft.
 fn block_draft_load_estimate(
     spec: &LoadSpec,
@@ -1184,33 +1187,52 @@ fn block_draft_load_estimate(
         let cfg = core_llm::BlockDraftConfig::read(dir).map_err(refused)?;
         let precision =
             core_llm::BlockDraftPrecision::from_request(spec.draft_quantize).map_err(refused)?;
-        let padding = ggml_device_bytes(
-            0,
-            match precision {
-                core_llm::BlockDraftPrecision::Q8 => candle_core::quantized::GgmlDType::Q8_0,
-                core_llm::BlockDraftPrecision::Q4 => candle_core::quantized::GgmlDType::Q4K,
-            },
-        )
-        .unwrap_or(0);
+        let shadow =
+            core_llm::BlockDraftPrecision::from_shadow_head_request(spec.draft_lm_head_quantize)
+                .map_err(refused)?;
+        let effective_shadow = spec.quantize.is_none().then_some(shadow).flatten();
+        let ggml_pad = |p| {
+            ggml_device_bytes(
+                0,
+                match p {
+                    core_llm::BlockDraftPrecision::Q8 => candle_core::quantized::GgmlDType::Q8_0,
+                    core_llm::BlockDraftPrecision::Q4 => candle_core::quantized::GgmlDType::Q4K,
+                },
+            )
+            .unwrap_or(0)
+        };
         let device = cfg
-            .load_bytes(precision)
-            .saturating_add(padding.saturating_mul(cfg.quantized_matrices().len() as u64));
+            .load_bytes_with_shadow_head(precision, effective_shadow)
+            .saturating_add(
+                ggml_pad(precision).saturating_mul(cfg.quantized_matrices().len() as u64),
+            )
+            .saturating_add(effective_shadow.map_or(0, ggml_pad));
         let window = cfg
             .load_groups()
             .iter()
             .map(|g| g.window)
             .max()
             .unwrap_or(0);
-        // DSpine's refinement reads the target head's candidate rows in place through one 8-byte
-        // address per vocabulary row (`HeadRows::Indexed`, SW-7197), uploaded beside the draft.
+        let shadow_staging = if effective_shadow.is_some() {
+            (cfg.vocab_size as u64)
+                .min(core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS as u64)
+                .saturating_mul(cfg.hidden_size as u64)
+                .saturating_mul(4)
+        } else {
+            0
+        };
+        // DSpine's refinement reads the target or shadow head's candidate rows in place through
+        // one 8-byte address per vocabulary row (`HeadRows::Indexed`, SW-7197), uploaded beside the
+        // draft.
         let device = match cfg.format {
             core_llm::BlockDraftFormat::DSpine => {
                 device.saturating_add((cfg.vocab_size as u64).saturating_mul(8))
             }
             core_llm::BlockDraftFormat::DFlash2 => device,
         };
-        // A host load holds the draft itself on the host too.
-        let host = window.saturating_mul(3) + if cuda { 0 } else { device };
+        // A host load holds the draft (and any shadow head) on the host too.
+        let host =
+            window.saturating_mul(3).saturating_add(shadow_staging) + if cuda { 0 } else { device };
         let payload = core_llm::checkpoint_payload_bytes(dir)?;
         Ok(LoadMemoryEstimate {
             payload_bytes: payload,
@@ -1230,15 +1252,13 @@ fn block_draft_load_estimate(
 fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
     LoadSpec {
         source: source.to_string(),
-        projector_source: None,
         quantize: spec.quantize,
         cuda_graphs: spec.cuda_graphs,
         // A draft keeps no cross-turn prefix cache of its own (sc-24437), and no companion head.
         prefix_cache_bytes: Some(0),
-        draft_source: None,
         draft_quantize: spec.draft_quantize,
-        mtp_head_source: None,
-        adapter: None,
+        draft_lm_head_quantize: spec.draft_lm_head_quantize,
+        ..Default::default()
     }
 }
 
@@ -2149,6 +2169,10 @@ impl LlamaProvider {
             let cfg = core_llm::BlockDraftConfig::read(Path::new(&source)).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
+            let shadow_precision = core_llm::BlockDraftPrecision::from_shadow_head_request(
+                spec.draft_lm_head_quantize,
+            )
+            .map_err(refused)?;
             let tcfg = target.config();
             let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
                 hidden_size: tcfg.hidden_size as usize,
@@ -2160,7 +2184,14 @@ impl LlamaProvider {
                 return Err(core_llm::block_draft_refusal_reason(&mismatches));
             }
             let label = cfg.format.label();
-            if format == core_llm::BlockDraftFormat::DSpine {
+            let shadow_head = match shadow_precision {
+                Some(sp) => target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                    core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                        .to_string()
+                })?,
+                None => None,
+            };
+            if format == core_llm::BlockDraftFormat::DSpine && shadow_head.is_none() {
                 // The refinement's row access to the target's head (its CUDA address table), built
                 // now so a request never builds it; priced with the draft's load.
                 target.head_rows().map_err(|e| {
@@ -2180,6 +2211,7 @@ impl LlamaProvider {
             .map_err(refused)?;
             Ok(ResidentBlockDraft {
                 model,
+                shadow_head,
                 report: core_llm::DecodeDraft {
                     source: source.clone(),
                     format: label.into(),
@@ -2189,15 +2221,24 @@ impl LlamaProvider {
         })();
         let report = match outcome {
             Ok(draft) => {
-                let max_depth = core_llm::verify_depth_bound(&self.descriptor.capabilities);
-                self.descriptor
-                    .capabilities
-                    .speculative
-                    .push(core_llm::block_draft_capabilities(
-                        max_depth,
+                let resident = self.load_record.target_quantization();
+                let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
+                let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
+                    base_bound.max(
+                        u32::try_from(crate::primitives::MAX_DEVICE_STEP_TOKENS - 1)
+                            .unwrap_or(base_bound),
+                    )
+                } else {
+                    base_bound
+                };
+                self.descriptor.capabilities.speculative.push(
+                    core_llm::block_draft_capabilities_for_tier(
+                        verify_bound,
                         draft.model.config().max_depth(),
                         recommended_depths(self.model.device()),
-                    ));
+                        resident,
+                    ),
+                );
                 self.block_draft = Some(draft);
                 DraftReport::resident(source)
             }
@@ -2341,11 +2382,18 @@ impl LlamaProvider {
                 let Decoder::Qwen35(target) = &self.model else {
                     return None;
                 };
-                let draft = &self.block_draft.as_ref()?.model;
+                let block = self.block_draft.as_ref()?;
+                let draft = &block.model;
                 // Built at the DSpine attach; a DFlash2 draft never reads it.
-                let head = (draft.config().format == core_llm::BlockDraftFormat::DSpine)
-                    .then(|| target.head_rows().ok())
-                    .flatten();
+                let head = if draft.config().format == core_llm::BlockDraftFormat::DSpine {
+                    block
+                        .shadow_head
+                        .as_ref()
+                        .map(|s| s.head_rows())
+                        .or_else(|| target.head_rows().ok())
+                } else {
+                    None
+                };
                 block_draft_request_bytes(
                     draft,
                     head,

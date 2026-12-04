@@ -183,14 +183,8 @@ fn run_quantized_conformance(env_var: &str, quant: Quantize) {
     };
     let spec = LoadSpec {
         source: dir,
-        projector_source: None,
         quantize: Some(quant),
-        cuda_graphs: None,
-        mtp_head_source: None,
-        prefix_cache_bytes: None,
-        draft_source: None,
-        draft_quantize: None,
-        adapter: None,
+        ..Default::default()
     };
     textllm_conformance(
         || {
