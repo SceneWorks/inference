@@ -189,6 +189,18 @@ pub enum H3ImageRefusal {
          strength; omit it"
     )]
     ReferenceStrength { index: usize, strength: f32 },
+    #[error(
+        "RefMod {refmod} (counting from 0 in request order) does not fit: it needs {needed} \
+         reference slot(s), one per latent frame per copy, and {used} of H3-Image's \
+         {MAX_REFERENCES} are already taken by {native} reference image(s) and the RefMods before \
+         it; lower its copies, re-extract it with fewer frames, or remove a reference"
+    )]
+    RefModSlots {
+        refmod: usize,
+        needed: usize,
+        used: usize,
+        native: usize,
+    },
     #[error("sampler {name:?} refused: H3-Image samples with one of {SAMPLER_NAMES:?}")]
     UnknownSampler { name: String },
     #[error(
@@ -963,6 +975,19 @@ pub const VISION_SHORT_EDGE: u32 = 1024;
 /// (`reference_noise_aug`, modular_pipeline.py): just short of clean in H3's `t = 1` clean
 /// convention.
 pub const REFERENCE_NOISE_AUG: f32 = 0.999;
+/// [`reference_noise_seed`] stream of a native reference's VAE posterior sample.
+pub const REFERENCE_POSTERIOR_STREAM: u64 = 0;
+/// [`reference_noise_seed`] stream of a reference slot's [`REFERENCE_NOISE_AUG`] augmentation.
+pub const REFERENCE_AUG_STREAM: u64 = 1;
+
+/// The seed both backends draw reference slot `index`'s noise from. Native references and RefMod
+/// slots share one index sequence, so every slot of an image has its own stream and none disturbs
+/// the generated image's noise.
+pub fn reference_noise_seed(seed: u64, stream: u64, index: usize) -> u64 {
+    seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(stream.wrapping_mul(1 << 32))
+        .wrapping_add(index as u64 + 1)
+}
 /// Qwen3-VL merges `2 x 2` vision patches into one token (`merge_size ** 2`).
 pub const VISION_MERGE_TOKENS: usize = 4;
 

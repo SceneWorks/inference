@@ -500,6 +500,53 @@ pub fn component_lifetimes() -> mlx_gen::gen_core::ComponentLifetimes {
     )
 }
 
+/// Price a RefMod or step-curve request's slots before any work runs (SW-7366, SW-7368).
+/// `MemoryGeometry` carries the native reference count only, so the caller's predicted peak knows
+/// nothing of the rows RefMods add (one slot per latent frame per copy) or of the blurred rows a
+/// denoising-step curve holds. Such a request is estimated exactly, at the admitted selection, and
+/// must fit the admitted budget. Any other request, or a generator with no readable source headers,
+/// is admitted on the shared checks alone.
+pub fn admit_refmod_slots(
+    facts: Option<&crate::h3_image::admission::ImageMemoryFacts>,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    request: &mlx_gen::GenerationRequest,
+) -> mlx_gen::gen_core::Result<()> {
+    let shape = crate::h3_image::admission::ImageRequestShape::from_request(request)?;
+    let Some(facts) = facts.filter(|_| !shape.refmods.is_empty() || shape.step_curve) else {
+        return Ok(());
+    };
+    let plan = crate::h3_image::admission::estimate(contract, facts, &shape, &context.selection)?;
+    let budget = context.budget.effective_bytes();
+    if plan.peak_bytes() > budget {
+        let mut parts = Vec::new();
+        let mut advice = Vec::new();
+        if !shape.references.is_empty() {
+            parts.push(format!("{} native reference(s)", shape.references.len()));
+            advice.push("fewer native references");
+        }
+        if !shape.refmods.is_empty() {
+            parts.push(format!("{} RefMod slot(s)", shape.refmods.len()));
+            advice.push("fewer or smaller RefMods or copies");
+        }
+        if shape.step_curve {
+            parts.push("a denoising-step curve".into());
+            advice.push("no step curve");
+        }
+        return Err(mlx_gen::gen_core::Error::Unsupported(format!(
+            "{IMAGE_MODEL_ID}: the request with {} needs {:.2} GB in {:?} at {:?}, above the {:.2} GB \
+             budget; use {}, or a smaller image",
+            parts.join(" and "),
+            plan.peak_bytes() as f64 / 1e9,
+            plan.binding_phase(),
+            context.selection.strategy,
+            budget as f64 / 1e9,
+            advice.join(", "),
+        )));
+    }
+    Ok(())
+}
+
 fn prepare_execution_with_cleanup(
     contract: &MemoryProviderContract,
     tier: MemoryNumericTier,
@@ -1027,6 +1074,115 @@ mod tests {
         assert!(handle
             .apply_to_request(&mut request(canvas.0, canvas.1))
             .is_err());
+    }
+
+    /// SW-7366: the caller's predicted peak knows the native references only, so a request with
+    /// RefMods is estimated at every expanded slot. A budget that holds the request without them
+    /// exactly refuses it with them; a request without RefMod slots is left to the shared checks.
+    #[test]
+    fn refmod_slots_are_priced_against_the_admitted_budget() {
+        use crate::h3_image::admission::{estimate, ImageMemoryFacts, ImageRequestShape};
+        use mlx_gen::gen_core::refmod::{
+            RefModComposition, RefModCurveEnvelope, RefModEntryOptions, RefModLatentTensor,
+            RefModSourceDtype,
+        };
+        use mlx_gen::gen_core::{Conditioning, GenerationRequest, Image, MemoryBudget, MemoryMode};
+        let mut spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-minimax-h3-image".into()));
+        spec.load_shape = LoadShape::DeferredMaterialization;
+        let contract = weights_free_contract(&spec).unwrap();
+        let mut context = mlx_gen::gen_core::standard_memory_behavior_context(
+            &contract,
+            MemoryStrategy::StagedResidency,
+            mlx_gen::request_scope::loaded_tier(&spec),
+            mlx_gen::gen_core::MemoryBehaviorRoute {
+                mode: MemoryMode::Edit,
+                reference_count: 0,
+                use_pid: false,
+                has_phases: true,
+                overlay: None,
+            },
+        )
+        .unwrap();
+        route_gate(&context).unwrap();
+        let request = |strength: f32| GenerationRequest {
+            prompt: "p".into(),
+            width: 2048,
+            height: 2048,
+            conditioning: vec![Conditioning::RefModLatent {
+                latent: RefModLatentTensor::new(
+                    [24, 4, 128, 128],
+                    vec![0.0; 24 * 4 * 128 * 128],
+                    RefModSourceDtype::F16,
+                )
+                .unwrap(),
+                strength,
+                options: RefModEntryOptions {
+                    copies: 4,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let facts = ImageMemoryFacts::derived(Some(4));
+        let without = estimate(
+            &contract,
+            &facts,
+            &ImageRequestShape::from_request(&request(0.0)).unwrap(),
+            &context.selection,
+        )
+        .unwrap();
+        context.budget = MemoryBudget {
+            total_bytes: without.peak_bytes(),
+            committed_bytes: 0,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        };
+        let admit =
+            |strength| admit_refmod_slots(Some(&facts), &contract, &context, &request(strength));
+        admit(0.0).unwrap();
+        let e = admit(1.0).unwrap_err().to_string();
+        assert!(e.contains("16 RefMod slot(s)"), "{e}");
+        assert!(!e.contains("native") && !e.contains("curve"), "{e}");
+        // Weights-free: nothing to price.
+        admit_refmod_slots(None, &contract, &context, &request(1.0)).unwrap();
+
+        // SW-7368: native references alone are the shared checks' business, and a step curve over
+        // them is priced here. The refusal names those two and no RefMod.
+        let natives = |curve: Option<RefModCurveEnvelope>| {
+            let mut r = request(0.0);
+            r.conditioning = vec![Conditioning::MultiReference {
+                images: vec![
+                    Image {
+                        width: 1024,
+                        height: 1024,
+                        pixels: vec![0; 1024 * 1024 * 3],
+                    };
+                    2
+                ],
+            }];
+            r.extensions.h3_mut().refmods = Some(RefModComposition {
+                step_curve: curve,
+                ..Default::default()
+            });
+            r
+        };
+        let shape = ImageRequestShape::from_request(&natives(None)).unwrap();
+        let plain = estimate(&contract, &facts, &shape, &context.selection).unwrap();
+        context.budget.total_bytes = plain.peak_bytes();
+        let admit = |r| admit_refmod_slots(Some(&facts), &contract, &context, &r);
+        admit(natives(None)).unwrap();
+        let e = admit(natives(Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("2 native reference(s) and a denoising-step curve"),
+            "{e}"
+        );
+        assert!(
+            e.contains("use fewer native references, no step curve"),
+            "{e}"
+        );
+        assert!(!e.contains("RefMod"), "{e}");
     }
 
     #[test]

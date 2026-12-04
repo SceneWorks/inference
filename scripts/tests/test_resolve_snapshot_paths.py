@@ -386,6 +386,19 @@ def weight_set_label_errors(workflow: dict) -> list[str]:
             ):
                 errors.append(f"{name} changed its bounded weight-set dispatch route")
             continue
+        if name == "mlx-minimax-h3-image-refmod":
+            # SW-7366: `rw-mage` by default; the two dispatch-only `-cv-validation` profiles pick that label.
+            expected = ["self-hosted", "macOS", "ARM64",
+                        "${{ endsWith(inputs.profile, '-cv-validation') && 'cv-validation' || 'rw-mage' }}"]
+            if runs_on != expected or job.get("if") != (
+                "github.event_name == 'workflow_dispatch' && "
+                "(inputs.profile == 'minimax-h3-image-refmod' || "
+                "inputs.profile == 'minimax-h3-image-refmod-mlx' || "
+                "inputs.profile == 'minimax-h3-image-refmod-cv-validation' || "
+                "inputs.profile == 'minimax-h3-image-refmod-mlx-cv-validation')"
+            ):
+                errors.append(f"{name} changed its bounded weight-set dispatch route")
+            continue
         if name == "mlx-decode-speedups-bench":
             # SW-7200: the dispatched matrix picks nax-macos-2 (`rw-llm`); every other value runs on
             # nax-macos (`rw-starvector`), the owner's dev Mac on a loan.

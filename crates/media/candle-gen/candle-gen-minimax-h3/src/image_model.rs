@@ -31,6 +31,16 @@
 //! whose warm set does not fit (bf16 on a 96 GB card: ~126 GB) releases any warm components and
 //! runs staged, exactly as before — which is why rung 0 is admitted at the staged price.
 //!
+//! # Reference slots
+//!
+//! An edit's references and a request's RefMods (SW-7366) are both reference slots of the packed
+//! sequence: a native reference is encoded by the vision tower and the image VAE, a RefMod is a
+//! stored H3 video-VAE latent that takes one slot per latent frame per copy after every native slot
+//! (`gen_core_h3::h3_image_refmod`) and reaches neither encoder. A RefMod-only request encodes its
+//! prompt as text-to-image does; RefMods that contribute nothing leave the request unchanged. The
+//! composition's denoising-step curve (SW-7368) re-mixes every slot, native references too, toward
+//! its blur per step, as on H3 video.
+//!
 //! # Streamed route (rung 4, SW-7095)
 //!
 //! On a [`LoadShape::DeferredMaterialization`] load, a request whose admitted selection streams
@@ -54,6 +64,7 @@ use candle_gen::gen_core::{
     SizeFloor, StepSupport, WeightsSource,
 };
 use candle_gen::{CandleError, Result};
+use gen_core_h3::h3_image_refmod::H3ImageStepRows;
 use gen_core_h3::h3_schedule::SigmaSchedule;
 
 use crate::dit::{ImageDit, MiniMaxH3Dit, PreparedImageDit};
@@ -144,6 +155,7 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
                 kinds: vec![
                     ConditioningKind::Reference,
                     ConditioningKind::MultiReference,
+                    ConditioningKind::RefModLatent,
                 ],
                 control_kinds: None,
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::NoiseStartSupported,
@@ -223,6 +235,7 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            supported_family_extensions: vec![gen_core::FamilyExtensionKind::H3RefMods],
             memory_contract: Some(crate::image_memory_strategy::image_memory_contract_spec()),
             ..Default::default()
         },
@@ -620,16 +633,16 @@ impl MiniMaxH3Image {
                     ))
                 })?;
             let plan = warm_estimate(&self.contract, facts, &shape, &selection)?;
-            Ok((plan, !shape.references.is_empty()))
+            Ok((plan, shape.has_slots()))
         });
-        let (plan, has_references) = match plan {
+        let (plan, has_slots) = match plan {
             Ok(plan) => plan,
             Err(error) => {
                 tracing::info!(%error, "minimax-h3-image: no warm estimate; staging this request");
                 return false;
             }
         };
-        let weights = warm_weights(facts, has_references);
+        let weights = warm_weights(facts, has_slots);
         let held = warm.held_bytes(&weights);
         let decision =
             crate::warm::WarmDecision::decide(plan.peak_device_bytes(), held, &self.device);
@@ -696,6 +709,13 @@ impl MiniMaxH3Image {
 
         let references = contract::edit_reference_images(&req.conditioning)
             .map_err(|r| CandleError::Msg(r.to_string()))?;
+        let slots = gen_core_h3::h3_image_refmod::request_image_slots(req)?;
+        if !slots.is_empty() {
+            candle_gen::execution::policy(
+                "h3_image_reference_slots",
+                slots.execution_fact(&[seed], schedule.timesteps()),
+            );
+        }
 
         // Resident requests whose warm set fits reuse (and leave behind) the warm components; any
         // other request releases them first, so its staged phases have the device to themselves.
@@ -734,24 +754,32 @@ impl MiniMaxH3Image {
             )?);
             phase.done();
         }
-        let (context, text_tags, reference_latents) = self.encode_conditioning_with(
+        let (context, text_tags, native_latents) = self.encode_conditioning_with(
             warm.conditioner.as_ref(),
             &req.prompt,
             &references,
             seed,
             on_progress,
         )?;
+        // RefMod slots follow every native slot; from here on a slot is a slot.
+        let slot_latents = SlotLatents::new(
+            native_latents,
+            &slots,
+            &req.conditioning,
+            schedule.timesteps(),
+            &self.device,
+        )?;
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
 
         // --- 2. denoise --------------------------------------------------------------------
-        let has_references = !reference_latents.is_empty();
+        let has_slots = !slot_latents.clean.is_empty();
         let timesteps = schedule.timesteps();
         let warm_dit = warm
             .dit
             .take()
-            .filter(|prepared| prepared.serves(timesteps, has_references));
+            .filter(|prepared| prepared.serves(timesteps, has_slots));
         // A warm DiT prepared for the other reference presence was dropped by the filter above;
         // synchronize so its memory is reusable before the reload.
         crate::dit::release_device_memory(&self.device)?;
@@ -786,16 +814,17 @@ impl MiniMaxH3Image {
                     }
                     dit.prepare_streamed(&self.device, policy.window)?;
                 }
-                let prepared = PreparedImageDit::prepare(dit, timesteps, has_references)?;
+                let prepared = PreparedImageDit::prepare(dit, timesteps, has_slots)?;
                 phase.done();
                 prepared
             }
         };
         let patch = prepared.dit().config().patch_size;
-        let layout = if reference_latents.is_empty() {
+        let layout = if slot_latents.clean.is_empty() {
             ImageLayout::text_to_image(context.dims()[1], latent_h, latent_w, patch)?
         } else {
-            let grids = reference_latents
+            let grids = slot_latents
+                .clean
                 .iter()
                 .map(|l| {
                     let d = l.dims();
@@ -814,24 +843,14 @@ impl MiniMaxH3Image {
         model.set_cancel(&req.cancel);
         drop(context);
         let noise = initial_image_rows(latent_h, latent_w, patch, seed, &self.device)?;
-        // An edit's reference rows lead the packed image stream, noised to 0.999 with one draw per
-        // reference after the generated image's own.
-        let initial = if reference_latents.is_empty() {
-            noise
-        } else {
-            let aug = reference_latents
-                .iter()
-                .enumerate()
-                .map(|(i, l)| reference_noise(seed, 1, i, l.dims(), &self.device))
-                .collect::<Result<Vec<_>>>()?;
-            let condition = reference_condition_rows(&reference_latents, &aug, patch)?;
-            Tensor::cat(&[&condition, &noise], 1)?
-        };
-        drop(reference_latents);
+        let (initial, step_rows) = slot_latents.pack(noise, seed, patch, &self.device)?;
+        drop(slot_latents);
         let total = schedule.num_evals() as u32;
         let phase = PhaseLog::start("denoise");
+        // The step curve wraps the DiT for this render only: the warm DiT never holds its rows.
+        let mut curved = crate::step_curve::StepCurveImageVelocity::new(&mut model, step_rows);
         let rows = denoise_image_with_pag(
-            &mut model,
+            &mut curved,
             &schedule,
             &sampler,
             seed,
@@ -847,6 +866,7 @@ impl MiniMaxH3Image {
                 })
             },
         )?;
+        drop(curved);
         phase.done();
         if resident {
             warm.dit = Some(model.into_prepared());
@@ -892,6 +912,81 @@ impl MiniMaxH3Image {
             ]));
         report.pag = resolved_pag.as_ref().map(|pag| pag.execution_report(total));
         Ok(report)
+    }
+}
+
+/// Every reference slot's latent, `[1, 24, h, w]`, in packed order: the native references' encoded
+/// ones, then the RefMods' stored ones. Under a denoising-step curve it also holds each latent's blur
+/// and the curve's mix per step, so a render cannot have one without the other.
+struct SlotLatents {
+    clean: Vec<Tensor>,
+    curve: Option<(Vec<Tensor>, Vec<f32>)>,
+}
+
+impl SlotLatents {
+    fn new(
+        natives: Vec<Tensor>,
+        slots: &gen_core_h3::h3_image_refmod::H3ImageSlots,
+        conditioning: &[candle_gen::gen_core::Conditioning],
+        timesteps: &[f32],
+        device: &Device,
+    ) -> Result<Self> {
+        let to_device = |l: &candle_gen::gen_core::refmod::RefModLatentTensor| -> Result<Tensor> {
+            let shape = (1, l.channels(), l.height(), l.width());
+            Ok(Tensor::from_slice(l.data(), shape, device)?)
+        };
+        let mixes = slots.remixed_steps(timesteps);
+        let refmods = slots.refmod_latents(conditioning, mixes.is_some())?;
+        let curve = refmods
+            .blurred
+            .zip(mixes)
+            .map(|(blurred, mixes)| -> Result<_> {
+                let natives = natives.iter().map(|l| {
+                    Ok(crate::step_curve::blurred_latent(&l.unsqueeze(2)?, device)?.squeeze(2)?)
+                });
+                let all = natives.chain(blurred.iter().map(to_device));
+                Ok((all.collect::<Result<Vec<_>>>()?, mixes))
+            })
+            .transpose()?;
+        let mut clean = natives;
+        for l in &refmods.clean {
+            clean.push(to_device(l)?);
+        }
+        Ok(Self { clean, curve })
+    }
+
+    /// The image seeded `seed`'s packed rows, and its reference rows per step under a curve. The slots'
+    /// rows lead the packed image stream, noised to 0.999 with one draw per slot after the generated
+    /// image's own `noise`; the blurred rows take the same draws.
+    fn pack(
+        &self,
+        noise: Tensor,
+        seed: u64,
+        patch: [usize; 3],
+        device: &Device,
+    ) -> Result<(Tensor, Option<H3ImageStepRows<Tensor>>)> {
+        if self.clean.is_empty() {
+            return Ok((noise, None));
+        }
+        let aug = self
+            .clean
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                reference_noise(seed, contract::REFERENCE_AUG_STREAM, i, l.dims(), device)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let clean = reference_condition_rows(&self.clean, &aug, patch)?;
+        let packed = Tensor::cat(&[&clean, &noise], 1)?;
+        let step_rows = match &self.curve {
+            None => None,
+            Some((blurred, mixes)) => Some(H3ImageStepRows::new(
+                clean,
+                reference_condition_rows(blurred, &aug, patch)?,
+                mixes.clone(),
+            )),
+        };
+        Ok((packed, step_rows))
     }
 }
 
@@ -1024,8 +1119,9 @@ impl Generator for MiniMaxH3Image {
 }
 
 /// The request floor plus the H3-Image contract: a non-empty prompt, any positive size (or the
-/// `0 x 0` default), exactly six steps, no guidance other than 1, no negative prompt, and 0..=16
-/// references of at least 32 px a side with no per-reference strength.
+/// `0 x 0` default), exactly six steps, no guidance other than 1, no negative prompt, references of
+/// at least 32 px a side with no per-reference strength, and RefMods, at most 16 slots in all
+/// (`gen_core_h3::h3_image_refmod`, through the render plan).
 pub fn validate_image_request(
     descriptor: &ModelDescriptor,
     req: &GenerationRequest,
@@ -1149,9 +1245,11 @@ mod tests {
             c.conditioning,
             vec![
                 ConditioningKind::Reference,
-                ConditioningKind::MultiReference
+                ConditioningKind::MultiReference,
+                ConditioningKind::RefModLatent,
             ]
         );
+        assert!(c.supports_family_extension(gen_core::FamilyExtensionKind::H3RefMods));
         assert_eq!(c.supported_steps, StepSupport::Exact(vec![6]));
         assert_eq!(c.max_count, 1);
         // Not H3 video's 1.03 MP / 2016 caps.
@@ -1318,6 +1416,200 @@ mod tests {
                 .collect(),
         });
         r
+    }
+
+    /// A `[24, t, 4, 8]` RefMod whose values name their frame.
+    fn refmod(t: usize, strength: f32, copies: u32) -> candle_gen::gen_core::Conditioning {
+        use candle_gen::gen_core::refmod::{
+            RefModEntryOptions, RefModLatentTensor, RefModSourceDtype,
+        };
+        let data = (0..24 * t * 32)
+            .map(|i| (i / 32 % t) as f32 + (i % 7) as f32 * 0.125)
+            .collect();
+        candle_gen::gen_core::Conditioning::RefModLatent {
+            latent: RefModLatentTensor::new([24, t, 4, 8], data, RefModSourceDtype::F16).unwrap(),
+            strength,
+            options: RefModEntryOptions {
+                copies,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// SW-7366: RefMods validate alone and beside native references, up to 16 slots in all; the
+    /// one that goes over is named. The composition's denoising-step curve is admitted (SW-7368).
+    #[test]
+    fn refmods_validate_alone_and_with_references_up_to_sixteen_slots() {
+        use candle_gen::gen_core::refmod::{RefModComposition, RefModCurveEnvelope};
+        let d = image_descriptor();
+        let admit = |r: GenerationRequest| validate_image_request(&d, &r);
+        let with = |refs: usize, refmods: Vec<candle_gen::gen_core::Conditioning>| {
+            let mut r = with_refs(refs, 64, 64);
+            r.conditioning.extend(refmods);
+            r
+        };
+        admit(with(0, vec![refmod(16, 1.0, 1)])).unwrap();
+        admit(with(8, vec![refmod(1, 1.0, 2), refmod(6, 0.5, 1)])).unwrap();
+        admit(with(16, vec![refmod(4, 0.0, 10)])).unwrap();
+        let e = admit(with(8, vec![refmod(1, 1.0, 2), refmod(7, 0.5, 1)]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("RefMod 1 ") && e.contains("needs 7"), "{e}");
+        let mut r = with(0, vec![refmod(2, 1.0, 1)]);
+        r.extensions.h3_mut().refmods = Some(RefModComposition {
+            retention: 0.5,
+            ..Default::default()
+        });
+        admit(r.clone()).unwrap();
+        r.extensions.h3_mut().refmods = Some(RefModComposition {
+            step_curve: Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT),
+            ..Default::default()
+        });
+        admit(r).unwrap();
+    }
+
+    /// SW-7366: RefMod slots are packed exactly as native reference slots are, after them. The
+    /// other backend's test of this name pins the same request to the same numbers.
+    #[test]
+    fn refmod_slots_pack_after_the_native_references() {
+        let mut r = with_refs(1, 64, 64);
+        r.conditioning.insert(0, refmod(2, 1.0, 1));
+        let slots = gen_core_h3::h3_image_refmod::request_image_slots(&r).unwrap();
+        // The native reference's own latent grid leads: 4x4 here.
+        let mut grids = vec![(4, 4)];
+        grids.extend(slots.refmod_grids());
+        assert_eq!(grids, [(4, 4), (4, 8), (4, 8)]);
+        let layout = ImageLayout::edit(&[1; 3], &grids, 4, 4, [1, 2, 2]).unwrap();
+        assert_eq!(layout.num_reference_rows(), 4 + 8 + 8);
+        // PAG's conditioning prefix: the text and every reference slot.
+        assert_eq!(layout.num_conditioning_rows(), 3 + 20);
+        assert_eq!(layout.seq_len(), 3 + 20 + 4);
+        let mut classes = vec![0; 3];
+        classes.extend([1; 20]);
+        classes.extend([0; 4]);
+        assert_eq!(layout.row_classes(), classes);
+        let rows = layout.position_ids();
+        // One rotary time slot each, then the target; a 4x8 frame spans its own normalized grid.
+        for (row, t) in [(3, 3.0), (7, 4.0), (15, 5.0), (23, 6.0)] {
+            assert_eq!(rows[row][0], t);
+        }
+        assert_eq!(rows[7][1..], rows[15][1..]);
+        assert!((rows[7][2] - (1.0 - 8.0 / 32f64.sqrt()) / 2.0 * 32.0).abs() < 1e-12);
+        // The stored latent reaches the rows unchanged, one slot per frame.
+        let host = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let native = Tensor::full(0.5f32, (1, 24, 4, 4), &Device::Cpu).unwrap();
+        let latents =
+            SlotLatents::new(vec![native], &slots, &r.conditioning, &[0.0], &Device::Cpu).unwrap();
+        assert!(latents.curve.is_none() && latents.clean.len() == 3);
+        let candle_gen::gen_core::Conditioning::RefModLatent { latent, .. } = &r.conditioning[0]
+        else {
+            unreachable!()
+        };
+        for (frame, l) in latents.clean[1..].iter().enumerate() {
+            assert_eq!(l.dims(), &[1, 24, 4, 8]);
+            assert_eq!(host(l), latent.select_frames(&[frame]).unwrap().data());
+        }
+        // Noise indices continue the native references'.
+        let fact = slots.execution_fact(&[7], &[0.0]);
+        for slot in 0..3 {
+            assert_eq!(
+                fact["augmentation_seeds"][0][slot],
+                candle_gen::gen_core::h3_image::reference_noise_seed(7, 1, slot)
+            );
+        }
+    }
+
+    /// SW-7368: a request's step curve reaches the render's own rows. The packed rows start with the
+    /// clean reference rows, and each step mixes toward the rows of every slot's blur, native
+    /// references too, under the same augmentation noise, by the mix the report lists. The other
+    /// backend's test of this name checks the same request.
+    #[test]
+    fn a_request_s_step_curve_reaches_its_rows_with_the_same_noise() {
+        use candle_gen::gen_core::refmod::{blur_latent, RefModComposition, RefModCurveEnvelope};
+        let mut r = with_refs(1, 64, 64);
+        r.conditioning.insert(0, refmod(2, 1.0, 1));
+        let schedule =
+            SigmaSchedule::h3_image(candle_gen::gen_core::h3_image::H3ImageScheduler::Published)
+                .unwrap();
+        let ramp: Vec<f32> = (0..24 * 16).map(|i| (i % 11) as f32 * 0.25).collect();
+        let host = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let native = Tensor::from_slice(&ramp, (1, 24, 4, 4), &Device::Cpu).unwrap();
+        let build = |curve| {
+            let mut r = r.clone();
+            r.extensions.h3_mut().refmods = Some(RefModComposition {
+                step_curve: Some(curve),
+                ..Default::default()
+            });
+            let slots = gen_core_h3::h3_image_refmod::request_image_slots(&r).unwrap();
+            let fact = slots.execution_fact(&[7], schedule.timesteps());
+            let latents = SlotLatents::new(
+                vec![native.clone()],
+                &slots,
+                &r.conditioning,
+                schedule.timesteps(),
+                &Device::Cpu,
+            )
+            .unwrap();
+            (latents, fact)
+        };
+        let noise = Tensor::full(0.25f32, (1, 4, 96), &Device::Cpu).unwrap();
+        let (latents, fact) = build(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT);
+        let (packed, step_rows) = latents
+            .pack(noise.clone(), 7, [1, 2, 2], &Device::Cpu)
+            .unwrap();
+        // Built from the stored latents here, not from what the render assembled.
+        let rows = |blur: bool| {
+            let mut stored = vec![(ramp.clone(), [4, 4])];
+            let candle_gen::gen_core::Conditioning::RefModLatent { latent, .. } =
+                &r.conditioning[0]
+            else {
+                unreachable!()
+            };
+            for frame in 0..2 {
+                stored.push((
+                    latent.select_frames(&[frame]).unwrap().data().to_vec(),
+                    [4, 8],
+                ));
+            }
+            let (mut slots, mut draws) = (Vec::new(), Vec::new());
+            for (i, (data, [h, w])) in stored.into_iter().enumerate() {
+                let data = if blur {
+                    blur_latent(&data, [24, 1, h, w])
+                } else {
+                    data
+                };
+                let shape = [1, 24, h, w];
+                slots.push(Tensor::from_vec(data, &shape, &Device::Cpu).unwrap());
+                draws.push(reference_noise(7, 1, i, &shape, &Device::Cpu).unwrap());
+            }
+            host(&reference_condition_rows(&slots, &draws, [1, 2, 2]).unwrap())
+        };
+        let (clean, blurred) = (rows(false), rows(true));
+        assert_ne!(clean, blurred);
+        let packed = host(&packed);
+        assert_eq!(packed[..clean.len()], clean);
+        assert_eq!(packed[clean.len()..], host(&noise));
+        let mut step_rows = step_rows.expect("a fading curve has rows per step");
+        let mut remixed = 0;
+        for step in 0..schedule.num_evals() {
+            let want = f32::from_bits(fact["step_mix_bits"][step].as_u64().unwrap() as u32);
+            let mut used = None;
+            step_rows
+                .at(step, |c, b, s| {
+                    used = Some(s);
+                    assert_eq!((host(c), host(b)), (clean.clone(), blurred.clone()));
+                    Ok::<_, candle_gen::gen_core::Error>(c.clone())
+                })
+                .unwrap();
+            assert_eq!(used.unwrap_or(1.0), want, "step {step}");
+            remixed += usize::from(used.is_some());
+        }
+        assert!(remixed >= 4, "{remixed}");
+        // A flat curve: the same packed rows and nothing to mix.
+        let (flat, _) = build(RefModCurveEnvelope::FLAT);
+        let (flat, none) = flat.pack(noise, 7, [1, 2, 2], &Device::Cpu).unwrap();
+        assert!(none.is_none());
+        assert_eq!(host(&flat), packed);
     }
 
     /// `edit` admits 1..=16 references of at least 32 px a side and refuses 17 or a 31 px one.

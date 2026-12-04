@@ -14,7 +14,7 @@ from scripts.ci import verify_model_inference_log as check
 ROOT = Path(__file__).resolve().parents[2]
 WRAPPERS = ROOT / 'scripts/ci/real-weights'
 MLX, CANDLE = 'mlx-gen-minimax-h3', 'candle-gen-minimax-h3'
-# Every registered gate the mlx-minimax-h3-image and candle-minimax-h3-image jobs run, by wrapper.
+# Every registered gate the H3-Image gate and RefMod probe jobs run, by wrapper.
 GATES = {
     'mlx-minimax-h3-image/run-the-image-vae-gates.sh': (MLX, 'mlx', [
         'real_weights::image_vae_decode_matches_the_official_diffusers_vae',
@@ -51,6 +51,10 @@ GATES = {
             'h3_image_streamed_blocks_carry_the_lora_like_resident_ones_cuda'))]),
     'candle-minimax-h3-image/run-the-sampler-a-b.cmd': (CANDLE, 'candle-cuda', [
         'h3_image_sampler_real::image_sampler_ab_renders_2048_on_cuda']),
+    'mlx-minimax-h3-image-refmod/run-the-refmod-identity-probe.sh': (MLX, 'mlx', [
+        'h3_image_refmod_real::h3_image_renders_from_every_refmod_kind']),
+    'candle-minimax-h3-image-refmod/run-the-refmod-identity-probe.cmd': (CANDLE, 'candle-cuda', [
+        'h3_image_refmod_real::h3_image_renders_from_every_refmod_kind_cuda']),
 }
 # Index and tokenizer checks: the body runs no learned tensor, so there is no device to observe.
 NO_LEARNED_WORK = {

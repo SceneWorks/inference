@@ -922,7 +922,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # and the MLX Iris quant proof setup.
         # SW-7301 removes the retired Mage materialization lane.
         # 54 since SW-6062 added the dispatch-only `mlx-minimax-h3-refmod` job.
-        MACOS_HUB_LOCK: 54,
+        # 55 since SW-7366 added the dispatch-only `mlx-minimax-h3-image-refmod` job.
+        MACOS_HUB_LOCK: 55,
         # 21 since SW-7089 added the dispatch-only `candle-minimax-h3-image` job;
         # 22 since SW-7099 added the dispatch-only `candle-minimax-h3-image-pe` job;
         # 20 since sc-24214 added the dispatch-only `candle-supra2` job;
@@ -946,7 +947,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # `candle-decode-speedups-bench` and the Windows Iris quant proof setup;
         # 32 since `candle-decode-speedups-bench` moved to its own workflow, whose pinned-Hub stager
         # downloads without a separate lock install.
-        WINDOWS_HUB_LOCK: 33,
+        # 34 since SW-7366 added the dispatch-only `candle-minimax-h3-image-refmod` job.
+        WINDOWS_HUB_LOCK: 34,
         # +1 since SW-6062 added the dispatch-only `candle-minimax-h3-refmod` job.
         LINUX_REFMOD_EXCHANGE_LOCK: 1,
         # `candle-scail2-shared` is the only lane on the py314 Windows lock.
@@ -1713,8 +1715,9 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         # SW-7301 removes one macOS Hub install and the separate Mage oracle install.
         # 54 / 33 after SW-6062 added the dispatch-only RefMod pair; its CPU exchange job installs
         # the hosted-Linux exchange lock once.
-        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 54)
-        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 33)
+        # 55 / 34 after SW-7366 added the dispatch-only H3-Image RefMod probe pair.
+        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 55)
+        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 34)
         self.assertEqual(workflow.count(LINUX_REFMOD_EXCHANGE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SCAIL_HUB_LOCK), 1)
         self.assertEqual(workflow.count(MACOS_H3_IMAGE_REFERENCE_LOCK), 1)

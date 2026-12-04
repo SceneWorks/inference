@@ -21,6 +21,7 @@ use std::path::Path;
 use mlx_rs::ops::{add, concatenate_axis, multiply};
 use mlx_rs::{Array, Dtype};
 
+use gen_core_h3::h3_refmod::refmod_vae_folder;
 use mlx_gen::codecs::{
     LatentCodec, LatentDecoder, LatentNormalization, H3_LEARNED_NORMALIZATION, H3_VIDEO_TILING_LAW,
 };
@@ -359,11 +360,13 @@ impl MiniMaxH3VideoVae {
     }
 
     /// Load **only the encode half** (`encoder.*` + `quant_conv.*`) from a snapshot root — what the
-    /// VAE-only RefMod extractor needs (SW-6056). The 585 decode tensors are never read: the shard
+    /// VAE-only RefMod extractor needs (SW-6056) — out of MiniMax-H3's `vae/` or MiniMax-H3-Image's
+    /// `vae_diffusers/` ([`refmod_vae_folder`]). The 585 decode tensors are never read: the shard
     /// map is lazy and only the accessed set is materialized. `decode` on the result is a typed
     /// error naming the missing half.
     pub fn load_encode_only(root: impl AsRef<Path>, dtype: Dtype) -> Result<Self> {
-        let dir = root.as_ref().join("vae");
+        let folder = refmod_vae_folder(root.as_ref())?;
+        let dir = root.as_ref().join(folder.name());
         let config_path = dir.join("config.json");
         let text = mlx_gen::gen_core::__model_input_choose!(
             std::fs::read_to_string(&config_path),
@@ -375,12 +378,12 @@ impl MiniMaxH3VideoVae {
                 config_path.display()
             ))
         })?;
-        let cfg = MiniMaxH3VaeConfig::from_diffusers_json(&text)?;
+        let cfg = MiniMaxH3VaeConfig::from_refmod_json(&text, folder)?;
         let mut w = Weights::from_dir(&dir)?;
         if w.get("encoder.conv_in.weight").is_none() {
             return Err(Error::Msg(format!(
                 "minimax-h3 vae: {} has no `encoder.*` / `quant_conv.*` tensors; the published \
-                 vae/ component carries the encode half and RefMod extraction needs it",
+                 component carries the encode half and RefMod extraction needs it",
                 dir.display()
             )));
         }

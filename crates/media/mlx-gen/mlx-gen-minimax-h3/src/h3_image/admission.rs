@@ -93,8 +93,15 @@ pub struct ImageRequestShape {
     pub count: u32,
     /// Prompt tokens before truncation; `None` prices the 4096-token maximum.
     pub prompt_tokens: Option<u32>,
-    /// Each edit reference's original `(width, height)`; empty for `text2image`.
+    /// Each native reference image's original `(width, height)`.
     pub references: Vec<(u32, u32)>,
+    /// Each RefMod slot's latent `(height, width)`, copies and frames expanded
+    /// ([`gen_core_h3::h3_image_refmod`]). A slot is a stored latent: it adds DiT rows, and no
+    /// vision, label or VAE-encode work. No reference and no RefMod slot is `text2image`.
+    pub refmods: Vec<(usize, usize)>,
+    /// Whether a denoising-step curve re-mixes the slots, which holds their blurred rows as well
+    /// ([`gen_core_h3::h3_image_refmod::image_step_curve_bytes`]).
+    pub step_curve: bool,
 }
 
 impl ImageRequestShape {
@@ -106,7 +113,32 @@ impl ImageRequestShape {
             count: 1,
             prompt_tokens: None,
             references: Vec::new(),
+            refmods: Vec::new(),
+            step_curve: false,
         }
+    }
+
+    /// The exact geometry of `req`: its output size, each reference's own size and every RefMod
+    /// slot. The prompt is priced at its 4096-token cap.
+    pub fn from_request(req: &mlx_gen::GenerationRequest) -> Result<Self> {
+        let slots = gen_core_h3::h3_image_refmod::request_image_slots(req)?;
+        Ok(Self {
+            width: req.width,
+            height: req.height,
+            count: req.count.max(1),
+            prompt_tokens: None,
+            references: mlx_gen::gen_core::h3_image::edit_reference_images(&req.conditioning)?
+                .iter()
+                .map(|r| (r.width, r.height))
+                .collect(),
+            refmods: slots.refmod_grids(),
+            step_curve: slots.step_curve().is_some(),
+        })
+    }
+
+    /// Whether the request packs any reference slot, native or RefMod.
+    pub fn has_slots(&self) -> bool {
+        !self.references.is_empty() || !self.refmods.is_empty()
     }
 }
 
@@ -540,8 +572,10 @@ fn encoder_weight_bytes() -> u64 {
 struct Rows {
     /// Text-encoder sequence (prompt + an edit's vision tokens and labels).
     text: u64,
-    /// Edit reference rows in the DiT sequence.
+    /// Native reference rows in the DiT sequence.
     reference: u64,
+    /// RefMod slot rows in the DiT sequence.
+    refmod: u64,
     /// Generated image rows.
     image: u64,
     /// Largest single reference's vision patches (pre-merge), for the tower's working set.
@@ -580,6 +614,11 @@ impl Rows {
         Ok(Self {
             text: prompt + vision_tokens + labels,
             reference,
+            refmod: shape
+                .refmods
+                .iter()
+                .map(|&(h, w)| (h as u64 / patch) * (w as u64 / patch))
+                .sum(),
             image,
             vision_patches_max,
             vision_tokens,
@@ -588,8 +627,13 @@ impl Rows {
         })
     }
 
+    /// Every reference slot's rows: native references, then RefMods.
+    fn slots(&self) -> u64 {
+        self.reference + self.refmod
+    }
+
     fn sequence(&self) -> u64 {
-        self.text + self.reference + self.image
+        self.text + self.slots() + self.image
     }
 }
 
@@ -597,14 +641,15 @@ impl Rows {
 /// counts them — what the trainer (SW-7097) prices its train phase over.
 pub fn sequence_rows(shape: &ImageRequestShape) -> Result<(u64, u64, u64)> {
     let rows = Rows::of(shape)?;
-    Ok((rows.text, rows.reference, rows.image))
+    Ok((rows.text, rows.slots(), rows.image))
 }
 
 /// The modulation tables one request's precompute holds: every block, every distinct timestep (the
-/// six steps, plus the reference class on an edit), every modality, at width `a`.
-pub fn modulation_table_bytes(edit: bool, a: u64) -> u64 {
+/// six steps, plus the reference class when the request packs any reference slot), every modality,
+/// at width `a`.
+pub fn modulation_table_bytes(has_slots: bool, a: u64) -> u64 {
     let b = MiniMaxH3ImageDitConfig::default().base;
-    let distinct_timesteps = FIXED_STEPS as u64 + u64::from(edit);
+    let distinct_timesteps = FIXED_STEPS as u64 + u64::from(has_slots);
     MODULATION_PARAMS as u64
         * distinct_timesteps
         * MODALITY_NUM as u64
@@ -692,6 +737,7 @@ pub fn estimate(
     let e = engaged(contract, selection);
     let a = facts.activation_width;
     let count = u64::from(shape.count.max(1));
+    // Native references run the vision tower and the VAE encode; RefMod slots run neither.
     let edit = !shape.references.is_empty();
     let dit = MiniMaxH3ImageDitConfig::default();
     let b = &dit.base;
@@ -708,7 +754,7 @@ pub fn estimate(
         facts.te_bytes()
     };
     let vision_weights = if edit { facts.vision_bytes } else { 0 };
-    let table = modulation_table_bytes(edit, a);
+    let table = modulation_table_bytes(shape.has_slots(), a);
     let (precompute_weights, step_weights) = if e.stream_dit {
         (
             sum([
@@ -771,12 +817,13 @@ pub fn estimate(
     let tile = u64::from(IMAGE_DECODE_TILE_EDGE + 2 * IMAGE_DECODE_OVERLAP).pow(2);
     let widest = vae.block_out_channels.iter().copied().max().unwrap_or(0) as u64;
     let latent_c = vae.latent_channels as u64;
-    let ref_latents = rows.reference * 4 * latent_c * 4;
+    let latent_bytes = |rows: u64| rows * 4 * latent_c * 4;
+    let ref_latents = latent_bytes(rows.slots());
     let encode = if edit {
         sum([
             facts.encoder_bytes,
             tile * widest * 4 * 3,
-            ref_latents,
+            latent_bytes(rows.reference),
             context,
         ])
     } else {
@@ -796,7 +843,7 @@ pub fn estimate(
     let s = rows.sequence();
     let block_elements = 6 * hidden + 5 * inner + 2 * ffn + ffn;
     let step_work = s * block_elements * a
-        + (rows.reference + rows.image) * b.video_patch_dim() as u64 * 4 * 4
+        + (rows.slots() + rows.image) * b.video_patch_dim() as u64 * 4 * 4
         + s * b.attention_head_dim as u64 * 4 * 2
         + attention_operand_bytes(e.attention_chunk, s, a);
     // The LoRA overlay is resident in full at every rung — rung 4's streamed blocks keep their
@@ -814,6 +861,17 @@ pub fn estimate(
         context,
         ref_latents,
         count * latent_c * rows.latent.0 * rows.latent.1 * 4,
+        if shape.step_curve {
+            gen_core_h3::h3_image_refmod::image_step_curve_bytes(
+                rows.slots(),
+                rows.image,
+                b.video_patch_dim() as u64,
+                // Held until the last image: each one packs its own rows from them.
+                true,
+            )
+        } else {
+            0
+        },
     ]);
     let denoise_device = sum([
         precompute_weights.max(
@@ -1408,6 +1466,78 @@ mod tests {
         }
     }
 
+    /// SW-7366: every RefMod slot (each copy of each latent frame) is priced as DiT rows from the
+    /// exact request. A RefMod-only request pays for no vision tower, label or VAE encode, and
+    /// beside a native reference the RefMods change only the denoise phase.
+    #[test]
+    fn refmod_slots_are_priced_as_rows_and_nothing_else() {
+        use mlx_gen::gen_core::refmod::{
+            RefModEntryOptions, RefModLatentTensor, RefModSourceDtype,
+        };
+        use mlx_gen::gen_core::{Conditioning, Image};
+        let refmod = |strength: f32| Conditioning::RefModLatent {
+            latent: RefModLatentTensor::new(
+                [24, 2, 64, 48],
+                vec![0.5; 24 * 2 * 64 * 48],
+                RefModSourceDtype::F16,
+            )
+            .unwrap(),
+            strength,
+            options: RefModEntryOptions {
+                copies: 3,
+                ..Default::default()
+            },
+        };
+        let native = || Conditioning::Reference {
+            image: Image {
+                width: 1024,
+                height: 1024,
+                pixels: vec![0; 1024 * 1024 * 3],
+            },
+            strength: None,
+        };
+        let shape = |conditioning: Vec<Conditioning>| {
+            ImageRequestShape::from_request(&mlx_gen::GenerationRequest {
+                width: 4096,
+                height: 4096,
+                conditioning,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let t2i = ImageRequestShape::text_to_image(4096, 4096);
+        let only = shape(vec![refmod(1.0)]);
+        let rows = Rows::of(&only).unwrap();
+        assert_eq!((rows.text, rows.reference), (4096, 0));
+        assert_eq!(rows.refmod, 6 * 32 * 24);
+        assert_eq!(rows.sequence(), 4096 + 6 * 32 * 24 + 16_384);
+        assert_eq!(shape(vec![refmod(0.0)]), t2i);
+
+        let c = contract(LoadShape::DeferredMaterialization);
+        let facts = ImageMemoryFacts::derived(Some(4));
+        for strategy in [
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedTransformerResidency,
+        ] {
+            let selection = at(&c, strategy);
+            for (with, without) in [
+                (only.clone(), t2i.clone()),
+                (shape(vec![native(), refmod(1.0)]), shape(vec![native()])),
+            ] {
+                let a = estimate(&c, &facts, &with, &selection).unwrap();
+                let b = estimate(&c, &facts, &without, &selection).unwrap();
+                assert_eq!(a.phases[0], b.phases[0], "{strategy:?}: conditioning");
+                assert!(
+                    a.phases[1].device_bytes > b.phases[1].device_bytes,
+                    "{strategy:?}: denoise"
+                );
+                assert_eq!(a.phases[2], b.phases[2], "{strategy:?}: decode");
+            }
+        }
+        // The modulation table holds the slots' 0.999 timestep for RefMods alone.
+        assert!(only.has_slots() && !t2i.has_slots());
+    }
+
     /// Edit: the vision tower is charged in conditioning alongside the text encoder, the
     /// references' copies on the host, their latents' rows in the DiT sequence — up to 16.
     #[test]
@@ -1442,6 +1572,55 @@ mod tests {
             );
             assert_eq!(b.phases[0].host_bytes, 16 * (1024 * 1024 * 3 * 3));
             assert!(b.phases[1].device_bytes > a.phases[1].device_bytes);
+        }
+    }
+
+    /// SW-7368: a denoising-step curve adds the blurred and mixed rows to the denoise phase, with
+    /// native references alone too; a flat curve, or one with no slot to re-mix, adds nothing.
+    #[test]
+    fn a_step_curve_is_priced_in_the_denoise_phase() {
+        use mlx_gen::gen_core::refmod::{RefModComposition, RefModCurveEnvelope};
+        use mlx_gen::gen_core::{Conditioning, Image};
+        let shape = |references: usize, curve: Option<RefModCurveEnvelope>| {
+            let mut req = mlx_gen::gen_core::GenerationRequest {
+                width: 4096,
+                height: 4096,
+                conditioning: vec![Conditioning::MultiReference {
+                    images: vec![
+                        Image {
+                            width: 1024,
+                            height: 1024,
+                            pixels: vec![0; 1024 * 1024 * 3],
+                        };
+                        references
+                    ],
+                }],
+                ..Default::default()
+            };
+            req.extensions.h3_mut().refmods = Some(RefModComposition {
+                step_curve: curve,
+                ..Default::default()
+            });
+            ImageRequestShape::from_request(&req).unwrap()
+        };
+        let fade = Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT);
+        assert_eq!(shape(2, Some(RefModCurveEnvelope::FLAT)), shape(2, None));
+        assert_eq!(shape(0, fade), shape(0, None));
+        let c = contract(LoadShape::DeferredMaterialization);
+        let facts = ImageMemoryFacts::derived(Some(4));
+        let selection = at(&c, MemoryStrategy::BoundedTransformerResidency);
+        let with = estimate(&c, &facts, &shape(2, fade), &selection).unwrap();
+        let without = estimate(&c, &facts, &shape(2, None), &selection).unwrap();
+        // Two 1024 references are 2 x 1024 rows, a 4096 image 16,384, each 96 f32 values.
+        // Five copies: the blurred latents are held through the denoise.
+        let want = (5 * 2 * 1024 + 16_384) * 96 * 4;
+        for (a, b) in with.phases.iter().zip(&without.phases) {
+            let added = if a.phase == MemoryPhase::Denoise {
+                want
+            } else {
+                0
+            };
+            assert_eq!(a.device_bytes, b.device_bytes + added, "{:?}", a.phase);
         }
     }
 }

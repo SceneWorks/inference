@@ -2,7 +2,7 @@
 //! admission pricers.
 //!
 //! The format, latent type, arithmetic and extractor contract live in [`gen_core::refmod`]
-//! (re-exported as [`crate::refmod`]). This module owns the two H3-specific halves:
+//! (re-exported as [`crate::refmod`]). This module owns the H3-specific parts:
 //!
 //! * **request resolution** — [`request_refmods`] turns a request's
 //!   [`Conditioning::RefModLatent`] stack plus its request-level
@@ -12,7 +12,8 @@
 //!   is the denoising-step curve both engines re-mix condition rows by;
 //! * **extraction source preparation** — [`prepare_planned_frames`] executes the pixel half of an
 //!   extraction plan (frame selection, centre crop, resize, minimum size) for one source before the
-//!   VAE sees it; every decision itself is made by [`gen_core::refmod::plan_extraction`].
+//!   VAE sees it; every decision itself is made by [`gen_core::refmod::plan_extraction`];
+//!   [`refmod_vae_folder`] picks the folder of a snapshot the extractor reads its encoder from.
 //!
 //! # Task resolution
 //!
@@ -31,6 +32,50 @@ use gen_core::refmod::{
 use gen_core::{Conditioning, Error, GenerationRequest, Image, Result};
 
 pub use crate::h3_reference::RefModReference;
+
+/// The snapshot folder a RefMod extractor reads the H3 VAE's encode half from.
+///
+/// MiniMax-H3 and MiniMax-H3-Image ship the same encoder: all 118 `encoder.*` / `quant_conv.*`
+/// tensors (721,351,552 bytes, F32) are byte-identical between `MiniMaxAI/MiniMax-H3@939557dc`
+/// `vae/` and `MiniMaxAI/MiniMax-H3-Image@492fd8c4` `vae_diffusers/`, and so are the latent
+/// statistics and every encoder field of the two configs (SW-7370). A RefMod is the same whichever
+/// folder encoded it, so the folder is not part of its metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefModVaeFolder {
+    /// MiniMax-H3's `vae/` (`AutoencoderKLMiniMaxH3`).
+    Video,
+    /// MiniMax-H3-Image's `vae_diffusers/` (`AutoencoderKLMiniMaxH3Image`).
+    Image,
+}
+
+impl RefModVaeFolder {
+    /// The folder's name under the snapshot root.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Video => "vae",
+            Self::Image => "vae_diffusers",
+        }
+    }
+}
+
+/// Which folder of snapshot `root` holds the H3 VAE a RefMod extractor loads: `vae_diffusers/` when
+/// it exists, else `vae/`, each recognised by its `config.json`.
+///
+/// Only MiniMax-H3-Image has a `vae_diffusers/`. A complete download of that repository also has a
+/// `vae/`, but in MiniMax's native layout (`MiniMaxH3ImageVAE`), which no loader here reads, so
+/// `vae/` must not win there. MiniMax-H3 itself has only `vae/`.
+pub fn refmod_vae_folder(root: &std::path::Path) -> Result<RefModVaeFolder> {
+    [RefModVaeFolder::Image, RefModVaeFolder::Video]
+        .into_iter()
+        .find(|folder| root.join(folder.name()).join("config.json").is_file())
+        .ok_or_else(|| {
+            Error::Msg(format!(
+                "RefMod extraction needs the MiniMax-H3 VAE encoder: {} holds neither \
+                 vae/config.json (MiniMax-H3) nor vae_diffusers/config.json (MiniMax-H3-Image)",
+                root.display()
+            ))
+        })
+}
 
 /// Every `(latent, strength, options)` stack row the request carries, in request order,
 /// regardless of strength.
@@ -69,6 +114,17 @@ pub fn request_refmod_resolution(
     conditioning: &[Conditioning],
     composition: Option<&RefModComposition>,
 ) -> Result<RefModResolution> {
+    let identity = RefModComposition::default();
+    // The resolver enforces the row, copy and strength limits, so its blocks always satisfy
+    // `Ref2VaReferences::validate_refmods` (at most 16 rows x 10 copies, strengths in (0, 1]).
+    Ok(resolve_composition(
+        &request_stack_entries(conditioning)?,
+        composition.unwrap_or(&identity),
+    )?)
+}
+
+/// The request's RefMods as the resolver's stack entries, each checked to hold an H3 latent.
+pub fn request_stack_entries(conditioning: &[Conditioning]) -> Result<Vec<RefModStackEntry<'_>>> {
     let mut entries = Vec::new();
     for (i, (latent, strength, options)) in request_refmod_entries(conditioning).enumerate() {
         if latent.channels() != REFMOD_LATENT_CHANNELS {
@@ -80,13 +136,7 @@ pub fn request_refmod_resolution(
         }
         entries.push(RefModStackEntry::for_latent(latent, strength, options));
     }
-    let identity = RefModComposition::default();
-    // The resolver enforces the row, copy and strength limits, so its blocks always satisfy
-    // `Ref2VaReferences::validate_refmods` (at most 16 rows x 10 copies, strengths in (0, 1]).
-    Ok(resolve_composition(
-        &entries,
-        composition.unwrap_or(&identity),
-    )?)
+    Ok(entries)
 }
 
 /// The request's effective RefMod blocks, in packed order — one [`RefModReference`] per resolved
@@ -309,6 +359,37 @@ mod tests {
             height: h,
             pixels: (0..w * h * 3).map(|i| (i % 251) as u8).collect(),
         }
+    }
+
+    /// SW-7370: a MiniMax-H3 snapshot encodes from `vae/`, a MiniMax-H3-Image one from
+    /// `vae_diffusers/` — also when the complete repository's native-layout `vae/` sits beside it —
+    /// and a root with neither names both.
+    #[test]
+    fn the_vae_folder_follows_the_snapshot() {
+        let write = |root: &std::path::Path, folder: &str| {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("config.json"), "{}").unwrap();
+        };
+        for (folders, want) in [
+            (&["vae"][..], RefModVaeFolder::Video),
+            (&["vae_diffusers"], RefModVaeFolder::Image),
+            (&["vae", "vae_diffusers"], RefModVaeFolder::Image),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            folders.iter().for_each(|folder| write(tmp.path(), folder));
+            assert_eq!(refmod_vae_folder(tmp.path()).unwrap(), want, "{folders:?}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder without its config is an unfinished download, not a source.
+        std::fs::create_dir_all(tmp.path().join("vae_diffusers")).unwrap();
+        let e = refmod_vae_folder(tmp.path()).unwrap_err().to_string();
+        assert!(e.contains("vae/config.json"), "{e}");
+        assert!(e.contains("vae_diffusers/config.json"), "{e}");
+        write(tmp.path(), "vae");
+        assert_eq!(
+            refmod_vae_folder(tmp.path()).unwrap(),
+            RefModVaeFolder::Video
+        );
     }
 
     #[test]

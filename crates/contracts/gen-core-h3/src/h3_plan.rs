@@ -19,10 +19,9 @@
 use serde::{Deserialize, Serialize};
 
 use gen_core::h3_image::{
-    edit_reference_images, generation_canvas, minimax_h3_image_pag_capability, reference_vae_size,
-    request_sampler, request_scheduler, validate_min_generation_area,
-    validate_request as validate_image_contract, FIXED_STEPS as H3_IMAGE_FIXED_STEPS,
-    MIN_GENERATION_AREA_DEFAULT, SIZE_STRIDE as IMAGE_STRIDE,
+    edit_reference_images, generation_canvas, minimax_h3_image_pag_capability, request_sampler,
+    request_scheduler, validate_min_generation_area, validate_request as validate_image_contract,
+    FIXED_STEPS as H3_IMAGE_FIXED_STEPS, MIN_GENERATION_AREA_DEFAULT, SIZE_STRIDE as IMAGE_STRIDE,
 };
 use gen_core::h3_memory::window::WindowAllocation;
 use gen_core::multistream::{
@@ -38,6 +37,7 @@ use gen_core::{
     Result, TransformerComponent, VedaRequest,
 };
 
+use crate::h3_image_refmod::{native_reference_tokens, request_image_slots};
 use crate::h3_keyframe::{resolve_keyframe_canvas, resolve_keyframe_slots};
 use crate::h3_memory::{
     resolve_request_frames, validate_request_geometry, NativeBackend, NativeRows,
@@ -911,16 +911,14 @@ impl H3RenderPlan {
 
         let streamed_window = H3StreamedWindowPolicy::from_request_memory(req)?;
         let footprint = H3MemoryFootprintSpec::streamed_default(domain, &envelope, false);
-        let ref_tokens: usize = refs
+        let slots = request_image_slots(req)?;
+        let native_tokens: usize = refs
             .iter()
-            .map(|r| {
-                let (rw, rh) = reference_vae_size(r.width, r.height);
-                ((rw / IMAGE_STRIDE).max(1) as usize) * ((rh / IMAGE_STRIDE).max(1) as usize)
-            })
+            .map(|r| native_reference_tokens(r.width, r.height))
             .sum();
 
         Self::build(H3RenderPlanInput {
-            route: if refs.is_empty() {
+            route: if slots.is_empty() {
                 H3RouteKind::ImageT2i
             } else {
                 H3RouteKind::ImageEdit
@@ -934,9 +932,9 @@ impl H3RenderPlan {
             video_shift: 1.0,
             audio_shift: 1.0,
             seed: req.seed.unwrap_or(1),
-            condition_video_tokens: ref_tokens,
+            condition_video_tokens: native_tokens + slots.refmod_tokens(),
             condition_audio_rows: 0,
-            reference_count: refs.len(),
+            reference_count: slots.len(),
             min_generation_area: Some(MIN_GENERATION_AREA_DEFAULT),
             image_sampler: Some(sampler.name().to_owned()),
             image_scheduler: Some(scheduler.name().to_owned()),
@@ -2011,7 +2009,7 @@ mod tests {
         assert!(video_max_plan.condition_video_tokens < raw_tokens);
 
         // Image edit: `reference_vae_size(4096, 3000)` caps short edge at 2048 -> (2784, 2048).
-        let (expected_iw, expected_ih) = reference_vae_size(4096, 3000);
+        let (expected_iw, expected_ih) = gen_core::h3_image::reference_vae_size(4096, 3000);
         assert_eq!((expected_iw, expected_ih), (2784, 2048));
         let expected_image_tokens =
             (expected_iw / IMAGE_STRIDE) as usize * (expected_ih / IMAGE_STRIDE) as usize;

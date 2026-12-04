@@ -26,32 +26,55 @@ use mlx_gen::gen_core::refmod::{blur_latent, step_curve_mix, RefModCurveEnvelope
 use mlx_gen::{Error, Result};
 use mlx_rs::{Array, Dtype};
 
+use gen_core_h3::h3_image_refmod::H3ImageStepRows;
+
 use crate::conditioning::{keyframe_condition_rows, KeyframeNoise};
 use crate::denoise::{JointStep, JointVelocity};
+use crate::drivers::MlxH3ImageForward;
+
+/// `blur(latent)` of one `[1, C, T, H, W]` condition latent ([`blur_latent`], upstream
+/// `_blur_latent`, factor 8): computed on the host in `f32`, returned in `latent`'s dtype.
+pub fn blurred_latent(latent: &Array) -> Result<Array> {
+    let s = latent.shape().to_vec();
+    if s.len() != 5 || s[0] != 1 {
+        return Err(Error::Msg(format!(
+            "minimax-h3 step curve: a condition latent is [1, C, T, H, W], got {s:?}"
+        )));
+    }
+    let host = latent.as_dtype(Dtype::Float32)?;
+    // One forced readback per condition latent, at conditioning time (never per denoise step).
+    mlx_gen::exec_policy::materialize(&host)?;
+    let shape = [s[1] as usize, s[2] as usize, s[3] as usize, s[4] as usize];
+    let blurred = blur_latent(host.as_slice::<f32>(), shape);
+    Ok(Array::from_slice(&blurred, &s).as_dtype(latent.dtype())?)
+}
+
+/// `s · pristine + (1 − s) · blurred`, row for row.
+fn mix_rows(pristine: &Array, blurred: &Array, s: f32) -> Result<Array> {
+    Ok(pristine
+        .multiply(Array::from_f32(s))?
+        .add(blurred.multiply(Array::from_f32(1.0 - s))?)?)
+}
+
+/// `rows` with its leading `prefix.shape()[1]` condition rows replaced by `prefix`.
+fn replace_prefix(rows: &Array, prefix: &Array) -> Result<Array> {
+    let tail = crate::tensor::slice_axis(rows, 1, prefix.shape()[1], rows.shape()[1])?;
+    Ok(mlx_rs::ops::concatenate_axis(
+        &[prefix.as_dtype(rows.dtype())?, tail],
+        1,
+    )?)
+}
 
 /// The rows of `blur(condition)` for one condition latent — the same noise augmentation (seeded
 /// at `index`) and patchify [`keyframe_condition_rows`] gives the pristine latent, so the two row
-/// blocks mix linearly. The blur ([`blur_latent`], upstream `_blur_latent`, factor 8) runs on the
-/// host in `f32`; the result returns in `condition`'s dtype.
+/// blocks mix linearly.
 pub fn blurred_condition_rows(
     condition: &Array,
     patch: [i32; 3],
     noise: &KeyframeNoise,
     index: usize,
 ) -> Result<Array> {
-    let s = condition.shape().to_vec();
-    if s.len() != 5 || s[0] != 1 {
-        return Err(Error::Msg(format!(
-            "minimax-h3 step curve: a condition latent is [1, C, T, H, W], got {s:?}"
-        )));
-    }
-    let host = condition.as_dtype(Dtype::Float32)?;
-    // One forced readback per condition latent, at conditioning time (never per denoise step).
-    mlx_gen::exec_policy::materialize(&host)?;
-    let shape = [s[1] as usize, s[2] as usize, s[3] as usize, s[4] as usize];
-    let blurred = blur_latent(host.as_slice::<f32>(), shape);
-    let blurred = Array::from_slice(&blurred, &s).as_dtype(condition.dtype())?;
-    keyframe_condition_rows(&blurred, patch, noise, index)
+    keyframe_condition_rows(&blurred_latent(condition)?, patch, noise, index)
 }
 
 /// The blurred rows of every RefMod block, in the order and noise indices
@@ -112,11 +135,7 @@ impl StepCurveRows {
         let Some(s) = step_curve_mix(&self.curve, video_timestep) else {
             return Ok(None);
         };
-        let mixed = self
-            .pristine
-            .multiply(Array::from_f32(s))?
-            .add(self.blurred.multiply(Array::from_f32(1.0 - s))?)?;
-        Ok(Some(mixed))
+        Ok(Some(mix_rows(&self.pristine, &self.blurred, s)?))
     }
 
     /// Condition rows covered.
@@ -154,10 +173,7 @@ impl JointVelocity for StepCurveVelocity<'_> {
         let Some(mixed) = rows.rows_at(step.row_timesteps[0])? else {
             return self.inner.forward(step);
         };
-        let total = step.video_rows.shape()[1];
-        let tail = crate::tensor::slice_axis(step.video_rows, 1, n, total)?;
-        let video_rows =
-            mlx_rs::ops::concatenate_axis(&[mixed.as_dtype(step.video_rows.dtype())?, tail], 1)?;
+        let video_rows = replace_prefix(step.video_rows, &mixed)?;
         self.inner.forward(&JointStep {
             index: step.index,
             layout: step.layout,
@@ -166,6 +182,78 @@ impl JointVelocity for StepCurveVelocity<'_> {
             adaln_indices: step.adaln_indices,
             row_timesteps: step.row_timesteps,
         })
+    }
+}
+
+/// The H3-Image twin of [`StepCurveVelocity`] (SW-7368): every evaluation of one denoising step, the
+/// perturbed PAG pass included, sees that step's reference rows, and the sampler's own rows keep the
+/// unchanged ones. With no rows (no step curve on the request) it is a pass-through.
+pub struct StepCurveImageForward<M> {
+    inner: M,
+    rows: Option<H3ImageStepRows<Array>>,
+}
+
+impl<M: MlxH3ImageForward> StepCurveImageForward<M> {
+    pub fn new(inner: M, rows: Option<H3ImageStepRows<Array>>) -> Self {
+        Self { inner, rows }
+    }
+
+    /// `image_rows` with the reference rows of `step`, or `None` when they are already right.
+    fn remixed(&mut self, step: usize, image_rows: &Array) -> Result<Option<Array>> {
+        let references = self.inner.num_reference_rows();
+        let Some(rows) = &mut self.rows else {
+            return Ok(None);
+        };
+        let Some(mixed) = rows.at(step, |clean, blurred, s| -> Result<Array> {
+            let mixed = mix_rows(clean, blurred, s)?;
+            mlx_gen::exec_policy::materialize(&mixed)?;
+            Ok(mixed)
+        })?
+        else {
+            return Ok(None);
+        };
+        if mixed.shape()[1] != references {
+            return Err(Error::Msg(format!(
+                "minimax-h3-image step curve: the layout reserves {references} reference rows, the \
+                 curve holds {}",
+                mixed.shape()[1]
+            )));
+        }
+        Ok(Some(replace_prefix(image_rows, mixed)?))
+    }
+}
+
+impl<M: MlxH3ImageForward> MlxH3ImageForward for StepCurveImageForward<M> {
+    fn sigmas(&self) -> &[f32] {
+        self.inner.sigmas()
+    }
+
+    fn timesteps(&self) -> &[f32] {
+        self.inner.timesteps()
+    }
+
+    fn num_reference_rows(&self) -> i32 {
+        self.inner.num_reference_rows()
+    }
+
+    fn forward_cond(&mut self, step: usize, image_rows: &Array) -> Result<Array> {
+        let remixed = self.remixed(step, image_rows)?;
+        self.inner
+            .forward_cond(step, remixed.as_ref().unwrap_or(image_rows))
+    }
+
+    fn forward_perturbed(
+        &mut self,
+        step: usize,
+        image_rows: &Array,
+        perturbed_layers: &[u32],
+    ) -> Result<Array> {
+        let remixed = self.remixed(step, image_rows)?;
+        self.inner.forward_perturbed(
+            step,
+            remixed.as_ref().unwrap_or(image_rows),
+            perturbed_layers,
+        )
     }
 }
 
@@ -206,5 +294,103 @@ mod tests {
             "x = 1 is fully blurred"
         );
         assert!(StepCurveRows::new(p, block(2, 1.0), RefModCurveEnvelope::FLAT).is_err());
+    }
+
+    /// `(step, perturbed pass, packed rows)`.
+    type Evaluation = (usize, bool, Vec<f32>);
+
+    /// Records the rows each evaluation was given and returns them as its velocity.
+    struct Recorder {
+        schedule: crate::denoise::SigmaSchedule,
+        seen: std::rc::Rc<std::cell::RefCell<Vec<Evaluation>>>,
+    }
+
+    impl MlxH3ImageForward for Recorder {
+        fn sigmas(&self) -> &[f32] {
+            self.schedule.sigmas()
+        }
+
+        fn timesteps(&self) -> &[f32] {
+            self.schedule.timesteps()
+        }
+
+        fn num_reference_rows(&self) -> i32 {
+            2
+        }
+
+        fn forward_cond(&mut self, step: usize, image_rows: &Array) -> Result<Array> {
+            let rows = image_rows.as_slice::<f32>().to_vec();
+            self.seen.borrow_mut().push((step, false, rows));
+            Ok(image_rows.clone())
+        }
+
+        fn forward_perturbed(&mut self, step: usize, rows: &Array, _: &[u32]) -> Result<Array> {
+            let rows_seen = rows.as_slice::<f32>().to_vec();
+            self.seen.borrow_mut().push((step, true, rows_seen));
+            Ok(rows.clone())
+        }
+    }
+
+    /// SW-7368: on the image route every evaluation of a step, the perturbed pass included, sees
+    /// `s · clean + (1 − s) · blurred` reference rows, under every sampler; the sampler's own
+    /// reference rows never change; and without a curve the evaluations see exactly those. A recorder
+    /// stands in for the DiT. The other backend's test of this name pins the same numbers.
+    #[test]
+    fn image_evaluations_see_the_step_s_reference_rows() {
+        use crate::drivers::step_packed_image_rows;
+        use mlx_gen::gen_core::h3_image::{
+            minimax_h3_image_pag_capability, H3ImageSampler, H3ImageScheduler,
+        };
+        let schedule =
+            crate::denoise::SigmaSchedule::h3_image(H3ImageScheduler::Published).unwrap();
+        let pag = minimax_h3_image_pag_capability()
+            .resolve(Some(&mlx_gen::gen_core::PagConfig {
+                scale: 1.2,
+                ..Default::default()
+            }))
+            .unwrap();
+        let (clean, blurred) = (block(2, 1.0), block(2, -0.5));
+        // The published sigmas: a straight 1 -> 0 fade.
+        let mixes: Vec<f32> = schedule.timesteps().iter().map(|t| 1.0 - t).collect();
+        assert_eq!(mixes[0], 1.0);
+        for sampler in [
+            H3ImageSampler::Euler,
+            H3ImageSampler::EulerAncestral,
+            H3ImageSampler::lcm_default(),
+        ] {
+            for curved in [false, true] {
+                let seen = std::rc::Rc::default();
+                let recorder = Recorder {
+                    schedule: schedule.clone(),
+                    seen: std::rc::Rc::clone(&seen),
+                };
+                let rows = curved
+                    .then(|| H3ImageStepRows::new(clean.clone(), blurred.clone(), mixes.clone()));
+                let mut model = StepCurveImageForward::new(recorder, rows);
+                let mut x =
+                    mlx_rs::ops::concatenate_axis(&[clean.clone(), block(3, 0.25)], 1).unwrap();
+                for step in 0..6 {
+                    x = step_packed_image_rows(&mut model, &sampler, Some(&pag), 7, step, &x, None)
+                        .unwrap();
+                    assert_eq!(x.as_slice::<f32>()[..8], *clean.as_slice::<f32>());
+                }
+                let seen = seen.borrow();
+                assert!(seen.iter().any(|(_, perturbed, _)| *perturbed));
+                assert_eq!(
+                    seen.iter().filter(|(_, perturbed, _)| !perturbed).count(),
+                    6
+                );
+                for (step, _, rows) in seen.iter() {
+                    let s = if curved { mixes[*step] } else { 1.0 };
+                    let want = clean
+                        .as_slice::<f32>()
+                        .iter()
+                        .zip(blurred.as_slice::<f32>());
+                    for (got, (c, b)) in rows[..8].iter().zip(want) {
+                        assert!((got - (s * c + (1.0 - s) * b)).abs() < 1e-5, "step {step}");
+                    }
+                }
+            }
+        }
     }
 }
