@@ -396,7 +396,7 @@ fn a_prepared_tier_answers_as_a_tier_quantized_at_load() {
                     let (out, ids) = run(
                         provider,
                         &TextLlmRequest {
-                            speculative: Some(speculative.clone()),
+                            speculative: Some(speculative),
                             ..request(vec![Content::text("Hello there.")])
                         },
                     );
