@@ -44,12 +44,12 @@ def write_snapshot(folder, shards=TENSORS, bits=None, tokenizer="tokenizer-compa
     for file, entries in shards.items():
         write_shard(folder / file, entries)
     (folder / tokenizer).parent.mkdir(exist_ok=True)
-    (folder / tokenizer).write_text("tokenizer")
-    (folder / "config.json").write_text(json.dumps({"quantization": {"bits": bits}} if bits else {}))
+    (folder / tokenizer).write_text("tokenizer", encoding="utf-8")
+    (folder / "config.json").write_text(json.dumps({"quantization": {"bits": bits}} if bits else {}), encoding="utf-8")
     index = {"weight_map": {name: file for file, entries in shards.items() for name in entries}}
-    (folder / "model.safetensors.index.json").write_text(json.dumps(index))
+    (folder / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
     for name in ("generation_config.json", "processor_config.json", "tokenizer_config.json"):
-        (folder / name).write_text("{}")
+        (folder / name).write_text("{}", encoding="utf-8")
 
 
 def hub_files(files):
@@ -196,7 +196,7 @@ class BuildTests(unittest.TestCase):
         self.snapshot = self.root / "snapshot"
         write_snapshot(self.snapshot)
         for name in ("LICENSE", "README.md", ".gitattributes"):
-            (self.snapshot / name).write_text(f"the source's {name}")
+            (self.snapshot / name).write_text(f"the source's {name}", encoding="utf-8")
         self.source = {path.relative_to(self.snapshot).as_posix(): path.read_bytes()
                        for path in self.snapshot.rglob("*") if path.is_file()}
         self.hub = FakeHub()
@@ -207,7 +207,7 @@ class BuildTests(unittest.TestCase):
         output = self.root / f"output-{run}"
         output.mkdir()
         acceptance.write_json(output / "plan.json", {**plan(**request), "snapshot": str(self.snapshot)})
-        (output / tiers.DIFFERENCES).write_text("{}")
+        (output / tiers.DIFFERENCES).write_text("{}", encoding="utf-8")
         rows = [{"path": row.rfilename, "bytes": row.size, "kind": "lfs_sha256" if row.lfs else "git_blob_sha1",
                  "digest": row.lfs["sha256"] if row.lfs else row.blob_id} for row in hub_files(self.source)]
         acceptance.write_json(output / "hub-snapshots-receipt.json",
@@ -299,7 +299,7 @@ class CheckTierTests(unittest.TestCase):
                 "model.language_model.b.biases": b"b"}}
             write_snapshot(folder, shards, bits=4, tokenizer="tokenizer.json")
             for name in ("LICENSE", *tiers.DOCUMENTS):
-                (folder / name).write_text("x")
+                (folder / name).write_text("x", encoding="utf-8")
             files = {path.name: path for path in folder.iterdir()}
             tiers.check_tier("q4", files, names)
             for message, broken in (
