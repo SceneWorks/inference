@@ -2667,8 +2667,7 @@ mod dflash_graphs {
     ) -> Result<Tensor> {
         let body = &dflash.body;
         let t = embeds.dim(1)?;
-        if t < 2
-            || t > MAX_DEVICE_STEP_TOKENS
+        if !(2..=MAX_DEVICE_STEP_TOKENS).contains(&t)
             || ctx.ring.is_none()
             || stream_capture_refusal(&body.device).is_some()
             || ctx.graphs.borrow().refused.is_some()

@@ -1644,6 +1644,7 @@ mod cuda {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_and_shape_with_state(
         logits: &Tensor,
         masks: Option<&Tensor>,

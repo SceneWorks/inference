@@ -276,7 +276,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: false,
-        reason: "run 44516873473: DFlash2 2.00x plain vs MTP 2.04x — loses on every prompt (post-SW-7353 CUDA re-measure pending)",
+        reason: "run 47280977455 (SW-F391): DFlash2 73.8 tok/s (1.73x off) vs MTP 64.4 tok/s (1.56x off) — 1.11x decode mean but min 0.88x (does not beat MTP on every prompt); baseline run 44516873473 2.00x plain vs MTP 2.04x",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
@@ -289,8 +289,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         backend: crate::DecodeBackend::CandleCuda,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
-        prefer: false,
-        reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live CUDA bf16 benchmark vs MTP pending",
+        prefer: true,
+        reason: "run 47280977455 (SW-F391): DFlash2 60.1 tok/s (2.74x off) vs MTP 41.8 tok/s (2.00x off) — 1.37x decode (min 1.01x), 1.47x request; beats MTP on every prompt",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
