@@ -116,15 +116,19 @@ impl Asset {
     /// wholly within the pin callback cannot substitute different tensor/config/tokenizer bytes.
     pub fn authenticated_bytes(&self) -> gen_core::Result<Vec<u8>> {
         self.pin.read_unchanged(|p| {
-            let bytes = candle_gen::candle_core::safetensors::read_file_bytes(p)?;
-            self.verify_owned_bytes(&bytes)?;
+            let (bytes, digest) = read_and_hash(p)?;
+            self.verify_digest(bytes.len() as u64, &digest)?;
             Ok(bytes)
         })
     }
+    #[cfg(test)]
     pub(crate) fn verify_owned_bytes(&self, bytes: &[u8]) -> gen_core::Result<()> {
+        self.verify_digest(bytes.len() as u64, &Sha256::digest(bytes).into())
+    }
+    fn verify_digest(&self, bytes: u64, digest: &[u8; 32]) -> gen_core::Result<()> {
         if self.repo == IMPORTED_TRANSFORMER_REPOSITORY {
-            if bytes.len() as u64 != self.pin.target_fingerprint().size
-                || Sha256::digest(bytes)[..] != self.pin.require_content_sha256()?[..]
+            if bytes != self.pin.target_fingerprint().size
+                || digest != self.pin.require_content_sha256()?
             {
                 return Err(gen_core::Error::Unsupported(
                     "imported transformer bytes changed".into(),
@@ -134,8 +138,7 @@ impl Asset {
         }
         #[cfg(feature = "test-support")]
         if let Some(expected) = self.fixture_digest {
-            let actual = Sha256::digest(bytes);
-            if actual[..] != expected[..] || actual[..] != self.pin.require_content_sha256()?[..] {
+            if *digest != expected || digest != self.pin.require_content_sha256()? {
                 return Err(gen_core::Error::Unsupported(
                     "synthetic fixture consumed bytes changed".into(),
                 ));
@@ -146,10 +149,10 @@ impl Asset {
             moss_image_asset(self.repo, self.revision, &self.relative).ok_or_else(|| {
                 gen_core::Error::Unsupported("MOSS file outside frozen manifest".into())
             })?;
-        let digest = Sha256::digest(bytes);
-        if bytes.len() as u64 != expected.bytes
-            || format!("{digest:x}") != expected.sha256
-            || digest[..] != self.pin.require_content_sha256()?[..]
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        if bytes != expected.bytes
+            || hex != expected.sha256
+            || digest != self.pin.require_content_sha256()?
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "MOSS actual consumed bytes differ from authenticated asset {}",
@@ -158,6 +161,45 @@ impl Asset {
         }
         Ok(())
     }
+}
+/// Read a whole file while another thread hashes the chunks already in the buffer. A multi-gigabyte
+/// shard costs the slower of the two instead of their sum, in the one buffer it always needed, and
+/// the digest still covers exactly the returned bytes.
+fn read_and_hash(path: &Path) -> std::io::Result<(Vec<u8>, [u8; 32])> {
+    const CHUNK: usize = 8 * 1024 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len();
+    let context = gen_core::LoadActivityContext::capture();
+    context.reset_file(path);
+    let activity = context.file(gen_core::LoadActivityPhase::Loading, path, Some(total));
+    let size = usize::try_from(total)
+        .map_err(|_| std::io::Error::other("file size exceeds address space"))?;
+    let mut data = vec![0u8; size];
+    let digest = std::thread::scope(|scope| {
+        let (filled, chunks) = std::sync::mpsc::channel::<&[u8]>();
+        let hasher = scope.spawn(move || {
+            let mut hash = Sha256::new();
+            chunks.iter().for_each(|chunk| hash.update(chunk));
+            hash.finalize().into()
+        });
+        let mut rest = data.as_mut_slice();
+        let mut read = 0;
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at_mut(rest.len().min(CHUNK));
+            file.read_exact(chunk)?;
+            read += chunk.len() as u64;
+            activity.update(read);
+            filled
+                .send(chunk)
+                .map_err(|_| std::io::Error::other("hashing thread stopped"))?;
+            rest = tail;
+        }
+        drop(filled);
+        hasher
+            .join()
+            .map_err(|_| std::io::Error::other("hashing thread panicked"))
+    })?;
+    Ok((data, digest))
 }
 #[derive(Clone)]
 pub(crate) struct Sources {
@@ -657,6 +699,21 @@ impl Sources {
             spec: spec.clone(),
             headers,
         })
+    }
+    /// Whether both loads read byte-identical sealed files under `directory`.
+    pub fn same_component(&self, other: &Self, directory: &str) -> bool {
+        let files = |sources: &Self| {
+            sources
+                .ordinary
+                .iter()
+                .filter(|a| a.relative.starts_with(directory))
+                .map(|a| {
+                    let sha = a.pin.require_content_sha256().ok().copied();
+                    sha.map(|sha| (a.relative.clone(), sha))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        files(self).is_some_and(|mine| !mine.is_empty() && Some(mine) == files(other))
     }
     pub fn ensure_unchanged(&self) -> gen_core::Result<()> {
         // Optional DMD closures are authenticated only when selected by assets(mode).
@@ -1308,6 +1365,18 @@ mod header_cpu_tests {
         out.extend(h);
         out.resize(out.len() + 131072, 0);
         out
+    }
+    #[test]
+    fn overlapped_hashing_covers_exactly_the_returned_bytes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // Empty, below, at and across the chunk boundary.
+        for size in [0, 5, 8 << 20, (16 << 20) + 3] {
+            let expected: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            std::fs::write(file.path(), &expected).unwrap();
+            let (bytes, digest) = read_and_hash(file.path()).unwrap();
+            assert!(bytes == expected);
+            assert_eq!(digest[..], Sha256::digest(&expected)[..]);
+        }
     }
     #[test]
     fn external_control_stops_cold_stream_and_refuses_warm_cache() {

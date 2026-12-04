@@ -1309,6 +1309,121 @@ mod tests {
         assert!(scope.try_snapshots().is_err());
     }
 
+    /// The registry hands out wrapped generators, so reconfiguration reaches a provider only through
+    /// the wrapper, and the wrapper must afterwards describe and guard the new load.
+    #[test]
+    fn a_registry_generator_moves_its_receipt_scope_with_a_source_reconfiguration() {
+        use crate::{Generator, Result};
+        struct Provider {
+            descriptor: crate::ModelDescriptor,
+            accept: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Generator for Provider {
+            fn descriptor(&self) -> &crate::ModelDescriptor {
+                &self.descriptor
+            }
+            fn validate(&self, _: &crate::GenerationRequest) -> Result<()> {
+                Ok(())
+            }
+            fn generate(
+                &self,
+                _: &crate::GenerationRequest,
+                _: &mut dyn FnMut(crate::Progress),
+            ) -> Result<crate::GenerationOutput> {
+                Ok(crate::GenerationOutput::Images(vec![]))
+            }
+            fn supports_source_reconfiguration(&self) -> bool {
+                true
+            }
+            fn try_reconfigure_sources(&mut self, _: &crate::LoadSpec) -> Result<bool> {
+                Ok(self.accept.load(std::sync::atomic::Ordering::Relaxed))
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let [shared, old, new] = ["text", "old", "new"].map(|name| {
+            let path = temp.path().join(format!("{name}.safetensors"));
+            std::fs::write(&path, name).unwrap();
+            path
+        });
+        let spec = |transformer: &std::path::Path| {
+            let mut spec = crate::LoadSpec::new(crate::WeightsSource::File(shared.clone()));
+            spec.components.insert(
+                "transformer".into(),
+                crate::WeightsSource::File(transformer.into()),
+            );
+            spec.prepare_with_file_pins(
+                [shared.as_path(), transformer].map(|p| crate::PinnedWeightsFile::pin(p).unwrap()),
+            )
+            .unwrap();
+            spec
+        };
+        let (first, second) = (spec(&old), spec(&new));
+        let scope = crate::CheckpointReceiptScope::for_load(&first).unwrap();
+        let observed = || {
+            Ok(CheckpointWeightFacts::new(
+                &mixed_plan(),
+                nvfp4_capability(),
+                honest_receipt(),
+            )?)
+        };
+        scope.with(|| {
+            for path in [&shared, &old] {
+                crate::CheckpointReceiptScope::register(std::slice::from_ref(path), observed);
+            }
+        });
+        let accept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut generator = crate::generator::ReceiptGenerator {
+            inner: Box::new(Provider {
+                descriptor: crate::ModelDescriptor {
+                    encoder_contract: None,
+                    denoiser_output_latent_space: None,
+                    control_kinds: None,
+                    required_components: &[],
+                    id: "reconfigurable",
+                    family: "test",
+                    backend: "candle",
+                    modality: crate::Modality::Image,
+                    capabilities: Default::default(),
+                },
+                accept: accept.clone(),
+            }),
+            scope,
+        };
+        let files = |generator: &crate::generator::ReceiptGenerator| {
+            generator
+                .checkpoint_weight_facts_by_source()
+                .iter()
+                .map(|facts| {
+                    let path = facts.source_binding().unwrap().canonical_path();
+                    path.file_stem().unwrap().to_str().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let generate = |generator: &crate::generator::ReceiptGenerator| {
+            generator.generate(&Default::default(), &mut |_| {})
+        };
+        assert_eq!(files(&generator), ["old", "text"]);
+        assert!(!generator.try_reconfigure_sources(&second).unwrap());
+        assert_eq!(
+            files(&generator),
+            ["old", "text"],
+            "a refusal moves nothing"
+        );
+
+        accept.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(generator.supports_source_reconfiguration());
+        assert!(generator.try_reconfigure_sources(&second).unwrap());
+        assert_eq!(files(&generator), ["text"], "only the shared file's reader");
+        std::fs::write(&old, "the previous load's file no longer matters").unwrap();
+        generate(&generator).unwrap();
+        std::fs::write(&new, "the current load's file does").unwrap();
+        assert!(generate(&generator).is_err());
+        assert!(
+            generator.try_reconfigure_sources(&second).is_err(),
+            "a changed source must not reach the provider"
+        );
+    }
+
     #[test]
     fn prepared_secondary_binding_never_replaces_primary_and_early_unprepared_pin_detects_retarget()
     {

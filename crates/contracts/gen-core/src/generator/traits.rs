@@ -68,6 +68,26 @@ pub trait Generator {
         Ok(false)
     }
 
+    /// Whether this provider can move to another load of the same provider in place, keeping the
+    /// components both loads share. See [`Self::try_reconfigure_sources`].
+    fn supports_source_reconfiguration(&self) -> bool {
+        false
+    }
+
+    /// Become the generator a cold load of `spec` would build, keeping only the already loaded
+    /// components whose authenticated sources and load dtype are identical in both loads.
+    /// The cache owner calls this exclusively, for a load with the same provider id and execution
+    /// policy; every other load field may differ.
+    ///
+    /// A provider must run the checks of its cold construction, release (and drain) everything it
+    /// does not keep, allocate no new weights, and report what it kept through
+    /// [`Self::retained_weight_bytes`], because the next request is admitted against that credit.
+    /// `false` and an error both leave the instance unchanged; `false` requests the ordinary cold
+    /// load.
+    fn try_reconfigure_sources(&mut self, _spec: &crate::LoadSpec) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Materialized weights owned by this exact loaded, planned video generator.
     /// They remain live throughout the request. A caller can deduct them once from a
     /// gross cold price when its committed snapshot already contains those same bytes.

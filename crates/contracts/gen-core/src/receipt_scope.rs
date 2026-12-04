@@ -47,6 +47,44 @@ impl CheckpointReceiptScope {
         }
     }
 
+    /// The scope of a provider that moved to `spec` in place. A measurement follows the component it
+    /// describes only when both loads seal every one of its files with the same content; anything
+    /// else belongs to the previous load.
+    pub(crate) fn for_reconfigured_load(&self, spec: &LoadSpec) -> crate::Result<Self> {
+        let next = Self::for_load(spec)?;
+        let sealed = |spec: &LoadSpec, path: &Path| {
+            let pin = spec.prepared_file_pins().get(path);
+            let pin = match (pin, spec.source_inventory()) {
+                (None, Some(inventory)) => inventory.member_pin(path).ok().flatten(),
+                (pin, _) => pin,
+            };
+            pin.and_then(|pin| pin.require_content_sha256().ok().copied())
+        };
+        let shared = |paths: &[PathBuf]| {
+            self.prepared.as_ref().is_some_and(|previous| {
+                paths.iter().all(|path| {
+                    let content = sealed(previous, path);
+                    content.is_some() && content == sealed(spec, path)
+                })
+            })
+        };
+        fn carry<V: Clone>(
+            from: &Mutex<BTreeMap<Vec<PathBuf>, V>>,
+            to: &Mutex<BTreeMap<Vec<PathBuf>, V>>,
+            shared: impl Fn(&[PathBuf]) -> bool,
+        ) {
+            let from = from.lock().unwrap_or_else(|e| e.into_inner());
+            to.lock().unwrap_or_else(|e| e.into_inner()).extend(
+                from.iter()
+                    .filter(|(paths, _)| shared(paths))
+                    .map(|(paths, value)| (paths.clone(), value.clone())),
+            );
+        }
+        carry(&self.sources, &next.sources, shared);
+        carry(&self.readers, &next.readers, shared);
+        Ok(next)
+    }
+
     /// Install this load only for the dynamic extent of the callback, restoring its parent on unwind.
     pub fn with<T>(&self, f: impl FnOnce() -> T) -> T {
         struct Restore(Option<CheckpointReceiptScope>);

@@ -317,6 +317,56 @@ mod tests {
     fn full_image_caption_sft_lokr_uncached_both_rose_resume_reentry() -> gen_core::Result<()> {
         run(3)
     }
+    /// Loads only: the real text encoder and decoder of the fixture survive a move to another load
+    /// exactly when that load seals the same files, and stay charged while they do.
+    #[test]
+    fn source_reconfiguration_keeps_the_loaded_text_encoder_and_decoder() -> gen_core::Result<()> {
+        let root = tempfile::tempdir()?;
+        let build = |name: &str, change: Option<&str>| -> gen_core::Result<_> {
+            let fixture = Fixture::create(&root.path().join(name))?;
+            let mut sources = fixture.sources(MossImageVariant::Sft, Vec::new())?;
+            if let Some(directory) = change {
+                // Never read here: one more byte is another component as far as any seal can tell.
+                let asset = sources
+                    .ordinary
+                    .iter_mut()
+                    .find(|a| a.relative.starts_with(directory))
+                    .expect("component file");
+                let path = asset.pin.loader_path().to_owned();
+                let mut bytes = std::fs::read(&path)?;
+                bytes.push(0);
+                std::fs::write(&path, bytes)?;
+                let previous = *asset.pin.require_content_sha256()?;
+                asset.pin = PinnedWeightsFile::pin(path)?;
+                if let Some(headers) = sources.headers.remove(&previous) {
+                    let sha = *asset.pin.require_content_sha256()?;
+                    sources.headers.insert(sha, headers);
+                }
+            }
+            crate::MossImageGenerator::from_sources(MossImageVariant::Sft, sources, Device::Cpu)
+        };
+        let loaded = |name: &str| -> gen_core::Result<_> {
+            let mut generator = build(name, None)?;
+            let text = generator.sources.text(&Device::Cpu)?;
+            let text_bytes = text.weight_census().total().resident_bytes;
+            let vae = generator.sources.vae(&Device::Cpu)?;
+            let state = generator.state.get_mut().expect("unpoisoned");
+            (state.text, state.vae) = (Some(text), Some(vae));
+            let all = generator.retained_weight_bytes().expect("census");
+            assert!(text_bytes > 0 && all > text_bytes);
+            Ok((generator, text_bytes, all))
+        };
+        let (mut generator, _, all) = loaded("same")?;
+        assert!(generator.adopt(build("same-next", None)?)?);
+        assert_eq!(generator.retained_weight_bytes(), Some(all));
+        let (mut generator, text, _) = loaded("vae")?;
+        assert!(generator.adopt(build("vae-next", Some("vae/"))?)?);
+        assert_eq!(generator.retained_weight_bytes(), Some(text));
+        let (mut generator, text, all) = loaded("text")?;
+        assert!(generator.adopt(build("text-next", Some("text_encoder/"))?)?);
+        assert_eq!(generator.retained_weight_bytes(), Some(all - text));
+        Ok(())
+    }
     #[test]
     fn header_only_demand_profile() -> gen_core::Result<()> {
         let root = tempfile::tempdir()?;
