@@ -92,8 +92,12 @@ pub trait VlmDecode: Decode {
     /// `positions` **and DeepStack feature fusion**, returning last-position logits `[1, vocab]`.
     /// `cache` is the decoder's own cache (from [`Decode::make_cache`]); each impl downcasts it
     /// internally. Unifies the two backbones' deepstack-prefill methods under one name.
+    ///
+    /// `input_ids` are the tokens `embeds` stand for, visual rows as their placeholder tokens.
+    /// Qwen4's lookup hashes them; every other decoder ignores them.
     fn prefill_with_deepstack(
         &self,
+        input_ids: &[i32],
         embeds: &Array,
         positions: [&[i32]; 3],
         cache: &mut dyn KvCache,

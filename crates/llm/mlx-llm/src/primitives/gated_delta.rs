@@ -1620,6 +1620,20 @@ fn causal_depthwise_conv_traced_impl(
     ))
 }
 
+/// A causal depthwise conv whose taps are `dilation` rows apart, then SiLU, rounding as the frozen
+/// Transformers path does. `cat` `[B, (K - 1) * dilation + S, C]` is the input after the rows
+/// before it, `weight` `[C, K]`; returns `[B, S, C]`.
+pub(crate) fn dilated_causal_depthwise_conv(
+    cat: &Array,
+    weight: &Array,
+    dilation: i32,
+) -> Result<Array> {
+    let s = cat.shape()[1] - (weight.shape()[1] - 1) * dilation;
+    depthwise_conv_windows(cat, cat.dtype(), weight, true, |j| {
+        slice_seq(cat, j * dilation, j * dilation + s)
+    })
+}
+
 /// The short conv's arithmetic over caller-chosen input windows: `window(j)` is the `[B, S, C]`
 /// input each output row multiplies with tap `j` (`0` the oldest). One body for the linear conv
 /// (contiguous slices) and the tree conv (each row's ancestor rows), so both round identically.
