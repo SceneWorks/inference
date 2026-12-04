@@ -673,70 +673,76 @@ fn pack_mlx_affine_q8(weight: &Tensor, group_size: usize) -> (Tensor, Tensor, Te
 
 /// A stored MLX-affine Q8 decoder must reconstruct each projection's logical input width from its
 /// sidecars. Treating the shortened U32 matrix as dense reproduces the terminal LTX-2.5 failure:
-/// an activation with the real hidden width contracts against `hidden / 4` instead.
+/// an activation with the real hidden width contracts against `hidden / 4` instead. Phi-3 covers
+/// the fused `qkv_proj` / `gate_up_proj`, which stay whole and are split after the projection.
 #[test]
 #[ignore = "model inference; explicit model workflow only"]
 fn mlx_affine_q8_decoder_uses_logical_projection_widths() {
     const GROUP: usize = 32;
-    let mut case = llama();
-    let dense_cfg = ModelConfig::from_json(&case.config).unwrap();
-    let dense_model = CausalLm::from_weights(
-        &Weights::from_map(case.weights.clone(), Device::Cpu),
-        "",
-        dense_cfg,
-    )
-    .unwrap();
-    let dense_logits = dense_model
-        .decode_logits(
-            &input_ids(&PROMPT, &Device::Cpu).unwrap(),
-            &mut dense_model.new_cache(),
-            0,
+    for mut case in [llama(), phi3()] {
+        let dense_cfg = ModelConfig::from_json(&case.config).unwrap();
+        let dense_model = CausalLm::from_weights(
+            &Weights::from_map(case.weights.clone(), Device::Cpu),
+            "",
+            dense_cfg,
         )
         .unwrap();
+        let dense_logits = dense_model
+            .decode_logits(
+                &input_ids(&PROMPT, &Device::Cpu).unwrap(),
+                &mut dense_model.new_cache(),
+                0,
+            )
+            .unwrap();
 
-    case.config["quantization"] = json!({
-        "bits": 8,
-        "group_size": GROUP,
-        "mode": "affine"
-    });
-    let projection_keys = case
-        .weights
-        .keys()
-        .filter(|key| key.ends_with("_proj.weight"))
-        .cloned()
-        .collect::<Vec<_>>();
-    assert!(!projection_keys.is_empty());
-    for key in projection_keys {
-        let weight = case.weights.remove(&key).unwrap();
-        let (packed, scales, biases) = pack_mlx_affine_q8(&weight, GROUP);
-        let stem = key.strip_suffix(".weight").unwrap().to_owned();
-        case.weights.insert(key, packed);
-        case.weights.insert(format!("{stem}.scales"), scales);
-        case.weights.insert(format!("{stem}.biases"), biases);
+        case.config["quantization"] = json!({
+            "bits": 8,
+            "group_size": GROUP,
+            "mode": "affine"
+        });
+        let projection_keys = case
+            .weights
+            .keys()
+            .filter(|key| key.ends_with("_proj.weight"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!projection_keys.is_empty());
+        for key in projection_keys {
+            let weight = case.weights.remove(&key).unwrap();
+            let (packed, scales, biases) = pack_mlx_affine_q8(&weight, GROUP);
+            let stem = key.strip_suffix(".weight").unwrap().to_owned();
+            case.weights.insert(key, packed);
+            case.weights.insert(format!("{stem}.scales"), scales);
+            case.weights.insert(format!("{stem}.biases"), biases);
+        }
+
+        let cfg = ModelConfig::from_json(&case.config).unwrap();
+        let stored_quant = cfg.quantization;
+        let model = CausalLm::from_weights_with(
+            &Weights::from_map(case.weights, Device::Cpu),
+            "",
+            cfg,
+            stored_quant,
+        )
+        .expect("packed Q8 projections load by logical, not stored, width");
+        let mut cache = model.new_cache();
+        let logits = model
+            .decode_logits(&input_ids(&PROMPT, &Device::Cpu).unwrap(), &mut cache, 0)
+            .unwrap();
+        assert_eq!(logits.dims(), &[1, VOCAB]);
+        let dense = host(&dense_logits);
+        let packed = host(&logits);
+        let max_abs = dense
+            .iter()
+            .zip(&packed)
+            .map(|(dense, packed)| (dense - packed).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_abs < 0.05,
+            "{}: packed decoder drifted by {max_abs}",
+            case.name
+        );
     }
-
-    let cfg = ModelConfig::from_json(&case.config).unwrap();
-    let stored_quant = cfg.quantization;
-    let model = CausalLm::from_weights_with(
-        &Weights::from_map(case.weights, Device::Cpu),
-        "",
-        cfg,
-        stored_quant,
-    )
-    .expect("packed Q8 projections load by logical, not stored, width");
-    let mut cache = model.new_cache();
-    let logits = model
-        .decode_logits(&input_ids(&PROMPT, &Device::Cpu).unwrap(), &mut cache, 0)
-        .unwrap();
-    assert_eq!(logits.dims(), &[1, VOCAB]);
-    let dense = host(&dense_logits);
-    let packed = host(&logits);
-    let max_abs = dense
-        .iter()
-        .zip(&packed)
-        .map(|(dense, packed)| (dense - packed).abs())
-        .fold(0f32, f32::max);
-    assert!(max_abs < 0.05, "packed decoder drifted by {max_abs}");
 
     #[cfg(feature = "model-inference-proof")]
     println!(
@@ -762,35 +768,56 @@ fn packed_u32_projection_without_sidecars_is_refused() {
     assert!(error.contains(key), "{error}");
 }
 
+/// Phi-3's fused `qkv_proj` / `gate_up_proj` load from an MLX-affine Q8 triple as one quantized
+/// projection each; without the triple's sidecars the U32 codes are refused, never cast to dense.
 #[test]
-fn packed_fused_projection_is_refused_before_dense_cast() {
+fn packed_fused_projections_load_whole_and_need_their_sidecars() {
     const GROUP: usize = 32;
-    let mut case = phi3();
-    case.config["quantization"] = json!({
-        "bits": 8,
-        "group_size": GROUP,
-        "mode": "affine"
-    });
-    let key = "model.layers.0.self_attn.qkv_proj.weight";
-    let dense = case.weights.remove(key).unwrap();
-    let (packed, scales, biases) = pack_mlx_affine_q8(&dense, GROUP);
-    let stem = key.strip_suffix(".weight").unwrap();
-    case.weights.insert(key.into(), packed);
-    case.weights.insert(format!("{stem}.scales"), scales);
-    case.weights.insert(format!("{stem}.biases"), biases);
-    let cfg = ModelConfig::from_json(&case.config).unwrap();
-    let stored_quant = cfg.quantization;
-    let error = CausalLm::from_weights_with(
-        &Weights::from_map(case.weights, Device::Cpu),
-        "",
-        cfg,
-        stored_quant,
-    )
-    .err()
-    .expect("packed fused projection must fail before a U32 dense cast")
-    .to_string();
-    assert!(error.contains("packed fused projection"), "{error}");
-    assert!(error.contains("qkv_proj"), "{error}");
+    for suffix in ["self_attn.qkv_proj", "mlp.gate_up_proj"] {
+        let mut case = phi3();
+        case.config["quantization"] = json!({
+            "bits": 8,
+            "group_size": GROUP,
+            "mode": "affine"
+        });
+        let stem = format!("model.layers.0.{suffix}");
+        let key = format!("{stem}.weight");
+        let dense = case.weights.remove(&key).unwrap();
+        let (packed, scales, biases) = pack_mlx_affine_q8(&dense, GROUP);
+        case.weights.insert(key.clone(), packed);
+        let load = |weights: HashMap<String, Tensor>| {
+            let cfg = ModelConfig::from_json(&case.config).unwrap();
+            let stored_quant = cfg.quantization;
+            CausalLm::from_weights_with(
+                &Weights::from_map(weights, Device::Cpu),
+                "",
+                cfg,
+                stored_quant,
+            )
+        };
+
+        let error = load(case.weights.clone())
+            .err()
+            .expect("fused U32 codes without affine sidecars must fail closed")
+            .to_string();
+        assert!(error.contains("packed U32 tensor"), "{error}");
+        assert!(error.contains(&key), "{error}");
+
+        let mut weights = case.weights.clone();
+        weights.insert(format!("{stem}.scales"), scales);
+        weights.insert(format!("{stem}.biases"), biases);
+        // A dense fused tensor loads as its 3 (q / k / v) or 2 (gate / up) parts; the packed one
+        // loads as a single projection.
+        let parts = if suffix.ends_with("qkv_proj") { 3 } else { 2 };
+        let projections = |weights| {
+            let census = load(weights).unwrap().weight_census().projections;
+            census.ggml.count + census.dense.count
+        };
+        assert_eq!(
+            projections(weights),
+            projections(phi3().weights) + 1 - parts
+        );
+    }
 }
 
 /// **The regression gate.** Every architecture's full forward output, exactly as the base branch

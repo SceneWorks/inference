@@ -2124,6 +2124,54 @@ fn an_affine_triple_is_priced_only_where_the_loader_repacks_it() {
     }
 }
 
+/// SW-7337: the loader repacks a fused MLX-affine triple (Phi-3's `qkv_proj` / `gate_up_proj`)
+/// whole, and the head's (the embedding's, for a tied head), so admission prices those Q8_0 copies
+/// too, at the bytes the real load builds.
+#[test]
+fn fused_and_head_affine_triples_are_priced_as_the_loader_repacks_them() {
+    use candle_core::{quantized::GgmlDType, DType, Device};
+    for tied in [false, true] {
+        let (mut cfg, mut weights) = phi3_parts();
+        cfg["quantization"] = serde_json::json!({ "bits": 8, "group_size": 32 });
+        cfg["tie_word_embeddings"] = tied.into();
+        let head = if tied {
+            weights.remove("lm_head.weight");
+            "model.embed_tokens"
+        } else {
+            "lm_head"
+        };
+        let mut packed = vec![head.to_string()];
+        for i in 0..2 {
+            packed.push(format!("model.layers.{i}.self_attn.qkv_proj"));
+            packed.push(format!("model.layers.{i}.mlp.gate_up_proj"));
+        }
+        for stem in packed {
+            let key = format!("{stem}.weight");
+            let (rows, cols) = weights[&key].dims2().unwrap();
+            let codes = Tensor::zeros((rows, cols / 4), DType::U32, &Device::Cpu).unwrap();
+            let group = Tensor::ones((rows, cols / 32), DType::F32, &Device::Cpu).unwrap();
+            weights.insert(key, codes);
+            weights.insert(format!("{stem}.scales"), group.clone());
+            weights.insert(format!("{stem}.biases"), group);
+        }
+        let dir = write_snapshot(&cfg, &weights, 40);
+        let spec = spec_at(dir.path(), None);
+        let census = loaded_census(&spec);
+        assert_eq!(
+            census.projections.ggml.count,
+            2 * 4 + 1,
+            "tied={tied}: qkv, o, gate_up and down of each layer, the fused ones whole, and the head"
+        );
+        assert_eq!(
+            super::LlamaProvider::load_memory_estimate(&spec, true)
+                .unwrap()
+                .quantized_copy_bytes,
+            ggml_copy_built(&census, GgmlDType::Q8_0),
+            "tied={tied}"
+        );
+    }
+}
+
 /// The synthetic qwen3_5 decoder (every projection 32 or 64 wide, so Q8_0 can quantize it)
 /// written as a snapshot: with the MTP head, or with the MoE bank instead.
 fn q8_capable_qwen35_snapshot(moe: bool) -> tempfile::TempDir {
@@ -2561,9 +2609,9 @@ fn provider_logits(provider: &super::LlamaProvider) -> Vec<f32> {
     }
 }
 
-/// A tiny `Phi3ForCausalLM` snapshot: the llama parts with q‖k‖v fused into `qkv_proj` and
-/// gate‖up into `gate_up_proj`, 64 wide (Q8_0; Q4_0 under Q4), bf16 on disk.
-fn phi3_snapshot() -> tempfile::TempDir {
+/// A tiny `Phi3ForCausalLM`: the llama parts with q‖k‖v fused into `qkv_proj` and gate‖up into
+/// `gate_up_proj`, 64 wide (Q8_0; Q4_0 under Q4).
+fn phi3_parts() -> (serde_json::Value, HashMap<String, Tensor>) {
     let (mut cfg, mut w) = llama_parts(40, 64, 64, 2, 1, 2);
     cfg["architectures"] = serde_json::json!(["Phi3ForCausalLM"]);
     cfg["model_type"] = serde_json::json!("phi3");
@@ -2587,6 +2635,12 @@ fn phi3_snapshot() -> tempfile::TempDir {
         w.insert(p("self_attn.qkv_proj.weight"), qkv);
         w.insert(p("mlp.gate_up_proj.weight"), gate_up);
     }
+    (cfg, w)
+}
+
+/// [`phi3_parts`] as a snapshot, bf16 on disk.
+fn phi3_snapshot() -> tempfile::TempDir {
+    let (cfg, w) = phi3_parts();
     write_snapshot(&cfg, &w, 40)
 }
 
