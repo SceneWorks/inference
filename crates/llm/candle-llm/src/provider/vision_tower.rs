@@ -44,19 +44,31 @@ impl VisionTower {
         }
     }
 
-    /// The encoder of the Qwen4 snapshot in `dir`, not read yet. `None` when the snapshot has none.
+    /// The encoder of the Qwen4 snapshot in `dir`, not read yet. `None` when the snapshot has none;
+    /// an incomplete one is refused.
     pub(super) fn on_demand(
         dir: &Path,
         device: &Device,
         config: &Qwen35VisionConfig,
     ) -> CoreResult<Option<Self>> {
-        let mut elements = 0u64;
-        for (name, tensor) in snapshot_tensor_headers(dir)? {
-            if is_vision_tensor(&name) {
-                elements += tensor.shape.iter().map(|&d| d as u64).product::<u64>();
-            }
+        let mut tensors = snapshot_tensor_headers(dir)?;
+        tensors.retain(|name, _| is_vision_tensor(name));
+        if tensors.is_empty() {
+            return Ok(None);
         }
-        Ok((elements > 0).then(|| Self {
+        let mut missing = Qwen35VisionModel::required_keys(VISION_PREFIX, config);
+        missing.retain(|key| !tensors.contains_key(key));
+        if !missing.is_empty() {
+            return Err(CoreError::Load(format!(
+                "the snapshot's vision encoder is incomplete; missing {}",
+                missing.join(", ")
+            )));
+        }
+        let elements: u64 = tensors
+            .values()
+            .map(|t| t.shape.iter().map(|&d| d as u64).product::<u64>())
+            .sum();
+        Ok(Some(Self {
             config: config.clone(),
             attention_scores: CONSTRAINED_ATTN_SCORES_BUDGET as usize,
             source: Some(TowerSource {
