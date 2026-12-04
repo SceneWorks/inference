@@ -145,6 +145,16 @@ pub fn withdraws_auto_draft_model(
         && matches!(error, crate::Error::RequestResourceExhausted(_))
 }
 
+/// The fallback a request names when its MTP route did not fit the request's memory and it
+/// resolved again without the head.
+pub const MTP_NOT_ADMITTED: &str = "speculative: drafting with the MTP head did not fit this \
+     request's memory; resolved without it";
+
+/// Whether a request's memory refusal `error` withdraws the MTP head its `route` priced.
+pub fn withdraws_mtp(route: ProposerKind, error: &crate::Error) -> bool {
+    route == ProposerKind::Mtp && matches!(error, crate::Error::RequestResourceExhausted(_))
+}
+
 /// One eligible proposer candidate in an [`AutoSpeculativePlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AutoCandidate {
