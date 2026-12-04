@@ -471,7 +471,8 @@ pub(super) fn validate_checkpoint_adapters(
                         && candidate.backend == descriptor.backend
                 }) {
                     return Err(Error::Msg(format!(
-                        "checkpoint-adapter '{}' names alternate provider '{alternate}', which is                          not a registered {} generator of family '{}'",
+                        "checkpoint-adapter '{}' names alternate provider '{alternate}', which is \
+                         not a registered {} generator of family '{}'",
                         adapter.adapter_id, descriptor.backend, descriptor.family
                     )));
                 }

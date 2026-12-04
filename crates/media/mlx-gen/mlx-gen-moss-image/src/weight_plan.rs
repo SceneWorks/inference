@@ -1,7 +1,7 @@
 //! Declarative [`WeightPlan`] for MLX MOSS-Image (`SW-6993`, `WGT-1`, `REG-1`).
 //!
-//! Covers `moss_image_base` (which also accepts an imported single-file transformer) and
-//! `moss_image_sft`:
+//! Covers `moss_image_base` and `moss_image_sft`, which both accept an imported single-file
+//! transformer:
 //! - `text_encoder`: Qwen3 dense BF16 text encoder (frozen SHA-256 pinned shards),
 //! - `transformer`: MOSS-Image DiT (frozen sharded Diffusers or imported single-file),
 //! - `vae`: FLUX.2 AutoencoderKL (dense floor + MLX `OIHW -> OHWI`).
@@ -41,21 +41,16 @@ fn text_encoder_component() -> ComponentPlan {
     }
 }
 
-fn transformer_component(is_base: bool) -> ComponentPlan {
-    let accepted_dialects = if is_base {
-        vec![
-            SourceDialect::Diffusers,
-            SourceDialect::ShardedSafetensors,
-            SourceDialect::SingleFile,
-        ]
-    } else {
-        vec![SourceDialect::Diffusers, SourceDialect::ShardedSafetensors]
-    };
+fn transformer_component() -> ComponentPlan {
     ComponentPlan {
         component_id: "transformer".into(),
         required: true,
         subdir: Some("transformer".into()),
-        accepted_dialects,
+        accepted_dialects: vec![
+            SourceDialect::Diffusers,
+            SourceDialect::ShardedSafetensors,
+            SourceDialect::SingleFile,
+        ],
         key_rules: KeyRules::identity("moss-dit-mlx-v1"),
         layout_rules: Vec::new(),
         dtype_policy: DtypePolicy {
@@ -116,12 +111,12 @@ fn vae_component() -> ComponentPlan {
 }
 
 /// Complete multi-component declarative [`WeightPlan`] attached to MOSS-Image [`RouteRecord`](mlx_gen::gen_core::RouteRecord)s.
-pub fn moss_image_weight_plan(route_id: &'static str, is_base: bool) -> WeightPlan {
+pub fn moss_image_weight_plan(route_id: &'static str) -> WeightPlan {
     WeightPlan::new(
         format!("{route_id}_mlx"),
         vec![
             text_encoder_component(),
-            transformer_component(is_base),
+            transformer_component(),
             vae_component(),
         ],
     )
@@ -161,8 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn base_plan_compiles_imported_single_file_transformer() {
-        let base = moss_image_weight_plan("moss_image_base", true);
+    fn both_plans_compile_imported_single_file_transformer() {
         let inv = HeaderInventory::new()
             .with_component(ComponentHeaderInventory::from_headers(
                 "text_encoder",
@@ -188,16 +182,18 @@ mod tests {
                 )],
             ));
         let codecs = CheckpointCodecRegistry::weight_plan_default();
-        let compiled = compile_weight_plan(
-            &base,
-            &inv,
-            &codecs,
-            WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, None),
-        )
-        .expect("base plan compiles imported single-file transformer");
-        assert_eq!(
-            compiled.component("vae").unwrap().tensors[0].layout_transform,
-            LayoutTransform::OihwToOhwi
-        );
+        for route in ["moss_image_base", "moss_image_sft"] {
+            let compiled = compile_weight_plan(
+                &moss_image_weight_plan(route),
+                &inv,
+                &codecs,
+                WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, None),
+            )
+            .expect("plan compiles imported single-file transformer");
+            assert_eq!(
+                compiled.component("vae").unwrap().tensors[0].layout_transform,
+                LayoutTransform::OihwToOhwi
+            );
+        }
     }
 }
