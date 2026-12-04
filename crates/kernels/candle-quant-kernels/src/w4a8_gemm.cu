@@ -20,6 +20,11 @@
 // dequant-tile + cuBLASLt IGEMM reference whenever the epilogue repeats its float ops in order.
 // The epilogue uses __fmul_rn / __fadd_rn so nvrtc cannot contract them into an FMA.
 //
+// The same tile loop also serves a PLAIN int8 weight (`int8_weight_gemm`: ConvRot INT8, whose codes
+// are the operand as stored): Wq[n,k] is read instead of decoded, the epilogue is the same. The
+// result goes straight from the registers to the output dtype, so no [M, N] int32 intermediate is
+// written and read back, which costs a cuBLASLt IGEMM + epilogue as much as its arithmetic.
+//
 // Tensor cores: mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80+; the host floor).
 // Tiling: a 128x128 output tile per 256-thread block (8 warps as 2 (M) x 4 (N), 64x32 per warp),
 // K stepped by 64 with a register-prefetched single shared buffer. Shared rows are padded to 80
@@ -89,7 +94,9 @@ __device__ __forceinline__ unsigned short w4a8g_f32_to_f16(float x) {
     return h;
 }
 
-extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
+// INT8W: `packed` holds one int8 code per byte, `[N, K]`, and `s_rel` / `codebook` are unread.
+template <bool INT8W>
+__device__ __forceinline__ void w4a8g_gemm_body(
     const uint8_t* __restrict__ qx,        // [M, K] int8 bytes
     const float*   __restrict__ xs,        // [M]
     const uint8_t* __restrict__ packed,    // [N, K/2]
@@ -114,7 +121,7 @@ extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
     const int bm0 = blockIdx.y * W4A8_BM;
     const int bn0 = blockIdx.x * W4A8_BN;
 
-    if (tid < 16) {
+    if (!INT8W && tid < 16) {
         cb[tid] = codebook[tid];
     }
 
@@ -128,12 +135,13 @@ extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
                 acc[i][j][r] = 0;
 
     // Global -> register staging. A: 128 rows x 64 bytes = 512 16-byte chunks, two per thread.
-    // B: 128 weight rows x 32 packed bytes = 256 chunks, one per thread (two 16-column groups).
+    // B: 128 weight rows x 32 packed bytes = 256 chunks, one per thread (two 16-column groups); an
+    // int8 weight is 128 rows x 64 bytes, staged exactly like A.
     const int a_row0 = tid >> 2, a_col = (tid & 3) * 16;          // chunk tid
     const int a_row1 = (tid + W4A8_THREADS) >> 2;                  // chunk tid + 256
     const int b_row = tid >> 1, b_half = tid & 1;
     const long long kh = (long long)(K / 2), kg = (long long)(K / 16);
-    uint4 ra0, ra1, rb;
+    uint4 ra0, ra1, rb, rb1;
     uint8_t sc0 = 0, sc1 = 0;
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 
@@ -147,7 +155,15 @@ extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
         ra1 = gm1 < M ? *reinterpret_cast<const uint4*>(qx + (long long)gm1 * K + (k0) + a_col) \
                       : zero4;                                                                  \
         int gn = bn0 + b_row;                                                                   \
-        if (gn < N) {                                                                           \
+        if (INT8W) {                                                                            \
+            int gn0 = bn0 + a_row0, gn1 = bn0 + a_row1;                                         \
+            rb = gn0 < N                                                                        \
+                ? *reinterpret_cast<const uint4*>(packed + (long long)gn0 * K + (k0) + a_col)   \
+                : zero4;                                                                        \
+            rb1 = gn1 < N                                                                       \
+                ? *reinterpret_cast<const uint4*>(packed + (long long)gn1 * K + (k0) + a_col)   \
+                : zero4;                                                                        \
+        } else if (gn < N) {                                                                    \
             rb = *reinterpret_cast<const uint4*>(packed + (long long)gn * kh + (k0) / 2         \
                                                  + b_half * 16);                                \
             const uint8_t* sp = s_rel + (long long)gn * kg + (k0) / 16 + b_half * 2;            \
@@ -167,7 +183,10 @@ extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
         // Store the staged tile (decoding the weight on the way) into the shared buffer.
         *reinterpret_cast<uint4*>(As + a_row0 * W4A8_LDS + a_col) = ra0;
         *reinterpret_cast<uint4*>(As + a_row1 * W4A8_LDS + a_col) = ra1;
-        {
+        if (INT8W) {
+            *reinterpret_cast<uint4*>(Bs + a_row0 * W4A8_LDS + a_col) = rb;
+            *reinterpret_cast<uint4*>(Bs + a_row1 * W4A8_LDS + a_col) = rb1;
+        } else {
             float s0 = w4a8g_e4m3_to_f32(sc0), s1 = w4a8g_e4m3_to_f32(sc1);
             uint w[8];
             w4a8g_decode_word(rb.x, s0, cb, &w[0], &w[1]);
@@ -254,6 +273,27 @@ extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
+    const uint8_t* __restrict__ qx, const float* __restrict__ xs,
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ s_rel,
+    const float* __restrict__ codebook, const float* __restrict__ s_channel,
+    const float* __restrict__ bias, void* __restrict__ out,
+    int M, int N, int K, int has_bias, int out_dtype)
+{
+    w4a8g_gemm_body<false>(
+        qx, xs, packed, s_rel, codebook, s_channel, bias, out, M, N, K, has_bias, out_dtype);
+}
+
+extern "C" __global__ void __launch_bounds__(W4A8_THREADS) int8_weight_gemm(
+    const uint8_t* __restrict__ qx, const float* __restrict__ xs,
+    const uint8_t* __restrict__ weight, // [N, K] int8 codes
+    const float* __restrict__ s_channel, const float* __restrict__ bias,
+    void* __restrict__ out, int M, int N, int K, int has_bias, int out_dtype)
+{
+    w4a8g_gemm_body<true>(
+        qx, xs, weight, nullptr, nullptr, s_channel, bias, out, M, N, K, has_bias, out_dtype);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fused activation prep: the pinned ConvRot FHT (block 256) + Kitchen's row-wise int8 quantizer in
 // one launch (comfy-kitchen `int8_linear.cu::quantize_int8_rowwise_convrot_kernel`, PR#90 blob
@@ -265,6 +305,9 @@ extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
 //     separately rounded binary32 op (__fadd_rn / __fsub_rn / __fmul_rn: no contraction);
 //   * the row absmax is taken over those F32 values (max is order independent);
 //   * the scale and per-element quotient repeat kitchen_int8.cu's arithmetic verbatim.
+// `round_rows != 0` rounds every rotated value to the source dtype BEFORE the absmax (the ConvRot
+// INT8 codec's published arithmetic, whose authority rotates in the source dtype); 0 takes the
+// absmax of the F32 butterfly (W4A8).
 // One block of 256 threads per row; each 256-column group is rotated in shared memory twice (once
 // for the absmax, once to quantize) so no row-sized buffer is needed for any K.
 
@@ -326,7 +369,7 @@ extern "C" __global__ void __launch_bounds__(256) w4a8_quantize_fht256(
     const void* __restrict__ x,   // [M, K] in `dtype`
     uint8_t* __restrict__ q,      // [M, K] int8 codes
     float* __restrict__ scales,   // [M]
-    int k, int dtype)
+    int k, int dtype, int round_rows)
 {
     __shared__ float buf[256];
     __shared__ float peaks[256];
@@ -337,7 +380,8 @@ extern "C" __global__ void __launch_bounds__(256) w4a8_quantize_fht256(
         buf[tid] = w4a8g_load(x, offset + c0 + tid, dtype);
         __syncthreads();
         w4a8g_fht256(buf, tid);
-        peak = fmaxf(peak, fabsf(buf[tid]));
+        float v = round_rows ? w4a8g_source_round(buf[tid], dtype) : buf[tid];
+        peak = fmaxf(peak, fabsf(v));
         __syncthreads();
     }
     peaks[tid] = peak;

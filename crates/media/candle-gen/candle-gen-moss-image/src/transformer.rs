@@ -1,6 +1,7 @@
 //! The frozen MOSS graph. The small geometry constructor is private to numerical tests.
 use candle_gen::candle_core::{DType, Device, IndexOp, Tensor};
 use candle_gen::candle_nn::{self, Module};
+use candle_gen::elementwise::{add_scaled, AddScale};
 use candle_gen::gen_core::CancelFlag;
 use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
 use candle_gen::train::projection::FrozenProjectionPack;
@@ -8,7 +9,8 @@ use candle_gen::weights::Weights;
 use candle_gen::{CandleError, Result};
 use gen_core_moss_image::moss_image::MossImageConfig;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Geometry {
@@ -214,7 +216,25 @@ impl Linear {
         }
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.apply_residuals(x, self.forward_dmd(x)?)
+        self.apply_residuals(x, self.forward_dmd(x, None)?)
+    }
+    /// The three projections of one activation. Checkpoint-native (INT8) bases rotate and quantize
+    /// it once; everything else is the separate [`Self::forward`] calls.
+    fn forward_shared(layers: [&Self; 3], x: &Tensor) -> Result<[Tensor; 3]> {
+        let [q, k, v] = layers;
+        if layers
+            .iter()
+            .any(|l| !l.base.is_native() || l.dtype() != q.dtype())
+            || x.track_op()
+        {
+            return Ok([q.forward(x)?, k.forward(x)?, v.forward(x)?]);
+        }
+        let bases = layers.map(|l| &l.base);
+        let mut bases =
+            candle_nn::Linear::forward_shared_input(&bases, &x.to_dtype(q.dtype())?)?.into_iter();
+        let mut next =
+            |l: &Self| -> Result<Tensor> { l.apply_residuals(x, l.forward_dmd(x, bases.next())?) };
+        Ok([next(q)?, next(k)?, next(v)?])
     }
     fn apply_residuals(&self, x: &Tensor, mut output: Tensor) -> Result<Tensor> {
         for residual in &self.residuals {
@@ -231,10 +251,15 @@ impl Linear {
         }
         Ok(output)
     }
-    fn forward_dmd(&self, x: &Tensor) -> Result<Tensor> {
+    /// The base projection (`base`, when the caller already ran it) plus the published low-rank
+    /// delta.
+    fn forward_dmd(&self, x: &Tensor, base: Option<Tensor>) -> Result<Tensor> {
+        let base = match base {
+            Some(base) => base,
+            None => self.base_forward(&x.to_dtype(self.dtype())?)?,
+        };
         if let Some(a) = &self.low_rank {
             if self.low_rank_in_base_dtype {
-                let base = self.base_forward(&x.to_dtype(self.dtype())?)?;
                 let project = |input: &Tensor, weight: &Tensor| -> Result<Tensor> {
                     let dtype = weight.dtype();
                     let input = input.to_dtype(dtype)?;
@@ -247,17 +272,28 @@ impl Linear {
                     }
                 };
                 let residual = project(&project(x, &a.down)?, &a.up)?;
-                return Ok(base.add(&(residual * a.scale)?.to_dtype(base.dtype())?)?);
+                // `base + (residual * scale).to_dtype(base)`: without the full-size FP32 scaled
+                // copy and its cast, which cost more than the two low-rank products.
+                return Ok(add_scaled(
+                    &base,
+                    &residual,
+                    AddScale::Scalar(a.scale),
+                    residual.dtype(),
+                    base.dtype(),
+                )?);
             }
-            let base = self
-                .base_forward(&x.to_dtype(self.dtype())?)?
-                .to_dtype(DType::F32)?;
             let low =
                 candle_nn::Linear::new(a.down.clone(), None).forward(&x.to_dtype(DType::F32)?)?;
             let low = candle_nn::Linear::new(a.up.clone(), None).forward(&low)?;
-            Ok(base.add(&(low * a.scale)?)?)
+            Ok(add_scaled(
+                &base,
+                &low,
+                AddScale::Scalar(a.scale),
+                DType::F32,
+                DType::F32,
+            )?)
         } else {
-            self.base_forward(&x.to_dtype(self.dtype())?)
+            Ok(base)
         }
     }
 }
@@ -275,6 +311,46 @@ impl Norm {
         Ok(Self(t))
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let composable = self.composable(&[x]);
+        if !composable {
+            // `forward_composable`'s untracked inference arm in one launch: FP32 RMS, the cast back
+            // to `x`'s dtype, then the weight in the promoted dtype.
+            use candle_gen::modulate::adaln_chain_scale_only;
+            let dtype = self.out_dtype(x.dtype());
+            let (lead, width) = (x.elem_count() / self.0.dim(0)?, self.0.dim(0)?);
+            let spec = Self::rms_chain()
+                .cast_through(x.dtype())
+                .modulate_in(dtype)
+                .direct_scale();
+            return Ok(adaln_chain_scale_only(
+                &x.reshape((1, lead, width))?,
+                &spec,
+                &self.0.to_dtype(dtype)?.reshape((1, 1, width))?,
+            )?
+            .reshape(x.shape())?);
+        }
+        self.forward_composable(x)
+    }
+
+    /// Whether a training, comparison or gradient-carrying call must keep the composable chain.
+    fn composable(&self, operands: &[&Tensor]) -> bool {
+        candle_gen::train::policy::legacy_e1()
+            || candle_gen::train::comparison::active_stage().is_some()
+            || candle_gen::candle_core::backprop::grad_do_not_detach()
+            || self.0.track_op()
+            || operands.iter().any(|t| t.track_op())
+    }
+
+    /// The untracked inference RMS norm: `/ rms` under `reference_math()`, else `* recip(rms)`.
+    fn rms_chain<'a>() -> candle_gen::modulate::AdaLnChain<'a> {
+        if candle_gen::train::profile::reference_math() {
+            candle_gen::modulate::AdaLnChain::rms(1e-6)
+        } else {
+            candle_gen::modulate::AdaLnChain::rms_recip(1e-6)
+        }
+    }
+
+    fn forward_composable(&self, x: &Tensor) -> Result<Tensor> {
         // The comparison's legacy arm is the pre-epic composable operator sequence
         // (bfc367a631^), including its activation/FP32-island rounding below.
         let normalized = if candle_gen::train::policy::legacy_e1() {
@@ -331,11 +407,7 @@ impl Norm {
         m: DType,
         out: DType,
     ) -> Result<Tensor> {
-        let composable = candle_gen::train::policy::legacy_e1()
-            || candle_gen::train::comparison::active_stage().is_some()
-            || candle_gen::candle_core::backprop::grad_do_not_detach()
-            || [x, &self.0, scale, shift].iter().any(|t| t.track_op());
-        if composable {
+        if self.composable(&[x, scale, shift]) {
             return Ok(candle_gen::modulate::modulate(
                 &self.forward(x)?.to_dtype(m)?,
                 &scale.to_dtype(m)?,
@@ -343,14 +415,9 @@ impl Norm {
             )?
             .to_dtype(out)?);
         }
-        use candle_gen::modulate::{adaln_chain, AdaLnChain};
+        use candle_gen::modulate::adaln_chain;
         let weight = self.0.to_dtype(self.out_dtype(x.dtype()))?;
-        let norm = if candle_gen::train::profile::reference_math() {
-            AdaLnChain::rms(1e-6)
-        } else {
-            AdaLnChain::rms_recip(1e-6)
-        };
-        let spec = norm
+        let spec = Self::rms_chain()
             .cast_through(x.dtype())
             .with_post_weight(&weight)
             .modulate_in(m)
@@ -364,9 +431,21 @@ impl Norm {
     }
 }
 pub(crate) fn situ(hidden: &Tensor, gate: &Tensor) -> Result<Tensor> {
-    let a = ((gate / 4.0)?.tanh()? * 4.0)?;
-    let a = a.mul(&candle_nn::ops::sigmoid(gate)?)?;
-    Ok(a.mul(&((hidden / 25.0)?.tanh()? * 25.0)?)?)
+    Ok(candle_gen::elementwise::situ(hidden, gate)?)
+}
+
+/// `x + y * m` for a gated residual, each op in the dtype PyTorch promotes its operands to.
+fn gated_residual(x: &Tensor, y: &Tensor, m: &Tensor) -> Result<Tensor> {
+    let product = promoted(y.dtype(), m.dtype());
+    let out = promoted(x.dtype(), product);
+    Ok(add_scaled(x, y, AddScale::Row(m), product, out)?)
+}
+fn promoted(a: DType, b: DType) -> DType {
+    if a == DType::F32 || b == DType::F32 {
+        DType::F32
+    } else {
+        a
+    }
 }
 
 /// Source FP32 frequency construction, coordinates and sin/cos, then activation cast.
@@ -757,11 +836,8 @@ impl Block {
                 Linear::forward_frozen_group(pack, &y, &[&self.q, &self.k, &self.v])?.into_iter();
             (ys.next().unwrap(), ys.next().unwrap(), ys.next().unwrap())
         } else {
-            (
-                self.q.forward(&y)?,
-                self.k.forward(&y)?,
-                self.v.forward(&y)?,
-            )
+            let [q, k, v] = Linear::forward_shared([&self.q, &self.k, &self.v], &y)?;
+            (q, k, v)
         };
         let q = self
             .qn
@@ -781,19 +857,7 @@ impl Block {
         )?)?;
         // Selective custom targets can widen Q without widening O (or vice versa). Promote
         // the actual multiplication/addition operands, never infer O's dtype from Q.
-        let promoted = |a: DType, b: DType| {
-            if a == DType::F32 || b == DType::F32 {
-                DType::F32
-            } else {
-                a
-            }
-        };
-        let dtype = promoted(projected.dtype(), m.dtype());
-        let residual = projected
-            .to_dtype(dtype)?
-            .broadcast_mul(&part(2)?.to_dtype(dtype)?)?;
-        let dtype = promoted(x.dtype(), residual.dtype());
-        let x = x.to_dtype(dtype)?.add(&residual.to_dtype(dtype)?)?;
+        let x = gated_residual(x, &projected, &part(2)?)?;
         let dtype = promoted(self.n2.out_dtype(x.dtype()), m.dtype());
         let y = self
             .n2
@@ -803,20 +867,21 @@ impl Block {
         let residual = self
             .down
             .forward(&situ(&hg.narrow(2, 0, f)?, &hg.narrow(2, f, f)?)?)?;
-        let dtype = promoted(residual.dtype(), m.dtype());
-        let residual = residual
-            .to_dtype(dtype)?
-            .broadcast_mul(&part(5)?.to_dtype(dtype)?)?;
-        let dtype = promoted(x.dtype(), residual.dtype());
-        Ok(x.to_dtype(dtype)?.add(&residual.to_dtype(dtype)?)?)
+        gated_residual(&x, &residual, &part(5)?)
     }
 }
+
+/// `(height, width, text tokens, dtype)` of a rotation table.
+type RopeKey = (usize, usize, usize, DType);
 
 #[derive(Clone)]
 pub(crate) struct Transformer {
     resident_bytes: u64,
     training_context: HashMap<candle_gen::candle_core::TensorId, Tensor>,
-    training_rope: Vec<((usize, usize, usize, DType), Tensor)>,
+    training_rope: Vec<(RopeKey, Tensor)>,
+    /// The last few inference tables: every step repeats the conditional and unconditional ones,
+    /// and building one is host trigonometry over every token.
+    inference_rope: Arc<Mutex<VecDeque<(RopeKey, Tensor)>>>,
     g: Geometry,
     video: Linear,
     text: Linear,
@@ -1008,6 +1073,7 @@ impl Transformer {
             resident_bytes: 0,
             training_context: HashMap::new(),
             training_rope: Vec::new(),
+            inference_rope: Arc::default(),
             g,
             video: Linear::load(
                 w,
@@ -1479,6 +1545,26 @@ impl Transformer {
         check_cancel(cancel)?;
         Ok(result)
     }
+    /// [`rope`] for this model's head width on its device, remembered across steps.
+    fn rope_table(&self, h: usize, w: usize, text: usize, dtype: DType) -> Result<Tensor> {
+        const TABLES: usize = 8;
+        let key = (h, w, text, dtype);
+        let mut tables = self
+            .inference_rope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, table)) = tables.iter().find(|(k, _)| *k == key) {
+            return Ok(table.clone());
+        }
+        let width = self.g.dim / self.g.heads;
+        let table = rope(h, w, text, width, dtype, self.device())?;
+        if tables.len() == TABLES {
+            tables.pop_front();
+        }
+        tables.push_back((key, table.clone()));
+        Ok(table)
+    }
+
     pub(crate) fn project_context(&self, context: &Tensor) -> Result<Tensor> {
         self.text.forward(&context.to_dtype(self.text.dtype())?)
     }
@@ -1568,14 +1654,7 @@ impl Transformer {
                 .to_dtype(self.video.dtype())?
                 .contiguous()?;
             let video = self.video.forward(&video)?;
-            let r = rope(
-                h,
-                w,
-                indices.len(),
-                self.g.dim / self.g.heads,
-                video.dtype(),
-                x.device(),
-            )?;
+            let r = self.rope_table(h, w, indices.len(), video.dtype())?;
             let mut text = self.project_context(&ctx)?;
             for block in &self.text_blocks {
                 check_cancel(cancel)?;

@@ -37,6 +37,11 @@
 //! reference it replaces (the eager FHT is a chain of candle ops over F32 intermediates and costs
 //! several times the GEMM at DiT shapes).
 //!
+//! And the same GEMM over a **plain int8 weight** ([`INT8_GEMM_FUNCTION`], `int8_gemm`): ConvRot INT8
+//! stores its codes as the operand, so the tile loop reads them instead of decoding, and the
+//! epilogue writes the output dtype straight from the accumulators. Bit-identical to the cuBLASLt
+//! IGEMM followed by the epilogue, without the `[M, N]` int32 intermediate between them.
+//!
 //! The W4A8 **tier** floor ([`W4A8_COMPUTE_CAP_FLOOR`], [`w4a8_tier_refusal`]) lives here too, so a
 //! plan-time tier selector and the loader share one definition.
 
@@ -71,6 +76,11 @@ pub const W4A8_GEMM_MAX_K: usize = 131_072;
 pub const W4A8_GEMM_OPERAND_ALIGN: u64 = 16;
 /// The GEMM entry point.
 pub const W4A8_GEMM_FUNCTION: &str = "w4a8_int4_gemm";
+/// The plain int8-weight GEMM entry point.
+pub const INT8_GEMM_FUNCTION: &str = "int8_weight_gemm";
+/// Largest contraction width of the plain int8-weight GEMM: its codes may be `-128`, so
+/// `K · 128 · 128 < 2³¹`.
+pub const INT8_GEMM_MAX_K: usize = 131_071;
 /// The fused activation prep entry point (ConvRot FHT + row-wise int8 quantizer).
 pub const W4A8_QUANTIZE_FUNCTION: &str = "w4a8_quantize_fht256";
 /// The rotation block the fused activation prep implements (the frozen W4A8 dialect's).
@@ -78,7 +88,7 @@ pub const W4A8_QUANTIZE_GROUP: usize = 256;
 
 /// The fused W4A8 GEMM source, compiled once per device through the [`crate::nvrtc`] seam.
 pub const W4A8_GEMM_SRC: KernelSource = KernelSource {
-    name: "w4a8_int4_int8mma_gemm_v1",
+    name: "w4a8_int4_int8mma_gemm_v2",
     src: include_str!("w4a8_gemm.cu"),
     cc_floor: W4A8_GEMM_COMPUTE_CAP_FLOOR,
 };
@@ -191,6 +201,22 @@ impl W4A8GemmError {
             Self::Compile(e) => e.label(),
             Self::Candle(_) => "candle",
         }
+    }
+}
+
+impl W4A8GemmError {
+    /// This error as a declined media fused-path attempt, or the failure itself.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn declined<T>(self) -> candle_core::Result<crate::fused_path::Attempt<T>> {
+        use crate::fused_path::{Attempt, PathReason};
+        Ok(Attempt::Reference(match self {
+            Self::Candle(e) => return Err(e),
+            Self::Compile(e) => e.into(),
+            Self::Refused(W4A8GemmRefusal::Dtype(d)) => PathReason::Dtype(d),
+            Self::Refused(W4A8GemmRefusal::TooLarge) => PathReason::IndexOverflow,
+            Self::Refused(W4A8GemmRefusal::Misaligned { .. }) => PathReason::Layout,
+            Self::Refused(_) => PathReason::Shape,
+        }))
     }
 }
 
@@ -367,8 +393,27 @@ pub struct W4A8GemmOperands<'a> {
     pub bias: Option<&'a candle_core::Tensor>,
 }
 
+/// Operands of one plain int8-weight launch, all resident and contiguous on one CUDA device.
 #[cfg(feature = "cuda")]
-pub use cuda_impl::{w4a8_gemm, w4a8_gemm_aligned, w4a8_quantize_activation};
+pub struct Int8GemmOperands<'a> {
+    /// `U8` int8 activation codes, `m · k` bytes (`[m, k]` or flat).
+    pub qx: &'a candle_core::Tensor,
+    /// `F32`, `m` activation row scales.
+    pub xs: &'a candle_core::Tensor,
+    /// `U8` int8 weight codes, `n · k` bytes (`[n, k]` or flat).
+    pub weight: &'a candle_core::Tensor,
+    /// `(n, k)`.
+    pub weight_dims: (usize, usize),
+    /// `F32`, `n` per-output-channel scales.
+    pub s_channel: &'a candle_core::Tensor,
+    /// `F32`, `n` bias values.
+    pub bias: Option<&'a candle_core::Tensor>,
+}
+
+#[cfg(feature = "cuda")]
+pub use cuda_impl::{
+    convrot_quantize_activation, int8_gemm, w4a8_gemm, w4a8_gemm_aligned, w4a8_quantize_activation,
+};
 
 #[cfg(feature = "cuda")]
 mod cuda_impl {
@@ -387,6 +432,7 @@ mod cuda_impl {
     struct Functions {
         gemm: CudaFunction,
         quantize: CudaFunction,
+        int8_gemm: CudaFunction,
     }
 
     fn functions(dev: &CudaDevice) -> Result<&'static Functions, W4A8GemmError> {
@@ -404,6 +450,7 @@ mod cuda_impl {
         let f = Functions {
             gemm: module.function(W4A8_GEMM_FUNCTION)?,
             quantize: module.function(W4A8_QUANTIZE_FUNCTION)?,
+            int8_gemm: module.function(INT8_GEMM_FUNCTION)?,
         };
         let mut w = table.write().unwrap_or_else(|p| p.into_inner());
         Ok(*w.entry(ordinal).or_insert_with(|| Box::leak(Box::new(f))))
@@ -429,6 +476,16 @@ mod cuda_impl {
     /// `CublasLt::quantize_kitchen_int8`. `x` is `[m, k]` F32/BF16/F16 on CUDA (copied to
     /// contiguous if it is not); returns `U8 [m, k]` codes and `F32 [m, 1]` row scales.
     pub fn w4a8_quantize_activation(x: &Tensor) -> Result<(Tensor, Tensor), W4A8GemmError> {
+        convrot_quantize_activation(x, false)
+    }
+
+    /// [`w4a8_quantize_activation`] with the codec's rotated-row rounding spelled out:
+    /// `source_rounded_rows` rounds the rotated values to `x`'s dtype before the row absmax (the
+    /// ConvRot INT8 codec, [`crate::convrot_int8`]); `false` takes it from the F32 butterfly (W4A8).
+    pub fn convrot_quantize_activation(
+        x: &Tensor,
+        source_rounded_rows: bool,
+    ) -> Result<(Tensor, Tensor), W4A8GemmError> {
         let Device::Cuda(dev) = x.device() else {
             return Err(W4A8GemmRefusal::Operands.into());
         };
@@ -439,6 +496,7 @@ mod cuda_impl {
         let mut q = unsafe { dev.alloc::<u8>(m * k) }?;
         let mut scales = unsafe { dev.alloc::<f32>(m) }?;
         let ki = k as i32;
+        let round_rows = i32::from(source_rounded_rows);
         let cfg = LaunchConfig {
             grid_dim: (m as u32, 1, 1),
             block_dim: (256, 1, 1),
@@ -451,6 +509,7 @@ mod cuda_impl {
                 let xv = view::<$ty>(&g, l)?;
                 let mut b = stream.launch_builder(&f.quantize);
                 b.arg(&xv).arg(&mut q).arg(&mut scales).arg(&ki).arg(&code);
+                b.arg(&round_rows);
                 unsafe { b.launch(cfg) }.map_err(drv)?;
             }};
         }
@@ -489,6 +548,79 @@ mod cuda_impl {
     fn byte_addr<T>(v: &CudaView<'_, T>, stream: &CudaStream) -> u64 {
         let (ptr, _record) = v.device_ptr(stream);
         ptr
+    }
+
+    /// The GEMM and epilogue over a plain int8 weight in one launch:
+    /// `((qx · weightᵀ) as f32 * xs[m]) * s_channel[n] [+ bias[n]]`, rounded once to `out_dtype`.
+    /// Returns `[m, n]`. The operand and alignment rules are [`w4a8_gemm`]'s.
+    pub fn int8_gemm(
+        ops: &Int8GemmOperands<'_>,
+        out_dtype: DType,
+    ) -> Result<Tensor, W4A8GemmError> {
+        use crate::dit_elementwise::{launch_output, operand_address};
+        let Device::Cuda(dev) = ops.qx.device() else {
+            return Err(W4A8GemmRefusal::Operands.into());
+        };
+        let (n, k) = ops.weight_dims;
+        if k == 0 || !ops.qx.elem_count().is_multiple_of(k) {
+            return Err(W4A8GemmRefusal::Operands.into());
+        }
+        let m = ops.qx.elem_count() / k;
+        let plan = check_w4a8_gemm(device_cap(dev)?, m, n, k, out_dtype)?;
+        if k > INT8_GEMM_MAX_K {
+            return Err(W4A8GemmRefusal::KOverflow { k }.into());
+        }
+        if [ops.xs, ops.weight, ops.s_channel]
+            .into_iter()
+            .chain(ops.bias)
+            .any(|t| !t.device().same_device(ops.qx.device()))
+        {
+            return Err(W4A8GemmRefusal::Operands.into());
+        }
+        operand_shape(ops.qx, DType::U8, m * k)?;
+        operand_shape(ops.xs, DType::F32, m)?;
+        operand_shape(ops.weight, DType::U8, n * k)?;
+        operand_shape(ops.s_channel, DType::F32, n)?;
+        if let Some(b) = ops.bias {
+            operand_shape(b, DType::F32, n)?;
+        }
+        let func = &functions(dev)?.int8_gemm;
+        let stream = dev.cuda_stream();
+        let qx = operand_address(ops.qx, &stream)?;
+        let weight = operand_address(ops.weight, &stream)?;
+        check_w4a8_gemm_alignment(qx, weight)?;
+        let xs = operand_address(ops.xs, &stream)?;
+        let sw = operand_address(ops.s_channel, &stream)?;
+        let has_bias = i32::from(ops.bias.is_some());
+        let bias = match ops.bias {
+            Some(b) => operand_address(b, &stream)?,
+            None => sw,
+        };
+        let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+        let cfg = LaunchConfig {
+            grid_dim: (plan.grid.0, plan.grid.1, 1),
+            block_dim: (W4A8_GEMM_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        Ok(launch_output(dev, (m, n).into(), out_dtype, |out| {
+            let mut b = stream.launch_builder(func);
+            b.arg(&qx)
+                .arg(&xs)
+                .arg(&weight)
+                .arg(&sw)
+                .arg(&bias)
+                .arg(&out);
+            b.arg(&mi)
+                .arg(&ni)
+                .arg(&ki)
+                .arg(&has_bias)
+                .arg(&plan.out_code);
+            // SAFETY: the argument list matches the kernel; the checked operands outlive the
+            // launch, which the device stream orders before any later free.
+            unsafe { b.launch(cfg) }
+                .map(drop)
+                .map_err(|e| candle_core::Error::Cuda(format!("int8 weight GEMM: {e:?}").into()))
+        })?)
     }
 
     /// `t` (a `U8` CUDA tensor) as a contiguous tensor whose first byte satisfies the fused GEMM's
@@ -824,6 +956,9 @@ mod tests {
         assert!(src.contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"));
         assert!(src.contains(&format!(
             "void __launch_bounds__(256) {W4A8_QUANTIZE_FUNCTION}("
+        )));
+        assert!(src.contains(&format!(
+            "void __launch_bounds__(W4A8_THREADS) {INT8_GEMM_FUNCTION}("
         )));
         // The tile constants the host plans with are the kernel's.
         assert!(src.contains(&format!("#define W4A8_BM {W4A8_GEMM_TILE_M}")));

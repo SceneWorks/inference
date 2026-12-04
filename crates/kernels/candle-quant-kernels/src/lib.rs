@@ -77,6 +77,7 @@ pub mod convrot;
 pub mod convrot_int8;
 pub mod cublaslt;
 pub mod decode_attention;
+pub mod dit_elementwise;
 #[cfg(feature = "cuda")]
 pub mod eight_bit_linear;
 pub mod flux3_quant;
@@ -199,6 +200,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     ACT_QUANT_SRC,
     adaln::ADALN_SRC,
     adaln_chain::ADALN_CHAIN_SRC,
+    dit_elementwise::DIT_ELEMENTWISE_SRC,
     cublaslt::SCALAR_FP8_SOURCE,
     cublaslt::W4A8_DEQUANT_SOURCE,
     cublaslt::KITCHEN_INT8_SOURCE,

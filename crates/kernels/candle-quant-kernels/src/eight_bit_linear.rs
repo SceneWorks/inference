@@ -188,6 +188,11 @@ impl Int8Linear {
         })
     }
 
+    /// The cuBLASLt handle this projection runs on.
+    pub(crate) fn context(&self) -> &Arc<CublasLt> {
+        &self.lt
+    }
+
     /// Kitchen's per-token quantization, exact int32 cuBLASLt GEMM and FP32 epilogue.
     /// Bias is added BEFORE the one output-dtype rounding. No host-fold fallback.
     pub fn forward_kitchen(&self, rotated: &Tensor, dtype: candle_core::DType) -> Result<Tensor> {
@@ -199,6 +204,19 @@ impl Int8Linear {
         dtype: candle_core::DType,
         bias: Option<&Tensor>,
     ) -> Result<Tensor> {
+        let (qx, sx) = self.lt.quantize_kitchen_int8(rotated, dtype)?;
+        self.forward_kitchen_quantized(&qx, &sx, dtype, bias)
+    }
+
+    /// The exact int32 GEMM and the one-launch FP32 epilogue over an already quantized activation.
+    /// `bias: None` uses the projection's own bias.
+    pub fn forward_kitchen_quantized(
+        &self,
+        qx: &super::cublaslt::DevInt8,
+        sx: &Tensor,
+        dtype: candle_core::DType,
+        bias: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let WeightScale::Kitchen(sw) = &self.scale_w else {
             candle_core::bail!("not a native Kitchen INT8 projection")
         };
@@ -206,17 +224,36 @@ impl Int8Linear {
             .w_staged
             .as_ref()
             .ok_or_else(|| candle_core::Error::Msg("native INT8 weight is not staged".into()))?;
-        let (qx, sx) = self.lt.quantize_kitchen_int8(rotated, dtype)?;
-        let acc = self
-            .lt
-            .matmul_int8_staged(w, &qx)?
-            .to_dtype(candle_core::DType::F32)?;
-        let y = acc.broadcast_mul(&sx)?.broadcast_mul(sw)?;
-        let y = match bias {
-            Some(b) => y.broadcast_add(&b.to_dtype(dtype)?.to_dtype(candle_core::DType::F32)?)?,
-            None => y,
-        };
-        y.to_dtype(dtype)
+        // The bias is rounded to the activation dtype first, then added in FP32.
+        let bias = bias
+            .or(self.bias.as_ref())
+            .map(|b| {
+                b.to_dtype(dtype)?
+                    .to_dtype(candle_core::DType::F32)?
+                    .contiguous()
+            })
+            .transpose()?;
+        crate::convrot_int8::CONVROT_GEMM_PATH.dispatch(
+            || {
+                let ops = crate::w4a8_gemm::Int8GemmOperands {
+                    qx: qx.codes(),
+                    xs: sx,
+                    weight: w.codes(),
+                    weight_dims: self.shape,
+                    s_channel: sw,
+                    bias: bias.as_ref(),
+                };
+                match crate::w4a8_gemm::int8_gemm(&ops, dtype) {
+                    Ok(y) => Ok(crate::fused_path::Attempt::Fused(y)),
+                    Err(e) => e.declined(),
+                }
+            },
+            || {
+                let acc = self.lt.matmul_int8_staged(w, qx)?;
+                self.lt
+                    .kitchen_int8_epilogue(&acc, sx, sw, bias.as_ref(), dtype)
+            },
+        )
     }
 
     /// `x: (..., K)` → bf16 `(..., N)`, the activation quantized dynamically per call.

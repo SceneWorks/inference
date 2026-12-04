@@ -277,7 +277,7 @@ pub(crate) const NVFP4_QUANT_SRC: crate::nvrtc::KernelSource = crate::nvrtc::Ker
 
 /// Kitchen's dtype-rounded dynamic per-token activation quantizer (sc-26683).
 pub const KITCHEN_INT8_SOURCE: crate::nvrtc::KernelSource = crate::nvrtc::KernelSource {
-    name: "kitchen_int8_rowwise_v1",
+    name: "kitchen_int8_rowwise_v2",
     src: include_str!("kitchen_int8.cu"),
     cc_floor: (7, 0),
 };
@@ -1110,7 +1110,8 @@ mod cuda_impl {
                 );
             }
             check_alignment(k, n)?;
-            let mut out = self.stream.alloc_zeros::<i32>(m * n).map_err(drv_err)?;
+            // SAFETY: the GEMM writes every element (`beta == 0`, so the output is never read).
+            let mut out = unsafe { self.stream.alloc::<i32>(m * n) }.map_err(drv_err)?;
             {
                 let (ws, _) = w.buf.storage_and_layout();
                 let (xs, _) = x.buf.storage_and_layout();
@@ -1923,6 +1924,88 @@ mod cuda_impl {
                 },
                 scales,
             ))
+        }
+
+        /// The Kitchen INT8 epilogue in one launch: `((acc as f32 * sx[row]) * sw[col]) [+ bias]`,
+        /// each step one rounded binary32 operation, then one rounding to `dtype`. Bit-identical
+        /// to the elementwise op chain. `acc` is `I32 [m, n]`, `sx` `F32 [m, 1]`, `sw` `F32
+        /// [1, n]`, `bias` `F32 [n]`; every operand contiguous on this handle's device.
+        pub fn kitchen_int8_epilogue(
+            &self,
+            acc: &Tensor,
+            sx: &Tensor,
+            sw: &Tensor,
+            bias: Option<&Tensor>,
+            dtype: DType,
+        ) -> Result<Tensor> {
+            use cudarc::driver::{LaunchConfig, PushKernelArg};
+            let (m, n) = acc.dims2()?;
+            let here = Device::Cuda(self.device.clone());
+            let f32_of = |t: &Tensor, len: usize| {
+                t.dtype() == DType::F32
+                    && t.elem_count() == len
+                    && t.is_contiguous()
+                    && t.device().same_device(&here)
+            };
+            if m == 0
+                || n == 0
+                || m > u32::MAX as usize
+                || n > i32::MAX as usize
+                || acc.dtype() != DType::I32
+                || !acc.is_contiguous()
+                || !acc.device().same_device(&here)
+                || !f32_of(sx, m)
+                || !f32_of(sw, n)
+                || bias.is_some_and(|b| !f32_of(b, n))
+            {
+                candle_core::bail!("Kitchen INT8 epilogue operand shape/dtype/device mismatch");
+            }
+            let module = KITCHEN_INT8_SOURCE
+                .compiled(&self.device)
+                .map_err(candle_core::Error::wrap)?;
+            let function = module
+                .function("kitchen_int8_epilogue")
+                .map_err(candle_core::Error::wrap)?;
+            use crate::dit_elementwise::{launch_output, operand_address};
+            let code = match dtype {
+                DType::F32 => 0i32,
+                DType::BF16 => 1,
+                DType::F16 => 2,
+                _ => candle_core::bail!("Kitchen INT8 output dtype"),
+            };
+            let (acc_ptr, sx_ptr, sw_ptr) = (
+                operand_address(acc, &self.stream)?,
+                operand_address(sx, &self.stream)?,
+                operand_address(sw, &self.stream)?,
+            );
+            // A null bias pointer skips the addition.
+            let bias_ptr = match bias {
+                Some(b) => operand_address(b, &self.stream)?,
+                None => 0,
+            };
+            let ni = n as i32;
+            launch_output(&self.device, (m, n).into(), dtype, |out| {
+                // SAFETY: the argument list matches the kernel; every operand was checked above
+                // and outlives the launch, which the device stream orders before any later free.
+                unsafe {
+                    self.stream
+                        .launch_builder(&function)
+                        .arg(&acc_ptr)
+                        .arg(&sx_ptr)
+                        .arg(&sw_ptr)
+                        .arg(&bias_ptr)
+                        .arg(&out)
+                        .arg(&ni)
+                        .arg(&code)
+                        .launch(LaunchConfig {
+                            grid_dim: (m as u32, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                }
+                .map(drop)
+                .map_err(drv_err)
+            })
         }
 
         /// Decode one bounded output-row tile of a resident packed W4A8 weight to device int8, for
