@@ -75,6 +75,11 @@ __device__ __forceinline__ float silu_f32(float x) {
     return __fdiv_rn(x, __fadd_rn(1.0f, expf(-x)));
 }
 
+// candle usigmoid_f32: 1 / (1 + expf(-x)).
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x)));
+}
+
 // What a bf16 chain stores, or an f32 chain.
 template <bool WIDE> __device__ __forceinline__ float stored(float f) { return WIDE ? f : rb(f); }
 
@@ -234,6 +239,7 @@ GDN_QKV_ENTRIES(256)
 //   beta = sigmoid(b)                                           (bf16 usigmoid)
 // both widened to f32. softplus(x) = relu(x) + log(1 + exp(-|x|)) as candle-llm evaluates it.
 // a, b: [B, S, Hv] bf16; a_log, dt_bias: [Hv] bf16. `_wide`: g is not rounded to bf16.
+// `round_once`: the sigmoid is f32 and rounded to bf16 once.
 // ---------------------------------------------------------------------------------------------
 template <bool WIDE>
 __device__ __forceinline__ void gdn_gates(const bf16_t* __restrict__ a,
@@ -241,7 +247,7 @@ __device__ __forceinline__ void gdn_gates(const bf16_t* __restrict__ a,
                                           const bf16_t* __restrict__ a_log,
                                           const bf16_t* __restrict__ dt_bias,
                                           float* __restrict__ g, float* __restrict__ beta,
-                                          long long n, int Hv) {
+                                          long long n, int Hv, int round_once) {
     for (long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x; e < n;
          e += (long long)gridDim.x * blockDim.x) {
         const int h = (int)(e % Hv);
@@ -253,7 +259,8 @@ __device__ __forceinline__ void gdn_gates(const bf16_t* __restrict__ a,
         const float coeff = __fmul_rn(expf(bf16_to_f32(a_log[h])), sp);
         const float gate = expf(__fmaf_rn(coeff, -1.0f, 0.0f));
         g[e] = stored<WIDE>(gate);
-        beta[e] = sigmoid_bf16(bf16_to_f32(b[e]));
+        const float x = bf16_to_f32(b[e]);
+        beta[e] = round_once ? rb(sigmoid_f32(x)) : sigmoid_bf16(x);
     }
 }
 
@@ -261,8 +268,9 @@ __device__ __forceinline__ void gdn_gates(const bf16_t* __restrict__ a,
     extern "C" __global__ void NAME(const bf16_t* __restrict__ a, const bf16_t* __restrict__ b,\
                                     const bf16_t* __restrict__ a_log,                          \
                                     const bf16_t* __restrict__ dt_bias, float* __restrict__ g, \
-                                    float* __restrict__ beta, long long n, int Hv) {           \
-        gdn_gates<WIDE>(a, b, a_log, dt_bias, g, beta, n, Hv);                                 \
+                                    float* __restrict__ beta, long long n, int Hv,             \
+                                    int round_once) {                                          \
+        gdn_gates<WIDE>(a, b, a_log, dt_bias, g, beta, n, Hv, round_once);                     \
     }
 
 GDN_GATES_ENTRY(gdn_gates_bf16, false)

@@ -144,13 +144,15 @@ pub fn gdn_qkv(
 /// The gates of one step: `a`, `b` `[B, S, Hv]`, `a_log`, `dt_bias` `[Hv]`, all `BF16`. Returns
 /// `(g, beta)` `[B, S, Hv]` `F32`: `g = bf16(exp(-exp(A_log)·softplus(a + dt_bias)))` and
 /// `beta = sigmoid(b)` — candle-llm's `compute_g` and `sigmoid`, widened, bit for bit. With `wide`
-/// it is `compute_g` of the widened `a`, which does not round `g` to bf16.
+/// it is `compute_g` of the widened `a`, which does not round `g` to bf16. With `round_once` the
+/// sigmoid is in `F32` and rounded to bf16 once, not candle's of bf16.
 pub fn gdn_gates(
     a: &Tensor,
     b: &Tensor,
     a_log: &Tensor,
     dt_bias: &Tensor,
     wide: bool,
+    round_once: bool,
 ) -> candle_core::Result<(Tensor, Tensor)> {
     let hv = a.dim(candle_core::D::Minus1)?;
     if b.dims() != a.dims() || a_log.dims() != [hv] || dt_bias.dims() != [hv] {
@@ -167,9 +169,9 @@ pub fn gdn_gates(
     }
     match a.device() {
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda_impl::gates(a, b, a_log, dt_bias, hv, wide),
+        Device::Cuda(_) => cuda_impl::gates(a, b, a_log, dt_bias, hv, wide, round_once),
         other => {
-            let _ = wide;
+            let _ = (wide, round_once);
             Err(msg(format!("gdn_gates: no kernel for {other:?}")))
         }
     }
@@ -323,6 +325,7 @@ mod cuda_impl {
         dt_bias: &Tensor,
         hv: usize,
         wide: bool,
+        round_once: bool,
     ) -> candle_core::Result<(Tensor, Tensor)> {
         let dev = device(a)?;
         let (a, b, a_log, dt_bias) = (
@@ -344,7 +347,7 @@ mod cuda_impl {
         );
         let (gp, betap) = (g.device_ptr(&stream).0, beta.device_ptr(&stream).0);
         let f = function(&dev, &format!("gdn_gates_bf16{}", suffix(wide)))?;
-        let (n64, hv32) = (n as i64, hv as i32);
+        let (n64, hv32, once) = (n as i64, hv as i32, i32::from(round_once));
         let mut builder = stream.launch_builder(&f);
         builder
             .arg(&ap)
@@ -354,7 +357,8 @@ mod cuda_impl {
             .arg(&gp)
             .arg(&betap)
             .arg(&n64)
-            .arg(&hv32);
+            .arg(&hv32)
+            .arg(&once);
         // SAFETY: the argument list matches `gdn_gates_bf16`; inputs are held above and the
         // outputs are fresh allocations of `n` elements.
         unsafe { builder.launch(grid(n, 128)) }.map_err(drv)?;

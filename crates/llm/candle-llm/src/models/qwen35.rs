@@ -52,7 +52,7 @@ mod mhc;
 pub(crate) mod qwen4;
 use crate::primitives::kv_cache::{storage_address, KvCacheKind, StaticKvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu};
-use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, swiglu};
+use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, sigmoid_round_once, swiglu};
 use crate::primitives::paged_kv_cache::ThroughputGather;
 use crate::primitives::projection::{Projection, ProjectionFormat, QuantSpec, WeightCensus};
 use crate::primitives::quant::is_ggml_block_tensor;
@@ -932,6 +932,14 @@ impl Qwen35Config {
         }
     }
 
+    /// Whether the gates that the decoder's reference applies in the compute dtype are computed in
+    /// f32 and rounded once ([`sigmoid_round_once`]), and not by Candle's kernels of the dtype,
+    /// which round after every step. PyTorch does the former for every model; the others here keep
+    /// the output they have.
+    fn round_once(&self) -> bool {
+        self.qwen4.is_some()
+    }
+
     /// Parse from a `config.json` value, descending into `text_config` for the VLM wrapper.
     pub fn from_json(v: &Value) -> Result<Self> {
         let qwen4 = Qwen4Moe::from_config(v).map_err(Error::Unsupported)?;
@@ -1142,6 +1150,8 @@ struct GatedDeltaNet {
     /// Set for a decoder whose reference keeps Q/K normalization, decay and output gate math in
     /// F32 (SenseNova-Loop, Qwen4): the output gate's activation.
     f32_gate: Option<OutputGate>,
+    /// [`Qwen35Config::round_once`], for the delta strength.
+    round_once: bool,
     in_proj: DeltaInProj, // [qkv, z, a, b] horizontally fused when compatible
     conv_weight: Tensor,  // [conv_dim, K]
     a_log: Tensor,        // [Hv]
@@ -1463,7 +1473,7 @@ impl GatedDeltaNet {
                 };
                 let qn = l2norm(&qc.to_dtype(prep_dtype)?, 1e-6)?.affine(inv, 0.0)?;
                 let kn = l2norm(&kc.to_dtype(prep_dtype)?, 1e-6)?;
-                let beta = sigmoid(b_in)?;
+                let beta = gate_sigmoid(b_in, self.round_once)?;
                 let g = compute_g(&a_in.to_dtype(prep_dtype)?, &self.a_log, &self.dt_bias)?;
                 let f = DType::F32;
                 Ok((
@@ -1536,9 +1546,24 @@ impl GatedDeltaNet {
             q_scale,
             wide,
         )?;
-        let (g, beta) =
-            candle_quant_kernels::gdn_gates(a_in, b_in, &self.a_log, &self.dt_bias, wide)?;
+        let (g, beta) = candle_quant_kernels::gdn_gates(
+            a_in,
+            b_in,
+            &self.a_log,
+            &self.dt_bias,
+            wide,
+            self.round_once,
+        )?;
         Ok(Some((q, k, v, g, beta)))
+    }
+}
+
+/// The sigmoid of `x`, as [`Qwen35Config::round_once`] says.
+fn gate_sigmoid(x: &Tensor, round_once: bool) -> Result<Tensor> {
+    if round_once {
+        sigmoid_round_once(x)
+    } else {
+        Ok(sigmoid(x)?)
     }
 }
 
@@ -1554,6 +1579,8 @@ struct Qwen35Attention {
     groups: usize,
     scale: f32,
     eps: f64,
+    /// [`Qwen35Config::round_once`], for the output gate.
+    round_once: bool,
 }
 
 /// The KV slot a full-attention layer writes this step into: the growing reference slot, or the
@@ -1624,7 +1651,7 @@ impl Qwen35Attention {
                 .contiguous()?
                 .reshape((b, s, self.num_heads * self.head_dim))?;
         // Output gate: multiply by sigmoid(gate) before the output projection.
-        let gated = merged.broadcast_mul(&sigmoid(gate)?)?;
+        let gated = merged.broadcast_mul(&gate_sigmoid(gate, self.round_once)?)?;
         self.o_proj.forward(&gated)
     }
 
@@ -3707,7 +3734,7 @@ fn build_ffn(
             });
         }
     }
-    Ok(Ffn::Moe(SparseMoe::from_projections(
+    let moe = SparseMoe::from_projections(
         w.linear(&lp("mlp.gate.weight"), dtype, None)?,
         dtype,
         experts,
@@ -3722,7 +3749,9 @@ fn build_ffn(
             norm_topk_prob: true,
             routed_scaling_factor: 1.0,
         },
-    )?))
+    )?
+    .with_round_once(cfg.round_once());
+    Ok(Ffn::Moe(moe))
 }
 
 /// Slice each expert's contiguous [out,in] rows before materializing its matrix. A scalar FP8
@@ -4149,6 +4178,7 @@ impl Qwen35Mtp {
                 groups,
                 scale: (cfg.head_dim as f32).powf(-0.5),
                 eps,
+                round_once: cfg.round_once(),
             }),
             // The predictor layer carries the body's FFN choice: the dense MLP (27B) or the
             // sparse-MoE block (35B-A3B), in either expert layout (vLLM `qwen3_5_mtp.py`).
@@ -7362,6 +7392,7 @@ impl Qwen35Model {
                     )?;
                     Mixer::Delta(GatedDeltaNet {
                         f32_gate: cfg.f32_output_gate(),
+                        round_once: cfg.round_once(),
                         in_proj,
                         conv_weight,
                         a_log: dense_weight(w, &lp("linear_attn.A_log"), gate_dtype)?,
@@ -7413,6 +7444,7 @@ impl Qwen35Model {
                         groups,
                         scale: (cfg.head_dim as f32).powf(-0.5),
                         eps,
+                        round_once: cfg.round_once(),
                     })
                 };
                 let ffn = build_ffn(horiz_ctx, &join(&format!("layers.{i}.")), &proj_q, true)?;
@@ -8007,19 +8039,26 @@ pub(crate) mod tests {
                 let bb = bf(sample(b * s * hv, 6.0), &[b, s, hv]);
                 let a_log = bf(sample(hv, 1.5), &[hv]);
                 let dt_bias = bf(sample(hv, 2.0), &[hv]);
-                let (g, beta) =
-                    candle_quant_kernels::gdn_gates(&a, &bb, &a_log, &dt_bias, wide).unwrap();
                 let rg = compute_g(&chain(&a), &a_log, &dt_bias)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap();
-                let rbeta = sigmoid(&bb).unwrap().to_dtype(DType::F32).unwrap();
-                assert_eq!(bits32(&g), bits32(&rg), "g dk {dk} s {s} wide {wide}");
-                assert_eq!(
-                    bits32(&beta),
-                    bits32(&rbeta),
-                    "beta dk {dk} s {s} wide {wide}"
-                );
+                for round_once in [false, true] {
+                    let (g, beta) = candle_quant_kernels::gdn_gates(
+                        &a, &bb, &a_log, &dt_bias, wide, round_once,
+                    )
+                    .unwrap();
+                    let rbeta = gate_sigmoid(&bb, round_once)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap();
+                    assert_eq!(bits32(&g), bits32(&rg), "g dk {dk} s {s} wide {wide}");
+                    assert_eq!(
+                        bits32(&beta),
+                        bits32(&rbeta),
+                        "beta dk {dk} s {s} wide {wide} rounded once {round_once}"
+                    );
+                }
             }
         }
     }
@@ -8752,6 +8791,7 @@ pub(crate) mod tests {
         let proj = |k: &str, dims: &[usize]| Projection::load(mk(k, dims), None).unwrap();
         let layer = GatedDeltaNet {
             f32_gate: None,
+            round_once: false,
             in_proj: DeltaInProj::Paired {
                 qkvz: HorizGroup::from_separate([
                     proj("in_proj_qkv", &[conv_dim, h]),

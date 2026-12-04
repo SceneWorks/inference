@@ -57,7 +57,7 @@ use crate::decode::step_profile::part;
 use crate::error::{Error, Result};
 use crate::primitives::fused;
 use crate::primitives::host_sync::note_host_sync;
-use crate::primitives::nn::swiglu;
+use crate::primitives::nn::{sigmoid_round_once, swiglu, swiglu_round_once};
 use crate::primitives::projection::{Projection, WeightCensus};
 
 /// The most tokens a step may route through a device dispatch. Decode steps (one token per
@@ -184,11 +184,11 @@ pub struct SwiGlu {
 }
 
 impl SwiGlu {
-    /// `down(silu(gate(x)) · up(x))`.
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    /// `down(silu(gate(x)) · up(x))`, the SiLU as in [`SparseMoe::round_once`].
+    fn forward(&self, x: &Tensor, round_once: bool) -> Result<Tensor> {
         let g = self.gate.forward(x)?;
         let up = self.up.forward(x)?;
-        self.down.forward(&swiglu(&g, &up)?)
+        self.down.forward(&activated(&g, &up, round_once)?)
     }
 
     /// Add the three projections to a census.
@@ -382,14 +382,14 @@ impl ExpertBank {
     }
 
     /// Expert `e`'s SwiGLU on `x` `[n, hidden]`.
-    fn expert(&self, e: usize, x: &Tensor) -> Result<Tensor> {
+    fn expert(&self, e: usize, x: &Tensor, round_once: bool) -> Result<Tensor> {
         match &self.layout {
             Layout::Stacked { .. } => {
                 let g = self.project(e, ExpertPart::Gate, x)?;
                 let up = self.project(e, ExpertPart::Up, x)?;
-                self.project(e, ExpertPart::Down, &swiglu(&g, &up)?)
+                self.project(e, ExpertPart::Down, &activated(&g, &up, round_once)?)
             }
-            Layout::PerExpert(experts) => experts[e].forward(x),
+            Layout::PerExpert(experts) => experts[e].forward(x, round_once),
         }
     }
 
@@ -521,6 +521,10 @@ pub struct SparseMoe {
     /// Shared-expert sigmoid gate `[1, hidden]`; `None` ⇒ the shared expert is added ungated.
     shared_gate: Option<Projection>,
     routing: MoeRouting,
+    /// The experts' SiLU and the shared expert's sigmoid are computed in f32 and rounded to the
+    /// activation dtype once, as the reference of Qwen4 does, and not by Candle's kernel of the
+    /// dtype, which rounds after every step.
+    pub(crate) round_once: bool,
     /// Whether a gathered dispatch on CUDA (the indexed kernels refused) was logged.
     gather_noted: AtomicBool,
 }
@@ -571,8 +575,14 @@ impl SparseMoe {
             shared,
             shared_gate,
             routing,
+            round_once: false,
             gather_noted: AtomicBool::new(false),
         })
+    }
+
+    /// The block with [`round_once`](Self::round_once) set.
+    pub(crate) fn with_round_once(self, round_once: bool) -> Self {
+        Self { round_once, ..self }
     }
 
     /// The routed-expert count.
@@ -723,11 +733,14 @@ impl SparseMoe {
             let timed = part("experts", x.device());
             bump(&DEVICE_DISPATCHES);
             bump(&INDEXED_DISPATCHES);
-            let y = indexed_outputs(&xf, &ids, banks)?;
+            let y = indexed_outputs(&xf, &ids, banks, self.round_once)?;
             drop(timed);
             let _timed = part("shared expert", x.device());
             let (shared, gate) = self.shared_expert(&xf)?;
-            return Ok(combine(&y, &weights, &shared, gate.as_ref())?.reshape((b, s, h))?);
+            return Ok(
+                combine(&y, &weights, &shared, gate.as_ref(), self.round_once)?
+                    .reshape((b, s, h))?,
+            );
         }
         let (ids, weights) = self.route_logits(&logits)?;
         drop(timed);
@@ -745,14 +758,15 @@ impl SparseMoe {
                 }
                 bump(&DEVICE_DISPATCHES);
                 bump(&EXPERT_GATHERS);
-                dispatch_stacked(&xf, &ids, &weights, [gate, up, down])?
+                dispatch_stacked(&xf, &ids, &weights, [gate, up, down], self.round_once)?
             }
             _ => self.dispatch_grouped(&xf, &ids, &weights)?,
         };
         drop(timed);
         let _timed = part("shared expert", x.device());
         let (shared, gate) = self.shared_expert(&xf)?;
-        Ok((routed + gated(&shared, gate.as_ref())?)?.reshape((b, s, h))?)
+        let shared = gated(&shared, gate.as_ref(), self.round_once)?;
+        Ok((routed + shared)?.reshape((b, s, h))?)
     }
 
     /// The always-on shared expert's output `[t, hidden]` and the input `[t, 1]` of its sigmoid
@@ -761,7 +775,7 @@ impl SparseMoe {
     fn shared_expert(&self, xf: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         let gate = self.shared_gate.as_ref();
         Ok((
-            self.shared.forward(xf)?,
+            self.shared.forward(xf, self.round_once)?,
             gate.map(|g| g.forward(xf)).transpose()?,
         ))
     }
@@ -795,7 +809,10 @@ impl SparseMoe {
             )?
             .to_dtype(dtype)?;
             let xe = xf.index_select(&idx, 0)?; // [n, h]
-            let ye = self.bank.expert(e, &xe)?.broadcast_mul(&wts)?; // [n, h]
+            let ye = self
+                .bank
+                .expert(e, &xe, self.round_once)?
+                .broadcast_mul(&wts)?; // [n, h]
             out = out.index_add(&idx, &ye, 0)?;
         }
         Ok(out)
@@ -870,15 +887,26 @@ fn indexed_outputs(
     xf: &Tensor,
     ids: &Tensor,
     [gate, up, down]: &[IndexedExperts; 3],
+    round_once: bool,
 ) -> Result<Tensor> {
     let g = project_indexed(gate, xf, ids, MoeRows::PerToken)?; // [t·k, inter]
     let u = project_indexed(up, xf, ids, MoeRows::PerToken)?;
-    project_indexed(down, &swiglu(&g, &u)?, ids, MoeRows::PerSlot)
+    project_indexed(down, &activated(&g, &u, round_once)?, ids, MoeRows::PerSlot)
 }
 
-/// `shared` times the sigmoid of `gate`, if there is one.
-fn gated(shared: &Tensor, gate: Option<&Tensor>) -> Result<Tensor> {
+/// `silu(gate) · up`, the SiLU as in [`SparseMoe::round_once`].
+pub(crate) fn activated(gate: &Tensor, up: &Tensor, round_once: bool) -> Result<Tensor> {
+    if round_once {
+        swiglu_round_once(gate, up)
+    } else {
+        swiglu(gate, up)
+    }
+}
+
+/// `shared` times the sigmoid of `gate`, if there is one, as in [`SparseMoe::round_once`].
+fn gated(shared: &Tensor, gate: Option<&Tensor>, round_once: bool) -> Result<Tensor> {
     Ok(match gate {
+        Some(gate) if round_once => shared.broadcast_mul(&sigmoid_round_once(gate)?)?,
         Some(gate) => shared.broadcast_mul(&candle_nn::ops::sigmoid(gate)?)?,
         None => shared.clone(),
     })
@@ -898,16 +926,22 @@ fn weighted_sum(y: &Tensor, weights: &Tensor, h: usize) -> Result<Tensor> {
 }
 
 /// [`weighted_sum`] plus the [`gated`] shared expert, one launch on CUDA.
-fn combine(y: &Tensor, weights: &Tensor, shared: &Tensor, gate: Option<&Tensor>) -> Result<Tensor> {
+pub(crate) fn combine(
+    y: &Tensor,
+    weights: &Tensor,
+    shared: &Tensor,
+    gate: Option<&Tensor>,
+    round_once: bool,
+) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     if let Some(out) = fused::attempt(&[y, weights, shared, gate.unwrap_or(shared)], || {
-        fused_decode::moe_combine(y, weights, shared, gate)
+        fused_decode::moe_combine(y, weights, shared, gate, round_once)
     }) {
         return out;
     }
     #[cfg(not(feature = "cuda"))]
     fused::note_not_attempted();
-    Ok((weighted_sum(y, weights, shared.dim(1)?)? + gated(shared, gate)?)?)
+    Ok((weighted_sum(y, weights, shared.dim(1)?)? + gated(shared, gate, round_once)?)?)
 }
 
 /// One indexed projection in the dtype convention of the per-expert forward it replaces: the
@@ -944,6 +978,7 @@ fn dispatch_stacked(
     ids: &Tensor,
     weights: &Tensor,
     [gate, up, down]: [&Tensor; 3],
+    round_once: bool,
 ) -> Result<Tensor> {
     let (t, h) = xf.dims2()?;
     let k = ids.dim(1)?;
@@ -959,7 +994,11 @@ fn dispatch_stacked(
     };
     let g = project(&xs, gate)?; // [t·k, 1, inter]
     let u = project(&xs, up)?;
-    weighted_sum(&project(&swiglu(&g, &u)?, down)?, &weights, h)
+    weighted_sum(
+        &project(&activated(&g, &u, round_once)?, down)?,
+        &weights,
+        h,
+    )
 }
 
 /// Read the routes back to the host — the grouped dispatch's one device→host transfer, counted
@@ -1088,7 +1127,7 @@ mod tests {
                 panic!("a dense bank stacks")
             };
             let device = |x: &Tensor, ids: &Tensor, weights: &Tensor| {
-                host(&dispatch_stacked(x, ids, weights, [gate, up, down]).unwrap())
+                host(&dispatch_stacked(x, ids, weights, [gate, up, down], false).unwrap())
             };
             for t in 1..=DEVICE_DISPATCH_MAX_ROWS {
                 let mut rng = SplitMix64::new(0x2444_0200 + t as u64);
@@ -1329,7 +1368,7 @@ mod tests {
             let x = randn(&[t, h], &mut SplitMix64::new(t as u64));
             let (ids, weights) = moe.route(&x).unwrap();
             let stacked = median_ms(&|| {
-                dispatch_stacked(&x, &ids, &weights, [gate, up, down]).unwrap();
+                dispatch_stacked(&x, &ids, &weights, [gate, up, down], false).unwrap();
             });
             let grouped = median_ms(&|| {
                 moe.dispatch_grouped(&x, &ids, &weights).unwrap();
@@ -1363,7 +1402,7 @@ mod tests {
             "storage_and_layout",
             "to_cpu_storage",
         ];
-        const DEVICE_PATH: [&str; 11] = [
+        const DEVICE_PATH: [&str; 12] = [
             "route",
             "router_logits",
             "route_logits",
@@ -1372,6 +1411,7 @@ mod tests {
             "dispatch_stacked",
             "indexed_outputs",
             "weighted_sum",
+            "activated",
             "gated",
             "combine",
             "project_indexed",
@@ -1380,7 +1420,7 @@ mod tests {
         // over device tables, no host read — audited, and listed on purpose by its receiver.
         // Router weights are resident projections; this call preserves the device-only routing path.
         // `fused_decode` is kernel launches too.
-        const DEVICE_OPS: [&str; 52] = [
+        const DEVICE_OPS: [&str; 55] = [
             "router_logits",
             "route_logits",
             "ascending",
@@ -1401,7 +1441,10 @@ mod tests {
             "f64::from",
             "Tensor::zeros",
             "candle_nn::ops::softmax_last_dim",
+            "activated",
             "swiglu",
+            "swiglu_round_once",
+            "sigmoid_round_once",
             "project",
             "top_k",
             "matmul",
@@ -1650,10 +1693,13 @@ pub(crate) mod cuda_tests {
             let weights = randn(&[rows, k], &mut rng, &dev, dtype);
             let shared = randn(&[rows, h], &mut rng, &dev, dtype);
             let gate = (randn(&[rows, 1], &mut rng, &dev, dtype) * 20.0).unwrap();
-            for gate in [None, Some(&gate)] {
+            for (gate, round_once) in [(None, false), (Some(&gate), false), (Some(&gate), true)] {
                 crate::primitives::fused::assert_fused_is_the_chain(
-                    &format!("sum of {rows} rows, {dtype:?}, gate {}", gate.is_some()),
-                    || Ok(vec![combine(&y, &weights, &shared, gate)?]),
+                    &format!(
+                        "sum of {rows} rows, {dtype:?}, gate {}, rounded once {round_once}",
+                        gate.is_some()
+                    ),
+                    || Ok(vec![combine(&y, &weights, &shared, gate, round_once)?]),
                 );
             }
         }

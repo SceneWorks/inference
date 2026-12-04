@@ -105,12 +105,10 @@ __device__ __forceinline__ float widen(bf16_t v) { return bf16_to_f32(v); }
 template <typename T> struct As;
 template <> struct As<float> {
     static __device__ __forceinline__ float narrow(float v) { return v; }
-    static __device__ __forceinline__ float silu(float v) { return silu_f32(v); }
     static __device__ __forceinline__ float sigmoid(float v) { return sigmoid_f32(v); }
 };
 template <> struct As<bf16_t> {
     static __device__ __forceinline__ bf16_t narrow(float v) { return f32_to_bf16(v); }
-    static __device__ __forceinline__ float silu(float v) { return silu_bf16(v); }
     static __device__ __forceinline__ float sigmoid(float v) { return sigmoid_bf16(v); }
 };
 
@@ -278,11 +276,11 @@ RMS_NORM_ROPE(rms_norm_rope_bf16_w32, bf16_t, float)
 //   stream_gate:   out = silu(x * scale)
 //   stream_mix:    out[r, j] = mean over the streams c of sigmoid(gate[r, c, j]) * normed[r, c, j]
 //   stream_inject: out[r, c, j] = streams[r, c, j] + block[r, j] * (sigmoid(inject[r, c] * scale) * 2)
-// `scale` is 1 / count. The mean is candle's f32 `fast_sum` over `count` values.
+// The silu and the sigmoid are f32 and rounded to the dtype once. `scale` is 1 / count. The mean is candle's f32 `fast_sum` over `count` values.
 // ---------------------------------------------------------------------------------------------
 template <typename T>
 __device__ __forceinline__ void stream_gate(const T* x, T* out, int n, float scale) {
-    FOR_ELEMENTS(i, n) { out[i] = As<T>::narrow(As<T>::silu(scaled<T>(widen(x[i]), scale))); }
+    FOR_ELEMENTS(i, n) { out[i] = As<T>::narrow(silu_f32(scaled<T>(widen(x[i]), scale))); }
 }
 
 template <typename T>
@@ -297,7 +295,7 @@ __device__ __forceinline__ void stream_mix(const T* gate, const T* normed, T* ou
             float v = 0.0f;
             if (c < count) {
                 const unsigned int at = (r * count + c) * hidden + j;
-                const float g = As<T>::sigmoid(widen(gate[at]));
+                const float g = rounded<T>(sigmoid_f32(widen(gate[at])));
                 v = __fadd_rn(0.0f, rounded<T>(__fmul_rn(g, widen(normed[at]))));
             }
             sum[c] = v;
@@ -315,7 +313,7 @@ __device__ __forceinline__ void stream_inject(const T* streams, const T* block, 
                                               float scale) {
     FOR_ELEMENTS(i, rows * count * hidden) {
         const unsigned int rc = i / hidden, j = i % hidden;
-        const float gate = As<T>::sigmoid(scaled<T>(widen(inject[rc]), scale));
+        const float gate = sigmoid_f32(scaled<T>(widen(inject[rc]), scale));
         const float injection = scaled<T>(rounded<T>(gate), 2.0f);
         const float add = rounded<T>(__fmul_rn(widen(block[(rc / count) * hidden + j]), injection));
         out[i] = As<T>::narrow(__fadd_rn(widen(streams[i]), add));
@@ -426,10 +424,12 @@ __device__ __forceinline__ void moe_route(const T* logits, unsigned int* ids, T*
 // An MoE block's output from its `k` routed experts' and its shared expert's, per token:
 //   out = (((0 + y_1 * w_1) + y_2 * w_2) + ..) + shared * sigmoid(gate)
 // with every product and sum rounded to the dtype. Without `gate` the shared expert is added as is.
+// `round_once`: the sigmoid is f32 and rounded to the dtype once, not candle's of the dtype.
 // ---------------------------------------------------------------------------------------------
 template <typename T>
 __device__ __forceinline__ void moe_combine(const T* y, const T* w, const T* shared, const T* gate,
-                                            T* out, int rows, int k, int hidden) {
+                                            T* out, int rows, int k, int hidden,
+                                            int round_once) {
     FOR_ELEMENTS(i, rows * hidden) {
         const unsigned int r = i / hidden, j = i % hidden;
         float sum = 0.0f;
@@ -439,12 +439,31 @@ __device__ __forceinline__ void moe_combine(const T* y, const T* w, const T* sha
             sum = rounded<T>(__fadd_rn(sum, term));
         }
         float own = widen(shared[i]);
-        if (gate) own = rounded<T>(__fmul_rn(own, rounded<T>(As<T>::sigmoid(widen(gate[r])))));
+        if (gate) {
+            const float x = widen(gate[r]);
+            const float g = rounded<T>(round_once ? sigmoid_f32(x) : As<T>::sigmoid(x));
+            own = rounded<T>(__fmul_rn(own, g));
+        }
         out[i] = As<T>::narrow(__fadd_rn(sum, own));
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// SwiGLU whose silu is f32 and rounded to the dtype once: out = silu(gate) * up.
+// ---------------------------------------------------------------------------------------------
+template <typename T>
+__device__ __forceinline__ void swiglu_round_once(const T* gate, const T* up, T* out, int n) {
+    FOR_ELEMENTS(i, n) {
+        const float g = rounded<T>(silu_f32(widen(gate[i])));
+        out[i] = As<T>::narrow(__fmul_rn(g, widen(up[i])));
+    }
+}
+
 #define DECODE_KERNELS(SUFFIX, T)                                                              \
+    extern "C" __global__ void swiglu_round_once_##SUFFIX(const T* gate, const T* up, T* out,  \
+                                                          int n) {                             \
+        swiglu_round_once<T>(gate, up, out, n);                                                \
+    }                                                                                          \
     extern "C" __global__ void stream_gate_##SUFFIX(const T* x, T* out, int n, float scale) {  \
         stream_gate<T>(x, out, n, scale);                                                      \
     }                                                                                          \
@@ -470,8 +489,8 @@ __device__ __forceinline__ void moe_combine(const T* y, const T* w, const T* sha
     }                                                                                          \
     extern "C" __global__ void moe_combine_##SUFFIX(const T* y, const T* w, const T* shared,   \
                                                     const T* gate, T* out, int rows, int k,    \
-                                                    int hidden) {                              \
-        moe_combine<T>(y, w, shared, gate, out, rows, k, hidden);                              \
+                                                    int hidden, int round_once) {              \
+        moe_combine<T>(y, w, shared, gate, out, rows, k, hidden, round_once);                  \
     }
 
 DECODE_KERNELS(f32, float)

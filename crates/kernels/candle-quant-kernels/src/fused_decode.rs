@@ -499,10 +499,11 @@ mod cuda_impl {
         GatedNorm,
         MoeRoute,
         MoeCombine,
+        SwigluRoundOnce,
     }
 
     impl Kernel {
-        const ALL: [Kernel; 11] = [
+        const ALL: [Kernel; 12] = [
             Kernel::RmsNormResidual,
             Kernel::RmsNormResidualWide,
             Kernel::Swiglu,
@@ -514,6 +515,7 @@ mod cuda_impl {
             Kernel::GatedNorm,
             Kernel::MoeRoute,
             Kernel::MoeCombine,
+            Kernel::SwigluRoundOnce,
         ];
 
         pub(super) fn symbol(self, dtype: DType) -> String {
@@ -527,6 +529,7 @@ mod cuda_impl {
                 Kernel::GatedNorm => "gated_norm",
                 Kernel::MoeRoute => "moe_route",
                 Kernel::MoeCombine => "moe_combine",
+                Kernel::SwigluRoundOnce => "swiglu_round_once",
             };
             let wide = matches!(self, Kernel::RmsNormResidualWide | Kernel::RmsNormRopeWide);
             let suffix = match dtype {
@@ -715,7 +718,7 @@ mod cuda_impl {
         Ok(())
     }
 
-    /// `silu(x / count)`.
+    /// `silu(x / count)`, the SiLU in `F32` and rounded once.
     pub fn stream_gate(x: &Tensor, count: usize) -> Result<Tensor, FusedError> {
         served_dtype(x.dtype())?;
         let n = count_fits(x.elem_count())?;
@@ -735,7 +738,7 @@ mod cuda_impl {
     }
 
     /// The mean over the streams of `sigmoid(gate) · normed` (`[.., count, hidden]`), taken in
-    /// `F32`: `[.., hidden]`.
+    /// `F32`: `[.., hidden]`. The sigmoid is `F32` too, and rounded once.
     pub fn stream_mix(gate: &Tensor, normed: &Tensor) -> Result<Tensor, FusedError> {
         let plan = check_stream_mix(gate, normed)?;
         let (dev, dtype) = (cuda_device(normed)?, normed.dtype());
@@ -756,7 +759,7 @@ mod cuda_impl {
     }
 
     /// `streams + block · (sigmoid(inject / count) · 2)`, each stream with its own factor (shapes as
-    /// [`check_stream_inject`]).
+    /// [`check_stream_inject`]). The sigmoid is in `F32` and rounded once.
     pub fn stream_inject(
         streams: &Tensor,
         block: &Tensor,
@@ -830,12 +833,14 @@ mod cuda_impl {
     }
 
     /// The sum of every token's routed outputs `y` by `weights`, plus its `shared` output, times
-    /// `sigmoid(gate)` if there is a gate (shapes as [`check_moe_combine`]).
+    /// `sigmoid(gate)` if there is a gate (shapes as [`check_moe_combine`]). `round_once`: the
+    /// sigmoid is in `F32` and rounded once, not candle's of the dtype.
     pub fn moe_combine(
         y: &Tensor,
         weights: &Tensor,
         shared: &Tensor,
         gate: Option<&Tensor>,
+        round_once: bool,
     ) -> Result<Tensor, FusedError> {
         let (tokens, k, hidden) = check_moe_combine(y, weights, shared, gate)?;
         let (dev, dtype) = (cuda_device(y)?, y.dtype());
@@ -846,9 +851,27 @@ mod cuda_impl {
             dtype,
             &[Some(y), Some(weights), Some(shared), gate],
             &[&out],
-            &[tokens, k, hidden],
+            &[tokens, k, hidden, usize::from(round_once)],
             &[],
             per_element(tokens * hidden),
+        )?;
+        Ok(out)
+    }
+
+    /// [`swiglu`] with the SiLU in `F32` and rounded once, not candle's of the dtype.
+    pub fn swiglu_round_once(gate: &Tensor, up: &Tensor) -> Result<Tensor, FusedError> {
+        let n = count_fits(check_swiglu(gate, up)?)?;
+        let (dev, dtype) = (cuda_device(gate)?, gate.dtype());
+        let out = output(dev, gate.dims(), dtype)?;
+        launch(
+            dev,
+            Kernel::SwigluRoundOnce,
+            dtype,
+            &[Some(gate), Some(up)],
+            &[&out],
+            &[n],
+            &[],
+            per_element(n),
         )?;
         Ok(out)
     }
@@ -1083,7 +1106,7 @@ mod cuda_impl {
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
     gated_norm, moe_combine, moe_route, rms_norm, rms_norm_residual, rms_norm_rope, stream_gate,
-    stream_inject, stream_mix, swiglu,
+    stream_inject, stream_mix, swiglu, swiglu_round_once,
 };
 
 #[cfg(test)]

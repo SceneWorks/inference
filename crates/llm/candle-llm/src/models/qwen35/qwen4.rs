@@ -14,7 +14,7 @@ use core_llm::qwen4::{NgramHasher, NgramTable, SparseAttention};
 use super::*;
 use crate::decode::step_profile::part;
 use crate::primitives::attention::{EAGER_ATTN_QUERY_CHUNK_SIZE, MASK_NEG};
-use crate::primitives::nn::silu;
+use crate::primitives::nn::{sigmoid_round_once, silu_round_once};
 
 mod fixed;
 
@@ -240,7 +240,7 @@ fn stream_gate(x: &Tensor, count: usize) -> Result<Tensor> {
 }
 
 fn stream_gate_reference(x: &Tensor, count: usize) -> Result<Tensor> {
-    silu(&(x / count as f64)?)
+    silu_round_once(&(x / count as f64)?)
 }
 
 /// The streams `normed` `[B, S, count, hidden]`, each times the sigmoid of its `gate`, averaged to
@@ -258,7 +258,7 @@ fn stream_mix(gate: &Tensor, normed: &Tensor) -> Result<Tensor> {
 }
 
 fn stream_mix_reference(gate: &Tensor, normed: &Tensor) -> Result<Tensor> {
-    Ok((sigmoid(gate)? * normed)?
+    Ok((sigmoid_round_once(gate)? * normed)?
         .to_dtype(DType::F32)?
         .mean(2)?
         .to_dtype(normed.dtype())?)
@@ -280,7 +280,7 @@ fn stream_inject(streams: &Tensor, block: &Tensor, inject: &Tensor) -> Result<Te
 
 fn stream_inject_reference(streams: &Tensor, block: &Tensor, inject: &Tensor) -> Result<Tensor> {
     let count = inject.dim(D::Minus1)?;
-    let injection = (sigmoid(&(inject / count as f64)?)? * 2.0)?;
+    let injection = (sigmoid_round_once(&(inject / count as f64)?)? * 2.0)?;
     let out = block
         .unsqueeze(2)?
         .broadcast_mul(&injection.unsqueeze(D::Minus1)?)?;
@@ -460,7 +460,7 @@ impl Lookup {
             / (hidden as f64).sqrt())?;
         let gate = (gate.abs()?.maximum(1e-6)?.sqrt()? * gate.sign()?)?;
         let value = self.value.forward(rows)?.unsqueeze(2)?;
-        let gated = sigmoid(&gate)?
+        let gated = sigmoid_round_once(&gate)?
             .broadcast_mul(&value)?
             .reshape((b, s, width))?;
         let input = norm(&gated, &self.norm_conv)?.reshape((b, s, width))?;
@@ -478,7 +478,7 @@ impl Lookup {
                 .broadcast_mul(weight)?;
             out = (out + term)?;
         }
-        Ok((gated + silu(&out.to_dtype(gated.dtype())?)?)?)
+        Ok((gated + silu_round_once(&out.to_dtype(gated.dtype())?)?)?)
     }
 }
 

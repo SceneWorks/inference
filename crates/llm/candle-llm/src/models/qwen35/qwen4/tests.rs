@@ -181,6 +181,132 @@ fn half_precision_logits_stay_near_the_reference() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::half_precision_logits_stay_near_the_reference");
 }
 
+/// Every gate that transformers applies in the compute dtype has the bf16 value nearest to the exact
+/// one, because PyTorch computes it in f32 and rounds once. Candle's own bf16 kernels do not.
+#[test]
+fn gates_are_computed_in_f32_and_rounded_once() {
+    use crate::primitives::moe::{activated, combine};
+    let (_guard, device) = proof_device();
+    // Every bf16 value from 1/64 up to 16, and its negative.
+    let inputs: Vec<half::bf16> = (0x3c80..0x4180u16)
+        .flat_map(|bits| [bits, bits | 0x8000])
+        .map(half::bf16::from_bits)
+        .collect();
+    let n = inputs.len();
+    let x = Tensor::from_slice(&inputs, (1, 1, n), &device).unwrap();
+    let scaled = (&x * 4.0).unwrap();
+    let filled = |value: f32, dims: &[usize]| {
+        let t = Tensor::full(value, dims, &device).unwrap();
+        t.to_dtype(DType::BF16).unwrap()
+    };
+    let one = filled(1.0, &[1, 1, n]);
+
+    let sigmoid_of = |x: f64| 1.0 / (1.0 + (-x).exp());
+    let silu_of = |x: f64| x * sigmoid_of(x);
+    let double_of = |x: f64| 2.0 * sigmoid_of(x);
+    // The largest distance from the exact value, in steps between bf16 values.
+    let error = |ours: &Tensor, exact: &dyn Fn(f64) -> f64| {
+        let ours = ours.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+        let ours: Vec<f32> = ours.to_vec1().unwrap();
+        assert_eq!(ours.len(), n);
+        let errors = ours.iter().zip(&inputs).map(|(&ours, x)| {
+            let exact = exact(x.to_f64());
+            (f64::from(ours) - exact).abs() / (exact.abs().log2().floor() - 7.0).exp2()
+        });
+        errors.fold(0.0, f64::max)
+    };
+    // Half a step, and what f32 itself is off by.
+    const ROUNDED_ONCE: f64 = 0.51;
+    for (name, ours, exact) in [
+        (
+            "silu",
+            crate::primitives::nn::silu(&x).unwrap(),
+            &silu_of as &dyn Fn(f64) -> f64,
+        ),
+        ("sigmoid", sigmoid(&x).unwrap(), &sigmoid_of),
+    ] {
+        let error = error(&ours, exact);
+        println!("Candle's own {name}: {error:.3} steps");
+        assert!(error > ROUNDED_ONCE, "{name}: {error}");
+    }
+
+    let check = |name: &str, ours: Tensor, exact: &dyn Fn(f64) -> f64| {
+        assert_eq!(ours.dtype(), DType::BF16, "{name}");
+        let error = error(&ours, exact);
+        println!("{name}: {error:.3} steps");
+        assert!(error < ROUNDED_ONCE, "{name}: {error}");
+    };
+    check("stream gate", stream_gate(&scaled, 4).unwrap(), &silu_of);
+    let gates = x.unsqueeze(2).unwrap().repeat((1, 1, 4, 1)).unwrap();
+    let mixed = stream_mix(&gates, &filled(1.0, &[1, 1, 4, n])).unwrap();
+    check("stream read gate", mixed, &sigmoid_of);
+    let written = stream_inject(
+        &filled(0.0, &[1, n / 4, 4]),
+        &filled(1.0, &[1, n / 4, 1]),
+        &scaled.reshape((1, n / 4, 4)).unwrap(),
+    );
+    check("stream write weight", written.unwrap(), &double_of);
+
+    // The decoder's layers, by what they were loaded with.
+    let mut model = tiny(&device, DType::BF16);
+    let (mut attentions, mut deltas, mut lookups) = (0, 0, 0);
+    for layer in &mut model.layers {
+        match &layer.mixer {
+            Mixer::Attn(attention) => {
+                attentions += 1;
+                let gate = gate_sigmoid(&x, attention.round_once).unwrap();
+                check("attention output gate", gate, &sigmoid_of);
+            }
+            Mixer::Delta(delta) => {
+                deltas += 1;
+                let (heads, dt) = (delta.num_v_heads, DType::BF16);
+                let s = n / heads;
+                let b_in = x.reshape((1, s, heads)).unwrap();
+                let conv = filled(1.0, &[1, s, delta.conv_dim]);
+                let a_in = filled(0.0, &[1, s, heads]);
+                let (_, _, _, _, beta) = delta
+                    .prepare_recurrence_inputs(&conv, &a_in, &b_in, 1, s, dt)
+                    .unwrap();
+                // In f32 for the recurrence, with bf16 values.
+                let rounded = beta.to_dtype(dt).unwrap();
+                let same = beta.eq(&rounded.to_dtype(beta.dtype()).unwrap()).unwrap();
+                assert_eq!(same.min_all().unwrap().to_scalar::<u8>().unwrap(), 1);
+                check("DeltaNet write strength", rounded, &sigmoid_of);
+            }
+        }
+        let Ffn::Moe(moe) = &layer.ffn else {
+            panic!("a Qwen4 layer has experts")
+        };
+        let expert = activated(&x, &one, moe.round_once).unwrap();
+        check("expert", expert, &silu_of);
+        let shared = combine(
+            &filled(0.0, &[n, 1]),
+            &filled(0.0, &[n, 1]),
+            &filled(1.0, &[n, 1]),
+            Some(&x.reshape((n, 1)).unwrap()),
+            moe.round_once,
+        );
+        check("shared expert gate", shared.unwrap(), &sigmoid_of);
+        let Residual::Streams(streams) = &mut layer.residual else {
+            panic!("a Qwen4 layer has streams")
+        };
+        if let Some(lookup) = &mut streams.lookup {
+            lookups += 1;
+            // Only the first tap, so that the convolution returns its input.
+            let reach = lookup.reach();
+            for (tap, weight) in lookup.conv.iter_mut().enumerate() {
+                let value = if tap == 0 { 1f32 } else { 0.0 };
+                *weight = Tensor::full(value, 1, &device).unwrap();
+            }
+            let window = x.reshape((1, n, 1)).unwrap().to_dtype(DType::F32).unwrap();
+            let window = window.pad_with_zeros(1, 0, reach).unwrap();
+            let out = lookup.convolve(&filled(0.0, &[1, n, 1]), &window).unwrap();
+            check("lookup convolution", out, &silu_of);
+        }
+    }
+    assert!(attentions > 0 && deltas > 0 && lookups > 0);
+}
+
 /// The parts of a step that are one launch on CUDA, with the bits of their op chains, at the
 /// published widths and the row counts of a step, of MTP verification and of a prompt.
 #[cfg(feature = "cuda")]
@@ -222,6 +348,13 @@ fn fused_kernels_match_the_op_chains() {
         let inject = sample(&[1, s, count], 30.0, dtype);
         check(&what("stream write-back"), || {
             Ok(vec![stream_inject(&streams, &block, &inject)?])
+        });
+
+        // The experts' width, for the eight routed ones.
+        let gate = sample(&[8 * s, 512], 12.0, dtype);
+        let up = sample(&[8 * s, 512], 4.0, dtype);
+        check(&what("expert SwiGLU"), || {
+            Ok(vec![crate::primitives::nn::swiglu_round_once(&gate, &up)?])
         });
 
         let heads = sample(&[1, s, 16, 128], 3.0, dtype);
