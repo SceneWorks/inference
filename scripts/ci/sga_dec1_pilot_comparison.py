@@ -338,8 +338,12 @@ def verify_preflight_dict(row, profile_name, backend):
         or type(row["param_count"]) is not int
         or row["param_count"] <= 0
         or not isinstance(bits, list)
-        or len(bits) != FLUX3_STEPS
-        or any(type(b) is not int or not 0 < b < 0x7F800000 for b in bits)
+        or len(bits) != FLUX3_STEPS + 1
+        or type(bits[-1]) is not int
+        or bits[-1] != 0
+        or any(type(b) is not int or not 0 < b < 0x7F800000 for b in bits[:-1])
+        or bits[0] != 0x3F800000
+        or any(earlier <= later for earlier, later in zip(bits, bits[1:]))
     ):
         raise ValueError("flux3 preflight metadata differs from frozen pilot contract")
     return row

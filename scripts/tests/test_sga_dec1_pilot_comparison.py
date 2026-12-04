@@ -36,7 +36,7 @@ def _preflight_row(profile, backend):
             "steps": pilots.SUPRA2_STEPS,
             "guidance_bits": pilots.SUPRA2_GUIDANCE_BITS,
             "seed": pilots.SEED,
-            "param_count": 700_000_000,
+            "param_count": 707_620_624,
         }
     return {
         "profile": "flux3",
@@ -47,11 +47,11 @@ def _preflight_row(profile, backend):
         "text_tokens": 80,
         "steps": pilots.FLUX3_STEPS,
         "alpha_bits": pilots.FLUX3_ALPHA_BITS,
-        "schedule_bits": [0x3F800000, 0x3F400000, 0x3F000000, 0x3E800000],
+        "schedule_bits": [1065353216, 1064583266, 1063237552, 1060284570, 0],
         "pag_layers": list(pilots.FLUX3_PAG_LAYERS),
         "compute_dtype": "BF16",
         "seed": pilots.SEED,
-        "param_count": 5_548_682_752,
+        "param_count": 5_548_681_984,
     }
 
 
@@ -241,6 +241,37 @@ class Dec1PilotComparisonTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "completion marker"):
                 pilots.observe("wrong\n", root / "supra2-mlx.json", "supra2", "mlx", 300)
+
+    def test_verify_preflight_validates_exact_schedule_and_rejects_bad_schedules(self):
+        valid_flux = _preflight_row("flux3", "mlx")
+        self.assertEqual(
+            pilots.verify_preflight("SGA_DEC1_PILOT_PREFLIGHT " + json.dumps(valid_flux), "flux3", "mlx"),
+            valid_flux,
+        )
+        valid_supra = _preflight_row("supra2", "candle-cuda")
+        self.assertEqual(
+            pilots.verify_preflight("SGA_DEC1_PILOT_PREFLIGHT " + json.dumps(valid_supra), "supra2", "candle-cuda"),
+            valid_supra,
+        )
+        bad_schedules = [
+            [1065353216, 1064583266, 1063237552, 1060284570],          # wrong length (steps instead of steps + 1)
+            [1065353216, 1064583266, 1063237552, 1060284570, 1, 0],    # wrong length (too long)
+            [1065353216, 1064583266, 1063237552, 1060284570, 1],       # non-zero final element
+            [0x3F700000, 1064583266, 1063237552, 1060284570, 0],       # initial != 1.0f32 (0x3F800000)
+            [1065353216, 1063237552, 1064583266, 1060284570, 0],       # non-descending intermediate steps
+            [1065353216, 1064583266, 1064583266, 1060284570, 0],       # duplicate equal step (not strictly descending)
+            [1065353216, 1064583266, 0, 1060284570, 0],                # zero intermediate step
+            [1065353216, 0x7F800000, 1063237552, 1060284570, 0],       # Inf bits
+            [1065353216, "bad", 1063237552, 1060284570, 0],            # non-int entry
+        ]
+        for bad_bits in bad_schedules:
+            bad = dict(valid_flux, schedule_bits=bad_bits)
+            with self.subTest(bad_bits=bad_bits), self.assertRaisesRegex(ValueError, "flux3 preflight"):
+                pilots.verify_preflight_dict(bad, "flux3", "mlx")
+
+        for overrides in ({"steps": 7}, {"guidance_bits": 0}, {"param_count": 0}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, "supra2 preflight"):
+                pilots.verify_preflight_dict(dict(valid_supra, **overrides), "supra2", "candle-cuda")
 
     def test_summarize_enforces_exact_order_bit_exactness_and_perf_ceilings(self):
         preflight = _preflight_row("flux3", "mlx")
