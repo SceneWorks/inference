@@ -53,7 +53,6 @@ REQUEST_ENV = "QWEN4_REQUEST"
 SNAPSHOT_ENV = "QWEN4_SNAPSHOT"
 OFFICIAL = "hub:Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
 GIB = 1024**3
-MIB = 1024**2
 #: Free memory asked for beyond what the load admits against, so the load itself never refuses a
 #: card this script admitted a moment earlier.
 DEVICE_MARGIN_BYTES = 1 * GIB
@@ -511,20 +510,6 @@ def summarize(output: Path) -> bool:
     return summary["passed"]
 
 
-def claim_card(output: Path, required_bytes: int, wait_minutes: float):
-    """Whichever card has the room, waiting while other jobs hold it."""
-    required_mib = -(-required_bytes // MIB)
-    deadline = time.monotonic() + wait_minutes * 60
-    while True:
-        try:
-            return veda_cuda_guard.claim_device(output, required_mib)
-        except RuntimeError as error:
-            if time.monotonic() >= deadline:
-                raise
-            print(f"waiting for a card with {required_mib} MiB free: {error}", flush=True)
-            time.sleep(30)
-
-
 def snapshot_of(output: Path) -> Path:
     snapshot = Path(read_json(output / "plan.json")["snapshot"])
     if not (snapshot / "config.json").is_file():
@@ -537,7 +522,7 @@ def run_on_card(name: str, command: list[str], output: Path, required_bytes: int
     """Run `command` on whichever card has the room, and leave `<name>.json` and its logs."""
     from scripts.media_campaign_windows import WindowsJob
 
-    device, lock, baseline = claim_card(output, required_bytes, wait_minutes)
+    device, lock, baseline = speculative_bench_campaign.claim_card(output, required_bytes, wait_minutes)
     with lock:  # the host-global lock on this card, held until the process has exited
         print(f"running on GPU {device['index']} ({device['uuid']}), {device['free_mib']} MiB free",
               flush=True)

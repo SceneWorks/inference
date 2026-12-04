@@ -186,18 +186,6 @@ class CheckTests(unittest.TestCase):
             self.assertIn("PASS", (output / "summary.md").read_text(encoding="utf-8"))
 
 
-class CardTests(unittest.TestCase):
-    def test_a_busy_host_is_waited_for_and_then_refused(self):
-        claim = mock.Mock(side_effect=[RuntimeError("busy"), "card"])
-        with mock.patch.object(acceptance.veda_cuda_guard, "claim_device", claim), \
-                mock.patch.object(acceptance.time, "sleep"), mock.patch("builtins.print"):
-            self.assertEqual(acceptance.claim_card(Path("out"), 3 * GIB + 1, 1), "card")
-            claim.assert_called_with(Path("out"), 3 * 1024 + 1)
-            claim.side_effect = RuntimeError("busy")
-            with self.assertRaises(RuntimeError):
-                acceptance.claim_card(Path("out"), GIB, 0)
-
-
 class MlxTests(unittest.TestCase):
     """`run-mlx` with a stand-in for the Rust binary and the guard it runs under."""
 

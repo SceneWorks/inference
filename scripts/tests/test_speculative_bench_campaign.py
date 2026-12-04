@@ -736,6 +736,55 @@ class RunTests(unittest.TestCase):
             summary["builds"], {"epic": {"status": "ok"}, "baseline": {"status": "ok"}}
         )
 
+    def test_every_process_runs_on_the_one_card_claimed_for_the_largest_row(self) -> None:
+        held = open(self.directory / "lock", "w", encoding="utf-8")
+        card = {"index": 1, "uuid": "GPU-b", "free_mib": 97000}
+        rows = [{"id": "a", "snapshot": "qwen38", "process_repeats": 1},
+                {"id": "b", "snapshot": "qwen38", "format": "q8", "process_repeats": 1}]
+        with mock.patch.object(campaign, "loaded_bytes", return_value=1600), \
+                mock.patch.object(campaign.veda_cuda_guard, "claim_device",
+                                  return_value=(card, held, {"reserved": 1})) as claim:
+            code, output, summary, records = self.run_plan(rows, "--claim-card-minutes", "0")
+        self.assertEqual(code, 0, summary)
+        # 1,600 bytes, a quarter more, the q8 copy, and 1 GiB; whole MiB.
+        self.assertEqual(summary["card"]["required_bytes"], 1600 + 400 + 850 + 1024**3)
+        claim.assert_called_once_with(output, 1025)
+        self.assertEqual(summary["card"]["device"], card)
+        self.assertEqual(len([r for r in records if not r["build"]]), 4)
+        for record in records:
+            self.assertEqual(record["env"].get("CUDA_VISIBLE_DEVICES"), None if record["build"] else "GPU-b")
+
+    def test_without_a_card_no_process_runs(self) -> None:
+        with mock.patch.object(campaign, "loaded_bytes", return_value=1600), \
+                mock.patch.object(campaign.veda_cuda_guard, "claim_device", side_effect=RuntimeError("busy")):
+            code, _, summary, records = self.run_plan(
+                [{"id": "a", "snapshot": "qwen38"}], "--claim-card-minutes", "0")
+        self.assertEqual((code, summary["rows"], summary["complete"]), (1, [], False))
+        self.assertTrue(all(record["build"] for record in records))
+
+    def test_a_busy_host_is_waited_for_and_then_refused(self) -> None:
+        with mock.patch.object(campaign.veda_cuda_guard, "claim_device",
+                               side_effect=[RuntimeError("busy"), "card"]) as claim, \
+                mock.patch.object(campaign.time, "sleep"), mock.patch("builtins.print"):
+            self.assertEqual(campaign.claim_card(Path("out"), 3 * 1024**3 + 1, 1), "card")
+            claim.assert_called_with(Path("out"), 3 * 1024 + 1)
+            claim.side_effect = RuntimeError("busy")
+            with self.assertRaises(RuntimeError):
+                campaign.claim_card(Path("out"), 1, 0)
+
+    def test_the_card_holds_the_weights_without_the_ngram_table(self) -> None:
+        header = json.dumps({
+            "__metadata__": {"format": "pt"},
+            "model.layers.0.ngram_embedding.weight": {"dtype": "U8", "shape": [90], "data_offsets": [0, 90]},
+            "lm_head.weight": {"dtype": "U8", "shape": [10], "data_offsets": [90, 100]},
+        }).encode()
+        (self.snapshot / "model.safetensors").write_bytes(
+            len(header).to_bytes(8, "little") + header + bytes(100))
+        self.assertEqual(campaign.loaded_bytes(str(self.snapshot)), 10)
+        (self.snapshot / "model.safetensors").unlink()
+        with self.assertRaises(campaign.CampaignError):
+            campaign.loaded_bytes(str(self.snapshot))
+
     def test_a_without_mtp_row_is_prepared_once_and_both_runs_measure_the_copy(self) -> None:
         source = write_hf_snapshot(self.directory / "huggingface")
         copy_path = campaign.without_mtp_path(str(source))
@@ -2485,7 +2534,7 @@ class MlxTreeGuardTests(unittest.TestCase):
 
 
 class CudaCardSelectionTests(unittest.TestCase):
-    """SW-7200: the CUDA half binds its card by UUID and refuses when it is absent or ambiguous."""
+    """SW-7200: a lane binds its card by UUID and refuses when it is absent or ambiguous."""
 
     def setUp(self) -> None:
         path = REPOSITORY / "scripts" / "ci" / "decode_bench_select_cuda_card.py"
