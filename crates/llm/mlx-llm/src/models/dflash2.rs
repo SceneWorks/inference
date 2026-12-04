@@ -282,8 +282,8 @@ impl DynamicConv {
         })
     }
 
-    /// `prepare`: the first-stage convolution of `hidden` and the second stage's taps (or full
-    /// 5D taps when the fused 2-tap Metal kernel serves the convolution without slicing).
+    /// `prepare`: the first-stage convolution of `hidden`, and both stages' taps
+    /// `[1, T, 2, taps, G]` for [`Self::finish`].
     fn prepare(&self, hidden: &Array, taps: usize, group_size: usize) -> Result<(Array, Array)> {
         let s = hidden.shape();
         let groups = s[2] / group_size as i32;
@@ -299,23 +299,18 @@ impl DynamicConv {
             }
         }
         let first = at(&dynamic, 0, 2)?;
-        let second = at(&dynamic, 1, 2)?;
         let base = self.base_kernel.try_index(0)?;
-        Ok((convolve(hidden, &first, &base, group_size)?, second))
+        Ok((convolve(hidden, &first, &base, group_size)?, dynamic))
     }
 
     /// `finish`: the second-stage convolution of the sublayer's output with `prepare`'s taps.
     fn finish(&self, hidden: &Array, state: &Array, group_size: usize) -> Result<Array> {
-        if state.ndim() == 5 {
-            if let Some(finished) =
-                convolve_metal(hidden, state, &self.base_kernel, group_size, 2, 1)?
-            {
-                return Ok(finished);
-            }
-            let second = at(state, 1, 2)?;
-            return convolve(hidden, &second, &self.base_kernel.try_index(1)?, group_size);
+        if let Some(finished) = convolve_metal(hidden, state, &self.base_kernel, group_size, 2, 1)?
+        {
+            return Ok(finished);
         }
-        convolve(hidden, state, &self.base_kernel.try_index(1)?, group_size)
+        let second = at(state, 1, 2)?;
+        convolve(hidden, &second, &self.base_kernel.try_index(1)?, group_size)
     }
 
     fn push_arrays(&self, out: &mut Vec<Array>) {
