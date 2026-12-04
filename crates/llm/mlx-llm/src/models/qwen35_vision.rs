@@ -543,7 +543,7 @@ impl Qwen35VisionModel {
         } else {
             self.patch_embed.forward(pixel_values)?
         };
-        let pos = self.position_embeds(grid_thw, n)?;
+        let pos = self.position_embeds(grid_thw, n, hs.dtype())?;
         hs = add(&hs, &pos)?;
 
         let pos_ids = vision_position_ids(grid_thw, merge);
@@ -579,7 +579,7 @@ impl Qwen35VisionModel {
 
     /// Gather + bilinearly weight the learned position table for the image grid → `[total_patches,
     /// hidden]` (the `(pos_embed(indices) * weights).sum(0)` of the reference).
-    fn position_embeds(&self, grid_thw: &[[i32; 3]], n: i32) -> Result<Array> {
+    fn position_embeds(&self, grid_thw: &[[i32; 3]], n: i32, dtype: Dtype) -> Result<Array> {
         let (idx, wts) = vision_bilinear(
             grid_thw,
             self.cfg.grid_per_side(),
@@ -591,14 +591,9 @@ impl Qwen35VisionModel {
             .rows(&idx_arr)?
             .reshape(&[4, n, self.cfg.hidden_size])?;
         let w_arr = Array::from_slice(&wts, &[4, n, 1]);
-        if self.frozen_hf_bf16 {
-            return Ok(sum_axis(multiply(&gathered, w_arr)?, 0, false)?.as_dtype(gathered.dtype())?);
-        }
-        Ok(sum_axis(
-            &multiply(&gathered, w_arr.as_dtype(gathered.dtype())?)?,
-            0,
-            false,
-        )?)
+        // The weights stay fp32 beside a bf16 table, as in the reference: rounding them moves every
+        // position that falls between two grid points.
+        Ok(sum_axis(multiply(&gathered, w_arr)?, 0, false)?.as_dtype(dtype)?)
     }
 }
 
