@@ -705,10 +705,7 @@ fn a_head_that_does_not_fit_is_left_out() {
     let without = crate::load_memory::required_bytes_without_qwen4_head(&spec);
     let without = without.unwrap().unwrap();
     assert!(with > without);
-    let load_in = |bytes: u64| {
-        let _memory = super::tests::MemoryOverride::set(bytes);
-        LlamaProvider::load(&spec)
-    };
+    let load_in = |bytes| super::with_load_budget(bytes, || LlamaProvider::load(&spec));
     let has_head = |provider: &LlamaProvider| {
         let Decoder::Qwen35(model) = &provider.model else {
             panic!("Qwen4 runs on the Qwen3.5 decoder")
@@ -720,11 +717,18 @@ fn a_head_that_does_not_fit_is_left_out() {
         );
         model.has_mtp()
     };
+    // The prefix cache, which gets what is left, has its own line.
+    let fallbacks = |provider: &LlamaProvider| {
+        let mut all = provider.load_report().unwrap().fallbacks;
+        all.retain(|why| !why.starts_with("prefix_cache: "));
+        all
+    };
     let provider = load_in(with).unwrap();
-    assert!(has_head(&provider) && provider.load_report().unwrap().fallbacks.is_empty());
+    assert!(has_head(&provider));
+    assert_eq!(fallbacks(&provider), [""; 0]);
     for bytes in [with - 1, without] {
         let provider = load_in(bytes).unwrap();
-        let fallbacks = provider.load_report().unwrap().fallbacks;
+        let fallbacks = fallbacks(&provider);
         assert!(!has_head(&provider));
         assert!(
             fallbacks.len() == 1 && fallbacks[0].starts_with("mtp: no room for the head"),

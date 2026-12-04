@@ -544,7 +544,7 @@ fn long_sparse_attention_does_not_depend_on_the_piece_size() {
 
             // The index as the earlier tokens left it.
             let mut before = IndexState::new(sparse);
-            let projected = index.projection.forward(&x).unwrap();
+            let projected = index.project(&x).unwrap();
             let index_keys = projected.try_index((.., .., HEADS * HEAD_DIM..)).unwrap();
             let earlier = |x: &Array| x.try_index((.., ..start, ..)).unwrap();
             index
@@ -561,7 +561,7 @@ fn long_sparse_attention_does_not_depend_on_the_piece_size() {
                 let past = |x: &Array| x.try_index((.., .., ..to, ..)).unwrap();
                 let out = index
                     .attend(
-                        &rows(&x),
+                        &rows(&projected),
                         &queries.try_index((.., .., from..to, ..)).unwrap(),
                         &past(&keys),
                         &past(&values),
