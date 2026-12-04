@@ -44,6 +44,12 @@ pub struct CandleH3AvState {
     pub audio: Tensor,
 }
 
+impl candle_gen::DriverLatent for CandleH3AvState {
+    fn device(&self) -> &candle_gen::candle_core::Device {
+        self.video.device()
+    }
+}
+
 impl CandleH3AvState {
     pub fn new(video: Tensor, audio: Tensor) -> Self {
         Self { video, audio }

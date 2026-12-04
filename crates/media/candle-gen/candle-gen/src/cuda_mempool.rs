@@ -205,6 +205,15 @@ pub struct PoolRetention {
     device: candle_core::CudaDevice,
     pool: MemPool,
     ordinal: usize,
+    poisoned: bool,
+}
+
+impl PoolRetention {
+    /// End the scope after a poison error: the threshold is restored, but nothing waits on the
+    /// device (`PIPE-15`).
+    pub fn abandon(mut self) {
+        self.poisoned = true;
+    }
 }
 
 /// Keep the memory `device`'s current pool frees until the returned scope drops, instead of
@@ -215,7 +224,8 @@ pub struct PoolRetention {
 /// (WDDM) that mapping runs on the host at roughly the size of the block's outputs, so it costs more
 /// than the block's own arithmetic, and more again when the CPU is busy.
 ///
-/// A step's blocks reuse one another's buffers, so the pool settles at the step's own peak.
+/// Opening the first scope releases what was already free, and a step's blocks reuse one another's
+/// buffers, so the pool settles at the step's own peak.
 /// Dropping the last open scope restores the threshold it found, synchronizes and trims, so whatever
 /// runs next (a decoder, an admission check, another process) sees the memory come back.
 ///
@@ -233,6 +243,8 @@ pub fn retain(device: &candle_core::Device) -> Option<PoolRetention> {
         *scopes += 1;
     } else {
         let found = pool.release_threshold()?;
+        // Hand back what earlier phases freed, or the scope would hold their pages as well.
+        device.cuda_stream().synchronize().ok()?;
         if !pool.set_release_threshold(u64::MAX) {
             return None;
         }
@@ -242,6 +254,7 @@ pub fn retain(device: &candle_core::Device) -> Option<PoolRetention> {
         device: device.clone(),
         pool,
         ordinal,
+        poisoned: false,
     })
 }
 
@@ -260,6 +273,9 @@ impl Drop for PoolRetention {
         let stream = self.device.cuda_stream();
         let _ = stream.context().bind_to_thread();
         self.pool.set_release_threshold(found);
+        if self.poisoned {
+            return;
+        }
         // The frees are stream-ordered: they land at the synchronize, then the pages can go back.
         let _ = stream.synchronize();
         if found == 0 {
@@ -334,7 +350,10 @@ mod tests {
         };
         let found = pool.release_threshold().unwrap();
         let before = cycle();
+        // Freed but not yet handed back: the scope must not keep it.
+        drop(Tensor::zeros(BYTES, DType::U8, &device).unwrap());
         let outer = retain(&device).expect("CUDA device");
+        assert!(pool.reserved().unwrap() <= before);
         let inner = retain(&device).expect("CUDA device");
         assert!(cycle() >= before + BYTES as u64);
         drop(outer);
@@ -344,5 +363,19 @@ mod tests {
         assert_eq!(pool.release_threshold(), Some(found));
         assert!(pool.reserved().unwrap() <= before);
         assert!(retain(&Device::Cpu).is_none());
+
+        // The shared denoise seam opens the same scope and closes it on every outcome.
+        crate::driver::with_pool_retained(&device, || {
+            assert!(cycle() >= before + BYTES as u64);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pool.release_threshold(), Some(found));
+        assert!(pool.reserved().unwrap() <= before);
+        let poisoned = crate::driver::with_pool_retained(&device, || {
+            Err::<(), _>(crate::CandleError::ProcessPoisoned("device lost".into()))
+        });
+        assert!(poisoned.is_err());
+        assert_eq!(pool.release_threshold(), Some(found));
     }
 }
