@@ -173,12 +173,63 @@ pub fn combine_audio_pass_guidance(
 thread_local! {
     static ACTIVE_AUDIO_PASS_GUIDANCE_OPERATOR: Cell<Option<GuidanceOperator>> =
         const { Cell::new(None) };
+    static ACTIVE_CHAINED_AUDIO_GUIDANCE: Cell<Option<f32>> =
+        const { Cell::new(None) };
+    static ACTIVE_CHAINED_AUDIO_GUIDANCE_CONSUMED: Cell<bool> =
+        const { Cell::new(false) };
 }
 
 /// Return the [`GuidanceOperator`] bound for the currently executing audio chained pass, if any
 /// (`SW-7047`, `PAT-1`).
 pub fn active_audio_pass_guidance_operator() -> Option<GuidanceOperator> {
     ACTIVE_AUDIO_PASS_GUIDANCE_OPERATOR.with(Cell::get)
+}
+
+/// Active pass-local guidance scale for the currently executing chained audio pass on this thread,
+/// or `None` outside chained execution (`SW-7051`). Marks pass guidance as consumed when `Some`.
+pub fn active_chained_audio_guidance() -> Option<f32> {
+    let g = ACTIVE_CHAINED_AUDIO_GUIDANCE.with(Cell::get);
+    if g.is_some() {
+        ACTIVE_CHAINED_AUDIO_GUIDANCE_CONSUMED.with(|cell| cell.set(true));
+    }
+    g
+}
+
+/// Resolve the effective guidance scale for the active chained audio pass, falling back to
+/// `default_guidance` outside chained execution (`SW-7051`).
+pub fn resolve_active_chained_audio_guidance(default_guidance: f32) -> f32 {
+    active_chained_audio_guidance().unwrap_or(default_guidance)
+}
+
+/// Run `f` with `guidance` bound as the active chained-pass audio guidance scale on this thread
+/// (`SW-7051`). Always restores the prior value on return or unwind.
+pub fn with_chained_audio_guidance<R>(guidance: Option<f32>, f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(Option<f32>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            ACTIVE_CHAINED_AUDIO_GUIDANCE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = ACTIVE_CHAINED_AUDIO_GUIDANCE.with(|cell| cell.replace(guidance));
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+fn reset_active_chained_audio_guidance_consumed() {
+    ACTIVE_CHAINED_AUDIO_GUIDANCE_CONSUMED.with(|cell| cell.set(false));
+}
+
+fn take_active_chained_audio_guidance_consumed() -> bool {
+    ACTIVE_CHAINED_AUDIO_GUIDANCE_CONSUMED.with(|cell| cell.replace(false))
+}
+
+/// Returns `true` when `sampler` is one of the flow-matching / ODE Euler samplers natively
+/// implemented by [`AudioFlowEulerDriver`] (`SW-7051`).
+pub fn is_flow_euler_audio_sampler(sampler: &str) -> bool {
+    matches!(
+        sampler.trim().to_ascii_lowercase().as_str(),
+        "euler" | "flow-match-euler" | "flow_match_euler" | "mmaudio-euler" | "mmaudio_euler"
+    )
 }
 
 /// Run `f` with `operator` bound as the active audio pass [`GuidanceOperator`], restoring the
@@ -575,10 +626,22 @@ struct ActiveAudioChainedContext {
     provider_id: String,
     spec: ChainedDenoisePassesSpec,
     default_steps: usize,
+    default_sampler: Option<String>,
     default_scheduler: String,
     default_guidance: Option<f32>,
+    pass0_entry_sigma_applied: Option<f32>,
     report: Option<ChainedDenoiseExecutionReport>,
     consumed: bool,
+}
+
+#[derive(Clone)]
+struct ActiveAudioChainedSnapshot {
+    provider_id: String,
+    spec: ChainedDenoisePassesSpec,
+    default_steps: usize,
+    default_sampler: Option<String>,
+    default_scheduler: String,
+    default_guidance: Option<f32>,
 }
 
 thread_local! {
@@ -595,28 +658,115 @@ fn record_active_audio_chained_report(report: &ChainedDenoiseExecutionReport) {
     });
 }
 
+fn record_active_audio_pass0_entry_sigma_applied(sigma: f32) {
+    ACTIVE_AUDIO_CHAINED_CONTEXT.with(|cell| {
+        if let Some(ctx) = cell.borrow_mut().as_mut() {
+            ctx.pass0_entry_sigma_applied = Some(sigma);
+        }
+    });
+}
+
+fn take_active_audio_pass0_entry_sigma_applied() -> Option<f32> {
+    ACTIVE_AUDIO_CHAINED_CONTEXT.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|ctx| ctx.pass0_entry_sigma_applied.take())
+    })
+}
+
 /// Returns `true` when an enclosing [`run_audio_render_plan`] has armed an unconsumed
 /// `chained_denoise_passes` context on the current thread (`SW-7049`).
 pub fn has_active_chained_audio_context() -> bool {
     peek_unconsumed_audio_chained_context().is_some()
 }
 
-fn peek_unconsumed_audio_chained_context(
-) -> Option<(String, ChainedDenoisePassesSpec, usize, String, Option<f32>)> {
+fn peek_unconsumed_audio_chained_context() -> Option<ActiveAudioChainedSnapshot> {
     ACTIVE_AUDIO_CHAINED_CONTEXT.with(|cell| {
         let borrow = cell.borrow();
         let ctx = borrow.as_ref()?;
         if ctx.consumed {
             return None;
         }
-        Some((
-            ctx.provider_id.clone(),
-            ctx.spec.clone(),
-            ctx.default_steps,
-            ctx.default_scheduler.clone(),
-            ctx.default_guidance,
-        ))
+        Some(ActiveAudioChainedSnapshot {
+            provider_id: ctx.provider_id.clone(),
+            spec: ctx.spec.clone(),
+            default_steps: ctx.default_steps,
+            default_sampler: ctx.default_sampler.clone(),
+            default_scheduler: ctx.default_scheduler.clone(),
+            default_guidance: ctx.default_guidance,
+        })
     })
+}
+
+fn resolve_active_chained_audio_plan(
+    snapshot: &ActiveAudioChainedSnapshot,
+    schedule: &FlowMatchSchedule,
+    fallback_sampler: &str,
+    seed: u64,
+) -> Result<ChainedPassRunnerPlan> {
+    let default_steps_u32 = u32::try_from(snapshot.default_steps.max(1)).unwrap_or(u32::MAX);
+    let default_sampler = snapshot
+        .default_sampler
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_sampler);
+    let resolved = resolve_chained_denoise_plan(
+        &snapshot.provider_id,
+        &snapshot.spec,
+        seed,
+        0,
+        Some(default_steps_u32),
+        Some(default_sampler),
+        Some(&snapshot.default_scheduler),
+        snapshot.default_guidance,
+        &ChainedDenoisePassDefaults::new(
+            default_steps_u32,
+            default_sampler,
+            &snapshot.default_scheduler,
+        ),
+        |_pass_idx, _sched, schedule_steps| {
+            Ok(schedule.canonical_sigmas_f32_for_steps(schedule_steps))
+        },
+    )
+    .map_err(AudioError::from)?;
+    ChainedPassRunnerPlan::compile_from_resolved(&resolved).map_err(AudioError::from)
+}
+
+/// Resolve the effective starting noise-level sigma (`0.0..=1.0`, descending convention) for
+/// Pass 0 of the active chained audio context on this thread (`SW-7051`).
+///
+/// - When no unconsumed chained audio context is active, returns `schedule`'s canonical starting
+///   sigma (`canonical_sigmas_f32_for_steps(schedule.num_steps())[0]`).
+/// - When a chained audio context is active, resolves Pass 0's compiled schedule using the exact
+///   same `schedule.canonical_sigmas_f32_for_steps` law as [`run_tensor_flow_euler`], records Pass
+///   0's entry sigma as aligned on the active context, and returns Pass 0's compiled `entry_sigma`.
+///
+/// Only callers that actually initialize or mix their starting latent at the returned sigma (for
+/// example, reference-conditioned routes mixing `(1 - sigma) * init_latents + sigma * noise`)
+/// should invoke this helper. Pure-prior routes starting from unit Gaussian noise at `sigma = 1.0`
+/// must not claim alignment when Pass 0 has `denoise < 1.0`, so [`run_tensor_flow_euler`] can
+/// fail closed instead of evaluating the denoiser with a mismatched noise level.
+pub fn effective_chained_audio_start_sigma(
+    schedule: &FlowMatchSchedule,
+    sampler_name: &str,
+    seed: u64,
+) -> Result<f32> {
+    let base_entry = schedule
+        .canonical_sigmas_f32_for_steps(schedule.num_steps())
+        .first()
+        .copied()
+        .unwrap_or(1.0);
+    let Some(snapshot) = peek_unconsumed_audio_chained_context() else {
+        return Ok(base_entry);
+    };
+    let runner_plan = resolve_active_chained_audio_plan(&snapshot, schedule, sampler_name, seed)?;
+    let pass0_entry = runner_plan
+        .passes
+        .first()
+        .map(|p| p.schedule.entry_sigma())
+        .unwrap_or(base_entry);
+    record_active_audio_pass0_entry_sigma_applied(pass0_entry);
+    Ok(pass0_entry)
 }
 
 /// Drive a generic flow-Euler trajectory through [`AudioFlowEulerDriver`] and
@@ -685,27 +835,36 @@ pub fn run_tensor_flow_euler<PredictFn>(
 where
     PredictFn: FnMut(usize, &Tensor, f64, &CancelFlag) -> Result<Tensor>,
 {
-    if let Some((provider_id, spec, default_steps, default_scheduler, default_guidance)) =
-        peek_unconsumed_audio_chained_context()
-    {
-        let default_steps_u32 = u32::try_from(default_steps.max(1)).unwrap_or(u32::MAX);
-        let resolved = resolve_chained_denoise_plan(
-            &provider_id,
-            &spec,
-            seed,
-            0,
-            Some(default_steps_u32),
-            Some(sampler_name),
-            Some(&default_scheduler),
-            default_guidance,
-            &ChainedDenoisePassDefaults::new(default_steps_u32, sampler_name, &default_scheduler),
-            |_pass_idx, _sched, schedule_steps| {
-                Ok(schedule.canonical_sigmas_f32_for_steps(schedule_steps))
-            },
-        )
-        .map_err(AudioError::from)?;
+    if let Some(snapshot) = peek_unconsumed_audio_chained_context() {
         let runner_plan =
-            ChainedPassRunnerPlan::compile_from_resolved(&resolved).map_err(AudioError::from)?;
+            resolve_active_chained_audio_plan(&snapshot, schedule, sampler_name, seed)?;
+        let base_entry = schedule
+            .canonical_sigmas_f32_for_steps(schedule.num_steps())
+            .first()
+            .copied()
+            .unwrap_or(1.0);
+        let pass0_entry = runner_plan
+            .passes
+            .first()
+            .map(|p| p.schedule.entry_sigma())
+            .unwrap_or(base_entry);
+        let aligned_sigma = take_active_audio_pass0_entry_sigma_applied();
+        if let Some(applied) = aligned_sigma {
+            if (applied - pass0_entry).abs() > 1e-6 {
+                return Err(AudioError::from(gen_core::Error::Unsupported(format!(
+                    "{}: chained_denoise_passes pass 0 entry sigma {pass0_entry} disagrees with caller-aligned start sigma {applied}",
+                    snapshot.provider_id
+                ))));
+            }
+        } else if (pass0_entry - base_entry).abs() > 1e-6 {
+            return Err(AudioError::from(gen_core::Error::Unsupported(format!(
+                "{}: chained_denoise_passes pass 0 entry sigma {pass0_entry} differs from base schedule start sigma {base_entry} (pass 0 denoise < 1.0), but the starting latent was not initialized at pass 0's entry sigma via effective_chained_audio_start_sigma",
+                snapshot.provider_id
+            ))));
+        }
+
+        let provider_id = snapshot.provider_id;
+        let request_guidance = snapshot.default_guidance;
         let mut life = NoopAudioChainedPassLifecycle;
         let (final_latent, _report, run_state) = run_chained_audio_flow_euler_with_state(
             driver_id,
@@ -718,8 +877,22 @@ where
             cancel,
             on_progress,
             &mut life,
-            |_pass, step_idx, latents, timestep, cancel| {
-                predict_velocity(step_idx, latents, timestep, cancel)
+            |pass, step_idx, latents, timestep, cancel| {
+                let pass_overrides_guidance = match (pass.guidance, request_guidance) {
+                    (Some(g), Some(base)) => (g - base).abs() > 1e-6,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                reset_active_chained_audio_guidance_consumed();
+                let velocity = predict_velocity(step_idx, latents, timestep, cancel)?;
+                if pass_overrides_guidance && !take_active_chained_audio_guidance_consumed() {
+                    return Err(AudioError::from(gen_core::Error::Unsupported(format!(
+                        "{provider_id}: chained_denoise_passes pass {} overrides guidance={} (request guidance={request_guidance:?}), but the predictor closure did not consume per-pass guidance via resolve_active_chained_audio_guidance",
+                        pass.pass_index,
+                        pass.guidance.unwrap_or_default()
+                    ))));
+                }
+                Ok(velocity)
             },
         )?;
         return Ok((final_latent, run_state));
@@ -865,23 +1038,33 @@ where
 
     let chained_spec = plan.chained_denoise_passes().cloned();
     let _chained_guard = chained_spec.as_ref().map(|spec| {
-        let (default_steps, default_scheduler, default_guidance) = plan
+        let (default_steps, default_sampler, default_scheduler, default_guidance) = plan
             .audio_pass()
             .map(|p| {
                 (
                     p.pricing.executed_steps.max(1),
+                    Some(p.sampler.clone()),
                     p.scheduler.clone(),
                     Some(p.guidance),
                 )
             })
-            .unwrap_or_else(|| (plan.executed_steps().max(1), "flow-match".to_string(), None));
+            .unwrap_or_else(|| {
+                (
+                    plan.executed_steps().max(1),
+                    None,
+                    "flow-match".to_string(),
+                    None,
+                )
+            });
         let prev = ACTIVE_AUDIO_CHAINED_CONTEXT.with(|cell| {
             cell.borrow_mut().replace(ActiveAudioChainedContext {
                 provider_id: plan.provider_id().to_string(),
                 spec: spec.clone(),
                 default_steps,
+                default_sampler,
                 default_scheduler,
                 default_guidance,
+                pass0_entry_sigma_applied: None,
                 report: None,
                 consumed: false,
             })
@@ -965,6 +1148,12 @@ where
         &'b mut self,
         pass: &CompiledChainedPass,
     ) -> gen_core::Result<&'b dyn FamilyDriver<Tensor>> {
+        if !is_flow_euler_audio_sampler(&pass.sampler) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: chained_denoise_passes pass {} requests sampler {:?}, which is unsupported by the shared flow-Euler audio runner (supported: euler, flow-match-euler, mmaudio-euler)",
+                self.driver_id, pass.pass_index, pass.sampler
+            )));
+        }
         let schedule = FlowMatchSchedule::from_resolved_sigmas(
             pass.schedule.sigmas(),
             self.direction,
@@ -986,7 +1175,15 @@ where
                   cancel: &CancelFlag| {
                 let velocity =
                     with_audio_pass_guidance_operator(pass_snapshot.guidance_operator, || {
-                        (predict.borrow_mut())(&pass_snapshot, step_idx, latents, timestep, cancel)
+                        with_chained_audio_guidance(pass_snapshot.guidance, || {
+                            (predict.borrow_mut())(
+                                &pass_snapshot,
+                                step_idx,
+                                latents,
+                                timestep,
+                                cancel,
+                            )
+                        })
                     })?;
                 let next = match update_op {
                     EulerUpdateOp::AffineDt => (latents + velocity.affine(dt, 0.0)?)?,
@@ -1065,6 +1262,14 @@ where
     PredictFn: FnMut(&CompiledChainedPass, usize, &Tensor, f64, &CancelFlag) -> Result<Tensor>,
     Life: AudioChainedPassLifecycle,
 {
+    for pass in &plan.passes {
+        if !is_flow_euler_audio_sampler(&pass.sampler) {
+            return Err(AudioError::from(gen_core::Error::Unsupported(format!(
+                "{driver_id}: chained_denoise_passes pass {} requests sampler {:?}, which is unsupported by the shared flow-Euler audio runner (supported: euler, flow-match-euler, mmaudio-euler)",
+                pass.pass_index, pass.sampler
+            ))));
+        }
+    }
     let mut hooks = SharedAudioChainedHooks {
         driver_id,
         direction,
@@ -2429,5 +2634,445 @@ mod tests {
             runtime_temporal_err.to_string().contains("LatentResample"),
             "unexpected runtime temporal error: {runtime_temporal_err}"
         );
+    }
+
+    #[test]
+    fn sw7051_audio_chained_runner_rejects_unsupported_non_euler_samplers() {
+        use candle_core::Device;
+        use gen_core::{ChainedDenoisePassEntry, ChainedDenoisePassesSpec};
+
+        let schedule = FlowMatchSchedule::descending(3, 0.0, 5.0, true, 1000);
+        for unsupported in ["pingpong", "rk4", "dpmpp", "dpmpp_2m"] {
+            let spec = ChainedDenoisePassesSpec::new(vec![ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(1.0),
+                sampler: Some(unsupported.into()),
+                ..Default::default()
+            }]);
+            let resolved = resolve_chained_denoise_plan(
+                "audio_sampler_guard",
+                &spec,
+                42,
+                0,
+                Some(2),
+                Some("flow-match-euler"),
+                Some("flow-match-shifted"),
+                Some(4.0),
+                &ChainedDenoisePassDefaults::new(2, "flow-match-euler", "flow-match-shifted"),
+                |_, _, n| Ok(schedule.canonical_sigmas_f32_for_steps(n)),
+            )
+            .unwrap();
+            let runner_plan = ChainedPassRunnerPlan::compile_from_resolved(&resolved).unwrap();
+            let mut life = NoopAudioChainedPassLifecycle;
+            let mut evals = 0usize;
+            let err = run_chained_audio_flow_euler(
+                "audio_sampler_guard",
+                AudioScheduleDirection::Descending,
+                1000,
+                EulerUpdateOp::AffineDt,
+                1,
+                &runner_plan,
+                Tensor::ones((1, 2, 4), candle_core::DType::F32, &Device::Cpu).unwrap(),
+                &CancelFlag::new(),
+                &mut |_| {},
+                &mut life,
+                |_pass, _step, latents, _t, _cancel| {
+                    evals += 1;
+                    Ok(latents.clone())
+                },
+            )
+            .expect_err("non-Euler audio sampler must fail closed");
+            assert_eq!(
+                evals, 0,
+                "unsupported sampler {unsupported} must fail before any model evaluation"
+            );
+            assert!(
+                matches!(err, AudioError::Unsupported(_)),
+                "expected Unsupported for {unsupported}, got {err:?}"
+            );
+        }
+
+        // Shipping Euler sampler names succeed cleanly.
+        for supported in [
+            "euler",
+            "flow-match-euler",
+            "flow_match_euler",
+            "mmaudio-euler",
+        ] {
+            assert!(
+                is_flow_euler_audio_sampler(supported),
+                "{supported} must be recognized as a flow-Euler audio sampler"
+            );
+            let spec = ChainedDenoisePassesSpec::new(vec![ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(1.0),
+                sampler: Some(supported.into()),
+                ..Default::default()
+            }]);
+            let resolved = resolve_chained_denoise_plan(
+                "audio_sampler_ok",
+                &spec,
+                42,
+                0,
+                Some(2),
+                Some(supported),
+                Some("flow-match-shifted"),
+                Some(4.0),
+                &ChainedDenoisePassDefaults::new(2, supported, "flow-match-shifted"),
+                |_, _, n| Ok(schedule.canonical_sigmas_f32_for_steps(n)),
+            )
+            .unwrap();
+            let runner_plan = ChainedPassRunnerPlan::compile_from_resolved(&resolved).unwrap();
+            let mut life = NoopAudioChainedPassLifecycle;
+            let (_out, report) = run_chained_audio_flow_euler(
+                "audio_sampler_ok",
+                AudioScheduleDirection::Descending,
+                1000,
+                EulerUpdateOp::AffineDt,
+                1,
+                &runner_plan,
+                Tensor::ones((1, 2, 4), candle_core::DType::F32, &Device::Cpu).unwrap(),
+                &CancelFlag::new(),
+                &mut |_| {},
+                &mut life,
+                |_pass, _step, latents, _t, _cancel| Ok(latents.affine(0.1, 0.0)?),
+            )
+            .unwrap();
+            assert_eq!(report.total_executed_outer_steps, 2);
+        }
+    }
+
+    #[test]
+    fn sw7051_audio_chained_runner_forwards_pass_guidance_and_fails_closed_when_unconsumed() {
+        use candle_core::Device;
+        use gen_core::{ChainedDenoisePassEntry, ChainedDenoisePassesSpec};
+
+        let route = fixture_route();
+        let desc = route.compute_descriptor();
+        let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from(
+            "/nonexistent-audio-guidance",
+        )));
+        let stream = AudioStream {
+            sample_rate: 48_000,
+            channels: 1,
+            latent_frames: 4,
+            latent_channels: 2,
+            output_duration_secs: 4.0,
+            denoised_duration_secs: 4.0,
+        };
+        let schedule = FlowMatchSchedule::descending(3, 0.0, 5.0, true, 1000);
+
+        let chain_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(1.0),
+                guidance: Some(2.5),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(0.5),
+                guidance: Some(7.5),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                ..Default::default()
+            },
+        ]);
+        let req = GenerationRequest {
+            prompt: "pass-local audio guidance".into(),
+            steps: Some(3),
+            seed: Some(99),
+            features: gen_core::FeatureParams {
+                chained_denoise_passes: Some(chain_spec),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = RenderPlan::audio(
+            &desc,
+            &req,
+            AudioPassSpec {
+                sampler: "flow-match-euler",
+                scheduler: "flow-match-shifted",
+                direction: AudioScheduleDirection::Descending,
+                sigmas: schedule.sigmas_f32(),
+                executed_steps: 3,
+                guidance: 4.0,
+                stream: stream.clone(),
+                pricing: AudioPassPricing::flow_euler(3, 2, &stream).unwrap(),
+            },
+        )
+        .unwrap()
+        .bind_load(&spec);
+
+        let mut observed_guidances = Vec::new();
+        let report = run_audio_render_plan(
+            &route,
+            &spec,
+            &desc,
+            &req,
+            &plan,
+            None,
+            None,
+            &mut |_| {},
+            |_| Ok(()),
+            |_, _| {
+                Tensor::ones((1, 2, 4), candle_core::DType::F32, &Device::Cpu).map_err(Into::into)
+            },
+            |seed, _, initial, progress| {
+                let (out, _state) = run_tensor_flow_euler(
+                    "audio_guidance_test",
+                    "flow-match-euler",
+                    &schedule,
+                    EulerUpdateOp::AffineDt,
+                    2,
+                    initial,
+                    seed,
+                    &req.cancel,
+                    progress,
+                    |_step, latents, _t, _cancel| {
+                        let g = resolve_active_chained_audio_guidance(4.0);
+                        observed_guidances.push(g);
+                        Ok(latents.affine(f64::from(g) * 0.1, 0.0)?)
+                    },
+                )?;
+                Ok(out)
+            },
+            |_, _, final_latent, _| {
+                Ok(AudioTrack {
+                    samples: final_latent.flatten_all()?.to_vec1::<f32>()?,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    stems: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(active_chained_audio_guidance(), None);
+        assert_eq!(observed_guidances, vec![2.5, 2.5, 7.5, 7.5]);
+        assert!(report.chained_denoise.is_some());
+
+        // A predictor that ignores active chained audio guidance must fail closed on override!
+        let unconsumed_err = run_audio_render_plan(
+            &route,
+            &spec,
+            &desc,
+            &req,
+            &plan,
+            None,
+            None,
+            &mut |_| {},
+            |_| Ok(()),
+            |_, _| {
+                Tensor::ones((1, 2, 4), candle_core::DType::F32, &Device::Cpu).map_err(Into::into)
+            },
+            |seed, _, initial, progress| {
+                let (out, _state) = run_tensor_flow_euler(
+                    "audio_guidance_unconsumed",
+                    "flow-match-euler",
+                    &schedule,
+                    EulerUpdateOp::AffineDt,
+                    2,
+                    initial,
+                    seed,
+                    &req.cancel,
+                    progress,
+                    |_step, latents, _t, _cancel| Ok(latents.affine(0.4, 0.0)?),
+                )?;
+                Ok(out)
+            },
+            |_, _, _, _| unreachable!("decode must not run when guidance override is unconsumed"),
+        )
+        .expect_err("unconsumed per-pass audio guidance override must fail closed");
+        assert!(
+            matches!(unconsumed_err, gen_core::Error::Unsupported(_))
+                && unconsumed_err
+                    .to_string()
+                    .contains("did not consume per-pass guidance"),
+            "unexpected error: {unconsumed_err:?}"
+        );
+        assert_eq!(active_chained_audio_guidance(), None);
+    }
+
+    #[test]
+    fn sw7051_audio_chained_runner_aligns_pass0_denoise_lt_1_and_fails_closed_on_unaligned_prior() {
+        use candle_core::Device;
+        use gen_core::{ChainedDenoisePassEntry, ChainedDenoisePassesSpec};
+
+        let route = fixture_route();
+        let desc = route.compute_descriptor();
+        let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from(
+            "/nonexistent-audio-pass0-denoise",
+        )));
+        let stream = AudioStream {
+            sample_rate: 48_000,
+            channels: 1,
+            latent_frames: 4,
+            latent_channels: 2,
+            output_duration_secs: 4.0,
+            denoised_duration_secs: 4.0,
+        };
+        let chain_spec = ChainedDenoisePassesSpec::new(vec![ChainedDenoisePassEntry {
+            steps: Some(2),
+            denoise: Some(0.5),
+            ..Default::default()
+        }]);
+
+        for (direction, update_op, schedule) in [
+            (
+                AudioScheduleDirection::Descending,
+                EulerUpdateOp::AffineDt,
+                FlowMatchSchedule::descending(4, 0.0, 5.0, true, 1000),
+            ),
+            (
+                AudioScheduleDirection::Ascending,
+                EulerUpdateOp::MulDt,
+                FlowMatchSchedule::ascending_unit(4),
+            ),
+        ] {
+            let req = GenerationRequest {
+                prompt: "pass0 denoise < 1.0 audio".into(),
+                steps: Some(4),
+                seed: Some(321),
+                features: gen_core::FeatureParams {
+                    chained_denoise_passes: Some(chain_spec.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let plan = RenderPlan::audio(
+                &desc,
+                &req,
+                AudioPassSpec {
+                    sampler: "flow-match-euler",
+                    scheduler: "flow-match-shifted",
+                    direction,
+                    sigmas: schedule.sigmas_f32(),
+                    executed_steps: 4,
+                    guidance: 4.0,
+                    stream: stream.clone(),
+                    pricing: AudioPassPricing::flow_euler(4, 1, &stream).unwrap(),
+                },
+            )
+            .unwrap()
+            .bind_load(&spec);
+
+            // (a) Caller aligns initial latent to Pass 0's compiled entry sigma via
+            //     `effective_chained_audio_start_sigma` -> succeeds with exact aligned input!
+            let mut captured_entry_val = None;
+            let mut captured_start_sigma = None;
+            let report = run_audio_render_plan(
+                &route,
+                &spec,
+                &desc,
+                &req,
+                &plan,
+                None,
+                None,
+                &mut |_| {},
+                |_| Ok(()),
+                |seed, _| {
+                    let start_sigma =
+                        effective_chained_audio_start_sigma(&schedule, "flow-match-euler", seed)?;
+                    assert!(
+                        start_sigma > 0.0 && start_sigma < 1.0,
+                        "pass0 denoise=0.5 must start strictly below 1.0, got {start_sigma}"
+                    );
+                    captured_start_sigma = Some(start_sigma);
+                    let clean = Tensor::full(2.0_f32, (1, 2, 4), &Device::Cpu)?;
+                    let noise = Tensor::full(10.0_f32, (1, 2, 4), &Device::Cpu)?;
+                    let mixed = ((clean * f64::from(1.0 - start_sigma))?
+                        + (noise * f64::from(start_sigma))?)?;
+                    Ok(mixed)
+                },
+                |seed, _, initial, progress| {
+                    let (out, state) = run_tensor_flow_euler(
+                        "audio_pass0_aligned",
+                        "flow-match-euler",
+                        &schedule,
+                        update_op,
+                        1,
+                        initial,
+                        seed,
+                        &req.cancel,
+                        progress,
+                        |step_idx, latents, _t, _cancel| {
+                            if step_idx == 0 {
+                                captured_entry_val =
+                                    Some(latents.flatten_all()?.to_vec1::<f32>()?[0]);
+                            }
+                            Ok(Tensor::zeros_like(latents)?)
+                        },
+                    )?;
+                    assert_eq!(state.completed_outer_steps, 2);
+                    Ok(out)
+                },
+                |_, _, final_latent, _| {
+                    Ok(AudioTrack {
+                        samples: final_latent.flatten_all()?.to_vec1::<f32>()?,
+                        sample_rate: 48_000,
+                        channels: 1,
+                        stems: Vec::new(),
+                    })
+                },
+            )
+            .unwrap();
+            let start_sigma = captured_start_sigma.expect("start_sigma captured");
+            let expected_mixed = 2.0 * (1.0 - start_sigma) + 10.0 * start_sigma;
+            let got_entry = captured_entry_val.expect("step 0 latent captured");
+            assert!(
+                (got_entry - expected_mixed).abs() < 1e-5,
+                "aligned latent mismatch for {direction:?}: got {got_entry}, expected {expected_mixed}"
+            );
+            let chained = report.chained_denoise.expect("chained report populated");
+            assert_eq!(chained.total_executed_outer_steps, 2);
+
+            // (b) Pure-prior caller skipping `effective_chained_audio_start_sigma` fails closed
+            //     with `Error::Unsupported` and 0 model evaluations!
+            let mut evals = 0usize;
+            let err = run_audio_render_plan(
+                &route,
+                &spec,
+                &desc,
+                &req,
+                &plan,
+                None,
+                None,
+                &mut |_| {},
+                |_| Ok(()),
+                |_, _| {
+                    Tensor::ones((1, 2, 4), candle_core::DType::F32, &Device::Cpu)
+                        .map_err(Into::into)
+                },
+                |seed, _, initial, progress| {
+                    let (out, _state) = run_tensor_flow_euler(
+                        "audio_pass0_unaligned",
+                        "flow-match-euler",
+                        &schedule,
+                        update_op,
+                        1,
+                        initial,
+                        seed,
+                        &req.cancel,
+                        progress,
+                        |_step, latents, _t, _cancel| {
+                            evals += 1;
+                            Ok(Tensor::zeros_like(latents)?)
+                        },
+                    )?;
+                    Ok(out)
+                },
+                |_, _, _, _| unreachable!("decode must not run on unaligned pass0 denoise < 1.0"),
+            )
+            .expect_err("unaligned pure prior with pass0 denoise < 1.0 must fail closed");
+            assert_eq!(evals, 0, "must fail before any model evaluation");
+            assert!(
+                matches!(err, gen_core::Error::Unsupported(_))
+                    && err
+                        .to_string()
+                        .contains("effective_chained_audio_start_sigma"),
+                "unexpected error for {direction:?}: {err:?}"
+            );
+        }
     }
 }

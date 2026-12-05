@@ -283,8 +283,8 @@ impl MossSfxPipeline {
         Ok((rounded, latent_len, geometry.requested_samples))
     }
 
-    /// Encode positive and (when CFG is active) negative prompt embeddings under the universal
-    /// prompt-encoding lifecycle.
+    /// Encode positive and (when CFG is active or requested) negative prompt embeddings under the
+    /// universal prompt-encoding lifecycle.
     pub(crate) fn encode_prompts(
         &self,
         prompt: &str,
@@ -292,10 +292,23 @@ impl MossSfxPipeline {
         params: &SynthesisParams,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(crate::dit::ContextKv, Option<crate::dit::ContextKv>)> {
+        self.encode_prompts_with_neg(prompt, rounded_seconds, params, false, on_progress)
+    }
+
+    /// Encode positive and negative prompt embeddings, optionally forcing negative prompt encoding
+    /// when a chained pass overrides guidance away from `1.0`.
+    pub(crate) fn encode_prompts_with_neg(
+        &self,
+        prompt: &str,
+        rounded_seconds: f32,
+        params: &SynthesisParams,
+        require_neg: bool,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<(crate::dit::ContextKv, Option<crate::dit::ContextKv>)> {
         candle_audio::gen_core::with_prompt_encoding(on_progress, || {
             let positive = with_duration_suffix(prompt, rounded_seconds);
             let ctx_pos = self.dit.embed_context(&self.encode_context(&positive)?)?;
-            let use_cfg = params.cfg_scale != 1.0;
+            let use_cfg = params.cfg_scale != 1.0 || require_neg;
             let ctx_neg = if use_cfg {
                 Some(
                     self.dit
@@ -355,17 +368,27 @@ impl MossSfxPipeline {
             on_progress,
             |_k, cur, t, cancel| {
                 let probe = || cancel.is_cancelled();
+                let step_cfg =
+                    candle_audio::runner::resolve_active_chained_audio_guidance(params.cfg_scale);
                 let v_pos = self
                     .dit
                     .forward(cur, t, ctx_pos, &cos, &sin, &probe)?
                     .ok_or(AudioError::Canceled)?;
-                if let Some(ctx_neg) = ctx_neg {
+                if step_cfg != 1.0 {
+                    let Some(ctx_neg) = ctx_neg else {
+                        return Err(AudioError::from(
+                            candle_audio::gen_core::Error::Unsupported(format!(
+                                "moss_sfx_v2: chained pass requested guidance={step_cfg} != 1.0, \
+                                 but negative prompt context was not encoded"
+                            )),
+                        ));
+                    };
                     let v_neg = self
                         .dit
                         .forward(cur, t, ctx_neg, &cos, &sin, &probe)?
                         .ok_or(AudioError::Canceled)?;
                     // v = v_neg + s·(v_pos − v_neg)
-                    Ok((&v_neg + (v_pos - &v_neg)?.affine(params.cfg_scale as f64, 0.0)?)?)
+                    Ok((&v_neg + (v_pos - &v_neg)?.affine(step_cfg as f64, 0.0)?)?)
                 } else {
                     Ok(v_pos)
                 }

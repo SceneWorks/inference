@@ -154,6 +154,12 @@ pub enum AudioError {
     #[error("{0}")]
     Msg(String),
 
+    /// A typed capability refusal (`SW-7051`). Preserved as [`gen_core::Error::Unsupported`]
+    /// across both directions of the [`gen_core::Error`] bridge, mirroring
+    /// [`candle_layers::CandleError::Unsupported`].
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
     /// Cooperative cancellation tripped mid-synthesis (the request's `CancelFlag`). A typed
     /// variant — NOT a `Msg` — so a provider's rich-`Result` body can bail between synthesis
     /// steps and the [`From`] bridge lifts it to the contract-load-bearing
@@ -169,6 +175,7 @@ impl From<AudioError> for gen_core::Error {
             // candle's Error is `Send + Sync + 'static`, so it boxes straight into Backend.
             AudioError::Candle(c) => gen_core::Error::backend(c),
             AudioError::Msg(s) => gen_core::Error::Msg(s),
+            AudioError::Unsupported(s) => gen_core::Error::Unsupported(s),
             // Preserve the typed cancellation signal across the bridge (do NOT stringify to Msg).
             AudioError::Canceled => gen_core::Error::Canceled,
         }
@@ -176,12 +183,13 @@ impl From<AudioError> for gen_core::Error {
 }
 
 /// Reverse bridge: lift a backend-neutral [`gen_core::Error`] back into [`AudioError`] so a
-/// provider's rich-`Result` body can `?` gen-core helper results. The load-bearing arm is
-/// `Canceled -> Canceled` — cancellation must stay typed across both bridges (sc-4481).
+/// provider's rich-`Result` body can `?` gen-core helper results. Preserves typed
+/// `Canceled -> Canceled` (sc-4481) and `Unsupported -> Unsupported` (`SW-7051`).
 impl From<gen_core::Error> for AudioError {
     fn from(e: gen_core::Error) -> Self {
         match e {
             gen_core::Error::Canceled => AudioError::Canceled,
+            gen_core::Error::Unsupported(s) => AudioError::Unsupported(s),
             other => AudioError::Msg(other.to_string()),
         }
     }
@@ -191,6 +199,7 @@ impl From<candle_layers::CandleError> for AudioError {
     fn from(e: candle_layers::CandleError) -> Self {
         match e {
             candle_layers::CandleError::Canceled => AudioError::Canceled,
+            candle_layers::CandleError::Unsupported(s) => AudioError::Unsupported(s),
             candle_layers::CandleError::Candle(c) => AudioError::Candle(c),
             other => AudioError::Msg(other.to_string()),
         }

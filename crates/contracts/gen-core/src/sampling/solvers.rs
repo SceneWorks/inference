@@ -844,8 +844,6 @@ impl<L: LatentOps> Sampler<L> for ErSde {
             };
             let s_prev2 = if i >= 2 {
                 Some(sigmas[i - 2])
-            } else if i == 1 {
-                prev_sigmas[0]
             } else {
                 prev_sigmas[1]
             };
@@ -1757,6 +1755,74 @@ mod tests {
         let d2: Vec<f32> = o2.iter().zip(&det).map(|(&a, &b)| a - b).collect();
         let twice: Vec<f32> = d1.iter().map(|&v| 2.0 * v).collect();
         assert_close(&d2, &twice, 1e-6, "er_sde noise term linear in s_noise");
+    }
+
+    /// Regression test (`SW-7051`, PR #1577 Finding 4809507843): ER-SDE `Continue + Carry` across
+    /// pass boundaries must match the unbroken whole-schedule trajectory at Stage 3, including at
+    /// local step `i == 1` of the continued pass where `s_prev2` must read `prev_sigmas[1]`
+    /// (two evaluations back) rather than `prev_sigmas[0]`.
+    #[test]
+    fn er_sde_carried_passes_match_whole_schedule_at_stage_3() {
+        let ops = CpuLatentOps;
+        let ms = FlowModelSampling::new(TimestepConvention::Sigma);
+        let g = load_golden();
+        let sigmas = json_vec(&g["sigmas"]);
+        let x_init = json_vec(&g["x_init"]);
+        let solver = ErSde {
+            s_noise: 0.0,
+            max_stage: 3,
+        };
+
+        let mut whole_dn = |xx: &Vec<f32>, s: f32| Ok(toy_denoised(xx, s));
+        let whole_out = solver
+            .sample(&ops, &ms, &mut whole_dn, x_init.clone(), &sigmas, 0)
+            .unwrap();
+
+        let total_steps = sigmas.len() - 1;
+        for split in [1usize, 2, 3] {
+            let pass0_sigmas = sigmas[..=split].to_vec();
+            let pass1_sigmas = sigmas[split..].to_vec();
+            assert!(
+                pass1_sigmas.len() >= 3,
+                "split {split} must leave >= 2 steps in pass 1 so local i == 1 executes Stage 3"
+            );
+
+            let mut state = SolverRunState::new(Solver::ErSde, &pass0_sigmas);
+            let mut dn = |xx: &Vec<f32>, s: f32| Ok(toy_denoised(xx, s));
+            let mid = solver
+                .sample_span(
+                    &ops,
+                    &ms,
+                    &mut dn,
+                    x_init.clone(),
+                    &pass0_sigmas,
+                    0,
+                    0..split,
+                    &mut state,
+                )
+                .unwrap();
+            state
+                .rebind_for_continued_pass(pass1_sigmas.clone(), 0, 0)
+                .unwrap();
+            let carried_out = solver
+                .sample_span(
+                    &ops,
+                    &ms,
+                    &mut dn,
+                    mid,
+                    &pass1_sigmas,
+                    0,
+                    0..(total_steps - split),
+                    &mut state,
+                )
+                .unwrap();
+            assert_close(
+                &carried_out,
+                &whole_out,
+                1e-6,
+                &format!("er_sde carried pass split={split} vs whole schedule"),
+            );
+        }
     }
 
     /// dpmpp_2m_sde's first step (`i==0`, no history) pinned against the INDEPENDENT golden value

@@ -563,7 +563,12 @@ pub(crate) fn denoise_mmdit_ode(
         seed,
         cancel,
         on_progress,
-        |_i, cur, t, _cancel| cfg_flow(&dit, cur, t, &cond, &empty, cfg).map_err(AudioError::from),
+        |_i, cur, t, _cancel| {
+            let step_cfg = candle_audio::runner::active_chained_audio_guidance()
+                .map(f64::from)
+                .unwrap_or(cfg);
+            cfg_flow(&dit, cur, t, &cond, &empty, step_cfg).map_err(AudioError::from)
+        },
     )?;
     dit.unnormalize(&x).map_err(AudioError::from)
 }

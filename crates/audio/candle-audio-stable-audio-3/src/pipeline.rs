@@ -1797,22 +1797,15 @@ impl StableAudio3Pipeline {
                         .into(),
                 ));
             }
-            crate::sampler::validate_guidance(parameters.guidance)?;
-            let started = crate::sampler::initialized_start(
-                &prepared.initial,
-                prepared.init_latents.as_ref(),
-                sampler_strength_for(prepared.reference.as_ref()),
-                &schedule,
-            )?;
-            if started.skip_model {
+            if parameters.sampler != SamplerKind::Euler {
                 return Err(AudioError::from(
-                    candle_audio::gen_core::Error::Unsupported(
-                        "Stable Audio 3 chained_denoise_passes does not support zero-noise \
-                         reference short-circuit (skip_model)"
-                            .into(),
-                    ),
+                    candle_audio::gen_core::Error::Unsupported(format!(
+                        "Stable Audio 3 chained_denoise_passes supports only the \"euler\" sampler (got {:?})",
+                        parameters.sampler
+                    )),
                 ));
             }
+            crate::sampler::validate_guidance(parameters.guidance)?;
             let sigmas: &[f32] = match &schedule {
                 crate::sampler::Schedule::Shared(values) => values.as_slice(),
                 crate::sampler::Schedule::PerExample(rows) => {
@@ -1826,6 +1819,44 @@ impl StableAudio3Pipeline {
                 candle_audio::gen_core::AudioScheduleDirection::Descending,
                 1,
             )?;
+            let started_latents = if let Some(init_latents) = prepared.init_latents.as_ref() {
+                let pass0_start_sigma = candle_audio::runner::effective_chained_audio_start_sigma(
+                    &flow_schedule,
+                    "euler",
+                    parameters.seed,
+                )?;
+                if pass0_start_sigma <= 0.0 {
+                    return Err(AudioError::from(
+                        candle_audio::gen_core::Error::Unsupported(
+                            "Stable Audio 3 chained_denoise_passes does not support zero-noise \
+                             reference short-circuit (skip_model)"
+                                .into(),
+                        ),
+                    ));
+                }
+                crate::sampler::initialize_latents(
+                    &prepared.initial,
+                    Some(init_latents),
+                    pass0_start_sigma,
+                )?
+            } else {
+                let started = crate::sampler::initialized_start(
+                    &prepared.initial,
+                    None,
+                    sampler_strength_for(prepared.reference.as_ref()),
+                    &schedule,
+                )?;
+                if started.skip_model {
+                    return Err(AudioError::from(
+                        candle_audio::gen_core::Error::Unsupported(
+                            "Stable Audio 3 chained_denoise_passes does not support zero-noise \
+                             reference short-circuit (skip_model)"
+                                .into(),
+                        ),
+                    ));
+                }
+                started.latents
+            };
             let evals_per_step = if (parameters.guidance.cfg_scale - 1.0).abs() > 1e-6
                 || (parameters.guidance.apg_scale - 1.0).abs() > 1e-6
             {
@@ -1835,11 +1866,11 @@ impl StableAudio3Pipeline {
             };
             let (sampled, _state) = candle_audio::runner::run_tensor_flow_euler(
                 "stable_audio_3_flow_euler",
-                "flow-match-euler",
+                "euler",
                 &flow_schedule,
                 candle_audio::runner::EulerUpdateOp::MulDt,
                 evals_per_step,
-                started.latents,
+                started_latents,
                 parameters.seed,
                 cancel,
                 on_progress,
@@ -1848,12 +1879,17 @@ impl StableAudio3Pipeline {
                     if is_step_canceled() {
                         return Err(AudioError::Canceled);
                     }
+                    let mut step_guidance = parameters.guidance;
+                    step_guidance.cfg_scale = candle_audio::runner::active_chained_audio_guidance()
+                        .map(f64::from)
+                        .unwrap_or(parameters.guidance.cfg_scale);
+                    crate::sampler::validate_guidance(step_guidance)?;
                     let t = Tensor::new(&[timestep as f32], &self.device)?;
                     let velocity = self.dit.forward_guided_with_cancel(
                         latents,
                         &t,
                         &conditioning,
-                        parameters.guidance,
+                        step_guidance,
                         &is_step_canceled,
                     )?;
                     Ok(velocity.to_dtype(latents.dtype())?)
