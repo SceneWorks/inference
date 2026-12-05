@@ -272,6 +272,79 @@ impl ProviderRegistry {
         Some(crate::FeatureRegistry::standard().evaluate_route(&route))
     }
 
+    /// Resolve the weights-free [`crate::FeatureRouteStructure`] for registered route `id`.
+    pub fn feature_route_structure(&self, id: &str) -> Option<crate::FeatureRouteStructure> {
+        if let Some(record) = self.route_record(id) {
+            return Some(crate::FeatureRouteStructure::from_route_record(record));
+        }
+        let feature_route = self
+            .feature_route_index
+            .get(id)
+            .map(|&idx| &self.feature_routes[idx])?;
+        let mut descriptor = (feature_route.descriptor)();
+        descriptor.id = feature_route.route_id;
+        Some(crate::FeatureRouteStructure::from_descriptor_and_plan(
+            &descriptor,
+            feature_route.render_plan.as_ref(),
+        ))
+    }
+
+    /// Price a compiled [`crate::RenderPlan`] for registered route `id`, automatically invoking
+    /// whole-chain pricing ([`crate::price_composed_chained_plan`]) when `chained_denoise_passes`
+    /// is active (`SW-7047`, `ADM-3`).
+    pub fn price_render_plan(
+        &self,
+        id: &str,
+        plan: &crate::RenderPlan,
+        request: &crate::GenerationRequest,
+        profile: &crate::ChainedPlanPricingProfile,
+    ) -> Result<crate::ChainedPlanLiveSetPricing> {
+        let route = self.feature_route_structure(id).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "route '{id}' has no registered FeatureRouteStructure for render-plan pricing"
+            ))
+        })?;
+        plan.price_live_set(&route, request, profile)
+    }
+
+    /// Admit a compiled [`crate::RenderPlan`] for registered route `id` against `budget` using
+    /// whole-chain pricing and equivalent-only rung selection ([`crate::admit_composed_chained_plan`],
+    /// `SW-7047`, `ADM-3`, `DEC-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_render_plan<F>(
+        &self,
+        id: &str,
+        spec: Option<&LoadSpec>,
+        plan: &crate::RenderPlan,
+        request: &crate::GenerationRequest,
+        profile: &crate::ChainedPlanPricingProfile,
+        budget: crate::MemoryBudget,
+        limits: &crate::WholeJobWorkLimits,
+        build_equivalent_invocation: F,
+    ) -> Result<crate::ChainedPlanAdmissionReceipt>
+    where
+        F: FnMut(&crate::DiscoveredEquivalentMeasure) -> Option<(crate::FeatureInvocation, String)>,
+    {
+        let route = self.feature_route_structure(id).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "route '{id}' has no registered FeatureRouteStructure for render-plan admission"
+            ))
+        })?;
+        let contract = match spec {
+            Some(spec) => self.weights_free_memory_contract(id, spec)?,
+            None => None,
+        };
+        plan.admit_live_set(
+            &route,
+            request,
+            profile,
+            budget,
+            contract.as_ref(),
+            limits,
+            build_equivalent_invocation,
+        )
+    }
+
     /// Compile before calling the provider factory. Unmigrated routes have no plan.
     pub fn compile_render_plan(
         &self,

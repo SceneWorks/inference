@@ -115,6 +115,16 @@ impl GuidanceOperator {
             Self::Pag => "pag",
         }
     }
+
+    /// Map a curated [`GuidanceMethod`] onto its canonical [`GuidanceOperator`].
+    pub const fn from_method(method: GuidanceMethod) -> Self {
+        match method {
+            GuidanceMethod::Cfg => Self::PlainCfg,
+            GuidanceMethod::CfgRescale => Self::CfgRescale,
+            GuidanceMethod::Apg => Self::Apg,
+            GuidanceMethod::CfgPp => Self::CfgPp,
+        }
+    }
 }
 
 /// Named guidance combine variants for shared and model-family CFG operators (`PIPE-8`).
@@ -619,6 +629,189 @@ pub fn apg_delta<G: GuidanceOps>(
     let parallel = g.mul(&coeff, reference)?;
     let orthogonal = g.sub(delta, &parallel)?;
     g.axpy(parallel_scale, &parallel, orthogonal_scale, &orthogonal)
+}
+
+// =================================================================================================
+// Shared Guidance Operator Dispatch Seam (`PIPE-8`, `SW-7047`, `PAT-1` zero-family-edit enabler)
+// =================================================================================================
+
+/// Parameters for shared [`apply_guidance_operator`] / [`combine_pass_guidance`] dispatch
+/// (`PIPE-8`, `PAT-1`).
+///
+/// Centralizing guidance combination behind this descriptor lets `ComposedPassPlan::guidance_operator`
+/// route through one shared backend-neutral helper so adding a new [`GuidanceOperator`] variant and
+/// [`crate::FeatureSpec`] works across supported routes with zero family-crate edits.
+pub struct GuidanceCombineParams<'a, L> {
+    /// Classifier-free guidance scale (`1.0` = unguided identity for plain CFG).
+    pub scale: f32,
+    /// Full tensor shape (used by host `CpuLatentOps` reductions; MLX/Candle read tensor metadata).
+    pub shape: &'a [usize],
+    /// Reduction axes for norm-rescaled and APG operators (default `&[-1]`).
+    pub axes: &'a [i32],
+    /// Optional persistent APG momentum accumulator for [`GuidanceOperator::Apg`].
+    pub apg_momentum: Option<&'a mut MomentumBuffer<L>>,
+    /// APG parallel weight `eta` (default `0.0`).
+    pub apg_eta: f32,
+    /// APG norm clamp threshold (default `0.0`, disabled).
+    pub apg_norm_threshold: f32,
+    /// Optional perturbed prediction for [`GuidanceOperator::Pag`].
+    pub perturbed: Option<&'a L>,
+    /// Optional explicit PAG scale (defaults to `scale` when `None`).
+    pub pag_scale: Option<f32>,
+}
+
+impl<'a, L> GuidanceCombineParams<'a, L> {
+    /// Default parameters for `(scale, shape)` with channel-axis (`&[-1]`) reductions.
+    #[must_use]
+    pub fn new(scale: f32, shape: &'a [usize]) -> Self {
+        Self {
+            scale,
+            shape,
+            axes: &[-1],
+            apg_momentum: None,
+            apg_eta: 0.0,
+            apg_norm_threshold: 0.0,
+            perturbed: None,
+            pag_scale: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_axes(mut self, axes: &'a [i32]) -> Self {
+        self.axes = axes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_apg(
+        mut self,
+        momentum: Option<&'a mut MomentumBuffer<L>>,
+        eta: f32,
+        norm_threshold: f32,
+    ) -> Self {
+        self.apg_momentum = momentum;
+        self.apg_eta = eta;
+        self.apg_norm_threshold = norm_threshold;
+        self
+    }
+
+    #[must_use]
+    pub fn with_perturbed(mut self, perturbed: &'a L, pag_scale: Option<f32>) -> Self {
+        self.perturbed = Some(perturbed);
+        self.pag_scale = pag_scale;
+        self
+    }
+}
+
+/// Dispatch one [`GuidanceOperator`] through the shared [`GuidanceOps`] combiner (`PIPE-8`, `PAT-1`).
+///
+/// - [`GuidanceOperator::PlainCfg`] / [`GuidanceOperator::CfgPp`]: `uncond + scale · (cond − uncond)`
+///   when `uncond` is present, or `cond` verbatim when unguided.
+/// - [`GuidanceOperator::CfgRescale`]: axis-parameterized Lin et al. L2 norm-rescaled CFG.
+/// - [`GuidanceOperator::QwenChannelL2NormRescale`]: channel-axis (`[-1]`) True-CFG L2 norm rescale.
+/// - [`GuidanceOperator::BooguResidualCfgNegated`]: residual CFG + negated velocity (`-(cond + (scale - 1)·(cond - uncond))`).
+/// - [`GuidanceOperator::Apg`]: Adaptive Projected Guidance (`normalized_guidance`).
+/// - [`GuidanceOperator::Pag`]: Perturbed-Attention Guidance (`pag_apply` over optional CFG base).
+pub fn apply_guidance_operator<G: GuidanceOps>(
+    g: &G,
+    operator: GuidanceOperator,
+    cond: &G::Latent,
+    uncond: Option<&G::Latent>,
+    params: GuidanceCombineParams<'_, G::Latent>,
+) -> Result<G::Latent> {
+    if !params.scale.is_finite() {
+        return Err(crate::Error::Unsupported(format!(
+            "apply_guidance_operator({}): guidance scale must be finite, got {}",
+            operator.name(),
+            params.scale
+        )));
+    }
+    if !params.apg_eta.is_finite() {
+        return Err(crate::Error::Unsupported(format!(
+            "apply_guidance_operator({}): apg_eta must be finite, got {}",
+            operator.name(),
+            params.apg_eta
+        )));
+    }
+    if !params.apg_norm_threshold.is_finite() {
+        return Err(crate::Error::Unsupported(format!(
+            "apply_guidance_operator({}): apg_norm_threshold must be finite, got {}",
+            operator.name(),
+            params.apg_norm_threshold
+        )));
+    }
+    if let Some(pag_scale) = params.pag_scale {
+        if !pag_scale.is_finite() {
+            return Err(crate::Error::Unsupported(format!(
+                "apply_guidance_operator({}): pag_scale must be finite, got {}",
+                operator.name(),
+                pag_scale
+            )));
+        }
+    }
+    match operator {
+        GuidanceOperator::PlainCfg | GuidanceOperator::CfgPp => match uncond {
+            Some(u) => cfg(g, cond, u, params.scale),
+            None => Ok(cond.clone()),
+        },
+        GuidanceOperator::CfgRescale => match uncond {
+            Some(u) => cfg_rescale(g, cond, u, params.scale, params.shape, params.axes),
+            None => Ok(cond.clone()),
+        },
+        GuidanceOperator::QwenChannelL2NormRescale => match uncond {
+            Some(u) => qwen_cfg_l2_rescale(g, cond, u, params.scale, params.shape),
+            None => Ok(cond.clone()),
+        },
+        GuidanceOperator::BooguResidualCfgNegated => {
+            boogu_guided_negated_velocity(g, cond, uncond, params.scale)
+        }
+        GuidanceOperator::Apg => match uncond {
+            Some(u) => normalized_guidance(
+                g,
+                cond,
+                u,
+                params.scale,
+                params.apg_momentum,
+                params.apg_eta,
+                params.apg_norm_threshold,
+                params.shape,
+                params.axes,
+            ),
+            None => Ok(cond.clone()),
+        },
+        GuidanceOperator::Pag => {
+            let perturbed = params.perturbed.ok_or_else(|| {
+                crate::Error::Unsupported(
+                    "GuidanceOperator::Pag requires a perturbed prediction".into(),
+                )
+            })?;
+            let base = match uncond {
+                Some(u) => cfg(g, cond, u, params.scale)?,
+                None => cond.clone(),
+            };
+            let pag_scale = params.pag_scale.unwrap_or(params.scale);
+            pag_apply(g, &base, cond, perturbed, pag_scale)
+        }
+    }
+}
+
+/// Dispatch `ComposedPassPlan::guidance_operator` (falling back to `default_operator` when `None`)
+/// through [`apply_guidance_operator`] (`PIPE-8`, `SW-7047`, `PAT-1`).
+pub fn combine_pass_guidance<G: GuidanceOps>(
+    g: &G,
+    pass_operator: Option<GuidanceOperator>,
+    default_operator: GuidanceOperator,
+    cond: &G::Latent,
+    uncond: Option<&G::Latent>,
+    params: GuidanceCombineParams<'_, G::Latent>,
+) -> Result<G::Latent> {
+    apply_guidance_operator(
+        g,
+        pass_operator.unwrap_or(default_operator),
+        cond,
+        uncond,
+        params,
+    )
 }
 
 // =================================================================================================
@@ -1160,5 +1353,217 @@ mod tests {
                 assert_eq!(got.to_bits(), want.to_bits(), "scale={scale}");
             }
         }
+    }
+
+    #[test]
+    fn sw7047_shared_guidance_operator_dispatch_routes_every_operator_and_pass_override() {
+        let cond = vec![3.0_f32, 4.0, 0.5, 1.0, 2.0, 2.0];
+        let uncond = vec![0.5_f32, -1.0, 0.25, 0.1, 0.3, -0.2];
+        let perturbed = vec![1.0_f32, 1.0, 0.0, 0.5, 1.0, 0.5];
+        let shape = [1usize, 2, 3];
+
+        // 1. PlainCfg matches cfg() bit-identically.
+        let plain = apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::PlainCfg,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(4.0, &shape),
+        )
+        .unwrap();
+        let direct_cfg = cfg(&OPS, &cond, &uncond, 4.0).unwrap();
+        assert_eq!(plain, direct_cfg);
+
+        // 2. CfgRescale matches cfg_rescale().
+        let rescaled = apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::CfgRescale,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(3.0, &shape).with_axes(&[-1]),
+        )
+        .unwrap();
+        let direct_rescale = cfg_rescale(&OPS, &cond, &uncond, 3.0, &shape, &[-1]).unwrap();
+        assert!(max_abs(&rescaled, &direct_rescale) < 1e-6);
+
+        // 3. QwenChannelL2NormRescale matches qwen_cfg_l2_rescale().
+        let qwen = apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::QwenChannelL2NormRescale,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(3.5, &shape),
+        )
+        .unwrap();
+        let direct_qwen = qwen_cfg_l2_rescale(&OPS, &cond, &uncond, 3.5, &shape).unwrap();
+        assert!(max_abs(&qwen, &direct_qwen) < 1e-6);
+
+        // 4. BooguResidualCfgNegated matches boogu_guided_negated_velocity().
+        let boogu = apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::BooguResidualCfgNegated,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(4.0, &shape),
+        )
+        .unwrap();
+        let direct_boogu = boogu_guided_negated_velocity(&OPS, &cond, Some(&uncond), 4.0).unwrap();
+        assert_eq!(boogu, direct_boogu);
+
+        // 5. Apg matches normalized_guidance() and updates MomentumBuffer cleanly.
+        let mut buf_dispatch = MomentumBuffer::new(-0.5);
+        let mut buf_direct = MomentumBuffer::new(-0.5);
+        let apg_out = apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::Apg,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(5.0, &shape).with_apg(Some(&mut buf_dispatch), 0.25, 10.0),
+        )
+        .unwrap();
+        let direct_apg = normalized_guidance(
+            &OPS,
+            &cond,
+            &uncond,
+            5.0,
+            Some(&mut buf_direct),
+            0.25,
+            10.0,
+            &shape,
+            &[-1],
+        )
+        .unwrap();
+        assert!(max_abs(&apg_out, &direct_apg) < 1e-6);
+        assert!(!buf_dispatch.is_empty());
+
+        // 6. CfgPp produces plain guided combine; Pag applies pag_apply and refuses missing perturbed.
+        let cfgpp = apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::CfgPp,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(4.0, &shape),
+        )
+        .unwrap();
+        assert_eq!(cfgpp, direct_cfg);
+
+        let pag_out = apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::Pag,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(4.0, &shape).with_perturbed(&perturbed, Some(2.5)),
+        )
+        .unwrap();
+        let direct_pag = pag_apply(&OPS, &direct_cfg, &cond, &perturbed, 2.5).unwrap();
+        assert_eq!(pag_out, direct_pag);
+
+        assert!(apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::Pag,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(4.0, &shape),
+        )
+        .is_err());
+
+        // 7. Non-finite guidance scale is refused fail-closed.
+        assert!(apply_guidance_operator(
+            &OPS,
+            GuidanceOperator::PlainCfg,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(f32::NAN, &shape),
+        )
+        .is_err());
+
+        // 7b. Non-finite auxiliary params (apg_eta, apg_norm_threshold, pag_scale) are refused.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                apply_guidance_operator(
+                    &OPS,
+                    GuidanceOperator::Apg,
+                    &cond,
+                    Some(&uncond),
+                    GuidanceCombineParams::new(3.0, &shape).with_apg(None, bad, 0.0),
+                ),
+                Err(crate::Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                apply_guidance_operator(
+                    &OPS,
+                    GuidanceOperator::Apg,
+                    &cond,
+                    Some(&uncond),
+                    GuidanceCombineParams::new(3.0, &shape).with_apg(None, 0.0, bad),
+                ),
+                Err(crate::Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                apply_guidance_operator(
+                    &OPS,
+                    GuidanceOperator::Pag,
+                    &cond,
+                    Some(&uncond),
+                    GuidanceCombineParams::new(3.0, &shape).with_perturbed(&perturbed, Some(bad)),
+                ),
+                Err(crate::Error::Unsupported(_))
+            ));
+        }
+
+        // 8. ComposedPassPlan::guidance_operator takes effect via combine_pass_guidance; None falls back to default.
+        let mut pass = crate::ComposedPassPlan::single_phase(
+            0,
+            64,
+            64,
+            16,
+            64,
+            "euler",
+            3.0,
+            vec![1.0, 0.5, 0.0],
+            None,
+        )
+        .unwrap();
+        let fallback_out = combine_pass_guidance(
+            &OPS,
+            pass.guidance_operator,
+            GuidanceOperator::PlainCfg,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(3.0, &shape),
+        )
+        .unwrap();
+        assert_eq!(fallback_out, cfg(&OPS, &cond, &uncond, 3.0).unwrap());
+
+        pass.guidance_operator = Some(GuidanceOperator::CfgRescale);
+        let override_out = combine_pass_guidance(
+            &OPS,
+            pass.guidance_operator,
+            GuidanceOperator::PlainCfg,
+            &cond,
+            Some(&uncond),
+            GuidanceCombineParams::new(3.0, &shape),
+        )
+        .unwrap();
+        assert!(max_abs(&override_out, &direct_rescale) < 1e-6);
+        assert!(max_abs(&override_out, &fallback_out) > 1e-2);
+
+        // 9. GuidanceOperator::from_method round-trips every curated GuidanceMethod.
+        assert_eq!(
+            GuidanceOperator::from_method(GuidanceMethod::Cfg),
+            GuidanceOperator::PlainCfg
+        );
+        assert_eq!(
+            GuidanceOperator::from_method(GuidanceMethod::CfgRescale),
+            GuidanceOperator::CfgRescale
+        );
+        assert_eq!(
+            GuidanceOperator::from_method(GuidanceMethod::Apg),
+            GuidanceOperator::Apg
+        );
+        assert_eq!(
+            GuidanceOperator::from_method(GuidanceMethod::CfgPp),
+            GuidanceOperator::CfgPp
+        );
     }
 }

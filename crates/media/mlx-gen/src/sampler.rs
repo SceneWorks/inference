@@ -479,6 +479,89 @@ impl GuidanceOps for MlxLatentOps {
     }
 }
 
+/// Dispatch any [`gen_core::guidance::GuidanceOperator`] over MLX arrays through `gen-core`'s
+/// shared combiner (`SW-7047`, `PIPE-8`, `PAT-1`).
+pub fn combine_guidance_operator(
+    operator: gen_core::guidance::GuidanceOperator,
+    cond: &Array,
+    uncond: Option<&Array>,
+    params: gen_core::guidance::GuidanceCombineParams<'_, Array>,
+) -> Result<Array> {
+    gen_core::guidance::apply_guidance_operator(&MlxLatentOps, operator, cond, uncond, params)
+        .map_err(crate::Error::from)
+}
+
+/// Dispatch `ComposedPassPlan::guidance_operator` (falling back to `default_operator` when `None`)
+/// over MLX arrays through `gen-core`'s shared combiner (`SW-7047`, `PIPE-8`, `PAT-1`).
+pub fn combine_pass_guidance(
+    pass_operator: Option<gen_core::guidance::GuidanceOperator>,
+    default_operator: gen_core::guidance::GuidanceOperator,
+    cond: &Array,
+    uncond: Option<&Array>,
+    params: gen_core::guidance::GuidanceCombineParams<'_, Array>,
+) -> Result<Array> {
+    gen_core::guidance::combine_pass_guidance(
+        &MlxLatentOps,
+        pass_operator,
+        default_operator,
+        cond,
+        uncond,
+        params,
+    )
+    .map_err(crate::Error::from)
+}
+
+std::thread_local! {
+    static ACTIVE_PASS_GUIDANCE_OPERATOR: std::cell::Cell<
+        Option<gen_core::guidance::GuidanceOperator>,
+    > = const { std::cell::Cell::new(None) };
+}
+
+/// Active [`gen_core::guidance::GuidanceOperator`] for the currently executing chained pass on
+/// this thread, or `None` outside chained execution (`SW-7047`, `PAT-1`).
+pub fn active_pass_guidance_operator() -> Option<gen_core::guidance::GuidanceOperator> {
+    ACTIVE_PASS_GUIDANCE_OPERATOR.with(|cell| cell.get())
+}
+
+/// Run `f` with `operator` bound as the active chained-pass guidance operator on this thread
+/// (`SW-7047`, `PAT-1`). Always restores the prior value on return or unwind.
+pub fn with_pass_guidance_operator<R>(
+    operator: Option<gen_core::guidance::GuidanceOperator>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<gen_core::guidance::GuidanceOperator>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_PASS_GUIDANCE_OPERATOR.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = ACTIVE_PASS_GUIDANCE_OPERATOR.with(|cell| cell.replace(operator));
+    let _restore = Restore(prev);
+    f()
+}
+
+fn stochastic_draws_for_step(
+    solver: gen_core::sampling::Solver,
+    sigma: f32,
+    next_sigma: f32,
+) -> u64 {
+    if sigma <= 0.0 || next_sigma <= 0.0 {
+        return 0;
+    }
+    match solver {
+        gen_core::sampling::Solver::EulerAncestral
+        | gen_core::sampling::Solver::Lcm
+        | gen_core::sampling::Solver::ErSde
+        | gen_core::sampling::Solver::Dpmpp2mSde => 1,
+        gen_core::sampling::Solver::DpmppSde => 2,
+        gen_core::sampling::Solver::Euler
+        | gen_core::sampling::Solver::Heun
+        | gen_core::sampling::Solver::Dpmpp2m
+        | gen_core::sampling::Solver::UniPc
+        | gen_core::sampling::Solver::Ddim => 0,
+    }
+}
+
 /// The per-run inputs every curated sampling driver shares (sc-27427): which solver, the σ
 /// schedule, the noise seed, the cancel flag and the progress sink.
 pub struct SamplerRun<'a> {
@@ -657,6 +740,23 @@ pub fn run_curated_sampler_with_phase_transition_spans(
         cancel,
         on_progress,
     } = run;
+
+    if let Some(render_run) = phase_scope {
+        if let Some(chained_spec) = render_run.plan().chained_denoise_passes() {
+            return run_mlx_chained_from_render_run(
+                render_run,
+                chained_spec,
+                sampler_name,
+                ms,
+                sigmas,
+                latents,
+                seed,
+                cancel,
+                on_progress,
+                predict,
+            );
+        }
+    }
 
     let ops = MlxLatentOps;
     let total = sigmas.len().saturating_sub(1).max(1) as u32;
@@ -987,6 +1087,15 @@ pub fn run_cfgpp_sampler_with_phase_transition_spans(
         Solver, SolverRunState,
     };
 
+    if let Some(render_run) = phase_scope {
+        if render_run.plan().chained_denoise_passes().is_some() {
+            return Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+                "{}: chained_denoise_passes is not supported on cfg_pp sampler",
+                render_run.plan().provider_id()
+            ))));
+        }
+    }
+
     // `seed` is unused: every shipped CFG++ solver is deterministic.
     let SamplerRun {
         sampler_name: base_sampler_name,
@@ -1203,6 +1312,7 @@ pub fn run_flow_sampler_with_phase_transition_spans(
 ) -> Result<Array> {
     let ms = gen_core::sampling::FlowModelSampling::new(conv);
     let (sampler, sigmas, seed, dtype) = (run.sampler_name, run.sigmas, run.seed, latents.dtype());
+    let chained_active = phase_scope.is_some_and(|r| r.plan().chained_denoise_passes().is_some());
     let output = run_curated_sampler_with_phase_transition_spans(
         run,
         &ms,
@@ -1214,8 +1324,12 @@ pub fn run_flow_sampler_with_phase_transition_spans(
         on_phase_boundary,
     )?;
     // The same successful-sampling observation as the unscoped wrapper: a planned render that
-    // skipped it would report its device, solver, schedule and seed as unobserved.
-    crate::image_execution::sampled_flow(sampler, conv, dtype, sigmas, seed);
+    // skipped it would report its device, solver, schedule and seed as unobserved. Chained runs
+    // already recorded per-pass observations bound to `sample_index` inside
+    // `run_mlx_chained_denoise_plan`.
+    if !chained_active {
+        crate::image_execution::sampled_flow(sampler, conv, dtype, sigmas, seed);
+    }
     Ok(output)
 }
 
@@ -1732,6 +1846,1034 @@ impl DiffusionSampler for FlowMatchSampler {
             i,
             &StepRng::new(0),
         )
+    }
+}
+
+// =================================================================================================
+// Shared Chained-Pass Execution for MLX Image Routes (`SW-7047`, `FEAT-2`, `PIPE-2..4`, `HOOK-5`)
+// =================================================================================================
+
+/// Pass lifecycle and boundary transition callbacks for [`run_mlx_chained_denoise_plan`]
+/// (`SW-7047`, `PIPE-4`, `PIPE-15`).
+pub trait MlxChainedPassCallbacks {
+    /// Apply pass-local state (adapter overrides, guidance, guidance_operator) before `pass` runs.
+    fn begin_pass(&mut self, _pass: &gen_core::CompiledChainedPass) -> Result<()> {
+        Ok(())
+    }
+
+    /// Always invoked after `pass` completes, errors, or cancels so pass-local state is reverted.
+    fn end_pass(&mut self, _pass: &gen_core::CompiledChainedPass) -> Result<()> {
+        Ok(())
+    }
+
+    /// Execute a pixel-space `Decode -> resize(width, height) -> Encode` round-trip (used by
+    /// `ChainedDenoiseTransitionMode::PixelRoundTrip` and native `hires_fix` composition).
+    fn pixel_round_trip(
+        &mut self,
+        _prev_pass: &gen_core::CompiledChainedPass,
+        _next_pass: &gen_core::CompiledChainedPass,
+        _x0: Array,
+        width: u32,
+        height: u32,
+    ) -> Result<Array> {
+        Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+            "chained pass PixelRoundTrip({width}x{height}) requires a shared VAE decode -> resize -> encode callback"
+        ))))
+    }
+
+    /// Execute an explicit route-owned boundary transition (`ChainedDenoiseTransitionMode::RouteSupplied`).
+    fn route_supplied_transition(
+        &mut self,
+        _prev_pass: &gen_core::CompiledChainedPass,
+        _next_pass: &gen_core::CompiledChainedPass,
+        route_key: &str,
+        _state: gen_core::BoundaryState<Array>,
+    ) -> Result<gen_core::BoundaryState<Array>> {
+        Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+            "chained pass RouteSupplied('{route_key}') requires a route-supplied transition callback"
+        ))))
+    }
+}
+
+/// Default no-op callbacks for chains using only `Start`, `Continue`, `Renoise`, and `LatentResample`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopMlxChainedPassCallbacks;
+
+impl MlxChainedPassCallbacks for NoopMlxChainedPassCallbacks {}
+
+/// Bilinear latent spatial resampler shared by MLX `LatentResample` pass transitions (`SW-7047`).
+///
+/// Supports `[B, C, H, W]`, `[B, C, 1, H, W]`, and packed `[B, T, C*patch^2]` latents using
+/// `gen_core`'s exact half-pixel bilinear resize math, preserving array dtype.
+pub fn resample_mlx_latent_bilinear(
+    latent: &Array,
+    prev_geometry: Option<(u32, u32)>,
+    spatial_factor: (u16, u16),
+    temporal_factor: u16,
+) -> Result<Array> {
+    resample_mlx_latent_bilinear_with_geometry(
+        latent,
+        prev_geometry,
+        spatial_factor,
+        temporal_factor,
+        2,
+        8,
+    )
+}
+
+/// Geometry-parameterized bilinear latent spatial resampler honoring propagated
+/// `(patch_size, vae_spatial_scale)` from [`gen_core::CompiledChainedPass`] (`SW-7047`).
+pub fn resample_mlx_latent_bilinear_with_geometry(
+    latent: &Array,
+    prev_geometry: Option<(u32, u32)>,
+    spatial_factor: (u16, u16),
+    temporal_factor: u16,
+    patch_size: usize,
+    vae_spatial_scale: usize,
+) -> Result<Array> {
+    if spatial_factor.0 == 0 || spatial_factor.1 == 0 || temporal_factor == 0 {
+        return Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+            "LatentResample requires non-zero factors, got spatial={spatial_factor:?} temporal={temporal_factor}"
+        ))));
+    }
+    if spatial_factor == (1, 1) && temporal_factor == 1 {
+        return Ok(latent.clone());
+    }
+    if temporal_factor != 1 {
+        return Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+            "image LatentResample does not support temporal_factor={temporal_factor} != 1"
+        ))));
+    }
+    let orig_dtype = latent.dtype();
+    let f32_arr = crate::array::contiguous(&latent.as_dtype(Dtype::Float32)?)?;
+    step_eval(&[&f32_arr])?;
+    let f32_slice = f32_arr.as_slice::<f32>();
+    let resized = match latent.shape() {
+        &[b_sz, channels, src_h, src_w] => {
+            let dst_h = (src_h as usize)
+                .checked_mul(usize::from(spatial_factor.1))
+                .ok_or_else(|| crate::Error::Msg("LatentResample dst_h overflow".into()))?;
+            let dst_w = (src_w as usize)
+                .checked_mul(usize::from(spatial_factor.0))
+                .ok_or_else(|| crate::Error::Msg("LatentResample dst_w overflow".into()))?;
+            let out = gen_core::resize_bilinear_half_pixel_clamp_f32(
+                f32_slice,
+                b_sz as usize,
+                channels as usize,
+                src_h as usize,
+                src_w as usize,
+                dst_h,
+                dst_w,
+            )
+            .map_err(crate::Error::from)?;
+            Array::from_slice(&out, &[b_sz, channels, dst_h as i32, dst_w as i32])
+        }
+        &[b_sz, channels, 1, src_h, src_w] => {
+            let dst_h = (src_h as usize)
+                .checked_mul(usize::from(spatial_factor.1))
+                .ok_or_else(|| crate::Error::Msg("LatentResample dst_h overflow".into()))?;
+            let dst_w = (src_w as usize)
+                .checked_mul(usize::from(spatial_factor.0))
+                .ok_or_else(|| crate::Error::Msg("LatentResample dst_w overflow".into()))?;
+            let out = gen_core::resize_bilinear_half_pixel_clamp_f32(
+                f32_slice,
+                b_sz as usize,
+                channels as usize,
+                src_h as usize,
+                src_w as usize,
+                dst_h,
+                dst_w,
+            )
+            .map_err(crate::Error::from)?;
+            Array::from_slice(&out, &[b_sz, channels, 1, dst_h as i32, dst_w as i32])
+        }
+        &[b_sz, _tokens, packed_channels] => {
+            let Some((prev_w, prev_h)) = prev_geometry else {
+                return Err(crate::Error::from(gen_core::Error::Unsupported(
+                    "packed LatentResample requires departing pass geometry".into(),
+                )));
+            };
+            let patch_size = patch_size.max(1);
+            let vae_spatial_scale = vae_spatial_scale.max(1);
+            let patch_area = patch_size * patch_size;
+            if !(packed_channels as usize).is_multiple_of(patch_area) {
+                return Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+                    "packed LatentResample packed_channels={packed_channels} is not divisible by patch_size^2={patch_area}"
+                ))));
+            }
+            let channels = (packed_channels as usize) / patch_area;
+            let src_lat_h = (prev_h as usize) / vae_spatial_scale;
+            let src_lat_w = (prev_w as usize) / vae_spatial_scale;
+            let dst_lat_h = src_lat_h
+                .checked_mul(usize::from(spatial_factor.1))
+                .ok_or_else(|| crate::Error::Msg("packed LatentResample dst_h overflow".into()))?;
+            let dst_lat_w = src_lat_w
+                .checked_mul(usize::from(spatial_factor.0))
+                .ok_or_else(|| crate::Error::Msg("packed LatentResample dst_w overflow".into()))?;
+            let unpacked = gen_core::unpack_packed_latents_f32(
+                f32_slice,
+                b_sz as usize,
+                channels,
+                src_lat_h,
+                src_lat_w,
+                patch_size,
+            )
+            .map_err(crate::Error::from)?;
+            let resized_unpacked = gen_core::resize_bilinear_half_pixel_clamp_f32(
+                &unpacked,
+                b_sz as usize,
+                channels,
+                src_lat_h,
+                src_lat_w,
+                dst_lat_h,
+                dst_lat_w,
+            )
+            .map_err(crate::Error::from)?;
+            let repacked = gen_core::repack_unpacked_latents_f32(
+                &resized_unpacked,
+                b_sz as usize,
+                channels,
+                dst_lat_h,
+                dst_lat_w,
+                patch_size,
+            )
+            .map_err(crate::Error::from)?;
+            let dst_tokens = ((dst_lat_h / patch_size) * (dst_lat_w / patch_size)) as i32;
+            Array::from_slice(&repacked, &[b_sz, dst_tokens, packed_channels])
+        }
+        other => {
+            return Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+                "LatentResample does not support MLX latent shape {other:?}"
+            ))));
+        }
+    };
+    if orig_dtype == Dtype::Float32 {
+        Ok(resized)
+    } else {
+        Ok(resized.as_dtype(orig_dtype)?)
+    }
+}
+
+/// Shared [`gen_core::FamilyDriver`] driving one [`gen_core::CompiledChainedPass`] over
+/// [`MlxLatentOps`] and any curated [`gen_core::sampling::Solver`] (`SW-7047`).
+pub struct MlxCuratedPassDriver<'a, PredictFn> {
+    support: crate::driver::DriverSupport,
+    pass: gen_core::CompiledChainedPass,
+    ms: &'a dyn gen_core::sampling::ModelSampling,
+    predict: std::rc::Rc<std::cell::RefCell<PredictFn>>,
+}
+
+impl<'a, PredictFn> MlxCuratedPassDriver<'a, PredictFn> {
+    pub fn new(
+        pass: gen_core::CompiledChainedPass,
+        ms: &'a dyn gen_core::sampling::ModelSampling,
+        predict: std::rc::Rc<std::cell::RefCell<PredictFn>>,
+        uses_global_rng: bool,
+    ) -> Self {
+        Self {
+            support: crate::driver::DriverSupport {
+                driver_id: "mlx_curated_chained_driver",
+                arbitrary_slice: true,
+                carry_history: true,
+                reset_history: true,
+                renoise_from_clean: true,
+                geometry_change: true,
+                read_only_boundary_estimate: true,
+                previous_estimate_capture: true,
+                uses_global_rng,
+                refusal_reasons: crate::driver::DriverRefusalReasons::default(),
+            },
+            pass,
+            ms,
+            predict,
+        }
+    }
+}
+
+impl<'a, PredictFn> crate::driver::FamilyDriver<Array> for MlxCuratedPassDriver<'a, PredictFn>
+where
+    PredictFn: FnMut(&gen_core::CompiledChainedPass, &Array, f32) -> Result<Array>,
+{
+    fn support(&self) -> &crate::driver::DriverSupport {
+        &self.support
+    }
+
+    fn run_slice(
+        &self,
+        input: crate::driver::SliceInput<'_, Array>,
+        state: &mut crate::driver::DriverRunState,
+        hooks: &mut crate::driver::StepHooks<'_, Array>,
+    ) -> gen_core::Result<gen_core::BoundaryState<Array>> {
+        use gen_core::sampling::{denoise as gc_denoise, Sampler, Solver, SolverRunState};
+
+        self.support.validate_slice(&input, state)?;
+        state.enter_slice(&input)?;
+
+        let ops = MlxLatentOps;
+        let sigmas = self.pass.schedule.sigmas();
+        let solver = canonical_solver(Some(&self.pass.sampler), Solver::Euler);
+        let sampler: Box<dyn Sampler<MlxLatentOps>> = solver.boxed();
+
+        let mut solver_state = if input.history == crate::driver::DriverHistoryPolicy::Carry
+            && input.transition == crate::driver::SliceTransition::Continue
+        {
+            let mut carried = state
+                .take_history::<SolverRunState<MlxLatentOps>>()
+                .ok_or_else(|| {
+                    gen_core::Error::Unsupported(format!(
+                        "{}: Continue + Carry requires carried SolverRunState history, but none was present",
+                        self.support.driver_id
+                    ))
+                })?;
+            if carried.solver() != solver {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: Continue + Carry solver mismatch (carried '{}', requested '{}')",
+                    self.support.driver_id,
+                    carried.solver().name(),
+                    solver.name()
+                )));
+            }
+            if input.span.start == 0 {
+                carried.rebind_for_continued_pass(sigmas.to_vec(), 0, input.seed)?;
+            } else if carried.next_step() != input.span.start {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: intra-pass Continue + Carry requires contiguous span start {} == carried next_step {}",
+                    self.support.driver_id,
+                    input.span.start,
+                    carried.next_step()
+                )));
+            }
+            carried
+        } else {
+            let _ = state.take_history::<SolverRunState<MlxLatentOps>>();
+            SolverRunState::new_at_step(solver, sigmas, input.span.start)
+        };
+
+        let boundary_est_source = self.pass.boundary_estimate_source_for_phase(input.phase);
+        if input.request_boundary_estimate
+            && boundary_est_source == gen_core::EstimateSource::PreviousEvaluation
+            && input.span.end > 0
+            && input.span.end < sigmas.len()
+        {
+            solver_state.enable_primary_estimate_capture(input.span.end - 1)?;
+        }
+
+        let mut x = match input.state {
+            gen_core::BoundaryState::XSigma(t)
+            | gen_core::BoundaryState::CleanEstimate { latent: t, .. }
+            | gen_core::BoundaryState::RouteSpecific { state: t, .. } => t,
+        };
+
+        for step in input.span.clone() {
+            if input.cancel.is_cancelled() {
+                return Err(gen_core::Error::Canceled);
+            }
+            let sigma = sigmas[step];
+            let next_sigma = sigmas[step + 1];
+            let info = crate::driver::DriverStepInfo {
+                pass: input.pass,
+                phase: input.phase,
+                outer_step: step,
+                total_outer_steps: input.total_steps,
+                eval_in_step: 0,
+                kind: crate::driver::DriverEvaluationKind::Trajectory,
+                sigma,
+                next_sigma,
+            };
+
+            let mut denoise_fn = |cur: &Array, s: f32| -> gen_core::Result<Array> {
+                if input.cancel.is_cancelled() {
+                    return Err(gen_core::Error::Canceled);
+                }
+                step_eval(&[cur]).map_err(gen_core::Error::from)?;
+                state.record_evaluation(crate::driver::DriverEvaluationKind::Trajectory);
+                gc_denoise(&ops, self.ms, cur, s, |xin, t| {
+                    with_pass_guidance_operator(self.pass.guidance_operator, || {
+                        (self.predict.borrow_mut())(&self.pass, xin, t)
+                            .map_err(gen_core::Error::from)
+                    })
+                })
+            };
+
+            x = sampler.sample_span(
+                &ops,
+                self.ms,
+                &mut denoise_fn,
+                x,
+                sigmas,
+                input.seed,
+                step..(step + 1),
+                &mut solver_state,
+            )?;
+            for _ in 0..stochastic_draws_for_step(solver, sigma, next_sigma) {
+                let _draw = state.next_draw_index();
+            }
+
+            x = hooks.post_step(&info, x)?;
+            hooks.observe(&info, &x)?;
+            hooks.materialize(&info, &x)?;
+            state.record_outer_step(step);
+            hooks.emit_progress(&info);
+        }
+
+        step_eval(&[&x]).map_err(gen_core::Error::from)?;
+
+        let boundary = if input.request_boundary_estimate {
+            let sigma_end = sigmas[input.span.end];
+            if sigma_end.abs() <= 1e-6 {
+                gen_core::BoundaryState::CleanEstimate {
+                    latent: x,
+                    source: gen_core::EstimateSource::PreviousEvaluation,
+                }
+            } else if boundary_est_source == gen_core::EstimateSource::PreviousEvaluation {
+                let captured = solver_state.take_captured_primary_estimate(input.span.end - 1)?;
+                gen_core::BoundaryState::CleanEstimate {
+                    latent: captured.latent,
+                    source: gen_core::EstimateSource::PreviousEvaluation,
+                }
+            } else {
+                if input.cancel.is_cancelled() {
+                    return Err(gen_core::Error::Canceled);
+                }
+                state.record_evaluation(crate::driver::DriverEvaluationKind::BoundaryEstimate);
+                let x0 = gc_denoise(&ops, self.ms, &x, sigma_end, |xin, t| {
+                    with_pass_guidance_operator(self.pass.guidance_operator, || {
+                        (self.predict.borrow_mut())(&self.pass, xin, t)
+                            .map_err(gen_core::Error::from)
+                    })
+                })?;
+                step_eval(&[&x0]).map_err(gen_core::Error::from)?;
+                gen_core::BoundaryState::CleanEstimate {
+                    latent: x0,
+                    source: gen_core::EstimateSource::EndpointEvaluation,
+                }
+            }
+        } else {
+            gen_core::BoundaryState::XSigma(x)
+        };
+
+        state.set_history(solver_state);
+        state.finish_slice(input.span.end);
+        Ok(boundary)
+    }
+}
+
+struct SharedMlxChainedHooks<'a, 'r, 'p, 'o, PredictFn, Cb> {
+    ms: &'a dyn gen_core::sampling::ModelSampling,
+    base_seed: u64,
+    sample_index: u32,
+    uses_global_rng: bool,
+    phase_transition_run: Option<&'r gen_core::RenderRun<'p, 'o>>,
+    active_render_phase: &'a mut usize,
+    predict: std::rc::Rc<std::cell::RefCell<PredictFn>>,
+    callbacks: &'a mut Cb,
+    active_driver: Option<Box<dyn crate::driver::FamilyDriver<Array> + 'a>>,
+}
+
+impl<'a, 'r, 'p, 'o, PredictFn, Cb> gen_core::ChainedPassRunnerHooks<Array>
+    for SharedMlxChainedHooks<'a, 'r, 'p, 'o, PredictFn, Cb>
+where
+    PredictFn: FnMut(&gen_core::CompiledChainedPass, &Array, f32) -> Result<Array> + 'a,
+    Cb: MlxChainedPassCallbacks,
+{
+    fn driver_for_pass<'b>(
+        &'b mut self,
+        pass: &gen_core::CompiledChainedPass,
+    ) -> gen_core::Result<&'b dyn crate::driver::FamilyDriver<Array>> {
+        let driver = MlxCuratedPassDriver::new(
+            pass.clone(),
+            self.ms,
+            std::rc::Rc::clone(&self.predict),
+            self.uses_global_rng,
+        );
+        self.active_driver = Some(Box::new(driver));
+        Ok(self.active_driver.as_deref().expect("active_driver set"))
+    }
+
+    fn begin_pass(&mut self, pass: &gen_core::CompiledChainedPass) -> gen_core::Result<()> {
+        self.callbacks
+            .begin_pass(pass)
+            .map_err(gen_core::Error::from)
+    }
+
+    fn end_pass(&mut self, pass: &gen_core::CompiledChainedPass) -> gen_core::Result<()> {
+        self.active_driver = None;
+        self.callbacks.end_pass(pass).map_err(gen_core::Error::from)
+    }
+
+    fn transition_between_passes(
+        &mut self,
+        prev_pass: &gen_core::CompiledChainedPass,
+        next_pass: &gen_core::CompiledChainedPass,
+        state: gen_core::BoundaryState<Array>,
+    ) -> gen_core::Result<gen_core::BoundaryState<Array>> {
+        if let gen_core::ChainedDenoiseTransitionMode::RouteSupplied { route_key } =
+            &next_pass.transition_in
+        {
+            return self
+                .callbacks
+                .route_supplied_transition(prev_pass, next_pass, route_key, state)
+                .map_err(gen_core::Error::from);
+        }
+        let prev_geom = prev_pass.geometry;
+        let (patch_size, vae_spatial_scale) = prev_pass.resolved_packed_geometry();
+        let callbacks = &mut *self.callbacks;
+        gen_core::apply_chained_pass_boundary_transition_with(
+            &MlxLatentOps,
+            self.ms,
+            &next_pass.transition_in,
+            state,
+            next_pass.schedule.entry_sigma(),
+            next_pass.pass_seed,
+            None,
+            |x0, spatial_factor, temporal_factor| {
+                resample_mlx_latent_bilinear_with_geometry(
+                    &x0,
+                    prev_geom,
+                    spatial_factor,
+                    temporal_factor,
+                    patch_size,
+                    vae_spatial_scale,
+                )
+                .map_err(gen_core::Error::from)
+            },
+            |x0, width, height| {
+                callbacks
+                    .pixel_round_trip(prev_pass, next_pass, x0, width, height)
+                    .map_err(gen_core::Error::from)
+            },
+        )
+    }
+
+    fn transition_within_pass(
+        &mut self,
+        pass: &gen_core::CompiledChainedPass,
+        slice_idx: usize,
+        state: gen_core::BoundaryState<Array>,
+        run_state: &mut crate::driver::DriverRunState,
+    ) -> gen_core::Result<gen_core::BoundaryState<Array>> {
+        let Some(departing) = pass.slices.get(slice_idx) else {
+            return Ok(state);
+        };
+        let boundary_step = departing.span.end;
+        let low_res_action = pass
+            .intra_pass_transitions
+            .iter()
+            .find(|t| t.step == boundary_step)
+            .and_then(|t| {
+                t.actions.iter().find_map(|a| match a {
+                    gen_core::PhaseTransitionAction::CleanEstimateSpatialResizeRenoise {
+                        scale_bits,
+                        from_width,
+                        from_height,
+                        to_width,
+                        to_height,
+                    } => Some((
+                        f32::from_bits(*scale_bits),
+                        *from_width,
+                        *from_height,
+                        *to_width,
+                        *to_height,
+                    )),
+                    _ => None,
+                })
+            });
+        let Some((scale, low_width, low_height, full_width, full_height)) = low_res_action else {
+            return Ok(state);
+        };
+        let (x0_low, source) = state.into_clean_estimate()?;
+        let sigma_k = pass.schedule.sigmas()[boundary_step];
+        let legal_quantum = pass.resolved_legal_quantum();
+        let min_dim = pass.resolved_min_dim(low_width, low_height);
+        let low_res_plan = gen_core::ResolvedLowResStartPlan {
+            version: 1,
+            k: boundary_step,
+            scale,
+            executed_steps: pass.executed_steps,
+            low_width,
+            low_height,
+            full_width,
+            full_height,
+            legal_quantum,
+            min_dim,
+            estimate_source: source,
+        };
+        let target_dtype = x0_low.dtype();
+        let x0_f32 = crate::array::contiguous(
+            &x0_low
+                .as_dtype(Dtype::Float32)
+                .map_err(|e| gen_core::Error::from(crate::Error::from(e)))?,
+        )
+        .map_err(gen_core::Error::from)?;
+        step_eval(&[&x0_f32]).map_err(gen_core::Error::from)?;
+        let low_slice = x0_f32.as_slice::<f32>();
+        let (patch_size, default_vae_scale) = pass.resolved_packed_geometry();
+        let transitioned = match x0_low.shape() {
+            &[b_sz, _low_tokens, packed_channels] => {
+                let vae_spatial_scale = default_vae_scale;
+                let patch_area = patch_size * patch_size;
+                if !(packed_channels as usize).is_multiple_of(patch_area) {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "low_res_start packed_channels={packed_channels} is not divisible by patch_size^2={patch_area}"
+                    )));
+                }
+                let channels = (packed_channels as usize) / patch_area;
+                let repacked = gen_core::transition_packed_clean_estimate_f32(
+                    gen_core::BoundaryState::CleanEstimate {
+                        latent: low_slice,
+                        source,
+                    },
+                    b_sz as usize,
+                    channels,
+                    patch_size as u32,
+                    vae_spatial_scale as u32,
+                    &low_res_plan,
+                    sigma_k,
+                    self.ms,
+                    self.base_seed,
+                    self.sample_index,
+                    pass.pass_index,
+                    slice_idx,
+                )?;
+                let full_tokens = (((full_height as usize) / (vae_spatial_scale * patch_size))
+                    * ((full_width as usize) / (vae_spatial_scale * patch_size)))
+                    as i32;
+                Array::from_slice(&repacked, &[b_sz, full_tokens, packed_channels])
+            }
+            &[b_sz, channels, low_h, _low_w] => {
+                let vae_spatial_scale = ((low_height as usize) / (low_h.max(1) as usize)).max(1);
+                let noised = gen_core::transition_clean_estimate_f32(
+                    gen_core::BoundaryState::CleanEstimate {
+                        latent: low_slice,
+                        source,
+                    },
+                    b_sz as usize,
+                    channels as usize,
+                    vae_spatial_scale as u32,
+                    &low_res_plan,
+                    sigma_k,
+                    self.ms,
+                    self.base_seed,
+                    self.sample_index,
+                    pass.pass_index,
+                    slice_idx,
+                )?;
+                let full_h = ((full_height as usize) / vae_spatial_scale) as i32;
+                let full_w = ((full_width as usize) / vae_spatial_scale) as i32;
+                Array::from_slice(&noised, &[b_sz, channels, full_h, full_w])
+            }
+            &[b_sz, channels, 1, low_h, _low_w] => {
+                let vae_spatial_scale = ((low_height as usize) / (low_h.max(1) as usize)).max(1);
+                let noised = gen_core::transition_clean_estimate_f32(
+                    gen_core::BoundaryState::CleanEstimate {
+                        latent: low_slice,
+                        source,
+                    },
+                    b_sz as usize,
+                    channels as usize,
+                    vae_spatial_scale as u32,
+                    &low_res_plan,
+                    sigma_k,
+                    self.ms,
+                    self.base_seed,
+                    self.sample_index,
+                    pass.pass_index,
+                    slice_idx,
+                )?;
+                let full_h = ((full_height as usize) / vae_spatial_scale) as i32;
+                let full_w = ((full_width as usize) / vae_spatial_scale) as i32;
+                Array::from_slice(&noised, &[b_sz, channels, 1, full_h, full_w])
+            }
+            other => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "low_res_start intra-pass transition does not support MLX latent shape {other:?}"
+                )));
+            }
+        };
+        let _draw = run_state.next_draw_index();
+        let out = if target_dtype == Dtype::Float32 {
+            transitioned
+        } else {
+            transitioned
+                .as_dtype(target_dtype)
+                .map_err(|e| gen_core::Error::from(crate::Error::from(e)))?
+        };
+        if let Some(run) = self.phase_transition_run {
+            let current = *self.active_render_phase;
+            if current + 1 < run.plan().denoise_spans().len() {
+                evaluate_and_end_denoise_phase(run, current, &out, |arr| step_eval(&[arr]))
+                    .map_err(gen_core::Error::from)?;
+                let next = current + 1;
+                run.begin_denoise_phase(next)?;
+                *self.active_render_phase = next;
+            }
+        }
+        Ok(gen_core::BoundaryState::XSigma(out))
+    }
+}
+
+fn compile_mlx_chained_plan_from_render_plan(
+    plan: &gen_core::RenderPlan,
+    chained_spec: &gen_core::ChainedDenoisePassesSpec,
+    sampler_name: Option<&str>,
+    ms: &dyn gen_core::sampling::ModelSampling,
+    sigmas: &[f32],
+    seed: u64,
+) -> Result<gen_core::ChainedPassRunnerPlan> {
+    let base_seed = plan.base_seed();
+    let sample_index = seed.wrapping_sub(base_seed) as u32;
+    let sample_count = plan.image_count().max(1);
+    let default_steps = u32::try_from(plan.executed_steps()).unwrap_or(1).max(1);
+    let default_sampler = sampler_name.unwrap_or_else(|| plan.sampler());
+    let (full_w, full_h) = plan.output_size();
+    let mut defaults =
+        gen_core::ChainedDenoisePassDefaults::new(default_steps, default_sampler, "normal")
+            .with_prediction(ms.prediction());
+    defaults.guidance = Some(plan.guidance());
+    if full_w > 0 && full_h > 0 {
+        defaults.geometry = Some((full_w, full_h));
+    }
+
+    let resolved = gen_core::resolve_chained_denoise_plan_with_limits(
+        plan.provider_id(),
+        chained_spec,
+        base_seed,
+        sample_index,
+        sample_count,
+        None,
+        None,
+        None,
+        Some(plan.guidance()),
+        &defaults,
+        &gen_core::WholeJobWorkLimits::v1(),
+        |pass_idx, sched_name, schedule_steps| {
+            if let Some(sched) = gen_core::sampling::Scheduler::from_name(sched_name) {
+                Ok(gen_core::sampling::schedule_sigmas(
+                    sched,
+                    ms,
+                    schedule_steps,
+                ))
+            } else if pass_idx == 0
+                && schedule_steps == sigmas.len().saturating_sub(1)
+                && sigmas.len() >= 2
+            {
+                Ok(sigmas.to_vec())
+            } else {
+                Ok(gen_core::sampling::schedule_sigmas(
+                    gen_core::sampling::Scheduler::Normal,
+                    ms,
+                    schedule_steps,
+                ))
+            }
+        },
+    )
+    .map_err(crate::Error::from)?;
+
+    let mut runner_plan = gen_core::ChainedPassRunnerPlan::compile_from_resolved_with_limits(
+        &resolved,
+        sample_count,
+        &gen_core::WholeJobWorkLimits::v1(),
+    )
+    .map_err(crate::Error::from)?;
+
+    let stride = (plan.pixel_stride() > 0).then_some(plan.pixel_stride());
+    for pass in &mut runner_plan.passes {
+        pass.pixel_stride = stride;
+        if let Some(s) = stride {
+            let patch = if s >= 16 && s.is_multiple_of(2) { 2 } else { 1 };
+            pass.patch_size = Some(patch);
+            pass.vae_spatial_scale = Some((s / patch).max(1));
+        }
+    }
+
+    if let Some(low_res) = plan.low_res_start().copied() {
+        let pass0 = runner_plan.passes.first_mut().ok_or_else(|| {
+            crate::Error::from(gen_core::Error::Unsupported(
+                "chained_denoise_passes plan has no pass 0 for low_res_start".into(),
+            ))
+        })?;
+        if low_res.k == 0 || low_res.k >= pass0.executed_steps {
+            return Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+                "{}: low_res_start k={} must lie strictly within pass 0 executed_steps={}",
+                plan.provider_id(),
+                low_res.k,
+                pass0.executed_steps
+            ))));
+        }
+        let orig_req_est = pass0
+            .slices
+            .last()
+            .is_some_and(|s| s.request_boundary_estimate);
+        pass0.estimate_source = Some(low_res.estimate_source);
+        pass0.pixel_stride = Some(low_res.legal_quantum);
+        pass0.min_dim = Some(low_res.min_dim);
+        pass0
+            .intra_pass_transitions
+            .push(gen_core::ComposedPhaseTransition {
+                step: low_res.k,
+                boundary_sigma: pass0.schedule.sigmas()[low_res.k],
+                actions: vec![
+                    gen_core::PhaseTransitionAction::CleanEstimateSpatialResizeRenoise {
+                        scale_bits: low_res.scale.to_bits(),
+                        from_width: low_res.low_width,
+                        from_height: low_res.low_height,
+                        to_width: low_res.full_width,
+                        to_height: low_res.full_height,
+                    },
+                ],
+            });
+        pass0.slices = vec![
+            crate::driver::SliceSpec {
+                pass: pass0.pass_index,
+                phase: 0,
+                span: 0..low_res.k,
+                transition: crate::driver::SliceTransition::Start,
+                history: crate::driver::DriverHistoryPolicy::Reset,
+                geometry: Some((low_res.low_width, low_res.low_height)),
+                request_boundary_estimate: true,
+            },
+            crate::driver::SliceSpec {
+                pass: pass0.pass_index,
+                phase: 1,
+                span: low_res.k..pass0.executed_steps,
+                transition: crate::driver::SliceTransition::Resample,
+                history: crate::driver::DriverHistoryPolicy::Reset,
+                geometry: Some((low_res.full_width, low_res.full_height)),
+                request_boundary_estimate: orig_req_est,
+            },
+        ];
+    }
+
+    Ok(runner_plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mlx_chained_from_render_run(
+    run: &gen_core::RenderRun<'_, '_>,
+    chained_spec: &gen_core::ChainedDenoisePassesSpec,
+    sampler_name: Option<&str>,
+    ms: &dyn gen_core::sampling::ModelSampling,
+    sigmas: &[f32],
+    latents: Array,
+    seed: u64,
+    cancel: &CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+    mut predict: impl FnMut(&Array, f32) -> Result<Array>,
+) -> Result<Array> {
+    for (idx, entry) in chained_spec.passes.iter().enumerate() {
+        if let gen_core::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } =
+            entry.resolved_transition(idx)
+        {
+            return Err(crate::Error::from(gen_core::Error::Unsupported(format!(
+                "{}: chained_denoise_passes pass {idx} PixelRoundTrip({width}x{height}) requires a shared VAE decode -> resize -> encode callback",
+                run.plan().provider_id()
+            ))));
+        }
+    }
+
+    let runner_plan = compile_mlx_chained_plan_from_render_plan(
+        run.plan(),
+        chained_spec,
+        sampler_name,
+        ms,
+        sigmas,
+        seed,
+    )?;
+
+    run.begin_denoise_phase(0).map_err(crate::Error::from)?;
+    let mut active_phase = 0usize;
+    let mut noop_cb = NoopMlxChainedPassCallbacks;
+    let (out, _report) = run_mlx_chained_denoise_plan_internal(
+        &runner_plan,
+        ms,
+        latents,
+        false,
+        cancel,
+        &[],
+        Some(run),
+        &mut active_phase,
+        on_progress,
+        &mut noop_cb,
+        |_pass, x, t| predict(x, t),
+    )?;
+    evaluate_and_end_denoise_phase(run, active_phase, &out, |arr| step_eval(&[arr]))?;
+    for phase in (active_phase + 1)..run.plan().denoise_spans().len() {
+        run.begin_denoise_phase(phase).map_err(crate::Error::from)?;
+        evaluate_and_end_denoise_phase(run, phase, &out, |arr| step_eval(&[arr]))?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mlx_chained_denoise_plan_internal<'a, 'r, 'p, 'o, PredictFn, Cb>(
+    plan: &gen_core::ChainedPassRunnerPlan,
+    ms: &'a dyn gen_core::sampling::ModelSampling,
+    initial_latent: Array,
+    uses_global_rng: bool,
+    cancel: &CancelFlag,
+    runs: &[&gen_core::RenderRun<'_, '_>],
+    phase_transition_run: Option<&'r gen_core::RenderRun<'p, 'o>>,
+    active_render_phase: &'a mut usize,
+    on_progress: &mut dyn FnMut(Progress),
+    callbacks: &'a mut Cb,
+    predict: PredictFn,
+) -> Result<(Array, gen_core::ChainedDenoiseExecutionReport)>
+where
+    PredictFn: FnMut(&gen_core::CompiledChainedPass, &Array, f32) -> Result<Array> + 'a,
+    Cb: MlxChainedPassCallbacks,
+{
+    let latent_dtype = initial_latent.dtype();
+    let execute = || -> Result<(Array, gen_core::ChainedDenoiseExecutionReport)> {
+        let mut hooks = SharedMlxChainedHooks {
+            ms,
+            base_seed: plan.base_seed,
+            sample_index: plan.sample_index,
+            uses_global_rng,
+            phase_transition_run,
+            active_render_phase,
+            predict: std::rc::Rc::new(std::cell::RefCell::new(predict)),
+            callbacks,
+            active_driver: None,
+        };
+        let mut run_state = crate::driver::DriverRunState::new();
+        let (final_state, report) = gen_core::execute_chained_pass_plan(
+            plan,
+            gen_core::BoundaryState::XSigma(initial_latent),
+            &mut hooks,
+            cancel,
+            runs,
+            &mut run_state,
+            on_progress,
+        )
+        .map_err(crate::Error::from)?;
+        let latent = match final_state {
+            gen_core::BoundaryState::XSigma(t)
+            | gen_core::BoundaryState::CleanEstimate { latent: t, .. }
+            | gen_core::BoundaryState::RouteSpecific { state: t, .. } => t,
+        };
+        crate::image_execution::policy(
+            "chained_denoise_passes",
+            serde_json::json!({
+                "version": plan.version,
+                "passes": plan.passes.len(),
+                "total_executed_outer_steps": plan.total_executed_outer_steps,
+            }),
+        );
+        crate::image_execution::with_output_index(plan.sample_index as usize, || {
+            for pass in &plan.passes {
+                let solver =
+                    canonical_solver(Some(&pass.sampler), gen_core::sampling::Solver::Euler);
+                crate::image_execution::sampled_native(
+                    solver.name(),
+                    &format!("{:?}", ms.prediction()),
+                    latent_dtype,
+                    pass.schedule.sigmas(),
+                    pass.pass_seed,
+                );
+            }
+        });
+        crate::image_execution::chained_denoise(report.clone());
+        Ok((latent, report))
+    };
+    if uses_global_rng {
+        crate::driver::with_global_rng_trajectory(execute)
+    } else {
+        execute()
+    }
+}
+
+/// Execute a compiled [`gen_core::ChainedPassRunnerPlan`] on MLX through
+/// [`gen_core::execute_chained_pass_plan`] (`SW-7047`, `FEAT-2`, `PIPE-2..4`, `DEC-19`).
+///
+/// Automatically serializes global-RNG routes via [`crate::driver::with_global_rng_trajectory`]
+/// when `uses_global_rng` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mlx_chained_denoise_plan<PredictFn, Cb>(
+    plan: &gen_core::ChainedPassRunnerPlan,
+    ms: &dyn gen_core::sampling::ModelSampling,
+    initial_latent: Array,
+    uses_global_rng: bool,
+    cancel: &CancelFlag,
+    runs: &[&gen_core::RenderRun<'_, '_>],
+    on_progress: &mut dyn FnMut(Progress),
+    callbacks: &mut Cb,
+    predict: PredictFn,
+) -> Result<(Array, gen_core::ChainedDenoiseExecutionReport)>
+where
+    PredictFn: FnMut(&gen_core::CompiledChainedPass, &Array, f32) -> Result<Array>,
+    Cb: MlxChainedPassCallbacks,
+{
+    let mut active_phase = 0usize;
+    run_mlx_chained_denoise_plan_internal(
+        plan,
+        ms,
+        initial_latent,
+        uses_global_rng,
+        cancel,
+        runs,
+        None,
+        &mut active_phase,
+        on_progress,
+        callbacks,
+        predict,
+    )
+}
+
+/// Unified MLX planned denoise dispatch (`SW-7047`, `HOOK-5`):
+/// - When `chained_plan` is `None`, runs the exact unchanged existing
+///   [`run_curated_sampler_with_phase_transition_spans`] single-pass path with zero per-step
+///   overhead and returns `(latent, None)`.
+/// - When `chained_plan` is `Some(plan)`, delegates to [`run_mlx_chained_denoise_plan`] and
+///   returns `(latent, Some(report))`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mlx_planned_denoise<SinglePredictFn, ChainedPredictFn, Cb>(
+    chained_plan: Option<&gen_core::ChainedPassRunnerPlan>,
+    run: SamplerRun<'_>,
+    ms: &dyn gen_core::sampling::ModelSampling,
+    latents: Array,
+    spans: &[std::ops::Range<usize>],
+    phase_scope: Option<&gen_core::RenderRun<'_, '_>>,
+    on_latent: impl FnMut(&Array, f32),
+    single_predict: SinglePredictFn,
+    on_phase_boundary: Option<&mut MlxPhaseTransitionFn<'_>>,
+    uses_global_rng: bool,
+    chained_runs: &[&gen_core::RenderRun<'_, '_>],
+    callbacks: &mut Cb,
+    chained_predict: ChainedPredictFn,
+) -> Result<(Array, Option<gen_core::ChainedDenoiseExecutionReport>)>
+where
+    SinglePredictFn: FnMut(&Array, f32) -> Result<Array>,
+    ChainedPredictFn: FnMut(&gen_core::CompiledChainedPass, &Array, f32) -> Result<Array>,
+    Cb: MlxChainedPassCallbacks,
+{
+    match chained_plan {
+        None => {
+            let out = run_curated_sampler_with_phase_transition_spans(
+                run,
+                ms,
+                latents,
+                spans,
+                phase_scope,
+                on_latent,
+                single_predict,
+                on_phase_boundary,
+            )?;
+            Ok((out, None))
+        }
+        Some(plan) => {
+            let (out, report) = run_mlx_chained_denoise_plan(
+                plan,
+                ms,
+                latents,
+                uses_global_rng,
+                run.cancel,
+                chained_runs,
+                run.on_progress,
+                callbacks,
+                chained_predict,
+            )?;
+            Ok((out, Some(report)))
+        }
     }
 }
 
@@ -2847,5 +3989,1069 @@ mod guidance_ops_tests {
             max_abs_diff(&dot, &zeros) < 1e-3,
             "eta=0 not orthogonal to cond on MLX"
         );
+    }
+
+    #[test]
+    fn sw7047_mlx_chained_runner_executes_low_res_hires_cancel_cleanup_and_guidance_operator() {
+        use gen_core::{
+            ChainedDenoisePassEntry, ChainedDenoisePassesFeature, ChainedDenoisePassesSpec,
+            ChainedDenoiseTransitionMode, ChainedPassRunnerPlan, ComposedPassPlan,
+            ComposedRenderPlan, FeatureInvocation, FeatureParameters, FeatureRegistry,
+            FeatureRouteStructure, HiresFixFeature, LowResStartFeature, Modality,
+            Pass0ConditioningRequirement, WholeJobWorkLimits,
+        };
+
+        let route = FeatureRouteStructure {
+            route_id: "mlx_sw7047_fixture".into(),
+            family: "flux".into(),
+            backend: "mlx".into(),
+            modality: Modality::Image,
+            is_diffusion_route: true,
+            has_render_plan: true,
+            has_packed_image_trajectory: true,
+            supports_spatial_unpack_repack: true,
+            supports_clean_estimate_renoise_transition: true,
+            pass0_conditioning: Pass0ConditioningRequirement::NoiseStartSupported,
+            conditioning_modules: Vec::new(),
+            supports_multiphase_denoise: false,
+            supports_produced_reference_multipass: true,
+            supports_expert_switching: false,
+            supports_pag: true,
+            default_executed_steps: Some(4),
+            pixel_stride: Some(16),
+            token_width: Some(64),
+            min_size: Some(32),
+            tiling_law: Some(gen_core::latent_codec::KL2D_FLUX2_TILING_LAW),
+            supports_bounded_attention: true,
+            streamable_block_count: Some(8),
+        };
+        let base = ComposedRenderPlan {
+            route_id: route.route_id.clone(),
+            backend: route.backend.clone(),
+            sample_count: 1,
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: Vec::new(),
+            passes: vec![ComposedPassPlan::single_phase(
+                0,
+                64,
+                64,
+                16,
+                64,
+                "euler",
+                3.5,
+                vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                None,
+            )
+            .unwrap()],
+        };
+        let composed = FeatureRegistry::standard()
+            .compose_with_limits(
+                &route,
+                base,
+                &[
+                    FeatureInvocation {
+                        feature_id: ChainedDenoisePassesFeature::ID.into(),
+                        parameters: FeatureParameters::ChainedDenoisePasses {
+                            spec: ChainedDenoisePassesSpec::new(vec![
+                                ChainedDenoisePassEntry {
+                                    steps: Some(4),
+                                    denoise: Some(1.0),
+                                    guidance: Some(3.0),
+                                    guidance_operator: Some(
+                                        gen_core::guidance::GuidanceOperator::PlainCfg,
+                                    ),
+                                    ..Default::default()
+                                },
+                                ChainedDenoisePassEntry {
+                                    steps: Some(2),
+                                    denoise: Some(0.5),
+                                    guidance: Some(5.0),
+                                    guidance_operator: Some(
+                                        gen_core::guidance::GuidanceOperator::CfgRescale,
+                                    ),
+                                    transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                                    ..Default::default()
+                                },
+                            ]),
+                            pass_schedules: Vec::new(),
+                        },
+                    },
+                    FeatureInvocation {
+                        feature_id: LowResStartFeature::ID.into(),
+                        parameters: FeatureParameters::LowResStart {
+                            k: 2,
+                            scale: Some(0.5),
+                        },
+                    },
+                    FeatureInvocation {
+                        feature_id: HiresFixFeature::ID.into(),
+                        parameters: FeatureParameters::HiresFix {
+                            width: 128,
+                            height: 128,
+                            steps: 2,
+                            strength: Some(0.5),
+                            sigmas: vec![0.5, 0.25, 0.0],
+                        },
+                    },
+                ],
+                &WholeJobWorkLimits::v1(),
+            )
+            .unwrap();
+
+        let runner_plan = ChainedPassRunnerPlan::compile_from_composed(&composed, 888, 0).unwrap();
+        assert_eq!(runner_plan.passes.len(), 3);
+        assert_eq!(runner_plan.passes[0].slices.len(), 2);
+        assert_eq!(runner_plan.passes[1].slices.len(), 1);
+        assert_eq!(runner_plan.passes[2].slices.len(), 1);
+        assert_eq!(runner_plan.total_executed_outer_steps, 8);
+
+        struct MockMlxCallbacks {
+            log: Vec<String>,
+            pixel_round_trip_dims: Vec<(u32, u32)>,
+        }
+        impl MlxChainedPassCallbacks for MockMlxCallbacks {
+            fn begin_pass(&mut self, pass: &gen_core::CompiledChainedPass) -> Result<()> {
+                self.log
+                    .push(format!("begin:{}:{}", pass.pass_index, pass.pass_role));
+                Ok(())
+            }
+            fn end_pass(&mut self, pass: &gen_core::CompiledChainedPass) -> Result<()> {
+                self.log
+                    .push(format!("end:{}:{}", pass.pass_index, pass.pass_role));
+                Ok(())
+            }
+            fn pixel_round_trip(
+                &mut self,
+                _prev_pass: &gen_core::CompiledChainedPass,
+                _next_pass: &gen_core::CompiledChainedPass,
+                x0: Array,
+                width: u32,
+                height: u32,
+            ) -> Result<Array> {
+                self.pixel_round_trip_dims.push((width, height));
+                let target_h = (height / 8) as usize;
+                let target_w = (width / 8) as usize;
+                let x0_f32 = crate::array::contiguous(&x0.as_dtype(Dtype::Float32)?)?;
+                step_eval(&[&x0_f32])?;
+                let sh = x0_f32.shape();
+                let (b, c, src_h, src_w) = (
+                    sh[0] as usize,
+                    sh[1] as usize,
+                    sh[2] as usize,
+                    sh[3] as usize,
+                );
+                let resized = gen_core::resize_bilinear_half_pixel_clamp_f32(
+                    x0_f32.as_slice::<f32>(),
+                    b,
+                    c,
+                    src_h,
+                    src_w,
+                    target_h,
+                    target_w,
+                )
+                .map_err(crate::Error::from)?;
+                Ok(Array::from_slice(
+                    &resized,
+                    &[sh[0], sh[1], target_h as i32, target_w as i32],
+                ))
+            }
+        }
+
+        let init_low = Array::ones::<f32>(&[1, 4, 4, 4]).unwrap();
+        let ms = gen_core::sampling::FlowModelSampling::new(TimestepConvention::Sigma);
+        let cancel = CancelFlag::new();
+        let mut callbacks = MockMlxCallbacks {
+            log: Vec::new(),
+            pixel_round_trip_dims: Vec::new(),
+        };
+        let mut seen_shapes = Vec::new();
+        let mut progress_steps = Vec::new();
+
+        let (final_latent, report) = run_mlx_chained_denoise_plan(
+            &runner_plan,
+            &ms,
+            init_low,
+            false,
+            &cancel,
+            &[],
+            &mut |p| {
+                if let Progress::Step { current, total } = p {
+                    progress_steps.push((current, total));
+                }
+            },
+            &mut callbacks,
+            |pass, x, _t| {
+                let shape: Vec<usize> = x.shape().iter().map(|&d| d as usize).collect();
+                seen_shapes.push((pass.pass_index, shape.clone(), pass.guidance_operator));
+                let cond = add(&multiply(x, scalar(0.5))?, scalar(0.2))?;
+                let uncond = add(&multiply(x, scalar(0.1))?, scalar(-0.1))?;
+                combine_pass_guidance(
+                    pass.guidance_operator,
+                    gen_core::guidance::GuidanceOperator::PlainCfg,
+                    &cond,
+                    Some(&uncond),
+                    gen_core::guidance::GuidanceCombineParams::new(
+                        pass.guidance.unwrap_or(1.0),
+                        &shape,
+                    ),
+                )
+            },
+        )
+        .unwrap();
+
+        assert_eq!(final_latent.shape(), &[1, 4, 16, 16]);
+        assert_eq!(callbacks.pixel_round_trip_dims, vec![(128, 128)]);
+        assert_eq!(
+            callbacks.log,
+            vec![
+                "begin:0:user_pass_0",
+                "end:0:user_pass_0",
+                "begin:1:user_pass_1",
+                "end:1:user_pass_1",
+                "begin:2:hires_fix",
+                "end:2:hires_fix",
+            ]
+        );
+        assert_eq!(
+            progress_steps,
+            vec![
+                (1, 8),
+                (2, 8),
+                (3, 8),
+                (4, 8),
+                (5, 8),
+                (6, 8),
+                (7, 8),
+                (8, 8)
+            ]
+        );
+        // Pass 0 slice 0 ran low-res [1,4,4,4]; pass 1 stayed target-res [1,4,8,8]; pass 2 hires_fix [1,4,16,16].
+        assert_eq!(seen_shapes[0].1, vec![1, 4, 4, 4]);
+        assert!(seen_shapes
+            .iter()
+            .filter(|(p, _, _)| *p == 1)
+            .all(|(_, dims, _)| dims == &vec![1, 4, 8, 8]));
+        assert!(seen_shapes
+            .iter()
+            .filter(|(p, _, _)| *p == 2)
+            .all(|(_, dims, _)| dims == &vec![1, 4, 16, 16]));
+        assert_eq!(report.total_executed_outer_steps, 8);
+        assert_eq!(report.passes.len(), 3);
+        assert_eq!(report.passes[0].pass_seed, 888);
+        assert_ne!(report.passes[1].pass_seed, 888);
+
+        // Absent feature (None) executes exact single-pass path with report == None.
+        let sigmas = [1.0f32, 0.5, 0.0];
+        let span = 0..2;
+        let single_init = Array::ones::<f32>(&[1, 4, 8, 8]).unwrap();
+        let mut noop_cb = NoopMlxChainedPassCallbacks;
+        let mut progress_noop = |_: Progress| {};
+        let (single_out, single_report) = run_mlx_planned_denoise(
+            None,
+            SamplerRun {
+                sampler_name: Some("euler"),
+                sigmas: &sigmas,
+                seed: 888,
+                cancel: &cancel,
+                on_progress: &mut progress_noop,
+            },
+            &ms,
+            single_init.clone(),
+            std::slice::from_ref(&span),
+            None,
+            |_, _| {},
+            |x, _t| Ok(multiply(x, scalar(0.5))?),
+            None,
+            false,
+            &[],
+            &mut noop_cb,
+            |_, _, _| unreachable!("absent feature must not invoke chained predict"),
+        )
+        .unwrap();
+        assert!(single_report.is_none());
+        let mut direct_progress = |_: Progress| {};
+        let direct_out = run_curated_sampler(
+            SamplerRun {
+                sampler_name: Some("euler"),
+                sigmas: &sigmas,
+                seed: 888,
+                cancel: &cancel,
+                on_progress: &mut direct_progress,
+            },
+            &ms,
+            single_init,
+            |x, _t| Ok(multiply(x, scalar(0.5))?),
+        )
+        .unwrap();
+        assert_eq!(max_abs_diff(&single_out, &direct_out), 0.0);
+
+        // Mid-pass cancellation guarantees end_pass cleanup.
+        let cancel_mid = CancelFlag::new();
+        let cancel_mid_handle = cancel_mid.clone();
+        let mut cancel_cb = MockMlxCallbacks {
+            log: Vec::new(),
+            pixel_round_trip_dims: Vec::new(),
+        };
+        let err = run_mlx_chained_denoise_plan(
+            &runner_plan,
+            &ms,
+            Array::ones::<f32>(&[1, 4, 4, 4]).unwrap(),
+            false,
+            &cancel_mid,
+            &[],
+            &mut |p| {
+                if matches!(p, Progress::Step { current: 5, .. }) {
+                    cancel_mid_handle.cancel();
+                }
+            },
+            &mut cancel_cb,
+            |_pass, x, _t| Ok(multiply(x, scalar(0.1))?),
+        )
+        .unwrap_err();
+        assert!(matches!(err, crate::Error::Canceled));
+        assert_eq!(
+            cancel_cb.log,
+            vec![
+                "begin:0:user_pass_0",
+                "end:0:user_pass_0",
+                "begin:1:user_pass_1",
+                "end:1:user_pass_1",
+            ]
+        );
+    }
+
+    #[test]
+    fn sw7047_mlx_shipping_entry_points_capture_identity_low_res_and_refuse_pixel_round_trip() {
+        use gen_core::generator::ExecutionIdentity;
+        use gen_core::{
+            Capabilities, ChainedDenoisePassEntry, ChainedDenoisePassesSpec,
+            ChainedDenoiseTransitionMode, EstimateSource, FeatureParams, GenerationOutput,
+            GenerationReport, GenerationRequest, Image, LowResStartSpec, Modality, ModelDescriptor,
+            RenderPlan, RenderRun,
+        };
+
+        let descriptor = ModelDescriptor {
+            id: "mlx_shipping_chained_probe",
+            family: "probe",
+            backend: "mlx",
+            modality: Modality::Image,
+            encoder_contract: None,
+            denoiser_output_latent_space: Some(&gen_core::latent::SD3_LATENT_SPACE),
+            control_kinds: None,
+            required_components: &[],
+            capabilities: Capabilities {
+                max_count: 1,
+                supports_low_res_start: true,
+                ..Default::default()
+            },
+        };
+
+        // 1. Real RenderPlan with chained_denoise_passes: Some(...) through shipping
+        //    run_flow_sampler_with_phase_transition_spans inside complete_image_report_attempt!
+        let chain_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(3, 1.0),
+            ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(0.5),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                estimate_source: Some(EstimateSource::PreviousEvaluation),
+                ..Default::default()
+            },
+        ]);
+        let chained_req = GenerationRequest {
+            width: 64,
+            height: 64,
+            count: 1,
+            steps: Some(3),
+            seed: Some(911),
+            features: FeatureParams {
+                chained_denoise_passes: Some(chain_spec.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let chained_plan = RenderPlan::base_image(
+            &descriptor,
+            &chained_req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.66, 0.33, 0.0],
+                executed_steps: 3,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+
+        let mut progress_steps = Vec::new();
+        let mut predict_calls = 0usize;
+        let completed = crate::image_execution::complete_image_report_attempt(
+            &descriptor,
+            &chained_req.cancel,
+            || {
+                let run = RenderRun::with_phase_observer(&chained_plan, &chained_req.cancel, None);
+                run.encode(|| Ok::<_, gen_core::Error>(()))?;
+                let mut prog = |p: Progress| {
+                    if let Progress::Step { current, total } = p {
+                        progress_steps.push((current, total));
+                    }
+                };
+                let images = run.images_with_denoise_phases(
+                    &mut prog,
+                    |_seed| {
+                        Array::ones::<f32>(&[1, 4, 8, 8])
+                            .map_err(|e| gen_core::Error::from(crate::Error::from(e)))
+                    },
+                    |seed, latent, progress| {
+                        run_flow_sampler_with_phase_transition_spans(
+                            SamplerRun {
+                                sampler_name: Some("euler"),
+                                sigmas: chained_plan.denoise_sigmas(),
+                                seed,
+                                cancel: &chained_req.cancel,
+                                on_progress: progress,
+                            },
+                            TimestepConvention::Sigma,
+                            latent,
+                            &chained_plan.denoise_spans(),
+                            Some(&run),
+                            |_, _| {},
+                            |x, _t| {
+                                predict_calls += 1;
+                                Ok(multiply(x, scalar(0.2))?)
+                            },
+                            None,
+                        )
+                        .map_err(gen_core::Error::from)
+                    },
+                    |_, _, _| {
+                        Ok(Image {
+                            width: 64,
+                            height: 64,
+                            pixels: vec![0; 64 * 64 * 3],
+                        })
+                    },
+                )?;
+                Ok(GenerationReport::from_output(GenerationOutput::Images(
+                    images,
+                )))
+            },
+        )
+        .unwrap();
+
+        // Both ExecutionIdentity::Resolved AND GenerationReport.chained_denoise are populated!
+        assert!(
+            matches!(completed.execution, ExecutionIdentity::Resolved { .. }),
+            "expected resolved execution identity, got {:?}",
+            completed.execution
+        );
+        let chained_report = completed
+            .generation
+            .chained_denoise
+            .as_ref()
+            .expect("GenerationReport.chained_denoise must be populated");
+        assert_eq!(chained_report.passes.len(), 2);
+        assert_eq!(chained_report.total_executed_outer_steps, 5);
+        assert_eq!(predict_calls, 5);
+        assert_eq!(progress_steps, vec![(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+        assert_eq!(chained_report.passes[0].stochastic_draw_index_after_pass, 0);
+        assert_eq!(chained_report.passes[1].stochastic_draw_index_after_pass, 0);
+
+        // 2. Absent feature (chained_denoise_passes: None) preserves exact single-pass identity!
+        let single_req = GenerationRequest {
+            width: 64,
+            height: 64,
+            count: 1,
+            steps: Some(3),
+            seed: Some(911),
+            ..Default::default()
+        };
+        let single_plan = RenderPlan::base_image(
+            &descriptor,
+            &single_req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.66, 0.33, 0.0],
+                executed_steps: 3,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let mut single_calls = 0usize;
+        let single_completed = crate::image_execution::complete_image_report_attempt(
+            &descriptor,
+            &single_req.cancel,
+            || {
+                crate::image_execution::policy("probe.decode", serde_json::json!("untiled"));
+                let run = RenderRun::with_phase_observer(&single_plan, &single_req.cancel, None);
+                run.encode(|| Ok::<_, gen_core::Error>(()))?;
+                let mut prog = |_: Progress| {};
+                let images = run.images_with_denoise_phases(
+                    &mut prog,
+                    |_seed| {
+                        Array::ones::<f32>(&[1, 4, 8, 8])
+                            .map_err(|e| gen_core::Error::from(crate::Error::from(e)))
+                    },
+                    |seed, latent, progress| {
+                        run_flow_sampler_with_phase_transition_spans(
+                            SamplerRun {
+                                sampler_name: Some("euler"),
+                                sigmas: single_plan.denoise_sigmas(),
+                                seed,
+                                cancel: &single_req.cancel,
+                                on_progress: progress,
+                            },
+                            TimestepConvention::Sigma,
+                            latent,
+                            &single_plan.denoise_spans(),
+                            Some(&run),
+                            |_, _| {},
+                            |x, _t| {
+                                single_calls += 1;
+                                Ok(multiply(x, scalar(0.2))?)
+                            },
+                            None,
+                        )
+                        .map_err(gen_core::Error::from)
+                    },
+                    |_, _, _| {
+                        Ok(Image {
+                            width: 64,
+                            height: 64,
+                            pixels: vec![0; 64 * 64 * 3],
+                        })
+                    },
+                )?;
+                Ok(GenerationReport::from_output(GenerationOutput::Images(
+                    images,
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(single_calls, 3);
+        assert!(single_completed.generation.chained_denoise.is_none());
+        assert!(matches!(
+            single_completed.execution,
+            ExecutionIdentity::Resolved { .. }
+        ));
+
+        // 3. low_res_start + chained_denoise_passes via shipping run_flow_sampler_with_phase_transition_spans!
+        let lrs_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            steps: Some(4),
+            seed: Some(912),
+            features: FeatureParams {
+                low_res_start: Some(
+                    LowResStartSpec::new(2, Some(0.5))
+                        .with_estimate_source(EstimateSource::PreviousEvaluation),
+                ),
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(4, 1.0),
+                    ChainedDenoisePassEntry::new(2, 0.5),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lrs_plan = RenderPlan::base_image(
+            &descriptor,
+            &lrs_req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let mut lrs_shapes: Vec<Vec<i32>> = Vec::new();
+        let run = RenderRun::with_phase_observer(&lrs_plan, &lrs_req.cancel, None);
+        run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+        let mut noop_prog = |_: Progress| {};
+        let _ = run
+            .images_with_denoise_phases(
+                &mut noop_prog,
+                |_seed| {
+                    Array::ones::<f32>(&[1, 16, 32, 32])
+                        .map_err(|e| gen_core::Error::from(crate::Error::from(e)))
+                },
+                |seed, latent, progress| {
+                    run_flow_sampler_with_phase_transition_spans(
+                        SamplerRun {
+                            sampler_name: Some("euler"),
+                            sigmas: lrs_plan.denoise_sigmas(),
+                            seed,
+                            cancel: &lrs_req.cancel,
+                            on_progress: progress,
+                        },
+                        TimestepConvention::Sigma,
+                        latent,
+                        &lrs_plan.denoise_spans(),
+                        Some(&run),
+                        |_, _| {},
+                        |x, _t| {
+                            lrs_shapes.push(x.shape().to_vec());
+                            Ok(multiply(x, scalar(0.1))?)
+                        },
+                        None,
+                    )
+                    .map_err(gen_core::Error::from)
+                },
+                |_, _, _| {
+                    Ok(Image {
+                        width: 512,
+                        height: 512,
+                        pixels: vec![0; 512 * 512 * 3],
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(lrs_shapes.len(), 6);
+        assert_eq!(lrs_shapes[0], vec![1, 16, 32, 32]);
+        assert_eq!(lrs_shapes[1], vec![1, 16, 32, 32]);
+        assert_eq!(lrs_shapes[2], vec![1, 16, 64, 64]);
+        assert_eq!(lrs_shapes[3], vec![1, 16, 64, 64]);
+        assert_eq!(lrs_shapes[4], vec![1, 16, 64, 64]);
+        assert_eq!(lrs_shapes[5], vec![1, 16, 64, 64]);
+
+        // 4. PixelRoundTrip at latent-sampler level refuses cleanly with Error::Unsupported.
+        let prt_req = GenerationRequest {
+            width: 64,
+            height: 64,
+            count: 1,
+            steps: Some(2),
+            seed: Some(913),
+            features: FeatureParams {
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(2, 1.0),
+                    ChainedDenoisePassEntry {
+                        steps: Some(2),
+                        denoise: Some(0.5),
+                        transition: Some(ChainedDenoiseTransitionMode::PixelRoundTrip {
+                            width: 128,
+                            height: 128,
+                        }),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prt_plan = RenderPlan::base_image(
+            &descriptor,
+            &prt_req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.5, 0.0],
+                executed_steps: 2,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let prt_run = RenderRun::with_phase_observer(&prt_plan, &prt_req.cancel, None);
+        prt_run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+        let mut prt_prog = |_: Progress| {};
+        let prt_err = prt_run
+            .images_with_denoise_phases(
+                &mut prt_prog,
+                |_seed| {
+                    Array::ones::<f32>(&[1, 4, 4, 4])
+                        .map_err(|e| gen_core::Error::from(crate::Error::from(e)))
+                },
+                |seed, latent, progress| {
+                    run_curated_sampler_with_phase_transition_spans(
+                        SamplerRun {
+                            sampler_name: Some("euler"),
+                            sigmas: prt_plan.denoise_sigmas(),
+                            seed,
+                            cancel: &prt_req.cancel,
+                            on_progress: progress,
+                        },
+                        &gen_core::sampling::FlowModelSampling::new(TimestepConvention::Sigma),
+                        latent,
+                        &prt_plan.denoise_spans(),
+                        Some(&prt_run),
+                        |_, _| {},
+                        |_, _| unreachable!("PixelRoundTrip must refuse before running pass 0"),
+                        None,
+                    )
+                    .map_err(gen_core::Error::from)
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap_err();
+        assert!(matches!(prt_err, gen_core::Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn sw7047_mlx_dpmpp2m_continue_carry_vs_reset_boundary_estimates_guidance_and_draws() {
+        use gen_core::guidance::{GuidanceCombineParams, GuidanceOperator};
+        use gen_core::sampling::SolverRunState;
+        use gen_core::{
+            resolve_chained_denoise_plan, ChainedDenoiseHistoryPolicy, ChainedDenoisePassDefaults,
+            ChainedDenoisePassEntry, ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode,
+            ChainedPassRunnerPlan, EstimateSource,
+        };
+
+        let ms = gen_core::sampling::FlowModelSampling::new(TimestepConvention::Sigma);
+        let cancel = CancelFlag::new();
+        let init = Array::from_slice(&[0.6f32, -0.4, 1.1, -0.8], &[1, 4]);
+
+        let velocity_fn =
+            |_pass: &gen_core::CompiledChainedPass, x: &Array, s: f32| -> Result<Array> {
+                let sq = multiply(x, x)?;
+                let lin = add(multiply(x, scalar(0.35 + 0.4 * s))?, scalar(0.15))?;
+                Ok(add(lin, multiply(sq, scalar(0.25))?)?)
+            };
+
+        // 1. Finding 3: dpmpp_2m Continue + Carry preserves multistep history vs Continue + Reset!
+        let make_continue_plan = |history: ChainedDenoiseHistoryPolicy| {
+            let spec = ChainedDenoisePassesSpec::new(vec![
+                ChainedDenoisePassEntry {
+                    steps: Some(2),
+                    sampler: Some("dpmpp_2m".into()),
+                    denoise: Some(1.0),
+                    ..Default::default()
+                },
+                ChainedDenoisePassEntry {
+                    steps: Some(2),
+                    sampler: Some("dpmpp_2m".into()),
+                    denoise: Some(1.0),
+                    transition: Some(ChainedDenoiseTransitionMode::Continue),
+                    history: Some(history),
+                    ..Default::default()
+                },
+            ]);
+            let resolved = resolve_chained_denoise_plan(
+                "mlx_dpmpp2m_carry",
+                &spec,
+                55,
+                0,
+                None,
+                None,
+                None,
+                None,
+                &ChainedDenoisePassDefaults::new(2, "dpmpp_2m", "normal"),
+                |pass_idx, _, _| {
+                    if pass_idx == 0 {
+                        Ok(vec![1.0, 0.75, 0.5])
+                    } else {
+                        Ok(vec![0.5, 0.25, 0.0])
+                    }
+                },
+            )
+            .unwrap();
+            ChainedPassRunnerPlan::compile_from_resolved(&resolved).unwrap()
+        };
+
+        let carry_plan = make_continue_plan(ChainedDenoiseHistoryPolicy::Carry);
+        let reset_plan = make_continue_plan(ChainedDenoiseHistoryPolicy::Reset);
+
+        let mut noop = NoopMlxChainedPassCallbacks;
+        let (carry_out, carry_rep) = run_mlx_chained_denoise_plan(
+            &carry_plan,
+            &ms,
+            init.clone(),
+            false,
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            velocity_fn,
+        )
+        .unwrap();
+        let (reset_out, reset_rep) = run_mlx_chained_denoise_plan(
+            &reset_plan,
+            &ms,
+            init.clone(),
+            false,
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            velocity_fn,
+        )
+        .unwrap();
+        let mut ref_prog = |_: Progress| {};
+        let ref_out = run_curated_sampler(
+            SamplerRun {
+                sampler_name: Some("dpmpp_2m"),
+                sigmas: &[1.0, 0.75, 0.5, 0.25, 0.0],
+                seed: 55,
+                cancel: &cancel,
+                on_progress: &mut ref_prog,
+            },
+            &ms,
+            init.clone(),
+            |x, s| {
+                let sq = multiply(x, x)?;
+                let lin = add(multiply(x, scalar(0.35 + 0.4 * s))?, scalar(0.15))?;
+                Ok(add(lin, multiply(sq, scalar(0.25))?)?)
+            },
+        )
+        .unwrap();
+
+        let diff_carry_vs_reset = max_abs_diff(&carry_out, &reset_out);
+        let diff_carry_vs_ref = max_abs_diff(&carry_out, &ref_out);
+        assert!(
+            diff_carry_vs_reset > 1e-4,
+            "Continue + Carry must differ from Continue + Reset on multistep dpmpp_2m (got diff={diff_carry_vs_reset})"
+        );
+        assert!(
+            diff_carry_vs_ref < 1e-5,
+            "Continue + Carry must match single-pass dpmpp_2m trajectory (got diff={diff_carry_vs_ref})"
+        );
+        assert_eq!(carry_rep.passes[1].history_resets_after_pass, 0);
+        assert_eq!(reset_rep.passes[1].history_resets_after_pass, 1);
+
+        // Verify direct driver preserves history_steps > 0 and refuses mismatched solver fail-closed.
+        let mut run_state = crate::driver::DriverRunState::new();
+        let pred_rc = std::rc::Rc::new(std::cell::RefCell::new(velocity_fn));
+        let drv0 =
+            MlxCuratedPassDriver::new(carry_plan.passes[0].clone(), &ms, pred_rc.clone(), false);
+        let mut prog_sink = |_: Progress| {};
+        let mut hooks = crate::driver::StepHooks::new(&mut prog_sink);
+        let mid = crate::driver::FamilyDriver::run_slice(
+            &drv0,
+            crate::driver::SliceInput {
+                pass: 0,
+                phase: 0,
+                span: 0..2,
+                total_steps: 2,
+                state: gen_core::BoundaryState::XSigma(init.clone()),
+                transition: crate::driver::SliceTransition::Start,
+                history: crate::driver::DriverHistoryPolicy::Reset,
+                geometry: None,
+                seed: 55,
+                cancel: &cancel,
+                request_boundary_estimate: false,
+            },
+            &mut run_state,
+            &mut hooks,
+        )
+        .unwrap();
+        let after_p0_history = run_state
+            .history_ref::<SolverRunState<MlxLatentOps>>()
+            .unwrap()
+            .history_steps();
+        assert_eq!(after_p0_history, 2);
+
+        let mut mismatch_pass = carry_plan.passes[1].clone();
+        mismatch_pass.sampler = "euler".into();
+        let drv_mismatch = MlxCuratedPassDriver::new(mismatch_pass, &ms, pred_rc.clone(), false);
+        run_state.last_span_end = None;
+        let mismatch_err = crate::driver::FamilyDriver::run_slice(
+            &drv_mismatch,
+            crate::driver::SliceInput {
+                pass: 1,
+                phase: 0,
+                span: 0..2,
+                total_steps: 2,
+                state: mid,
+                transition: crate::driver::SliceTransition::Continue,
+                history: crate::driver::DriverHistoryPolicy::Carry,
+                geometry: None,
+                seed: 56,
+                cancel: &cancel,
+                request_boundary_estimate: false,
+            },
+            &mut run_state,
+            &mut hooks,
+        );
+        assert!(matches!(mismatch_err, Err(gen_core::Error::Unsupported(_))));
+
+        // 2. Finding 4: 3-pass non-terminal [Start, Renoise(PreviousEvaluation), Renoise(EndpointEvaluation)]
+        let three_pass_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(2, 1.0),
+            ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(1.0),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                estimate_source: Some(EstimateSource::PreviousEvaluation),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(1.0),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                estimate_source: Some(EstimateSource::EndpointEvaluation),
+                ..Default::default()
+            },
+        ]);
+        let three_resolved = resolve_chained_denoise_plan(
+            "mlx_three_pass_boundary_est",
+            &three_pass_spec,
+            77,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &ChainedDenoisePassDefaults::new(2, "euler", "normal"),
+            |pass_idx, _, _| match pass_idx {
+                0 => Ok(vec![1.0, 0.75, 0.5]),
+                1 => Ok(vec![0.6, 0.4, 0.2]),
+                _ => Ok(vec![0.4, 0.2, 0.0]),
+            },
+        )
+        .unwrap();
+        let three_runner = ChainedPassRunnerPlan::compile_from_resolved(&three_resolved).unwrap();
+        let (_, three_rep) = run_mlx_chained_denoise_plan(
+            &three_runner,
+            &ms,
+            init.clone(),
+            false,
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            |_pass, x, _s| Ok(multiply(x, scalar(0.2))?),
+        )
+        .unwrap();
+        assert_eq!(three_rep.passes[0].boundary_evaluations, 0);
+        assert_eq!(three_rep.passes[1].boundary_evaluations, 1);
+        assert_eq!(three_rep.passes[2].boundary_evaluations, 0);
+        assert_eq!(three_rep.total_boundary_evaluations, 1);
+
+        // 3. Finding 6: active_pass_guidance_operator() dispatches through combine_pass_guidance
+        //    (and MlxLayerBackend::cfg_combine when feature="backend" is enabled)!
+        let op_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry {
+                steps: Some(1),
+                denoise: Some(1.0),
+                guidance_operator: Some(GuidanceOperator::PlainCfg),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(1),
+                denoise: Some(0.5),
+                guidance_operator: Some(GuidanceOperator::CfgRescale),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                ..Default::default()
+            },
+        ]);
+        let op_resolved = resolve_chained_denoise_plan(
+            "mlx_guidance_dispatch",
+            &op_spec,
+            88,
+            0,
+            None,
+            None,
+            None,
+            Some(4.0),
+            &ChainedDenoisePassDefaults::new(1, "euler", "normal"),
+            |_, _, n| Ok((0..=n).map(|i| 1.0 - (i as f32) / (n as f32)).collect()),
+        )
+        .unwrap();
+        let op_runner = ChainedPassRunnerPlan::compile_from_resolved(&op_resolved).unwrap();
+        let mut combined_per_pass: Vec<Array> = Vec::new();
+        let cond_ref = Array::from_slice(&[1.0f32, 2.0, -1.0, 0.5], &[1, 1, 4]);
+        let uncond_ref = Array::from_slice(&[0.2f32, -0.5, 0.3, 0.1], &[1, 1, 4]);
+        let _ = run_mlx_chained_denoise_plan(
+            &op_runner,
+            &ms,
+            Array::ones::<f32>(&[1, 1, 4]).unwrap(),
+            false,
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            |_pass, _x, _s| {
+                let c = combine_pass_guidance(
+                    active_pass_guidance_operator(),
+                    GuidanceOperator::PlainCfg,
+                    &cond_ref,
+                    Some(&uncond_ref),
+                    GuidanceCombineParams::new(4.0, &[1, 1, 4]),
+                )?;
+                #[cfg(feature = "backend")]
+                {
+                    use gen_backend::TensorBackend;
+                    let via_backend =
+                        crate::backend::MlxLayerBackend.cfg_combine(&cond_ref, &uncond_ref, 4.0)?;
+                    assert!(max_abs_diff(&c, &via_backend) < 1e-6);
+                }
+                combined_per_pass.push(c.clone());
+                Ok(c)
+            },
+        )
+        .unwrap();
+        assert_eq!(combined_per_pass.len(), 2);
+        assert!(
+            max_abs_diff(&combined_per_pass[0], &combined_per_pass[1]) > 1e-2,
+            "shared combiner must dispatch PlainCfg vs CfgRescale per pass"
+        );
+        assert_eq!(active_pass_guidance_operator(), None);
+
+        // 4. Finding 8: stochastic_draw_index is 0 for deterministic heun, > 0 for euler_ancestral,
+        //    and non-default packed geometry propagates cleanly.
+        let stoch_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry {
+                steps: Some(3),
+                sampler: Some("heun".into()),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(3),
+                sampler: Some("euler_ancestral".into()),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                ..Default::default()
+            },
+        ]);
+        let stoch_resolved = resolve_chained_denoise_plan(
+            "mlx_draw_index_test",
+            &stoch_spec,
+            99,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &ChainedDenoisePassDefaults::new(3, "euler", "normal"),
+            |_, _, n| Ok((0..=n).map(|i| 1.0 - (i as f32) / (n as f32)).collect()),
+        )
+        .unwrap();
+        let stoch_runner = ChainedPassRunnerPlan::compile_from_resolved(&stoch_resolved).unwrap();
+        let (_, stoch_rep) = run_mlx_chained_denoise_plan(
+            &stoch_runner,
+            &ms,
+            init,
+            false,
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            |_pass, x, _s| Ok(multiply(x, scalar(0.1))?),
+        )
+        .unwrap();
+        assert_eq!(stoch_rep.passes[0].stochastic_draw_index_after_pass, 0);
+        assert_eq!(stoch_rep.passes[1].stochastic_draw_index_after_pass, 2);
+
+        let packed_32 = Array::ones::<f32>(&[1, 16, 16]).unwrap();
+        let resampled_32 = resample_mlx_latent_bilinear_with_geometry(
+            &packed_32,
+            Some((128, 128)),
+            (2, 2),
+            1,
+            2,
+            16,
+        )
+        .unwrap();
+        assert_eq!(resampled_32.shape(), &[1, 64, 16]);
     }
 }

@@ -3563,6 +3563,105 @@ impl ComposedRenderPlan {
         })
     }
 
+    /// Collect user-authored recipe [`FeatureInvocation`]s (`chained_denoise_passes`,
+    /// `low_res_start`) active on `(plan, req)` for deterministic composition and whole-chain
+    /// pricing/admission (`SW-7047`, `ADM-3`).
+    pub fn user_feature_invocations_from_plan(
+        plan: &RenderPlan,
+        req: &GenerationRequest,
+    ) -> Vec<FeatureInvocation> {
+        let mut invocations = Vec::new();
+        if let Some(spec) = plan
+            .chained_denoise_passes()
+            .or(req.features.chained_denoise_passes.as_ref())
+        {
+            invocations.push(FeatureInvocation {
+                feature_id: ChainedDenoisePassesFeature::ID.to_owned(),
+                parameters: FeatureParameters::ChainedDenoisePasses {
+                    spec: spec.clone(),
+                    pass_schedules: Vec::new(),
+                },
+            });
+        }
+        if let Some(low_res) = plan.low_res_start() {
+            invocations.push(FeatureInvocation {
+                feature_id: LowResStartFeature::ID.to_owned(),
+                parameters: FeatureParameters::LowResStart {
+                    k: low_res.k,
+                    scale: Some(low_res.scale),
+                },
+            });
+        } else if let Some(low_res) = req.features.low_res_start {
+            invocations.push(FeatureInvocation {
+                feature_id: LowResStartFeature::ID.to_owned(),
+                parameters: FeatureParameters::LowResStart {
+                    k: low_res.k,
+                    scale: low_res.scale,
+                },
+            });
+        }
+        invocations
+    }
+
+    /// Lift a [`RenderPlan`] and compose any active request/plan features (including
+    /// `chained_denoise_passes` and `low_res_start`) through [`FeatureRegistry::standard`] under
+    /// `limits`, validating whole-job expanded work (`SW-7047`, `ADM-3`, `§6.15`).
+    pub fn compile_from_render_plan_with_limits(
+        route: &FeatureRouteStructure,
+        plan: &RenderPlan,
+        req: &GenerationRequest,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<Self> {
+        let base = Self::from_render_plan(route, plan, req)?;
+        let invocations = Self::user_feature_invocations_from_plan(plan, req);
+        let composed = if invocations.is_empty() {
+            base
+        } else {
+            FeatureRegistry::standard().compose_with_limits(route, base, &invocations, limits)?
+        };
+        let _ = composed.validate_whole_job_work(limits)?;
+        Ok(composed)
+    }
+
+    /// Price this composed plan (single-pass or multi-pass chained) into a
+    /// [`crate::RequestLiveSetPlan`] via [`crate::price_composed_chained_plan`] (`SW-7047`, `ADM-3`).
+    pub fn price_live_set(
+        &self,
+        profile: &crate::ChainedPlanPricingProfile,
+    ) -> Result<crate::ChainedPlanLiveSetPricing> {
+        crate::price_composed_chained_plan(self, profile)
+    }
+
+    /// Admit this composed plan against `budget` using whole-chain pricing and equivalent-only
+    /// rung selection via [`crate::admit_composed_chained_plan`] (`SW-7047`, `ADM-3`, `DEC-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_with_equivalent_rungs<F>(
+        &self,
+        registry: &FeatureRegistry,
+        route: &FeatureRouteStructure,
+        user_invocations: &[FeatureInvocation],
+        profile: &crate::ChainedPlanPricingProfile,
+        budget: crate::MemoryBudget,
+        contract: Option<&crate::MemoryProviderContract>,
+        limits: &crate::WholeJobWorkLimits,
+        build_equivalent_invocation: F,
+    ) -> Result<crate::ChainedPlanAdmissionReceipt>
+    where
+        F: FnMut(&crate::DiscoveredEquivalentMeasure) -> Option<(FeatureInvocation, String)>,
+    {
+        crate::admit_composed_chained_plan(
+            registry,
+            route,
+            self,
+            user_invocations,
+            profile,
+            budget,
+            contract,
+            limits,
+            build_equivalent_invocation,
+        )
+    }
+
     /// Validate whole-job expanded work and retained output bytes for this composed plan
     /// (including nested native passes such as `hires_fix` and `low_res_start` endpoint
     /// evaluations) against `limits` (`§6.15`).

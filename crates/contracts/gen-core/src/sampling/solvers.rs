@@ -250,6 +250,8 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2m {
     ) -> Result<L::Latent> {
         state.check_span(Solver::Dpmpp2m, _ms, sigmas, _seed, [0; 3], &span)?;
         let mut old_x0 = state.previous_denoised.take();
+        let mut last_h = state.previous_interval.take();
+        let mut history_steps = state.history_steps;
         for i in span.clone() {
             let sigma = sigmas[i];
             let s_next = sigmas[i + 1];
@@ -271,6 +273,7 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2m {
                 // λ(0)/coeff_x = s_next/σ division. Mirrors every sibling solver's leading guard.
                 x = x0.clone();
                 old_x0 = Some(x0);
+                history_steps += 1;
                 ops.observe_solver(
                     SolverObservation::update(Solver::Dpmpp2m, i, sigma, s_next, &x, true, false)
                         .history(old_x0.as_ref(), None, None),
@@ -281,6 +284,7 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2m {
                 // Terminal: land on the denoised estimate (the 1st-order limit).
                 x = x0.clone();
                 old_x0 = Some(x0);
+                history_steps += 1;
                 ops.observe_solver(
                     SolverObservation::update(Solver::Dpmpp2m, i, sigma, s_next, &x, true, false)
                         .history(old_x0.as_ref(), None, None),
@@ -292,10 +296,13 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2m {
             let h = t_next - t;
             let coeff_x = s_next / sigma; // sigma_fn(t_next)/sigma_fn(t)
             let coeff_x0 = (-(-h).exp_m1()) as f32; // −expm1(−h)
-            let denoised_d = match &old_x0 {
-                None => x0.clone(),
-                Some(old) => {
-                    let h_last = t - lambda(sigmas[i - 1]);
+            let prev_h = if i > 0 {
+                Some(t - lambda(sigmas[i - 1]))
+            } else {
+                last_h
+            };
+            let denoised_d = match (&old_x0, prev_h) {
+                (Some(old), Some(h_last)) => {
                     let r = h_last / h;
                     // denoised_d = (1 + 1/(2r))·x0 − (1/(2r))·old_x0
                     let a = 1.0 + 1.0 / (2.0 * r);
@@ -317,15 +324,20 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2m {
                     );
                     corrected
                 }
+                _ => x0.clone(),
             };
             x = ops.axpy(coeff_x, &x, coeff_x0, &denoised_d)?;
             old_x0 = Some(x0);
+            last_h = Some(h);
+            history_steps += 1;
             ops.observe_solver(
                 SolverObservation::update(Solver::Dpmpp2m, i, sigma, s_next, &x, false, false)
                     .history(old_x0.as_ref(), None, None),
             );
         }
         state.previous_denoised = old_x0;
+        state.previous_interval = last_h;
+        state.history_steps = history_steps;
         state.next_step = span.end;
         Ok(x)
     }
@@ -499,6 +511,8 @@ impl<L: LatentOps> Sampler<L> for UniPc {
         state.check_span(Solver::UniPc, _ms, sigmas, _seed, [0; 3], &span)?;
         let mut prev_x0 = state.previous_denoised.take(); // x0_{i-1}
         let mut last_sample = state.previous_sample.take(); // corrected x_{i-1}
+        let mut prev_sigmas = state.previous_sigmas;
+        let mut history_steps = state.history_steps;
         for i in span.clone() {
             let sigma = sigmas[i];
             let s_next = sigmas[i + 1];
@@ -516,10 +530,15 @@ impl<L: LatentOps> Sampler<L> for UniPc {
             let x0 = denoise(&x, sigma)?;
             state.record_primary_estimate_if_targeted(i, sigma, &x0);
 
+            let prev_sigma = if i > 0 {
+                Some(sigmas[i - 1])
+            } else {
+                prev_sigmas[0]
+            };
+
             // Corrector: refine x_i (predicted at step i-1) using the fresh x0_i. Order-2 corrector
             // is the trapezoidal blend 0.5·(x0_{i-1} + x0_i).
-            if let (Some(prev), Some(ls)) = (&prev_x0, &last_sample) {
-                let s_prev = sigmas[i - 1];
+            if let (Some(prev), Some(ls), Some(s_prev)) = (&prev_x0, &last_sample, prev_sigma) {
                 let phi = (sigma / s_prev) - 1.0; // expm1(−h_corr)
                 let blend = ops.axpy(0.5, prev, 0.5, &x0)?; // 0.5·(x0_{i-1}+x0_i)
                 x = ops.axpy(sigma / s_prev, ls, -phi, &blend)?;
@@ -534,6 +553,8 @@ impl<L: LatentOps> Sampler<L> for UniPc {
             if s_next == 0.0 {
                 // Terminal: land on the (corrected-then-)denoised estimate.
                 x = x0;
+                history_steps += 1;
+                prev_sigmas = [Some(sigma), prev_sigmas[0]];
                 ops.observe_solver(
                     SolverObservation::update(Solver::UniPc, i, sigma, s_next, &x, true, false)
                         .history(prev_x0.as_ref(), None, last_sample.as_ref()),
@@ -547,14 +568,16 @@ impl<L: LatentOps> Sampler<L> for UniPc {
             let h = t_next - t;
             let phi = (s_next / sigma) - 1.0; // expm1(−h)
             let mut x_next = ops.axpy(s_next / sigma, &x, -phi, &x0)?;
-            if let Some(prev) = &prev_x0 {
-                let r = (lambda(sigmas[i - 1]) - t) / h; // (λ_{i-1} − λ_i)/h
+            if let (Some(prev), Some(s_prev)) = (&prev_x0, prev_sigma) {
+                let r = (lambda(s_prev) - t) / h; // (λ_{i-1} − λ_i)/h
                 let d1 = ops.axpy((1.0 / r) as f32, prev, (-1.0 / r) as f32, &x0)?; // (x0_{i-1}−x0_i)/r
                 x_next = ops.axpy(1.0, &x_next, -phi * 0.5, &d1)?;
             }
 
             prev_x0 = Some(x0);
             last_sample = Some(x);
+            prev_sigmas = [Some(sigma), prev_sigmas[0]];
+            history_steps += 1;
             x = x_next;
             ops.observe_solver(
                 SolverObservation::update(Solver::UniPc, i, sigma, s_next, &x, false, false)
@@ -563,6 +586,8 @@ impl<L: LatentOps> Sampler<L> for UniPc {
         }
         state.previous_denoised = prev_x0;
         state.previous_sample = last_sample;
+        state.previous_sigmas = prev_sigmas;
+        state.history_steps = history_steps;
         state.next_step = span.end;
         Ok(x)
     }
@@ -766,6 +791,7 @@ impl<L: LatentOps> Sampler<L> for ErSde {
         let max_stage = self.max_stage.max(1) as usize;
         let mut old_denoised = state.previous_denoised.take();
         let mut old_denoised_d = state.previous_derivative.take();
+        let mut prev_sigmas = state.previous_sigmas;
         let mut history_steps = state.history_steps;
         for i in span.clone() {
             let sigma = sigmas[i];
@@ -794,6 +820,7 @@ impl<L: LatentOps> Sampler<L> for ErSde {
                 // Terminal (or degenerate leading σ==0): land on the denoised estimate, no noise.
                 x = x0.clone();
                 old_denoised = Some(x0);
+                prev_sigmas = [Some(sigma), prev_sigmas[0]];
                 ops.observe_solver(
                     SolverObservation::update(Solver::ErSde, i, sigma, s_next, &x, true, false)
                         .history(old_denoised.as_ref(), old_denoised_d.as_ref(), None),
@@ -810,53 +837,39 @@ impl<L: LatentOps> Sampler<L> for ErSde {
             // Stage 1 (Euler): x = r·x + (1 − r)·x0.
             let mut x_next = ops.axpy(r as f32, &x, (1.0 - r) as f32, &x0)?;
 
+            let s_prev1 = if i >= 1 {
+                Some(sigmas[i - 1])
+            } else {
+                prev_sigmas[0]
+            };
+            let s_prev2 = if i >= 2 {
+                Some(sigmas[i - 2])
+            } else if i == 1 {
+                prev_sigmas[0]
+            } else {
+                prev_sigmas[1]
+            };
+
             if stage_used >= 2 {
-                let dt = lam_t - lam_s; // < 0 (σ descends)
-                let step = -dt / NUM_INTEGRATION_POINTS as f64; // > 0
-                                                                // 200-point Riemann integrals over [σ_{i+1}, σ_i): λ_pos[k] = σ_{i+1} + k·step.
-                let (mut s_int, mut s_u_int) = (0.0_f64, 0.0_f64);
-                for k in 0..NUM_INTEGRATION_POINTS {
-                    let lp = lam_t + k as f64 * step;
-                    let phi = er_sde_noise_scaler(lp);
-                    s_int += 1.0 / phi;
-                    s_u_int += (lp - lam_s) / phi;
-                }
-                s_int *= step;
-                s_u_int *= step;
+                if let (Some(old), Some(sp1)) = (old_denoised.as_ref(), s_prev1) {
+                    let dt = lam_t - lam_s; // < 0 (σ descends)
+                    let step = -dt / NUM_INTEGRATION_POINTS as f64; // > 0
+                                                                    // 200-point Riemann integrals over [σ_{i+1}, σ_i): λ_pos[k] = σ_{i+1} + k·step.
+                    let (mut s_int, mut s_u_int) = (0.0_f64, 0.0_f64);
+                    for k in 0..NUM_INTEGRATION_POINTS {
+                        let lp = lam_t + k as f64 * step;
+                        let phi = er_sde_noise_scaler(lp);
+                        s_int += 1.0 / phi;
+                        s_u_int += (lp - lam_s) / phi;
+                    }
+                    s_int *= step;
+                    s_u_int *= step;
 
-                // Stage 2: denoised_d = (x0 − old_x0)/(σ_i − σ_{i-1}); x += (dt + s·φ(σ_{i+1}))·denoised_d.
-                let inv_d = 1.0 / (lam_s - sigmas[i - 1] as f64);
-                let old = old_denoised
-                    .as_ref()
-                    .expect("stage_used>=2 implies i>=1, so old_denoised is set");
-                let denoised_d = ops.axpy(inv_d as f32, &x0, -inv_d as f32, old)?;
-                let c2 = (dt + s_int * phi_t) as f32;
-                x_next = ops.axpy(1.0, &x_next, c2, &denoised_d)?;
-                ops.observe_solver(
-                    SolverObservation::update(
-                        Solver::ErSde,
-                        i,
-                        sigma,
-                        s_next,
-                        &x_next,
-                        false,
-                        false,
-                    )
-                    .history(old_denoised.as_ref(), old_denoised_d.as_ref(), None)
-                    .stage(2)
-                    .correction(),
-                );
-
-                if stage_used >= 3 {
-                    // Stage 3: denoised_u = (denoised_d − old_denoised_d)/((σ_i − σ_{i-2})/2);
-                    //          x += (dt²/2 + s_u·φ(σ_{i+1}))·denoised_u.
-                    let inv_u = 1.0 / ((lam_s - sigmas[i - 2] as f64) / 2.0);
-                    let old_d = old_denoised_d
-                        .as_ref()
-                        .expect("stage_used>=3 implies i>=2, so old_denoised_d is set");
-                    let denoised_u = ops.axpy(inv_u as f32, &denoised_d, -inv_u as f32, old_d)?;
-                    let c3 = (dt * dt / 2.0 + s_u_int * phi_t) as f32;
-                    x_next = ops.axpy(1.0, &x_next, c3, &denoised_u)?;
+                    // Stage 2: denoised_d = (x0 − old_x0)/(σ_i − σ_{i-1}); x += (dt + s·φ(σ_{i+1}))·denoised_d.
+                    let inv_d = 1.0 / (lam_s - sp1 as f64);
+                    let denoised_d = ops.axpy(inv_d as f32, &x0, -inv_d as f32, old)?;
+                    let c2 = (dt + s_int * phi_t) as f32;
+                    x_next = ops.axpy(1.0, &x_next, c2, &denoised_d)?;
                     ops.observe_solver(
                         SolverObservation::update(
                             Solver::ErSde,
@@ -868,11 +881,37 @@ impl<L: LatentOps> Sampler<L> for ErSde {
                             false,
                         )
                         .history(old_denoised.as_ref(), old_denoised_d.as_ref(), None)
-                        .stage(3)
+                        .stage(2)
                         .correction(),
                     );
+
+                    if stage_used >= 3 {
+                        if let (Some(old_d), Some(sp2)) = (old_denoised_d.as_ref(), s_prev2) {
+                            // Stage 3: denoised_u = (denoised_d − old_denoised_d)/((σ_i − σ_{i-2})/2);
+                            //          x += (dt²/2 + s_u·φ(σ_{i+1}))·denoised_u.
+                            let inv_u = 1.0 / ((lam_s - sp2 as f64) / 2.0);
+                            let denoised_u =
+                                ops.axpy(inv_u as f32, &denoised_d, -inv_u as f32, old_d)?;
+                            let c3 = (dt * dt / 2.0 + s_u_int * phi_t) as f32;
+                            x_next = ops.axpy(1.0, &x_next, c3, &denoised_u)?;
+                            ops.observe_solver(
+                                SolverObservation::update(
+                                    Solver::ErSde,
+                                    i,
+                                    sigma,
+                                    s_next,
+                                    &x_next,
+                                    false,
+                                    false,
+                                )
+                                .history(old_denoised.as_ref(), old_denoised_d.as_ref(), None)
+                                .stage(3)
+                                .correction(),
+                            );
+                        }
+                    }
+                    old_denoised_d = Some(denoised_d);
                 }
-                old_denoised_d = Some(denoised_d);
             }
 
             // Fresh per-step noise: x += s_noise·√max(σ_{i+1}² − σ_i²·r², 0)·ε (nan_to_num guard).
@@ -888,6 +927,7 @@ impl<L: LatentOps> Sampler<L> for ErSde {
                 }
             }
             old_denoised = Some(x0);
+            prev_sigmas = [Some(sigma), prev_sigmas[0]];
             ops.observe_solver(
                 SolverObservation::update(Solver::ErSde, i, sigma, s_next, &x, false, noise_drawn)
                     .history(old_denoised.as_ref(), old_denoised_d.as_ref(), None)
@@ -896,6 +936,7 @@ impl<L: LatentOps> Sampler<L> for ErSde {
         }
         state.previous_denoised = old_denoised;
         state.previous_derivative = old_denoised_d;
+        state.previous_sigmas = prev_sigmas;
         state.history_steps = history_steps;
         state.next_step = span.end;
         Ok(x)
@@ -956,6 +997,7 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2mSde {
         let eta = self.eta as f64;
         let mut old_denoised = state.previous_denoised.take();
         let mut h_last = state.previous_interval.take();
+        let mut history_steps = state.history_steps;
         for i in span.clone() {
             let sigma = sigmas[i];
             let s_next = sigmas[i + 1];
@@ -977,6 +1019,7 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2mSde {
                 // Terminal (or degenerate leading σ==0): land on the denoised estimate, no noise.
                 x = x0.clone();
                 old_denoised = Some(x0);
+                history_steps += 1;
                 ops.observe_solver(
                     SolverObservation::update(
                         Solver::Dpmpp2mSde,
@@ -1035,6 +1078,7 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2mSde {
             }
             old_denoised = Some(x0);
             h_last = Some(h);
+            history_steps += 1;
             ops.observe_solver(
                 SolverObservation::update(
                     Solver::Dpmpp2mSde,
@@ -1051,6 +1095,7 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2mSde {
         }
         state.previous_denoised = old_denoised;
         state.previous_interval = h_last;
+        state.history_steps = history_steps;
         state.next_step = span.end;
         Ok(x)
     }

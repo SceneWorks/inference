@@ -244,6 +244,80 @@ impl RuntimeCatalog {
         })
     }
 
+    /// Price a compiled [`gen_core::RenderPlan`] for registered route `id` across media and audio
+    /// lanes, automatically invoking whole-chain pricing ([`gen_core::price_composed_chained_plan`])
+    /// when `chained_denoise_passes` is active (`SW-7047`, `ADM-3`).
+    pub fn price_render_plan(
+        &self,
+        id: &str,
+        plan: &gen_core::RenderPlan,
+        request: &gen_core::GenerationRequest,
+        profile: &gen_core::ChainedPlanPricingProfile,
+    ) -> gen_core::Result<gen_core::ChainedPlanLiveSetPricing> {
+        if self.media.feature_route_structure(id).is_some() {
+            return self.media.price_render_plan(id, plan, request, profile);
+        }
+        if let Some(audio) = &self.audio {
+            if audio.registry.feature_route_structure(id).is_some() {
+                return audio.registry.price_render_plan(id, plan, request, profile);
+            }
+        }
+        Err(gen_core::Error::Unsupported(format!(
+            "runtime catalog route '{id}' is not registered for render-plan pricing"
+        )))
+    }
+
+    /// Admit a compiled [`gen_core::RenderPlan`] for registered route `id` against `budget` using
+    /// whole-chain pricing and equivalent-only rung selection ([`gen_core::admit_composed_chained_plan`],
+    /// `SW-7047`, `ADM-3`, `DEC-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_render_plan<F>(
+        &self,
+        id: &str,
+        spec: Option<&gen_core::LoadSpec>,
+        plan: &gen_core::RenderPlan,
+        request: &gen_core::GenerationRequest,
+        profile: &gen_core::ChainedPlanPricingProfile,
+        budget: gen_core::MemoryBudget,
+        limits: &gen_core::WholeJobWorkLimits,
+        build_equivalent_invocation: F,
+    ) -> gen_core::Result<gen_core::ChainedPlanAdmissionReceipt>
+    where
+        F: FnMut(
+            &gen_core::DiscoveredEquivalentMeasure,
+        ) -> Option<(gen_core::FeatureInvocation, String)>,
+    {
+        if self.media.feature_route_structure(id).is_some() {
+            return self.media.admit_render_plan(
+                id,
+                spec,
+                plan,
+                request,
+                profile,
+                budget,
+                limits,
+                build_equivalent_invocation,
+            );
+        }
+        if let Some(audio) = &self.audio {
+            if audio.registry.feature_route_structure(id).is_some() {
+                return audio.registry.admit_render_plan(
+                    id,
+                    spec,
+                    plan,
+                    request,
+                    profile,
+                    budget,
+                    limits,
+                    build_equivalent_invocation,
+                );
+            }
+        }
+        Err(gen_core::Error::Unsupported(format!(
+            "runtime catalog route '{id}' is not registered for render-plan admission"
+        )))
+    }
+
     /// Assemble a versioned, hardware-free `sga.capabilities/2` capability export from this
     /// validated catalog (`SW-6980`, `REG-3`).
     pub fn capabilities_export(

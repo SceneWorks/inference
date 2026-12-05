@@ -42,6 +42,7 @@ struct Facts {
     missing: Vec<String>,
     no_draws: Option<String>,
     nondeterministic: Option<String>,
+    chained_denoise: Option<gen_core::ChainedDenoiseExecutionReport>,
 }
 thread_local! {
     static STACK: RefCell<Vec<(u64, Facts)>> = const { RefCell::new(Vec::new()) };
@@ -68,10 +69,28 @@ impl Attempt {
         descriptor: &ModelDescriptor,
         audio: Option<&AudioTrack>,
     ) -> ExecutionIdentity {
+        self.finish_with_chained_denoise(descriptor, audio).0
+    }
+    pub(crate) fn finish_with_chained_denoise(
+        self,
+        descriptor: &ModelDescriptor,
+        audio: Option<&AudioTrack>,
+    ) -> (
+        ExecutionIdentity,
+        Option<gen_core::ChainedDenoiseExecutionReport>,
+    ) {
         let output = audio
             .map(NativeOutput::track)
             .unwrap_or_else(|| NativeOutput::artifact("symbolic_plan"));
-        self.finish_native(descriptor, output)
+        let mut facts = STACK.with_borrow_mut(|s| {
+            let i = s
+                .iter()
+                .position(|(id, _)| *id == self.id)
+                .expect("active audio attempt");
+            s.remove(i).1
+        });
+        let chained = facts.chained_denoise.take();
+        (facts.identity(descriptor, output.policy), chained)
     }
     fn finish_native(
         self,
@@ -317,6 +336,13 @@ pub fn capture_streaming<G: Generator + ?Sized>(
             .map(GenerationReport::from_output)
     })
 }
+/// Record the structured chained-denoise execution receipt emitted by the shared audio chained
+/// runner (`SW-7047` / `OPT-6`). Attached automatically to [`GenerationReport::chained_denoise`]
+/// when running inside [`capture_report`].
+pub fn chained_denoise(report: gen_core::ChainedDenoiseExecutionReport) {
+    observe(|f| f.chained_denoise = Some(report));
+}
+
 pub fn capture_report(
     d: &ModelDescriptor,
     cancel: &gen_core::CancelFlag,
@@ -326,7 +352,7 @@ pub fn capture_report(
         return Err(gen_core::Error::Canceled);
     }
     let attempt = Attempt::begin();
-    let generation = body()?;
+    let mut generation = body()?;
     if cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
@@ -339,7 +365,10 @@ pub fn capture_report(
             ))
         }
     };
-    let identity = attempt.finish(d, audio);
+    let (identity, chained_denoise) = attempt.finish_with_chained_denoise(d, audio);
+    if generation.chained_denoise.is_none() {
+        generation.chained_denoise = chained_denoise;
+    }
     CompletedGeneration::new(generation, identity, d)
 }
 

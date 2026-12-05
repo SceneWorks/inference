@@ -3704,6 +3704,2147 @@ pub fn price_low_res_img2img_request_live_set_plan(
     })
 }
 
+// -------------------------------------------------------------------------------------------------
+// SW-7047 (ENG-16 / ADM-3 / MEM-3 / DEC-8): Whole-Chain Live-Set Memory Pricing & Admission
+// -------------------------------------------------------------------------------------------------
+
+/// Route-level physical memory profile used to price an entire composed or resolved chained denoise
+/// plan into a [`RequestLiveSetPlan`] before loading weights (`SW-7047`, `ADM-3`, `MEM-3`, `DEC-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainedPlanPricingProfile {
+    pub domain: MemoryBudgetDomain,
+    pub batch: u32,
+    /// Latent channel count (e.g. `16` for FLUX.1/SD3, `4` for SDXL, `32` for FLUX.2, `128` for audio).
+    pub latent_channels: u32,
+    /// Spatial downscale factor from pixel to latent (`8` for `/8` image VAE; `0` for audio routes).
+    pub vae_spatial_scale: u32,
+    /// Resident latent scalar width in bytes (e.g. `2` for BF16/FP16, `4` for FP32).
+    pub latent_dtype_bytes: u64,
+    /// Temporal latent frames for 1D audio routes (`0` for image routes).
+    pub audio_latent_frames: u64,
+    /// Audio duration in milliseconds for 1D audio routes (`0` for image routes).
+    pub audio_duration_millis: u64,
+    pub conditioning_weights_bytes: u64,
+    pub transformer_weights_bytes: u64,
+    pub vae_decoder_weights_bytes: u64,
+    pub vae_encoder_weights_bytes: u64,
+    pub resident_overlay_bytes: u64,
+    pub conditioning_workspace_bytes: u64,
+    pub retained_conditioning_bytes: u64,
+    /// Reference spatial geometry `(width, height)` for `base_*_workspace_bytes` scaling on image routes.
+    pub reference_width: u32,
+    pub reference_height: u32,
+    pub base_forward_workspace_bytes: u64,
+    pub base_vae_decode_workspace_bytes: u64,
+    pub base_vae_encode_workspace_bytes: u64,
+    /// Solver history retained bytes live during denoising (e.g. multistep solver buffer).
+    pub solver_history_bytes: u64,
+    /// Route-supplied boundary workspace floor used by `ChainedDenoiseTransitionMode::RouteSupplied`.
+    pub route_supplied_transition_workspace_bytes: u64,
+    /// Optional equivalent-rung ceilings honored when `ComposedPassPlan` carries the corresponding rung.
+    pub bounded_decode_workspace_bytes: Option<u64>,
+    pub bounded_attention_workspace_bytes: Option<u64>,
+    pub head_chunked_attention_workspace_bytes: Option<u64>,
+    pub block_residency_transformer_weights_bytes: Option<u64>,
+}
+
+impl ChainedPlanPricingProfile {
+    /// Construct a standard image-route pricing profile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image(
+        domain: MemoryBudgetDomain,
+        batch: u32,
+        latent_channels: u32,
+        vae_spatial_scale: u32,
+        reference_width: u32,
+        reference_height: u32,
+        conditioning_weights_bytes: u64,
+        transformer_weights_bytes: u64,
+        vae_decoder_weights_bytes: u64,
+        vae_encoder_weights_bytes: u64,
+        base_forward_workspace_bytes: u64,
+        base_vae_decode_workspace_bytes: u64,
+        base_vae_encode_workspace_bytes: u64,
+    ) -> Self {
+        Self {
+            domain,
+            batch,
+            latent_channels,
+            vae_spatial_scale,
+            latent_dtype_bytes: 2,
+            audio_latent_frames: 0,
+            audio_duration_millis: 0,
+            conditioning_weights_bytes,
+            transformer_weights_bytes,
+            vae_decoder_weights_bytes,
+            vae_encoder_weights_bytes,
+            resident_overlay_bytes: 0,
+            conditioning_workspace_bytes: 1_048_576,
+            retained_conditioning_bytes: 65_536,
+            reference_width,
+            reference_height,
+            base_forward_workspace_bytes,
+            base_vae_decode_workspace_bytes,
+            base_vae_encode_workspace_bytes,
+            solver_history_bytes: 0,
+            route_supplied_transition_workspace_bytes: 0,
+            bounded_decode_workspace_bytes: None,
+            bounded_attention_workspace_bytes: None,
+            head_chunked_attention_workspace_bytes: None,
+            block_residency_transformer_weights_bytes: None,
+        }
+    }
+
+    /// Construct a standard 1D audio diffusion/flow pricing profile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn audio(
+        domain: MemoryBudgetDomain,
+        batch: u32,
+        latent_channels: u32,
+        audio_latent_frames: u64,
+        audio_duration_millis: u64,
+        conditioning_weights_bytes: u64,
+        transformer_weights_bytes: u64,
+        vocoder_decoder_weights_bytes: u64,
+        base_forward_workspace_bytes: u64,
+        base_decode_workspace_bytes: u64,
+    ) -> Self {
+        Self {
+            domain,
+            batch,
+            latent_channels,
+            vae_spatial_scale: 0,
+            latent_dtype_bytes: 4,
+            audio_latent_frames,
+            audio_duration_millis,
+            conditioning_weights_bytes,
+            transformer_weights_bytes,
+            vae_decoder_weights_bytes: vocoder_decoder_weights_bytes,
+            vae_encoder_weights_bytes: 0,
+            resident_overlay_bytes: 0,
+            conditioning_workspace_bytes: 1_048_576,
+            retained_conditioning_bytes: 65_536,
+            reference_width: 0,
+            reference_height: 0,
+            base_forward_workspace_bytes,
+            base_vae_decode_workspace_bytes: base_decode_workspace_bytes,
+            base_vae_encode_workspace_bytes: 0,
+            solver_history_bytes: 0,
+            route_supplied_transition_workspace_bytes: 0,
+            bounded_decode_workspace_bytes: None,
+            bounded_attention_workspace_bytes: None,
+            head_chunked_attention_workspace_bytes: None,
+            block_residency_transformer_weights_bytes: None,
+        }
+    }
+
+    fn is_audio(&self) -> bool {
+        self.vae_spatial_scale == 0
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.batch == 0 || self.latent_channels == 0 || self.latent_dtype_bytes == 0 {
+            return Err(Error::Unsupported(
+                "ChainedPlanPricingProfile requires non-zero batch, latent_channels, and latent_dtype_bytes"
+                    .into(),
+            ));
+        }
+        if self.base_forward_workspace_bytes == 0 || self.base_vae_decode_workspace_bytes == 0 {
+            return Err(Error::Unsupported(
+                "ChainedPlanPricingProfile requires non-zero forward and decode workspace estimates"
+                    .into(),
+            ));
+        }
+        if self.is_audio() {
+            if self.audio_latent_frames == 0 {
+                return Err(Error::Unsupported(
+                    "ChainedPlanPricingProfile (audio) requires audio_latent_frames > 0".into(),
+                ));
+            }
+        } else if self.reference_width == 0
+            || self.reference_height == 0
+            || !self.reference_width.is_multiple_of(self.vae_spatial_scale)
+            || !self.reference_height.is_multiple_of(self.vae_spatial_scale)
+        {
+            return Err(Error::Unsupported(
+                "ChainedPlanPricingProfile (image) requires non-zero reference dimensions divisible by vae_spatial_scale"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn latent_bytes(&self, width: u32, height: u32, scalar_bytes: u64) -> Result<u64> {
+        let b_c = u64::from(self.batch)
+            .checked_mul(u64::from(self.latent_channels))
+            .ok_or_else(|| Error::Msg("chained pricing batch*channels overflow".into()))?;
+        if self.is_audio() {
+            return b_c
+                .checked_mul(self.audio_latent_frames)
+                .and_then(|v| v.checked_mul(scalar_bytes))
+                .ok_or_else(|| Error::Msg("chained pricing audio latent byte overflow".into()));
+        }
+        if width == 0
+            || height == 0
+            || !width.is_multiple_of(self.vae_spatial_scale)
+            || !height.is_multiple_of(self.vae_spatial_scale)
+        {
+            return Err(Error::Unsupported(format!(
+                "chained pricing geometry {width}x{height} must be non-zero and divisible by vae_spatial_scale {}",
+                self.vae_spatial_scale
+            )));
+        }
+        let lat_w = u64::from(width / self.vae_spatial_scale);
+        let lat_h = u64::from(height / self.vae_spatial_scale);
+        b_c.checked_mul(lat_h)
+            .and_then(|v| v.checked_mul(lat_w))
+            .and_then(|v| v.checked_mul(scalar_bytes))
+            .ok_or_else(|| Error::Msg("chained pricing image latent byte overflow".into()))
+    }
+
+    fn scale_workspace(&self, base_bytes: u64, width: u32, height: u32) -> Result<u64> {
+        if base_bytes == 0 || self.is_audio() {
+            return Ok(base_bytes);
+        }
+        let ref_area = u128::from(self.reference_width) * u128::from(self.reference_height);
+        let cur_area = u128::from(width) * u128::from(height);
+        if ref_area == 0 || cur_area == 0 {
+            return Err(Error::Unsupported(
+                "chained pricing cannot scale workspace for zero pixel area".into(),
+            ));
+        }
+        let scaled = u128::from(base_bytes)
+            .checked_mul(cur_area)
+            .map(|n| n.div_ceil(ref_area))
+            .ok_or_else(|| Error::Msg("chained pricing workspace scaling overflow".into()))?;
+        u64::try_from(scaled)
+            .map(|v| v.max(1))
+            .map_err(|_| Error::Msg("chained pricing workspace scaling exceeds u64".into()))
+    }
+
+    fn effective_transformer_weights(&self, pass: &crate::ComposedPassPlan) -> u64 {
+        if pass.block_residency.is_some() {
+            if let Some(bounded) = self.block_residency_transformer_weights_bytes {
+                return bounded;
+            }
+        }
+        self.transformer_weights_bytes
+    }
+
+    fn effective_forward_workspace(
+        &self,
+        pass: &crate::ComposedPassPlan,
+        width: u32,
+        height: u32,
+    ) -> Result<u64> {
+        let mut ws = self.scale_workspace(self.base_forward_workspace_bytes, width, height)?;
+        if pass.head_chunked_attention.is_some() {
+            if let Some(cap) = self.head_chunked_attention_workspace_bytes {
+                let scaled_cap = self.scale_workspace(cap, width, height)?;
+                ws = ws.min(scaled_cap);
+            }
+        }
+        if pass.bounded_attention.is_some() {
+            if let Some(cap) = self.bounded_attention_workspace_bytes {
+                let scaled_cap = self.scale_workspace(cap, width, height)?;
+                ws = ws.min(scaled_cap);
+            }
+        }
+        Ok(ws)
+    }
+
+    fn effective_decode_workspace(
+        &self,
+        pass: &crate::ComposedPassPlan,
+        width: u32,
+        height: u32,
+    ) -> Result<u64> {
+        let mut ws = self.scale_workspace(self.base_vae_decode_workspace_bytes, width, height)?;
+        if pass.bounded_decode.is_some() {
+            if let Some(cap) = self.bounded_decode_workspace_bytes {
+                ws = ws.min(cap);
+            }
+        }
+        Ok(ws)
+    }
+
+    fn stream_geometry(&self, stream_id: &str, width: u32, height: u32) -> StreamPhaseGeometry {
+        if self.is_audio() {
+            StreamPhaseGeometry {
+                stream_id: stream_id.to_owned(),
+                width: 0,
+                height: 0,
+                latent_frames: 0,
+                audio_tokens: self.audio_latent_frames,
+                audio_duration_millis: self.audio_duration_millis,
+                batch: self.batch,
+                reference_count: 0,
+                reference_canvases: Vec::new(),
+                output_mode: StreamOutputMode::Buffered,
+            }
+        } else {
+            StreamPhaseGeometry::image(stream_id, width, height, self.batch)
+        }
+    }
+
+    fn overlay_allocs(&self) -> Vec<PricedAllocation> {
+        if self.resident_overlay_bytes == 0 {
+            Vec::new()
+        } else {
+            vec![PricedAllocation::new(
+                "resident_overlays",
+                self.domain,
+                self.resident_overlay_bytes,
+            )
+            .with_alias_group("overlays")]
+        }
+    }
+}
+
+/// Complete whole-chain live-set memory pricing result (`SW-7047`, `ADM-3`, `MEM-3`, `DEC-8`).
+///
+/// Peak simultaneous working set (`priced_domain_peak.request_peak_bytes = max(max_pass_op,
+/// max_transition_op)`) is explicitly distinct from `SW-7046`'s total retained output bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainedPlanLiveSetPricing {
+    pub domain: MemoryBudgetDomain,
+    pub pass_count: usize,
+    pub operation_count: usize,
+    pub transition_count: usize,
+    pub request_live_set_plan: RequestLiveSetPlan,
+    pub priced_domain_peak: PricedDomainPeak,
+    pub all_domain_peaks: BTreeMap<MemoryBudgetDomain, PricedDomainPeak>,
+}
+
+/// Price an entire composed render plan (single pass, multi-pass `chained_denoise_passes`,
+/// `low_res_start` + chain, `hires_fix` + chain, `LatentResample`, `PixelRoundTrip`, or audio
+/// chain) into a [`RequestLiveSetPlan`] before loading weights (`SW-7047`, `ADM-3`, `MEM-3`).
+pub fn price_composed_chained_plan(
+    plan: &crate::ComposedRenderPlan,
+    profile: &ChainedPlanPricingProfile,
+) -> Result<ChainedPlanLiveSetPricing> {
+    profile.validate()?;
+    if plan.passes.is_empty() {
+        return Err(Error::Unsupported(
+            "price_composed_chained_plan requires at least one pass".into(),
+        ));
+    }
+
+    let domain = profile.domain;
+    let plan_is_audio = plan.passes[0].pixel_stride == 0;
+    if plan_is_audio && !profile.is_audio() {
+        return Err(Error::Unsupported(
+            "price_composed_chained_plan: audio ComposedRenderPlan requires an audio ChainedPlanPricingProfile (vae_spatial_scale == 0)"
+                .into(),
+        ));
+    }
+    if !plan_is_audio && profile.is_audio() {
+        return Err(Error::Unsupported(
+            "price_composed_chained_plan: image ComposedRenderPlan requires an image ChainedPlanPricingProfile (vae_spatial_scale > 0)"
+                .into(),
+        ));
+    }
+    if plan
+        .passes
+        .iter()
+        .any(|p| (p.pixel_stride == 0) != plan_is_audio)
+    {
+        return Err(Error::Unsupported(
+            "price_composed_chained_plan: mixed audio and image passes in one ComposedRenderPlan"
+                .into(),
+        ));
+    }
+    let is_audio = plan_is_audio;
+
+    let mut operations = Vec::new();
+    let mut transitions = Vec::new();
+
+    let first_pass = &plan.passes[0];
+    let first_geom =
+        profile.stream_geometry("primary", first_pass.target_width, first_pass.target_height);
+
+    // 1. Conditioning operation.
+    operations.push(PhaseOperationLiveSet {
+        operation_id: "chain_conditioning".into(),
+        phase: MemoryPhase::Conditioning,
+        pass_index: 0,
+        phase_index: 0,
+        stream_geometries: vec![first_geom],
+        resident_weights: vec![PricedAllocation::new(
+            "conditioning_weights",
+            domain,
+            profile.conditioning_weights_bytes,
+        )
+        .with_alias_group("conditioning_weights")],
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: vec![PricedAllocation::new(
+            "conditioning_workspace",
+            domain,
+            profile.conditioning_workspace_bytes,
+        )],
+        joint_workspaces: Vec::new(),
+        retained_state: vec![PricedAllocation::new(
+            "prompt_embeddings",
+            domain,
+            profile.retained_conditioning_bytes,
+        )
+        .with_alias_group("prompt_embeddings")],
+        evidence_peak: None,
+    });
+
+    // Track departing operation id and geometry across passes.
+    let mut prev_pass_last_op_id: Option<String> = None;
+    let mut prev_pass_geom: (u32, u32) = (first_pass.target_width, first_pass.target_height);
+
+    for (idx, pass) in plan.passes.iter().enumerate() {
+        if pass.phases.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "price_composed_chained_plan: pass {} has no denoise phases",
+                pass.pass_index
+            )));
+        }
+
+        let transformer_bytes = profile.effective_transformer_weights(pass);
+        let pass_first_phase = &pass.phases[0];
+        let pass_first_op_id = format!(
+            "chain_pass_{}_phase_{}_{}",
+            pass.pass_index, pass_first_phase.phase_index, pass.pass_role
+        );
+
+        // Inter-pass transition entering `pass` (`idx > 0`).
+        if idx > 0 {
+            let prev_pass = &plan.passes[idx - 1];
+            let from_op_id = prev_pass_last_op_id
+                .clone()
+                .expect("previous pass always emitted at least one operation");
+            let effective_transition = pass.transition_in.clone().unwrap_or_else(|| {
+                if pass.produced_reference.is_some() {
+                    crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
+                        width: pass.target_width,
+                        height: pass.target_height,
+                    }
+                } else {
+                    crate::ChainedDenoiseTransitionMode::Renoise
+                }
+            });
+
+            if is_audio {
+                match &effective_transition {
+                    crate::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
+                        return Err(Error::Unsupported(format!(
+                            "price_composed_chained_plan: audio pass {} refuses PixelRoundTrip({width}x{height})",
+                            pass.pass_index
+                        )));
+                    }
+                    crate::ChainedDenoiseTransitionMode::LatentResample {
+                        spatial_factor, ..
+                    } if *spatial_factor != (1, 1) => {
+                        return Err(Error::Unsupported(format!(
+                            "price_composed_chained_plan: audio pass {} refuses spatial LatentResample({spatial_factor:?})",
+                            pass.pass_index
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            let prev_fp32 = profile.latent_bytes(prev_pass_geom.0, prev_pass_geom.1, 4)?;
+            let prev_active = profile.latent_bytes(
+                prev_pass_geom.0,
+                prev_pass_geom.1,
+                profile.latent_dtype_bytes,
+            )?;
+            let next_w = pass_first_phase.width;
+            let next_h = pass_first_phase.height;
+            let next_fp32 = profile.latent_bytes(next_w, next_h, 4)?;
+            let prev_transformer = profile.effective_transformer_weights(prev_pass);
+            let transition_transformer = prev_transformer.max(transformer_bytes);
+            let needs_endpoint_ws =
+                pass.estimate_source != Some(EstimateSource::PreviousEvaluation);
+            let endpoint_ws = if needs_endpoint_ws {
+                profile.effective_forward_workspace(
+                    prev_pass,
+                    prev_pass_geom.0,
+                    prev_pass_geom.1,
+                )?
+            } else {
+                0
+            };
+
+            let transition_id = format!(
+                "chain_transition_pass_{}_to_{}",
+                prev_pass.pass_index, pass.pass_index
+            );
+
+            let transition_op = match &effective_transition {
+                crate::ChainedDenoiseTransitionMode::Start => {
+                    return Err(Error::Unsupported(format!(
+                        "price_composed_chained_plan: pass {} cannot use Start transition",
+                        pass.pass_index
+                    )));
+                }
+                crate::ChainedDenoiseTransitionMode::Continue => TransitionOperationLiveSet {
+                    transition_id,
+                    from_operation_id: from_op_id,
+                    to_operation_id: pass_first_op_id.clone(),
+                    mechanism: TransitionMechanismKind::LatentSpatialTransition,
+                    resident_weights: vec![PricedAllocation::new(
+                        "transformer",
+                        domain,
+                        transition_transformer,
+                    )
+                    .with_alias_group("transformer")],
+                    resident_overlays: profile.overlay_allocs(),
+                    transition_workspaces: Vec::new(),
+                    live_handoff_buffers: vec![
+                        PricedAllocation::new(
+                            "prompt_embeddings",
+                            domain,
+                            profile.retained_conditioning_bytes,
+                        )
+                        .with_alias_group("prompt_embeddings"),
+                        PricedAllocation::new("continue_handoff_latent", domain, prev_active),
+                    ],
+                },
+                crate::ChainedDenoiseTransitionMode::Renoise => {
+                    let noise_and_blend = prev_fp32
+                        .checked_mul(2)
+                        .ok_or_else(|| Error::Msg("renoise workspace byte overflow".into()))?;
+                    let mut workspaces = vec![PricedAllocation::new(
+                        "renoise_noise_and_blend",
+                        domain,
+                        noise_and_blend,
+                    )];
+                    if endpoint_ws > 0 {
+                        workspaces.push(PricedAllocation::new(
+                            "renoise_endpoint_eval_workspace",
+                            domain,
+                            endpoint_ws,
+                        ));
+                    }
+                    TransitionOperationLiveSet {
+                        transition_id,
+                        from_operation_id: from_op_id,
+                        to_operation_id: pass_first_op_id.clone(),
+                        mechanism: TransitionMechanismKind::LatentSpatialTransition,
+                        resident_weights: vec![PricedAllocation::new(
+                            "transformer",
+                            domain,
+                            transition_transformer,
+                        )
+                        .with_alias_group("transformer")],
+                        resident_overlays: profile.overlay_allocs(),
+                        transition_workspaces: workspaces,
+                        live_handoff_buffers: vec![
+                            PricedAllocation::new(
+                                "prompt_embeddings",
+                                domain,
+                                profile.retained_conditioning_bytes,
+                            )
+                            .with_alias_group("prompt_embeddings"),
+                            PricedAllocation::new("clean_estimate_x0", domain, prev_fp32),
+                        ],
+                    }
+                }
+                crate::ChainedDenoiseTransitionMode::LatentResample {
+                    spatial_factor,
+                    temporal_factor,
+                } => {
+                    if spatial_factor.0 == 0 || spatial_factor.1 == 0 || *temporal_factor == 0 {
+                        return Err(Error::Unsupported(format!(
+                            "price_composed_chained_plan: pass {} LatentResample factors must be non-zero",
+                            pass.pass_index
+                        )));
+                    }
+                    let temp = u64::from(*temporal_factor);
+                    let dest_fp32 = next_fp32.checked_mul(temp).ok_or_else(|| {
+                        Error::Msg("latent resample destination latent overflow".into())
+                    })?;
+                    let six_buf = prev_fp32
+                        .checked_mul(2)
+                        .and_then(|lo| dest_fp32.checked_mul(4).and_then(|hi| lo.checked_add(hi)))
+                        .ok_or_else(|| {
+                            Error::Msg("latent resample transition workspace overflow".into())
+                        })?;
+                    let mut workspaces = vec![PricedAllocation::new(
+                        "latent_resample_workspace",
+                        domain,
+                        six_buf,
+                    )];
+                    if endpoint_ws > 0 {
+                        workspaces.push(PricedAllocation::new(
+                            "latent_resample_endpoint_workspace",
+                            domain,
+                            endpoint_ws,
+                        ));
+                    }
+                    TransitionOperationLiveSet {
+                        transition_id,
+                        from_operation_id: from_op_id,
+                        to_operation_id: pass_first_op_id.clone(),
+                        mechanism: TransitionMechanismKind::LatentSpatialTransition,
+                        resident_weights: vec![PricedAllocation::new(
+                            "transformer",
+                            domain,
+                            transition_transformer,
+                        )
+                        .with_alias_group("transformer")],
+                        resident_overlays: profile.overlay_allocs(),
+                        transition_workspaces: workspaces,
+                        live_handoff_buffers: vec![
+                            PricedAllocation::new(
+                                "prompt_embeddings",
+                                domain,
+                                profile.retained_conditioning_bytes,
+                            )
+                            .with_alias_group("prompt_embeddings"),
+                            PricedAllocation::new("resample_source_latent", domain, prev_fp32),
+                            PricedAllocation::new("resample_dest_latent", domain, dest_fp32),
+                        ],
+                    }
+                }
+                crate::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
+                    if *width == 0 || *height == 0 {
+                        return Err(Error::Unsupported(format!(
+                            "price_composed_chained_plan: pass {} PixelRoundTrip requires non-zero dimensions",
+                            pass.pass_index
+                        )));
+                    }
+                    let decode_pass_ref = if prev_pass.bounded_decode.is_some() {
+                        prev_pass
+                    } else {
+                        pass
+                    };
+                    let decode_ws = profile.effective_decode_workspace(
+                        decode_pass_ref,
+                        prev_pass_geom.0,
+                        prev_pass_geom.1,
+                    )?;
+                    let encode_ws = profile.scale_workspace(
+                        profile.base_vae_encode_workspace_bytes,
+                        *width,
+                        *height,
+                    )?;
+                    let codec_ws_floor = decode_ws.checked_add(encode_ws).ok_or_else(|| {
+                        Error::Msg("pixel round-trip codec workspace overflow".into())
+                    })?;
+                    if codec_ws_floor == 0 {
+                        return Err(Error::Unsupported(format!(
+                            "price_composed_chained_plan: pass {} PixelRoundTrip requires non-zero codec workspace",
+                            pass.pass_index
+                        )));
+                    }
+                    let decoded_rgb8 = u64::from(prev_pass_geom.0)
+                        .checked_mul(u64::from(prev_pass_geom.1))
+                        .and_then(|px| px.checked_mul(3))
+                        .and_then(|v| v.checked_mul(u64::from(profile.batch)))
+                        .ok_or_else(|| {
+                            Error::Msg("pixel round-trip decoded rgb overflow".into())
+                        })?;
+                    let resized_f32 = u64::from(*width)
+                        .checked_mul(u64::from(*height))
+                        .and_then(|px| px.checked_mul(3 * 4))
+                        .and_then(|v| v.checked_mul(u64::from(profile.batch)))
+                        .ok_or_else(|| {
+                            Error::Msg("pixel round-trip resized pixel buffer overflow".into())
+                        })?;
+                    let target_latent_fp32 = profile.latent_bytes(*width, *height, 4)?;
+                    let target_encode_and_renoise =
+                        target_latent_fp32.checked_mul(3).ok_or_else(|| {
+                            Error::Msg("pixel round-trip target latent overflow".into())
+                        })?;
+
+                    let mut codec_weights = vec![PricedAllocation::new(
+                        "vae_decoder",
+                        domain,
+                        profile.vae_decoder_weights_bytes,
+                    )
+                    .with_alias_group("vae_decoder")];
+                    if profile.vae_encoder_weights_bytes > 0 {
+                        codec_weights.push(
+                            PricedAllocation::new(
+                                "vae_encoder",
+                                domain,
+                                profile.vae_encoder_weights_bytes,
+                            )
+                            .with_alias_group("vae_encoder"),
+                        );
+                    }
+                    let mut codec_workspaces = vec![PricedAllocation::new(
+                        "vae_decode_workspace",
+                        domain,
+                        decode_ws,
+                    )];
+                    if encode_ws > 0 {
+                        codec_workspaces.push(PricedAllocation::new(
+                            "vae_encode_workspace",
+                            domain,
+                            encode_ws,
+                        ));
+                    }
+                    TransitionOperationLiveSet {
+                        transition_id,
+                        from_operation_id: from_op_id,
+                        to_operation_id: pass_first_op_id.clone(),
+                        mechanism: TransitionMechanismKind::LearnedComponentTransition {
+                            learned_component_workspace_bytes: codec_ws_floor,
+                        },
+                        resident_weights: codec_weights,
+                        resident_overlays: Vec::new(),
+                        transition_workspaces: codec_workspaces,
+                        live_handoff_buffers: vec![
+                            PricedAllocation::new(
+                                "prompt_embeddings",
+                                domain,
+                                profile.retained_conditioning_bytes,
+                            )
+                            .with_alias_group("prompt_embeddings"),
+                            PricedAllocation::new("pixel_round_trip_src_latent", domain, prev_fp32),
+                            PricedAllocation::new(
+                                "pixel_round_trip_decoded_rgb8",
+                                domain,
+                                decoded_rgb8,
+                            ),
+                            PricedAllocation::new(
+                                "pixel_round_trip_resized_f32",
+                                domain,
+                                resized_f32,
+                            ),
+                            PricedAllocation::new(
+                                "pixel_round_trip_target_latent_and_renoise",
+                                domain,
+                                target_encode_and_renoise,
+                            ),
+                        ],
+                    }
+                }
+                crate::ChainedDenoiseTransitionMode::RouteSupplied { .. } => {
+                    let route_ws = profile
+                        .route_supplied_transition_workspace_bytes
+                        .max(prev_fp32);
+                    TransitionOperationLiveSet {
+                        transition_id,
+                        from_operation_id: from_op_id,
+                        to_operation_id: pass_first_op_id.clone(),
+                        mechanism: TransitionMechanismKind::LatentSpatialTransition,
+                        resident_weights: vec![PricedAllocation::new(
+                            "transformer",
+                            domain,
+                            transition_transformer,
+                        )
+                        .with_alias_group("transformer")],
+                        resident_overlays: profile.overlay_allocs(),
+                        transition_workspaces: vec![PricedAllocation::new(
+                            "route_supplied_transition_workspace",
+                            domain,
+                            route_ws,
+                        )],
+                        live_handoff_buffers: vec![
+                            PricedAllocation::new(
+                                "prompt_embeddings",
+                                domain,
+                                profile.retained_conditioning_bytes,
+                            )
+                            .with_alias_group("prompt_embeddings"),
+                            PricedAllocation::new("route_supplied_handoff", domain, prev_fp32),
+                        ],
+                    }
+                }
+            };
+            transitions.push(transition_op);
+        }
+
+        // Emit one PhaseOperationLiveSet per phase inside `pass` + intra-pass transitions (e.g. low_res_start).
+        let mut prev_phase_op_id: Option<String> = None;
+        for (phase_ordinal, phase) in pass.phases.iter().enumerate() {
+            let op_id = format!(
+                "chain_pass_{}_phase_{}_{}",
+                pass.pass_index, phase.phase_index, pass.pass_role
+            );
+            let forward_ws =
+                profile.effective_forward_workspace(pass, phase.width, phase.height)?;
+            let active_latent =
+                profile.latent_bytes(phase.width, phase.height, profile.latent_dtype_bytes)?;
+            let mut retained = vec![
+                PricedAllocation::new(
+                    "prompt_embeddings",
+                    domain,
+                    profile.retained_conditioning_bytes,
+                )
+                .with_alias_group("prompt_embeddings"),
+                PricedAllocation::new(
+                    format!(
+                        "pass_{}_phase_{}_latent",
+                        pass.pass_index, phase.phase_index
+                    ),
+                    domain,
+                    active_latent,
+                ),
+            ];
+            if profile.solver_history_bytes > 0 {
+                retained.push(PricedAllocation::new(
+                    "solver_history",
+                    domain,
+                    profile.solver_history_bytes,
+                ));
+            }
+            operations.push(PhaseOperationLiveSet {
+                operation_id: op_id.clone(),
+                phase: MemoryPhase::Denoise,
+                pass_index: pass.pass_index,
+                phase_index: phase.phase_index,
+                stream_geometries: vec![profile.stream_geometry(
+                    "primary",
+                    phase.width,
+                    phase.height,
+                )],
+                resident_weights: vec![PricedAllocation::new(
+                    "transformer",
+                    domain,
+                    transformer_bytes,
+                )
+                .with_alias_group("transformer")],
+                resident_overlays: profile.overlay_allocs(),
+                concurrent_stream_activations: vec![PricedAllocation::new(
+                    format!(
+                        "pass_{}_phase_{}_forward_workspace",
+                        pass.pass_index, phase.phase_index
+                    ),
+                    domain,
+                    forward_ws,
+                )],
+                joint_workspaces: Vec::new(),
+                retained_state: retained,
+                evidence_peak: None,
+            });
+
+            if let Some(prev_op) = prev_phase_op_id.as_ref() {
+                let prev_phase = &pass.phases[phase_ordinal - 1];
+                let intra_transition = pass
+                    .transitions
+                    .iter()
+                    .find(|t| t.step == prev_phase.end_step);
+                let low_res_action = intra_transition.and_then(|t| {
+                    t.actions.iter().find_map(|a| match a {
+                        crate::PhaseTransitionAction::CleanEstimateSpatialResizeRenoise {
+                            from_width,
+                            from_height,
+                            to_width,
+                            to_height,
+                            scale_bits: _,
+                        } => Some((*from_width, *from_height, *to_width, *to_height)),
+                        _ => None,
+                    })
+                });
+                if let Some((low_w, low_h, full_w, full_h)) = low_res_action {
+                    let est_src = pass
+                        .estimate_source
+                        .unwrap_or(EstimateSource::EndpointEvaluation);
+                    let low_fp32 = profile.latent_bytes(low_w, low_h, 4)?;
+                    let full_fp32 = profile.latent_bytes(full_w, full_h, 4)?;
+                    let six_buf = low_fp32
+                        .checked_mul(2)
+                        .and_then(|lo| full_fp32.checked_mul(4).and_then(|hi| lo.checked_add(hi)))
+                        .ok_or_else(|| {
+                            Error::Msg("intra-pass low_res_start six-buffer overflow".into())
+                        })?;
+                    let snapshot_bytes = low_fp32
+                        .checked_mul(2)
+                        .ok_or_else(|| Error::Msg("intra-pass snapshot overflow".into()))?;
+                    let mut workspaces = vec![PricedAllocation::new(
+                        "low_res_start_six_buffer_workspace",
+                        domain,
+                        six_buf,
+                    )];
+                    if est_src == EstimateSource::EndpointEvaluation {
+                        let ep_ws = profile.effective_forward_workspace(pass, low_w, low_h)?;
+                        workspaces.push(PricedAllocation::new(
+                            "low_res_start_endpoint_workspace",
+                            domain,
+                            ep_ws,
+                        ));
+                    }
+                    transitions.push(TransitionOperationLiveSet {
+                        transition_id: format!(
+                            "chain_pass_{}_intra_phase_{}_to_{}",
+                            pass.pass_index, prev_phase.phase_index, phase.phase_index
+                        ),
+                        from_operation_id: prev_op.clone(),
+                        to_operation_id: op_id.clone(),
+                        mechanism: TransitionMechanismKind::LatentSpatialTransition,
+                        resident_weights: vec![PricedAllocation::new(
+                            "transformer",
+                            domain,
+                            transformer_bytes,
+                        )
+                        .with_alias_group("transformer")],
+                        resident_overlays: profile.overlay_allocs(),
+                        transition_workspaces: workspaces,
+                        live_handoff_buffers: vec![
+                            PricedAllocation::new(
+                                "prompt_embeddings",
+                                domain,
+                                profile.retained_conditioning_bytes,
+                            )
+                            .with_alias_group("prompt_embeddings"),
+                            PricedAllocation::new(
+                                "low_res_start_solver_snapshot",
+                                domain,
+                                snapshot_bytes,
+                            ),
+                        ],
+                    });
+                }
+            }
+
+            prev_phase_op_id = Some(op_id);
+            prev_pass_geom = (phase.width, phase.height);
+        }
+
+        prev_pass_last_op_id = prev_phase_op_id;
+    }
+
+    // Final decode stage at the terminal pass geometry.
+    let last_pass = plan
+        .passes
+        .last()
+        .expect("plan.passes verified non-empty above");
+    let final_decode_ws =
+        profile.effective_decode_workspace(last_pass, prev_pass_geom.0, prev_pass_geom.1)?;
+    let final_output_bytes = if is_audio {
+        profile.latent_bytes(0, 0, 4)?
+    } else {
+        u64::from(prev_pass_geom.0)
+            .checked_mul(u64::from(prev_pass_geom.1))
+            .and_then(|px| px.checked_mul(3))
+            .and_then(|v| v.checked_mul(u64::from(profile.batch)))
+            .ok_or_else(|| Error::Msg("final decoded RGB byte overflow".into()))?
+    };
+    operations.push(PhaseOperationLiveSet {
+        operation_id: "chain_final_decode".into(),
+        phase: MemoryPhase::Decode,
+        pass_index: last_pass.pass_index,
+        phase_index: 0,
+        stream_geometries: vec![profile.stream_geometry(
+            "primary",
+            prev_pass_geom.0,
+            prev_pass_geom.1,
+        )],
+        resident_weights: vec![PricedAllocation::new(
+            "vae_decoder",
+            domain,
+            profile.vae_decoder_weights_bytes,
+        )
+        .with_alias_group("vae_decoder")],
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: vec![PricedAllocation::new(
+            "final_decode_workspace",
+            domain,
+            final_decode_ws,
+        )],
+        joint_workspaces: Vec::new(),
+        retained_state: vec![PricedAllocation::new(
+            "final_decoded_output",
+            domain,
+            final_output_bytes,
+        )],
+        evidence_peak: None,
+    });
+
+    let operation_count = operations.len();
+    let transition_count = transitions.len();
+    let request_live_set_plan = RequestLiveSetPlan {
+        operations,
+        transitions,
+    };
+    let priced_domain_peak = request_live_set_plan.price_domain(domain)?;
+    let all_domain_peaks = request_live_set_plan.price_all_domains()?;
+
+    Ok(ChainedPlanLiveSetPricing {
+        domain,
+        pass_count: plan.passes.len(),
+        operation_count,
+        transition_count,
+        request_live_set_plan,
+        priced_domain_peak,
+        all_domain_peaks,
+    })
+}
+
+/// Price a [`crate::ResolvedChainedDenoisePlan`] into a [`RequestLiveSetPlan`] before loading
+/// weights (`SW-7047`, `ADM-3`, `MEM-3`), sharing the exact pricing math of
+/// [`price_composed_chained_plan`].
+pub fn price_resolved_chained_plan(
+    plan: &crate::ResolvedChainedDenoisePlan,
+    profile: &ChainedPlanPricingProfile,
+) -> Result<ChainedPlanLiveSetPricing> {
+    plan.validate()?;
+    profile.validate()?;
+    let is_audio = profile.is_audio();
+    let pixel_stride = if is_audio {
+        0
+    } else {
+        profile.vae_spatial_scale
+    };
+    let mut composed_passes = Vec::with_capacity(plan.passes.len());
+    for pass in &plan.passes {
+        let mut compiled = if is_audio {
+            crate::ComposedPassPlan::single_phase_audio(
+                pass.pass_index,
+                profile.latent_channels,
+                pass.sampler.clone(),
+                pass.guidance.unwrap_or(0.0),
+                pass.schedule.sigmas().to_vec(),
+                [
+                    crate::RenderStage::Schedule,
+                    crate::RenderStage::PromptPrep,
+                    crate::RenderStage::Encode,
+                    crate::RenderStage::Init,
+                    crate::RenderStage::Enter,
+                    crate::RenderStage::Denoise,
+                    crate::RenderStage::Exit,
+                    crate::RenderStage::PostLatent,
+                    crate::RenderStage::Decode,
+                    crate::RenderStage::Output,
+                ],
+            )?
+        } else {
+            let (w, h) = pass
+                .geometry
+                .unwrap_or((profile.reference_width, profile.reference_height));
+            crate::ComposedPassPlan::single_phase(
+                pass.pass_index,
+                w,
+                h,
+                pixel_stride,
+                profile.latent_channels,
+                pass.sampler.clone(),
+                pass.guidance.unwrap_or(0.0),
+                pass.schedule.sigmas().to_vec(),
+                None,
+            )?
+        };
+        compiled.pass_role = pass.pass_role.clone();
+        compiled.schedule_source = pass.schedule.source_kind;
+        compiled.scheduler = Some(pass.scheduler.clone());
+        compiled.denoise = pass.denoise;
+        compiled.transition_in = Some(pass.transition_in.clone());
+        compiled.estimate_source = pass.estimate_source;
+        compiled.history_policy = pass.history_policy;
+        compiled.seed_policy = Some(pass.seed_policy);
+        compiled.guidance_operator = pass.guidance_operator;
+        composed_passes.push(compiled);
+    }
+    let composed = crate::ComposedRenderPlan {
+        route_id: "resolved_chained_plan".into(),
+        backend: "shared".into(),
+        sample_count: 1,
+        request_has_phases: false,
+        pass0_has_conditioning: false,
+        resolved_feature_order: vec![crate::CHAINED_DENOISE_PASSES_FEATURE_ID.to_owned()],
+        passes: composed_passes,
+    };
+    price_composed_chained_plan(&composed, profile)
+}
+
+/// Admitted whole-chain pricing and equivalent-rung decision returned by
+/// [`admit_composed_chained_plan`] (`SW-7047`, `ADM-3`, `MEM-3`, `DEC-8`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChainedPlanAdmissionReceipt {
+    pub resolved_plan: crate::ComposedRenderPlan,
+    pub work_accounting: crate::WholeJobWorkAccounting,
+    pub pricing: ChainedPlanLiveSetPricing,
+    pub decision: EquivalentFeatureAdmissionDecision,
+}
+
+/// Validate whole-job work, price the entire composed chained plan into [`RequestLiveSetPlan`],
+/// and run [`select_equivalent_feature_admission`] against `budget` (`SW-7047`, `ADM-3`, `MEM-3`,
+/// `DEC-8`).
+///
+/// Guarantees:
+/// - `FeatureClass::Recipe` specs (including `chained_denoise_passes`, `low_res_start`, `hires_fix`)
+///   are NEVER auto-selected by admission (`skipped_non_equivalent_features` always excludes them).
+/// - When baseline peak exceeds `budget`, each structurally applicable `FeatureClass::Equivalent`
+///   rung supplied by `build_equivalent_invocation` is composed onto the chained plan, revalidated
+///   against `limits`, and re-priced via [`price_composed_chained_plan`]; the least-cost rung that
+///   fits `budget` is selected and returned in [`ChainedPlanAdmissionReceipt`].
+/// - Refuses fail-closed when even the lowest priced equivalent rung exceeds `budget` (e.g. `peak - 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn admit_composed_chained_plan<F>(
+    registry: &crate::FeatureRegistry,
+    route: &crate::FeatureRouteStructure,
+    base_plan: &crate::ComposedRenderPlan,
+    user_invocations: &[crate::FeatureInvocation],
+    profile: &ChainedPlanPricingProfile,
+    budget: MemoryBudget,
+    contract: Option<&MemoryProviderContract>,
+    limits: &crate::WholeJobWorkLimits,
+    mut build_equivalent_invocation: F,
+) -> Result<ChainedPlanAdmissionReceipt>
+where
+    F: FnMut(&DiscoveredEquivalentMeasure) -> Option<(crate::FeatureInvocation, String)>,
+{
+    let baseline_plan =
+        registry.compose_with_limits(route, base_plan.clone(), user_invocations, limits)?;
+    let baseline_work = baseline_plan.validate_whole_job_work(limits)?;
+    let baseline_pricing = price_composed_chained_plan(&baseline_plan, profile)?;
+    let baseline_peak = baseline_pricing.priced_domain_peak.request_peak_bytes;
+
+    let mut evaluated_plans: BTreeMap<
+        &'static str,
+        (
+            crate::ComposedRenderPlan,
+            crate::WholeJobWorkAccounting,
+            ChainedPlanLiveSetPricing,
+        ),
+    > = BTreeMap::new();
+
+    let mut candidate_error: Option<Error> = None;
+    let decision = select_equivalent_feature_admission(
+        registry,
+        route,
+        budget,
+        baseline_peak,
+        contract,
+        |discovered, _baseline| {
+            let (equiv_invocation, summary) = build_equivalent_invocation(discovered)?;
+            let mut candidate_invocations = user_invocations.to_vec();
+            if let Some(existing) = candidate_invocations
+                .iter_mut()
+                .find(|inv| inv.feature_id == equiv_invocation.feature_id)
+            {
+                if *existing == equiv_invocation {
+                    // Already active with identical parameters in baseline_plan; skip duplicate.
+                    return None;
+                }
+                *existing = equiv_invocation;
+            } else {
+                candidate_invocations.push(equiv_invocation);
+            }
+            let candidate_plan = match registry.compose_with_limits(
+                route,
+                base_plan.clone(),
+                &candidate_invocations,
+                limits,
+            ) {
+                Ok(plan) => plan,
+                Err(Error::Unsupported(_)) | Err(Error::WholeJobWorkRefused(_)) => return None,
+                Err(err) => {
+                    if candidate_error.is_none() {
+                        candidate_error = Some(err);
+                    }
+                    return None;
+                }
+            };
+            let candidate_work = match candidate_plan.validate_whole_job_work(limits) {
+                Ok(work) => work,
+                Err(Error::Unsupported(_)) | Err(Error::WholeJobWorkRefused(_)) => return None,
+                Err(err) => {
+                    if candidate_error.is_none() {
+                        candidate_error = Some(err);
+                    }
+                    return None;
+                }
+            };
+            let candidate_pricing = match price_composed_chained_plan(&candidate_plan, profile) {
+                Ok(pricing) => pricing,
+                Err(Error::Unsupported(_)) => return None,
+                Err(err) => {
+                    if candidate_error.is_none() {
+                        candidate_error = Some(err);
+                    }
+                    return None;
+                }
+            };
+            let peak = candidate_pricing.priced_domain_peak.request_peak_bytes;
+            evaluated_plans.insert(
+                discovered.feature_id,
+                (candidate_plan, candidate_work, candidate_pricing),
+            );
+            Some((peak, summary))
+        },
+    );
+    if let Some(err) = candidate_error {
+        return Err(err);
+    }
+    let decision = decision.map_err(Error::from)?;
+
+    if let Some(selected) = &decision.selected {
+        let (resolved_plan, work_accounting, pricing) =
+            evaluated_plans.remove(selected.feature_id).ok_or_else(|| {
+                Error::Msg(format!(
+                    "admit_composed_chained_plan: missing re-priced plan for selected feature '{}'",
+                    selected.feature_id
+                ))
+            })?;
+        Ok(ChainedPlanAdmissionReceipt {
+            resolved_plan,
+            work_accounting,
+            pricing,
+            decision,
+        })
+    } else {
+        Ok(ChainedPlanAdmissionReceipt {
+            resolved_plan: baseline_plan,
+            work_accounting: baseline_work,
+            pricing: baseline_pricing,
+            decision,
+        })
+    }
+}
+
+#[cfg(test)]
+mod sw_7047_chained_pricing_tests {
+    use super::*;
+    use crate::{
+        BlockResidencyFeature, BoundedAttentionFeature, BoundedDecodeFeature,
+        ChainedDenoisePassDefaults, ChainedDenoisePassEntry, ChainedDenoisePassesFeature,
+        ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode, ComposedPassPlan,
+        ComposedRenderPlan, EstimateSource, FeatureInvocation, FeatureParameters, FeatureRegistry,
+        FeatureRouteStructure, HeadChunkedAttentionFeature, HiresFixFeature, LowResStartFeature,
+        Modality, Pass0ConditioningRequirement, WholeJobWorkLimits,
+    };
+
+    fn image_route() -> FeatureRouteStructure {
+        FeatureRouteStructure {
+            route_id: "flux1_dev_chained_pricing_fixture".into(),
+            family: "flux".into(),
+            backend: "mlx".into(),
+            modality: Modality::Image,
+            is_diffusion_route: true,
+            has_render_plan: true,
+            has_packed_image_trajectory: true,
+            supports_spatial_unpack_repack: true,
+            supports_clean_estimate_renoise_transition: true,
+            pass0_conditioning: Pass0ConditioningRequirement::NoiseStartSupported,
+            conditioning_modules: Vec::new(),
+            supports_multiphase_denoise: false,
+            supports_produced_reference_multipass: true,
+            supports_expert_switching: false,
+            supports_pag: true,
+            default_executed_steps: Some(8),
+            pixel_stride: Some(16),
+            token_width: Some(64),
+            min_size: Some(256),
+            tiling_law: Some(crate::latent_codec::KL2D_FLUX2_TILING_LAW),
+            supports_bounded_attention: true,
+            streamable_block_count: Some(19),
+        }
+    }
+
+    fn audio_route() -> FeatureRouteStructure {
+        FeatureRouteStructure {
+            route_id: "moss_sfx_v2_chained_pricing_fixture".into(),
+            family: "moss_sfx".into(),
+            backend: "candle".into(),
+            modality: Modality::Audio,
+            is_diffusion_route: true,
+            has_render_plan: true,
+            has_packed_image_trajectory: false,
+            supports_spatial_unpack_repack: false,
+            supports_clean_estimate_renoise_transition: false,
+            pass0_conditioning: Pass0ConditioningRequirement::NoiseStartSupported,
+            conditioning_modules: Vec::new(),
+            supports_multiphase_denoise: false,
+            supports_produced_reference_multipass: false,
+            supports_expert_switching: false,
+            supports_pag: false,
+            default_executed_steps: Some(8),
+            pixel_stride: None,
+            token_width: Some(128),
+            min_size: None,
+            tiling_law: None,
+            supports_bounded_attention: false,
+            streamable_block_count: None,
+        }
+    }
+
+    fn base_image_plan(
+        route: &FeatureRouteStructure,
+        width: u32,
+        height: u32,
+    ) -> ComposedRenderPlan {
+        let pass = ComposedPassPlan::single_phase(
+            0,
+            width,
+            height,
+            16,
+            64,
+            "euler",
+            3.5,
+            vec![1.0, 0.75, 0.5, 0.25, 0.0],
+            None,
+        )
+        .unwrap();
+        ComposedRenderPlan {
+            route_id: route.route_id.clone(),
+            backend: route.backend.clone(),
+            sample_count: 1,
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: Vec::new(),
+            passes: vec![pass],
+        }
+    }
+
+    fn image_profile() -> ChainedPlanPricingProfile {
+        let mut p = ChainedPlanPricingProfile::image(
+            MemoryBudgetDomain::UnifiedMemory,
+            1,
+            16,
+            8,
+            1024,
+            1024,
+            512 * 1024 * 1024,  // conditioning weights
+            4096 * 1024 * 1024, // transformer weights
+            256 * 1024 * 1024,  // vae decoder weights
+            256 * 1024 * 1024,  // vae encoder weights
+            512 * 1024 * 1024,  // base forward workspace @ 1024x1024
+            256 * 1024 * 1024,  // base vae decode workspace @ 1024x1024
+            192 * 1024 * 1024,  // base vae encode workspace @ 1024x1024
+        );
+        p.bounded_decode_workspace_bytes = Some(64 * 1024 * 1024);
+        p.bounded_attention_workspace_bytes = Some(192 * 1024 * 1024);
+        p.head_chunked_attention_workspace_bytes = Some(256 * 1024 * 1024);
+        p.block_residency_transformer_weights_bytes = Some(1536 * 1024 * 1024);
+        p
+    }
+
+    #[test]
+    fn sw7047_prices_all_chained_transitions_low_res_hires_and_audio_distinct_from_retained_bytes()
+    {
+        let registry = FeatureRegistry::standard();
+        let route = image_route();
+        let profile = image_profile();
+        let limits = WholeJobWorkLimits::v1();
+
+        // 1. Continue vs Renoise(PreviousEvaluation) vs Renoise(EndpointEvaluation) vs LatentResample vs PixelRoundTrip
+        let single_plan = base_image_plan(&route, 1024, 1024);
+        let single_priced = price_composed_chained_plan(&single_plan, &profile).unwrap();
+
+        let continue_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(4, 1.0),
+            ChainedDenoisePassEntry {
+                steps: Some(4),
+                denoise: Some(0.5),
+                transition: Some(ChainedDenoiseTransitionMode::Continue),
+                ..Default::default()
+            },
+        ]);
+        let continue_plan = registry
+            .compose_with_limits(
+                &route,
+                base_image_plan(&route, 1024, 1024),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: continue_spec,
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+                &limits,
+            )
+            .unwrap();
+        let continue_priced = price_composed_chained_plan(&continue_plan, &profile).unwrap();
+        assert_eq!(continue_priced.transition_count, 1);
+        // Continue adds NO transition workspace beyond the pass peak.
+        assert!(
+            continue_priced.priced_domain_peak.max_transition_peak_bytes
+                <= continue_priced.priced_domain_peak.max_operation_peak_bytes
+        );
+        assert_eq!(
+            continue_priced.priced_domain_peak.request_peak_bytes,
+            single_priced.priced_domain_peak.request_peak_bytes
+        );
+
+        let renoise_prev_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(4, 1.0),
+            ChainedDenoisePassEntry {
+                steps: Some(4),
+                denoise: Some(0.5),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                estimate_source: Some(EstimateSource::PreviousEvaluation),
+                ..Default::default()
+            },
+        ]);
+        let renoise_ep_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(4, 1.0),
+            ChainedDenoisePassEntry {
+                steps: Some(4),
+                denoise: Some(0.5),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                estimate_source: Some(EstimateSource::EndpointEvaluation),
+                ..Default::default()
+            },
+        ]);
+        let renoise_prev = price_composed_chained_plan(
+            &registry
+                .compose_with_limits(
+                    &route,
+                    base_image_plan(&route, 1024, 1024),
+                    &[FeatureInvocation {
+                        feature_id: ChainedDenoisePassesFeature::ID.into(),
+                        parameters: FeatureParameters::ChainedDenoisePasses {
+                            spec: renoise_prev_spec,
+                            pass_schedules: Vec::new(),
+                        },
+                    }],
+                    &limits,
+                )
+                .unwrap(),
+            &profile,
+        )
+        .unwrap();
+        let renoise_ep = price_composed_chained_plan(
+            &registry
+                .compose_with_limits(
+                    &route,
+                    base_image_plan(&route, 1024, 1024),
+                    &[FeatureInvocation {
+                        feature_id: ChainedDenoisePassesFeature::ID.into(),
+                        parameters: FeatureParameters::ChainedDenoisePasses {
+                            spec: renoise_ep_spec,
+                            pass_schedules: Vec::new(),
+                        },
+                    }],
+                    &limits,
+                )
+                .unwrap(),
+            &profile,
+        )
+        .unwrap();
+        // EndpointEvaluation transition includes endpoint forward workspace above PreviousEvaluation!
+        assert!(
+            renoise_ep.priced_domain_peak.max_transition_peak_bytes
+                > renoise_prev.priced_domain_peak.max_transition_peak_bytes
+        );
+
+        // 2. LatentResample 2x scales pass 1 geometry (2048x2048) and charges LatentSpatialTransition workspace.
+        let resample_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(4, 1.0),
+            ChainedDenoisePassEntry {
+                steps: Some(4),
+                denoise: Some(0.5),
+                transition: Some(ChainedDenoiseTransitionMode::LatentResample {
+                    spatial_factor: (2, 2),
+                    temporal_factor: 1,
+                }),
+                estimate_source: Some(EstimateSource::PreviousEvaluation),
+                ..Default::default()
+            },
+        ]);
+        let resample_plan = registry
+            .compose_with_limits(
+                &route,
+                base_image_plan(&route, 1024, 1024),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: resample_spec,
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+                &limits,
+            )
+            .unwrap();
+        let resample_priced = price_composed_chained_plan(&resample_plan, &profile).unwrap();
+        assert!(
+            resample_priced.priced_domain_peak.request_peak_bytes
+                > single_priced.priced_domain_peak.request_peak_bytes
+        );
+
+        // 3. low_res_start (pass 0 only) + user chain + hires_fix (PixelRoundTrip LearnedComponentTransition)
+        let composed_all = registry
+            .compose_with_limits(
+                &route,
+                base_image_plan(&route, 1024, 1024),
+                &[
+                    FeatureInvocation {
+                        feature_id: ChainedDenoisePassesFeature::ID.into(),
+                        parameters: FeatureParameters::ChainedDenoisePasses {
+                            spec: ChainedDenoisePassesSpec::new(vec![
+                                ChainedDenoisePassEntry::new(6, 1.0),
+                                ChainedDenoisePassEntry::new(4, 0.5),
+                            ]),
+                            pass_schedules: Vec::new(),
+                        },
+                    },
+                    FeatureInvocation {
+                        feature_id: LowResStartFeature::ID.into(),
+                        parameters: FeatureParameters::LowResStart {
+                            k: 3,
+                            scale: Some(0.5),
+                        },
+                    },
+                    FeatureInvocation {
+                        feature_id: HiresFixFeature::ID.into(),
+                        parameters: FeatureParameters::HiresFix {
+                            width: 2048,
+                            height: 2048,
+                            steps: 4,
+                            strength: Some(0.4),
+                            sigmas: vec![0.4, 0.3, 0.2, 0.1, 0.0],
+                        },
+                    },
+                ],
+                &limits,
+            )
+            .unwrap();
+        let composed_work = composed_all.validate_whole_job_work(&limits).unwrap();
+        let composed_priced = price_composed_chained_plan(&composed_all, &profile).unwrap();
+        assert_eq!(composed_priced.pass_count, 3);
+        // 3 transitions: intra-pass low_res_start on pass 0, inter-pass 0->1 Renoise, inter-pass 1->2 hires_fix PixelRoundTrip!
+        assert_eq!(composed_priced.transition_count, 3);
+        assert!(composed_priced
+            .request_live_set_plan
+            .transitions
+            .iter()
+            .any(|t| matches!(
+                t.mechanism,
+                TransitionMechanismKind::LearnedComponentTransition {
+                    learned_component_workspace_bytes
+                } if learned_component_workspace_bytes > 0
+            )));
+        // Peak simultaneous working set (GB-scale) is strictly distinct from SW-7046's retained output bytes!
+        assert_ne!(
+            composed_priced.priced_domain_peak.request_peak_bytes,
+            composed_work.retained_output_bytes
+        );
+        assert!(
+            composed_priced.priced_domain_peak.request_peak_bytes
+                > composed_work.retained_output_bytes
+        );
+
+        // 4. ResolvedChainedDenoisePlan direct pricing agrees with ComposedRenderPlan pricing.
+        let resolved = crate::resolve_chained_denoise_plan(
+            "sw7047_test",
+            &ChainedDenoisePassesSpec::new(vec![
+                ChainedDenoisePassEntry::new(4, 1.0),
+                ChainedDenoisePassEntry {
+                    steps: Some(4),
+                    denoise: Some(0.5),
+                    transition: Some(ChainedDenoiseTransitionMode::PixelRoundTrip {
+                        width: 2048,
+                        height: 2048,
+                    }),
+                    ..Default::default()
+                },
+            ]),
+            42,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &ChainedDenoisePassDefaults::new(4, "euler", "normal").with_geometry(1024, 1024),
+            |_idx, _sched, steps| {
+                Ok((0..=steps)
+                    .map(|i| 1.0 - (i as f32) / (steps as f32))
+                    .collect())
+            },
+        )
+        .unwrap();
+        let resolved_priced = price_resolved_chained_plan(&resolved, &profile).unwrap();
+        assert_eq!(resolved_priced.pass_count, 2);
+        assert_eq!(resolved_priced.transition_count, 1);
+        assert!(resolved_priced
+            .all_domain_peaks
+            .contains_key(&MemoryBudgetDomain::UnifiedMemory));
+
+        // 5. Audio chained pricing (1D audio latent dimensions, Continue/Renoise).
+        let a_route = audio_route();
+        let a_profile = ChainedPlanPricingProfile::audio(
+            MemoryBudgetDomain::DeviceVram,
+            1,
+            128,
+            1500,
+            30_000,
+            256 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            128 * 1024 * 1024,
+            256 * 1024 * 1024,
+            96 * 1024 * 1024,
+        );
+        let a_base = ComposedRenderPlan {
+            route_id: a_route.route_id.clone(),
+            backend: a_route.backend.clone(),
+            sample_count: 1,
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: Vec::new(),
+            passes: vec![ComposedPassPlan::single_phase_audio(
+                0,
+                128,
+                "flow-match-euler",
+                4.0,
+                vec![1.0, 0.5, 0.0],
+                [
+                    crate::RenderStage::Schedule,
+                    crate::RenderStage::PromptPrep,
+                    crate::RenderStage::Encode,
+                    crate::RenderStage::Init,
+                    crate::RenderStage::Enter,
+                    crate::RenderStage::Denoise,
+                    crate::RenderStage::Exit,
+                    crate::RenderStage::PostLatent,
+                    crate::RenderStage::Decode,
+                    crate::RenderStage::Output,
+                ],
+            )
+            .unwrap()],
+        };
+        let a_composed = registry
+            .compose_with_limits(
+                &a_route,
+                a_base,
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: ChainedDenoisePassesSpec::new(vec![
+                            ChainedDenoisePassEntry::new(4, 1.0),
+                            ChainedDenoisePassEntry::new(4, 0.5),
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+                &limits,
+            )
+            .unwrap();
+        let a_priced = price_composed_chained_plan(&a_composed, &a_profile).unwrap();
+        assert_eq!(a_priced.pass_count, 2);
+        assert_eq!(a_priced.transition_count, 1);
+        assert!(a_priced
+            .all_domain_peaks
+            .contains_key(&MemoryBudgetDomain::DeviceVram));
+        assert!(!a_priced
+            .all_domain_peaks
+            .contains_key(&MemoryBudgetDomain::UnifiedMemory));
+    }
+
+    #[test]
+    fn sw7047_admission_budget_boundaries_never_auto_select_recipe_and_compose_equivalent_rungs() {
+        let registry = FeatureRegistry::standard();
+        let route = image_route();
+        let profile = image_profile();
+        let limits = WholeJobWorkLimits::v1();
+        let base = base_image_plan(&route, 1024, 1024);
+        let user_invocations = vec![FeatureInvocation {
+            feature_id: ChainedDenoisePassesFeature::ID.into(),
+            parameters: FeatureParameters::ChainedDenoisePasses {
+                spec: ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(4, 1.0),
+                    ChainedDenoisePassEntry {
+                        steps: Some(4),
+                        denoise: Some(0.5),
+                        transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                        estimate_source: Some(EstimateSource::PreviousEvaluation),
+                        ..Default::default()
+                    },
+                ]),
+                pass_schedules: Vec::new(),
+            },
+        }];
+
+        let equiv_builder =
+            |discovered: &DiscoveredEquivalentMeasure| -> Option<(FeatureInvocation, String)> {
+                match discovered.feature_id {
+                    BoundedDecodeFeature::ID => Some((
+                        FeatureInvocation {
+                            feature_id: BoundedDecodeFeature::ID.into(),
+                            parameters: FeatureParameters::BoundedDecode {
+                                tile_edge: 512,
+                                overlap: 64,
+                            },
+                        },
+                        "tile=512/64".into(),
+                    )),
+                    BoundedAttentionFeature::ID => Some((
+                        FeatureInvocation {
+                            feature_id: BoundedAttentionFeature::ID.into(),
+                            parameters: FeatureParameters::BoundedAttention {
+                                max_score_elements: 2048,
+                                chunk_axis: crate::attention::AttnChunkAxis::QueryRows,
+                            },
+                        },
+                        "max_score_elements=2048".into(),
+                    )),
+                    HeadChunkedAttentionFeature::ID => Some((
+                        FeatureInvocation {
+                            feature_id: HeadChunkedAttentionFeature::ID.into(),
+                            parameters: FeatureParameters::HeadChunkedAttention {
+                                head_chunk_size: 8,
+                            },
+                        },
+                        "head_chunk_size=8".into(),
+                    )),
+                    BlockResidencyFeature::ID => Some((
+                        FeatureInvocation {
+                            feature_id: BlockResidencyFeature::ID.into(),
+                            parameters: FeatureParameters::BlockResidency { window_size: 4 },
+                        },
+                        "window_size=4".into(),
+                    )),
+                    _ => None,
+                }
+            };
+
+        // Compute baseline peak first.
+        let baseline_plan = registry
+            .compose_with_limits(&route, base.clone(), &user_invocations, &limits)
+            .unwrap();
+        let baseline_peak = price_composed_chained_plan(&baseline_plan, &profile)
+            .unwrap()
+            .priced_domain_peak
+            .request_peak_bytes;
+
+        // 1. Exact fit at baseline_peak -> Resident (no equivalent rung needed); Recipe specs skipped!
+        let exact_fit_budget = MemoryBudget {
+            total_bytes: baseline_peak,
+            committed_bytes: 0,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        };
+        let receipt_exact = admit_composed_chained_plan(
+            &registry,
+            &route,
+            &base,
+            &user_invocations,
+            &profile,
+            exact_fit_budget,
+            None,
+            &limits,
+            equiv_builder,
+        )
+        .unwrap();
+        assert!(receipt_exact.decision.selected.is_none());
+        assert_eq!(
+            receipt_exact.decision.bridged_strategy,
+            MemoryStrategy::Resident
+        );
+        assert!(receipt_exact
+            .decision
+            .skipped_non_equivalent_features
+            .contains(&ChainedDenoisePassesFeature::ID));
+        assert!(receipt_exact
+            .decision
+            .skipped_non_equivalent_features
+            .contains(&LowResStartFeature::ID));
+        assert!(receipt_exact
+            .decision
+            .skipped_non_equivalent_features
+            .contains(&HiresFixFeature::ID));
+
+        // 2. Budget = baseline_peak - 1 byte -> automatically selects least-cost equivalent rung
+        //    (head_chunked_attention or bounded_attention in R3), recomposes, revalidates, and re-prices!
+        let tight_budget = MemoryBudget {
+            total_bytes: baseline_peak - 1,
+            committed_bytes: 0,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        };
+        let receipt_rung = admit_composed_chained_plan(
+            &registry,
+            &route,
+            &base,
+            &user_invocations,
+            &profile,
+            tight_budget,
+            None,
+            &limits,
+            equiv_builder,
+        )
+        .unwrap();
+        let chosen = receipt_rung
+            .decision
+            .selected
+            .as_ref()
+            .expect("must select an equivalent rung when baseline exceeds budget by 1 byte");
+        assert!(
+            chosen.feature_id == HeadChunkedAttentionFeature::ID
+                || chosen.feature_id == BoundedAttentionFeature::ID
+        );
+        assert!(receipt_rung.pricing.priced_domain_peak.request_peak_bytes < baseline_peak);
+        assert!(receipt_rung
+            .resolved_plan
+            .resolved_feature_order
+            .iter()
+            .any(|id| id == chosen.feature_id));
+
+        // 3. Budget below lowest equivalent rung (block_residency peak - 1) -> refuses fail-closed!
+        let r4_plan = registry
+            .compose_with_limits(
+                &route,
+                base.clone(),
+                &[
+                    user_invocations[0].clone(),
+                    FeatureInvocation {
+                        feature_id: BlockResidencyFeature::ID.into(),
+                        parameters: FeatureParameters::BlockResidency { window_size: 4 },
+                    },
+                ],
+                &limits,
+            )
+            .unwrap();
+        let lowest_r4_peak = price_composed_chained_plan(&r4_plan, &profile)
+            .unwrap()
+            .priced_domain_peak
+            .request_peak_bytes;
+
+        // Exact fit at lowest_r4_peak admits block_residency:
+        let r4_exact_receipt = admit_composed_chained_plan(
+            &registry,
+            &route,
+            &base,
+            &user_invocations,
+            &profile,
+            MemoryBudget {
+                total_bytes: lowest_r4_peak,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            None,
+            &limits,
+            equiv_builder,
+        )
+        .unwrap();
+        assert_eq!(
+            r4_exact_receipt
+                .decision
+                .selected
+                .as_ref()
+                .unwrap()
+                .feature_id,
+            BlockResidencyFeature::ID
+        );
+
+        // One byte under lowest_r4_peak refuses fail-closed without ever selecting a Recipe:
+        let refused = admit_composed_chained_plan(
+            &registry,
+            &route,
+            &base,
+            &user_invocations,
+            &profile,
+            MemoryBudget {
+                total_bytes: lowest_r4_peak - 1,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            None,
+            &limits,
+            equiv_builder,
+        );
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn sw7047_modality_mismatch_both_directions_and_temporal_resample_and_duplicate_rung_fixes() {
+        let registry = FeatureRegistry::standard();
+        let img_route = image_route();
+        let img_profile = image_profile();
+        let aud_route = audio_route();
+        let aud_profile = ChainedPlanPricingProfile::audio(
+            MemoryBudgetDomain::DeviceVram,
+            1,
+            128,
+            1500,
+            30_000,
+            256 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            128 * 1024 * 1024,
+            256 * 1024 * 1024,
+            96 * 1024 * 1024,
+        );
+        let img_plan = base_image_plan(&img_route, 1024, 1024);
+        let aud_plan = ComposedRenderPlan {
+            route_id: aud_route.route_id.clone(),
+            backend: aud_route.backend.clone(),
+            sample_count: 1,
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: Vec::new(),
+            passes: vec![ComposedPassPlan::single_phase_audio(
+                0,
+                128,
+                "flow-match-euler",
+                4.0,
+                vec![1.0, 0.5, 0.0],
+                [
+                    crate::RenderStage::Schedule,
+                    crate::RenderStage::PromptPrep,
+                    crate::RenderStage::Encode,
+                    crate::RenderStage::Init,
+                    crate::RenderStage::Enter,
+                    crate::RenderStage::Denoise,
+                    crate::RenderStage::Exit,
+                    crate::RenderStage::PostLatent,
+                    crate::RenderStage::Decode,
+                    crate::RenderStage::Output,
+                ],
+            )
+            .unwrap()],
+        };
+
+        // Finding 2: BOTH mismatch directions fail closed with Error::Unsupported.
+        let img_with_aud = price_composed_chained_plan(&img_plan, &aud_profile).unwrap_err();
+        assert!(matches!(img_with_aud, Error::Unsupported(_)));
+        assert!(
+            img_with_aud
+                .to_string()
+                .contains("image ComposedRenderPlan"),
+            "{img_with_aud}"
+        );
+
+        let aud_with_img = price_composed_chained_plan(&aud_plan, &img_profile).unwrap_err();
+        assert!(matches!(aud_with_img, Error::Unsupported(_)));
+        assert!(
+            aud_with_img
+                .to_string()
+                .contains("audio ComposedRenderPlan"),
+            "{aud_with_img}"
+        );
+
+        // Finding 9a: LatentResample temporal_factor applies ONLY to destination buffers
+        // (next_fp32 * 4 * temp and resample_dest_latent = next_fp32 * temp), NOT prev_fp32 * 2.
+        let limits = WholeJobWorkLimits::v1();
+        let temporal_plan = registry
+            .compose_with_limits(
+                &img_route,
+                img_plan.clone(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: ChainedDenoisePassesSpec::new(vec![
+                            ChainedDenoisePassEntry::new(4, 1.0),
+                            ChainedDenoisePassEntry {
+                                steps: Some(4),
+                                denoise: Some(0.5),
+                                transition: Some(ChainedDenoiseTransitionMode::LatentResample {
+                                    spatial_factor: (1, 1),
+                                    temporal_factor: 3,
+                                }),
+                                estimate_source: Some(EstimateSource::PreviousEvaluation),
+                                ..Default::default()
+                            },
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+                &limits,
+            )
+            .unwrap();
+        let priced_temp = price_composed_chained_plan(&temporal_plan, &img_profile).unwrap();
+        let tr = &priced_temp.request_live_set_plan.transitions[0];
+        let prev_fp32 = img_profile.latent_bytes(1024, 1024, 4).unwrap();
+        let dest_fp32 = prev_fp32 * 3;
+        let ws = tr
+            .transition_workspaces
+            .iter()
+            .find(|a| a.id == "latent_resample_workspace")
+            .unwrap();
+        assert_eq!(ws.bytes, prev_fp32 * 2 + dest_fp32 * 4);
+        let src_handoff = tr
+            .live_handoff_buffers
+            .iter()
+            .find(|a| a.id == "resample_source_latent")
+            .unwrap();
+        let dst_handoff = tr
+            .live_handoff_buffers
+            .iter()
+            .find(|a| a.id == "resample_dest_latent")
+            .unwrap();
+        assert_eq!(src_handoff.bytes, prev_fp32);
+        assert_eq!(dst_handoff.bytes, dest_fp32);
+
+        // Finding 9b: admit_composed_chained_plan replaces/skips already-present equivalent
+        // feature IDs instead of appending duplicates.
+        let user_with_bounded_decode = vec![
+            FeatureInvocation {
+                feature_id: ChainedDenoisePassesFeature::ID.into(),
+                parameters: FeatureParameters::ChainedDenoisePasses {
+                    spec: ChainedDenoisePassesSpec::new(vec![
+                        ChainedDenoisePassEntry::new(4, 1.0),
+                        ChainedDenoisePassEntry::new(4, 0.5),
+                    ]),
+                    pass_schedules: Vec::new(),
+                },
+            },
+            FeatureInvocation {
+                feature_id: BoundedDecodeFeature::ID.into(),
+                parameters: FeatureParameters::BoundedDecode {
+                    tile_edge: 512,
+                    overlap: 64,
+                },
+            },
+        ];
+        let baseline_plan = registry
+            .compose_with_limits(
+                &img_route,
+                img_plan.clone(),
+                &user_with_bounded_decode,
+                &limits,
+            )
+            .unwrap();
+        let baseline_peak = price_composed_chained_plan(&baseline_plan, &img_profile)
+            .unwrap()
+            .priced_domain_peak
+            .request_peak_bytes;
+        let receipt = admit_composed_chained_plan(
+            &registry,
+            &img_route,
+            &img_plan,
+            &user_with_bounded_decode,
+            &img_profile,
+            MemoryBudget {
+                total_bytes: baseline_peak - 1,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            None,
+            &limits,
+            |discovered| match discovered.feature_id {
+                // Same feature ID already in user_invocations with identical params -> skipped cleanly!
+                BoundedDecodeFeature::ID => Some((
+                    FeatureInvocation {
+                        feature_id: BoundedDecodeFeature::ID.into(),
+                        parameters: FeatureParameters::BoundedDecode {
+                            tile_edge: 512,
+                            overlap: 64,
+                        },
+                    },
+                    "tile=512/64".into(),
+                )),
+                // Next rung reduces peak without colliding with user's bounded_decode!
+                BoundedAttentionFeature::ID => Some((
+                    FeatureInvocation {
+                        feature_id: BoundedAttentionFeature::ID.into(),
+                        parameters: FeatureParameters::BoundedAttention {
+                            max_score_elements: 2048,
+                            chunk_axis: crate::attention::AttnChunkAxis::QueryRows,
+                        },
+                    },
+                    "attn=2048".into(),
+                )),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            receipt.decision.selected.as_ref().map(|s| s.feature_id),
+            Some(BoundedAttentionFeature::ID)
+        );
+
+        // Finding 1C: RenderPlan::price_live_set / admit_live_set automatically invoke whole-chain
+        // pricing when chained_denoise_passes is set on the request/plan.
+        let desc = crate::ModelDescriptor {
+            id: "flux1_dev_chained_pricing_fixture",
+            family: "flux",
+            backend: "mlx",
+            modality: Modality::Image,
+            capabilities: crate::Capabilities::default(),
+            encoder_contract: None,
+            denoiser_output_latent_space: None,
+            control_kinds: None,
+            required_components: &[],
+        };
+        let chained_req = crate::GenerationRequest {
+            width: 1024,
+            height: 1024,
+            count: 1,
+            steps: Some(4),
+            seed: Some(7),
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(4, 1.0),
+                    ChainedDenoisePassEntry {
+                        steps: Some(4),
+                        denoise: Some(0.5),
+                        transition: Some(ChainedDenoiseTransitionMode::LatentResample {
+                            spatial_factor: (2, 2),
+                            temporal_factor: 1,
+                        }),
+                        estimate_source: Some(EstimateSource::PreviousEvaluation),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let render_plan = crate::RenderPlan::base_image(
+            &desc,
+            &chained_req,
+            crate::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 64,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let whole_chain = render_plan
+            .price_live_set(&img_route, &chained_req, &img_profile)
+            .unwrap();
+        assert_eq!(whole_chain.pass_count, 2);
+        assert_eq!(whole_chain.transition_count, 1);
+
+        let single_req = crate::GenerationRequest {
+            width: 1024,
+            height: 1024,
+            count: 1,
+            steps: Some(4),
+            seed: Some(7),
+            ..Default::default()
+        };
+        let single_render_plan = crate::RenderPlan::base_image(
+            &desc,
+            &single_req,
+            crate::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 64,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let single_priced = single_render_plan
+            .price_live_set(&img_route, &single_req, &img_profile)
+            .unwrap();
+        assert_eq!(single_priced.pass_count, 1);
+        assert!(
+            whole_chain.priced_domain_peak.request_peak_bytes
+                > single_priced.priced_domain_peak.request_peak_bytes
+        );
+
+        let admitted = render_plan
+            .admit_live_set(
+                &img_route,
+                &chained_req,
+                &img_profile,
+                MemoryBudget {
+                    total_bytes: whole_chain.priced_domain_peak.request_peak_bytes,
+                    committed_bytes: 0,
+                    reclaimable_bytes: 0,
+                    reserved_headroom_bytes: 0,
+                },
+                None,
+                &limits,
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(admitted.resolved_plan.passes.len(), 2);
+        assert!(admitted.decision.selected.is_none());
+    }
+}
+
 #[cfg(test)]
 mod sw_6946_tests {
     use super::*;
