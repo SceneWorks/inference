@@ -477,6 +477,11 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
         (65_535, 512, 900),
         (65_536, 512, 900),
         (65_537, 512, 900),
+        // Budgets above half a piece, which the pieces' winners would not shrink.
+        (8192, 2049, 900),
+        (8192, 4096, 900),
+        (8192, 8191, 900),
+        (12_289, 6000, 12_289),
     ] {
         // A fixed linear congruence: scores repeat about `groups / values` times.
         let rows = 4;
@@ -522,6 +527,45 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
             let expected = (0..4 * groups as u32).filter(|&t| selected[t as usize / 4] == 1.0);
             assert!(tokens.iter().copied().eq(expected), "{k} of {groups}");
         }
+    }
+}
+
+/// `largest` keeps the `k` largest of a row, as a full sort does, for every `k` against rows wider
+/// than one device sort: those a piece's winners shrink, and those only merging pairs of pieces does.
+#[test]
+fn the_largest_values_are_those_of_a_full_sort() {
+    let (_guard, device) = proof_device();
+    for (n, k) in [
+        (8192, 2048),
+        (8192, 2049),
+        (8192, 4096),
+        (8192, 8191),
+        (8193, 4096),
+        (12_289, 4097),
+        (20_000, 9000),
+        (20_000, 19_999),
+    ] {
+        let rows = 3;
+        let mut seed = 777u64;
+        let values: Vec<f32> = (0..rows * n)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 33) % 5000) as f32 / 64.0 - 1.0
+            })
+            .collect();
+        let mut expected = Vec::with_capacity(rows * k);
+        for row in values.chunks(n) {
+            let mut row = row.to_vec();
+            row.sort_by(|a, b| b.total_cmp(a));
+            expected.extend_from_slice(&row[..k]);
+        }
+        let values = Tensor::from_vec(values, (rows, n), &device).unwrap();
+        let top = largest(&values, k).unwrap();
+        assert_eq!(top.dims(), [rows, k], "{k} of {n}");
+        let top: Vec<f32> = top.flatten_all().unwrap().to_vec1().unwrap();
+        assert!(top == expected, "{k} of {n}");
     }
 }
 
