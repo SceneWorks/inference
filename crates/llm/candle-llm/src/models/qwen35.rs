@@ -7842,6 +7842,7 @@ impl StepModel for Qwen35Model {
     /// allocated here, so the request fails closed with the device's error rather than at its
     /// first forward.
     fn new_cache_for(&self, capacity: usize, overshoot: usize) -> Result<Qwen35Cache> {
+        let _timed = crate::decode::step_profile::event("allocate the sequence", capacity);
         let depth = overshoot.saturating_add(1);
         let mut cache = match self.step_kv_cache {
             KvCacheKind::Static => {

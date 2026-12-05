@@ -1096,6 +1096,7 @@ pub(crate) mod cuda {
     use candle_layers::gen_core::exec_policy::ExecPolicy;
 
     use super::*;
+    use crate::decode::step_profile::event;
     use crate::error::Error;
     use crate::primitives::decode_cache::tensor_bytes;
     use crate::primitives::host_sync::{host_sync_count, note_host_sync};
@@ -1228,6 +1229,7 @@ pub(crate) mod cuda {
 
         /// Instantiate (flags 0) and upload; the recorded graph is consumed either way.
         pub(crate) fn instantiate(mut self) -> std::result::Result<Graph, Abandoned> {
+            let _timed = event("graph: instantiate", 0);
             let mut exec: sys::CUgraphExec = std::ptr::null_mut();
             // SAFETY: `self.graph` is the live recorded graph this wrapper owns and `exec` is a
             // live out-parameter; flags 0 is a valid instantiation. On failure `exec` stays null
@@ -1291,6 +1293,7 @@ pub(crate) mod cuda {
 
     impl Drop for Graph {
         fn drop(&mut self) {
+            let _timed = event("graph: free", 0);
             if self.stream.context().bind_to_thread().is_err() {
                 return;
             }
@@ -1712,6 +1715,7 @@ pub(crate) mod cuda {
         request: StepRequest<'_>,
         base: i32,
     ) -> Result<std::result::Result<StepOutput, StepOutput>> {
+        let _timed = event("graph: eager step to compare with", 0);
         let eager = runner.model.forward_step(cache, request)?;
         if let Err(e) = cache.rollback_to(base) {
             eprintln!("[cuda-graph] cannot roll back for the self-check: {e}");
@@ -1726,6 +1730,7 @@ pub(crate) mod cuda {
     /// Compare the graph's outputs with the eager reference: `None` when bit-identical, the
     /// fallback reason otherwise.
     fn self_check(graph: &StepOutput, eager: &StepOutput, what: &str) -> Option<&'static str> {
+        let _timed = event("graph: wait and compare", 0);
         match outputs_identical(graph, eager) {
             Ok(true) => None,
             Ok(false) => {
@@ -1790,6 +1795,7 @@ pub(crate) mod cuda {
                 // Under the parameter-cache guard: every layout parameter this shape's step uploads
                 // lands in the cache the capture step then reuses (see the module docs).
                 let _htod = dev.enable_cuda_graph_htod_cache();
+                let _timed = event("graph: eager step before recording", key.tokens);
                 let out = model.forward_step(cache, request)?;
                 note_eager(None);
                 runner
@@ -1835,6 +1841,7 @@ pub(crate) mod cuda {
                     }
                 };
                 let reserved_before = reserved_graph_mem(&dev).unwrap_or(0);
+                let timed = event("graph: record", key.tokens);
                 let captured = capture(&dev, || {
                     let out = model.forward_step(
                         cache,
@@ -1850,6 +1857,7 @@ pub(crate) mod cuda {
                     stage_outputs(&logits, hidden.as_ref(), out)
                 });
                 drop(htod);
+                drop(timed);
                 // From here every failure falls back through `fall_back`, which takes the cache
                 // back to the step start: the recording advanced its Rust-side state (or part of
                 // it, on a failed step), and a launch wrote its device state.
@@ -1876,11 +1884,13 @@ pub(crate) mod cuda {
                         return fall_back(runner, cache, request, base, reason)
                     }
                 };
+                let timed = event("graph: first launch", key.tokens);
                 if let Err(e) = graph.launch() {
                     eprintln!("[cuda-graph] first launch failed: {e:?}");
                     drop(graph);
                     return fall_back(runner, cache, request, base, REASON_LAUNCH_FAILED);
                 }
+                drop(timed);
                 let launched = StepOutput {
                     logits: logits.clone(),
                     hidden: hidden.clone(),
@@ -1893,6 +1903,7 @@ pub(crate) mod cuda {
                 // Verified: leave the eager step's state in the cache (the launch wrote the same
                 // positions) and keep the graph for its first replay.
                 restore(runner, cache, base, "the capture check")?;
+                let _timed = event("graph: eager step to keep", key.tokens);
                 let eager = model.forward_step(cache, request)?;
                 note_eager(None);
                 let reserved_after = reserved_graph_mem(&dev).unwrap_or(reserved_before);
@@ -1933,6 +1944,7 @@ pub(crate) mod cuda {
                 // Verified: leave the eager step's state in the cache — a replay that wrote a
                 // stale position can still match eager's outputs this once.
                 restore(runner, cache, base, "the first-replay check")?;
+                let _timed = event("graph: eager step to keep", key.tokens);
                 let eager = model.forward_step(cache, request)?;
                 note_eager(None);
                 note_captured();
