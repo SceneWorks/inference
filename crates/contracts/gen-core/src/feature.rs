@@ -2594,6 +2594,8 @@ pub struct FeatureRouteStructure {
     pub supports_produced_reference_multipass: bool,
     pub supports_expert_switching: bool,
     pub supports_pag: bool,
+    /// Whether this route exposes a guidance axis (`Capabilities::supports_guidance`; `HOOK-4`, `PAT-1`).
+    pub supports_guidance: bool,
     pub default_executed_steps: Option<u32>,
     pub pixel_stride: Option<u32>,
     pub token_width: Option<u32>,
@@ -2890,6 +2892,7 @@ impl FeatureRouteStructure {
             supports_produced_reference_multipass,
             supports_expert_switching: false,
             supports_pag,
+            supports_guidance: descriptor.capabilities.supports_guidance,
             default_executed_steps,
             pixel_stride,
             token_width,
@@ -2970,6 +2973,7 @@ pub enum FeatureInapplicabilityCode {
     MissingProducedReferenceSupport,
     MissingExpertSwitchingSupport,
     MissingPagCapability,
+    MissingGuidanceSupport,
     MissingTilingLaw,
     SinglePassDecodeOnly,
     MissingBoundedAttentionSupport,
@@ -3004,6 +3008,7 @@ impl FeatureInapplicabilityCode {
             Self::MissingProducedReferenceSupport => "missing_produced_reference_support",
             Self::MissingExpertSwitchingSupport => "missing_expert_switching_support",
             Self::MissingPagCapability => "missing_pag_capability",
+            Self::MissingGuidanceSupport => "missing_guidance_support",
             Self::MissingTilingLaw => "missing_tiling_law",
             Self::SinglePassDecodeOnly => "single_pass_decode_only",
             Self::MissingBoundedAttentionSupport => "missing_bounded_attention_support",
@@ -3717,6 +3722,7 @@ pub enum FeatureParameters {
         scale: f32,
         layers: Vec<u32>,
     },
+    CfgZeroStar,
     InertPhaseSplit {
         step: usize,
     },
@@ -5263,6 +5269,154 @@ impl FeatureSpec for PagFeature {
     }
 }
 
+/// `"cfg_zero_star"` (`FeatureClass::Recipe`, version 1):
+/// CFG-Zero* optimal-projection classifier-free guidance (`Fan et al., 2025`, `PAT-1`, `PIPE-8`).
+///
+/// Applies structurally on every diffusion/flow route with a pre-load `RenderPlan` and an active
+/// guidance axis (`is_diffusion_route && has_render_plan && supports_guidance`, `HOOK-4`) across
+/// image, video, and audio modalities with zero family-crate edits.
+pub struct CfgZeroStarFeature;
+
+impl CfgZeroStarFeature {
+    pub const ID: &'static str = "cfg_zero_star";
+    pub const VERSION: u32 = 1;
+}
+
+impl FeatureSpec for CfgZeroStarFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Recipe
+    }
+
+    fn parameter_schema(&self, _route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        FeatureParameterSchema {
+            version: Self::VERSION,
+            parameters: Vec::new(),
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["render_plan", "diffusion_or_flow_denoiser", "guidance"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![
+                ChainedDenoisePassesFeature::ID,
+                HiresFixFeature::ID,
+                LowResStartFeature::ID,
+            ],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::GuidancePredictor,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Replace,
+            pass_scope: None,
+            result_changing: true,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        if route.modality == Modality::Vector {
+            return vec![FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::UnsupportedModality,
+                message: format!(
+                    "route '{}' has modality {:?}; cfg_zero_star applies only to diffusion/flow denoising routes",
+                    route.route_id, route.modality
+                ),
+            }];
+        }
+        let mut reasons = Vec::new();
+        if !route.is_diffusion_route {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::NonDiffusionRoute,
+                message: format!(
+                    "route '{}' uses a non-diffusion/autoregressive model binding; cfg_zero_star requires a diffusion/flow denoiser",
+                    route.route_id
+                ),
+            });
+        }
+        if !route.has_render_plan {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingRenderPlan,
+                message: format!(
+                    "route '{}' does not register a pre-load RenderPlan for cfg_zero_star",
+                    route.route_id
+                ),
+            });
+        }
+        if !route.supports_guidance {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingGuidanceSupport,
+                message: format!(
+                    "route '{}' does not expose a guidance axis (supports_guidance == false)",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::CfgZeroStar = parameters else {
+            return Err(Error::Unsupported(
+                "cfg_zero_star requires FeatureParameters::CfgZeroStar".into(),
+            ));
+        };
+        if plan.passes.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: composed plan has no passes for cfg_zero_star",
+                route.route_id
+            )));
+        }
+        for pass in &plan.passes {
+            if let Some(existing) = pass.guidance_operator {
+                if existing != crate::guidance::GuidanceOperator::CfgZeroStar {
+                    return Err(Error::Unsupported(format!(
+                        "{}: cfg_zero_star conflicts with explicit pass {} guidance_operator '{}'",
+                        route.route_id,
+                        pass.pass_index,
+                        existing.name()
+                    )));
+                }
+            }
+        }
+        for pass in &mut plan.passes {
+            pass.guidance_operator = Some(crate::guidance::GuidanceOperator::CfgZeroStar);
+        }
+        Ok(())
+    }
+}
+
 /// `"inert_phase_split"` (`FeatureClass::Equivalent`, version 1):
 /// Proof-only result-equivalent phase boundary split over a single schedule.
 pub struct InertPhaseSplitFeature;
@@ -6109,6 +6263,7 @@ impl FeatureRegistry {
                 Box::new(KreaMultiphaseFeature),
                 Box::new(WanExpertSwitchFeature),
                 Box::new(PagFeature),
+                Box::new(CfgZeroStarFeature),
                 Box::new(InertPhaseSplitFeature),
                 Box::new(BoundedDecodeFeature),
                 Box::new(BoundedAttentionFeature),
@@ -6564,6 +6719,7 @@ mod tests {
             supports_produced_reference_multipass: true,
             supports_expert_switching: true,
             supports_pag: true,
+            supports_guidance: true,
             default_executed_steps: Some(20),
             pixel_stride: Some(16),
             token_width: Some(64),
@@ -6648,6 +6804,7 @@ mod tests {
                 scale: 1.5,
                 layers: vec![28],
             },
+            CfgZeroStarFeature::ID => FeatureParameters::CfgZeroStar,
             InertPhaseSplitFeature::ID => FeatureParameters::InertPhaseSplit { step: 10 },
             BoundedDecodeFeature::ID => FeatureParameters::BoundedDecode {
                 tile_edge: 512,
