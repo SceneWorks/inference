@@ -221,14 +221,15 @@ pub mod train;
 // provider crate drive the shared gen-core callback samplers.
 pub mod sampler;
 pub use sampler::{
-    combine_guidance_operator, combine_pass_guidance, curated_sampler_names,
-    curated_scheduler_names, menu_with_aliases, resample_candle_latent_bilinear,
+    active_pass_guidance_operator, combine_guidance_operator, combine_pass_guidance,
+    curated_sampler_names, curated_scheduler_names, menu_with_aliases,
+    resample_candle_latent_bilinear, resample_candle_latent_bilinear_with_geometry,
     resolve_flow_schedule, resolve_flow_schedule_with_shift, resolve_schedule,
     run_av_curated_sampler, run_candle_chained_denoise_plan, run_candle_planned_denoise,
     run_curated_sampler, run_curated_sampler_with_phase_transition_spans, run_flow_sampler,
     run_flow_sampler_spans, run_flow_sampler_with_phase_transition_spans, run_scm_sampler,
-    run_scm_sampler_from, AvLatents, CandleAvLatentOps, CandleChainedPassCallbacks,
-    CandleCuratedPassDriver, CandleLatentOps, CandlePhaseTransitionFn,
+    run_scm_sampler_from, with_pass_guidance_operator, AvLatents, CandleAvLatentOps,
+    CandleChainedPassCallbacks, CandleCuratedPassDriver, CandleLatentOps, CandlePhaseTransitionFn,
     NoopCandleChainedPassCallbacks, ScmDriver, ScmScheduler, SCM_DEFAULT_INTERMEDIATE_TIMESTEP,
     SCM_DEFAULT_MAX_TIMESTEP, SCM_SIGMA_DATA,
 };

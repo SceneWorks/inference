@@ -376,10 +376,11 @@ impl TryFrom<&GenerationRequest> for AudioInputs {
                         )));
                     }
                     crate::ChainedDenoiseTransitionMode::LatentResample {
-                        spatial_factor, ..
-                    } if spatial_factor != (1, 1) => {
+                        spatial_factor,
+                        temporal_factor,
+                    } => {
                         return Err(Error::Unsupported(format!(
-                            "audio_render_plan: chained_denoise_passes pass {index} cannot use spatial LatentResample(spatial_factor={spatial_factor:?}) on audio route"
+                            "audio_render_plan: chained_denoise_passes pass {index} cannot use LatentResample(spatial={spatial_factor:?}, temporal={temporal_factor}) on audio route"
                         )));
                     }
                     _ => {}

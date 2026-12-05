@@ -228,6 +228,57 @@ pub fn combine_pass_guidance(
     .map_err(CandleError::from)
 }
 
+std::thread_local! {
+    static ACTIVE_PASS_GUIDANCE_OPERATOR: std::cell::Cell<
+        Option<gen_core::guidance::GuidanceOperator>,
+    > = const { std::cell::Cell::new(None) };
+}
+
+/// Active [`gen_core::guidance::GuidanceOperator`] for the currently executing chained pass on
+/// this thread, or `None` outside chained execution (`SW-7047`, `PAT-1`).
+pub fn active_pass_guidance_operator() -> Option<gen_core::guidance::GuidanceOperator> {
+    ACTIVE_PASS_GUIDANCE_OPERATOR.with(|cell| cell.get())
+}
+
+/// Run `f` with `operator` bound as the active chained-pass guidance operator on this thread
+/// (`SW-7047`, `PAT-1`). Always restores the prior value on return or unwind.
+pub fn with_pass_guidance_operator<R>(
+    operator: Option<gen_core::guidance::GuidanceOperator>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<gen_core::guidance::GuidanceOperator>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_PASS_GUIDANCE_OPERATOR.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = ACTIVE_PASS_GUIDANCE_OPERATOR.with(|cell| cell.replace(operator));
+    let _restore = Restore(prev);
+    f()
+}
+
+fn stochastic_draws_for_step(
+    solver: gen_core::sampling::Solver,
+    sigma: f32,
+    next_sigma: f32,
+) -> u64 {
+    if sigma <= 0.0 || next_sigma <= 0.0 {
+        return 0;
+    }
+    match solver {
+        gen_core::sampling::Solver::EulerAncestral
+        | gen_core::sampling::Solver::Lcm
+        | gen_core::sampling::Solver::ErSde
+        | gen_core::sampling::Solver::Dpmpp2mSde => 1,
+        gen_core::sampling::Solver::DpmppSde => 2,
+        gen_core::sampling::Solver::Euler
+        | gen_core::sampling::Solver::Heun
+        | gen_core::sampling::Solver::Dpmpp2m
+        | gen_core::sampling::Solver::UniPc
+        | gen_core::sampling::Solver::Ddim => 0,
+    }
+}
+
 // =================================================================================================
 // Curated-sampler driver (epic 7114 P4, sc-7123): the per-engine adoption seam. The candle twin of
 // mlx-gen's `run_curated_sampler` / `run_flow_sampler` / `resolve_schedule` (`mlx-gen/src/sampler.rs`),
@@ -380,6 +431,24 @@ pub fn run_curated_sampler_with_phase_transition_spans(
     mut on_phase_boundary: Option<&mut CandlePhaseTransitionFn<'_>>,
 ) -> Result<Tensor> {
     use gen_core::sampling::{denoise as gc_denoise, SolverRunState};
+
+    if let Some(run) = phase_scope {
+        if let Some(chained_spec) = run.plan().chained_denoise_passes() {
+            return run_candle_chained_from_render_run(
+                run,
+                chained_spec,
+                sampler_name,
+                ms,
+                sigmas,
+                first_phase_active,
+                latents,
+                seed,
+                cancel,
+                on_progress,
+                predict,
+            );
+        }
+    }
 
     let ops = CandleLatentOps;
     let total = sigmas.len().saturating_sub(1).max(1) as u32;
@@ -1358,13 +1427,33 @@ impl CandleChainedPassCallbacks for NoopCandleChainedPassCallbacks {}
 
 /// Bilinear latent spatial resampler shared by Candle `LatentResample` pass transitions (`SW-7047`).
 ///
-/// Supports `[B, C, H, W]`, `[B, C, 1, H, W]`, and 2×2-packed `[B, T, C*4]` latents using
+/// Supports `[B, C, H, W]`, `[B, C, 1, H, W]`, and packed `[B, T, C*patch^2]` latents using
 /// `gen_core`'s exact half-pixel bilinear resize math, preserving tensor dtype and device.
 pub fn resample_candle_latent_bilinear(
     latent: &Tensor,
     prev_geometry: Option<(u32, u32)>,
     spatial_factor: (u16, u16),
     temporal_factor: u16,
+) -> Result<Tensor> {
+    resample_candle_latent_bilinear_with_geometry(
+        latent,
+        prev_geometry,
+        spatial_factor,
+        temporal_factor,
+        2,
+        8,
+    )
+}
+
+/// Geometry-parameterized bilinear latent spatial resampler honoring propagated
+/// `(patch_size, vae_spatial_scale)` from [`gen_core::CompiledChainedPass`] (`SW-7047`).
+pub fn resample_candle_latent_bilinear_with_geometry(
+    latent: &Tensor,
+    prev_geometry: Option<(u32, u32)>,
+    spatial_factor: (u16, u16),
+    temporal_factor: u16,
+    patch_size: usize,
+    vae_spatial_scale: usize,
 ) -> Result<Tensor> {
     if spatial_factor.0 == 0 || spatial_factor.1 == 0 || temporal_factor == 0 {
         return Err(CandleError::from(gen_core::Error::Unsupported(format!(
@@ -1418,9 +1507,15 @@ pub fn resample_candle_latent_bilinear(
                     "packed LatentResample requires departing pass geometry".into(),
                 )));
             };
-            let patch_size = 2usize;
-            let vae_spatial_scale = 8usize;
-            let channels = packed_channels / (patch_size * patch_size);
+            let patch_size = patch_size.max(1);
+            let vae_spatial_scale = vae_spatial_scale.max(1);
+            let patch_area = patch_size * patch_size;
+            if !packed_channels.is_multiple_of(patch_area) {
+                return Err(CandleError::from(gen_core::Error::Unsupported(format!(
+                    "packed LatentResample packed_channels={packed_channels} is not divisible by patch_size^2={patch_area}"
+                ))));
+            }
+            let channels = packed_channels / patch_area;
             let src_lat_h = (prev_h as usize) / vae_spatial_scale;
             let src_lat_w = (prev_w as usize) / vae_spatial_scale;
             let dst_lat_h = src_lat_h
@@ -1521,16 +1616,44 @@ where
         let solver = resolved_solver(Some(&self.pass.sampler));
         let sampler = solver.boxed::<CandleLatentOps>();
 
-        let mut solver_state = match state.take_history::<SolverRunState<CandleLatentOps>>() {
-            Some(carried)
-                if carried.solver() == solver && carried.next_step() == input.span.start =>
-            {
-                carried
+        let mut solver_state = if input.history == crate::driver::DriverHistoryPolicy::Carry
+            && input.transition == crate::driver::SliceTransition::Continue
+        {
+            let mut carried = state
+                .take_history::<SolverRunState<CandleLatentOps>>()
+                .ok_or_else(|| {
+                    gen_core::Error::Unsupported(format!(
+                        "{}: Continue + Carry requires carried SolverRunState history, but none was present",
+                        self.support.driver_id
+                    ))
+                })?;
+            if carried.solver() != solver {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: Continue + Carry solver mismatch (carried '{}', requested '{}')",
+                    self.support.driver_id,
+                    carried.solver().name(),
+                    solver.name()
+                )));
             }
-            _ => SolverRunState::new_at_step(solver, sigmas, input.span.start),
+            if input.span.start == 0 {
+                carried.rebind_for_continued_pass(sigmas.to_vec(), 0, input.seed)?;
+            } else if carried.next_step() != input.span.start {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: intra-pass Continue + Carry requires contiguous span start {} == carried next_step {}",
+                    self.support.driver_id,
+                    input.span.start,
+                    carried.next_step()
+                )));
+            }
+            carried
+        } else {
+            let _ = state.take_history::<SolverRunState<CandleLatentOps>>();
+            SolverRunState::new_at_step(solver, sigmas, input.span.start)
         };
+
+        let boundary_est_source = self.pass.boundary_estimate_source_for_phase(input.phase);
         if input.request_boundary_estimate
-            && self.pass.estimate_source == Some(gen_core::EstimateSource::PreviousEvaluation)
+            && boundary_est_source == gen_core::EstimateSource::PreviousEvaluation
             && input.span.end > 0
             && input.span.end < sigmas.len()
         {
@@ -1542,6 +1665,14 @@ where
             | gen_core::BoundaryState::CleanEstimate { latent: t, .. }
             | gen_core::BoundaryState::RouteSpecific { state: t, .. } => t,
         };
+        crate::execution::runtime(x.device(), x.dtype());
+        if input.phase == 0 {
+            crate::execution::schedule(
+                solver.name(),
+                sigmas,
+                &format!("{:?}", self.ms.prediction()),
+            );
+        }
 
         for step in input.span.clone() {
             if input.cancel.is_cancelled() {
@@ -1565,9 +1696,10 @@ where
                     return Err(gen_core::Error::Canceled);
                 }
                 state.record_evaluation(crate::driver::DriverEvaluationKind::Trajectory);
-                let _draw = state.next_draw_index();
                 gc_denoise(&ops, self.ms, cur, s, |xin, t| {
-                    (self.predict.borrow_mut())(&self.pass, xin, t).map_err(Into::into)
+                    with_pass_guidance_operator(self.pass.guidance_operator, || {
+                        (self.predict.borrow_mut())(&self.pass, xin, t).map_err(Into::into)
+                    })
                 })
             };
 
@@ -1581,6 +1713,9 @@ where
                 step..(step + 1),
                 &mut solver_state,
             )?;
+            for _ in 0..stochastic_draws_for_step(solver, sigma, next_sigma) {
+                let _draw = state.next_draw_index();
+            }
 
             x = hooks.post_step(&info, x)?;
             hooks.observe(&info, &x)?;
@@ -1597,9 +1732,7 @@ where
                     latent: x,
                     source: gen_core::EstimateSource::PreviousEvaluation,
                 }
-            } else if self.pass.estimate_source
-                == Some(gen_core::EstimateSource::PreviousEvaluation)
-            {
+            } else if boundary_est_source == gen_core::EstimateSource::PreviousEvaluation {
                 let captured = solver_state.take_captured_primary_estimate(input.span.end - 1)?;
                 gen_core::BoundaryState::CleanEstimate {
                     latent: captured.latent,
@@ -1613,7 +1746,9 @@ where
                 }
                 state.record_evaluation(crate::driver::DriverEvaluationKind::BoundaryEstimate);
                 let x0 = gc_denoise(&ops, self.ms, &x, sigma_end, |xin, t| {
-                    (self.predict.borrow_mut())(&self.pass, xin, t).map_err(Into::into)
+                    with_pass_guidance_operator(self.pass.guidance_operator, || {
+                        (self.predict.borrow_mut())(&self.pass, xin, t).map_err(Into::into)
+                    })
                 })?;
                 gen_core::BoundaryState::CleanEstimate {
                     latent: x0,
@@ -1630,17 +1765,19 @@ where
     }
 }
 
-struct SharedCandleChainedHooks<'a, PredictFn, Cb> {
+struct SharedCandleChainedHooks<'a, 'r, 'p, 'o, PredictFn, Cb> {
     ms: &'a dyn gen_core::sampling::ModelSampling,
     base_seed: u64,
     sample_index: u32,
+    phase_transition_run: Option<&'r gen_core::RenderRun<'p, 'o>>,
+    active_render_phase: &'a mut usize,
     predict: std::rc::Rc<std::cell::RefCell<PredictFn>>,
     callbacks: &'a mut Cb,
     active_driver: Option<Box<dyn crate::driver::FamilyDriver<Tensor> + 'a>>,
 }
 
-impl<'a, PredictFn, Cb> gen_core::ChainedPassRunnerHooks<Tensor>
-    for SharedCandleChainedHooks<'a, PredictFn, Cb>
+impl<'a, 'r, 'p, 'o, PredictFn, Cb> gen_core::ChainedPassRunnerHooks<Tensor>
+    for SharedCandleChainedHooks<'a, 'r, 'p, 'o, PredictFn, Cb>
 where
     PredictFn: FnMut(&gen_core::CompiledChainedPass, &Tensor, f32) -> Result<Tensor> + 'a,
     Cb: CandleChainedPassCallbacks,
@@ -1656,6 +1793,8 @@ where
     }
 
     fn begin_pass(&mut self, pass: &gen_core::CompiledChainedPass) -> gen_core::Result<()> {
+        crate::execution::output_index(self.sample_index as usize);
+        crate::execution::stream("chained_pass_seed", pass.pass_seed);
         self.callbacks.begin_pass(pass).map_err(Into::into)
     }
 
@@ -1679,6 +1818,7 @@ where
                 .map_err(Into::into);
         }
         let prev_geom = prev_pass.geometry;
+        let (patch_size, vae_spatial_scale) = prev_pass.resolved_packed_geometry();
         let callbacks = &mut *self.callbacks;
         gen_core::apply_chained_pass_boundary_transition_with(
             &CandleLatentOps,
@@ -1689,8 +1829,15 @@ where
             next_pass.pass_seed,
             None,
             |x0, spatial_factor, temporal_factor| {
-                resample_candle_latent_bilinear(&x0, prev_geom, spatial_factor, temporal_factor)
-                    .map_err(Into::into)
+                resample_candle_latent_bilinear_with_geometry(
+                    &x0,
+                    prev_geom,
+                    spatial_factor,
+                    temporal_factor,
+                    patch_size,
+                    vae_spatial_scale,
+                )
+                .map_err(Into::into)
             },
             |x0, width, height| {
                 callbacks
@@ -1705,7 +1852,7 @@ where
         pass: &gen_core::CompiledChainedPass,
         slice_idx: usize,
         state: gen_core::BoundaryState<Tensor>,
-        _run_state: &mut crate::driver::DriverRunState,
+        run_state: &mut crate::driver::DriverRunState,
     ) -> gen_core::Result<gen_core::BoundaryState<Tensor>> {
         let Some(departing) = pass.slices.get(slice_idx) else {
             return Ok(state);
@@ -1738,6 +1885,8 @@ where
         };
         let (x0_low, source) = state.into_clean_estimate()?;
         let sigma_k = pass.schedule.sigmas()[boundary_step];
+        let legal_quantum = pass.resolved_legal_quantum();
+        let min_dim = pass.resolved_min_dim(low_width, low_height);
         let low_res_plan = gen_core::ResolvedLowResStartPlan {
             version: 1,
             k: boundary_step,
@@ -1747,8 +1896,8 @@ where
             low_height,
             full_width,
             full_height,
-            legal_quantum: 16,
-            min_dim: 256,
+            legal_quantum,
+            min_dim,
             estimate_source: source,
         };
         let orig_dtype = x0_low.dtype();
@@ -1760,11 +1909,17 @@ where
             .map_err(|e| gen_core::Error::from(CandleError::from(e)))?
             .to_vec1()
             .map_err(|e| gen_core::Error::from(CandleError::from(e)))?;
+        let (patch_size, default_vae_scale) = pass.resolved_packed_geometry();
         let transitioned = match x0_low.dims() {
             &[b_sz, _low_tokens, packed_channels] => {
-                let patch_size = 2usize;
-                let vae_spatial_scale = 8usize;
-                let channels = packed_channels / (patch_size * patch_size);
+                let vae_spatial_scale = default_vae_scale;
+                let patch_area = patch_size * patch_size;
+                if !packed_channels.is_multiple_of(patch_area) {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "low_res_start packed_channels={packed_channels} is not divisible by patch_size^2={patch_area}"
+                    )));
+                }
+                let channels = packed_channels / patch_area;
                 let repacked = gen_core::transition_packed_clean_estimate_f32(
                     gen_core::BoundaryState::CleanEstimate {
                         latent: &low_f32,
@@ -1839,6 +1994,16 @@ where
                 )));
             }
         };
+        let _draw = run_state.next_draw_index();
+        if let Some(run) = self.phase_transition_run {
+            let current = *self.active_render_phase;
+            if current + 1 < run.plan().denoise_spans().len() {
+                run.end_denoise_phase(current)?;
+                let next = current + 1;
+                run.begin_denoise_phase(next)?;
+                *self.active_render_phase = next;
+            }
+        }
         let out = if orig_dtype == candle_core::DType::F32 {
             transitioned
         } else {
@@ -1848,6 +2013,268 @@ where
         };
         Ok(gen_core::BoundaryState::XSigma(out))
     }
+}
+
+/// Compile a [`gen_core::ChainedPassRunnerPlan`] from a [`gen_core::RenderPlan`] carrying
+/// `chained_denoise_passes: Some(spec)`, preserving pass-0-only `low_res_start` composition and
+/// propagated `pixel_stride` geometry (`SW-7047`).
+fn compile_candle_chained_plan_from_render_plan(
+    plan: &gen_core::RenderPlan,
+    chained_spec: &gen_core::ChainedDenoisePassesSpec,
+    sampler_name: Option<&str>,
+    ms: &dyn gen_core::sampling::ModelSampling,
+    sigmas: &[f32],
+    seed: u64,
+) -> Result<gen_core::ChainedPassRunnerPlan> {
+    let base_seed = plan.base_seed();
+    let sample_index = seed.wrapping_sub(base_seed) as u32;
+    let sample_count = plan.image_count().max(1);
+    let default_steps = u32::try_from(plan.executed_steps()).unwrap_or(1).max(1);
+    let default_sampler = sampler_name.unwrap_or_else(|| plan.sampler());
+    let (full_w, full_h) = plan.output_size();
+    let mut defaults =
+        gen_core::ChainedDenoisePassDefaults::new(default_steps, default_sampler, "normal")
+            .with_prediction(ms.prediction());
+    defaults.guidance = Some(plan.guidance());
+    if full_w > 0 && full_h > 0 {
+        defaults.geometry = Some((full_w, full_h));
+    }
+
+    let resolved = gen_core::resolve_chained_denoise_plan_with_limits(
+        plan.provider_id(),
+        chained_spec,
+        base_seed,
+        sample_index,
+        sample_count,
+        None,
+        None,
+        None,
+        Some(plan.guidance()),
+        &defaults,
+        &gen_core::WholeJobWorkLimits::v1(),
+        |pass_idx, sched_name, schedule_steps| {
+            if let Some(sched) = gen_core::sampling::Scheduler::from_name(sched_name) {
+                Ok(gen_core::sampling::schedule_sigmas(
+                    sched,
+                    ms,
+                    schedule_steps,
+                ))
+            } else if pass_idx == 0
+                && schedule_steps == sigmas.len().saturating_sub(1)
+                && sigmas.len() >= 2
+            {
+                Ok(sigmas.to_vec())
+            } else {
+                Ok(gen_core::sampling::schedule_sigmas(
+                    gen_core::sampling::Scheduler::Normal,
+                    ms,
+                    schedule_steps,
+                ))
+            }
+        },
+    )
+    .map_err(CandleError::from)?;
+
+    let mut runner_plan = gen_core::ChainedPassRunnerPlan::compile_from_resolved_with_limits(
+        &resolved,
+        sample_count,
+        &gen_core::WholeJobWorkLimits::v1(),
+    )
+    .map_err(CandleError::from)?;
+
+    let stride = (plan.pixel_stride() > 0).then_some(plan.pixel_stride());
+    for pass in &mut runner_plan.passes {
+        pass.pixel_stride = stride;
+        if let Some(s) = stride {
+            let patch = if s >= 16 && s.is_multiple_of(2) { 2 } else { 1 };
+            pass.patch_size = Some(patch);
+            pass.vae_spatial_scale = Some((s / patch).max(1));
+        }
+    }
+
+    if let Some(low_res) = plan.low_res_start().copied() {
+        let pass0 = runner_plan.passes.first_mut().ok_or_else(|| {
+            CandleError::from(gen_core::Error::Unsupported(
+                "chained_denoise_passes plan has no pass 0 for low_res_start".into(),
+            ))
+        })?;
+        if low_res.k == 0 || low_res.k >= pass0.executed_steps {
+            return Err(CandleError::from(gen_core::Error::Unsupported(format!(
+                "{}: low_res_start k={} must lie strictly within pass 0 executed_steps={}",
+                plan.provider_id(),
+                low_res.k,
+                pass0.executed_steps
+            ))));
+        }
+        let orig_req_est = pass0
+            .slices
+            .last()
+            .is_some_and(|s| s.request_boundary_estimate);
+        pass0.estimate_source = Some(low_res.estimate_source);
+        pass0.pixel_stride = Some(low_res.legal_quantum);
+        pass0.min_dim = Some(low_res.min_dim);
+        pass0
+            .intra_pass_transitions
+            .push(gen_core::ComposedPhaseTransition {
+                step: low_res.k,
+                boundary_sigma: pass0.schedule.sigmas()[low_res.k],
+                actions: vec![
+                    gen_core::PhaseTransitionAction::CleanEstimateSpatialResizeRenoise {
+                        scale_bits: low_res.scale.to_bits(),
+                        from_width: low_res.low_width,
+                        from_height: low_res.low_height,
+                        to_width: low_res.full_width,
+                        to_height: low_res.full_height,
+                    },
+                ],
+            });
+        pass0.slices = vec![
+            crate::driver::SliceSpec {
+                pass: pass0.pass_index,
+                phase: 0,
+                span: 0..low_res.k,
+                transition: crate::driver::SliceTransition::Start,
+                history: crate::driver::DriverHistoryPolicy::Reset,
+                geometry: Some((low_res.low_width, low_res.low_height)),
+                request_boundary_estimate: true,
+            },
+            crate::driver::SliceSpec {
+                pass: pass0.pass_index,
+                phase: 1,
+                span: low_res.k..pass0.executed_steps,
+                transition: crate::driver::SliceTransition::Resample,
+                history: crate::driver::DriverHistoryPolicy::Reset,
+                geometry: Some((low_res.full_width, low_res.full_height)),
+                request_boundary_estimate: orig_req_est,
+            },
+        ];
+    }
+
+    Ok(runner_plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_candle_chained_from_render_run(
+    run: &gen_core::RenderRun<'_, '_>,
+    chained_spec: &gen_core::ChainedDenoisePassesSpec,
+    sampler_name: Option<&str>,
+    ms: &dyn gen_core::sampling::ModelSampling,
+    sigmas: &[f32],
+    first_phase_active: bool,
+    latents: Tensor,
+    seed: u64,
+    cancel: &CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+    mut predict: impl FnMut(&Tensor, f32) -> Result<Tensor>,
+) -> Result<Tensor> {
+    // Refuse PixelRoundTrip upfront at the latent-sampler level where no VAE decode/re-encode
+    // hook is supplied (never silently run single-pass or waste pass-0 compute).
+    for (idx, entry) in chained_spec.passes.iter().enumerate() {
+        if let gen_core::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } =
+            entry.resolved_transition(idx)
+        {
+            return Err(CandleError::from(gen_core::Error::Unsupported(format!(
+                "{}: chained_denoise_passes pass {idx} PixelRoundTrip({width}x{height}) requires a shared VAE decode -> resize -> encode callback",
+                run.plan().provider_id()
+            ))));
+        }
+    }
+
+    let runner_plan = compile_candle_chained_plan_from_render_plan(
+        run.plan(),
+        chained_spec,
+        sampler_name,
+        ms,
+        sigmas,
+        seed,
+    )?;
+
+    let index = seed.wrapping_sub(run.plan().base_seed()) as usize;
+    crate::execution::draw("image_initial_noise", seed, index);
+
+    if !first_phase_active {
+        run.begin_denoise_phase(0).map_err(CandleError::from)?;
+    }
+    let mut active_phase = 0usize;
+    let mut noop_cb = NoopCandleChainedPassCallbacks;
+    let (out, _report) = run_candle_chained_denoise_plan_internal(
+        &runner_plan,
+        ms,
+        latents,
+        cancel,
+        &[],
+        Some(run),
+        &mut active_phase,
+        on_progress,
+        &mut noop_cb,
+        |_pass, x, t| predict(x, t),
+    )?;
+    run.end_denoise_phase(active_phase)
+        .map_err(CandleError::from)?;
+    for phase in (active_phase + 1)..run.plan().denoise_spans().len() {
+        run.begin_denoise_phase(phase).map_err(CandleError::from)?;
+        run.end_denoise_phase(phase).map_err(CandleError::from)?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_candle_chained_denoise_plan_internal<'a, 'r, 'p, 'o, PredictFn, Cb>(
+    plan: &gen_core::ChainedPassRunnerPlan,
+    ms: &'a dyn gen_core::sampling::ModelSampling,
+    initial_latent: Tensor,
+    cancel: &CancelFlag,
+    runs: &[&gen_core::RenderRun<'_, '_>],
+    phase_transition_run: Option<&'r gen_core::RenderRun<'p, 'o>>,
+    active_render_phase: &'a mut usize,
+    on_progress: &mut dyn FnMut(Progress),
+    callbacks: &'a mut Cb,
+    predict: PredictFn,
+) -> Result<(Tensor, gen_core::ChainedDenoiseExecutionReport)>
+where
+    PredictFn: FnMut(&gen_core::CompiledChainedPass, &Tensor, f32) -> Result<Tensor> + 'a,
+    Cb: CandleChainedPassCallbacks,
+{
+    let device = initial_latent.device().clone();
+    crate::execution::runtime(&device, initial_latent.dtype());
+    crate::execution::policy(
+        "chained_denoise_passes",
+        serde_json::json!({
+            "version": plan.version,
+            "passes": plan.passes.len(),
+            "total_executed_outer_steps": plan.total_executed_outer_steps,
+        }),
+    );
+    crate::driver::with_pool_retained(&device, || {
+        let mut hooks = SharedCandleChainedHooks {
+            ms,
+            base_seed: plan.base_seed,
+            sample_index: plan.sample_index,
+            phase_transition_run,
+            active_render_phase,
+            predict: std::rc::Rc::new(std::cell::RefCell::new(predict)),
+            callbacks,
+            active_driver: None,
+        };
+        let mut run_state = crate::driver::DriverRunState::new();
+        let (final_state, report) = gen_core::execute_chained_pass_plan(
+            plan,
+            gen_core::BoundaryState::XSigma(initial_latent),
+            &mut hooks,
+            cancel,
+            runs,
+            &mut run_state,
+            on_progress,
+        )
+        .map_err(CandleError::from)?;
+        let latent = match final_state {
+            gen_core::BoundaryState::XSigma(t)
+            | gen_core::BoundaryState::CleanEstimate { latent: t, .. }
+            | gen_core::BoundaryState::RouteSpecific { state: t, .. } => t,
+        };
+        crate::execution::chained_denoise(report.clone());
+        Ok((latent, report))
+    })
 }
 
 /// Execute a compiled [`gen_core::ChainedPassRunnerPlan`] on Candle through
@@ -1872,35 +2299,19 @@ where
     PredictFn: FnMut(&gen_core::CompiledChainedPass, &Tensor, f32) -> Result<Tensor>,
     Cb: CandleChainedPassCallbacks,
 {
-    let device = initial_latent.device().clone();
-    crate::driver::with_pool_retained(&device, || {
-        let mut hooks = SharedCandleChainedHooks {
-            ms,
-            base_seed: plan.base_seed,
-            sample_index: plan.sample_index,
-            predict: std::rc::Rc::new(std::cell::RefCell::new(predict)),
-            callbacks,
-            active_driver: None,
-        };
-        let mut run_state = crate::driver::DriverRunState::new();
-        let (final_state, report) = gen_core::execute_chained_pass_plan(
-            plan,
-            gen_core::BoundaryState::XSigma(initial_latent),
-            &mut hooks,
-            cancel,
-            runs,
-            &mut run_state,
-            on_progress,
-        )
-        .map_err(CandleError::from)?;
-        let latent = match final_state {
-            gen_core::BoundaryState::XSigma(t)
-            | gen_core::BoundaryState::CleanEstimate { latent: t, .. }
-            | gen_core::BoundaryState::RouteSpecific { state: t, .. } => t,
-        };
-        crate::execution::chained_denoise(report.clone());
-        Ok((latent, report))
-    })
+    let mut active_phase = 0usize;
+    run_candle_chained_denoise_plan_internal(
+        plan,
+        ms,
+        initial_latent,
+        cancel,
+        runs,
+        None,
+        &mut active_phase,
+        on_progress,
+        callbacks,
+        predict,
+    )
 }
 
 /// Unified Candle planned denoise dispatch (`SW-7047`, `HOOK-5`):
@@ -3755,5 +4166,757 @@ mod guidance_ops_tests {
                 "end:1:user_pass_1",
             ]
         );
+    }
+
+    #[test]
+    fn sw7047_candle_shipping_entry_points_capture_identity_low_res_and_refuse_pixel_round_trip() {
+        use candle_core::DType;
+        use gen_core::generator::ExecutionIdentity;
+        use gen_core::sampling::FlowModelSampling;
+        use gen_core::{
+            Capabilities, ChainedDenoisePassEntry, ChainedDenoisePassesSpec,
+            ChainedDenoiseTransitionMode, EstimateSource, FeatureParams, GenerationOutput,
+            GenerationReport, GenerationRequest, Image, LowResStartSpec, Modality, ModelDescriptor,
+            RenderPlan, RenderRun,
+        };
+
+        let descriptor = ModelDescriptor {
+            id: "candle_shipping_chained_probe",
+            family: "probe",
+            backend: "candle",
+            modality: Modality::Image,
+            encoder_contract: None,
+            denoiser_output_latent_space: Some(&gen_core::latent::SD3_LATENT_SPACE),
+            control_kinds: None,
+            required_components: &[],
+            capabilities: Capabilities {
+                max_count: 1,
+                supports_low_res_start: true,
+                ..Default::default()
+            },
+        };
+
+        // 1. Real RenderPlan with chained_denoise_passes: Some(...) through shipping
+        //    run_flow_sampler_with_phase_transition_spans inside capture_generation!
+        let chain_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(3, 1.0),
+            ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(0.5),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                estimate_source: Some(EstimateSource::PreviousEvaluation),
+                ..Default::default()
+            },
+        ]);
+        let chained_req = GenerationRequest {
+            width: 64,
+            height: 64,
+            count: 1,
+            steps: Some(3),
+            seed: Some(901),
+            features: FeatureParams {
+                chained_denoise_passes: Some(chain_spec.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let chained_plan = RenderPlan::base_image(
+            &descriptor,
+            &chained_req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.66, 0.33, 0.0],
+                executed_steps: 3,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+
+        let mut progress_steps = Vec::new();
+        let mut predict_calls = 0usize;
+        let completed = crate::execution::capture_generation(
+            &descriptor,
+            &chained_req,
+            &mut |p| {
+                if let Progress::Step { current, total } = p {
+                    progress_steps.push((current, total));
+                }
+            },
+            |on_progress| {
+                crate::execution::rng_scheme("fixture-metadata-v1");
+                let run = RenderRun::with_phase_observer(&chained_plan, &chained_req.cancel, None);
+                run.encode(|| Ok::<_, gen_core::Error>(()))?;
+                let images = run.images_with_denoise_phases(
+                    on_progress,
+                    |_seed| {
+                        Tensor::ones((1, 4, 8, 8), DType::F32, &Device::Cpu)
+                            .map_err(|e| gen_core::Error::from(CandleError::from(e)))
+                    },
+                    |seed, latent, progress| {
+                        run.begin_denoise_phase(0)?;
+                        run_flow_sampler_with_phase_transition_spans(
+                            Some("euler"),
+                            TimestepConvention::Sigma,
+                            chained_plan.denoise_sigmas(),
+                            &chained_plan.denoise_spans(),
+                            Some(&run),
+                            true,
+                            latent,
+                            seed,
+                            &chained_req.cancel,
+                            progress,
+                            None,
+                            |x, _t| {
+                                predict_calls += 1;
+                                Ok(x.affine(0.2, 0.05)?)
+                            },
+                            None,
+                        )
+                        .map_err(gen_core::Error::from)
+                    },
+                    |_, _, _| {
+                        Ok(Image {
+                            width: 64,
+                            height: 64,
+                            pixels: vec![0; 64 * 64 * 3],
+                        })
+                    },
+                )?;
+                Ok(GenerationReport::from_output(GenerationOutput::Images(
+                    images,
+                )))
+            },
+        )
+        .unwrap();
+
+        // Both ExecutionIdentity::Resolved AND GenerationReport.chained_denoise are populated!
+        assert!(
+            matches!(completed.execution, ExecutionIdentity::Resolved { .. }),
+            "expected resolved execution identity, got {:?}",
+            completed.execution
+        );
+        let chained_report = completed
+            .generation
+            .chained_denoise
+            .as_ref()
+            .expect("GenerationReport.chained_denoise must be populated");
+        assert_eq!(chained_report.passes.len(), 2);
+        assert_eq!(chained_report.total_executed_outer_steps, 5);
+        assert_eq!(predict_calls, 5);
+        assert_eq!(progress_steps, vec![(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+        // Deterministic euler never inflates stochastic_draw_index!
+        assert_eq!(chained_report.passes[0].stochastic_draw_index_after_pass, 0);
+        assert_eq!(chained_report.passes[1].stochastic_draw_index_after_pass, 0);
+
+        // 2. Absent feature (chained_denoise_passes: None) preserves exact single-pass identity!
+        let single_req = GenerationRequest {
+            width: 64,
+            height: 64,
+            count: 1,
+            steps: Some(3),
+            seed: Some(901),
+            ..Default::default()
+        };
+        let single_plan = RenderPlan::base_image(
+            &descriptor,
+            &single_req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.66, 0.33, 0.0],
+                executed_steps: 3,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let mut single_calls = 0usize;
+        let single_completed = crate::execution::capture_generation(
+            &descriptor,
+            &single_req,
+            &mut |_| {},
+            |on_progress| {
+                crate::execution::rng_scheme("fixture-metadata-v1");
+                let run = RenderRun::with_phase_observer(&single_plan, &single_req.cancel, None);
+                run.encode(|| Ok::<_, gen_core::Error>(()))?;
+                let images = run.images_with_denoise_phases(
+                    on_progress,
+                    |_seed| {
+                        Tensor::ones((1, 4, 8, 8), DType::F32, &Device::Cpu)
+                            .map_err(|e| gen_core::Error::from(CandleError::from(e)))
+                    },
+                    |seed, latent, progress| {
+                        run.begin_denoise_phase(0)?;
+                        run_flow_sampler_with_phase_transition_spans(
+                            Some("euler"),
+                            TimestepConvention::Sigma,
+                            single_plan.denoise_sigmas(),
+                            &single_plan.denoise_spans(),
+                            Some(&run),
+                            true,
+                            latent,
+                            seed,
+                            &single_req.cancel,
+                            progress,
+                            None,
+                            |x, _t| {
+                                single_calls += 1;
+                                Ok(x.affine(0.2, 0.05)?)
+                            },
+                            None,
+                        )
+                        .map_err(gen_core::Error::from)
+                    },
+                    |_, _, _| {
+                        Ok(Image {
+                            width: 64,
+                            height: 64,
+                            pixels: vec![0; 64 * 64 * 3],
+                        })
+                    },
+                )?;
+                Ok(GenerationReport::from_output(GenerationOutput::Images(
+                    images,
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(single_calls, 3);
+        assert!(single_completed.generation.chained_denoise.is_none());
+
+        // 3. low_res_start + chained_denoise_passes via shipping run_flow_sampler_with_phase_transition_spans:
+        //    pass 0 slice 0 runs at low-res ([1, 16, 32, 32]), pass 0 slice 1 and pass 1 run at full-res ([1, 16, 64, 64]).
+        let lrs_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            steps: Some(4),
+            seed: Some(902),
+            features: FeatureParams {
+                low_res_start: Some(
+                    LowResStartSpec::new(2, Some(0.5))
+                        .with_estimate_source(EstimateSource::PreviousEvaluation),
+                ),
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(4, 1.0),
+                    ChainedDenoisePassEntry::new(2, 0.5),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lrs_plan = RenderPlan::base_image(
+            &descriptor,
+            &lrs_req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let mut lrs_shapes: Vec<Vec<usize>> = Vec::new();
+        let run = RenderRun::with_phase_observer(&lrs_plan, &lrs_req.cancel, None);
+        run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+        let _ = run
+            .images_with_denoise_phases(
+                &mut |_| {},
+                |_seed| {
+                    Tensor::ones((1, 16, 32, 32), DType::F32, &Device::Cpu)
+                        .map_err(|e| gen_core::Error::from(CandleError::from(e)))
+                },
+                |seed, latent, progress| {
+                    run.begin_denoise_phase(0)?;
+                    run_flow_sampler_with_phase_transition_spans(
+                        Some("euler"),
+                        TimestepConvention::Sigma,
+                        lrs_plan.denoise_sigmas(),
+                        &lrs_plan.denoise_spans(),
+                        Some(&run),
+                        true,
+                        latent,
+                        seed,
+                        &lrs_req.cancel,
+                        progress,
+                        None,
+                        |x, _t| {
+                            lrs_shapes.push(x.dims().to_vec());
+                            Ok(x.affine(0.1, 0.0)?)
+                        },
+                        None,
+                    )
+                    .map_err(gen_core::Error::from)
+                },
+                |_, _, _| {
+                    Ok(Image {
+                        width: 512,
+                        height: 512,
+                        pixels: vec![0; 512 * 512 * 3],
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(lrs_shapes.len(), 6);
+        assert_eq!(lrs_shapes[0], vec![1, 16, 32, 32]);
+        assert_eq!(lrs_shapes[1], vec![1, 16, 32, 32]);
+        assert_eq!(lrs_shapes[2], vec![1, 16, 64, 64]);
+        assert_eq!(lrs_shapes[3], vec![1, 16, 64, 64]);
+        assert_eq!(lrs_shapes[4], vec![1, 16, 64, 64]);
+        assert_eq!(lrs_shapes[5], vec![1, 16, 64, 64]);
+
+        // 4. PixelRoundTrip at latent-sampler level refuses cleanly with Error::Unsupported.
+        let prt_req = GenerationRequest {
+            width: 64,
+            height: 64,
+            count: 1,
+            steps: Some(2),
+            seed: Some(903),
+            features: FeatureParams {
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(2, 1.0),
+                    ChainedDenoisePassEntry {
+                        steps: Some(2),
+                        denoise: Some(0.5),
+                        transition: Some(ChainedDenoiseTransitionMode::PixelRoundTrip {
+                            width: 128,
+                            height: 128,
+                        }),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prt_plan = RenderPlan::base_image(
+            &descriptor,
+            &prt_req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.5, 0.0],
+                executed_steps: 2,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let prt_run = RenderRun::with_phase_observer(&prt_plan, &prt_req.cancel, None);
+        prt_run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+        let prt_err = prt_run
+            .images_with_denoise_phases(
+                &mut |_| {},
+                |_seed| {
+                    Tensor::ones((1, 4, 4, 4), DType::F32, &Device::Cpu)
+                        .map_err(|e| gen_core::Error::from(CandleError::from(e)))
+                },
+                |seed, latent, progress| {
+                    prt_run.begin_denoise_phase(0)?;
+                    run_curated_sampler_with_phase_transition_spans(
+                        Some("euler"),
+                        &FlowModelSampling::new(TimestepConvention::Sigma),
+                        prt_plan.denoise_sigmas(),
+                        &prt_plan.denoise_spans(),
+                        Some(&prt_run),
+                        true,
+                        latent,
+                        seed,
+                        &prt_req.cancel,
+                        progress,
+                        None,
+                        |_, _| unreachable!("PixelRoundTrip must refuse before running pass 0"),
+                        None,
+                    )
+                    .map_err(gen_core::Error::from)
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap_err();
+        assert!(matches!(prt_err, gen_core::Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn sw7047_candle_dpmpp2m_continue_carry_vs_reset_boundary_estimates_guidance_and_draws() {
+        use crate::testkit::max_abs_diff_slices;
+        use candle_core::DType;
+        use gen_core::guidance::{GuidanceCombineParams, GuidanceOperator};
+        use gen_core::sampling::{FlowModelSampling, SolverRunState};
+        use gen_core::{
+            resolve_chained_denoise_plan, ChainedDenoiseHistoryPolicy, ChainedDenoisePassDefaults,
+            ChainedDenoisePassEntry, ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode,
+            ChainedPassRunnerPlan, EstimateSource,
+        };
+
+        let vec1 = |x: &Tensor| -> Vec<f32> { x.flatten_all().unwrap().to_vec1::<f32>().unwrap() };
+
+        let ms = FlowModelSampling::new(TimestepConvention::Sigma);
+        let cancel = CancelFlag::new();
+        let init = Tensor::from_vec(vec![0.6f32, -0.4, 1.1, -0.8], (1, 4), &Device::Cpu).unwrap();
+
+        // Non-linear velocity so 2nd-order DPM++ 2M multistep correction differs measurably from 1st-order Reset.
+        let velocity_fn =
+            |_pass: &gen_core::CompiledChainedPass, x: &Tensor, s: f32| -> Result<Tensor> {
+                let sq = x.sqr()?;
+                let lin = x.affine(0.35 + 0.4 * f64::from(s), 0.15)?;
+                Ok(lin.add(&sq.affine(0.25, 0.0)?)?)
+            };
+
+        // 1. Finding 3: dpmpp_2m Continue + Carry genuinely preserves multistep history vs Continue + Reset!
+        let make_continue_plan = |history: ChainedDenoiseHistoryPolicy| {
+            let spec = ChainedDenoisePassesSpec::new(vec![
+                ChainedDenoisePassEntry {
+                    steps: Some(2),
+                    sampler: Some("dpmpp_2m".into()),
+                    denoise: Some(1.0),
+                    ..Default::default()
+                },
+                ChainedDenoisePassEntry {
+                    steps: Some(2),
+                    sampler: Some("dpmpp_2m".into()),
+                    denoise: Some(1.0),
+                    transition: Some(ChainedDenoiseTransitionMode::Continue),
+                    history: Some(history),
+                    ..Default::default()
+                },
+            ]);
+            let resolved = resolve_chained_denoise_plan(
+                "dpmpp2m_carry",
+                &spec,
+                55,
+                0,
+                None,
+                None,
+                None,
+                None,
+                &ChainedDenoisePassDefaults::new(2, "dpmpp_2m", "normal"),
+                |pass_idx, _, _| {
+                    if pass_idx == 0 {
+                        Ok(vec![1.0, 0.75, 0.5])
+                    } else {
+                        Ok(vec![0.5, 0.25, 0.0])
+                    }
+                },
+            )
+            .unwrap();
+            ChainedPassRunnerPlan::compile_from_resolved(&resolved).unwrap()
+        };
+
+        let carry_plan = make_continue_plan(ChainedDenoiseHistoryPolicy::Carry);
+        let reset_plan = make_continue_plan(ChainedDenoiseHistoryPolicy::Reset);
+
+        let mut noop = NoopCandleChainedPassCallbacks;
+        let (carry_out, carry_rep) = run_candle_chained_denoise_plan(
+            &carry_plan,
+            &ms,
+            init.clone(),
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            velocity_fn,
+        )
+        .unwrap();
+        let (reset_out, reset_rep) = run_candle_chained_denoise_plan(
+            &reset_plan,
+            &ms,
+            init.clone(),
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            velocity_fn,
+        )
+        .unwrap();
+        // Single-pass reference over the full [1.0, 0.75, 0.5, 0.25, 0.0] schedule!
+        let ref_out = run_curated_sampler(
+            Some("dpmpp_2m"),
+            &ms,
+            &[1.0, 0.75, 0.5, 0.25, 0.0],
+            init.clone(),
+            55,
+            &cancel,
+            &mut |_| {},
+            None,
+            |x, s| {
+                let sq = x.sqr()?;
+                let lin = x.affine(0.35 + 0.4 * f64::from(s), 0.15)?;
+                Ok(lin.add(&sq.affine(0.25, 0.0)?)?)
+            },
+        )
+        .unwrap();
+
+        let diff_carry_vs_reset = max_abs_diff_slices(&vec1(&carry_out), &vec1(&reset_out));
+        let diff_carry_vs_ref = max_abs_diff_slices(&vec1(&carry_out), &vec1(&ref_out));
+        assert!(
+            diff_carry_vs_reset > 1e-4,
+            "Continue + Carry must differ from Continue + Reset on multistep dpmpp_2m (got diff={diff_carry_vs_reset})"
+        );
+        assert!(
+            diff_carry_vs_ref < 1e-5,
+            "Continue + Carry must match single-pass dpmpp_2m trajectory (got diff={diff_carry_vs_ref})"
+        );
+        assert_eq!(carry_rep.passes[1].history_resets_after_pass, 0);
+        assert_eq!(reset_rep.passes[1].history_resets_after_pass, 1);
+
+        // Verify direct driver enforces fail-closed refusal on missing history or mismatched solver,
+        // and preserves history_steps > 0 across Continue + Carry boundary.
+        let mut run_state = crate::driver::DriverRunState::new();
+        let pred_rc = std::rc::Rc::new(std::cell::RefCell::new(velocity_fn));
+        let drv0 = CandleCuratedPassDriver::new(carry_plan.passes[0].clone(), &ms, pred_rc.clone());
+        let mut progress_sink = |_: Progress| {};
+        let mut hooks = crate::driver::StepHooks::new(&mut progress_sink);
+        let mid = crate::driver::FamilyDriver::run_slice(
+            &drv0,
+            crate::driver::SliceInput {
+                pass: 0,
+                phase: 0,
+                span: 0..2,
+                total_steps: 2,
+                state: gen_core::BoundaryState::XSigma(init.clone()),
+                transition: crate::driver::SliceTransition::Start,
+                history: crate::driver::DriverHistoryPolicy::Reset,
+                geometry: None,
+                seed: 55,
+                cancel: &cancel,
+                request_boundary_estimate: false,
+            },
+            &mut run_state,
+            &mut hooks,
+        )
+        .unwrap();
+        let after_p0_history = run_state
+            .history_ref::<SolverRunState<CandleLatentOps>>()
+            .unwrap()
+            .history_steps();
+        assert_eq!(after_p0_history, 2);
+
+        // Mismatched solver ("euler") with Continue + Carry refuses fail-closed!
+        let mut mismatch_pass = carry_plan.passes[1].clone();
+        mismatch_pass.sampler = "euler".into();
+        let drv_mismatch = CandleCuratedPassDriver::new(mismatch_pass, &ms, pred_rc.clone());
+        run_state.last_span_end = None;
+        let mismatch_err = crate::driver::FamilyDriver::run_slice(
+            &drv_mismatch,
+            crate::driver::SliceInput {
+                pass: 1,
+                phase: 0,
+                span: 0..2,
+                total_steps: 2,
+                state: mid,
+                transition: crate::driver::SliceTransition::Continue,
+                history: crate::driver::DriverHistoryPolicy::Carry,
+                geometry: None,
+                seed: 56,
+                cancel: &cancel,
+                request_boundary_estimate: false,
+            },
+            &mut run_state,
+            &mut hooks,
+        );
+        assert!(matches!(mismatch_err, Err(gen_core::Error::Unsupported(_))));
+
+        // 2. Finding 4: 3-pass non-terminal [Start, Renoise(PreviousEvaluation), Renoise(EndpointEvaluation)]
+        //    verifying exact boundary evaluation counts (pass 0 = 0, pass 1 = 1, pass 2 = 0)!
+        let three_pass_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(2, 1.0),
+            ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(1.0),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                estimate_source: Some(EstimateSource::PreviousEvaluation),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(2),
+                denoise: Some(1.0),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                estimate_source: Some(EstimateSource::EndpointEvaluation),
+                ..Default::default()
+            },
+        ]);
+        let three_resolved = resolve_chained_denoise_plan(
+            "three_pass_boundary_est",
+            &three_pass_spec,
+            77,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &ChainedDenoisePassDefaults::new(2, "euler", "normal"),
+            |pass_idx, _, _| match pass_idx {
+                0 => Ok(vec![1.0, 0.75, 0.5]), // non-terminal -> pass 1 wants PreviousEvaluation (0 evals)
+                1 => Ok(vec![0.6, 0.4, 0.2]), // non-terminal -> pass 2 wants EndpointEvaluation (1 eval)
+                _ => Ok(vec![0.4, 0.2, 0.0]), // terminal (0 evals)
+            },
+        )
+        .unwrap();
+        let three_runner = ChainedPassRunnerPlan::compile_from_resolved(&three_resolved).unwrap();
+        assert_eq!(
+            three_runner.passes[0].exit_estimate_source,
+            Some(EstimateSource::PreviousEvaluation)
+        );
+        assert_eq!(
+            three_runner.passes[1].exit_estimate_source,
+            Some(EstimateSource::EndpointEvaluation)
+        );
+        assert_eq!(three_runner.passes[2].exit_estimate_source, None);
+        let (_, three_rep) = run_candle_chained_denoise_plan(
+            &three_runner,
+            &ms,
+            init.clone(),
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            |_pass, x, _s| Ok(x.affine(0.2, 0.0)?),
+        )
+        .unwrap();
+        assert_eq!(three_rep.passes[0].boundary_evaluations, 0);
+        assert_eq!(three_rep.passes[1].boundary_evaluations, 1);
+        assert_eq!(three_rep.passes[2].boundary_evaluations, 0);
+        assert_eq!(three_rep.total_boundary_evaluations, 1);
+
+        // 3. Finding 6: active_pass_guidance_operator() dispatches through combine_pass_guidance
+        //    (and CandleLayerBackend::cfg_combine when feature="backend" is enabled)!
+        let op_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry {
+                steps: Some(1),
+                denoise: Some(1.0),
+                guidance_operator: Some(GuidanceOperator::PlainCfg),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(1),
+                denoise: Some(0.5),
+                guidance_operator: Some(GuidanceOperator::CfgRescale),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                ..Default::default()
+            },
+        ]);
+        let op_resolved = resolve_chained_denoise_plan(
+            "guidance_dispatch",
+            &op_spec,
+            88,
+            0,
+            None,
+            None,
+            None,
+            Some(4.0),
+            &ChainedDenoisePassDefaults::new(1, "euler", "normal"),
+            |_, _, n| Ok((0..=n).map(|i| 1.0 - (i as f32) / (n as f32)).collect()),
+        )
+        .unwrap();
+        let op_runner = ChainedPassRunnerPlan::compile_from_resolved(&op_resolved).unwrap();
+        let mut combined_per_pass: Vec<(usize, Vec<f32>)> = Vec::new();
+        let cond_ref =
+            Tensor::from_vec(vec![1.0f32, 2.0, -1.0, 0.5], (1, 1, 4), &Device::Cpu).unwrap();
+        let uncond_ref =
+            Tensor::from_vec(vec![0.2f32, -0.5, 0.3, 0.1], (1, 1, 4), &Device::Cpu).unwrap();
+        let _ = run_candle_chained_denoise_plan(
+            &op_runner,
+            &ms,
+            Tensor::ones((1, 1, 4), DType::F32, &Device::Cpu).unwrap(),
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            |pass, _x, _s| {
+                let c = combine_pass_guidance(
+                    active_pass_guidance_operator(),
+                    GuidanceOperator::PlainCfg,
+                    &cond_ref,
+                    Some(&uncond_ref),
+                    GuidanceCombineParams::new(4.0, cond_ref.dims()),
+                )?;
+                #[cfg(feature = "backend")]
+                {
+                    use gen_backend::TensorBackend;
+                    let via_backend = crate::backend::CandleLayerBackend.cfg_combine(
+                        &cond_ref,
+                        &uncond_ref,
+                        4.0,
+                    )?;
+                    assert_eq!(vec1(&c), vec1(&via_backend));
+                }
+                combined_per_pass.push((pass.pass_index, vec1(&c)));
+                Ok(c)
+            },
+        )
+        .unwrap();
+        assert_eq!(combined_per_pass.len(), 2);
+        assert!(
+            max_abs_diff_slices(&combined_per_pass[0].1, &combined_per_pass[1].1) > 1e-2,
+            "shared combiner must dispatch PlainCfg vs CfgRescale per pass"
+        );
+        // Thread-local operator restored to None after run!
+        assert_eq!(active_pass_guidance_operator(), None);
+
+        // 4. Finding 8: stochastic_draw_index is 0 for deterministic heun, > 0 for euler_ancestral,
+        //    and non-default geometry (pixel_stride=32 => patch_size=2, vae_spatial_scale=16) propagates.
+        let stoch_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry {
+                steps: Some(3),
+                sampler: Some("heun".into()),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(3),
+                sampler: Some("euler_ancestral".into()),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                ..Default::default()
+            },
+        ]);
+        let stoch_resolved = resolve_chained_denoise_plan(
+            "draw_index_test",
+            &stoch_spec,
+            99,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &ChainedDenoisePassDefaults::new(3, "euler", "normal"),
+            |_, _, n| Ok((0..=n).map(|i| 1.0 - (i as f32) / (n as f32)).collect()),
+        )
+        .unwrap();
+        let stoch_runner = ChainedPassRunnerPlan::compile_from_resolved(&stoch_resolved).unwrap();
+        let (_, stoch_rep) = run_candle_chained_denoise_plan(
+            &stoch_runner,
+            &ms,
+            init,
+            &cancel,
+            &[],
+            &mut |_| {},
+            &mut noop,
+            |_pass, x, _s| Ok(x.affine(0.1, 0.0)?),
+        )
+        .unwrap();
+        assert_eq!(stoch_rep.passes[0].stochastic_draw_index_after_pass, 0);
+        // euler_ancestral has 2 non-terminal steps (steps 0 and 1; step 2 ends at sigma=0 -> no noise).
+        assert_eq!(stoch_rep.passes[1].stochastic_draw_index_after_pass, 2);
+
+        // Non-default packed geometry (pixel_stride=32, vae_spatial_scale=16, patch_size=2):
+        // 128x128 image -> 8x8 latent -> 4x4=16 tokens, 2x spatial resample -> 64 tokens.
+        let packed_32 = Tensor::ones((1, 16, 16), DType::F32, &Device::Cpu).unwrap();
+        let resampled_32 = resample_candle_latent_bilinear_with_geometry(
+            &packed_32,
+            Some((128, 128)),
+            (2, 2),
+            1,
+            2,
+            16,
+        )
+        .unwrap();
+        assert_eq!(resampled_32.dims(), &[1, 64, 16]);
     }
 }

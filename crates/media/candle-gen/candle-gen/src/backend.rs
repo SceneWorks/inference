@@ -15,7 +15,7 @@ use crate::candle_layers::adapt::AdaptLinear;
 use crate::candle_layers::attention::AttentionOp;
 use crate::candle_nn::ops::{softmax, softmax_last_dim};
 use crate::exec_policy::CandleExecPolicy;
-use crate::{CandleError as Error, CandleLatentOps, Result};
+use crate::{CandleError as Error, Result};
 
 /// Stateless Candle Layer Kit II backend handle executing native CUDA/Metal/CPU Candle ops.
 #[derive(Clone, Copy, Debug, Default)]
@@ -184,7 +184,8 @@ impl TensorBackend for CandleLayerBackend {
     }
 
     fn cfg_combine(&self, cond: &Tensor, uncond: &Tensor, guidance: f32) -> Result<Tensor> {
-        crate::sampler::combine_guidance_operator(
+        crate::sampler::combine_pass_guidance(
+            crate::sampler::active_pass_guidance_operator(),
             crate::gen_core::guidance::GuidanceOperator::PlainCfg,
             cond,
             Some(uncond),

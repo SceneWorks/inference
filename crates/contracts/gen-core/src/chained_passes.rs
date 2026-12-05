@@ -1912,14 +1912,86 @@ pub struct CompiledChainedPass {
     pub adapters: Vec<PhaseAdapter>,
     pub transition_in: ChainedDenoiseTransitionMode,
     pub estimate_source: Option<EstimateSource>,
+    /// Effective [`EstimateSource`] for exiting this pass at an inter-pass boundary (compiled from
+    /// the next pass's `estimate_source` when the next pass requires a clean estimate, `SW-7047`).
+    pub exit_estimate_source: Option<EstimateSource>,
     pub history_policy: DriverHistoryPolicy,
     pub seed_policy: ChainedDenoiseSeedPolicy,
     pub pass_seed: u64,
     pub renoise_seed: u64,
     pub geometry: Option<(u32, u32)>,
+    /// Packed image spatial pixel stride (`vae_spatial_scale * patch_size`; `None` for audio).
+    pub pixel_stride: Option<u32>,
+    /// Optional explicit VAE spatial compression scale (`8`, `16`, `32`, ...).
+    pub vae_spatial_scale: Option<u32>,
+    /// Optional explicit latent spatial patch factor (`2` for 2x2-packed, `1` for unpacked).
+    pub patch_size: Option<u32>,
+    /// Optional minimum legal spatial dimension for `low_res_start` transitions.
+    pub min_dim: Option<u32>,
     pub produced_reference: Option<crate::ProducedReference>,
     pub intra_pass_transitions: Vec<crate::ComposedPhaseTransition>,
     pub slices: Vec<SliceSpec>,
+}
+
+impl CompiledChainedPass {
+    /// Effective [`EstimateSource`] for the boundary leaving `phase` when
+    /// `request_boundary_estimate` is true (`SW-7047`).
+    ///
+    /// - Inter-pass exit (the last slice of this pass): uses `self.exit_estimate_source` (derived
+    ///   from `next_pass.estimate_source`), defaulting to [`EstimateSource::EndpointEvaluation`].
+    /// - Intra-pass exit (e.g., `low_res_start` phase 0 -> phase 1 inside pass 0): uses the
+    ///   intra-pass `self.estimate_source`, defaulting to [`EstimateSource::EndpointEvaluation`].
+    #[must_use]
+    pub fn boundary_estimate_source_for_phase(&self, phase: usize) -> EstimateSource {
+        let is_last_slice = self.slices.last().is_none_or(|last| last.phase == phase);
+        if is_last_slice {
+            self.exit_estimate_source
+                .unwrap_or(EstimateSource::EndpointEvaluation)
+        } else {
+            self.estimate_source
+                .unwrap_or(EstimateSource::EndpointEvaluation)
+        }
+    }
+
+    /// Resolve `(patch_size, vae_spatial_scale)` for 2D/packed latent spatial transitions from
+    /// propagated pass geometry rather than hardcoded constants (`SW-7047`).
+    #[must_use]
+    pub fn resolved_packed_geometry(&self) -> (usize, usize) {
+        let patch_size = self
+            .patch_size
+            .unwrap_or_else(|| match self.pixel_stride {
+                Some(stride) if stride >= 16 && stride.is_multiple_of(2) => 2,
+                Some(_) => 1,
+                None => 2,
+            })
+            .max(1) as usize;
+        let vae_spatial_scale = self
+            .vae_spatial_scale
+            .unwrap_or_else(|| match self.pixel_stride {
+                Some(stride) => (stride / (patch_size as u32)).max(1),
+                None => 8,
+            })
+            .max(1) as usize;
+        (patch_size, vae_spatial_scale)
+    }
+
+    /// Resolve legal spatial quantum (`pixel_stride`) for `low_res_start` transitions.
+    #[must_use]
+    pub fn resolved_legal_quantum(&self) -> u32 {
+        self.pixel_stride.filter(|&s| s > 0).unwrap_or_else(|| {
+            let (p, v) = self.resolved_packed_geometry();
+            (p * v) as u32
+        })
+    }
+
+    /// Resolve minimum legal spatial dimension for `low_res_start` transitions.
+    #[must_use]
+    pub fn resolved_min_dim(&self, low_width: u32, low_height: u32) -> u32 {
+        let quantum = self.resolved_legal_quantum().max(1);
+        self.min_dim
+            .filter(|&m| m > 0)
+            .unwrap_or_else(|| low_width.min(low_height).min(256).max(quantum))
+    }
 }
 
 /// Complete compiled pass-runner plan over a chain of passes (`SW-7045`).
@@ -1963,6 +2035,8 @@ impl ChainedPassRunnerPlan {
         for (idx, pass) in plan.passes.iter().enumerate() {
             let next_needs_clean =
                 idx < last_idx && plan.passes[idx + 1].transition_in.requires_clean_estimate();
+            let exit_estimate_source =
+                next_needs_clean.then(|| plan.passes[idx + 1].estimate_source.unwrap_or_default());
             let slice = SliceSpec {
                 pass: pass.pass_index,
                 phase: 0,
@@ -2003,11 +2077,16 @@ impl ChainedPassRunnerPlan {
                 adapters: pass.adapters.clone(),
                 transition_in: pass.transition_in.clone(),
                 estimate_source: pass.estimate_source,
+                exit_estimate_source,
                 history_policy: pass.history_policy,
                 seed_policy: pass.seed_policy,
                 pass_seed: pass.pass_seed,
                 renoise_seed: pass.renoise_seed,
                 geometry: pass.geometry,
+                pixel_stride: None,
+                vae_spatial_scale: None,
+                patch_size: None,
+                min_dim: None,
                 produced_reference: None,
                 intra_pass_transitions: Vec::new(),
                 slices: vec![slice],
@@ -2081,12 +2160,18 @@ impl ChainedPassRunnerPlan {
                     .transition_in
                     .as_ref()
                     .is_none_or(ChainedDenoiseTransitionMode::requires_clean_estimate);
+            let exit_estimate_source =
+                next_needs_clean.then(|| plan.passes[idx + 1].estimate_source.unwrap_or_default());
 
             let seed_policy = pass.seed_policy.unwrap_or_default();
             let pass_seed =
                 chained_pass_seed(base_seed, sample_index, pass.pass_index, seed_policy);
             let renoise_seed = denoise_pass_renoise_seed(pass_seed);
             let slices = compile_composed_pass_slices(pass, idx, &transition_in, next_needs_clean);
+            let pixel_stride = (pass.pixel_stride > 0).then_some(pass.pixel_stride);
+            let patch_size =
+                pixel_stride.map(|s| if s >= 16 && s.is_multiple_of(2) { 2 } else { 1 });
+            let vae_spatial_scale = pixel_stride.zip(patch_size).map(|(s, p)| (s / p).max(1));
 
             compiled.push(CompiledChainedPass {
                 pass_index: pass.pass_index,
@@ -2117,12 +2202,17 @@ impl ChainedPassRunnerPlan {
                     .unwrap_or_default(),
                 transition_in,
                 estimate_source: pass.estimate_source,
+                exit_estimate_source,
                 history_policy: pass.history_policy,
                 seed_policy,
                 pass_seed,
                 renoise_seed,
                 geometry: (pass.target_width > 0 && pass.target_height > 0)
                     .then_some((pass.target_width, pass.target_height)),
+                pixel_stride,
+                vae_spatial_scale,
+                patch_size,
+                min_dim: None,
                 produced_reference: pass.produced_reference,
                 intra_pass_transitions: pass.transitions.clone(),
                 slices,

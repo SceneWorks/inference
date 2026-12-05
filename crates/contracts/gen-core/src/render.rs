@@ -776,6 +776,12 @@ impl RenderPlan {
         }
         let inputs = AudioInputs::try_from(req)?;
         let pass = AudioPass::compile(descriptor.id, spec)?;
+        if inputs.chained_denoise_passes.is_some() && pass.pricing.executed_steps == 0 {
+            return Err(Error::Unsupported(format!(
+                "{}: chained_denoise_passes cannot run on a zero-step audio bypass",
+                descriptor.id
+            )));
+        }
         Ok(Self {
             backend: descriptor.backend.to_owned(),
             provider: descriptor.id.to_owned(),
@@ -1570,6 +1576,65 @@ impl RenderPlan {
             RenderPlanPayload::Image { inputs, .. } => inputs.chained_denoise_passes.as_ref(),
             RenderPlanPayload::Audio { inputs, .. } => inputs.chained_denoise_passes.as_ref(),
         }
+    }
+
+    /// Compile this [`RenderPlan`] into a [`ComposedRenderPlan`], automatically composing any
+    /// active `chained_denoise_passes` and `low_res_start` features (`SW-7047`, `ADM-3`).
+    pub fn to_composed_render_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        req: &GenerationRequest,
+    ) -> Result<ComposedRenderPlan> {
+        ComposedRenderPlan::compile_from_render_plan_with_limits(
+            route,
+            self,
+            req,
+            &crate::WholeJobWorkLimits::v1(),
+        )
+    }
+
+    /// Price this [`RenderPlan`] (automatically invoking whole-chain pricing via
+    /// [`crate::price_composed_chained_plan`] when `chained_denoise_passes` or multi-phase
+    /// features are active) before loading weights (`SW-7047`, `ADM-3`, `MEM-3`).
+    pub fn price_live_set(
+        &self,
+        route: &FeatureRouteStructure,
+        req: &GenerationRequest,
+        profile: &crate::ChainedPlanPricingProfile,
+    ) -> Result<crate::ChainedPlanLiveSetPricing> {
+        let composed = self.to_composed_render_plan(route, req)?;
+        composed.price_live_set(profile)
+    }
+
+    /// Admit this [`RenderPlan`] against `budget`, automatically composing active request features
+    /// (including `chained_denoise_passes` and `low_res_start`) and pricing the whole chain via
+    /// [`crate::admit_composed_chained_plan`] (`SW-7047`, `ADM-3`, `DEC-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_live_set<F>(
+        &self,
+        route: &FeatureRouteStructure,
+        req: &GenerationRequest,
+        profile: &crate::ChainedPlanPricingProfile,
+        budget: crate::MemoryBudget,
+        contract: Option<&crate::MemoryProviderContract>,
+        limits: &crate::WholeJobWorkLimits,
+        build_equivalent_invocation: F,
+    ) -> Result<crate::ChainedPlanAdmissionReceipt>
+    where
+        F: FnMut(&crate::DiscoveredEquivalentMeasure) -> Option<(FeatureInvocation, String)>,
+    {
+        let base = ComposedRenderPlan::from_render_plan(route, self, req)?;
+        let user_invocations = ComposedRenderPlan::user_feature_invocations_from_plan(self, req);
+        base.admit_with_equivalent_rungs(
+            &FeatureRegistry::standard(),
+            route,
+            &user_invocations,
+            profile,
+            budget,
+            contract,
+            limits,
+            build_equivalent_invocation,
+        )
     }
 
     /// Build the persisted [`crate::LowResStartExecutionReport`] receipt when `low_res_start` is active

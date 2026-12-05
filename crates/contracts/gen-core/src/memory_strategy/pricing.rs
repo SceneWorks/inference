@@ -4031,19 +4031,30 @@ pub fn price_composed_chained_plan(
     }
 
     let domain = profile.domain;
-    let is_audio = profile.is_audio() || plan.passes[0].pixel_stride == 0;
-    if is_audio && !profile.is_audio() {
+    let plan_is_audio = plan.passes[0].pixel_stride == 0;
+    if plan_is_audio && !profile.is_audio() {
         return Err(Error::Unsupported(
             "price_composed_chained_plan: audio ComposedRenderPlan requires an audio ChainedPlanPricingProfile (vae_spatial_scale == 0)"
                 .into(),
         ));
     }
-    if !is_audio && profile.is_audio() {
+    if !plan_is_audio && profile.is_audio() {
         return Err(Error::Unsupported(
             "price_composed_chained_plan: image ComposedRenderPlan requires an image ChainedPlanPricingProfile (vae_spatial_scale > 0)"
                 .into(),
         ));
     }
+    if plan
+        .passes
+        .iter()
+        .any(|p| (p.pixel_stride == 0) != plan_is_audio)
+    {
+        return Err(Error::Unsupported(
+            "price_composed_chained_plan: mixed audio and image passes in one ComposedRenderPlan"
+                .into(),
+        ));
+    }
+    let is_audio = plan_is_audio;
 
     let mut operations = Vec::new();
     let mut transitions = Vec::new();
@@ -4246,10 +4257,12 @@ pub fn price_composed_chained_plan(
                         )));
                     }
                     let temp = u64::from(*temporal_factor);
+                    let dest_fp32 = next_fp32.checked_mul(temp).ok_or_else(|| {
+                        Error::Msg("latent resample destination latent overflow".into())
+                    })?;
                     let six_buf = prev_fp32
                         .checked_mul(2)
-                        .and_then(|lo| next_fp32.checked_mul(4).and_then(|hi| lo.checked_add(hi)))
-                        .and_then(|v| v.checked_mul(temp))
+                        .and_then(|lo| dest_fp32.checked_mul(4).and_then(|hi| lo.checked_add(hi)))
                         .ok_or_else(|| {
                             Error::Msg("latent resample transition workspace overflow".into())
                         })?;
@@ -4286,7 +4299,7 @@ pub fn price_composed_chained_plan(
                             )
                             .with_alias_group("prompt_embeddings"),
                             PricedAllocation::new("resample_source_latent", domain, prev_fp32),
-                            PricedAllocation::new("resample_dest_latent", domain, next_fp32),
+                            PricedAllocation::new("resample_dest_latent", domain, dest_fp32),
                         ],
                     }
                 }
@@ -4786,6 +4799,7 @@ where
         ),
     > = BTreeMap::new();
 
+    let mut candidate_error: Option<Error> = None;
     let decision = select_equivalent_feature_admission(
         registry,
         route,
@@ -4795,12 +4809,53 @@ where
         |discovered, _baseline| {
             let (equiv_invocation, summary) = build_equivalent_invocation(discovered)?;
             let mut candidate_invocations = user_invocations.to_vec();
-            candidate_invocations.push(equiv_invocation);
-            let candidate_plan = registry
-                .compose_with_limits(route, base_plan.clone(), &candidate_invocations, limits)
-                .ok()?;
-            let candidate_work = candidate_plan.validate_whole_job_work(limits).ok()?;
-            let candidate_pricing = price_composed_chained_plan(&candidate_plan, profile).ok()?;
+            if let Some(existing) = candidate_invocations
+                .iter_mut()
+                .find(|inv| inv.feature_id == equiv_invocation.feature_id)
+            {
+                if *existing == equiv_invocation {
+                    // Already active with identical parameters in baseline_plan; skip duplicate.
+                    return None;
+                }
+                *existing = equiv_invocation;
+            } else {
+                candidate_invocations.push(equiv_invocation);
+            }
+            let candidate_plan = match registry.compose_with_limits(
+                route,
+                base_plan.clone(),
+                &candidate_invocations,
+                limits,
+            ) {
+                Ok(plan) => plan,
+                Err(Error::Unsupported(_)) | Err(Error::WholeJobWorkRefused(_)) => return None,
+                Err(err) => {
+                    if candidate_error.is_none() {
+                        candidate_error = Some(err);
+                    }
+                    return None;
+                }
+            };
+            let candidate_work = match candidate_plan.validate_whole_job_work(limits) {
+                Ok(work) => work,
+                Err(Error::Unsupported(_)) | Err(Error::WholeJobWorkRefused(_)) => return None,
+                Err(err) => {
+                    if candidate_error.is_none() {
+                        candidate_error = Some(err);
+                    }
+                    return None;
+                }
+            };
+            let candidate_pricing = match price_composed_chained_plan(&candidate_plan, profile) {
+                Ok(pricing) => pricing,
+                Err(Error::Unsupported(_)) => return None,
+                Err(err) => {
+                    if candidate_error.is_none() {
+                        candidate_error = Some(err);
+                    }
+                    return None;
+                }
+            };
             let peak = candidate_pricing.priced_domain_peak.request_peak_bytes;
             evaluated_plans.insert(
                 discovered.feature_id,
@@ -4808,8 +4863,11 @@ where
             );
             Some((peak, summary))
         },
-    )
-    .map_err(Error::from)?;
+    );
+    if let Some(err) = candidate_error {
+        return Err(err);
+    }
+    let decision = decision.map_err(Error::from)?;
 
     if let Some(selected) = &decision.selected {
         let (resolved_plan, work_accounting, pricing) =
@@ -5478,6 +5536,312 @@ mod sw_7047_chained_pricing_tests {
             equiv_builder,
         );
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn sw7047_modality_mismatch_both_directions_and_temporal_resample_and_duplicate_rung_fixes() {
+        let registry = FeatureRegistry::standard();
+        let img_route = image_route();
+        let img_profile = image_profile();
+        let aud_route = audio_route();
+        let aud_profile = ChainedPlanPricingProfile::audio(
+            MemoryBudgetDomain::DeviceVram,
+            1,
+            128,
+            1500,
+            30_000,
+            256 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            128 * 1024 * 1024,
+            256 * 1024 * 1024,
+            96 * 1024 * 1024,
+        );
+        let img_plan = base_image_plan(&img_route, 1024, 1024);
+        let aud_plan = ComposedRenderPlan {
+            route_id: aud_route.route_id.clone(),
+            backend: aud_route.backend.clone(),
+            sample_count: 1,
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: Vec::new(),
+            passes: vec![ComposedPassPlan::single_phase_audio(
+                0,
+                128,
+                "flow-match-euler",
+                4.0,
+                vec![1.0, 0.5, 0.0],
+                [
+                    crate::RenderStage::Schedule,
+                    crate::RenderStage::PromptPrep,
+                    crate::RenderStage::Encode,
+                    crate::RenderStage::Init,
+                    crate::RenderStage::Enter,
+                    crate::RenderStage::Denoise,
+                    crate::RenderStage::Exit,
+                    crate::RenderStage::PostLatent,
+                    crate::RenderStage::Decode,
+                    crate::RenderStage::Output,
+                ],
+            )
+            .unwrap()],
+        };
+
+        // Finding 2: BOTH mismatch directions fail closed with Error::Unsupported.
+        let img_with_aud = price_composed_chained_plan(&img_plan, &aud_profile).unwrap_err();
+        assert!(matches!(img_with_aud, Error::Unsupported(_)));
+        assert!(
+            img_with_aud
+                .to_string()
+                .contains("image ComposedRenderPlan"),
+            "{img_with_aud}"
+        );
+
+        let aud_with_img = price_composed_chained_plan(&aud_plan, &img_profile).unwrap_err();
+        assert!(matches!(aud_with_img, Error::Unsupported(_)));
+        assert!(
+            aud_with_img
+                .to_string()
+                .contains("audio ComposedRenderPlan"),
+            "{aud_with_img}"
+        );
+
+        // Finding 9a: LatentResample temporal_factor applies ONLY to destination buffers
+        // (next_fp32 * 4 * temp and resample_dest_latent = next_fp32 * temp), NOT prev_fp32 * 2.
+        let limits = WholeJobWorkLimits::v1();
+        let temporal_plan = registry
+            .compose_with_limits(
+                &img_route,
+                img_plan.clone(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: ChainedDenoisePassesSpec::new(vec![
+                            ChainedDenoisePassEntry::new(4, 1.0),
+                            ChainedDenoisePassEntry {
+                                steps: Some(4),
+                                denoise: Some(0.5),
+                                transition: Some(ChainedDenoiseTransitionMode::LatentResample {
+                                    spatial_factor: (1, 1),
+                                    temporal_factor: 3,
+                                }),
+                                estimate_source: Some(EstimateSource::PreviousEvaluation),
+                                ..Default::default()
+                            },
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+                &limits,
+            )
+            .unwrap();
+        let priced_temp = price_composed_chained_plan(&temporal_plan, &img_profile).unwrap();
+        let tr = &priced_temp.request_live_set_plan.transitions[0];
+        let prev_fp32 = img_profile.latent_bytes(1024, 1024, 4).unwrap();
+        let dest_fp32 = prev_fp32 * 3;
+        let ws = tr
+            .transition_workspaces
+            .iter()
+            .find(|a| a.id == "latent_resample_workspace")
+            .unwrap();
+        assert_eq!(ws.bytes, prev_fp32 * 2 + dest_fp32 * 4);
+        let src_handoff = tr
+            .live_handoff_buffers
+            .iter()
+            .find(|a| a.id == "resample_source_latent")
+            .unwrap();
+        let dst_handoff = tr
+            .live_handoff_buffers
+            .iter()
+            .find(|a| a.id == "resample_dest_latent")
+            .unwrap();
+        assert_eq!(src_handoff.bytes, prev_fp32);
+        assert_eq!(dst_handoff.bytes, dest_fp32);
+
+        // Finding 9b: admit_composed_chained_plan replaces/skips already-present equivalent
+        // feature IDs instead of appending duplicates.
+        let user_with_bounded_decode = vec![
+            FeatureInvocation {
+                feature_id: ChainedDenoisePassesFeature::ID.into(),
+                parameters: FeatureParameters::ChainedDenoisePasses {
+                    spec: ChainedDenoisePassesSpec::new(vec![
+                        ChainedDenoisePassEntry::new(4, 1.0),
+                        ChainedDenoisePassEntry::new(4, 0.5),
+                    ]),
+                    pass_schedules: Vec::new(),
+                },
+            },
+            FeatureInvocation {
+                feature_id: BoundedDecodeFeature::ID.into(),
+                parameters: FeatureParameters::BoundedDecode {
+                    tile_edge: 512,
+                    overlap: 64,
+                },
+            },
+        ];
+        let baseline_plan = registry
+            .compose_with_limits(
+                &img_route,
+                img_plan.clone(),
+                &user_with_bounded_decode,
+                &limits,
+            )
+            .unwrap();
+        let baseline_peak = price_composed_chained_plan(&baseline_plan, &img_profile)
+            .unwrap()
+            .priced_domain_peak
+            .request_peak_bytes;
+        let receipt = admit_composed_chained_plan(
+            &registry,
+            &img_route,
+            &img_plan,
+            &user_with_bounded_decode,
+            &img_profile,
+            MemoryBudget {
+                total_bytes: baseline_peak - 1,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            None,
+            &limits,
+            |discovered| match discovered.feature_id {
+                // Same feature ID already in user_invocations with identical params -> skipped cleanly!
+                BoundedDecodeFeature::ID => Some((
+                    FeatureInvocation {
+                        feature_id: BoundedDecodeFeature::ID.into(),
+                        parameters: FeatureParameters::BoundedDecode {
+                            tile_edge: 512,
+                            overlap: 64,
+                        },
+                    },
+                    "tile=512/64".into(),
+                )),
+                // Next rung reduces peak without colliding with user's bounded_decode!
+                BoundedAttentionFeature::ID => Some((
+                    FeatureInvocation {
+                        feature_id: BoundedAttentionFeature::ID.into(),
+                        parameters: FeatureParameters::BoundedAttention {
+                            max_score_elements: 2048,
+                            chunk_axis: crate::attention::AttnChunkAxis::QueryRows,
+                        },
+                    },
+                    "attn=2048".into(),
+                )),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            receipt.decision.selected.as_ref().map(|s| s.feature_id),
+            Some(BoundedAttentionFeature::ID)
+        );
+
+        // Finding 1C: RenderPlan::price_live_set / admit_live_set automatically invoke whole-chain
+        // pricing when chained_denoise_passes is set on the request/plan.
+        let desc = crate::ModelDescriptor {
+            id: "flux1_dev_chained_pricing_fixture",
+            family: "flux",
+            backend: "mlx",
+            modality: Modality::Image,
+            capabilities: crate::Capabilities::default(),
+            encoder_contract: None,
+            denoiser_output_latent_space: None,
+            control_kinds: None,
+            required_components: &[],
+        };
+        let chained_req = crate::GenerationRequest {
+            width: 1024,
+            height: 1024,
+            count: 1,
+            steps: Some(4),
+            seed: Some(7),
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(4, 1.0),
+                    ChainedDenoisePassEntry {
+                        steps: Some(4),
+                        denoise: Some(0.5),
+                        transition: Some(ChainedDenoiseTransitionMode::LatentResample {
+                            spatial_factor: (2, 2),
+                            temporal_factor: 1,
+                        }),
+                        estimate_source: Some(EstimateSource::PreviousEvaluation),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let render_plan = crate::RenderPlan::base_image(
+            &desc,
+            &chained_req,
+            crate::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 64,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let whole_chain = render_plan
+            .price_live_set(&img_route, &chained_req, &img_profile)
+            .unwrap();
+        assert_eq!(whole_chain.pass_count, 2);
+        assert_eq!(whole_chain.transition_count, 1);
+
+        let single_req = crate::GenerationRequest {
+            width: 1024,
+            height: 1024,
+            count: 1,
+            steps: Some(4),
+            seed: Some(7),
+            ..Default::default()
+        };
+        let single_render_plan = crate::RenderPlan::base_image(
+            &desc,
+            &single_req,
+            crate::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 64,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let single_priced = single_render_plan
+            .price_live_set(&img_route, &single_req, &img_profile)
+            .unwrap();
+        assert_eq!(single_priced.pass_count, 1);
+        assert!(
+            whole_chain.priced_domain_peak.request_peak_bytes
+                > single_priced.priced_domain_peak.request_peak_bytes
+        );
+
+        let admitted = render_plan
+            .admit_live_set(
+                &img_route,
+                &chained_req,
+                &img_profile,
+                MemoryBudget {
+                    total_bytes: whole_chain.priced_domain_peak.request_peak_bytes,
+                    committed_bytes: 0,
+                    reclaimable_bytes: 0,
+                    reserved_headroom_bytes: 0,
+                },
+                None,
+                &limits,
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(admitted.resolved_plan.passes.len(), 2);
+        assert!(admitted.decision.selected.is_none());
     }
 }
 

@@ -21,7 +21,7 @@ use crate::exec_policy::MlxExecPolicy;
 use crate::patchify::{patchify_2d, unpatchify_2d};
 use crate::qkv::{merge_heads, split_heads, transpose_heads};
 use crate::train::lora::LoraParams;
-use crate::{Error, MlxLatentOps, Result};
+use crate::{Error, Result};
 
 /// Stateless MLX Layer Kit II backend handle executing native Metal/CPU MLX operations.
 #[derive(Clone, Copy, Debug, Default)]
@@ -225,7 +225,8 @@ impl TensorBackend for MlxLayerBackend {
 
     fn cfg_combine(&self, cond: &Array, uncond: &Array, guidance: f32) -> Result<Array> {
         let shape: Vec<usize> = cond.shape().iter().map(|&d| d as usize).collect();
-        crate::sampler::combine_guidance_operator(
+        crate::sampler::combine_pass_guidance(
+            crate::sampler::active_pass_guidance_operator(),
             crate::gen_core::guidance::GuidanceOperator::PlainCfg,
             cond,
             Some(uncond),

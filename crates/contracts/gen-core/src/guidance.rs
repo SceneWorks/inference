@@ -726,6 +726,29 @@ pub fn apply_guidance_operator<G: GuidanceOps>(
             params.scale
         )));
     }
+    if !params.apg_eta.is_finite() {
+        return Err(crate::Error::Unsupported(format!(
+            "apply_guidance_operator({}): apg_eta must be finite, got {}",
+            operator.name(),
+            params.apg_eta
+        )));
+    }
+    if !params.apg_norm_threshold.is_finite() {
+        return Err(crate::Error::Unsupported(format!(
+            "apply_guidance_operator({}): apg_norm_threshold must be finite, got {}",
+            operator.name(),
+            params.apg_norm_threshold
+        )));
+    }
+    if let Some(pag_scale) = params.pag_scale {
+        if !pag_scale.is_finite() {
+            return Err(crate::Error::Unsupported(format!(
+                "apply_guidance_operator({}): pag_scale must be finite, got {}",
+                operator.name(),
+                pag_scale
+            )));
+        }
+    }
     match operator {
         GuidanceOperator::PlainCfg | GuidanceOperator::CfgPp => match uncond {
             Some(u) => cfg(g, cond, u, params.scale),
@@ -1453,6 +1476,40 @@ mod tests {
             GuidanceCombineParams::new(f32::NAN, &shape),
         )
         .is_err());
+
+        // 7b. Non-finite auxiliary params (apg_eta, apg_norm_threshold, pag_scale) are refused.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                apply_guidance_operator(
+                    &OPS,
+                    GuidanceOperator::Apg,
+                    &cond,
+                    Some(&uncond),
+                    GuidanceCombineParams::new(3.0, &shape).with_apg(None, bad, 0.0),
+                ),
+                Err(crate::Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                apply_guidance_operator(
+                    &OPS,
+                    GuidanceOperator::Apg,
+                    &cond,
+                    Some(&uncond),
+                    GuidanceCombineParams::new(3.0, &shape).with_apg(None, 0.0, bad),
+                ),
+                Err(crate::Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                apply_guidance_operator(
+                    &OPS,
+                    GuidanceOperator::Pag,
+                    &cond,
+                    Some(&uncond),
+                    GuidanceCombineParams::new(3.0, &shape).with_perturbed(&perturbed, Some(bad)),
+                ),
+                Err(crate::Error::Unsupported(_))
+            ));
+        }
 
         // 8. ComposedPassPlan::guidance_operator takes effect via combine_pass_guidance; None falls back to default.
         let mut pass = crate::ComposedPassPlan::single_phase(
