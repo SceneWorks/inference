@@ -562,12 +562,7 @@ impl LlamaProvider {
         // The load's CUDA-graph policy (sc-24139) governs everything this request does on this
         // thread — admission's workspace pricing, wrapping the step model, the runner's switch —
         // and the report says which switch it ran under.
-        // A provider built from parts (no load settled a policy) takes its model's device's
-        // default — never the default of the device this process would select (sc-24446: a CPU
-        // model in a CUDA build would otherwise price graph memory it can never capture).
-        let policy = self.load_record.cuda_graphs.unwrap_or_else(|| {
-            crate::decode::graph::cuda_graphs_default_for(self.model.device().is_cuda())
-        });
+        let policy = self.request_cuda_graphs();
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(policy));
         let cuda_graphs_on = cuda_graphs_enabled();
         let _small_pieces = flags.small_pieces.then(SmallPieces::begin);

@@ -2515,6 +2515,16 @@ impl LlamaProvider {
         }
     }
 
+    /// The CUDA-graph switch this provider's requests run under: the load's (sc-24139). A provider
+    /// built from parts (no load settled a policy) takes its model's device's default — never the
+    /// default of the device this process would select (sc-24446: a CPU model in a CUDA build
+    /// would otherwise price graph memory it can never capture).
+    fn request_cuda_graphs(&self) -> bool {
+        self.load_record.cuda_graphs.unwrap_or_else(|| {
+            crate::decode::graph::cuda_graphs_default_for(self.model.device().is_cuda())
+        })
+    }
+
     /// What a request on `route` is admitted against before any preprocessing: the target's
     /// priced request ([`priced_request_bytes`]) and, on a `draft_model` route, the resident
     /// draft's beside it ([`draft_bytes`](Self::draft_bytes), E7). `None` on overflow.
