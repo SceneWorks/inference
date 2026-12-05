@@ -1368,6 +1368,31 @@ fn a_batch_of_one_is_priced_as_its_request() {
     }
 }
 
+/// A captured step holds the K and V its queries copy out of the cache, in every token row of every
+/// graph, where a sequence grows past what a query reads.
+#[test]
+fn the_graphs_of_a_request_are_priced_with_the_tokens_their_steps_copy() {
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    let element = model.compute_dtype().size_in_bytes() as u64;
+    let drafts = 3;
+    let geometry = provider.model.step_memory_geometry(drafts as usize);
+    // Three groups of four tokens and the query's own; 2 heads of 32 values each in K and V.
+    let row = 16 * (2 * 2 * 32 * element + 8 * 4);
+    for (positions, copied) in [(12, 0), (13, (4 + 3 + 2 + 1) * 2 * row)] {
+        let reach = positions + u64::from(drafts);
+        let others =
+            crate::decode::graph_workspace_admission_bytes(&geometry, reach, drafts + 1).unwrap();
+        let priced = engine_graph_workspace(&provider.model, drafts, positions, true, None);
+        assert_eq!(priced, Some(others + copied), "{positions}");
+        let off = engine_graph_workspace(&provider.model, drafts, positions, false, None);
+        assert_eq!(off, Some(0));
+    }
+}
+
 /// The encoder an image loads stays loaded beside the other requests of its batch, however much more
 /// memory than the image one of them needs for itself.
 #[test]

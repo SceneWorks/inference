@@ -1659,10 +1659,13 @@ enum KvSlot<'a> {
     GrowingTree(&'a mut AttnKv, &'a Tensor),
     /// A tree verify forward on the static slot, written at its host offset.
     StaticTree(&'a mut StaticKvCache, &'a Tensor),
-    /// A capture-safe forward on the static slot under a mask, of a bucketed tree verify (`SW-F391`)
-    /// or of a Qwen4 step: writes rows at device index `start` (`[1]` `U32`) and attends across full
-    /// static buffers using the additive mask `[1, 1, P, kv_cap]`.
+    /// A capture-safe bucketed tree verify forward on the static slot (`SW-F391`): writes rows at
+    /// device index `start` (`[1]` `U32`) and attends across full static buffers using the
+    /// staged additive mask `[1, 1, P, kv_cap]`.
     IndexedTree(&'a mut StaticKvCache, &'a Tensor, &'a Tensor),
+    /// A Qwen4 step whose queries read a part of what is before them: written the same way, and
+    /// attended over copies of the tokens they read.
+    IndexedReads(&'a mut StaticKvCache, &'a Tensor, &'a qwen4::Reads),
     /// A pooled continuous-batching full-attention slot (`attn_idx` in `0..full_attention_layers`).
     Paged(&'a mut PagedKvCache, usize),
 }
@@ -1750,10 +1753,11 @@ impl Qwen35Attention {
             }
             (KvSlot::IndexedTree(fixed, start, mask), _) => {
                 let (k_all, v_all) = fixed.update_at(0, &k, &v, start)?;
-                // The mask may cover a part of the buffers that the step does not read past.
-                let span = mask.dim(3)?;
-                let (k_all, v_all) = (k_all.narrow(2, 0, span)?, v_all.narrow(2, 0, span)?);
                 sdpa_gqa(&q, &k_all, &v_all, self.scale, AttnMask::Additive(mask))?
+            }
+            (KvSlot::IndexedReads(fixed, start, reads), _) => {
+                let (k_all, v_all) = fixed.update_at(0, &k, &v, start)?;
+                reads.attend(&q, &reads.of(&k_all)?, &reads.of(&v_all)?, self.scale)?
             }
             // A short cached step of a model with device positions (sc-24441): the static
             // path's length-aware attention, over the growing concat — one arithmetic still.
@@ -1877,14 +1881,29 @@ impl Qwen35Attention {
             .borrow()
             .scatter_write(attn_idx, &gather.write_index, &k_tm, &v_tm)?;
 
-        let (k_rag, v_rag) = caches[0].pool().borrow().gather(attn_idx, &gather.index)?;
+        let pool = caches[0].pool().borrow();
+        // A sequence that reads a part of what is before it takes only that out of the pool.
+        let reads = selected
+            .iter_mut()
+            .map(|(selection, ordinals)| match selection {
+                Some(selection) => selection.reads(ordinals),
+                None => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let all = match reads.iter().any(Option::is_some) {
+            true => None,
+            false => Some(pool.gather(attn_idx, &gather.index)?),
+        };
 
         #[cfg(feature = "flash-attn")]
-        if selected.iter().all(|(selection, _)| selection.is_none()) {
+        if let (Some((k_rag, v_rag)), true) = (
+            &all,
+            selected.iter().all(|(selection, _)| selection.is_none()),
+        ) {
             if let Some(out) = crate::primitives::attention::try_flash_attn_varlen(
                 &q,
-                &k_rag,
-                &v_rag,
+                k_rag,
+                v_rag,
                 &gather.cu_k,
                 gather.max_k,
                 self.scale,
@@ -1898,15 +1917,21 @@ impl Qwen35Attention {
         for i in 0..b {
             let start = gather.cu_k[i] as usize;
             let li = gather.cu_k[i + 1] as usize - start;
-            let to_hm = |t: &Tensor| -> Result<Tensor> {
-                Ok(t.narrow(0, start, li)?
-                    .reshape((1, li, kvh, hd))?
-                    .transpose(1, 2)?
-                    .contiguous()?)
-            };
-            let k_all = to_hm(&k_rag)?;
-            let v_all = to_hm(&v_rag)?;
             let qi = q.narrow(0, i, 1)?;
+            if let Some(Some(reads)) = reads.get(i) {
+                let slots = gather.index.narrow(0, start, li)?;
+                let (k, v) = reads.of_pool(&pool, attn_idx, &slots)?;
+                outs.push(reads.attend(&qi, &k, &v, self.scale)?);
+                continue;
+            }
+            let (k_i, v_i) = match &all {
+                Some((k, v)) => (k.narrow(0, start, li)?, v.narrow(0, start, li)?),
+                None => pool.gather(attn_idx, &gather.index.narrow(0, start, li)?)?,
+            };
+            let to_hm = |t: &Tensor| -> Result<Tensor> {
+                Ok(t.reshape((1, li, kvh, hd))?.transpose(1, 2)?.contiguous()?)
+            };
+            let (k_all, v_all) = (to_hm(&k_i)?, to_hm(&v_i)?);
             outs.push(match selected.get_mut(i) {
                 Some((Some(selection), ordinals)) => {
                     selection.attend(&qi, &k_all, &v_all, self.scale, ordinals)?
@@ -2200,7 +2225,7 @@ impl DecoderLayer {
         cache: &mut Qwen35LayerCache,
         positions: &DevicePositions,
         fixed: &qwen4::Fixed,
-        visible: Option<&[Tensor; 2]>,
+        visible: Option<&qwen4::Visible>,
         [lookups, attentions]: &mut [usize; 2],
         tap: &mut dyn FnMut(&Tensor) -> Result<()>,
     ) -> Result<Tensor> {
@@ -2221,10 +2246,10 @@ impl DecoderLayer {
                     }
                     (Mixer::Attn(a), Some(index), Qwen35LayerCache::StaticAttn(c)) => {
                         *attentions += 1;
-                        let mask = fixed.select(index, *attentions - 1, x, cos, sin, visible)?;
+                        let reads = fixed.select(index, *attentions - 1, x, cos, sin, visible)?;
                         let start = positions.start()?;
-                        let slot = match &mask {
-                            Some(mask) => KvSlot::IndexedTree(c, &start, mask),
+                        let slot = match &reads {
+                            Some(reads) => KvSlot::IndexedReads(c, &start, reads),
                             None => KvSlot::Indexed(c, positions),
                         };
                         a.forward(x, cos, sin, slot, AttnFormulation::Gqa)
@@ -5408,6 +5433,14 @@ impl Qwen35Model {
     pub(crate) fn mtp_index_bytes(&self, tokens: usize) -> u64 {
         self.cfg.qwen4.as_ref().map_or(0, |qwen4| {
             qwen4::index_bytes(qwen4, &self.cfg, self.dtype, tokens, 0)
+        })
+    }
+
+    /// What a token row of a Qwen4 step copies out of the KV cache of a sequence of up to `tokens`
+    /// positions ([`qwen4::read_bytes`]); `0` for the others.
+    pub(crate) fn qwen4_read_bytes(&self, tokens: usize) -> u64 {
+        self.cfg.qwen4.as_ref().map_or(0, |qwen4| {
+            qwen4::read_bytes(&self.cfg, qwen4, self.dtype, tokens)
         })
     }
 
