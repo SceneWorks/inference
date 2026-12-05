@@ -1744,6 +1744,19 @@ fn batched_and_constrained_requests_decode() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::batched_and_constrained_requests_decode");
 }
 
+/// `auto` decodes the first tokens plain only before it tries the MTP head. A block draft, which it
+/// may prefer to the head, and every other proposer draft from the start.
+#[test]
+fn only_the_mtp_head_waits_where_steps_are_graphs() {
+    use core_llm::ProposerKind::*;
+    for proposer in [None, PromptLookup, Mtp, DraftModel, BlockDraft] {
+        for (qwen4, graphs) in [(true, true), (true, false), (false, true), (false, false)] {
+            let waits = plain_start(qwen4, graphs, proposer) > 0;
+            assert_eq!(waits, qwen4 && graphs && proposer == Mtp, "{proposer:?}");
+        }
+    }
+}
+
 /// A prompt is stopped between two of its pieces: a request canceled during the first runs neither
 /// of the other two, and says that it was canceled.
 #[test]
