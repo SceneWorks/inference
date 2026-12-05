@@ -510,7 +510,11 @@ pub fn reject_unsupported_adapters(
 /// train-timestep count); these sit ABOVE any real model bound so they only reject a pathological
 /// value (`u32::MAX` steps/frames) that would otherwise launch an effectively-unbounded, cancel-only
 /// run — never preempting a model's own check.
-pub(super) const MAX_STEPS: u32 = 100_000;
+///
+/// `MAX_STEPS` is aligned with [`crate::WholeJobWorkLimits::v1`]'s `max_executed_outer_steps`
+/// (`16_384`), preserving every shipping native model (highest shipping max is Kolors at `1100`)
+/// while keeping the single-sample step sanity cap consistent with whole-job work admission.
+pub(super) const MAX_STEPS: u32 = crate::WholeJobWorkLimits::v1().max_executed_outer_steps as u32;
 pub(super) const MAX_FRAMES: u32 = 1_000_000;
 pub(super) const MAX_FPS: u32 = 100_000;
 pub(super) const MAX_DURATION_SECS: f32 = 1_000_000.0;
@@ -553,6 +557,63 @@ impl Capabilities {
     /// Whether this model accepts the given conditioning kind.
     pub fn accepts(&self, kind: ConditioningKind) -> bool {
         self.conditioning.contains(&kind)
+    }
+
+    /// Infer the effective [`Modality`] for whole-job work accounting when the caller did not
+    /// enter through an explicit modality floor ([`Self::validate_request_audio`] or
+    /// [`Self::validate_request_vector`]).
+    fn infer_work_modality(&self, req: &GenerationRequest) -> Modality {
+        if self.supports_family_extension(FamilyExtensionKind::Vector)
+            || req
+                .extensions
+                .vector
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+        {
+            Modality::Vector
+        } else if req.audio.is_some()
+            || (self.max_size == 0
+                && (!self.audio_sample_rates.is_empty() || self.max_audio_duration_secs.is_some()))
+        {
+            Modality::Audio
+        } else if req.frames.is_some() || req.video_mode.is_some() {
+            Modality::Video
+        } else {
+            Modality::Image
+        }
+    }
+
+    fn validate_whole_job_work_for_modality(
+        &self,
+        id: &str,
+        req: &GenerationRequest,
+        modality: Modality,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<crate::WholeJobWorkAccounting> {
+        let default_sampler = self.samplers.first().copied().unwrap_or("euler");
+        crate::work_limits::validate_request_whole_job_work(
+            id,
+            self,
+            req,
+            modality,
+            1,
+            default_sampler,
+            &[],
+            limits,
+        )
+    }
+
+    /// Validate whole-job expanded work and retained output bytes for `req` against `limits`
+    /// (`§6.15`, `SW-7046`). Callable for any native or chained [`GenerationRequest`] before
+    /// allocating schedule/pass/slice vectors or loading weights.
+    pub fn validate_whole_job_work(
+        &self,
+        id: &str,
+        req: &GenerationRequest,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<crate::WholeJobWorkAccounting> {
+        let modality = self.infer_work_modality(req);
+        self.validate_whole_job_work_for_modality(id, req, modality, limits)
     }
 
     /// Reject a request that violates the **advertised** capability surface — the model-agnostic
@@ -622,33 +683,7 @@ impl Capabilities {
                 !is_sentinel
             }
         };
-        self.validate_request_inner(id, req, check_size)?;
-
-        if !is_sentinel {
-            if let Some(multiple) = self.size_floor.explicit_size_multiple() {
-                if multiple == 0 {
-                    return Err(Error::Msg(format!(
-                        "{id}: descriptor advertises an invalid explicit-size multiple of 0"
-                    )));
-                }
-                if !req.width.is_multiple_of(multiple) || !req.height.is_multiple_of(multiple) {
-                    return Err(Error::Msg(format!(
-                        "{id}: width/height must be multiples of {multiple} (got {}×{})",
-                        req.width, req.height
-                    )));
-                }
-                if let SizeFloor::RangeCheckedOnGridArea { max_cells, .. } = self.size_floor {
-                    let cells = (req.width / multiple).checked_mul(req.height / multiple);
-                    if cells.is_none_or(|cells| cells > max_cells) {
-                        return Err(Error::Msg(format!(
-                            "{id}: packed image grid exceeds {max_cells} cells (got {}×{})",
-                            req.width, req.height
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.validate_request_inner(id, req, check_size, None)
     }
 
     /// The shared floor **minus the advertised spatial checks** (range and any explicit-size grid) —
@@ -662,7 +697,7 @@ impl Capabilities {
     /// validation. A provider that calls this lower-level escape hatch must range-check its resolved
     /// size itself (F-158).
     pub fn validate_request_skip_size(&self, id: &str, req: &GenerationRequest) -> Result<()> {
-        self.validate_request_inner(id, req, false)
+        self.validate_request_inner(id, req, false, None)
     }
 
     /// The audio-aware floor (sc-12834): the shared floor **minus the width/height range check**,
@@ -675,14 +710,14 @@ impl Capabilities {
     /// (voice / language / sample-rate membership, `target_duration` vs
     /// [`max_audio_duration_secs`](Self::max_audio_duration_secs)).
     pub fn validate_request_audio(&self, id: &str, req: &GenerationRequest) -> Result<()> {
-        self.validate_request_inner(id, req, false)
+        self.validate_request_inner(id, req, false, Some(Modality::Audio))
     }
 
     /// The vector-aware floor (`PIPE-12`): the shared floor **minus the width/height range check**,
     /// for vector models (`Modality::Vector`, e.g. StarVector) whose output geometry comes from the
     /// sanitized SVG `viewBox` rather than a pixel canvas floor.
     pub fn validate_request_vector(&self, id: &str, req: &GenerationRequest) -> Result<()> {
-        self.validate_request_inner(id, req, false)
+        self.validate_request_inner(id, req, false, Some(Modality::Vector))
     }
 
     /// The **approximate-capability plan** for one request — what a provider's denoise will actually
@@ -763,6 +798,7 @@ impl Capabilities {
         id: &str,
         req: &GenerationRequest,
         check_size: bool,
+        modality_override: Option<Modality>,
     ) -> Result<()> {
         if let Some(flux3) = &req.extensions.flux3 {
             if (flux3.layout.is_some() || !flux3.layout_bindings.is_empty())
@@ -1314,6 +1350,31 @@ impl Capabilities {
                 req.width, req.height, self.min_size, self.max_size
             )));
         }
+        let is_sentinel = req.width == 0 && req.height == 0;
+        if check_size && !is_sentinel {
+            if let Some(multiple) = self.size_floor.explicit_size_multiple() {
+                if multiple == 0 {
+                    return Err(Error::Msg(format!(
+                        "{id}: descriptor advertises an invalid explicit-size multiple of 0"
+                    )));
+                }
+                if !req.width.is_multiple_of(multiple) || !req.height.is_multiple_of(multiple) {
+                    return Err(Error::Msg(format!(
+                        "{id}: width/height must be multiples of {multiple} (got {}×{})",
+                        req.width, req.height
+                    )));
+                }
+                if let SizeFloor::RangeCheckedOnGridArea { max_cells, .. } = self.size_floor {
+                    let cells = (req.width / multiple).checked_mul(req.height / multiple);
+                    if cells.is_none_or(|cells| cells > max_cells) {
+                        return Err(Error::Msg(format!(
+                            "{id}: packed image grid exceeds {max_cells} cells (got {}×{})",
+                            req.width, req.height
+                        )));
+                    }
+                }
+            }
+        }
         if req.negative_prompt.is_some() && !self.supports_negative_prompt {
             return Err(Error::Unsupported(format!(
                 "{id}: negative prompts are not supported"
@@ -1669,6 +1730,172 @@ impl Capabilities {
                 req,
             )?;
         }
+        let work_modality = modality_override.unwrap_or_else(|| self.infer_work_modality(req));
+        if let Some(spec) = &req.features.chained_denoise_passes {
+            if req.features.phases.is_some() {
+                return Err(Error::Unsupported(format!(
+                    "{id}: chained_denoise_passes conflicts with multi-phase denoise (phases)"
+                )));
+            }
+            if spec.version != crate::ChainedDenoisePassesSpec::VERSION {
+                return Err(Error::Unsupported(format!(
+                    "{id}: chained_denoise_passes version {} is unsupported (expected {})",
+                    spec.version,
+                    crate::ChainedDenoisePassesSpec::VERSION
+                )));
+            }
+            if spec.passes.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "{id}: chained_denoise_passes must contain at least one pass (omit the feature for a standard single-pass run)"
+                )));
+            }
+            // Enforce checked whole-job expanded work & retained-output limits BEFORE allocating
+            // BTreeSets or inspecting unbounded pass lists (`§6.15`, `SW-7046`).
+            self.validate_whole_job_work_for_modality(
+                id,
+                req,
+                work_modality,
+                &crate::WholeJobWorkLimits::v1(),
+            )?;
+            spec.validate_structure(id)?;
+            for (index, pass) in spec.passes.iter().enumerate() {
+                if let Some(steps) = pass.steps {
+                    if steps > MAX_STEPS {
+                        return Err(Error::Msg(format!(
+                            "{id}: chained_denoise_passes pass {index} steps {steps} exceeds the sanity cap {MAX_STEPS}"
+                        )));
+                    }
+                    if !self.supported_steps.admits(steps) {
+                        return Err(Error::Msg(match &self.supported_steps {
+                            StepSupport::Unconstrained => format!(
+                                "{id}: chained_denoise_passes pass {index} steps {steps} is not supported"
+                            ),
+                            StepSupport::Exact(counts) => {
+                                let schedule = match counts.as_slice() {
+                                    [only] => format!("a fixed {only}-step schedule"),
+                                    many => format!(
+                                        "a fixed schedule ({} steps only)",
+                                        many.iter()
+                                            .map(u32::to_string)
+                                            .collect::<Vec<_>>()
+                                            .join(" or ")
+                                    ),
+                                };
+                                format!(
+                                    "{id}: chained_denoise_passes pass {index} steps={steps} is unsupported (this distilled model runs {schedule})"
+                                )
+                            }
+                            StepSupport::Range { min, max } => format!(
+                                "{id}: chained_denoise_passes pass {index} steps {steps} is outside this model's supported range {min}..={max}"
+                            ),
+                        }));
+                    }
+                }
+                if !self.supports_guidance && pass.guidance.is_some() {
+                    return Err(Error::Unsupported(format!(
+                        "{id}: chained_denoise_passes pass {index} sets guidance on a route without a guidance axis"
+                    )));
+                }
+                if let Some(ref sampler) = pass.sampler {
+                    if !self.samplers.contains(&sampler.as_str()) {
+                        return Err(Error::Unsupported(format!(
+                            "{id}: chained_denoise_passes pass {index} uses unsupported sampler {:?} (supported: {:?})",
+                            sampler.as_str(),
+                            self.samplers
+                        )));
+                    }
+                }
+                if let Some(ref scheduler) = pass.scheduler {
+                    if !self.schedulers.contains(&scheduler.as_str()) {
+                        return Err(Error::Unsupported(format!(
+                            "{id}: chained_denoise_passes pass {index} uses unsupported scheduler {:?} (supported: {:?})",
+                            scheduler.as_str(),
+                            self.schedulers
+                        )));
+                    }
+                }
+                if let Some(op) = pass.guidance_operator {
+                    if !self.supports_guidance {
+                        return Err(Error::Unsupported(format!(
+                            "{id}: chained_denoise_passes pass {index} sets guidance_operator {:?} on a route without a guidance axis",
+                            op.name()
+                        )));
+                    }
+                    match op {
+                        crate::guidance::GuidanceOperator::PlainCfg => {
+                            if !self.supported_guidance_methods.is_empty()
+                                && !self.supported_guidance_methods.contains(&"cfg")
+                            {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses unsupported guidance_operator {:?} (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::Pag => {
+                            if self.pag.is_none() {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses guidance_operator \"pag\" on a route without PAG support"
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::CfgRescale => {
+                            if !self.supported_guidance_methods.contains(&"cfg_rescale") {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses unsupported guidance_operator {:?} (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::Apg => {
+                            if !self.supported_guidance_methods.contains(&"apg") {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses unsupported guidance_operator {:?} (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::CfgPp => {
+                            if !self.supported_guidance_methods.contains(&"cfg_pp") {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses unsupported guidance_operator {:?} (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::QwenChannelL2NormRescale
+                        | crate::guidance::GuidanceOperator::BooguResidualCfgNegated => {
+                            if !self.supported_guidance_methods.contains(&op.name()) {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses route-specific guidance_operator {:?} which is not supported by this route (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::CfgZeroStar => {
+                            // Shared per-step CFG-Zero* guidance operator (`PAT-1`): applies
+                            // automatically on every route exposing a guidance axis
+                            // (`self.supports_guidance`, checked above).
+                        }
+                    }
+                }
+            }
+        } else {
+            // Enforce checked whole-job expanded work & retained-output limits on ALL non-chained
+            // requests as well (single-pass, multi-phase `phases`, `low_res_start`, image, video,
+            // audio, and vector) (`§6.15`, `SW-7046`).
+            self.validate_whole_job_work_for_modality(
+                id,
+                req,
+                work_modality,
+                &crate::WholeJobWorkLimits::v1(),
+            )?;
+        }
         if let Some(source) = &req.source_image {
             if !self.supports_low_res_start {
                 return Err(Error::Unsupported(format!(
@@ -1698,5 +1925,413 @@ impl Capabilities {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod chained_pass_capability_tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::guidance::GuidanceOperator;
+    use crate::{ChainedDenoisePassEntry, ChainedDenoisePassesSpec, PagCapability};
+
+    fn base_caps() -> Capabilities {
+        Capabilities {
+            supports_guidance: true,
+            samplers: vec!["euler", "dpmpp_2m"],
+            schedulers: vec!["normal", "karras"],
+            supported_guidance_methods: vec!["cfg", "cfg_rescale", "apg", "cfg_pp"],
+            min_size: 256,
+            max_size: 2048,
+            max_count: 4,
+            pag: Some(PagCapability {
+                num_blocks: 32,
+                block_domain: Cow::Borrowed("test_blocks"),
+                default_layers: vec![16],
+                default_start: 0.0,
+                default_stop: 1.0,
+                recommended_scale: 1.5,
+                max_scale: crate::DEFAULT_PAG_MAX_SCALE,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn req_with_pass(pass: ChainedDenoisePassEntry) -> GenerationRequest {
+        GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(4, 1.0),
+                    pass,
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chained_pass_validates_per_pass_sampler_and_scheduler_against_capabilities() {
+        let caps = base_caps();
+
+        // Valid per-pass sampler & scheduler pass through.
+        let mut ok_pass = ChainedDenoisePassEntry::new(3, 0.5);
+        ok_pass.sampler = Some("dpmpp_2m".into());
+        ok_pass.scheduler = Some("karras".into());
+        caps.validate_request("test", &req_with_pass(ok_pass))
+            .unwrap();
+
+        // Unsupported per-pass sampler is refused.
+        let mut bad_sampler = ChainedDenoisePassEntry::new(3, 0.5);
+        bad_sampler.sampler = Some("uni_pc".into());
+        let err = caps
+            .validate_request("test", &req_with_pass(bad_sampler))
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("unsupported sampler"), "{err}");
+
+        // Unsupported per-pass scheduler is refused.
+        let mut bad_scheduler = ChainedDenoisePassEntry::new(3, 0.5);
+        bad_scheduler.scheduler = Some("sgm_uniform".into());
+        let err = caps
+            .validate_request("test", &req_with_pass(bad_scheduler))
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("unsupported scheduler"), "{err}");
+    }
+
+    #[test]
+    fn chained_pass_validates_per_pass_guidance_operator_against_capabilities() {
+        let caps = base_caps();
+
+        // Valid standard operators pass through when supported.
+        for op in [
+            GuidanceOperator::PlainCfg,
+            GuidanceOperator::CfgRescale,
+            GuidanceOperator::Apg,
+            GuidanceOperator::CfgPp,
+            GuidanceOperator::Pag,
+        ] {
+            let mut pass = ChainedDenoisePassEntry::new(3, 0.5);
+            pass.guidance_operator = Some(op);
+            caps.validate_request("test", &req_with_pass(pass))
+                .unwrap_or_else(|e| panic!("expected {op:?} to pass, got {e}"));
+        }
+
+        // PlainCfg also passes when supports_guidance=true and supported_guidance_methods is empty.
+        let mut implicit_cfg_caps = base_caps();
+        implicit_cfg_caps.supported_guidance_methods.clear();
+        let mut plain_pass = ChainedDenoisePassEntry::new(3, 0.5);
+        plain_pass.guidance_operator = Some(GuidanceOperator::PlainCfg);
+        implicit_cfg_caps
+            .validate_request("test", &req_with_pass(plain_pass))
+            .unwrap();
+
+        // Any guidance_operator is refused when supports_guidance == false.
+        let mut no_guidance_caps = base_caps();
+        no_guidance_caps.supports_guidance = false;
+        for op in [
+            GuidanceOperator::PlainCfg,
+            GuidanceOperator::CfgRescale,
+            GuidanceOperator::Pag,
+        ] {
+            let mut pass = ChainedDenoisePassEntry::new(3, 0.5);
+            pass.guidance_operator = Some(op);
+            let err = no_guidance_caps
+                .validate_request("test", &req_with_pass(pass))
+                .unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)));
+            assert!(err.to_string().contains("without a guidance axis"), "{err}");
+        }
+
+        // Pag is refused when self.pag is None.
+        let mut no_pag_caps = base_caps();
+        no_pag_caps.pag = None;
+        let mut pag_pass = ChainedDenoisePassEntry::new(3, 0.5);
+        pag_pass.guidance_operator = Some(GuidanceOperator::Pag);
+        let err = no_pag_caps
+            .validate_request("test", &req_with_pass(pag_pass))
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("without PAG support"), "{err}");
+
+        // CfgRescale / Apg / CfgPp refused when missing from supported_guidance_methods.
+        let mut cfg_only_caps = base_caps();
+        cfg_only_caps.supported_guidance_methods = vec!["cfg"];
+        for op in [
+            GuidanceOperator::CfgRescale,
+            GuidanceOperator::Apg,
+            GuidanceOperator::CfgPp,
+        ] {
+            let mut pass = ChainedDenoisePassEntry::new(3, 0.5);
+            pass.guidance_operator = Some(op);
+            let err = cfg_only_caps
+                .validate_request("test", &req_with_pass(pass))
+                .unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)));
+            assert!(
+                err.to_string().contains("unsupported guidance_operator"),
+                "{err}"
+            );
+        }
+
+        // Route-specific operators refused unless explicitly supported by route capabilities.
+        for op in [
+            GuidanceOperator::QwenChannelL2NormRescale,
+            GuidanceOperator::BooguResidualCfgNegated,
+        ] {
+            let mut pass = ChainedDenoisePassEntry::new(3, 0.5);
+            pass.guidance_operator = Some(op);
+            let err = caps
+                .validate_request("test", &req_with_pass(pass.clone()))
+                .unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)));
+            assert!(
+                err.to_string().contains("route-specific guidance_operator"),
+                "{err}"
+            );
+
+            // When explicitly advertised by the route, it passes.
+            let mut specialized_caps = base_caps();
+            specialized_caps.supported_guidance_methods.push(op.name());
+            specialized_caps
+                .validate_request("test", &req_with_pass(pass))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn sw7046_validate_request_refuses_above_cap_chained_passes_with_typed_refusal() {
+        let caps = base_caps();
+        let limits = crate::WholeJobWorkLimits::v1();
+
+        // > max_authored_passes refused with WholeJobAuthoredPassesExceeded
+        let mut req = GenerationRequest::default();
+        req.features.chained_denoise_passes = Some(ChainedDenoisePassesSpec::new(
+            (0..=limits.max_authored_passes)
+                .map(|_| ChainedDenoisePassEntry::new(2, 1.0))
+                .collect(),
+        ));
+        let err = caps.validate_request("test", &req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobAuthoredPassesExceeded
+        );
+
+        // Huge per-pass steps refused with WholeJobExecutedStepsExceeded
+        let mut req_steps = GenerationRequest::default();
+        req_steps.features.chained_denoise_passes = Some(ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(u32::MAX, 1.0),
+        ]));
+        let err = caps.validate_request("test", &req_steps).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded
+        );
+    }
+
+    #[test]
+    fn sw7046_validate_request_enforces_whole_job_limits_on_non_chained_requests() {
+        let mut caps = base_caps();
+        caps.supports_phases = true;
+        caps.supports_hdr = true;
+        caps.supports_alpha_output = true;
+        caps.max_count = 64;
+        caps.max_size = 4096;
+        caps.samplers = vec!["euler", "heun", "dpmpp_2m"];
+
+        // Normal native job passes.
+        let normal_req = GenerationRequest {
+            width: 1024,
+            height: 1024,
+            count: 4,
+            steps: Some(30),
+            guidance: Some(5.0),
+            sampler: Some("euler".into()),
+            ..GenerationRequest::default()
+        };
+        caps.validate_request("test", &normal_req)
+            .expect("normal native request must pass");
+
+        // (i) Non-chained `phases` with `steps: u32::MAX` refused.
+        let mut huge_phases_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            ..GenerationRequest::default()
+        };
+        huge_phases_req.features.phases = Some(vec![GenerationPhase {
+            steps: u32::MAX,
+            guidance: Some(1.0),
+            adapters: Vec::new(),
+        }]);
+        let err = caps.validate_request("test", &huge_phases_req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded
+        );
+
+        // (ii) Oversized `count * steps * Heun (2) * PAG (3)` refused on solver evaluations:
+        //      8 * 2000 = 16_000 steps (<= 16_384), 16_000 * 2 * 3 = 96_000 evals (> 65_536).
+        let mut huge_evals_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 8,
+            steps: Some(2_000),
+            guidance: Some(5.0),
+            sampler: Some("heun".into()),
+            ..GenerationRequest::default()
+        };
+        huge_evals_req.features.pag = Some(crate::PagConfig {
+            scale: 3.0,
+            ..Default::default()
+        });
+        let err = caps.validate_request("test", &huge_evals_req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobSolverEvaluationsExceeded
+        );
+
+        // (iii) Oversized `count: 64, 4096x4096, Rgba, hdr` (16 GiB > 4 GiB) refused on retained bytes.
+        let huge_hdr_req = GenerationRequest {
+            width: 4096,
+            height: 4096,
+            count: 64,
+            steps: Some(4),
+            guidance: Some(1.0),
+            output_channels: OutputChannels::Rgba,
+            hdr: Some(HdrRequest::new(
+                crate::HdrColorSpace::SrgbLinear,
+                crate::HdrFrameSink::default(),
+            )),
+            ..GenerationRequest::default()
+        };
+        let err = caps.validate_request("test", &huge_hdr_req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobRetainedOutputBytesExceeded
+        );
+
+        // (iv) Oversized `frames: 50_000` video (50_000 * 512 * 512 * 3 = ~39.3 GiB > 4 GiB) refused.
+        let huge_video_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            steps: Some(4),
+            guidance: Some(1.0),
+            frames: Some(50_000),
+            ..GenerationRequest::default()
+        };
+        let err = caps.validate_request("test", &huge_video_req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobRetainedOutputBytesExceeded
+        );
+
+        // Vector modality detection: `FamilyExtensionKind::Vector` and `validate_request_vector`
+        // classify as `Modality::Vector` (0 pixel retained bytes) rather than `Modality::Image`.
+        let vector_caps = Capabilities {
+            max_count: 1,
+            supported_family_extensions: vec![FamilyExtensionKind::Vector],
+            ..Default::default()
+        };
+        let vector_req = GenerationRequest {
+            width: 65_536,
+            height: 65_536,
+            count: 1,
+            ..Default::default()
+        };
+        let acc = vector_caps
+            .validate_whole_job_work(
+                "starvector_1b",
+                &vector_req,
+                &crate::WholeJobWorkLimits::v1(),
+            )
+            .expect("vector route must not misclassify as Modality::Image");
+        assert_eq!(acc.retained_output_bytes, 0);
+        vector_caps
+            .validate_request_vector("starvector_1b", &vector_req)
+            .expect("validate_request_vector must treat vector route as Modality::Vector");
+    }
+
+    #[test]
+    fn chained_denoise_pass_steps_respects_route_supported_steps_bound() {
+        // Mirrors constrained audio routes like `mmaudio_small_16k` (`supported_steps: 1..=500`).
+        let audio_caps = Capabilities {
+            max_count: 1,
+            supports_guidance: true,
+            samplers: vec!["mmaudio-euler"],
+            supported_steps: StepSupport::Range { min: 1, max: 500 },
+            ..Default::default()
+        };
+
+        let ok_req = GenerationRequest {
+            count: 1,
+            steps: Some(25),
+            guidance: Some(4.5),
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(crate::ChainedDenoisePassesSpec::new(vec![
+                    crate::ChainedDenoisePassEntry::new(500, 1.0),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        audio_caps
+            .validate_request_audio("mmaudio_small_16k", &ok_req)
+            .expect("pass.steps == supported_steps.max (500) must be admitted");
+
+        let bypass_req = GenerationRequest {
+            count: 1,
+            steps: Some(25),
+            guidance: Some(4.5),
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(crate::ChainedDenoisePassesSpec::new(vec![
+                    crate::ChainedDenoisePassEntry::new(16_384, 1.0),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = audio_caps
+            .validate_request_audio("mmaudio_small_16k", &bypass_req)
+            .expect_err("nested pass.steps exceeding supported_steps must be refused");
+        assert!(
+            err.to_string().contains("supported range 1..=500"),
+            "unexpected error: {err}"
+        );
+
+        // Exact step menus are also enforced on nested passes.
+        let exact_caps = Capabilities {
+            min_size: 64,
+            max_size: 1024,
+            max_count: 1,
+            supported_steps: StepSupport::Exact(vec![4, 8]),
+            ..Default::default()
+        };
+        let bad_exact_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            steps: Some(4),
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(crate::ChainedDenoisePassesSpec::new(vec![
+                    crate::ChainedDenoisePassEntry::new(12, 1.0),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let exact_err = exact_caps
+            .validate_request("distilled_route", &bad_exact_req)
+            .expect_err("nested pass.steps outside exact menu must be refused");
+        assert!(
+            exact_err.to_string().contains("4 or 8 steps only"),
+            "unexpected exact-step error: {exact_err}"
+        );
     }
 }

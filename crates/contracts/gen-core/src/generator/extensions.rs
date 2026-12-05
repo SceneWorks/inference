@@ -53,9 +53,9 @@ impl PidParams {
 /// Typed cross-family feature parameters carried on [`GenerationRequest::features`](super::GenerationRequest::features)
 /// (`REG-4`).
 ///
-/// Covers shared, capability-gated features (`pag`, `phases`, `low_res_start`, `pid`) plus an
-/// extensible parameter map (`extra`) keyed by registered `FeatureSpec` id (e.g. `hires_fix`,
-/// `inert_phase_split`, future features).
+/// Covers shared, capability-gated features (`pag`, `phases`, `low_res_start`,
+/// `chained_denoise_passes`, `pid`) plus an extensible parameter map (`extra`) keyed by
+/// registered `FeatureSpec` id (e.g. `hires_fix`, `inert_phase_split`, future features).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeatureParams {
     /// Perturbed-Attention Guidance (PAG) controls (`Capabilities::pag`).
@@ -66,6 +66,8 @@ pub struct FeatureParams {
     pub phases: Option<Vec<GenerationPhase>>,
     /// Two-phase low-resolution start recipe (`Capabilities::supports_low_res_start`).
     pub low_res_start: Option<crate::LowResStartSpec>,
+    /// Versioned user-configurable chained denoise passes (`SW-7045` / `FEAT-2`).
+    pub chained_denoise_passes: Option<crate::ChainedDenoisePassesSpec>,
     /// Cross-family PiD super-resolving decoder opt-in (`use_pid` + optional `capture_sigma`).
     pub pid: Option<PidParams>,
     /// Extensible feature parameter map keyed by feature id for generic `FeatureSpec` invocations.
@@ -79,6 +81,7 @@ impl FeatureParams {
             nag,
             phases,
             low_res_start,
+            chained_denoise_passes,
             pid,
             extra,
         } = self;
@@ -86,6 +89,7 @@ impl FeatureParams {
             && nag.is_none()
             && phases.is_none()
             && low_res_start.is_none()
+            && chained_denoise_passes.is_none()
             && pid.is_none()
             && extra.is_empty()
     }
@@ -97,6 +101,7 @@ impl FeatureParams {
             nag,
             phases,
             low_res_start,
+            chained_denoise_passes,
             pid,
             extra: _,
         } = self;
@@ -119,6 +124,12 @@ impl FeatureParams {
             if !scale.is_finite() {
                 return Some(("low_res_start.scale", *scale));
             }
+        }
+        if let Some(nonfinite) = chained_denoise_passes
+            .as_ref()
+            .and_then(crate::ChainedDenoisePassesSpec::first_nonfinite_float)
+        {
+            return Some(nonfinite);
         }
         if let Some(nonfinite) = pid.as_ref().and_then(PidParams::first_nonfinite_float) {
             return Some(nonfinite);

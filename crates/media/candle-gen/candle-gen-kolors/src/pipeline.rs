@@ -501,7 +501,14 @@ impl Pipeline {
         // providers. The native leading-Euler default stays byte-exact (N1) — Kolors' `steps_offset=1`
         // leading timesteps can't be bit-reproduced by `DiscreteModelSampling::timestep`, so this is
         // ADDITIVE, not a replacement.
-        let curated = curated_route(req.sampler.as_deref(), req.scheduler.as_deref());
+        let curated =
+            curated_route(req.sampler.as_deref(), req.scheduler.as_deref()).or_else(|| {
+                (req.features.chained_denoise_passes.is_some()
+                    || run
+                        .as_deref()
+                        .is_some_and(|r| r.plan().chained_denoise_passes().is_some()))
+                .then_some("euler")
+            });
 
         // Resolve the decode seam once for the whole batch (epic 7840 / sc-7853): a per-generation PiD
         // decoder bound to this prompt when `req.use_pid` is set (errors if requested but not loaded),
@@ -707,7 +714,12 @@ impl Pipeline {
             }
             None => KolorsEulerSampler::new(steps).map_err(CandleError::Msg)?,
         };
-        let curated = curated_route(req.sampler.as_deref(), req.scheduler.as_deref());
+        let curated =
+            curated_route(req.sampler.as_deref(), req.scheduler.as_deref()).or_else(|| {
+                (req.features.chained_denoise_passes.is_some()
+                    || run.is_some_and(|r| r.plan().chained_denoise_passes().is_some()))
+                .then_some("euler")
+            });
         let (lat_h, lat_w) = ((init_h / 8) as usize, (init_w / 8) as usize);
         let mut latents = Vec::with_capacity(req.count as usize);
         for index in 0..req.count {
@@ -891,9 +903,10 @@ impl Pipeline {
                 time_ids,
             )?;
             let eps = if use_guide {
+                let step_guidance = candle_gen::resolve_active_chained_pass_guidance(guidance);
                 let ch = eps.chunk(2, 0)?;
                 let (uncond, cond) = (&ch[0], &ch[1]);
-                gen_core::guidance::cfg(&candle_gen::CandleLatentOps, cond, uncond, guidance)?
+                gen_core::guidance::cfg(&candle_gen::CandleLatentOps, cond, uncond, step_guidance)?
             } else {
                 eps
             };
@@ -910,9 +923,12 @@ impl Pipeline {
                         return Ok(init.to_dtype(DType::F32)?);
                     }
                 }
+                let init_sigma = run
+                    .effective_chained_start_sigma(&model_sampling, run_sigmas)
+                    .map_err(CandleError::from)?;
                 let prior = match init_latents {
-                    Some(init) => (init + (noise * run_sigmas[0] as f64)?)?,
-                    None => (noise * run_sigmas[0] as f64)?,
+                    Some(init) => (init + (noise * init_sigma as f64)?)?,
+                    None => (noise * init_sigma as f64)?,
                 };
                 let spans = run.plan().denoise_spans();
                 candle_gen::sampler::run_curated_sampler_spans(

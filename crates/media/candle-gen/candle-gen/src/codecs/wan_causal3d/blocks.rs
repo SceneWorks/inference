@@ -126,9 +126,9 @@ pub fn to_core_error(error: Error) -> candle_core::Error {
     match error {
         Error::Candle(error) => error,
         Error::Msg(message) => candle_core::Error::Msg(message),
-        error @ (Error::Unsupported(_) | Error::GeometryRefused { .. }) => {
-            candle_core::Error::Msg(error.to_string())
-        }
+        error @ (Error::Unsupported(_)
+        | Error::GeometryRefused { .. }
+        | Error::WholeJobWorkRefused(_)) => candle_core::Error::Msg(error.to_string()),
         Error::Canceled => candle_core::Error::Msg("cancelled".into()),
         Error::ProviderPoisoned(message) => {
             candle_core::Error::Msg(format!("provider poisoned: {message}"))

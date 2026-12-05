@@ -401,6 +401,11 @@ impl Generator for MossSfxGenerator {
 
         let pipeline = self.pipeline()?;
         let route_record = route();
+        let chained_needs_cfg = plan.chained_denoise_passes().is_some_and(|spec| {
+            spec.passes
+                .iter()
+                .any(|p| p.guidance.is_some_and(|g| g != 1.0))
+        });
         candle_audio::runner::run_audio_render_plan(
             &route_record,
             &self.loaded_spec,
@@ -413,8 +418,13 @@ impl Generator for MossSfxGenerator {
             |progress| {
                 let (rounded, latent_len, requested_samples) =
                     pipeline.resolve_geometry(params.seconds)?;
-                let (ctx_pos, ctx_neg) =
-                    pipeline.encode_prompts(&req.prompt, rounded, &params, progress)?;
+                let (ctx_pos, ctx_neg) = pipeline.encode_prompts_with_neg(
+                    &req.prompt,
+                    rounded,
+                    &params,
+                    chained_needs_cfg,
+                    progress,
+                )?;
                 Ok((latent_len, requested_samples, ctx_pos, ctx_neg))
             },
             |seed, (latent_len, _, _, _)| pipeline.init_latents(*latent_len, seed),

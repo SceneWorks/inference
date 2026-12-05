@@ -1581,28 +1581,20 @@ pub(crate) fn compile_control_for(
     )
 }
 
-pub(crate) fn compile_turbo_control(
-    spec: &LoadSpec,
+pub(crate) fn compile_turbo_control_trajectory(
     req: &GenerationRequest,
-) -> gen_core::Result<Option<gen_core::RenderPlan>> {
+) -> gen_core::Result<gen_core::RenderPlan> {
     let desc = crate::model_control::descriptor();
     validate_request(desc.id, &desc.capabilities, req)?;
-    validate_plan_load_spec(spec, crate::model_control::MODEL_ID)?;
-    validate_control_load_spec(spec, crate::model_control::MODEL_ID)?;
     let guidance = 1.0 + req.guidance.unwrap_or(0.0);
     compile_control_for(desc, SCHEDULE_SHIFT, DEFAULT_STEPS, guidance, req)
-        .map(|plan| plan.bind_load(spec))
-        .map(Some)
 }
 
-pub(crate) fn compile_base_control(
-    spec: &LoadSpec,
+pub(crate) fn compile_base_control_trajectory(
     req: &GenerationRequest,
-) -> gen_core::Result<Option<gen_core::RenderPlan>> {
+) -> gen_core::Result<gen_core::RenderPlan> {
     let desc = crate::model_base_control::descriptor();
     validate_request(desc.id, &desc.capabilities, req)?;
-    validate_plan_load_spec(spec, crate::model_base_control::MODEL_ID)?;
-    validate_control_load_spec(spec, crate::model_base_control::MODEL_ID)?;
     let guidance = req.guidance.unwrap_or(crate::model_base::DEFAULT_GUIDANCE);
     compile_control_for(
         desc,
@@ -1611,8 +1603,28 @@ pub(crate) fn compile_base_control(
         guidance,
         req,
     )
-    .map(|plan| plan.bind_load(spec))
-    .map(Some)
+}
+
+pub(crate) fn compile_turbo_control(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::RenderPlan>> {
+    validate_plan_load_spec(spec, crate::model_control::MODEL_ID)?;
+    validate_control_load_spec(spec, crate::model_control::MODEL_ID)?;
+    compile_turbo_control_trajectory(req)
+        .map(|plan| plan.bind_load(spec))
+        .map(Some)
+}
+
+pub(crate) fn compile_base_control(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::RenderPlan>> {
+    validate_plan_load_spec(spec, crate::model_base_control::MODEL_ID)?;
+    validate_control_load_spec(spec, crate::model_base_control::MODEL_ID)?;
+    compile_base_control_trajectory(req)
+        .map(|plan| plan.bind_load(spec))
+        .map(Some)
 }
 
 fn validate_control_load_spec(spec: &LoadSpec, id: &str) -> gen_core::Result<()> {

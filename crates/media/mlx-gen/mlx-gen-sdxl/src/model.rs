@@ -1670,7 +1670,8 @@ impl Sdxl {
         let sampling = crate::sampling::ResolvedSampling::resolve(req)?;
         let sampler_name = sampling.sampler_name();
         let is_accel = sampling.route().is_acceleration();
-        let use_curated = sampling.route().is_curated();
+        let use_curated =
+            sampling.route().is_curated() || req.features.chained_denoise_passes.is_some();
         let cfg_on = sampling.guidance() > 1.0;
         let negative = req.negative_prompt.as_deref().unwrap_or("");
         let base_seed = req.seed.unwrap_or_else(default_seed);
@@ -2219,7 +2220,10 @@ impl<'a, 'p, 's> crate::stages::FamilyStages for SdxlRenderPlan<'a, 'p, 's> {
     type Retained = SdxlInit<'a>;
 
     fn build_init(&self, seed: u64) -> Result<(mlx_rs::Array, SdxlInit<'a>)> {
-        if self.request.sampling.route().is_curated() {
+        let chained = self
+            .run
+            .is_some_and(|run| run.plan().chained_denoise_passes().is_some());
+        if self.request.sampling.route().is_curated() || chained {
             self.build_curated_init()
         } else {
             self.build_ancestral_init(seed)
@@ -2255,10 +2259,20 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
     fn build_curated_init(&self) -> Result<(mlx_rs::Array, SdxlInit<'a>)> {
         let steps = self.request.sampling.steps();
         let ms = DiscreteModelSampling::sdxl(self.alpha_schedule);
-        let full_sigmas = self
-            .request
-            .sampling
-            .curated_full_sigmas(self.alpha_schedule)?;
+        let full_sigmas = if self.request.sampling.route().is_curated() {
+            self.request
+                .sampling
+                .curated_full_sigmas(self.alpha_schedule)?
+        } else {
+            let scheduler = self
+                .request
+                .req
+                .scheduler
+                .as_deref()
+                .and_then(mlx_gen::gen_core::sampling::Scheduler::from_name)
+                .unwrap_or(mlx_gen::gen_core::sampling::Scheduler::Normal);
+            mlx_gen::gen_core::sampling::schedule_sigmas(scheduler, &ms, steps)
+        };
         let noise = mlx_rs::random::normal::<f32>(&self.latent_shape, None, None, None)?;
         // Raw k-diffusion σ-space init: txt2img `ε·σ_max`; img2img runs the strength-tail of the
         // schedule, seeded `x₀ + ε·σ_start` (diffusers EulerDiscrete add_noise). A strength that
@@ -2272,7 +2286,11 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
                     Some(run) => run.plan().denoise_sigmas().to_vec(),
                     None => curated_strength_schedule(&full_sigmas, steps, strength),
                 };
-                let init = add(x0, &multiply(&noise, scalar(rs[0]))?)?;
+                let init_sigma = match self.run {
+                    Some(run) => run.effective_chained_start_sigma(&ms, &rs)?,
+                    None => rs[0],
+                };
+                let init = add(x0, &multiply(&noise, scalar(init_sigma))?)?;
                 (rs, init)
             }
             SdxlInitLatents::Noise => {
@@ -2280,7 +2298,11 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
                     Some(run) => run.plan().denoise_sigmas().to_vec(),
                     None => full_sigmas,
                 };
-                let init = multiply(&noise, scalar(rs[0]))?;
+                let init_sigma = match self.run {
+                    Some(run) => run.effective_chained_start_sigma(&ms, &rs)?,
+                    None => rs[0],
+                };
+                let init = multiply(&noise, scalar(init_sigma))?;
                 (rs, init)
             }
         };
@@ -2773,7 +2795,8 @@ fn compile_sdxl_for_mode(
     let mask = mask_input(req)?;
     let sampling = crate::sampling::ResolvedSampling::resolve(req)?;
     let is_accel = sampling.route().is_acceleration();
-    let use_curated = sampling.route().is_curated();
+    let use_curated =
+        sampling.route().is_curated() || req.features.chained_denoise_passes.is_some();
     let is_ip = uses_ip_reference(
         spec.ip_adapter.is_some(),
         reference.is_some(),
@@ -3212,6 +3235,65 @@ mod tests {
         // A Mask needs its Reference, and never combines with Control.
         assert!(validate_image_roles("euler_ancestral", false, false, false, true).is_err());
         assert!(validate_control_roles("euler_ancestral", None, 1, 1, true).is_err());
+    }
+
+    #[test]
+    fn inpaint_with_chained_denoise_passes_fails_closed() {
+        let img = Image {
+            width: 64,
+            height: 64,
+            pixels: vec![128; 64 * 64 * 3],
+        };
+        let mask = Image {
+            width: 64,
+            height: 64,
+            pixels: vec![255; 64 * 64 * 3],
+        };
+        let chain = mlx_gen::gen_core::ChainedDenoisePassesSpec::new(vec![
+            mlx_gen::gen_core::ChainedDenoisePassEntry::new(3, 1.0),
+            mlx_gen::gen_core::ChainedDenoisePassEntry::new(2, 0.5),
+        ]);
+        let spec = LoadSpec::new(WeightsSource::Dir(std::path::PathBuf::from(
+            "/tmp/sdxl-chained-inpaint-test",
+        )));
+
+        let mut inpaint_req = GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 1024,
+            height: 1024,
+            conditioning: vec![
+                Conditioning::Reference {
+                    image: img.clone(),
+                    strength: Some(0.75),
+                },
+                Conditioning::Mask { image: mask },
+            ],
+            ..Default::default()
+        };
+        inpaint_req.features.chained_denoise_passes = Some(chain.clone());
+
+        let err = compile_sdxl(&spec, &inpaint_req)
+            .expect_err("SDXL inpaint + chained_denoise_passes must fail closed");
+        assert!(
+            err.to_string().contains("inpaint Mask"),
+            "unexpected error for SDXL inpaint + chained_denoise_passes: {err}"
+        );
+
+        let mut img2img_req = GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 1024,
+            height: 1024,
+            conditioning: vec![Conditioning::Reference {
+                image: img,
+                strength: Some(0.75),
+            }],
+            ..Default::default()
+        };
+        img2img_req.features.chained_denoise_passes = Some(chain);
+        let plan = compile_sdxl(&spec, &img2img_req)
+            .expect("SDXL img2img without Mask + chained_denoise_passes compiles")
+            .expect("returns RenderPlan");
+        assert!(plan.chained_denoise_passes().is_some());
     }
 
     /// Feature-end review (SC-22667, E1): the snapshot footprint must price the exact file each

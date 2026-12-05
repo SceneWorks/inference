@@ -53,6 +53,7 @@ pub struct SolverRunState<L: LatentOps> {
     pub(crate) previous_derivative: Option<L::Latent>,
     pub(crate) previous_sample: Option<L::Latent>,
     pub(crate) previous_interval: Option<f64>,
+    pub(crate) previous_sigmas: [Option<f32>; 2],
     pub(crate) history_steps: usize,
     pub(crate) capture_primary_at_step: Option<usize>,
     pub(crate) captured_primary_estimate: Option<CapturedPrimaryEstimate<L::Latent>>,
@@ -103,6 +104,7 @@ impl<L: LatentOps> SolverRunState<L> {
             previous_derivative: None,
             previous_sample: None,
             previous_interval: None,
+            previous_sigmas: [None; 2],
             history_steps: 0,
             capture_primary_at_step: None,
             captured_primary_estimate: None,
@@ -119,8 +121,56 @@ impl<L: LatentOps> SolverRunState<L> {
         state
     }
 
+    /// Construct a fresh, zero-history [`SolverRunState`] starting at absolute schedule step
+    /// `start_step` (`SW-7047`, `PIPE-3`). Used when a fresh slice begins mid-schedule after a
+    /// `Reset` boundary (e.g., `low_res_start` phase 1 at step `k`).
+    pub fn new_at_step(solver: super::Solver, sigmas: &[f32], start_step: usize) -> Self {
+        let mut state = Self::new(solver, sigmas);
+        state.next_step = start_step;
+        state
+    }
+
     pub fn next_step(&self) -> usize {
         self.next_step
+    }
+
+    /// Number of completed multistep history entries retained in this solver run state (`PIPE-3`).
+    pub fn history_steps(&self) -> usize {
+        self.history_steps
+    }
+
+    /// Rebind a carried [`SolverRunState`] to a new contiguous pass's schedule, start step, and
+    /// seed across an inter-pass `Continue` + `Carry` boundary (`SW-7047`, `PIPE-3`).
+    ///
+    /// Validates `pending_reset_reason.is_none()`, updates `(sigmas, next_step, seed)`, and
+    /// preserves all multistep history buffers (`previous_denoised`, `previous_derivative`,
+    /// `previous_sample`, `previous_interval`, `previous_sigmas`, `history_steps`).
+    pub fn rebind_for_continued_pass(
+        &mut self,
+        sigmas: Vec<f32>,
+        start_step: usize,
+        seed: u64,
+    ) -> Result<()> {
+        if let Some(reason) = self.pending_reset_reason {
+            return Err(Error::Unsupported(format!(
+                "solver Carry across a {reason} boundary is incompatible; must reset solver history before continuing"
+            )));
+        }
+        if sigmas.len() < 2 || start_step >= sigmas.len() {
+            return Err(Error::Unsupported(format!(
+                "rebind_for_continued_pass requires schedule len >= 2 and start_step < len (got start_step={start_step}, len={})",
+                sigmas.len()
+            )));
+        }
+        self.capture_primary_at_step = None;
+        self.captured_primary_estimate = None;
+        self.sigmas = sigmas;
+        self.next_step = start_step;
+        self.seed = Some(seed);
+        // Re-bind sampling identity against the new schedule nodes on the next `check_span` call
+        // while retaining solver/variant identity and all multistep history buffers.
+        self.sampling = None;
+        Ok(())
     }
 
     /// Whether any multistep solver history is currently retained.
@@ -190,6 +240,11 @@ impl<L: LatentOps> SolverRunState<L> {
     /// Borrow the captured primary clean estimate from step `K - 1`, if currently retained.
     pub fn captured_primary_estimate(&self) -> Option<&CapturedPrimaryEstimate<L::Latent>> {
         self.captured_primary_estimate.as_ref()
+    }
+
+    /// The curated [`super::Solver`] identity this run state belongs to (`SW-7047`, `PIPE-3`).
+    pub fn solver(&self) -> super::Solver {
+        self.solver
     }
 
     /// Record the primary guided clean estimate `x0` at outer step `step` when opt-in capture
@@ -286,6 +341,7 @@ impl<L: LatentOps> SolverRunState<L> {
         self.previous_derivative = None;
         self.previous_sample = None;
         self.previous_interval = None;
+        self.previous_sigmas = [None; 2];
         self.history_steps = 0;
         self.capture_primary_at_step = None;
         self.captured_primary_estimate = None;

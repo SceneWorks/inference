@@ -224,6 +224,8 @@ struct ImageInputs {
     #[serde(skip_serializing_if = "Option::is_none")]
     low_res_start: Option<LowResStartInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    chained_denoise_passes: Option<crate::ChainedDenoisePassesSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     adapter_phases: Option<AdapterPhaseInputs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exact_controls: Option<ExactImageControls>,
@@ -585,6 +587,7 @@ impl TryFrom<&GenerationRequest> for ImageInputs {
             conditioning,
             source_image,
             low_res_start,
+            chained_denoise_passes: req.features.chained_denoise_passes.clone(),
             adapter_phases,
             exact_controls: None,
             steps: req.steps,
@@ -773,6 +776,12 @@ impl RenderPlan {
         }
         let inputs = AudioInputs::try_from(req)?;
         let pass = AudioPass::compile(descriptor.id, spec)?;
+        if inputs.chained_denoise_passes.is_some() && pass.pricing.executed_steps == 0 {
+            return Err(Error::Unsupported(format!(
+                "{}: chained_denoise_passes cannot run on a zero-step audio bypass",
+                descriptor.id
+            )));
+        }
         Ok(Self {
             backend: descriptor.backend.to_owned(),
             provider: descriptor.id.to_owned(),
@@ -858,9 +867,10 @@ impl RenderPlan {
             || req.source_image.is_some()
             || req.use_pid()
             || req.features.low_res_start.is_some()
+            || req.features.chained_denoise_passes.is_some()
         {
             return Err(Error::Unsupported(format!(
-                "{}: multi-phase denoise requires a noise start and excludes PiD and low-res start",
+                "{}: multi-phase denoise requires a noise start and excludes PiD, low-res start, and chained denoise passes",
                 descriptor.id
             )));
         }
@@ -990,6 +1000,9 @@ impl RenderPlan {
             }
             None => None,
         };
+        if let Some(chained) = &req.features.chained_denoise_passes {
+            chained.validate_structure(descriptor.id)?;
+        }
         let inputs = ImageInputs::try_from(req)?;
         match &inputs.conditioning {
             PackedImageConditioning::MultiReference { .. }
@@ -1117,6 +1130,7 @@ impl RenderPlan {
                     conditioning: PackedImageConditioning::None,
                     source_image: None,
                     low_res_start: None,
+                    chained_denoise_passes: None,
                     adapter_phases: None,
                     exact_controls: None,
                     steps: u32::try_from(executed_steps).ok(),
@@ -1259,6 +1273,9 @@ impl RenderPlan {
                 }
                 if self.pass_index > 0 {
                     live.low_res_start = None;
+                    if inputs.chained_denoise_passes.is_none() {
+                        live.chained_denoise_passes = None;
+                    }
                 }
                 if let PackedImageConditioning::ProducedReference {
                     from_pass,
@@ -1396,6 +1413,19 @@ impl RenderPlan {
         }
     }
 
+    /// Whether this pass carries a source image (img2img) or reference image conditioning,
+    /// meaning the starting latent blends clean image content with noise rather than pure noise.
+    pub fn has_source_or_reference_image(&self) -> bool {
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => {
+                inputs.source_image.is_some() || inputs.references > 0
+            }
+            RenderPlanPayload::Audio { inputs, .. } => {
+                !matches!(inputs.conditioning, AudioConditioningBinding::None)
+            }
+        }
+    }
+
     /// Replace a compiled single-reference input with a declaration that an earlier pass
     /// produces it, keeping the compiled geometry and strength.
     fn into_produced_reference(mut self, produced: ProducedReference) -> Result<Self> {
@@ -1526,6 +1556,22 @@ impl RenderPlan {
             RenderPlanPayload::Audio { pass, .. } => &pass.sampler,
         }
     }
+    /// Request-level scheduler override bound to this plan, when specified.
+    pub fn scheduler(&self) -> Option<&str> {
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => inputs.scheduler.as_deref(),
+            RenderPlanPayload::Audio { inputs, .. } => inputs.scheduler.as_deref(),
+        }
+    }
+    /// Request-level flow scheduler shift override bound to this plan, when specified.
+    pub fn scheduler_shift(&self) -> Option<f32> {
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => inputs.scheduler_shift,
+            RenderPlanPayload::Audio { inputs, .. } => {
+                inputs.scheduler_shift_bits.map(f32::from_bits)
+            }
+        }
+    }
     pub fn capture_sigma(&self) -> f32 {
         match &self.payload {
             RenderPlanPayload::Image { pass, .. } => pass.capture_sigma,
@@ -1551,6 +1597,73 @@ impl RenderPlan {
             RenderPlanPayload::Image { pass, .. } => pass.low_res_start.as_ref(),
             RenderPlanPayload::Audio { .. } => None,
         }
+    }
+
+    /// Versioned user-authored chained denoise passes spec bound to this plan, when active.
+    pub fn chained_denoise_passes(&self) -> Option<&crate::ChainedDenoisePassesSpec> {
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => inputs.chained_denoise_passes.as_ref(),
+            RenderPlanPayload::Audio { inputs, .. } => inputs.chained_denoise_passes.as_ref(),
+        }
+    }
+
+    /// Compile this [`RenderPlan`] into a [`ComposedRenderPlan`], automatically composing any
+    /// active `chained_denoise_passes` and `low_res_start` features (`SW-7047`, `ADM-3`).
+    pub fn to_composed_render_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        req: &GenerationRequest,
+    ) -> Result<ComposedRenderPlan> {
+        ComposedRenderPlan::compile_from_render_plan_with_limits(
+            route,
+            self,
+            req,
+            &crate::WholeJobWorkLimits::v1(),
+        )
+    }
+
+    /// Price this [`RenderPlan`] (automatically invoking whole-chain pricing via
+    /// [`crate::price_composed_chained_plan`] when `chained_denoise_passes` or multi-phase
+    /// features are active) before loading weights (`SW-7047`, `ADM-3`, `MEM-3`).
+    pub fn price_live_set(
+        &self,
+        route: &FeatureRouteStructure,
+        req: &GenerationRequest,
+        profile: &crate::ChainedPlanPricingProfile,
+    ) -> Result<crate::ChainedPlanLiveSetPricing> {
+        let composed = self.to_composed_render_plan(route, req)?;
+        composed.price_live_set(profile)
+    }
+
+    /// Admit this [`RenderPlan`] against `budget`, automatically composing active request features
+    /// (including `chained_denoise_passes` and `low_res_start`) and pricing the whole chain via
+    /// [`crate::admit_composed_chained_plan`] (`SW-7047`, `ADM-3`, `DEC-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_live_set<F>(
+        &self,
+        route: &FeatureRouteStructure,
+        req: &GenerationRequest,
+        profile: &crate::ChainedPlanPricingProfile,
+        budget: crate::MemoryBudget,
+        contract: Option<&crate::MemoryProviderContract>,
+        limits: &crate::WholeJobWorkLimits,
+        build_equivalent_invocation: F,
+    ) -> Result<crate::ChainedPlanAdmissionReceipt>
+    where
+        F: FnMut(&crate::DiscoveredEquivalentMeasure) -> Option<(FeatureInvocation, String)>,
+    {
+        let base = ComposedRenderPlan::from_render_plan(route, self, req)?;
+        let user_invocations = ComposedRenderPlan::user_feature_invocations_from_plan(self, req);
+        base.admit_with_equivalent_rungs(
+            &FeatureRegistry::standard(),
+            route,
+            &user_invocations,
+            profile,
+            budget,
+            contract,
+            limits,
+            build_equivalent_invocation,
+        )
     }
 
     /// Build the persisted [`crate::LowResStartExecutionReport`] receipt when `low_res_start` is active
@@ -1771,6 +1884,7 @@ pub struct RenderRun<'p, 's> {
     next_denoise_phase: Cell<usize>,
     active_denoise_phase: Cell<Option<usize>>,
     in_decode_phase: Cell<bool>,
+    pass0_entry_sigma_applied: Cell<bool>,
     decode_executions: RefCell<Vec<DecodeDriverExecution>>,
 }
 
@@ -1795,6 +1909,7 @@ impl<'p, 's> RenderRun<'p, 's> {
             next_denoise_phase: Cell::new(0),
             active_denoise_phase: Cell::new(None),
             in_decode_phase: Cell::new(false),
+            pass0_entry_sigma_applied: Cell::new(false),
             decode_executions: RefCell::new(Vec::new()),
         }
     }
@@ -1885,6 +2000,24 @@ impl<'p, 's> RenderRun<'p, 's> {
 
     pub fn plan(&self) -> &RenderPlan {
         self.plan
+    }
+
+    /// Resolve pass 0's effective starting sigma for initial latent construction (`SW-7051`) and
+    /// record that the caller initialized the starting latent at pass 0's entry sigma so the
+    /// chained sampler adapter does not double-rescale it.
+    pub fn effective_chained_start_sigma(
+        &self,
+        ms: &dyn crate::sampling::ModelSampling,
+        base_sigmas: &[f32],
+    ) -> Result<f32> {
+        let sigma = crate::effective_chained_start_sigma(self.plan, ms, base_sigmas)?;
+        self.pass0_entry_sigma_applied.set(true);
+        Ok(sigma)
+    }
+
+    /// Whether the caller initialized the starting latent via [`Self::effective_chained_start_sigma`].
+    pub fn pass0_entry_sigma_applied(&self) -> bool {
+        self.pass0_entry_sigma_applied.get()
     }
 
     /// Cooperative cancellation flag bound to this render run.

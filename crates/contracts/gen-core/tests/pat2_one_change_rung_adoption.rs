@@ -46,6 +46,7 @@ fn attention_backed_route(route_id: &str, modality: Modality) -> FeatureRouteStr
         family: "test_transformer_family".to_string(),
         backend: "mlx".to_string(),
         modality,
+        is_diffusion_route: modality != Modality::Vector,
         has_render_plan: true,
         has_packed_image_trajectory: modality == Modality::Image,
         supports_spatial_unpack_repack: modality == Modality::Image,
@@ -55,6 +56,7 @@ fn attention_backed_route(route_id: &str, modality: Modality) -> FeatureRouteStr
         supports_produced_reference_multipass: false,
         supports_expert_switching: false,
         supports_pag: true,
+        supports_guidance: true,
         default_executed_steps: Some(20),
         pixel_stride: Some(16),
         token_width: Some(64),
@@ -82,6 +84,7 @@ fn base_plan(route: &FeatureRouteStructure) -> ComposedRenderPlan {
     ComposedRenderPlan {
         route_id: route.route_id.clone(),
         backend: route.backend.clone(),
+        sample_count: 1,
         request_has_phases: false,
         pass0_has_conditioning: false,
         resolved_feature_order: Vec::new(),
@@ -142,8 +145,8 @@ fn head_chunked_attention_registers_as_equivalent_and_flips_structurally_hook4()
     let registry = FeatureRegistry::standard();
     assert_eq!(
         registry.specs().len(),
-        11,
-        "standard FeatureRegistry must contain 11 specs after HeadChunkedAttentionFeature adoption"
+        13,
+        "standard FeatureRegistry must contain 13 specs after HeadChunkedAttentionFeature, ChainedDenoisePassesFeature, and CfgZeroStarFeature adoption"
     );
 
     let spec = registry

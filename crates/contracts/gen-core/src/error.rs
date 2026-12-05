@@ -75,6 +75,12 @@ pub enum Error {
         alternative: Option<(u32, u32)>,
     },
 
+    /// Pre-allocation whole-job work or retained-output validation refused an overflow or cap
+    /// breach (`§6.15`, `M10`, `SW-7046`). Typed so callers can inspect the exact
+    /// [`crate::work_limits::WholeJobWorkRefusal`] without string parsing.
+    #[error("whole-job work refused: {0}")]
+    WholeJobWorkRefused(crate::work_limits::WholeJobWorkRefusal),
+
     /// A contextual message (config/validation/adapter-shape errors).
     #[error("{0}")]
     Msg(String),
@@ -110,7 +116,17 @@ impl Error {
             | Self::Unsupported(_)
             | Self::Canceled
             | Self::GeometryRefused { .. }
+            | Self::WholeJobWorkRefused(_)
             | Self::Msg(_) => ErrorClass::RequestLocal,
+        }
+    }
+
+    /// Extract the structured [`crate::work_limits::WholeJobWorkRefusal`] when this error is a
+    /// pre-allocation whole-job work cap or overflow refusal (`§6.15`).
+    pub const fn whole_job_work_refusal(&self) -> Option<&crate::work_limits::WholeJobWorkRefusal> {
+        match self {
+            Self::WholeJobWorkRefused(refusal) => Some(refusal),
+            _ => None,
         }
     }
 
@@ -163,6 +179,12 @@ pub fn run_with_cleanup_policy<T>(
     gpu_cleanup: impl FnOnce(),
 ) -> Result<T> {
     run_with_cleanup_policy_with_outcome(work, gpu_cleanup).0
+}
+
+impl From<crate::work_limits::WholeJobWorkRefusal> for Error {
+    fn from(refusal: crate::work_limits::WholeJobWorkRefusal) -> Self {
+        Error::WholeJobWorkRefused(refusal)
+    }
 }
 
 impl From<String> for Error {
@@ -254,6 +276,14 @@ mod tests {
                 requested_height: 1024,
                 alternative: None,
             },
+            Error::WholeJobWorkRefused(crate::work_limits::WholeJobWorkRefusal::exceeded(
+                &crate::work_limits::WholeJobWorkLimits::v1(),
+                crate::work_limits::WholeJobWorkIssueCode::WholeJobSolverEvaluationsExceeded,
+                "solver_evaluations",
+                37,
+                36,
+                "cap exceeded",
+            )),
             Error::Msg("bad shape".into()),
         ];
 

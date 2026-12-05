@@ -46,6 +46,25 @@ pub mod audio_transform;
 pub mod block_stack;
 pub mod block_window;
 pub mod caption;
+pub mod chained_passes;
+pub use chained_passes::{
+    apply_chained_pass_boundary_transition, apply_chained_pass_boundary_transition_with,
+    apply_guarded_stream_transition, build_inherited_pass_schedule, chained_pass_renoise_seed,
+    chained_pass_seed, denoise_pass_renoise_seed, denoise_pass_schedule_steps, denoise_pass_seed,
+    effective_chained_start_sigma, execute_chained_pass_plan, resolve_chained_denoise_plan,
+    resolve_chained_denoise_plan_with_limits, resolve_fresh_pass_schedule,
+    sc20414_disposition_by_symbol, terminal_pass_segment, validate_chained_pass_stream_boundary,
+    validate_pass_history_compatibility, ChainedDenoiseExecutionReport,
+    ChainedDenoiseHistoryPolicy, ChainedDenoisePassDefaults, ChainedDenoisePassEntry,
+    ChainedDenoisePassReport, ChainedDenoisePassesSpec, ChainedDenoiseSeedPolicy,
+    ChainedDenoiseTransitionMode, ChainedPassRunnerHooks, ChainedPassRunnerPlan,
+    CompiledChainedPass, FreshPassScheduleResolution, PassSamplingConvention,
+    ResolvedChainedDenoisePass, ResolvedChainedDenoisePlan, Sc20414DispositionEntry,
+    Sc20414DispositionKind, CHAINED_DENOISE_PASSES_FEATURE_ID,
+    CHAINED_DENOISE_PASSES_SCHEMA_VERSION, DEFAULT_PASS_DENOISE, DENOISE_PASS_RENOISE_SALT,
+    DENOISE_PASS_SAMPLE_SALT, DENOISE_PASS_SEED_SALT, SC20414_COMPATIBILITY_DISPOSITION,
+    SC20414_DISPOSITION_VERSION,
+};
 pub mod checkpoint_codec;
 pub mod checkpoint_facts;
 pub mod chunk;
@@ -94,23 +113,23 @@ pub use feature::{
     transition_clean_estimate_with_noise_f32, transition_packed_clean_estimate_f32,
     transition_packed_clean_estimate_with_noise_f32, unpack_packed_latents_f32,
     validate_low_res_start_conditioning, validate_low_res_start_request, BlockResidencyFeature,
-    BoundaryState, BoundedAttentionFeature, BoundedDecodeFeature, ComposedBlockResidencyConfig,
-    ComposedBoundedAttentionConfig, ComposedBoundedDecodeConfig, ComposedDenoisePhase,
-    ComposedHeadChunkedAttentionConfig, ComposedPassPlan, ComposedPhaseTransition,
-    ComposedRenderPlan, EquivalentMemoryMeasureSpec, EstimateProvenance, EstimateSource,
-    EvaluationKind, FeatureApplicability, FeatureClass, FeatureHookBinding,
-    FeatureInapplicabilityCode, FeatureInapplicabilityReason, FeatureInvocation,
-    FeatureMemoryEffect, FeatureParameterDomain, FeatureParameterSchema, FeatureParameterSpec,
-    FeatureParameters, FeatureRegistry, FeatureRelations, FeatureRouteStructure, FeatureSpec,
-    HeadChunkedAttentionFeature, HiresFixFeature, HookPoint, HookPointMetadata, HookTiming,
-    InertPhaseSplitFeature, KreaMultiphaseFeature, LowResStartExecutionReport, LowResStartFeature,
-    LowResStartMemoryProfile, LowResStartQualificationReport, LowResStartQualityMetrics,
-    LowResStartSpec, LowResStartTraceSummary, LowResStartWorkProfile, PagFeature,
-    Pass0ConditioningRequirement, PhaseTransitionAction, ResolvedLowResStartPlan,
-    TrajectoryObserverFeature, TransitionResidency, WanExpertSwitchFeature,
-    LOW_RES_START_ENDPOINT_ESTIMATOR_ID, LOW_RES_START_PREVIOUS_ESTIMATOR_ID,
-    LOW_RES_START_RECIPE_ID, LOW_RES_START_TRANSITION_ARITHMETIC_ID,
-    LOW_RES_START_TRANSITION_DOMAIN,
+    BoundaryState, BoundedAttentionFeature, BoundedDecodeFeature, CfgZeroStarFeature,
+    ChainedDenoisePassesFeature, ComposedBlockResidencyConfig, ComposedBoundedAttentionConfig,
+    ComposedBoundedDecodeConfig, ComposedDenoisePhase, ComposedHeadChunkedAttentionConfig,
+    ComposedPassPlan, ComposedPhaseTransition, ComposedRenderPlan, EquivalentMemoryMeasureSpec,
+    EstimateProvenance, EstimateSource, EvaluationKind, FeatureApplicability, FeatureClass,
+    FeatureHookBinding, FeatureInapplicabilityCode, FeatureInapplicabilityReason,
+    FeatureInvocation, FeatureMemoryEffect, FeatureParameterDomain, FeatureParameterSchema,
+    FeatureParameterSpec, FeatureParameters, FeatureRegistry, FeatureRelations,
+    FeatureRouteStructure, FeatureSpec, HeadChunkedAttentionFeature, HiresFixFeature, HookPoint,
+    HookPointMetadata, HookTiming, InertPhaseSplitFeature, KreaMultiphaseFeature,
+    LowResStartExecutionReport, LowResStartFeature, LowResStartMemoryProfile,
+    LowResStartQualificationReport, LowResStartQualityMetrics, LowResStartSpec,
+    LowResStartTraceSummary, LowResStartWorkProfile, PagFeature, Pass0ConditioningRequirement,
+    PhaseTransitionAction, ResolvedLowResStartPlan, TrajectoryObserverFeature, TransitionResidency,
+    WanExpertSwitchFeature, LOW_RES_START_ENDPOINT_ESTIMATOR_ID,
+    LOW_RES_START_PREVIOUS_ESTIMATOR_ID, LOW_RES_START_RECIPE_ID,
+    LOW_RES_START_TRANSITION_ARITHMETIC_ID, LOW_RES_START_TRANSITION_DOMAIN,
 };
 pub mod flux3;
 pub mod generator;
@@ -176,6 +195,16 @@ pub mod voice_embed;
 pub mod w4a8_int8;
 pub mod weight_plan;
 pub mod weightsmeta;
+pub mod work_limits;
+pub use work_limits::{
+    checked_audio_output_bytes, checked_denoise_pass_schedule_steps, checked_evals_per_step,
+    checked_image_output_bytes, checked_video_output_bytes, guidance_eval_multiplier,
+    guidance_method_eval_multiplier, guidance_operator_eval_multiplier, solver_stages_per_step,
+    validate_chained_denoise_spec_work, validate_composed_render_plan_work,
+    validate_request_whole_job_work, validate_resolved_chained_plan_work, validate_whole_job_work,
+    PassWorkSpec, WholeJobWorkAccounting, WholeJobWorkInput, WholeJobWorkIssueCode,
+    WholeJobWorkLimits, WholeJobWorkRefusal, MAX_FRESH_SCHEDULE_STEPS, WHOLE_JOB_LIMITS_VERSION,
+};
 
 pub use adapter_routing::{
     classify_adapter_weight_kind, classify_adapter_weight_kinds, keys_contain_bora,
@@ -342,11 +371,12 @@ pub use memory_phases::{
 };
 pub use memory_strategy::{
     adapter_stack_identity, adapter_stack_resident_bytes, adapter_stack_upcast_resident_bytes,
-    admit_ios_request_live_set_plan, admit_memory_safety, bind_ios_process_growth_envelope,
-    build_ios_stage_envelope_plan, checked_byte_total, default_memory_strategy_safety_check,
-    default_registered_memory_strategy_safety_check, discover_equivalent_feature_measures,
-    evaluate_ios_incremental_capacity, evaluate_low_res_transition_admission,
-    partition_ios_phase_weights, price_head_chunked_r3_candidate,
+    admit_composed_chained_plan, admit_ios_request_live_set_plan, admit_memory_safety,
+    bind_ios_process_growth_envelope, build_ios_stage_envelope_plan, checked_byte_total,
+    default_memory_strategy_safety_check, default_registered_memory_strategy_safety_check,
+    discover_equivalent_feature_measures, evaluate_ios_incremental_capacity,
+    evaluate_low_res_transition_admission, partition_ios_phase_weights,
+    price_composed_chained_plan, price_head_chunked_r3_candidate, price_resolved_chained_plan,
     qualify_flux1_low_res_transition_bound, qualify_r2_context_against_tiling_law,
     qualify_r2_tile_candidate, qualify_r3_attention_candidate, qualify_r4_block_window_candidate,
     select_equivalent_feature_admission, select_equivalent_only_admission,
@@ -356,6 +386,7 @@ pub use memory_strategy::{
     validate_bounded_decode_params, validate_bounded_decode_params_with_law,
     validate_bounded_decode_params_with_overlaps_and_law, validate_calibration_fingerprint,
     validate_equivalent_admission_candidate, AdapterResidencyMode, AdmissionAdjustmentCandidate,
+    ChainedPlanAdmissionReceipt, ChainedPlanLiveSetPricing, ChainedPlanPricingProfile,
     DiscoveredEquivalentMeasure, EquivalentAdmissionRefusal, EquivalentFeatureAdmissionDecision,
     EquivalentFeatureAdmissionRefusal, EquivalentR2Candidate, EquivalentR3Candidate,
     EquivalentR4Candidate, EvidencePeakBasis, FnExecutionGuard, IosIncrementalCapacityDecision,

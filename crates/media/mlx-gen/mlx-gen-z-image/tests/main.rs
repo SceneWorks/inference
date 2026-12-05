@@ -40,6 +40,9 @@ mod block_window_dit;
 #[path = "bounded_attention_real_weights.rs"]
 mod bounded_attention_real_weights;
 
+#[path = "chained_denoise_proof.rs"]
+mod chained_denoise_proof;
+
 #[path = "compile_micro.rs"]
 mod compile_micro;
 

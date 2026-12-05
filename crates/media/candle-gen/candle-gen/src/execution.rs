@@ -31,6 +31,7 @@ struct Observations {
     policies: BTreeMap<String, Value>,
     runtimes: Vec<Value>,
     missing: Vec<String>,
+    chained_denoise: Option<gen_core::ChainedDenoiseExecutionReport>,
 }
 
 struct Frame {
@@ -315,6 +316,13 @@ pub fn capture_direct(
     })
 }
 
+/// Record the structured chained-denoise execution receipt emitted by the shared chained runner
+/// (`SW-7047` / `OPT-6`). Attached automatically to [`gen_core::GenerationReport::chained_denoise`]
+/// when the provider runs inside a capture scope.
+pub fn chained_denoise(report: gen_core::ChainedDenoiseExecutionReport) {
+    observe(|attempt| attempt.chained_denoise = Some(report));
+}
+
 /// Run a standalone image provider entry point returning a full [`gen_core::GenerationReport`]
 /// (preserving `pag`, `warnings`, `prefix_kv_cache`, `artifacts`, etc.) under the same attempt-local contract.
 pub fn capture_direct_report(
@@ -323,7 +331,7 @@ pub fn capture_direct_report(
     body: impl FnOnce() -> gen_core::Result<gen_core::GenerationReport>,
 ) -> gen_core::Result<CompletedGeneration> {
     let attempt = Attempt::begin();
-    let generation = body()?;
+    let mut generation = body()?;
     if cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
@@ -333,7 +341,11 @@ pub fn capture_direct_report(
             descriptor.id
         ))
     })?;
-    let execution = attempt.finish_image(descriptor, output);
+    let mut observations = attempt.finish();
+    if generation.chained_denoise.is_none() {
+        generation.chained_denoise = observations.chained_denoise.take();
+    }
+    let execution = observations.identity(descriptor, &output_facts(Some(output)));
     CompletedGeneration::new(generation, execution, descriptor)
 }
 
@@ -516,11 +528,14 @@ pub fn capture_generation(
     run: impl FnOnce(&mut dyn FnMut(Progress)) -> gen_core::Result<gen_core::GenerationReport>,
 ) -> gen_core::Result<CompletedGeneration> {
     let attempt = Attempt::begin();
-    let generation = run(&mut |progress| outside_attempt(|| on_progress(progress)))?;
+    let mut generation = run(&mut |progress| outside_attempt(|| on_progress(progress)))?;
     if req.cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
-    let observations = attempt.finish();
+    let mut observations = attempt.finish();
+    if generation.chained_denoise.is_none() {
+        generation.chained_denoise = observations.chained_denoise.take();
+    }
     let images = output_facts(generation.output.as_ref());
     let execution = observations.identity(descriptor, &images);
     CompletedGeneration::new(generation, execution, descriptor)
@@ -1327,6 +1342,7 @@ mod tests {
                     pag: Some(pag_report.clone()),
                     nag: None,
                     low_res_start: None,
+                    chained_denoise: None,
                     adapter_apply_reports: Vec::new(),
                     family_report: None,
                 })

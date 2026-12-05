@@ -124,6 +124,53 @@ impl MemoryRunContext {
     pub fn low_res_start_plan(&self) -> Option<crate::ResolvedLowResStartPlan> {
         self.low_res_start.and_then(|ctx| ctx.plan)
     }
+
+    /// Price a compiled [`crate::RenderPlan`] (automatically invoking whole-chain pricing via
+    /// [`crate::price_composed_chained_plan`] when `chained_denoise_passes` is active) and raise
+    /// `self.predicted_peak_bytes` to cover the priced working-set peak (`SW-7047`, `ADM-3`).
+    pub fn with_render_plan_pricing(
+        mut self,
+        route: &crate::FeatureRouteStructure,
+        plan: &crate::RenderPlan,
+        req: &crate::GenerationRequest,
+        profile: &ChainedPlanPricingProfile,
+    ) -> Result<Self> {
+        let priced = plan.price_live_set(route, req, profile)?;
+        self.predicted_peak_bytes = self
+            .predicted_peak_bytes
+            .max(priced.priced_domain_peak.request_peak_bytes);
+        Ok(self)
+    }
+
+    /// Admit a compiled [`crate::RenderPlan`] against `self.budget` via whole-chain pricing and
+    /// equivalent-only rung selection ([`crate::admit_composed_chained_plan`]), updating
+    /// `self.predicted_peak_bytes` to the admitted working-set peak (`SW-7047`, `ADM-3`, `DEC-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_render_plan<F>(
+        mut self,
+        route: &crate::FeatureRouteStructure,
+        plan: &crate::RenderPlan,
+        req: &crate::GenerationRequest,
+        profile: &ChainedPlanPricingProfile,
+        contract: Option<&MemoryProviderContract>,
+        limits: &crate::WholeJobWorkLimits,
+        build_equivalent_invocation: F,
+    ) -> Result<(Self, ChainedPlanAdmissionReceipt)>
+    where
+        F: FnMut(&DiscoveredEquivalentMeasure) -> Option<(crate::FeatureInvocation, String)>,
+    {
+        let receipt = plan.admit_live_set(
+            route,
+            req,
+            profile,
+            self.budget,
+            contract,
+            limits,
+            build_equivalent_invocation,
+        )?;
+        self.predicted_peak_bytes = receipt.pricing.priced_domain_peak.request_peak_bytes;
+        Ok((self, receipt))
+    }
 }
 
 /// Optional `low_res_start` transition pricing attachment for [`MemoryRunContext`] (`SW-7216`).
