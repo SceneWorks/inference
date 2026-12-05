@@ -21,6 +21,9 @@ whose keys are all optional::
      "prepare": "q4" or "q8", to run that tier of a `hub:` model, built by this run and deleted after it,
      "conversations": ["describe", "chat"],
      "scenario_file": "a scenario in this repository to play as well",
+     "speculative": what every conversation drafts with, an option of the speculative benchmark: "off",
+                    {"proposer": "mtp", "depth": "recommended"}, .. Without it, "auto" as the products ask
+                    for, or what a conversation of the scenario file names itself,
      "reference_run": the id of the workflow run that recorded the transformers reference,
      "profile": true to time the parts of a decode step instead of playing conversations,
      "memory_cap_gib": the process footprint at which the MLX run is stopped,
@@ -31,9 +34,12 @@ whose keys are all optional::
 ``run_conversations`` example and checks the record, against ``<output>/reference`` when that exists.
 With ``card_free_gib`` it does so once per value, in ``<output>/card-<value>-gib``, while
 ``cuda_card_holder.py`` holds the rest of the card. The values are what is free before the run's process
-has its CUDA context, which takes some hundred MiB, as on a card of that size. What the summary then says
-is what a user of such a card gets, which may be that the model or a request is refused. Such a run fails
-like any other, and it also fails, as one to repeat, when the card had another amount of memory free.
+has its CUDA context, which takes some hundred MiB, as on a card of that size. Windows tells the run that
+the memory the holder has is free, because it would move that away, so the run starts with
+``SCENEWORKS_LLM_AVAILABLE_MEMORY_BYTES``, which caps what the model may count on, and lowers it before
+each request by what it holds by then. What the summary says is what a user of such a card gets, which may
+be that the model or a request is refused. Such a run fails like any other. It also fails when Windows kept
+part of the model in system memory, and, as one to repeat, when another amount was free on the card.
 ``run-mlx`` does the same on a Mac, under ``mlx_tree_guard.py`` at the stated cap.
 ``reference`` (Windows/CUDA) runs ``qwen4_reference.py`` on a card with room into the same directory.
 ``check`` reads a finished record again.
@@ -58,6 +64,7 @@ from typing import Any
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
+from scripts.ci import wddm_process_memory as wddm  # noqa: E402
 from scripts.ci.qwen38_full_tiers import headroom  # noqa: E402
 from scripts.release import speculative_bench_campaign, veda_cuda_guard  # noqa: E402
 
@@ -85,8 +92,17 @@ REFERENCE_MARGIN_BYTES = 12 * GIB
 HOLDER_BYTES = 1 * GIB
 #: How far the free memory may be from the asked one for a run to be one of a card of that size.
 CARD_TOLERANCE_BYTES = GIB // 2
+#: `core_llm::AVAILABLE_MEMORY_OVERRIDE`.
+ADMISSION_ENV = "SCENEWORKS_LLM_AVAILABLE_MEMORY_BYTES"
+#: What a run may have in system memory for the card before it counts as part of the model.
+SHARED_BYTES = 1 * GIB
 #: How long the holder may take for a reading; the first comes after it has taken the memory.
 HOLDER_SECONDS = 300
+#: Runs 47446059370 and 47448870764 were of the same commit, tier and driver, with a filled card and without.
+DRIVER_NOTE = (
+    "The sizes `reported by the driver` below are not memory of the model. Next to a process that fills the card, "
+    "Windows makes the driver's figure about twice what the model has there, also while that process keeps all "
+    "of its own memory on the card. No check uses them.")
 #: How long the driver may take to free the memory of a run that ended.
 RELEASE_SECONDS = 30
 HOLDER = REPOSITORY / "scripts/release/cuda_card_holder.py"
@@ -231,8 +247,8 @@ def step_output(name: str, value: str) -> None:
 def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """The validated plan and scenario of ``$QWEN4_REQUEST``."""
     request = read_request(environ, {
-        "model", "prepare", "conversations", "scenario_file", "reference_run", "profile", "memory_cap_gib",
-        "card_free_gib"})
+        "model", "prepare", "conversations", "scenario_file", "speculative", "reference_run", "profile",
+        "memory_cap_gib", "card_free_gib"})
     model = request.get("model", OFFICIAL)
     if not isinstance(model, str) or any(ord(c) < 32 for c in model):
         raise RequestError("model must be a one-line string")
@@ -261,8 +277,21 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
                 if not Path(image).is_file():
                     raise RequestError(f"image {image} does not exist")
 
+    if "reference_run" in request:
+        if "speculative" in request:
+            raise RequestError("a run compared with the reference decodes plainly, so it takes no speculative")
+    else:
+        for conversation in conversations:
+            option = request.get("speculative", conversation.get("speculative", "auto"))
+            try:
+                speculative_bench_campaign._option(option, "speculative")
+            except speculative_bench_campaign.MatrixError as error:
+                raise RequestError(str(error)) from error
+            conversation["speculative"] = option
+
     profile = request.get("profile", False)
-    if type(profile) is not bool or profile and set(request) & {"conversations", "scenario_file", "reference_run"}:
+    if type(profile) is not bool or profile and set(request) & {
+            "conversations", "scenario_file", "speculative", "reference_run"}:
         raise RequestError("profile must be true or false, and a profile plays no conversation")
 
     cap = request.get("memory_cap_gib")
@@ -312,6 +341,8 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
     def expect(name: str, passed: bool, observed: Any) -> None:
         checks.append({"check": name, "passed": bool(passed), "observed": observed})
 
+    if run.get("returncode"):  # the record has what it had finished
+        expect("the run ended without an error", False, f"exit code {run['returncode']}")
     speed = []
     for conversation in record["conversations"]:
         name, replies = conversation["id"], conversation["replies"]
@@ -319,6 +350,8 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
         for reply in replies:
             sample = reply["sample"]
             prefilled = reply["prompt_tokens"] - (sample["prefix_hit_tokens"] or 0)
+            decode = reply["decode"] or {}
+            reasons = [*decode.get("fallbacks", []), (decode.get("adaptive_speculative") or {}).get("plain_reason")]
             speed.append({
                 "reply": f"{name} {reply['turn']}.{reply['round']}",
                 "prompt_tokens": reply["prompt_tokens"],
@@ -326,13 +359,20 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
                 "generated_tokens": sample["generated_tokens"],
                 "prefill_tok_s": prefilled / (sample["prefill_ms"] / 1e3) if sample["prefill_ms"] else None,
                 "decode_tok_s": sample["decode_tok_s"],
-                "proposer": (reply["decode"] or {}).get("proposer"),
+                "speculative": conversation.get("speculative"),
+                "proposer": decode.get("proposer"),
+                "proposed_tokens": decode.get("proposed_tokens"),
+                "accepted_tokens": decode.get("accepted_tokens"),
+                "paused_at_token": decode.get("speculative_demoted_at"),
+                "reasons": list(dict.fromkeys(filter(None, reasons))),
                 "peak_memory_bytes": sample["peak_memory_bytes"],
             })
         if conversation["error"] is None and name == "describe":
             check_describe(replies, expect)
         if conversation["error"] is None and name == "chat":
             check_chat(replies, expect)
+    if "card" not in run:  # one with room
+        check_auto(record, expect)
     memory = check_memory(record, run, expect)
     compared = None
     if reference is not None:
@@ -344,7 +384,7 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
             compared = compare_reference(
                 read_json(reference / "reference.json"), read_json(trace / "sequence.json"),
                 replies[0]["token_ids"], (reference, trace), expect)
-    card = check_card(record, run["card"], {}, checks, expect) if "card" in run else None
+    card = check_card(record, run, {}, checks, expect) if "card" in run else None
     return {"passed": all(c["passed"] for c in checks), "checks": checks, "memory": memory,
             "speed": speed, "reference": compared, "card": card}
 
@@ -355,27 +395,36 @@ def check_refused_load(reason: str, run: dict[str, Any]) -> dict[str, Any]:
 
     def expect(name: str, passed: bool, observed: Any) -> None:
         checks.append({"check": name, "passed": bool(passed), "observed": observed})
-    card = check_card(None, run["card"], {"load": reason}, checks, expect)
+    card = check_card(None, run, {"load": reason}, checks, expect)
     return {"passed": False, "checks": checks, "memory": None, "speed": [], "reference": None, "card": card}
 
 
-def check_card(record: dict[str, Any] | None, card: dict[str, Any], refused: dict[str, str],
+def check_card(record: dict[str, Any] | None, run: dict[str, Any], refused: dict[str, str],
                checks: list[dict[str, Any]], expect) -> dict[str, Any]:
-    """What a user of a card with `card`'s free memory gets, and whether the run was one of such a card.
-    `record` is `None` and `refused` has the reason when the model was not loaded."""
+    """What a user of a card with the free memory of `run`'s `card` gets, and whether the run was one of such
+    a card. `record` is `None` and `refused` has the reason when the model was not loaded."""
+    card, windows = run["card"], run["windows_memory"]
+    described = [c["passed"] for c in checks if c["check"].startswith("describe:")]
     asked, before, during, after = (card[key] for key in ("asked_bytes", "right_before", "during", "right_after"))
     free = {
         "asked for": asked,
         "before the holder took its part": card["free_before_bytes"],
         "left by the holder": before["free_bytes"],
-        "for the run, with its CUDA context":
-            record and record["device_bytes_before_load"] and before["total_bytes"] - record["device_bytes_before_load"],
         "at the lowest during the run": during["lowest_free_bytes"],
         "after the run": after["free_bytes"],
     }
-    wrong = [f"{free[key] / GIB:.2f} GiB were free {key}" for key in (
-        "left by the holder", "for the run, with its CUDA context", "after the run")
-        if free[key] and free[key] > asked + CARD_TOLERANCE_BYTES]
+    wrong = [f"{free[key] / GIB:.2f} GiB were free {key}" for key in ("left by the holder", "after the run")
+             if free[key] > asked + CARD_TOLERANCE_BYTES]
+    if card["told_bytes"] >= asked:
+        wrong.append("Windows did not show the holder's CUDA context, so admission was told of too much")
+    shared = windows.get("shared_peak_bytes")
+    if record:
+        seen = windows.get("dedicated_peak_bytes", 0) + (shared or 0)
+        counted = shared is not None and seen >= run["weight_bytes"] * 0.9
+        if not counted:
+            wrong.append(f"Windows' counters showed only {seen / GIB:.2f} GiB of the model")
+        expect("card: Windows kept the model on the card", counted and shared <= SHARED_BYTES,
+               shared if counted else "not measured")
     # A run that works in less works in what was asked for.
     if not all(c["passed"] for c in checks):
         wrong += [f"only {free[key] / GIB:.2f} GiB were free {key}" for key in ("left by the holder", "after the run")
@@ -389,23 +438,45 @@ def check_card(record: dict[str, Any] | None, card: dict[str, Any], refused: dic
     conversations = record["conversations"] if record else []
     refused = refused | {c["id"]: c["error"] for c in conversations if c["error"] and REFUSAL.search(c["error"])}
     replies = [(f"{c['id']} {r['turn']}.{r['round']}", r) for c in conversations for r in c["replies"]]
-    fallbacks = {"load": (record["load"] or {}).get("fallbacks", []) if record else []}
-    fallbacks |= {name: (reply["decode"] or {}).get("fallbacks", []) for name, reply in replies}
+    fallbacks = {name: (reply["decode"] or {}).get("fallbacks", []) for name, reply in replies}
     encoder = record and record.get("vision_encoder_loaded_at_the_end")
     return {
         "free_bytes": free,
+        # To the load, and to each request after it, which a run that died did not write.
+        "admission_told_bytes": (record or {}).get("admission_told_bytes") or [card["told_bytes"]],
+        "dedicated_peak_bytes": windows.get("dedicated_peak_bytes"),
+        "shared_peak_bytes": shared,
         "run_again": bool(wrong),
+        "description_correct": all(described) if described else None,
+        "replies_drafted_with_the_mtp_head": [
+            name for name, reply in replies if (reply["decode"] or {}).get("proposer") == "mtp"],
         "loaded": record is not None,
         "refused": refused,
-        "mtp_head_loaded": record and not any(text.startswith("mtp") for text in fallbacks["load"]),
+        "mtp_head_loaded": record and "mtp" in record["proposers"],
         "replies_without_the_loaded_mtp_head": [
             name for name, texts in fallbacks.items() if any(HEAD_LEFT_OUT in text for text in texts)],
-        "fallbacks": {name: texts for name, texts in fallbacks.items() if texts},
         "token_embedding_in_system_ram": record and record.get("token_embedding_on_host"),
         # Only a reply to an image has had the encoder loaded.
         "vision_encoder_freed": None if encoder is None or "describe" not in {c["id"] for c in conversations if c["replies"]}
         else not encoder,
     }
+
+
+def check_auto(record: dict[str, Any], expect) -> None:
+    """Whether the replies that asked for "auto" had the MTP head. Once it is loaded and has room, auto starts
+    with it and records each change, so "stayed_plain" is of a request that could not use it."""
+    def had_head(decode: dict[str, Any]) -> bool:
+        events = (decode.get("adaptive_speculative") or {}).get("events", [])
+        return (not any(HEAD_LEFT_OUT in text for text in decode.get("fallbacks", []))
+                and (decode["proposer"] == "mtp" or any(event["kind"] != "stayed_plain" for event in events)))
+
+    asked = [c for c in record["conversations"] if c.get("speculative") == "auto"]
+    without = [f"{c['id']} {r['turn']}.{r['round']}" for c in asked for r in c["replies"]
+               if not had_head(r["decode"] or {"proposer": None})]
+    if asked:
+        expect("auto: the MTP head is loaded, and every reply used it or has auto's decision not to",
+               "mtp" in record["proposers"] and not without,
+               {"the model can draft with": record["proposers"], "replies without": without})
 
 
 def check_describe(replies: list[dict[str, Any]], expect) -> None:
@@ -544,6 +615,9 @@ def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[st
         readings |= {f"reply {i} {key}": sample[key] for key in ("memory_before_bytes", "peak_memory_bytes")}
     if "guard" in run:
         readings["guard"] = run["guard"]
+    windows = run.get("windows_memory", {})
+    if windows:
+        readings |= {key: windows.get(key) for key in ("dedicated_peak_bytes", "shared_peak_bytes")}
     missing = [key for key, value in readings.items() if value is None]
     if "device" in run or "guard" in run:
         expect("memory: every reading was taken", not missing, missing)
@@ -563,12 +637,17 @@ def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[st
         # Without a reply there is only the load, and its peak is not what a request needs.
         "peak_bytes": max([record["device_bytes_load_peak"], *replies]) - before if replies else None,
     }
-    # On CUDA the driver also counts the memory of freed tensors, which the process keeps for reuse
-    # and another process cannot have.
+    # On CUDA the readings above are of what the process's tensors hold. The driver also counts the memory of
+    # freed tensors, which the process keeps for reuse and another process cannot have. Under Windows its
+    # figure is not of what is on the card, and Windows' own counters of the process are.
+    driver_before = record.get("driver_used_bytes_before_load", before)
     for key, name in (("driver_used_bytes_after_load", "reported_by_the_driver_after_load_bytes"),
                       ("driver_used_bytes_peak", "reported_by_the_driver_peak_bytes")):
         if record.get(key) is not None:
-            memory[name] = record[key] - before
+            memory[name] = record[key] - driver_before
+    for key in ("dedicated", "shared"):
+        if windows:
+            memory[f"reported_by_windows_{key}_peak_bytes"] = windows[f"{key}_peak_bytes"]
     if memory["resident_bytes"] is not None:
         expect("memory: after a request, the model holds its weights and not the n-gram table",
                weights * 0.9 <= memory["resident_bytes"] <= weights + RESIDENT_MARGIN_BYTES,
@@ -605,7 +684,7 @@ def markdown(summary: dict[str, Any]) -> str:
             text = observed if isinstance(observed, str) else json.dumps(observed, ensure_ascii=False, default=str)
             lines.append(f"  - observed: {' '.join(text.split())[:1000]}")
     if card:
-        lines += card_markdown(card)
+        lines += card_markdown(card, summary["speed"])
     if summary["reference"]:
         lines += reference_markdown(summary["reference"])
     if summary["memory"]:
@@ -613,33 +692,50 @@ def markdown(summary: dict[str, Any]) -> str:
         lines += [f"| {key.removesuffix('_bytes').replace('_', ' ')} | "
                   f"{'not measured: too few requests ran' if value is None else f'{value / GIB:.2f}'} |"
                   for key, value in summary["memory"].items()]
-    lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | proposer |",
-              "|---|---|---|---|---|---|---|"]
+    lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | asked for | proposer | "
+              "accepted of drafted | paused at token |", "|---|---|---|---|---|---|---|---|---|---|"]
     for row in summary["speed"]:
         lines.append(f"| {row['reply']} | {row['prompt_tokens']} | {row['prefilled_tokens']} | "
                      f"{row['generated_tokens']} | {rate(row['prefill_tok_s'])} | "
-                     f"{rate(row['decode_tok_s'])} | {row['proposer']} |")
+                     f"{rate(row['decode_tok_s'])} | {option_text(row['speculative'])} | {row['proposer']} | "
+                     f"{row['accepted_tokens']} of {row['proposed_tokens']} | "
+                     f"{'-' if row['paused_at_token'] is None else row['paused_at_token']} |")
+    reasons = {"load": (summary.get("load") or {}).get("fallbacks", [])}
+    reasons |= {row["reply"]: row["reasons"] for row in summary["speed"]}
+    lines += ["", *(f"- {name}: {' '.join(text.split())}" for name, texts in reasons.items() for text in texts)]
     return "\n".join(lines) + "\n"
 
 
-def card_markdown(card: dict[str, Any]) -> list[str]:
+def option_text(option: Any) -> str:
+    return "-" if option is None else speculative_bench_campaign.option_key(option)
+
+
+def card_markdown(card: dict[str, Any], speed: list[dict[str, Any]]) -> list[str]:
     def answer(value: bool | None) -> str:
         return {True: "yes", False: "no", None: "not known"}[value]
 
-    without = card["replies_without_the_loaded_mtp_head"]
+    def gib(value: int | None) -> str:
+        return "not measured" if value is None else f"{value / GIB:.2f}"
+
+    without, drafted = card["replies_without_the_loaded_mtp_head"], card["replies_drafted_with_the_mtp_head"]
     lines = ["", "| on a card of this size | |", "|---|---|", f"| the model loads | {answer(card['loaded'])} |"]
     if card["loaded"]:
         lines += [
             f"| the MTP head is loaded | {answer(card['mtp_head_loaded'])} |",
+            f"| replies that drafted with it | {', '.join(drafted) or 'none'} |",
             f"| replies that had no room to draft with it | {', '.join(without) or 'none'} |",
             f"| the token embedding is in system RAM | {answer(card['token_embedding_in_system_ram'])} |",
-            f"| the vision encoder was freed after the image | {answer(card['vision_encoder_freed'])} |"]
+            f"| the vision encoder was freed after the image | {answer(card['vision_encoder_freed'])} |",
+            f"| the description is correct | {answer(card['description_correct'])} |",
+            f"| peak on the card, GiB | {gib(card['dedicated_peak_bytes'])} |",
+            f"| peak in system memory for the card, GiB | {gib(card['shared_peak_bytes'])} |"]
+    lines += [f"| {row['reply']}: decode tok/s | {row['decode_tok_s'] or 0:.1f} |" for row in speed]
+    lines.append("| free memory the model was told of, at the load and at each request, GiB | "
+                 f"{', '.join(map(gib, card['admission_told_bytes']))} |")
     lines += [f"| refused: {name} | {' '.join(reason.split())} |" for name, reason in card["refused"].items()]
-    lines += [f"| fallback: {name} | {' '.join(text.split())} |" for name, texts in card["fallbacks"].items()
-              for text in texts]
     lines += ["", "| free memory of the card | GiB |", "|---|---|"]
-    return lines + [f"| {key} | {'not measured' if value is None else f'{value / GIB:.2f}'} |"
-                    for key, value in card["free_bytes"].items()]
+    lines += [f"| {key} | {gib(value)} |" for key, value in card["free_bytes"].items()]
+    return lines + ["", DRIVER_NOTE]
 
 
 def reference_markdown(reference: dict[str, Any]) -> list[str]:
@@ -769,8 +865,10 @@ def card_with_free(device: dict[str, Any], free_bytes: int, output: Path):
             before = reading()
             print(f"holding {before['held_bytes'] / GIB:.2f} GiB of the card, {before['free_bytes'] / GIB:.2f} GiB "
                   "are free", flush=True)
+            # A process on a card of that size finds its own CUDA context taken, which takes what the holder's does.
+            context = max(0, before["lowest_held_on_card_bytes"] - before["held_bytes"])
             card = {"asked_bytes": free_bytes, "free_before_bytes": device["free_mib"] * 1024**2,
-                    "right_before": before}
+                    "told_bytes": free_bytes - context, "right_before": before}
             yield card
             card["during"] = after = ask()
             released = time.monotonic() + RELEASE_SECONDS
@@ -782,20 +880,69 @@ def card_with_free(device: dict[str, Any], free_bytes: int, output: Path):
             holder.kill()
 
 
+@contextmanager
+def windows_memory(uuid: str):
+    """The Job to run a process in, and the most memory Windows said this process had: `dedicated` is on the
+    card, `shared` is in system memory for the card, where Windows puts what it moves away."""
+    from scripts.media_campaign_windows import WindowsJob
+
+    adapter = json.loads(subprocess.run(
+        [sys.executable, "-I", str(REPOSITORY / "scripts/ci/wddm_process_memory.py"), "--cuda-uuid", uuid],
+        check=True, stdout=subprocess.PIPE, encoding="utf-8", timeout=120).stdout)
+    memory: dict[str, Any] = {"samples": 0}
+    ended = threading.Event()
+
+    def follow(pid: int) -> None:
+        try:
+            with wddm._query(adapter, pid) as dedicated, \
+                    wddm._query(adapter, pid, usage="Shared Usage") as shared:
+                while not ended.wait(0.1):
+                    for key, read in (("dedicated_peak_bytes", dedicated), ("shared_peak_bytes", shared)):
+                        try:
+                            sample = read()
+                        except OSError as error:  # such as when the process began or ended during the read
+                            memory["last_error"] = str(error)
+                            continue
+                        if sample:
+                            memory[key] = max(memory.get(key, 0), sample[1])
+                            memory["samples"] += 1
+        except OSError as error:
+            memory["last_error"] = str(error)
+
+    class Job(WindowsJob):
+        def assign_and_resume(self, child: subprocess.Popen) -> None:
+            super().assign_and_resume(child)
+            follower.append(threading.Thread(target=follow, args=(child.pid,), daemon=True))
+            follower[0].start()
+
+    follower: list[threading.Thread] = []
+    try:
+        yield Job, memory
+    finally:
+        ended.set()
+        for thread in follower:
+            thread.join(10)
+
+
 def run_on_card(name: str, command: list[str], output: Path, required_bytes: int, wait_minutes: float,
                 run_minutes: float, free_bytes: int | None = None, **receipt: Any) -> dict[str, Any]:
     """Run `command` on whichever card has the room, with only `free_bytes` of it free if given, and leave
     `<name>.json` and its logs."""
-    from scripts.media_campaign_windows import WindowsJob
-
     device, lock, baseline = speculative_bench_campaign.claim_card(output, required_bytes, wait_minutes)
     with lock:  # the host-global lock on this card, held until the process has exited
         print(f"running on GPU {device['index']} ({device['uuid']}), {device['free_mib']} MiB free",
               flush=True)
         os.environ["CUDA_VISIBLE_DEVICES"] = device["uuid"]
-        with card_with_free(device, free_bytes, output) if free_bytes else nullcontext() as card:
-            result = veda_cuda_guard.execute_owned(
-                name, command, output, time.monotonic() + run_minutes * 60, WindowsJob)
+        with card_with_free(device, free_bytes, output) if free_bytes else nullcontext() as card, \
+                windows_memory(device["uuid"]) as (job, memory):
+            if card:
+                os.environ[ADMISSION_ENV] = str(card["told_bytes"])
+            try:
+                result = veda_cuda_guard.execute_owned(
+                    name, command, output, time.monotonic() + run_minutes * 60, job)
+            finally:
+                os.environ.pop(ADMISSION_ENV, None)
+    receipt["windows_memory"] = memory
     if card:
         receipt["card"] = card
     result = {"commit": os.environ.get("GITHUB_SHA"), "device": device, "baseline": baseline,

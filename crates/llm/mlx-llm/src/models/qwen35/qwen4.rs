@@ -39,6 +39,16 @@ pub(super) fn prefill_pieces(s: i32) -> impl Iterator<Item = Range<i32>> {
         .map(move |start| start..(start + PREFILL_TOKENS).min(s))
 }
 
+/// Before the next of those pieces: return what the finished one left in MLX's buffer cache, and stop
+/// when the request is cancelled.
+///
+/// The cache, the scores and the selected keys of every piece are larger than the last one's, and MLX
+/// reuses a freed buffer only for about its own size. Kept, they add up over a long prompt.
+pub(super) fn between_pieces() -> Result<()> {
+    mlx_rs::memory::clear_cache();
+    crate::decode::cancel::check_prefill()
+}
+
 /// The rows of one of those pieces of `x` `[B, S, ..]`.
 pub(super) fn prefill_piece(x: &Array, piece: &Range<i32>) -> Result<Array> {
     if *piece == (0..x.shape()[1]) {

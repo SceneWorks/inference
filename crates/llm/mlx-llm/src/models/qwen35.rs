@@ -566,10 +566,11 @@ impl Qwen35Config {
     }
 
     /// An upper bound on the bytes a prefix-cache snapshot of the whole cache at `positions`
-    /// holds (story sc-24437), at 4 bytes an element: every full-attention layer's KV for
-    /// `positions` rounded up to the KV block, every linear layer's conv tail and recurrent state,
-    /// and — with `mtp` — the predictor's KV plus one hidden row; Qwen4's index and lookup state
-    /// beside them. `None` on overflow.
+    /// holds (story sc-24437): every full-attention layer's KV for `positions` rounded up to the KV
+    /// block, every linear layer's conv tail and recurrent state, and — with `mtp` — the
+    /// predictor's KV plus one hidden row; Qwen4's index and lookup state beside them. What grows
+    /// with `positions` is charged in the compute dtype it is cached in, the rest at 4 bytes an
+    /// element. `None` on overflow.
     pub fn prefix_snapshot_bytes(&self, positions: usize, mtp: bool) -> Option<u64> {
         let block = crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64;
         let tokens = positions;
@@ -578,9 +579,10 @@ impl Qwen35Config {
             .filter(|&i| self.is_linear(self.physical(i)))
             .count() as u64;
         let attention = self.visit_count() as u64 - linear;
+        let element = crate::primitives::nn::dtype_bytes(compute());
         let kv_position = (self.num_kv_heads as u64)
             .checked_mul(self.head_dim as u64)?
-            .checked_mul(2 * 4)?;
+            .checked_mul(2 * element)?;
         let conv_dim = (2 * self.linear_num_key_heads as u64)
             .checked_mul(self.linear_key_head_dim as u64)?
             .checked_add(
@@ -608,7 +610,7 @@ impl Qwen35Config {
             .checked_mul(kv_position)?
             .checked_mul(positions)?
             .checked_add(linear.checked_mul(recurrent)?)?
-            .checked_add(self.qwen4_state_bytes(4, tokens, 0, mtp)?)?
+            .checked_add(self.qwen4_state_bytes(element, tokens, 0, mtp)?)?
             .checked_add(head)
     }
 
@@ -3567,12 +3569,15 @@ impl Qwen35Model {
             let h = self.hidden_from_embeds(&part(embeds)?, &part(cos)?, &part(sin)?, cache)?;
             if end < s {
                 cache.materialize(all.then_some(&h))?;
-                crate::decode::cancel::check_prefill()?;
             }
-            if !all {
-                kept.clear();
+            if all || end == s {
+                kept.push(h);
+            } else {
+                drop(h);
             }
-            kept.push(h);
+            if end < s {
+                qwen4::between_pieces()?;
+            }
         }
         qwen4::join(kept, 1)
     }
@@ -3801,9 +3806,11 @@ impl Qwen35Model {
                 let mut pending = Vec::new();
                 cache.push_kv_arrays(&mut pending);
                 MlxExecPolicy::new().materialize_all(pending)?;
-                crate::decode::cancel::check_prefill()?;
+                drop(rows);
+                qwen4::between_pieces()?;
+            } else {
+                last = Some(rows);
             }
-            last = Some(rows);
         }
         last.ok_or_else(|| Error::Msg("qwen4: no tokens to warm the MTP head with".into()))
     }
@@ -4064,14 +4071,18 @@ impl Qwen35Model {
                 let refs: Vec<&Array> = taps.iter().collect();
                 tapped.push(concatenate_axis(&refs, 2)?);
             }
+            drop(taps);
             if piece.end < s {
                 cache.materialize(tapped.last().into_iter().chain(all.then_some(&h)))?;
-                crate::decode::cancel::check_prefill()?;
             }
-            if !all {
-                out.clear();
+            if all || piece.end == s {
+                out.push(h);
+            } else {
+                drop(h);
             }
-            out.push(h);
+            if piece.end < s {
+                qwen4::between_pieces()?;
+            }
         }
         Ok((qwen4::join(tapped, 1)?, qwen4::join(out, 1)?))
     }

@@ -1046,6 +1046,7 @@ impl LlamaProvider {
                     keep_match: match_idx,
                     promote_reused: plan.promote_reused,
                     conversation_reuse: Some(reuse_mode),
+                    conversation_lasts: boundary_candidates.conversation_lasts,
                 },
             );
             let after_hit = prefix.peek_match_for_adapter(adapter_key, lookup_prompt, prefix_mtp);
@@ -1076,6 +1077,7 @@ impl LlamaProvider {
                             keep_match: after_hit.map(|(idx, _)| idx),
                             promote_reused: plan.promote_reused,
                             conversation_reuse: Some(reuse_mode),
+                            conversation_lasts: boundary_candidates.conversation_lasts,
                         },
                     );
                     PlannedAdmission {
@@ -1100,6 +1102,7 @@ impl LlamaProvider {
                         keep_match: after_hit.map(|(idx, _)| idx),
                         promote_reused: to_plan.promote_reused,
                         conversation_reuse: Some(reuse_mode),
+                        conversation_lasts: boundary_candidates.conversation_lasts,
                     },
                 );
                 if target_adm.admission.snapshot && target_adm.kept.len() >= final_adm.kept.len() {
