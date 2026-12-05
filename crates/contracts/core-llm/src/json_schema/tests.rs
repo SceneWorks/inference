@@ -155,7 +155,7 @@ fn patterns_match_anchored_regular_expressions() {
     assert!(!neg.accepts(r#""xbz""#));
     // A pattern string never admits a character JSON must escape.
     let any = schema(json!({"type": "string", "pattern": "^.*$"}));
-    assert!(!any.accepts(r#""a\"b""#));
+    assert!(!any.accepts("\"a\\\"b\""));
 }
 
 #[test]
