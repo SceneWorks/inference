@@ -184,12 +184,12 @@ impl TensorBackend for CandleLayerBackend {
     }
 
     fn cfg_combine(&self, cond: &Tensor, uncond: &Tensor, guidance: f32) -> Result<Tensor> {
-        Ok(crate::gen_core::guidance::cfg(
-            &CandleLatentOps,
+        crate::sampler::combine_guidance_operator(
+            crate::gen_core::guidance::GuidanceOperator::PlainCfg,
             cond,
-            uncond,
-            guidance,
-        )?)
+            Some(uncond),
+            crate::gen_core::guidance::GuidanceCombineParams::new(guidance, cond.dims()),
+        )
     }
 
     fn exec(&self, device: &Device) -> CandleExecPolicy {

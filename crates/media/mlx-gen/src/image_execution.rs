@@ -24,6 +24,7 @@ struct Observations {
     policies: BTreeMap<String, Value>,
     choices: BTreeMap<String, ExecutionFact>,
     unavailable: Option<ExecutionUnavailable>,
+    chained_denoise: Option<crate::gen_core::ChainedDenoiseExecutionReport>,
 }
 
 #[derive(Clone, Default)]
@@ -148,6 +149,17 @@ pub fn complete_image_attempt(
     })
 }
 
+/// Record the structured chained-denoise execution receipt emitted by the shared MLX chained
+/// runner (`SW-7047` / `OPT-6`). Attached automatically to [`GenerationReport::chained_denoise`]
+/// when running inside [`complete_image_report_attempt`].
+pub fn chained_denoise(report: crate::gen_core::ChainedDenoiseExecutionReport) {
+    CURRENT.with(|current| {
+        if let Some(observed) = current.borrow_mut().as_mut() {
+            observed.chained_denoise = Some(report);
+        }
+    });
+}
+
 /// Preserve the provider's artifacts, warnings and other rich output fields in the same attempt.
 pub fn complete_image_report_attempt(
     descriptor: &ModelDescriptor,
@@ -156,7 +168,7 @@ pub fn complete_image_report_attempt(
 ) -> crate::gen_core::Result<CompletedGeneration> {
     let _scope = Scope::enter(Some(Observations::default()));
     let device_before = selected_stream_device();
-    let generation = body()?;
+    let mut generation = body()?;
     if cancel.is_cancelled() {
         return Err(crate::gen_core::Error::Canceled);
     }
@@ -175,6 +187,9 @@ pub fn complete_image_report_attempt(
             "selected_stream_device",
         )
         });
+    }
+    if generation.chained_denoise.is_none() {
+        generation.chained_denoise = observed.chained_denoise.take();
     }
     let execution = observed.finish(descriptor, generation.output.as_ref())?;
     CompletedGeneration::new(generation, execution, descriptor)

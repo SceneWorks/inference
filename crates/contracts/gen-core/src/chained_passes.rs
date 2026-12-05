@@ -1745,6 +1745,108 @@ pub fn apply_chained_pass_boundary_transition<L: LatentOps>(
     }
 }
 
+/// Apply any [`ChainedDenoiseTransitionMode`] (including spatial [`ChainedDenoiseTransitionMode::LatentResample`]
+/// and codec [`ChainedDenoiseTransitionMode::PixelRoundTrip`]) over any [`LatentOps`] backend
+/// (`SW-7047`, `PIPE-4`).
+///
+/// Enforces:
+/// - `Start`, `Continue`, `Renoise`, `RouteSupplied`: delegates verbatim to
+///   [`apply_chained_pass_boundary_transition`].
+/// - `LatentResample { spatial_factor, temporal_factor }`: requires `BoundaryState::CleanEstimate`
+///   (refuses noisy `XSigma` to prevent double-noising), invokes `resample`, and then applies
+///   [`ChainedDenoiseTransitionMode::Renoise`] via [`ModelSampling::noise_scaling_coeffs`] and
+///   [`chained_pass_renoise_seed`].
+/// - `PixelRoundTrip { width, height }`: requires `BoundaryState::CleanEstimate` (refuses noisy
+///   `XSigma`), invokes `pixel_round_trip` (shared VAE decode -> resize -> VAE re-encode), and then
+///   applies [`ChainedDenoiseTransitionMode::Renoise`] at `entry_sigma`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_chained_pass_boundary_transition_with<L: LatentOps>(
+    ops: &L,
+    ms: &dyn ModelSampling,
+    transition: &ChainedDenoiseTransitionMode,
+    state: BoundaryState<L::Latent>,
+    entry_sigma: f32,
+    pass_seed: u64,
+    stream: Option<&StreamId>,
+    resample: impl FnOnce(L::Latent, (u16, u16), u16) -> Result<L::Latent>,
+    pixel_round_trip: impl FnOnce(L::Latent, u32, u32) -> Result<L::Latent>,
+) -> Result<BoundaryState<L::Latent>> {
+    match transition {
+        ChainedDenoiseTransitionMode::LatentResample {
+            spatial_factor,
+            temporal_factor,
+        } => {
+            if spatial_factor.0 == 0 || spatial_factor.1 == 0 || *temporal_factor == 0 {
+                return Err(Error::Unsupported(format!(
+                    "chained pass LatentResample requires non-zero factors, got spatial={spatial_factor:?} temporal={temporal_factor}"
+                )));
+            }
+            if !entry_sigma.is_finite() || entry_sigma <= 0.0 {
+                return Err(Error::Unsupported(format!(
+                    "chained pass LatentResample requires finite entry_sigma > 0, got {entry_sigma}"
+                )));
+            }
+            let (x0, source) = state.into_clean_estimate().map_err(|_| {
+                Error::Unsupported(
+                    "chained pass LatentResample requires BoundaryState::CleanEstimate (refused noisy XSigma)".into(),
+                )
+            })?;
+            let resampled = resample(x0, *spatial_factor, *temporal_factor)?;
+            apply_chained_pass_boundary_transition(
+                ops,
+                ms,
+                &ChainedDenoiseTransitionMode::Renoise,
+                BoundaryState::CleanEstimate {
+                    latent: resampled,
+                    source,
+                },
+                entry_sigma,
+                pass_seed,
+                stream,
+            )
+        }
+        ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
+            if *width == 0 || *height == 0 {
+                return Err(Error::Unsupported(format!(
+                    "chained pass PixelRoundTrip requires non-zero dimensions, got {width}x{height}"
+                )));
+            }
+            if !entry_sigma.is_finite() || entry_sigma <= 0.0 {
+                return Err(Error::Unsupported(format!(
+                    "chained pass PixelRoundTrip requires finite entry_sigma > 0, got {entry_sigma}"
+                )));
+            }
+            let (x0, source) = state.into_clean_estimate().map_err(|_| {
+                Error::Unsupported(
+                    "chained pass PixelRoundTrip requires BoundaryState::CleanEstimate (refused noisy XSigma)".into(),
+                )
+            })?;
+            let reencoded = pixel_round_trip(x0, *width, *height)?;
+            apply_chained_pass_boundary_transition(
+                ops,
+                ms,
+                &ChainedDenoiseTransitionMode::Renoise,
+                BoundaryState::CleanEstimate {
+                    latent: reencoded,
+                    source,
+                },
+                entry_sigma,
+                pass_seed,
+                stream,
+            )
+        }
+        _ => apply_chained_pass_boundary_transition(
+            ops,
+            ms,
+            transition,
+            state,
+            entry_sigma,
+            pass_seed,
+            stream,
+        ),
+    }
+}
+
 /// Validate a multi-stream pass boundary against a [`StreamBundleSpec`] using [`StreamTransition`]
 /// and [`TransitionBoundaryGuard`] (`PIPE-4`).
 ///
@@ -1815,6 +1917,8 @@ pub struct CompiledChainedPass {
     pub pass_seed: u64,
     pub renoise_seed: u64,
     pub geometry: Option<(u32, u32)>,
+    pub produced_reference: Option<crate::ProducedReference>,
+    pub intra_pass_transitions: Vec<crate::ComposedPhaseTransition>,
     pub slices: Vec<SliceSpec>,
 }
 
@@ -1904,6 +2008,8 @@ impl ChainedPassRunnerPlan {
                 pass_seed: pass.pass_seed,
                 renoise_seed: pass.renoise_seed,
                 geometry: pass.geometry,
+                produced_reference: None,
+                intra_pass_transitions: Vec::new(),
                 slices: vec![slice],
             });
         }
@@ -2017,6 +2123,8 @@ impl ChainedPassRunnerPlan {
                 renoise_seed,
                 geometry: (pass.target_width > 0 && pass.target_height > 0)
                     .then_some((pass.target_width, pass.target_height)),
+                produced_reference: pass.produced_reference,
+                intra_pass_transitions: pass.transitions.clone(),
                 slices,
             });
             outer_step_offset = outer_step_offset
@@ -2276,11 +2384,30 @@ pub fn execute_chained_pass_plan<L, H: ChainedPassRunnerHooks<L>>(
         let pass_result = (|| -> Result<BoundaryState<L>> {
             let last_slice_idx = pass.slices.len().saturating_sub(1);
             let mut state = current_state;
+            let mut prev_transition_produced_xsigma = false;
             for (slice_idx, slice) in pass.slices.iter().enumerate() {
+                let mut effective_slice = slice.clone();
+                if prev_transition_produced_xsigma
+                    && matches!(
+                        effective_slice.transition,
+                        SliceTransition::Resample | SliceTransition::Renoise
+                    )
+                    && matches!(state, BoundaryState::XSigma(_))
+                {
+                    // `transition_within_pass` already consumed `BoundaryState::CleanEstimate`
+                    // (e.g. `low_res_start` unpack -> resize -> repack -> re-noise) and produced
+                    // the re-noised `BoundaryState::XSigma` for the next slice. Reset solver
+                    // history once without touching RNG coordinates (`PIPE-3`) and enter the slice
+                    // as a fresh `SliceTransition::Start` at `effective_slice.span`.
+                    run_state.reset_history();
+                    effective_slice.transition = SliceTransition::Start;
+                }
+                prev_transition_produced_xsigma = false;
+
                 let driver = hooks.driver_for_pass(pass)?;
                 let out = run_driver_slices(
                     driver,
-                    std::iter::once(slice.clone()),
+                    std::iter::once(effective_slice),
                     state,
                     pass.executed_steps,
                     pass.pass_seed,
@@ -2294,7 +2421,12 @@ pub fn execute_chained_pass_plan<L, H: ChainedPassRunnerHooks<L>>(
                     if cancel.is_cancelled() {
                         return Err(Error::Canceled);
                     }
-                    hooks.transition_within_pass(pass, slice_idx, out, run_state)?
+                    let departing_clean = matches!(out, BoundaryState::CleanEstimate { .. });
+                    let transitioned =
+                        hooks.transition_within_pass(pass, slice_idx, out, run_state)?;
+                    prev_transition_produced_xsigma =
+                        departing_clean && matches!(transitioned, BoundaryState::XSigma(_));
+                    transitioned
                 } else {
                     out
                 };
@@ -3947,5 +4079,146 @@ mod tests {
             err.whole_job_work_refusal().unwrap().code,
             crate::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded
         );
+    }
+
+    #[test]
+    fn sw7047_boundary_transition_with_guards_clean_estimate_and_scales_flow_vs_ve() {
+        use crate::sampling::{
+            CpuLatentOps, EdmModelSampling, FlowModelSampling, PredictionType, TimestepConvention,
+        };
+
+        let ops = CpuLatentOps;
+        let flow = FlowModelSampling::new(TimestepConvention::Sigma);
+        let edm = EdmModelSampling::new(PredictionType::V, 0.002, 700.0, 1.0);
+
+        let clean = BoundaryState::CleanEstimate {
+            latent: vec![2.0_f32; 4],
+            source: EstimateSource::EndpointEvaluation,
+        };
+        let noisy = BoundaryState::XSigma(vec![2.0_f32; 4]);
+
+        // CleanEstimate guard refuses noisy XSigma on Renoise, LatentResample, and PixelRoundTrip.
+        for mode in [
+            ChainedDenoiseTransitionMode::Renoise,
+            ChainedDenoiseTransitionMode::LatentResample {
+                spatial_factor: (2, 2),
+                temporal_factor: 1,
+            },
+            ChainedDenoiseTransitionMode::PixelRoundTrip {
+                width: 1024,
+                height: 1024,
+            },
+        ] {
+            let err = apply_chained_pass_boundary_transition_with(
+                &ops,
+                &flow,
+                &mode,
+                noisy.clone(),
+                0.5,
+                42,
+                None,
+                |lat, _, _| Ok(lat),
+                |lat, _, _| Ok(lat),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("CleanEstimate"),
+                "mode {mode:?} should refuse noisy XSigma: {err}"
+            );
+        }
+
+        // Flow vs VE/VP noise scaling produce distinct formulas for the same pass seed & sigma.
+        let flow_out = apply_chained_pass_boundary_transition_with(
+            &ops,
+            &flow,
+            &ChainedDenoiseTransitionMode::Renoise,
+            clean.clone(),
+            0.5,
+            42,
+            None,
+            |lat, _, _| Ok(lat),
+            |lat, _, _| Ok(lat),
+        )
+        .unwrap();
+        let edm_out = apply_chained_pass_boundary_transition_with(
+            &ops,
+            &edm,
+            &ChainedDenoiseTransitionMode::Renoise,
+            clean.clone(),
+            0.5,
+            42,
+            None,
+            |lat, _, _| Ok(lat),
+            |lat, _, _| Ok(lat),
+        )
+        .unwrap();
+        let (BoundaryState::XSigma(f_vals), BoundaryState::XSigma(v_vals)) = (flow_out, edm_out)
+        else {
+            panic!("Renoise must emit XSigma");
+        };
+        assert_ne!(f_vals, v_vals, "Flow and VE/EDM scaling must differ");
+
+        // LatentResample and PixelRoundTrip invoke their callbacks before re-noising.
+        let mut resampled = false;
+        let out_lr = apply_chained_pass_boundary_transition_with(
+            &ops,
+            &flow,
+            &ChainedDenoiseTransitionMode::LatentResample {
+                spatial_factor: (2, 2),
+                temporal_factor: 1,
+            },
+            clean.clone(),
+            0.4,
+            99,
+            None,
+            |lat, sf, tf| {
+                resampled = true;
+                assert_eq!(sf, (2, 2));
+                assert_eq!(tf, 1);
+                Ok(lat.into_iter().map(|v| v * 0.5).collect())
+            },
+            |_, _, _| panic!("pixel_round_trip must not be called for LatentResample"),
+        )
+        .unwrap();
+        assert!(resampled);
+        assert!(matches!(out_lr, BoundaryState::XSigma(_)));
+
+        let mut pixel_rt = false;
+        let out_pr = apply_chained_pass_boundary_transition_with(
+            &ops,
+            &flow,
+            &ChainedDenoiseTransitionMode::PixelRoundTrip {
+                width: 1024,
+                height: 768,
+            },
+            clean,
+            0.35,
+            100,
+            None,
+            |_, _, _| panic!("resample must not be called for PixelRoundTrip"),
+            |lat, w, h| {
+                pixel_rt = true;
+                assert_eq!((w, h), (1024, 768));
+                Ok(lat)
+            },
+        )
+        .unwrap();
+        assert!(pixel_rt);
+        assert!(matches!(out_pr, BoundaryState::XSigma(_)));
+
+        // Continue passes XSigma through untouched.
+        let cont = apply_chained_pass_boundary_transition_with(
+            &ops,
+            &flow,
+            &ChainedDenoiseTransitionMode::Continue,
+            noisy.clone(),
+            0.5,
+            42,
+            None,
+            |_, _, _| panic!("resample unused"),
+            |_, _, _| panic!("pixel_round_trip unused"),
+        )
+        .unwrap();
+        assert_eq!(cont, noisy);
     }
 }

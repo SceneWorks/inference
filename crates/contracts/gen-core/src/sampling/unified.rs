@@ -119,6 +119,15 @@ impl<L: LatentOps> SolverRunState<L> {
         state
     }
 
+    /// Construct a fresh, zero-history [`SolverRunState`] starting at absolute schedule step
+    /// `start_step` (`SW-7047`, `PIPE-3`). Used when a fresh slice begins mid-schedule after a
+    /// `Reset` boundary (e.g., `low_res_start` phase 1 at step `k`).
+    pub fn new_at_step(solver: super::Solver, sigmas: &[f32], start_step: usize) -> Self {
+        let mut state = Self::new(solver, sigmas);
+        state.next_step = start_step;
+        state
+    }
+
     pub fn next_step(&self) -> usize {
         self.next_step
     }
@@ -190,6 +199,11 @@ impl<L: LatentOps> SolverRunState<L> {
     /// Borrow the captured primary clean estimate from step `K - 1`, if currently retained.
     pub fn captured_primary_estimate(&self) -> Option<&CapturedPrimaryEstimate<L::Latent>> {
         self.captured_primary_estimate.as_ref()
+    }
+
+    /// The curated [`super::Solver`] identity this run state belongs to (`SW-7047`, `PIPE-3`).
+    pub fn solver(&self) -> super::Solver {
+        self.solver
     }
 
     /// Record the primary guided clean estimate `x0` at outer step `step` when opt-in capture

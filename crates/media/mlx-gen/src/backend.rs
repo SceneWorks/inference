@@ -224,12 +224,13 @@ impl TensorBackend for MlxLayerBackend {
     }
 
     fn cfg_combine(&self, cond: &Array, uncond: &Array, guidance: f32) -> Result<Array> {
-        Ok(crate::gen_core::guidance::cfg(
-            &MlxLatentOps,
+        let shape: Vec<usize> = cond.shape().iter().map(|&d| d as usize).collect();
+        crate::sampler::combine_guidance_operator(
+            crate::gen_core::guidance::GuidanceOperator::PlainCfg,
             cond,
-            uncond,
-            guidance,
-        )?)
+            Some(uncond),
+            crate::gen_core::guidance::GuidanceCombineParams::new(guidance, &shape),
+        )
     }
 
     fn exec(&self, _device: &()) -> MlxExecPolicy {

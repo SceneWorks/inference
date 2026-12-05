@@ -224,6 +224,8 @@ struct ImageInputs {
     #[serde(skip_serializing_if = "Option::is_none")]
     low_res_start: Option<LowResStartInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    chained_denoise_passes: Option<crate::ChainedDenoisePassesSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     adapter_phases: Option<AdapterPhaseInputs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exact_controls: Option<ExactImageControls>,
@@ -585,6 +587,7 @@ impl TryFrom<&GenerationRequest> for ImageInputs {
             conditioning,
             source_image,
             low_res_start,
+            chained_denoise_passes: req.features.chained_denoise_passes.clone(),
             adapter_phases,
             exact_controls: None,
             steps: req.steps,
@@ -858,9 +861,10 @@ impl RenderPlan {
             || req.source_image.is_some()
             || req.use_pid()
             || req.features.low_res_start.is_some()
+            || req.features.chained_denoise_passes.is_some()
         {
             return Err(Error::Unsupported(format!(
-                "{}: multi-phase denoise requires a noise start and excludes PiD and low-res start",
+                "{}: multi-phase denoise requires a noise start and excludes PiD, low-res start, and chained denoise passes",
                 descriptor.id
             )));
         }
@@ -990,6 +994,9 @@ impl RenderPlan {
             }
             None => None,
         };
+        if let Some(chained) = &req.features.chained_denoise_passes {
+            chained.validate_structure(descriptor.id)?;
+        }
         let inputs = ImageInputs::try_from(req)?;
         match &inputs.conditioning {
             PackedImageConditioning::MultiReference { .. }
@@ -1117,6 +1124,7 @@ impl RenderPlan {
                     conditioning: PackedImageConditioning::None,
                     source_image: None,
                     low_res_start: None,
+                    chained_denoise_passes: None,
                     adapter_phases: None,
                     exact_controls: None,
                     steps: u32::try_from(executed_steps).ok(),
@@ -1259,6 +1267,9 @@ impl RenderPlan {
                 }
                 if self.pass_index > 0 {
                     live.low_res_start = None;
+                    if inputs.chained_denoise_passes.is_none() {
+                        live.chained_denoise_passes = None;
+                    }
                 }
                 if let PackedImageConditioning::ProducedReference {
                     from_pass,
@@ -1550,6 +1561,14 @@ impl RenderPlan {
         match &self.payload {
             RenderPlanPayload::Image { pass, .. } => pass.low_res_start.as_ref(),
             RenderPlanPayload::Audio { .. } => None,
+        }
+    }
+
+    /// Versioned user-authored chained denoise passes spec bound to this plan, when active.
+    pub fn chained_denoise_passes(&self) -> Option<&crate::ChainedDenoisePassesSpec> {
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => inputs.chained_denoise_passes.as_ref(),
+            RenderPlanPayload::Audio { inputs, .. } => inputs.chained_denoise_passes.as_ref(),
         }
     }
 

@@ -866,6 +866,7 @@ impl Flux3Klein {
                 pag: pag_report,
                 nag: None,
                 low_res_start: None,
+                chained_denoise: None,
                 adapter_apply_reports: Vec::new(),
                 family_report: None,
             },

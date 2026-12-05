@@ -183,8 +183,10 @@ fn with_placeholder_reference(
         )));
     }
     let mut request = request.clone();
-    // Target pass for low_res_start is the first denoising pass (pass 0) only (FEAT-1, PIPE-2).
+    // Target pass for low_res_start is the first denoising pass (pass 0) only (FEAT-1, PIPE-2),
+    // and user-authored chained_denoise_passes runs on the base user chain before hires_fix.
     request.features.low_res_start = None;
+    request.features.chained_denoise_passes = None;
     request.conditioning = vec![Conditioning::Reference {
         image: Image {
             width: produced.width,
