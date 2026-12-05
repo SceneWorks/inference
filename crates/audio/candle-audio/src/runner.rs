@@ -1918,7 +1918,15 @@ mod tests {
             },
             ..single_req.clone()
         };
-        assert!(RenderPlan::audio(
+        let bad_pixel_stream = AudioStream {
+            sample_rate: 48_000,
+            channels: 1,
+            latent_frames: 4,
+            latent_channels: 2,
+            output_duration_secs: 4.0,
+            denoised_duration_secs: 4.0,
+        };
+        let bad_pixel_plan = RenderPlan::audio(
             &desc,
             &bad_pixel_req,
             AudioPassSpec {
@@ -1928,30 +1936,11 @@ mod tests {
                 sigmas: schedule0.sigmas_f32(),
                 executed_steps: 3,
                 guidance: 4.0,
-                stream: AudioStream {
-                    sample_rate: 48_000,
-                    channels: 1,
-                    latent_frames: 4,
-                    latent_channels: 2,
-                    output_duration_secs: 4.0,
-                    denoised_duration_secs: 4.0,
-                },
-                pricing: AudioPassPricing::flow_euler(
-                    3,
-                    2,
-                    &AudioStream {
-                        sample_rate: 48_000,
-                        channels: 1,
-                        latent_frames: 4,
-                        latent_channels: 2,
-                        output_duration_secs: 4.0,
-                        denoised_duration_secs: 4.0,
-                    },
-                )
-                .unwrap(),
+                stream: bad_pixel_stream.clone(),
+                pricing: AudioPassPricing::flow_euler(3, 2, &bad_pixel_stream).unwrap(),
             },
-        )
-        .is_err());
+        );
+        assert!(bad_pixel_plan.is_err());
     }
 
     #[test]
