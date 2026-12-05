@@ -865,14 +865,14 @@ impl Reads {
         dtype: DType,
     ) -> Result<Self> {
         let (n, groups) = scores.dims2()?;
-        let (group, top) = (own.offsets.dim(0)?, groups as f64);
+        let group = own.offsets.dim(0)?;
+        let top = (group * groups) as f64;
         let ranks = largest(&ranks(scores, budget, order)?, budget)?;
+        let read = ranks.sign()?;
         // A rank is `groups` less the group's number, and `groups` more above the last score
         // selected.
-        let zero = ranks.zeros_like()?;
-        let read = ranks.gt(&zero)?.to_dtype(DType::F32)?;
-        let above = (&ranks - top)?.gt(&zero)?.to_dtype(DType::F32)?;
-        let first = ((above.affine(top, top)? - ranks)? * group as f64)?;
+        let past = ranks.affine(group as f64, -top)?;
+        let first = ((past.relu()?.sign()? * top)? - past)?;
         let tokens = first
             .unsqueeze(2)?
             .broadcast_add(&own.offsets)?
@@ -1015,12 +1015,11 @@ fn select_groups(scores: &Tensor, k: usize, order: &Tensor) -> Result<Tensor> {
 /// above the `k`th best score before those that tie with it.
 fn ranks(scores: &Tensor, k: usize, order: &Tensor) -> Result<Tensor> {
     let groups = scores.dim(1)? as f64;
-    // Below zero in a row with fewer than `k` selectable groups.
-    let floor = largest(scores, k)?.narrow(1, k - 1, 1)?;
-    let above = scores.broadcast_gt(&floor)?.to_dtype(DType::F32)?;
-    let reached = scores.broadcast_ge(&floor)?.to_dtype(DType::F32)?;
-    let allowed = scores.ge(&scores.zeros_like()?)?.to_dtype(DType::F32)?;
-    Ok(((reached.broadcast_mul(order)? + (above * groups)?)? * allowed)?)
+    // The `k`th best score is below zero in a row with fewer than `k` selectable groups.
+    let floor = largest(scores, k)?.narrow(1, k - 1, 1)?.relu()?;
+    // `-1` below the floor, where no number reaches zero; `0` at it and `1` above.
+    let side = scores.broadcast_sub(&floor)?.sign()?;
+    Ok((side * groups)?.broadcast_add(order)?.relu()?)
 }
 
 /// Group numbers counted down to one, so that an earlier group has a larger one. Kept between steps

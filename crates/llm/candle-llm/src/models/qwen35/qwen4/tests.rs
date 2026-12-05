@@ -510,6 +510,9 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
         if groups == k {
             continue;
         }
+        // No rank is negative: positions are cast from them to unsigned numbers.
+        let ranks = ranks(&scores, k, &order).unwrap().flatten_all().unwrap();
+        assert!(ranks.min(0).unwrap().to_scalar::<f32>().unwrap() >= 0.0);
         // The same groups as a step's tokens, of which it has none of its own here.
         let offsets = Tensor::arange(0f32, 4f32, &device).unwrap();
         let none = Tensor::zeros((rows, 1), DType::F32, &device).unwrap();
@@ -1385,15 +1388,26 @@ impl<P: Proposer> Proposer for Corrected<'_, P> {
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
         let reads = crate::primitives::host_sync_count();
-        let Some(Drafts::Device(ids)) = self.proposer.propose(ctx, sampler)?.drafts else {
+        let Some(Drafts::Device(drafted)) = self.proposer.propose(ctx, sampler)?.drafts else {
             panic!("greedy drafts stay on the device");
         };
-        if self.kind() == core_llm::ProposerKind::BlockDraft {
-            let reads = crate::primitives::host_sync_count() - reads;
-            assert_eq!(reads, 0, "a block draft does not wait for the device");
-        }
-        let ids: Vec<u32> = ids.flatten_all()?.to_vec1()?;
+        let reads = crate::primitives::host_sync_count() - reads;
         let at = ctx.history.len();
+        if self.kind() == core_llm::ProposerKind::BlockDraft {
+            // On CUDA the draft records its step as a graph the second time it runs a block of some
+            // length in a request, and compares the graph's result with the eager one then and the
+            // next time. Each comparison reads one number. After that no proposal waits.
+            let of_this_length = |(_, ids): &&(usize, Vec<i32>)| ids.len() == drafted.elem_count();
+            let before = self.proposed.iter().filter(of_this_length).count();
+            let compares = drafted.device().is_cuda() && (1..=2).contains(&before);
+            assert!(
+                reads <= u64::from(compares),
+                "a block draft waits for the device: {reads} reads at {at}, after {before} \
+                 proposals of {} tokens",
+                drafted.elem_count()
+            );
+        }
+        let ids: Vec<u32> = drafted.flatten_all()?.to_vec1()?;
         let kept = match at {
             _ if at >= self.right_from => ids.len(),
             _ => self.proposed.len() % (ids.len() + 1),
