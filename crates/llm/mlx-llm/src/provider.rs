@@ -3109,6 +3109,14 @@ impl LlamaProvider {
             }
         }
 
+        if self.model.qwen4().is_some() {
+            // Computed with the first piece of the prompt, the encoder's buffers would still be there
+            // when that piece needs its own.
+            MlxExecPolicy::new()
+                .materialize_all(feats.iter().chain(deepstack_by_tap.iter().flatten()))
+                .map_err(|e| to_core(e.into()))?;
+            mlx_rs::memory::clear_cache();
+        }
         drop(encoding);
 
         // Expand both placeholder tokens to their per-occurrence counts. Each call only touches its
@@ -8681,7 +8689,13 @@ fn estimate_qwen4_decoder_bytes(
     } else {
         0
     };
-    checked_sum([
+    // The pictures are encoded, and their workspace is given back, before the prompt runs
+    // ([`LlamaProvider::prepare_multimodal`]). The prompt has the rows they became.
+    let pictures = match vision_workspace_bytes {
+        0 => 0,
+        _ => checked_product([prompt, hidden, F32])?,
+    };
+    let answering = checked_sum([
         kv,
         geometry.recurrent_bytes,
         inputs,
@@ -8692,8 +8706,9 @@ fn estimate_qwen4_decoder_bytes(
         experts,
         window,
         mtp,
-        vision_workspace_bytes,
-    ])
+        pictures,
+    ])?;
+    Some(answering.max(vision_workspace_bytes))
 }
 
 /// Elements a token of a Gated DeltaNet layer holds at once on MLX.

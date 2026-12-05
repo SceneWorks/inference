@@ -188,6 +188,37 @@ fn text_request(text: &str) -> TextLlmRequest {
     }
 }
 
+/// Of the encoder's work only the rows it makes are left when the prompt begins, so a request needs no
+/// memory for both at once.
+fn pictures_are_encoded_before_the_prompt(
+    provider: &LlamaProvider,
+    req: &TextLlmRequest,
+    ids: &[i32],
+) {
+    use mlx_rs::memory::{clear_cache, get_active_memory, get_cache_memory};
+    thread_local!(static SEEN: std::cell::RefCell<Vec<(bool, usize, usize)>> = Default::default());
+    clear_cache();
+    crate::decode::image_encoding::observe(Some(|running| {
+        SEEN.with_borrow_mut(|seen| {
+            seen.push((running, get_active_memory(), get_cache_memory()));
+        });
+    }));
+    provider.prepare_multimodal(ids, &req.messages).unwrap();
+    crate::decode::image_encoding::observe(None);
+    let [(true, before, _), (false, after, freed)] = SEEN.take()[..] else {
+        panic!("one encoding begins and ends")
+    };
+    let vision = provider.vision.as_ref().unwrap();
+    let (images, videos) = (collect_images(&req.messages), collect_videos(&req.messages));
+    let (tokens, _) = vision.estimate_workspace(&images, &videos).unwrap();
+    let cfg = vision.tower.config();
+    let patches = tokens * (cfg.spatial_merge_size * cfg.spatial_merge_size) as usize;
+    let pixels = patches * cfg.patch_in() as usize * 4;
+    println!("{before} bytes, then {after}, {freed} freed; {pixels} of pixels");
+    assert_eq!(freed, 0);
+    assert!(after < before + pixels / 2);
+}
+
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn an_image_request_and_a_video_request_match_the_reference() {
@@ -200,6 +231,7 @@ fn an_image_request_and_a_video_request_match_the_reference() {
                 let req = requests.request(case);
                 let (_, ids) = provider.render_prompt(&req, &req.messages).unwrap();
                 let mm = provider.prepare_multimodal(&ids, &req.messages).unwrap();
+                pictures_are_encoded_before_the_prompt(&provider, &req, &ids);
                 assert_eq!(
                     mm.expanded_ids,
                     requests.ids(&format!("{case}.input_ids")),
@@ -758,7 +790,8 @@ fn a_request_is_priced_linearly_in_its_context() {
 fn a_load_leaves_room_to_describe_a_picture() {
     let room = describe_bytes(&published_config()).unwrap() as f64 / GIB;
     println!("{room:.2} GiB");
-    assert!((3.0..8.0).contains(&room), "{room}");
+    // The encoder's workspace of 2 GiB is gone when the prompt runs, so it is not on top.
+    assert!((3.0..4.0).contains(&room), "{room}");
 }
 
 /// The default prefix cache holds a chat of 40,000 tokens on the published model.
