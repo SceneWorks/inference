@@ -21,6 +21,9 @@ whose keys are all optional::
      "prepare": "q4" or "q8", to run that tier of a `hub:` model, built by this run and deleted after it,
      "conversations": ["describe", "chat"],
      "scenario_file": "a scenario in this repository to play as well",
+     "speculative": what every conversation drafts with, an option of the speculative benchmark: "off",
+                    {"proposer": "mtp", "depth": "recommended"}, .. Without it, "auto" as the products ask
+                    for, or what a conversation of the scenario file names itself,
      "reference_run": the id of the workflow run that recorded the transformers reference,
      "profile": true to time the parts of a decode step instead of playing conversations,
      "memory_cap_gib": the process footprint at which the MLX run is stopped,
@@ -244,8 +247,8 @@ def step_output(name: str, value: str) -> None:
 def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """The validated plan and scenario of ``$QWEN4_REQUEST``."""
     request = read_request(environ, {
-        "model", "prepare", "conversations", "scenario_file", "reference_run", "profile", "memory_cap_gib",
-        "card_free_gib"})
+        "model", "prepare", "conversations", "scenario_file", "speculative", "reference_run", "profile",
+        "memory_cap_gib", "card_free_gib"})
     model = request.get("model", OFFICIAL)
     if not isinstance(model, str) or any(ord(c) < 32 for c in model):
         raise RequestError("model must be a one-line string")
@@ -274,8 +277,21 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
                 if not Path(image).is_file():
                     raise RequestError(f"image {image} does not exist")
 
+    if "reference_run" in request:
+        if "speculative" in request:
+            raise RequestError("a run compared with the reference decodes plainly, so it takes no speculative")
+    else:
+        for conversation in conversations:
+            option = request.get("speculative", conversation.get("speculative", "auto"))
+            try:
+                speculative_bench_campaign._option(option, "speculative")
+            except speculative_bench_campaign.MatrixError as error:
+                raise RequestError(str(error)) from error
+            conversation["speculative"] = option
+
     profile = request.get("profile", False)
-    if type(profile) is not bool or profile and set(request) & {"conversations", "scenario_file", "reference_run"}:
+    if type(profile) is not bool or profile and set(request) & {
+            "conversations", "scenario_file", "speculative", "reference_run"}:
         raise RequestError("profile must be true or false, and a profile plays no conversation")
 
     cap = request.get("memory_cap_gib")
@@ -325,6 +341,8 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
     def expect(name: str, passed: bool, observed: Any) -> None:
         checks.append({"check": name, "passed": bool(passed), "observed": observed})
 
+    if run.get("returncode"):  # the record has what it had finished
+        expect("the run ended without an error", False, f"exit code {run['returncode']}")
     speed = []
     for conversation in record["conversations"]:
         name, replies = conversation["id"], conversation["replies"]
@@ -332,6 +350,8 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
         for reply in replies:
             sample = reply["sample"]
             prefilled = reply["prompt_tokens"] - (sample["prefix_hit_tokens"] or 0)
+            decode = reply["decode"] or {}
+            reasons = [*decode.get("fallbacks", []), (decode.get("adaptive_speculative") or {}).get("plain_reason")]
             speed.append({
                 "reply": f"{name} {reply['turn']}.{reply['round']}",
                 "prompt_tokens": reply["prompt_tokens"],
@@ -339,13 +359,20 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
                 "generated_tokens": sample["generated_tokens"],
                 "prefill_tok_s": prefilled / (sample["prefill_ms"] / 1e3) if sample["prefill_ms"] else None,
                 "decode_tok_s": sample["decode_tok_s"],
-                "proposer": (reply["decode"] or {}).get("proposer"),
+                "speculative": conversation.get("speculative"),
+                "proposer": decode.get("proposer"),
+                "proposed_tokens": decode.get("proposed_tokens"),
+                "accepted_tokens": decode.get("accepted_tokens"),
+                "paused_at_token": decode.get("speculative_demoted_at"),
+                "reasons": list(dict.fromkeys(filter(None, reasons))),
                 "peak_memory_bytes": sample["peak_memory_bytes"],
             })
         if conversation["error"] is None and name == "describe":
             check_describe(replies, expect)
         if conversation["error"] is None and name == "chat":
             check_chat(replies, expect)
+    if "card" not in run:  # one with room
+        check_auto(record, expect)
     memory = check_memory(record, run, expect)
     compared = None
     if reference is not None:
@@ -388,13 +415,20 @@ def check_card(record: dict[str, Any] | None, run: dict[str, Any], refused: dict
     }
     wrong = [f"{free[key] / GIB:.2f} GiB were free {key}" for key in ("left by the holder", "after the run")
              if free[key] > asked + CARD_TOLERANCE_BYTES]
+    if card["told_bytes"] >= asked:
+        wrong.append("Windows did not show the holder's CUDA context, so admission was told of too much")
+    shared = windows.get("shared_peak_bytes")
+    if record:
+        seen = windows.get("dedicated_peak_bytes", 0) + (shared or 0)
+        counted = shared is not None and seen >= run["weight_bytes"] * 0.9
+        if not counted:
+            wrong.append(f"Windows' counters showed only {seen / GIB:.2f} GiB of the model")
+        expect("card: Windows kept the model on the card", counted and shared <= SHARED_BYTES,
+               shared if counted else "not measured")
     # A run that works in less works in what was asked for.
     if not all(c["passed"] for c in checks):
         wrong += [f"only {free[key] / GIB:.2f} GiB were free {key}" for key in ("left by the holder", "after the run")
                   if free[key] < asked - CARD_TOLERANCE_BYTES]
-    shared = windows.get("shared_peak_bytes")
-    if record:
-        expect("card: Windows kept the model on the card", shared is not None and shared <= SHARED_BYTES, shared)
     on_card = min(before["lowest_held_on_card_bytes"], during["lowest_held_on_card_bytes"])
     if on_card < before["held_bytes"] - CARD_TOLERANCE_BYTES:
         wrong.append(f"Windows had only {on_card / GIB:.2f} of the holder's {before['held_bytes'] / GIB:.2f} GiB on "
@@ -404,13 +438,12 @@ def check_card(record: dict[str, Any] | None, run: dict[str, Any], refused: dict
     conversations = record["conversations"] if record else []
     refused = refused | {c["id"]: c["error"] for c in conversations if c["error"] and REFUSAL.search(c["error"])}
     replies = [(f"{c['id']} {r['turn']}.{r['round']}", r) for c in conversations for r in c["replies"]]
-    fallbacks = {"load": (record["load"] or {}).get("fallbacks", []) if record else []}
-    fallbacks |= {name: (reply["decode"] or {}).get("fallbacks", []) for name, reply in replies}
+    fallbacks = {name: (reply["decode"] or {}).get("fallbacks", []) for name, reply in replies}
     encoder = record and record.get("vision_encoder_loaded_at_the_end")
     return {
         "free_bytes": free,
-        # To the load, and to each request after it.
-        "admission_told_bytes": record["admission_told_bytes"] if record else [card["told_bytes"]],
+        # To the load, and to each request after it, which a run that died did not write.
+        "admission_told_bytes": (record or {}).get("admission_told_bytes") or [card["told_bytes"]],
         "dedicated_peak_bytes": windows.get("dedicated_peak_bytes"),
         "shared_peak_bytes": shared,
         "run_again": bool(wrong),
@@ -419,15 +452,31 @@ def check_card(record: dict[str, Any] | None, run: dict[str, Any], refused: dict
             name for name, reply in replies if (reply["decode"] or {}).get("proposer") == "mtp"],
         "loaded": record is not None,
         "refused": refused,
-        "mtp_head_loaded": record and not any(text.startswith("mtp") for text in fallbacks["load"]),
+        "mtp_head_loaded": record and "mtp" in record["proposers"],
         "replies_without_the_loaded_mtp_head": [
             name for name, texts in fallbacks.items() if any(HEAD_LEFT_OUT in text for text in texts)],
-        "fallbacks": {name: texts for name, texts in fallbacks.items() if texts},
         "token_embedding_in_system_ram": record and record.get("token_embedding_on_host"),
         # Only a reply to an image has had the encoder loaded.
         "vision_encoder_freed": None if encoder is None or "describe" not in {c["id"] for c in conversations if c["replies"]}
         else not encoder,
     }
+
+
+def check_auto(record: dict[str, Any], expect) -> None:
+    """Whether the replies that asked for "auto" had the MTP head. Once it is loaded and has room, auto starts
+    with it and records each change, so "stayed_plain" is of a request that could not use it."""
+    def had_head(decode: dict[str, Any]) -> bool:
+        events = (decode.get("adaptive_speculative") or {}).get("events", [])
+        return (not any(HEAD_LEFT_OUT in text for text in decode.get("fallbacks", []))
+                and (decode["proposer"] == "mtp" or any(event["kind"] != "stayed_plain" for event in events)))
+
+    asked = [c for c in record["conversations"] if c.get("speculative") == "auto"]
+    without = [f"{c['id']} {r['turn']}.{r['round']}" for c in asked for r in c["replies"]
+               if not had_head(r["decode"] or {"proposer": None})]
+    if asked:
+        expect("auto: the MTP head is loaded, and every reply used it or has auto's decision not to",
+               "mtp" in record["proposers"] and not without,
+               {"the model can draft with": record["proposers"], "replies without": without})
 
 
 def check_describe(replies: list[dict[str, Any]], expect) -> None:
@@ -643,13 +692,22 @@ def markdown(summary: dict[str, Any]) -> str:
         lines += [f"| {key.removesuffix('_bytes').replace('_', ' ')} | "
                   f"{'not measured: too few requests ran' if value is None else f'{value / GIB:.2f}'} |"
                   for key, value in summary["memory"].items()]
-    lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | proposer |",
-              "|---|---|---|---|---|---|---|"]
+    lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | asked for | proposer | "
+              "accepted of drafted | paused at token |", "|---|---|---|---|---|---|---|---|---|---|"]
     for row in summary["speed"]:
         lines.append(f"| {row['reply']} | {row['prompt_tokens']} | {row['prefilled_tokens']} | "
                      f"{row['generated_tokens']} | {rate(row['prefill_tok_s'])} | "
-                     f"{rate(row['decode_tok_s'])} | {row['proposer']} |")
+                     f"{rate(row['decode_tok_s'])} | {option_text(row['speculative'])} | {row['proposer']} | "
+                     f"{row['accepted_tokens']} of {row['proposed_tokens']} | "
+                     f"{'-' if row['paused_at_token'] is None else row['paused_at_token']} |")
+    reasons = {"load": (summary.get("load") or {}).get("fallbacks", [])}
+    reasons |= {row["reply"]: row["reasons"] for row in summary["speed"]}
+    lines += ["", *(f"- {name}: {' '.join(text.split())}" for name, texts in reasons.items() for text in texts)]
     return "\n".join(lines) + "\n"
+
+
+def option_text(option: Any) -> str:
+    return "-" if option is None else speculative_bench_campaign.option_key(option)
 
 
 def card_markdown(card: dict[str, Any], speed: list[dict[str, Any]]) -> list[str]:
@@ -675,8 +733,6 @@ def card_markdown(card: dict[str, Any], speed: list[dict[str, Any]]) -> list[str
     lines.append("| free memory the model was told of, at the load and at each request, GiB | "
                  f"{', '.join(map(gib, card['admission_told_bytes']))} |")
     lines += [f"| refused: {name} | {' '.join(reason.split())} |" for name, reason in card["refused"].items()]
-    lines += [f"| fallback: {name} | {' '.join(text.split())} |" for name, texts in card["fallbacks"].items()
-              for text in texts]
     lines += ["", "| free memory of the card | GiB |", "|---|---|"]
     lines += [f"| {key} | {gib(value)} |" for key, value in card["free_bytes"].items()]
     return lines + ["", DRIVER_NOTE]
