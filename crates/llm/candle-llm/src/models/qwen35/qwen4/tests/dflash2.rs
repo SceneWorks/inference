@@ -267,10 +267,15 @@ fn a_pause_loses_none_of_the_rows_its_draft_needs() {
             assert!(graphs.1 > 0 && graphs.2.is_none(), "{what}: {graphs:?}");
         }
         if device.is_cuda() && stepping {
-            // One graph per number of tokens, which returns the draft's rows too.
+            // One graph per number of tokens, which returns the draft's rows too. The one forward too
+            // long for a graph is the prompt's.
             let graphs = run.record.cuda_graphs;
             println!("{what}: {}", graphs.describe());
-            assert_eq!(graphs.fallback_reason, None, "{what}");
+            assert_eq!(
+                graphs.fallback_reason,
+                Some(crate::decode::graph::REASON_SHAPE),
+                "{what}"
+            );
             assert!(
                 (1..=4).contains(&graphs.captured) && graphs.replayed > 48,
                 "{what}: {}",

@@ -1616,6 +1616,17 @@ fn a_head_that_does_not_fit_is_left_out() {
         );
     }
     assert!(load_in(without / 2).is_err());
+    // A text model is one without the encoder's tensors, also where its config says `null`.
+    let text = snapshot_with(|tensors| tensors.retain(|name, _| !is_vision_tensor(name)));
+    let mut config = config;
+    for vision in [config["vision_config"].clone(), Value::Null] {
+        config["vision_config"] = vision;
+        std::fs::write(text.path().join("config.json"), config.to_string()).unwrap();
+        let room = describe_bytes(text.path(), &Device::Cpu, &config).unwrap();
+        assert_eq!(room, 0);
+        let provider = LlamaProvider::load(&spec_at(text.path(), None)).unwrap();
+        assert!(provider.vision.is_none() && provider.mtp.is_some());
+    }
     // A model without a head has none to leave out.
     let _memory = super::prefix_cache::MemoryOverride::set(without);
     let provider = LlamaProvider::load(&spec_at(absent.path(), None)).unwrap();
@@ -1727,6 +1738,25 @@ fn a_request_without_room_for_the_head_runs_without_it() {
     let report = run_in(memory - 1, mtp);
     assert_eq!(report.proposer, ProposerKind::None);
     assert_eq!(report.fallbacks, [core_llm::MTP_NOT_ADMITTED]);
+
+    // A request for a head the load had no room for gets the load's reason.
+    let spec = spec_at(dir.path(), None);
+    let cuda = crate::device::select_device().unwrap().is_cuda();
+    let needed = LlamaProvider::load_memory_estimate(&spec, cuda).unwrap();
+    let needed = needed
+        .device_required_bytes
+        .unwrap_or(needed.host_required_bytes);
+    let provider = {
+        let _memory = super::prefix_cache::MemoryOverride::set(needed);
+        LlamaProvider::load(&spec).unwrap()
+    };
+    let report = run(&provider, &ask(mtp)).0.decode.unwrap();
+    assert_eq!(report.proposer, ProposerKind::None);
+    assert!(
+        report.fallbacks.len() == 1 && report.fallbacks[0].contains("no room for the head"),
+        "{:?}",
+        report.fallbacks
+    );
 
     // A model that has no head says so too, and `auto` drafts from the prompt.
     let absent = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));

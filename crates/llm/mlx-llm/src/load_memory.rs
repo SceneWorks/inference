@@ -224,6 +224,11 @@ impl SnapshotFacts {
         Ok(facts)
     }
 
+    /// Whether the snapshot stores the tensor `name`.
+    pub(crate) fn stores(&self, name: &str) -> bool {
+        self.headers.iter().any(|header| header.get(name).is_some())
+    }
+
     /// What the load makes of a Qwen4 snapshot's own MTP head; `None` for another family.
     fn qwen4_head(&self) -> Result<Option<core_llm::NativeMtp>> {
         let Some(qwen4) = Qwen4Moe::from_config(&self.config).map_err(Error::Unsupported)? else {
