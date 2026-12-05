@@ -5,6 +5,10 @@
 //! its parts are timed, either as the host issues them ([`StepTiming::Issue`]) or with the device
 //! drained around each part ([`StepTiming::Device`]). Where the two totals are about equal, the host
 //! is the limit and the device waits for it. Off, a part costs one thread-local read.
+//!
+//! [`start_events`] and [`finish_events`] bracket a request that runs as it is served, graphs and all,
+//! and tell what its time went to: allocating its buffers, each draft and step, and the recording and
+//! checking of each graph.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -37,6 +41,19 @@ pub struct StepProfile {
     pub parts: BTreeMap<&'static str, (Duration, u64)>,
 }
 
+/// Something a request did once, in the host's time: the device's work shows where the host waits
+/// for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Event {
+    pub what: &'static str,
+    /// Tokens of the step, zero where that says nothing.
+    pub tokens: usize,
+    /// From [`start_events`] to its start.
+    pub at: Duration,
+    /// Of an event inside another one, both have the time.
+    pub took: Duration,
+}
+
 struct Recorder {
     timing: StepTiming,
     profile: StepProfile,
@@ -49,6 +66,50 @@ thread_local! {
     static PROFILING: Cell<bool> = const { Cell::new(false) };
     static IN_STEP: Cell<bool> = const { Cell::new(false) };
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+    static EVENTS: RefCell<Option<(Instant, Vec<Event>)>> = const { RefCell::new(None) };
+}
+
+/// Record what this thread's requests do from here on.
+pub fn start_events() {
+    EVENTS.set(Some((Instant::now(), Vec::new())));
+}
+
+/// Stop recording and return what was done, in the order it ended.
+pub fn finish_events() -> Vec<Event> {
+    EVENTS.take().map(|(_, events)| events).unwrap_or_default()
+}
+
+/// Records an [`Event`] when it is dropped.
+pub(crate) struct Timed {
+    what: &'static str,
+    tokens: usize,
+    started: Instant,
+}
+
+/// Time `what` until the returned value is dropped, while the thread records events.
+#[inline]
+pub(crate) fn event(what: &'static str, tokens: usize) -> Option<Timed> {
+    EVENTS.with_borrow(Option::is_some).then(|| Timed {
+        what,
+        tokens,
+        started: Instant::now(),
+    })
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        EVENTS.with_borrow_mut(|events| {
+            let Some((start, events)) = events else {
+                return;
+            };
+            events.push(Event {
+                what: self.what,
+                tokens: self.tokens,
+                at: self.started.saturating_duration_since(*start),
+                took: self.started.elapsed(),
+            });
+        });
+    }
 }
 
 /// Profile the decode steps this thread runs from here on.
@@ -156,6 +217,24 @@ fn drain(timing: StepTiming, device: &Device) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_are_recorded_between_start_and_finish_only() {
+        drop(event("before", 1));
+        start_events();
+        let outer = event("outer", 4);
+        drop(event("inner", 0));
+        drop(outer);
+        let events = finish_events();
+        drop(event("after", 1));
+        assert!(finish_events().is_empty());
+        let [inner, outer] = events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!((inner.what, inner.tokens), ("inner", 0));
+        assert_eq!((outer.what, outer.tokens), ("outer", 4));
+        assert!(outer.at <= inner.at && inner.took <= outer.took);
+    }
 
     #[test]
     fn parts_are_timed_inside_decode_steps_only() {

@@ -3449,6 +3449,11 @@ impl DecodeCache for Qwen35Cache {
         Qwen35Cache::rollback_to(self, n)
     }
 
+    fn can_take_back(&self, n: usize) -> bool {
+        let recurrent = |l: &Qwen35LayerCache| matches!(l, Qwen35LayerCache::Delta(_));
+        self.paged_kv.is_none() && (n <= self.max_checkpoints || !self.layers.iter().any(recurrent))
+    }
+
     fn reset(&mut self) {
         Qwen35Cache::reset(self)
     }
@@ -7858,6 +7863,7 @@ impl StepModel for Qwen35Model {
     /// allocated here, so the request fails closed with the device's error rather than at its
     /// first forward.
     fn new_cache_for(&self, capacity: usize, overshoot: usize) -> Result<Qwen35Cache> {
+        let _timed = crate::decode::step_profile::event("allocate the sequence", capacity);
         let depth = overshoot.saturating_add(1);
         let mut cache = match self.step_kv_cache {
             KvCacheKind::Static => {
@@ -10591,6 +10597,19 @@ pub(crate) mod tests {
         match reference.rollback_to(4) {
             Err(Error::RollbackUnavailable { n: 4, have }) => assert!(have.is_empty()),
             other => panic!("expected RollbackUnavailable {{ n: 4, have: [] }}, got {other:?}"),
+        }
+
+        // Which steps can be taken back is known before them.
+        for (kept, step) in (0..4).flat_map(|kept| (1..=4).map(move |step| (kept, step))) {
+            let mut cache = model.new_cache_with_checkpoints(kept);
+            model
+                .decode_logits(&ids(&[1, 7, 3, 42]), &mut cache, 0)
+                .unwrap();
+            let said = cache.can_take_back(step);
+            model
+                .decode_logits(&ids(&[9, 5, 2, 8][..step]), &mut cache, 4)
+                .unwrap();
+            assert_eq!(cache.rollback_to(4).is_ok(), said, "{step} of {kept}");
         }
 
         #[cfg(feature = "model-inference-proof")]

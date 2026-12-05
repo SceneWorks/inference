@@ -11,9 +11,11 @@
 //! `estimate` prints what a load would have to find free, read from the headers alone. With a
 //! reference directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
-//! a decode step ([`candle_llm::decode::step_profile`]).
+//! a decode step ([`candle_llm::decode::step_profile`]), what short replies spend their time on, and how
+//! long a conversation's next turns take to their first token.
 
-use candle_llm::decode::step_profile::{self, StepTiming};
+use candle_llm::decode::step_profile::{self, Event, StepTiming};
+use candle_llm::primitives::moe::with_grouped_dispatch;
 use candle_llm::primitives::MAX_DEVICE_STEP_TOKENS;
 use candle_llm::LlamaProvider;
 use core_llm::{
@@ -22,8 +24,9 @@ use core_llm::{
 };
 use core_llm_testkit::{run_reference_sequence, SequenceTrace};
 use serde_json::{json, Map};
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
 #[path = "../../test-support/cuda_memory.rs"]
@@ -232,12 +235,7 @@ const PROFILED_TOKENS: u32 = 96;
 fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
     let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
     let context = provider.descriptor().capabilities.max_context_tokens;
-    // About 14 tokens each.
-    let log = |days: usize| -> String {
-        (1..=days.min(context / 80))
-            .map(|day| format!("Day {day}: the lamp burned {} hours.\n", day * 7 % 13))
-            .collect()
-    };
+    let log = |days: usize| log(days.min(context / 80));
     let (short, long) = (log(150), log(2500));
     let repeated = "Continue the log for the next twenty days in the same form.";
     // Another keeper and number per run and pass, so that no earlier reply read these rows.
@@ -377,12 +375,200 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
             }));
         }
     }
-    let document =
-        json!({"small_kernel_us": small_kernel().map_err(|e| e.to_string())?, "passes": passes});
+    let document = json!({
+        "small_kernel_us": small_kernel().map_err(|e| e.to_string())?,
+        "passes": passes,
+        "short_replies": short_replies(&provider, [log(150), log(1750)])?,
+        "next_turns": next_turns(&provider, [log(150), log(1750)])?,
+    });
     let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
     std::fs::write(output, text + "\n").map_err(|e| format!("write {}: {e}", output.display()))?;
     println!("small kernel: {}", document["small_kernel_us"]);
     Ok(())
+}
+
+/// A log of `days` lines, about 14 tokens each.
+fn log(days: usize) -> String {
+    (1..=days)
+        .map(|day| format!("Day {day}: the lamp burned {} hours.\n", day * 7 % 13))
+        .collect()
+}
+
+/// Tokens of a short reply that are timed, from the first on. A few more are asked for, so that the
+/// last steps may draft as far as the others.
+const SHORT_REPLY: usize = 64;
+
+/// Short replies as the apps ask for them, sampled, over each of the `logs`: three conversations of two
+/// replies, without drafts and with the ones `auto` chooses. What went before the first token is told
+/// apart from the decoding, and each recorded [`Event`] is kept.
+fn short_replies(
+    provider: &LlamaProvider,
+    logs: [String; 2],
+) -> Result<Vec<serde_json::Value>, String> {
+    // The first reply of a conversation copies some of its prompt and the second one does not.
+    let questions = [
+        "Which days were the brightest? Name ten of them as they stand in the log, then say what they have in common.",
+        "Tell a story of about two hundred words about the keeper on one of these days.",
+    ];
+    let ms = |time: Duration| time.as_secs_f64() * 1e3;
+    let mut replies = Vec::new();
+    for log in &logs {
+        for speculative in [Speculative::Off, Speculative::Auto] {
+            for seed in 0..3 {
+                let mut messages = Vec::new();
+                for (reply, question) in questions.iter().enumerate() {
+                    let text = match reply {
+                        0 => format!("{log}\n{question}"),
+                        _ => question.to_string(),
+                    };
+                    messages.push(Message::text(Role::User, text));
+                    let request = TextLlmRequest {
+                        sampling: Sampling {
+                            temperature: 1.0,
+                            top_p: 0.95,
+                            top_k: 20,
+                            ..Sampling::greedy()
+                        },
+                        seed: Some(seed),
+                        thinking: ThinkingMode::Disabled,
+                        speculative: Some(speculative),
+                        ..TextLlmRequest::new(messages.clone(), SHORT_REPLY as u32 + 8)
+                    };
+                    let started = Instant::now();
+                    step_profile::start_events();
+                    let mut tokens = Vec::new();
+                    let output = provider.generate(&request, &mut |event| {
+                        if matches!(event, StreamEvent::Token { .. }) {
+                            tokens.push(started.elapsed());
+                        }
+                    });
+                    let events = step_profile::finish_events();
+                    let output =
+                        output.map_err(|e| format!("{speculative:?}, short reply {reply}: {e}"))?;
+                    tokens.truncate(SHORT_REPLY);
+                    let first = tokens.first().copied().unwrap_or_default();
+                    let last = tokens.last().copied().unwrap_or(first);
+                    // Not a number for a reply of one token, and so null in the file.
+                    let per_second =
+                        tokens.len().saturating_sub(1) as f64 / (last - first).as_secs_f64();
+                    println!(
+                        "{speculative:?}, short reply {} of conversation {seed}: {} prompt tokens, first token after {:.0} ms, {} tokens in {:.0} ms, {per_second:.1} tok/s",
+                        reply + 1,
+                        output.usage.prompt_tokens,
+                        ms(first),
+                        tokens.len(),
+                        ms(last - first),
+                    );
+                    let part = |from: Duration, to: Duration| {
+                        let mut sums = BTreeMap::<_, (Duration, u64)>::new();
+                        for e in events.iter().filter(|e| (from..to).contains(&e.at)) {
+                            let sum = sums.entry((e.what, e.tokens)).or_default();
+                            *sum = (sum.0 + e.took, sum.1 + 1);
+                        }
+                        let mut sums: Vec<_> = sums.into_iter().collect();
+                        sums.sort_by_key(|(_, (took, _))| std::cmp::Reverse(*took));
+                        sums.iter()
+                            .map(|((what, tokens), (took, runs))| {
+                                println!("  {:8.2} ms {runs:5} runs  {what}, {tokens} tokens", ms(*took));
+                                json!({"what": what, "tokens": tokens, "ms": ms(*took), "runs": runs})
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    replies.push(json!({
+                        "speculative": format!("{speculative:?}"),
+                        "conversation": seed,
+                        "reply": reply + 1,
+                        "prompt_tokens": output.usage.prompt_tokens,
+                        "first_token_ms": ms(first),
+                        "tokens": tokens.len(),
+                        "ms": ms(last - first),
+                        "tokens_per_second": per_second,
+                        "before_the_first_token": part(Duration::ZERO, first),
+                        "decoding": part(first, last),
+                        "events": events
+                            .iter()
+                            .map(|Event { what, tokens, at, took }| {
+                                json!([ms(*at), ms(*took), what, tokens])
+                            })
+                            .collect::<Vec<_>>(),
+                        "decode": provider.last_decode_record().map(|r| format!("{r:?}")),
+                    }));
+                    messages.push(Message::text(Role::Assistant, output.text));
+                }
+            }
+        }
+    }
+    Ok(replies)
+}
+
+/// How long a conversation's next turns take to their first token, by how much they add to each of the
+/// `logs`: with the experts run by the indexed kernels, which take up to a token per expert, and one by
+/// one. Every turn should read only what it adds.
+fn next_turns(
+    provider: &LlamaProvider,
+    logs: [String; 2],
+) -> Result<Vec<serde_json::Value>, String> {
+    let ms = |time: Duration| time.as_secs_f64() * 1e3;
+    let mut turns = Vec::new();
+    for text in logs {
+        let mut messages = vec![Message::text(Role::User, text)];
+        // The first turn reads the log, and the next two compile what the others use.
+        for (turn, (days, grouped)) in [(0, false), (7, false), (7, true)]
+            .into_iter()
+            .chain(
+                [2, 7, 16]
+                    .into_iter()
+                    .flat_map(|days| [false, true, false, true].map(|grouped| (days, grouped))),
+            )
+            .enumerate()
+        {
+            if turn > 0 {
+                messages.push(Message::text(Role::User, log(days)));
+            }
+            let request = TextLlmRequest {
+                sampling: Sampling::greedy(),
+                thinking: ThinkingMode::Disabled,
+                speculative: Some(Speculative::Off),
+                ..TextLlmRequest::new(messages.clone(), 1)
+            };
+            let started = Instant::now();
+            step_profile::start_events();
+            let mut first = None;
+            let mut generate = || {
+                provider.generate(&request, &mut |event| {
+                    if matches!(event, StreamEvent::Token { .. }) {
+                        first.get_or_insert_with(|| started.elapsed());
+                    }
+                })
+            };
+            let output = match grouped {
+                true => with_grouped_dispatch(generate),
+                false => generate(),
+            };
+            let events = step_profile::finish_events();
+            let output = output.map_err(|e| format!("turn {turn}: {e}"))?;
+            let cached = output.decode.as_ref().map_or(0, |d| d.prefix_hit_tokens);
+            let prompt = u64::from(output.usage.prompt_tokens);
+            let first = ms(first.unwrap_or_default());
+            let encoded = events.iter().find(|e| e.what == "allocate the sequence");
+            let encoded = encoded.map(|e| ms(e.at));
+            let experts = if grouped { "one by one" } else { "indexed" };
+            println!(
+                "turn {turn}, experts {experts}: {prompt} prompt tokens, {} read, first token after {first:.0} ms, {encoded:.0?} of them before the model ran",
+                prompt - cached
+            );
+            turns.push(json!({
+                "turn": turn,
+                "experts": experts,
+                "prompt_tokens": prompt,
+                "read_tokens": prompt - cached,
+                "first_token_ms": first,
+                "before_the_model_ran_ms": encoded,
+            }));
+            messages.push(Message::text(Role::Assistant, output.text));
+        }
+    }
+    Ok(turns)
 }
 
 /// What one operation on a single value costs: the host's time to issue it, and the time until the

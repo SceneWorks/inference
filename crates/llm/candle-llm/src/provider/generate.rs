@@ -4,6 +4,24 @@
 
 use super::*;
 
+/// How many tokens `auto` decodes plain before it tries a Qwen4 model's MTP head, where steps run as
+/// CUDA graphs. At 26,000 tokens of context on an RTX PRO 6000 a plain step takes 12 ms, a sampled
+/// one with three drafts 31 ms for about two tokens, and the first steps of a new width 150 ms more:
+/// a try that fails costs about 200 ms, an eighth of these tokens' time. A greedy reply, which the
+/// head speeds up by a quarter, takes about 400 ms longer than with drafts from its start.
+const QWEN4_GRAPHS_PLAIN_START: u32 = 128;
+
+/// How many tokens an `auto` request that runs `proposer` decodes plain first
+/// ([`QWEN4_GRAPHS_PLAIN_START`]). `graphs` says whether its steps run as CUDA graphs. Only the MTP
+/// head waits: a block draft gains enough to win back its first steps much sooner.
+pub(super) fn plain_start(qwen4: bool, graphs: bool, proposer: ProposerKind) -> u32 {
+    if qwen4 && graphs && proposer == ProposerKind::Mtp {
+        QWEN4_GRAPHS_PLAIN_START
+    } else {
+        0
+    }
+}
+
 /// Run a piece of answer-channel text through the tool-call segmenter when active, returning the
 /// plain-content runs to stream (tool-call blocks lifted out + parsed into [`ToolCallSegmenter`]).
 /// With no segmenter the text passes straight through, so the non-tools path is byte-identical to
@@ -1343,6 +1361,11 @@ impl LlamaProvider {
             adaptive_plan: adaptive_plan.clone(),
             provisioned_max_depth: Some(provisioned_drafts),
             plain_reason: plain_reason.clone(),
+            plain_start: plain_start(
+                self.model.qwen4().is_some(),
+                crate::decode::graph::stream_capture_refusal(self.model.device()).is_none(),
+                route.proposer(),
+            ),
         };
 
         let config = GenerationConfig {

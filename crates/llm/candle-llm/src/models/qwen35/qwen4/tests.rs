@@ -820,6 +820,14 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
     ));
     cache.reset();
     assert!(rest(&model, &mut cache, 0) < TOLERANCE);
+    // Which steps can be taken back is known before them.
+    for (kept, step) in (1..4).flat_map(|kept| (1..=4).map(move |step| (kept, step))) {
+        let mut cache = stepping.new_static_cache(80, kept).unwrap();
+        run(&stepping, &mut cache, &tokens[..44], &[40, 4]);
+        let said = DecodeCache::can_take_back(&cache, step);
+        run(&stepping, &mut cache, &tokens[44..44 + step], &[step]);
+        assert_eq!(cache.rollback_to(44).is_ok(), said, "{step} of {kept}");
+    }
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_rolled_back_or_copied_cache_continues_exactly");

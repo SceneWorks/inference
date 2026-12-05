@@ -60,9 +60,11 @@ use core_llm::{
 };
 
 use crate::decode::cancel::{cancel_scope, CancelFlag};
+use crate::decode::graph::graph_tally;
 use crate::decode::record::{DecodePath, DecodeRecord, RequestSpan};
 use crate::decode::speculative::SpeculativeStats;
 use crate::decode::step::{LogitsScope, StepModel, StepRequest, StepTokens, TreeVerify};
+use crate::decode::step_profile::event;
 use crate::decode::stream::{
     ConstraintMask, FinishReason, GenerationConfig, GenerationOutput, StreamEvent,
 };
@@ -698,6 +700,9 @@ pub struct AdaptiveEngineConfig {
     pub provisioned_max_depth: Option<usize>,
     /// Explicit or fallback plain-decode reason when no proposer runs.
     pub plain_reason: Option<String>,
+    /// Tokens `auto` decodes plain before it tries its proposer
+    /// ([`AdaptiveSpeculativeController::starting_plain`]).
+    pub plain_start: u32,
 }
 
 /// [`generate_speculative_with`] for a request that asked for `speculative_mode` (sc-24446): under
@@ -1036,6 +1041,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             stats.prefill_forwards += 1;
             let previous_hidden = last_row(hidden.as_ref())?;
             if warm_proposer {
+                let _timed = event("drafter reads the prompt", prompt_ids.len());
                 proposer.warm(prompt_ids, hidden.as_ref())?;
             }
             (
@@ -1074,7 +1080,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     } else {
         tree_rows.min(core_llm::MAX_TREE_ROWS as usize)
     };
-    controller = controller.with_tree_rows(tree_rows as u32);
+    controller = controller
+        .with_tree_rows(tree_rows as u32)
+        .starting_plain(adaptive_cfg.plain_start);
     if tree_rows > 0 {
         stats.tree = Some(TreeVerifyReport {
             max_rows: tree_rows as u32,
@@ -1145,6 +1153,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         stats.phase_timings = Some(DecodePhaseTimings::default());
     }
     let first_clock = clock.as_ref().map(|c| c.now());
+    let timed = event("first token", 1);
     let first = match sampler.as_deref_mut() {
         Some(sampler) => {
             let mask = constraint.as_mut().map(|c| c.allowed());
@@ -1158,6 +1167,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             constraint.as_deref_mut(),
         )?,
     };
+    drop(timed);
     record_phase_step(
         &mut stats.phase_timings,
         0,
@@ -1219,6 +1229,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             !demoted && !probing && step_plan.proposer == kind && kind != ProposerKind::None;
         let step_started = clock.as_ref().map(|c| c.now());
         let step_syncs = host_sync_count();
+        let step_graphs = graph_tally();
         let mut catchup_ns = 0u64;
         let mut proposal_ns = 0u64;
         let verify_ns;
@@ -1339,6 +1350,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             };
             let prop_clock = clock.as_ref().map(|c| c.now());
             let draft_started = std::time::Instant::now();
+            let what = if use_lookup { "lookup" } else { "draft" };
+            let _timed = event(what, k);
             let tree = if active_tree_rows > 0 {
                 if use_lookup {
                     // Only build a branching lookup tree when tree workspace was provisioned and
@@ -1521,6 +1534,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 }
             };
             let ver_clock = clock.as_ref().map(|c| c.now());
+            let timed = event("step", 1 + num_drafts);
             let out = model.forward_step(
                 cache,
                 StepRequest {
@@ -1532,6 +1546,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     snapshot_points: Vec::new(),
                 },
             )?;
+            drop(timed);
             verify_ns = elapsed_ns(ver_clock);
             stats.forwards += 1;
             stats.verify_steps += 1;
@@ -1548,6 +1563,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             // 3. Decide, on host, from one transfer. A caller sampler only ever runs without drafts:
             //    its one row is the caller's draw.
             let sync_clock = clock.as_ref().map(|c| c.now());
+            let timed = event("wait for the step and choose", 1 + num_drafts);
             let (draft_ids, committed, accepted) = match sampler.as_deref_mut() {
                 Some(sampler) => {
                     let n = out.logits.dim(1)?;
@@ -1573,6 +1589,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     constraint.as_deref_mut(),
                 )?,
             };
+            drop(timed);
             sync_ns = elapsed_ns(sync_clock);
             if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), constraint_checkpoint) {
                 c.rewind(checkpoint);
@@ -1663,6 +1680,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     || (paused && kind == ProposerKind::DraftModel))
             {
                 let commit_clock = clock.as_ref().map(|c| c.now());
+                let _timed = event("drafter reads the step", 1 + accepted);
                 proposer.commit(
                     cur,
                     &draft_ids[..accepted],
@@ -1703,6 +1721,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             0
         };
         controller.note_step_tree_rows(verified_tree_rows);
+        if graph_tally().since(&step_graphs).one_time_work() {
+            controller.note_step_untimed();
+        }
         controller.observe_step(AdaptiveStepInput {
             accepted,
             drafts: num_drafts,
@@ -1813,6 +1834,7 @@ fn catch_up<P: Proposer + ?Sized>(
     probed: &mut Vec<(i32, Option<Tensor>)>,
     position: i32,
 ) -> Result<()> {
+    let _timed = event("drafter catches up", probed.len());
     let tokens: Vec<i32> = probed.iter().map(|(token, _)| *token).collect();
     let rows: Option<Vec<&Tensor>> = probed.iter().map(|(_, row)| row.as_ref()).collect();
     let rows = match rows {
