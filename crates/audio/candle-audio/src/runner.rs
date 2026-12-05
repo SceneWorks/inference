@@ -177,6 +177,16 @@ thread_local! {
         const { Cell::new(None) };
     static ACTIVE_CHAINED_AUDIO_GUIDANCE_CONSUMED: Cell<bool> =
         const { Cell::new(false) };
+    static ACTIVE_AUDIO_PASS_GUIDANCE_OPERATOR_CONSUMED: Cell<bool> =
+        const { Cell::new(false) };
+}
+
+fn reset_active_audio_pass_guidance_operator_consumed() {
+    ACTIVE_AUDIO_PASS_GUIDANCE_OPERATOR_CONSUMED.with(|cell| cell.set(false));
+}
+
+fn take_active_audio_pass_guidance_operator_consumed() -> bool {
+    ACTIVE_AUDIO_PASS_GUIDANCE_OPERATOR_CONSUMED.with(|cell| cell.replace(false))
 }
 
 /// Return the [`GuidanceOperator`] bound for the currently executing audio chained pass, if any
@@ -257,16 +267,16 @@ pub fn combine_active_audio_guidance(
     uncond: Option<&Tensor>,
     params: GuidanceCombineParams<'_, Tensor>,
 ) -> Result<Tensor> {
-    combine_audio_pass_guidance(
-        active_audio_pass_guidance_operator(),
-        default_operator,
-        cond,
-        uncond,
-        params,
-    )
+    let active = active_audio_pass_guidance_operator();
+    if active.is_some() {
+        ACTIVE_AUDIO_PASS_GUIDANCE_OPERATOR_CONSUMED.with(|cell| cell.set(true));
+    }
+    combine_audio_pass_guidance(active, default_operator, cond, uncond, params)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+type NativeScheduleBuilder = std::sync::Arc<dyn Fn(usize) -> Result<Vec<f32>> + Send + Sync>;
+
+#[derive(Clone)]
 enum FlowMatchScheduleLaw {
     DescendingShifted {
         sigma_min: f64,
@@ -275,6 +285,50 @@ enum FlowMatchScheduleLaw {
     },
     AscendingUnit,
     Explicit,
+    NativeBuilder(NativeScheduleBuilder),
+}
+
+impl std::fmt::Debug for FlowMatchScheduleLaw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DescendingShifted {
+                sigma_min,
+                shift,
+                extra_one_step,
+            } => f
+                .debug_struct("DescendingShifted")
+                .field("sigma_min", sigma_min)
+                .field("shift", shift)
+                .field("extra_one_step", extra_one_step)
+                .finish(),
+            Self::AscendingUnit => f.write_str("AscendingUnit"),
+            Self::Explicit => f.write_str("Explicit"),
+            Self::NativeBuilder(_) => f.write_str("NativeBuilder(<fn>)"),
+        }
+    }
+}
+
+impl PartialEq for FlowMatchScheduleLaw {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::DescendingShifted {
+                    sigma_min: a1,
+                    shift: a2,
+                    extra_one_step: a3,
+                },
+                Self::DescendingShifted {
+                    sigma_min: b1,
+                    shift: b2,
+                    extra_one_step: b3,
+                },
+            ) => a1 == b1 && a2 == b2 && a3 == b3,
+            (Self::AscendingUnit, Self::AscendingUnit) => true,
+            (Self::Explicit, Self::Explicit) => true,
+            (Self::NativeBuilder(a), Self::NativeBuilder(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// Exact `f64` flow-matching / ODE schedule shared across MOSS-SFX, ACE-Step, and MMAudio.
@@ -384,43 +438,84 @@ impl FlowMatchSchedule {
         })
     }
 
+    /// Construct a [`FlowMatchSchedule`] from resolved sigmas together with a native schedule
+    /// builder callback so changed-length chained passes and partial-denoise expansions rebuild
+    /// through the provider's native schedule law (preserving shift and reference strength,
+    /// `SW-7051`).
+    pub fn from_resolved_sigmas_with_builder<F>(
+        sigmas: &[f32],
+        direction: AudioScheduleDirection,
+        num_train_timesteps: u32,
+        builder: F,
+    ) -> Result<Self>
+    where
+        F: Fn(usize) -> Result<Vec<f32>> + Send + Sync + 'static,
+    {
+        let mut schedule = Self::from_resolved_sigmas(sigmas, direction, num_train_timesteps)?;
+        schedule.law = FlowMatchScheduleLaw::NativeBuilder(std::sync::Arc::new(builder));
+        Ok(schedule)
+    }
+
     /// Rebuild a canonical descending noise-level sigma table (`1.0 -> 0.0`) for `steps` using
-    /// this schedule's mathematical law (`SW-7047`).
-    pub fn canonical_sigmas_f32_for_steps(&self, steps: usize) -> Vec<f32> {
+    /// this schedule's mathematical law, propagating any native builder error (`SW-7051`).
+    pub fn try_canonical_sigmas_f32_for_steps(&self, steps: usize) -> Result<Vec<f32>> {
         let steps = steps.max(1);
-        match self.law {
+        match &self.law {
             FlowMatchScheduleLaw::DescendingShifted {
                 sigma_min,
                 shift,
                 extra_one_step,
-            } => Self::descending(
+            } => Ok(Self::descending(
                 steps,
-                sigma_min,
-                shift,
-                extra_one_step,
+                *sigma_min,
+                *shift,
+                *extra_one_step,
                 self.num_train_timesteps_u32,
             )
-            .sigmas_f32(),
-            FlowMatchScheduleLaw::AscendingUnit => (0..=steps)
+            .sigmas_f32()),
+            FlowMatchScheduleLaw::AscendingUnit => Ok((0..=steps)
                 .map(|i| (1.0 - (i as f64 / steps as f64)) as f32)
-                .collect(),
+                .collect()),
+            FlowMatchScheduleLaw::NativeBuilder(builder) => {
+                let rebuilt = builder(steps)?;
+                if rebuilt.len() != steps + 1 || rebuilt.iter().any(|s| !s.is_finite() || *s < 0.0)
+                {
+                    return Err(AudioError::Msg(format!(
+                        "native audio schedule builder returned {} invalid sigmas for {steps} steps",
+                        rebuilt.len()
+                    )));
+                }
+                Ok(rebuilt)
+            }
             FlowMatchScheduleLaw::Explicit => {
                 if steps == self.num_steps() {
-                    match self.direction {
+                    Ok(match self.direction {
                         AudioScheduleDirection::Descending => self.sigmas_f32(),
                         AudioScheduleDirection::Ascending => self
                             .sigmas
                             .iter()
                             .map(|&t| (1.0 - t).clamp(0.0, 1.0) as f32)
                             .collect(),
-                    }
+                    })
                 } else {
-                    (0..=steps)
+                    Ok((0..=steps)
                         .map(|i| (1.0 - (i as f64 / steps as f64)) as f32)
-                        .collect()
+                        .collect())
                 }
             }
         }
+    }
+
+    /// Rebuild a canonical descending noise-level sigma table (`1.0 -> 0.0`) for `steps` using
+    /// this schedule's mathematical law (`SW-7047`).
+    pub fn canonical_sigmas_f32_for_steps(&self, steps: usize) -> Vec<f32> {
+        let steps = steps.max(1);
+        self.try_canonical_sigmas_f32_for_steps(steps)
+            .unwrap_or_else(|_| {
+                (0..=steps)
+                    .map(|i| (1.0 - (i as f64 / steps as f64)) as f32)
+                    .collect()
+            })
     }
 
     pub fn num_train_timesteps(&self) -> u32 {
@@ -725,7 +820,9 @@ fn resolve_active_chained_audio_plan(
             &snapshot.default_scheduler,
         ),
         |_pass_idx, _sched, schedule_steps| {
-            Ok(schedule.canonical_sigmas_f32_for_steps(schedule_steps))
+            schedule
+                .try_canonical_sigmas_f32_for_steps(schedule_steps)
+                .map_err(gen_core::Error::from)
         },
     )
     .map_err(AudioError::from)?;
@@ -883,13 +980,26 @@ where
                     (Some(_), None) => true,
                     (None, _) => false,
                 };
+                let pass_requests_non_plain_operator = pass
+                    .guidance_operator
+                    .is_some_and(|op| op != GuidanceOperator::PlainCfg);
                 reset_active_chained_audio_guidance_consumed();
+                reset_active_audio_pass_guidance_operator_consumed();
                 let velocity = predict_velocity(step_idx, latents, timestep, cancel)?;
                 if pass_overrides_guidance && !take_active_chained_audio_guidance_consumed() {
                     return Err(AudioError::from(gen_core::Error::Unsupported(format!(
                         "{provider_id}: chained_denoise_passes pass {} overrides guidance={} (request guidance={request_guidance:?}), but the predictor closure did not consume per-pass guidance via resolve_active_chained_audio_guidance",
                         pass.pass_index,
                         pass.guidance.unwrap_or_default()
+                    ))));
+                }
+                if pass_requests_non_plain_operator
+                    && !take_active_audio_pass_guidance_operator_consumed()
+                {
+                    return Err(AudioError::from(gen_core::Error::Unsupported(format!(
+                        "{provider_id}: chained_denoise_passes pass {} requests guidance_operator={:?}, but the predictor closure did not dispatch it via combine_active_audio_guidance",
+                        pass.pass_index,
+                        pass.guidance_operator
                     ))));
                 }
                 Ok(velocity)
@@ -3074,5 +3184,344 @@ mod tests {
                 "unexpected error for {direction:?}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn native_schedule_builder_preserves_shift_and_strength_across_changed_pass_lengths() {
+        use candle_core::Device;
+        use gen_core::{
+            ChainedDenoiseHistoryPolicy, ChainedDenoisePassEntry, ChainedDenoisePassesSpec,
+        };
+
+        let strength = 0.6_f32;
+        let shift = 3.0_f32;
+        let native_fn = move |steps: usize| -> Result<Vec<f32>> {
+            let steps = steps.max(1);
+            let mut vals: Vec<f32> = (0..=steps)
+                .map(|i| {
+                    let t = 1.0 - (i as f32 / steps as f32);
+                    let shifted = (shift * t) / (1.0 + (shift - 1.0) * t);
+                    shifted * strength
+                })
+                .collect();
+            vals[0] = strength;
+            vals[steps] = 0.0;
+            Ok(vals)
+        };
+        let base_sigmas = native_fn(8).unwrap();
+        let schedule = FlowMatchSchedule::from_resolved_sigmas_with_builder(
+            &base_sigmas,
+            AudioScheduleDirection::Descending,
+            1,
+            native_fn,
+        )
+        .unwrap();
+
+        let rebuilt_4 = schedule.try_canonical_sigmas_f32_for_steps(4).unwrap();
+        let expected_4 = native_fn(4).unwrap();
+        assert_eq!(rebuilt_4, expected_4);
+        assert!((rebuilt_4[0] - strength).abs() < 1e-6);
+        assert!(
+            (rebuilt_4[2] - 0.5).abs() > 0.01,
+            "must preserve shift & strength, not unshifted ramp"
+        );
+
+        let route = fixture_route();
+        let desc = route.compute_descriptor();
+        let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from(
+            "/nonexistent-sa3-shifted",
+        )));
+        let req = GenerationRequest {
+            prompt: "shifted sa3 chain".into(),
+            seed: Some(77),
+            steps: Some(8),
+            guidance: Some(4.0),
+            features: gen_core::FeatureParams {
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry {
+                        steps: Some(4),
+                        denoise: Some(1.0),
+                        transition: Some(ChainedDenoiseTransitionMode::Start),
+                        history: Some(ChainedDenoiseHistoryPolicy::Reset),
+                        ..Default::default()
+                    },
+                    ChainedDenoisePassEntry {
+                        steps: Some(3),
+                        denoise: Some(0.5),
+                        transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                        history: Some(ChainedDenoiseHistoryPolicy::Reset),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = RenderPlan::audio(
+            &desc,
+            &req,
+            AudioPassSpec {
+                sampler: "euler",
+                scheduler: "sa3-shifted",
+                direction: AudioScheduleDirection::Descending,
+                sigmas: base_sigmas.clone(),
+                executed_steps: 8,
+                guidance: 4.0,
+                stream: AudioStream {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    latent_frames: 4,
+                    latent_channels: 4,
+                    output_duration_secs: 1.0,
+                    denoised_duration_secs: 1.0,
+                },
+                pricing: AudioPassPricing::flow_euler(
+                    8,
+                    2,
+                    &AudioStream {
+                        sample_rate: 44_100,
+                        channels: 2,
+                        latent_frames: 4,
+                        latent_channels: 4,
+                        output_duration_secs: 1.0,
+                        denoised_duration_secs: 1.0,
+                    },
+                )
+                .unwrap(),
+            },
+        )
+        .unwrap()
+        .bind_load(&spec);
+
+        let mut observed_timesteps = Vec::<f64>::new();
+        let report = run_audio_render_plan(
+            &route,
+            &spec,
+            &desc,
+            &req,
+            &plan,
+            None,
+            None,
+            &mut |_| {},
+            |_| Ok(()),
+            |_, _| {
+                Tensor::ones((1, 2, 4), candle_core::DType::F32, &Device::Cpu).map_err(Into::into)
+            },
+            |seed, _, initial, progress| {
+                let (out, _state) = run_tensor_flow_euler(
+                    "sa3_shifted_test",
+                    "euler",
+                    &schedule,
+                    EulerUpdateOp::MulDt,
+                    1,
+                    initial,
+                    seed,
+                    &req.cancel,
+                    progress,
+                    |_step, latents, t, _cancel| {
+                        observed_timesteps.push(t);
+                        Ok(Tensor::zeros_like(latents)?)
+                    },
+                )?;
+                Ok(out)
+            },
+            |_, _, final_latent, _| {
+                Ok(AudioTrack {
+                    samples: final_latent.flatten_all()?.to_vec1::<f32>()?,
+                    sample_rate: 44_100,
+                    channels: 2,
+                    stems: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+
+        // Pass 0 (4 steps, denoise=1.0) must visit native_fn(4)[0..4], NOT unshifted [1.0, 0.75, 0.5, 0.25].
+        let expected_p0: Vec<f64> = expected_4[..4].iter().map(|&s| f64::from(s)).collect();
+        // Pass 1 (3 steps, denoise=0.5 -> full_steps=6, tail [3..6]) must visit native_fn(6)[3..6].
+        let expected_p1_full = native_fn(6).unwrap();
+        let expected_p1: Vec<f64> = expected_p1_full[3..6]
+            .iter()
+            .map(|&s| f64::from(s))
+            .collect();
+        assert_eq!(observed_timesteps.len(), 7);
+        for (got, exp) in observed_timesteps[..4].iter().zip(&expected_p0) {
+            assert!(
+                (got - exp).abs() < 1e-5,
+                "pass 0 mismatch: got {got}, expected {exp}"
+            );
+        }
+        for (got, exp) in observed_timesteps[4..].iter().zip(&expected_p1) {
+            assert!(
+                (got - exp).abs() < 1e-5,
+                "pass 1 mismatch: got {got}, expected {exp}"
+            );
+        }
+        assert_eq!(
+            report.chained_denoise.unwrap().total_executed_outer_steps,
+            7
+        );
+    }
+
+    #[test]
+    fn shipping_audio_runner_dispatches_cfg_zero_star_and_fails_closed_when_ignored() {
+        use candle_core::Device;
+        use gen_core::guidance::{GuidanceCombineParams, GuidanceOperator};
+        use gen_core::{
+            ChainedDenoiseHistoryPolicy, ChainedDenoisePassEntry, ChainedDenoisePassesSpec,
+        };
+
+        let route = fixture_route();
+        let desc = route.compute_descriptor();
+        let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from(
+            "/nonexistent-audio-guidance-op",
+        )));
+        let schedule = FlowMatchSchedule::ascending_unit(4);
+
+        let run_with_op = |op: GuidanceOperator, honor_op: bool| -> gen_core::Result<Vec<f32>> {
+            let req = GenerationRequest {
+                prompt: "audio guidance op test".into(),
+                seed: Some(91),
+                steps: Some(4),
+                guidance: Some(4.5),
+                features: gen_core::FeatureParams {
+                    chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                        ChainedDenoisePassEntry {
+                            steps: Some(2),
+                            denoise: Some(1.0),
+                            guidance: Some(4.5),
+                            guidance_operator: Some(op),
+                            transition: Some(ChainedDenoiseTransitionMode::Start),
+                            history: Some(ChainedDenoiseHistoryPolicy::Reset),
+                            ..Default::default()
+                        },
+                    ])),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let plan = RenderPlan::audio(
+                &desc,
+                &req,
+                AudioPassSpec {
+                    sampler: "mmaudio-euler",
+                    scheduler: "uniform-ode",
+                    direction: AudioScheduleDirection::Ascending,
+                    sigmas: schedule.sigmas_f32(),
+                    executed_steps: 4,
+                    guidance: 4.5,
+                    stream: AudioStream {
+                        sample_rate: 16_000,
+                        channels: 1,
+                        latent_frames: 2,
+                        latent_channels: 4,
+                        output_duration_secs: 1.0,
+                        denoised_duration_secs: 1.0,
+                    },
+                    pricing: AudioPassPricing::flow_euler(
+                        4,
+                        2,
+                        &AudioStream {
+                            sample_rate: 16_000,
+                            channels: 1,
+                            latent_frames: 2,
+                            latent_channels: 4,
+                            output_duration_secs: 1.0,
+                            denoised_duration_secs: 1.0,
+                        },
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap()
+            .bind_load(&spec);
+
+            let report = run_audio_render_plan(
+                &route,
+                &spec,
+                &desc,
+                &req,
+                &plan,
+                None,
+                None,
+                &mut |_| {},
+                |_| Ok(()),
+                |_, _| {
+                    Tensor::from_vec(vec![0.5_f32; 8], (1, 2, 4), &Device::Cpu).map_err(Into::into)
+                },
+                |seed, _, initial, progress| {
+                    let (out, _state) = run_tensor_flow_euler(
+                        "audio_guidance_op_test",
+                        "mmaudio-euler",
+                        &schedule,
+                        EulerUpdateOp::MulDt,
+                        2,
+                        initial,
+                        seed,
+                        &req.cancel,
+                        progress,
+                        |_step, latents, _t, _cancel| {
+                            let scale = resolve_active_chained_audio_guidance(4.5);
+                            let cond = Tensor::from_vec(
+                                vec![2.0_f32, 1.0, 0.5, 3.0, 1.5, -0.5, 2.5, 0.25],
+                                latents.shape(),
+                                latents.device(),
+                            )?;
+                            let uncond = Tensor::from_vec(
+                                vec![0.5_f32, 0.25, -1.0, 0.5, 0.25, 1.0, 0.5, -0.5],
+                                latents.shape(),
+                                latents.device(),
+                            )?;
+                            if honor_op {
+                                combine_active_audio_guidance(
+                                    GuidanceOperator::PlainCfg,
+                                    &cond,
+                                    Some(&uncond),
+                                    GuidanceCombineParams::new(scale, cond.dims()),
+                                )
+                            } else {
+                                Ok(((&cond * f64::from(scale))?
+                                    + (&uncond * (1.0 - f64::from(scale)))?)?)
+                            }
+                        },
+                    )?;
+                    Ok(out)
+                },
+                |_, _, final_latent, _| {
+                    Ok(AudioTrack {
+                        samples: final_latent.flatten_all()?.to_vec1::<f32>()?,
+                        sample_rate: 16_000,
+                        channels: 1,
+                        stems: Vec::new(),
+                    })
+                },
+            )?;
+            let Some(gen_core::GenerationOutput::Audio(track)) = report.output else {
+                panic!("expected audio output");
+            };
+            Ok(track.samples)
+        };
+
+        let plain = run_with_op(GuidanceOperator::PlainCfg, true).unwrap();
+        let zero_star = run_with_op(GuidanceOperator::CfgZeroStar, true).unwrap();
+        let max_diff = plain
+            .iter()
+            .zip(&zero_star)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "CFG-Zero* must measurably differ from plain CFG at the same scale (max_diff={max_diff})"
+        );
+
+        let ignored_err = run_with_op(GuidanceOperator::CfgZeroStar, false)
+            .expect_err("predictor ignoring non-plain audio guidance_operator must fail closed");
+        assert!(
+            matches!(ignored_err, gen_core::Error::Unsupported(_))
+                && ignored_err
+                    .to_string()
+                    .contains("combine_active_audio_guidance"),
+            "unexpected error: {ignored_err:?}"
+        );
     }
 }

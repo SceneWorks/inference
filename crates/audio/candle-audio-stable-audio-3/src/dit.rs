@@ -611,6 +611,20 @@ impl StableAudio3Dit {
         )?;
         let conditional = predictions.narrow(0, 0, batch)?;
         let unconditional = predictions.narrow(0, batch, batch)?;
+        if candle_audio::runner::active_audio_pass_guidance_operator()
+            .is_some_and(|op| op != candle_audio::gen_core::guidance::GuidanceOperator::PlainCfg)
+        {
+            return candle_audio::runner::combine_active_audio_guidance(
+                candle_audio::gen_core::guidance::GuidanceOperator::PlainCfg,
+                &conditional,
+                Some(&unconditional),
+                candle_audio::gen_core::guidance::GuidanceCombineParams::new(
+                    guidance.cfg_scale as f32,
+                    conditional.dims(),
+                ),
+            )
+            .map_err(|err| candle_audio::candle_core::Error::Msg(err.to_string()));
+        }
         guided_prediction(
             self.objective,
             latents,

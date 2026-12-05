@@ -1,10 +1,9 @@
 //! Bounded real-output `SW-7049` (`ENG-16`) chained-denoise proof for Candle Audio diffusion
-//! (`mmaudio_small_16k`).
+//! (`stable_audio_3_small_sfx`).
 //!
 //! Frozen comparison contract (`DEC-7`, `DEC-14`, `DEC-15`, `FEAT-2`, `PIPE-2..4`):
-//! - Model / snapshots: `mmaudio_small_16k` from `MMAUDIO_MMAUDIO_SNAPSHOT` +
-//!   `MMAUDIO_CLIP_SNAPSHOT` (or `DFN_CLIP_SNAPSHOT`)
-//! - Fixed parameters: `seed = 42`, `2.0s` audio, deterministic 8-fps synthetic `VideoSync` clip
+//! - Model / snapshot: `stable_audio_3_small_sfx` from `SA3_SMALL_SFX_SNAPSHOT`
+//! - Fixed parameters: `seed = 42`, `2.0s` stereo 44.1 kHz audio, `sampler = "euler"`
 //! - Single-pass baseline (`steps = 8`, `chained_denoise_passes = None`)
 //! - 2-pass chained denoise (`[Pass 0: 6 steps @ denoise 1.0 Start/Reset, Pass 1: 4 steps @ denoise 0.5 Renoise/Reset]`)
 //! - Identical 2-pass deterministic replay run
@@ -17,21 +16,22 @@ mod common;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use candle_audio_mmaudio as mm;
-use mm::candle_audio;
-use mm::candle_audio::harness::{count_clipped, pcm_sha256, peak_rss_bytes};
-use mm::candle_audio::serde_json;
-use mm::gen_core::{
+use candle_audio_stable_audio_3 as sa3;
+use sa3::candle_audio;
+use sa3::candle_audio::harness::{count_clipped, pcm_sha256, peak_rss_bytes};
+use sa3::candle_audio::serde_json;
+use sa3::gen_core::{
     AudioParams, AudioTrack, ChainedDenoiseHistoryPolicy, ChainedDenoisePassEntry,
-    ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode, Conditioning, FeatureParams,
-    GenerationOutput, GenerationRequest, Image, LoadSpec, WeightsSource,
+    ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode, FeatureParams, GenerationOutput,
+    GenerationRequest, LoadSpec,
 };
+use sa3::Variant;
 
-const FROZEN_PROMPT: &str = "rain falling steadily on a tin roof";
+const FROZEN_PROMPT: &str =
+    "Futuristic laser blast, sharp energy pulse, stereo movement, arcade style";
 const FROZEN_SEED: u64 = 42;
 const FROZEN_DURATION_SECS: f32 = 2.0;
-const FROZEN_FPS: u32 = 8;
-const FROZEN_FRAME_COUNT: usize = 16;
+const FROZEN_SAMPLE_RATE: u32 = 44_100;
 const BASELINE_STEPS: u32 = 8;
 const PASS0_STEPS: u32 = 6;
 const PASS1_STEPS: u32 = 4;
@@ -113,61 +113,6 @@ fn diff_waveforms(lhs: &AudioTrack, rhs: &AudioTrack) -> WaveformDiff {
     }
 }
 
-fn synthetic_clip(n: usize, w: u32, h: u32) -> Vec<Image> {
-    (0..n)
-        .map(|f| {
-            let mut px = vec![0u8; (w * h * 3) as usize];
-            let bar = ((f as u32) * 11) % w;
-            for y in 0..h {
-                for x in 0..w {
-                    let i = ((y * w + x) * 3) as usize;
-                    let on = x.abs_diff(bar) < 6;
-                    px[i] = if on { 220 } else { 28 };
-                    px[i + 1] = if on { 185 } else { 36 };
-                    px[i + 2] = ((x + y + f as u32 * 13) % 210) as u8;
-                }
-            }
-            Image {
-                width: w,
-                height: h,
-                pixels: px,
-            }
-        })
-        .collect()
-}
-
-fn resolve_spec_16k() -> (LoadSpec, String, String) {
-    let mmaudio_dir = std::env::var(common::MMAUDIO_SNAPSHOT_ENV)
-        .expect("set MMAUDIO_MMAUDIO_SNAPSHOT to the hkchengrex/MMAudio snapshot dir");
-    let clip_dir = std::env::var(common::CLIP_SNAPSHOT_ENV)
-        .or_else(|_| std::env::var("DFN_CLIP_SNAPSHOT"))
-        .expect("set MMAUDIO_CLIP_SNAPSHOT or DFN_CLIP_SNAPSHOT to the DFN5B-CLIP snapshot dir");
-    let mmaudio_path = PathBuf::from(&mmaudio_dir);
-    let clip_path = PathBuf::from(&clip_dir);
-    let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("mmaudio-unused-base")))
-        .with_component(
-            "clip",
-            WeightsSource::File(clip_path.join(mm::clip::CLIP_WEIGHTS_PATH)),
-        )
-        .with_component(
-            "synchformer",
-            WeightsSource::File(mmaudio_path.join(mm::model::WEIGHTS_PATH)),
-        )
-        .with_component(
-            "dit",
-            WeightsSource::File(mmaudio_path.join(mm::mmdit::WEIGHTS_PATH)),
-        )
-        .with_component(
-            "vae",
-            WeightsSource::File(mmaudio_path.join(mm::output::VAE_WEIGHTS_PATH)),
-        )
-        .with_component(
-            "vocoder",
-            WeightsSource::File(mmaudio_path.join(mm::output::BIGVGAN_WEIGHTS_PATH)),
-        );
-    (spec, mmaudio_dir, clip_dir)
-}
-
 fn extract_audio_track(output: Option<GenerationOutput>) -> AudioTrack {
     match output {
         Some(GenerationOutput::Audio(track)) => track,
@@ -181,6 +126,7 @@ fn two_pass_spec() -> ChainedDenoisePassesSpec {
             pass_role: Some("coarse".into()),
             steps: Some(PASS0_STEPS),
             denoise: Some(1.0),
+            sampler: Some("euler".into()),
             transition: Some(ChainedDenoiseTransitionMode::Start),
             history: Some(ChainedDenoiseHistoryPolicy::Reset),
             ..Default::default()
@@ -189,6 +135,7 @@ fn two_pass_spec() -> ChainedDenoisePassesSpec {
             pass_role: Some("refine".into()),
             steps: Some(PASS1_STEPS),
             denoise: Some(PASS1_DENOISE),
+            sampler: Some("euler".into()),
             transition: Some(ChainedDenoiseTransitionMode::Renoise),
             history: Some(ChainedDenoiseHistoryPolicy::Reset),
             ..Default::default()
@@ -208,22 +155,31 @@ fn receipt_path(filename: &str) -> PathBuf {
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow (SW-7049)"]
-fn sw7049_cuda_mmaudio_small_16k_chained_denoise_proof() {
-    let (spec, mmaudio_snapshot, clip_snapshot) = resolve_spec_16k();
-    let generator = mm::provider_registry()
-        .expect("mmaudio provider registry")
-        .load(mm::GENERATOR_ID, &spec)
-        .expect("load mmaudio_small_16k");
+fn sw7049_cuda_sa3_small_sfx_chained_denoise_proof() {
+    let snapshot_dir = common::snapshot_dir("SA3_SMALL_SFX_SNAPSHOT");
+    let snapshot = snapshot_dir.display().to_string();
+    let load_t0 = Instant::now();
+    let generator = sa3::provider_registry()
+        .expect("stable-audio-3 provider registry")
+        .load(
+            Variant::SmallSfx.model_id(),
+            &LoadSpec::new(common::snapshot_source("SA3_SMALL_SFX_SNAPSHOT")),
+        )
+        .expect("load stable_audio_3_small_sfx");
+    eprintln!(
+        "SW7049_PHASE loaded {} in {:.1}ms",
+        Variant::SmallSfx.model_id(),
+        load_t0.elapsed().as_secs_f64() * 1000.0
+    );
 
-    let frames = synthetic_clip(FROZEN_FRAME_COUNT, 64, 64);
     let baseline_req = GenerationRequest {
         prompt: FROZEN_PROMPT.into(),
-        fps: Some(FROZEN_FPS),
         seed: Some(FROZEN_SEED),
         steps: Some(BASELINE_STEPS),
-        conditioning: vec![Conditioning::VideoSync { frames }],
+        sampler: Some("euler".into()),
         audio: Some(AudioParams {
             target_duration: Some(FROZEN_DURATION_SECS),
+            sample_rate: Some(FROZEN_SAMPLE_RATE),
             ..Default::default()
         }),
         ..Default::default()
@@ -242,6 +198,7 @@ fn sw7049_cuda_mmaudio_small_16k_chained_denoise_proof() {
         .generate_with_execution_report(&baseline_req, &mut |_| {})
         .expect("baseline single-pass audio render");
     let baseline_wall_ms = baseline_t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("SW7049_PHASE baseline completed in {baseline_wall_ms:.1}ms");
     assert!(
         baseline_done.generation.chained_denoise.is_none(),
         "single-pass baseline must not emit chained_denoise report"
@@ -254,6 +211,7 @@ fn sw7049_cuda_mmaudio_small_16k_chained_denoise_proof() {
         .generate_with_execution_report(&chained_req, &mut |_| {})
         .expect("2-pass chained audio render");
     let chained_wall_ms = chained_t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("SW7049_PHASE chained completed in {chained_wall_ms:.1}ms");
     let chained_report = chained_done
         .generation
         .chained_denoise
@@ -267,6 +225,7 @@ fn sw7049_cuda_mmaudio_small_16k_chained_denoise_proof() {
         .generate_with_execution_report(&chained_req, &mut |_| {})
         .expect("2-pass chained audio deterministic replay render");
     let replay_wall_ms = replay_t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("SW7049_PHASE replay completed in {replay_wall_ms:.1}ms");
     let replay_report = replay_done
         .generation
         .chained_denoise
@@ -349,23 +308,20 @@ fn sw7049_cuda_mmaudio_small_16k_chained_denoise_proof() {
 
     let receipt = serde_json::json!({
         "story": "SW-7049",
-        "model": mm::GENERATOR_ID,
+        "model": Variant::SmallSfx.model_id(),
         "backend": "candle-audio",
         "device": device_label,
-        "snapshots": {
-            "mmaudio": mmaudio_snapshot,
-            "clip": clip_snapshot
-        },
+        "snapshot": snapshot,
         "frozen_contract": {
             "prompt": FROZEN_PROMPT,
             "duration_secs": FROZEN_DURATION_SECS,
-            "fps": FROZEN_FPS,
-            "frame_count": FROZEN_FRAME_COUNT,
+            "sample_rate": FROZEN_SAMPLE_RATE,
+            "sampler": "euler",
             "seed": FROZEN_SEED,
             "baseline_steps": BASELINE_STEPS,
             "chained_passes": [
-                {"pass_role": "coarse", "steps": PASS0_STEPS, "denoise": 1.0, "transition": "start", "history": "reset"},
-                {"pass_role": "refine", "steps": PASS1_STEPS, "denoise": PASS1_DENOISE, "transition": "renoise", "history": "reset"}
+                {"pass_role": "coarse", "steps": PASS0_STEPS, "denoise": 1.0, "sampler": "euler", "transition": "start", "history": "reset"},
+                {"pass_role": "refine", "steps": PASS1_STEPS, "denoise": PASS1_DENOISE, "sampler": "euler", "transition": "renoise", "history": "reset"}
             ],
             "replay_max_abs_tolerance": REPLAY_MAX_ABS_TOLERANCE,
             "replay_mean_l1_tolerance": REPLAY_MEAN_L1_TOLERANCE
@@ -417,15 +373,13 @@ fn sw7049_cuda_mmaudio_small_16k_chained_denoise_proof() {
         "chained_denoise_report": chained_report
     });
 
-    let out_path = receipt_path("sw7049-cuda-mmaudio-small-16k-proof.json");
+    let out_path = receipt_path("sw7049-cuda-sa3-small-sfx-proof.json");
     std::fs::write(
         &out_path,
-        serde_json::to_string_pretty(&receipt).expect("serialize MMAudio proof receipt"),
+        serde_json::to_string_pretty(&receipt).expect("serialize SA3 small-sfx proof receipt"),
     )
-    .expect("write MMAudio proof receipt");
+    .expect("write SA3 small-sfx proof receipt");
     eprintln!("SW7049_PROOF_RECEIPT {}", out_path.display());
 
-    eprintln!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED sw7049_cuda_mmaudio_small_16k_chained_denoise_proof"
-    );
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED sw7049_cuda_sa3_small_sfx_chained_denoise_proof");
 }

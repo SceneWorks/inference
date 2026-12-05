@@ -368,6 +368,10 @@ impl MossSfxPipeline {
             on_progress,
             |_k, cur, t, cancel| {
                 let probe = || cancel.is_cancelled();
+                let active_op = candle_audio::runner::active_audio_pass_guidance_operator();
+                let non_plain_op = active_op.filter(|&op| {
+                    op != candle_audio::gen_core::guidance::GuidanceOperator::PlainCfg
+                });
                 let step_cfg =
                     candle_audio::runner::resolve_active_chained_audio_guidance(params.cfg_scale);
                 let v_pos = self
@@ -387,8 +391,27 @@ impl MossSfxPipeline {
                         .dit
                         .forward(cur, t, ctx_neg, &cos, &sin, &probe)?
                         .ok_or(AudioError::Canceled)?;
-                    // v = v_neg + s·(v_pos − v_neg)
-                    Ok((&v_neg + (v_pos - &v_neg)?.affine(step_cfg as f64, 0.0)?)?)
+                    if non_plain_op.is_some() {
+                        candle_audio::runner::combine_active_audio_guidance(
+                            candle_audio::gen_core::guidance::GuidanceOperator::PlainCfg,
+                            &v_pos,
+                            Some(&v_neg),
+                            candle_audio::gen_core::guidance::GuidanceCombineParams::new(
+                                step_cfg,
+                                v_pos.dims(),
+                            ),
+                        )
+                    } else {
+                        // v = v_neg + s·(v_pos − v_neg)
+                        Ok((&v_neg + (v_pos - &v_neg)?.affine(step_cfg as f64, 0.0)?)?)
+                    }
+                } else if let Some(op) = non_plain_op {
+                    Err(AudioError::from(
+                        candle_audio::gen_core::Error::Unsupported(format!(
+                            "moss_sfx_v2: chained pass guidance_operator {:?} requires guidance != 1.0 (got {step_cfg})",
+                            op.name()
+                        )),
+                    ))
                 } else {
                     Ok(v_pos)
                 }

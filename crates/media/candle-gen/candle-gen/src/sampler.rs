@@ -236,6 +236,31 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
     static ACTIVE_CHAINED_PASS_GUIDANCE_CONSUMED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static ACTIVE_CHAINED_PASS_STEP_COORDS: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Active pass-local `(outer_step, total_outer_steps)` coordinates for the currently executing
+/// chained pass on this thread, or `None` outside chained execution (`SW-7051`).
+pub fn active_chained_pass_step_coords() -> Option<(usize, usize)> {
+    ACTIVE_CHAINED_PASS_STEP_COORDS.with(|cell| cell.get())
+}
+
+/// Run `f` with `(outer_step, total_outer_steps)` bound as the active chained-pass step
+/// coordinates on this thread (`SW-7051`). Always restores the prior value on return or unwind.
+pub fn with_chained_pass_step_coords<R>(
+    coords: Option<(usize, usize)>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<(usize, usize)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_CHAINED_PASS_STEP_COORDS.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = ACTIVE_CHAINED_PASS_STEP_COORDS.with(|cell| cell.replace(coords));
+    let _restore = Restore(prev);
+    f()
 }
 
 /// Active [`gen_core::guidance::GuidanceOperator`] for the currently executing chained pass on
@@ -1754,9 +1779,11 @@ where
                 }
                 state.record_evaluation(crate::driver::DriverEvaluationKind::Trajectory);
                 gc_denoise(&ops, self.ms, cur, s, |xin, t| {
-                    with_pass_guidance_operator(self.pass.guidance_operator, || {
-                        with_chained_pass_guidance(self.pass.guidance, || {
-                            (self.predict.borrow_mut())(&self.pass, xin, t).map_err(Into::into)
+                    with_chained_pass_step_coords(Some((step, input.total_steps)), || {
+                        with_pass_guidance_operator(self.pass.guidance_operator, || {
+                            with_chained_pass_guidance(self.pass.guidance, || {
+                                (self.predict.borrow_mut())(&self.pass, xin, t).map_err(Into::into)
+                            })
                         })
                     })
                 })
@@ -1805,9 +1832,12 @@ where
                 }
                 state.record_evaluation(crate::driver::DriverEvaluationKind::BoundaryEstimate);
                 let x0 = gc_denoise(&ops, self.ms, &x, sigma_end, |xin, t| {
-                    with_pass_guidance_operator(self.pass.guidance_operator, || {
-                        with_chained_pass_guidance(self.pass.guidance, || {
-                            (self.predict.borrow_mut())(&self.pass, xin, t).map_err(Into::into)
+                    let boundary_step = input.span.end.min(input.total_steps.saturating_sub(1));
+                    with_chained_pass_step_coords(Some((boundary_step, input.total_steps)), || {
+                        with_pass_guidance_operator(self.pass.guidance_operator, || {
+                            with_chained_pass_guidance(self.pass.guidance, || {
+                                (self.predict.borrow_mut())(&self.pass, xin, t).map_err(Into::into)
+                            })
                         })
                     })
                 })?;
@@ -5781,5 +5811,108 @@ mod guidance_ops_tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn continue_with_reset_across_discontinuous_zero_to_one_fails_closed() {
+        let mut caps = gen_core::Capabilities {
+            min_size: 64,
+            max_size: 1024,
+            max_count: 1,
+            supports_guidance: true,
+            samplers: vec!["euler"],
+            schedulers: vec!["normal"],
+            ..Default::default()
+        };
+        caps.supported_guidance_methods = vec!["cfg"];
+        let desc = gen_core::ModelDescriptor {
+            id: "test_continue_reset",
+            family: "test",
+            backend: "candle",
+            modality: gen_core::Modality::Image,
+            capabilities: caps,
+            encoder_contract: None,
+            denoiser_output_latent_space: None,
+            control_kinds: None,
+            required_components: &[],
+        };
+        let req = gen_core::GenerationRequest {
+            prompt: "continue reset discontinuity".into(),
+            width: 64,
+            height: 64,
+            steps: Some(4),
+            seed: Some(71),
+            sampler: Some("euler".into()),
+            guidance: Some(4.0),
+            features: gen_core::FeatureParams {
+                chained_denoise_passes: Some(gen_core::ChainedDenoisePassesSpec::new(vec![
+                    gen_core::ChainedDenoisePassEntry {
+                        steps: Some(2),
+                        denoise: Some(1.0),
+                        transition: Some(gen_core::ChainedDenoiseTransitionMode::Start),
+                        history: Some(gen_core::ChainedDenoiseHistoryPolicy::Reset),
+                        ..Default::default()
+                    },
+                    gen_core::ChainedDenoisePassEntry {
+                        steps: Some(2),
+                        denoise: Some(1.0),
+                        transition: Some(gen_core::ChainedDenoiseTransitionMode::Continue),
+                        history: Some(gen_core::ChainedDenoiseHistoryPolicy::Reset),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let base_sigmas = vec![1.0_f32, 0.75, 0.5, 0.25, 0.0];
+        let plan = gen_core::RenderPlan::base_image(
+            &desc,
+            &req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 8,
+                token_width: 8,
+                sampler: "euler",
+                guidance: 4.0,
+                sigmas: base_sigmas.clone(),
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let cancel = gen_core::CancelFlag::new();
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &cancel, None);
+        run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+        run.begin_rendering().unwrap();
+
+        let flow = gen_core::sampling::FlowModelSampling::new(
+            gen_core::sampling::TimestepConvention::Sigma,
+        );
+        let lat = Tensor::ones((1, 4, 4, 4), candle_core::DType::F32, &Device::Cpu).unwrap();
+        let mut evals = 0usize;
+        let err = run_curated_sampler_with_phase_transition_spans(
+            Some("euler"),
+            &flow,
+            &base_sigmas,
+            &plan.denoise_spans(),
+            Some(&run),
+            false,
+            lat,
+            71,
+            &cancel,
+            &mut |_| {},
+            None,
+            |xin, _t| {
+                evals += 1;
+                Ok(xin.zeros_like()?)
+            },
+            None,
+        )
+        .expect_err("Continue + Reset across 0.0 -> 1.0 boundary must fail closed");
+        assert_eq!(evals, 0, "must fail before any model evaluation");
+        assert!(
+            err.to_string().contains("schedule continuation"),
+            "unexpected error: {err}"
+        );
     }
 }

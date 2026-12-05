@@ -1759,6 +1759,38 @@ impl Capabilities {
             )?;
             spec.validate_structure(id)?;
             for (index, pass) in spec.passes.iter().enumerate() {
+                if let Some(steps) = pass.steps {
+                    if steps > MAX_STEPS {
+                        return Err(Error::Msg(format!(
+                            "{id}: chained_denoise_passes pass {index} steps {steps} exceeds the sanity cap {MAX_STEPS}"
+                        )));
+                    }
+                    if !self.supported_steps.admits(steps) {
+                        return Err(Error::Msg(match &self.supported_steps {
+                            StepSupport::Unconstrained => format!(
+                                "{id}: chained_denoise_passes pass {index} steps {steps} is not supported"
+                            ),
+                            StepSupport::Exact(counts) => {
+                                let schedule = match counts.as_slice() {
+                                    [only] => format!("a fixed {only}-step schedule"),
+                                    many => format!(
+                                        "a fixed schedule ({} steps only)",
+                                        many.iter()
+                                            .map(u32::to_string)
+                                            .collect::<Vec<_>>()
+                                            .join(" or ")
+                                    ),
+                                };
+                                format!(
+                                    "{id}: chained_denoise_passes pass {index} steps={steps} is unsupported (this distilled model runs {schedule})"
+                                )
+                            }
+                            StepSupport::Range { min, max } => format!(
+                                "{id}: chained_denoise_passes pass {index} steps {steps} is outside this model's supported range {min}..={max}"
+                            ),
+                        }));
+                    }
+                }
                 if !self.supports_guidance && pass.guidance.is_some() {
                     return Err(Error::Unsupported(format!(
                         "{id}: chained_denoise_passes pass {index} sets guidance on a route without a guidance axis"
@@ -2224,5 +2256,82 @@ mod chained_pass_capability_tests {
         vector_caps
             .validate_request_vector("starvector_1b", &vector_req)
             .expect("validate_request_vector must treat vector route as Modality::Vector");
+    }
+
+    #[test]
+    fn chained_denoise_pass_steps_respects_route_supported_steps_bound() {
+        // Mirrors constrained audio routes like `mmaudio_small_16k` (`supported_steps: 1..=500`).
+        let audio_caps = Capabilities {
+            max_count: 1,
+            supports_guidance: true,
+            samplers: vec!["mmaudio-euler"],
+            supported_steps: StepSupport::Range { min: 1, max: 500 },
+            ..Default::default()
+        };
+
+        let ok_req = GenerationRequest {
+            count: 1,
+            steps: Some(25),
+            guidance: Some(4.5),
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(crate::ChainedDenoisePassesSpec::new(vec![
+                    crate::ChainedDenoisePassEntry::new(500, 1.0),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        audio_caps
+            .validate_request_audio("mmaudio_small_16k", &ok_req)
+            .expect("pass.steps == supported_steps.max (500) must be admitted");
+
+        let bypass_req = GenerationRequest {
+            count: 1,
+            steps: Some(25),
+            guidance: Some(4.5),
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(crate::ChainedDenoisePassesSpec::new(vec![
+                    crate::ChainedDenoisePassEntry::new(16_384, 1.0),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = audio_caps
+            .validate_request_audio("mmaudio_small_16k", &bypass_req)
+            .expect_err("nested pass.steps exceeding supported_steps must be refused");
+        assert!(
+            err.to_string().contains("supported range 1..=500"),
+            "unexpected error: {err}"
+        );
+
+        // Exact step menus are also enforced on nested passes.
+        let exact_caps = Capabilities {
+            min_size: 64,
+            max_size: 1024,
+            max_count: 1,
+            supported_steps: StepSupport::Exact(vec![4, 8]),
+            ..Default::default()
+        };
+        let bad_exact_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            steps: Some(4),
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(crate::ChainedDenoisePassesSpec::new(vec![
+                    crate::ChainedDenoisePassEntry::new(12, 1.0),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let exact_err = exact_caps
+            .validate_request("distilled_route", &bad_exact_req)
+            .expect_err("nested pass.steps outside exact menu must be refused");
+        assert!(
+            exact_err.to_string().contains("4 or 8 steps only"),
+            "unexpected exact-step error: {exact_err}"
+        );
     }
 }

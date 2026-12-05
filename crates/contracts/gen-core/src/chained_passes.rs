@@ -1168,6 +1168,17 @@ pub fn validate_pass_history_compatibility(
     prev_terminal_sigma: f32,
     next_entry_sigma: f32,
 ) -> Result<DriverHistoryPolicy> {
+    if pass_index > 0
+        && *transition == ChainedDenoiseTransitionMode::Continue
+        && (!prev_terminal_sigma.is_finite()
+            || !next_entry_sigma.is_finite()
+            || prev_terminal_sigma <= 0.0
+            || (next_entry_sigma - prev_terminal_sigma).abs() > 1e-6)
+    {
+        return Err(Error::Unsupported(format!(
+            "{context}: pass {pass_index} refuses Continue transition across incompatible schedule continuation (prev_terminal_sigma={prev_terminal_sigma}, next_entry_sigma={next_entry_sigma})"
+        )));
+    }
     if requested_history == ChainedDenoiseHistoryPolicy::Reset {
         return Ok(DriverHistoryPolicy::Reset);
     }
@@ -3159,6 +3170,25 @@ mod tests {
             PassSamplingConvention::Flow,
             0.0,
             0.5,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("schedule continuation"));
+
+        // Continue + Reset across discontinuous 0.0 -> 1.0 boundary must also be refused
+        // (resetting solver history cannot repair evaluating a clean latent as fully noised).
+        let err = validate_pass_history_compatibility(
+            "test",
+            1,
+            &ChainedDenoiseTransitionMode::Continue,
+            ChainedDenoiseHistoryPolicy::Reset,
+            Some((512, 512)),
+            Some((512, 512)),
+            "euler",
+            "euler",
+            PassSamplingConvention::Flow,
+            PassSamplingConvention::Flow,
+            0.0,
+            1.0,
         )
         .unwrap_err();
         assert!(err.to_string().contains("schedule continuation"));

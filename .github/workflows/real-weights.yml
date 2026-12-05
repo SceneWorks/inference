@@ -6525,9 +6525,7 @@ jobs:
     timeout-minutes: 90
     env:
       Z_IMAGE_SNAPSHOT: ${{ vars.Z_IMAGE_SNAPSHOT }}
-      MMAUDIO_MMAUDIO_SNAPSHOT: ${{ vars.MMAUDIO_MMAUDIO_SNAPSHOT }}
-      MMAUDIO_CLIP_SNAPSHOT: ${{ vars.MMAUDIO_CLIP_SNAPSHOT }}
-      DFN_CLIP_SNAPSHOT: ${{ vars.MMAUDIO_CLIP_SNAPSHOT }}
+      SA3_TEST_CUDA: "1"
       CUDA_COMPUTE_CAP: "80"
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
@@ -6561,11 +6559,11 @@ jobs:
           SW7049_PROOF_OUT_DIR: ${{ runner.temp }}\sw7049-eng16-cuda
         shell: cmd
         run: call scripts\ci\real-weights\eng16-chained-denoise-cuda\run-cuda-z-image-turbo-chained-denoise-proof.cmd
-      - name: Run CUDA mmaudio_small_16k chained denoise proof
+      - name: Run CUDA stable_audio_3_small_sfx chained denoise proof
         env:
           SW7049_PROOF_OUT_DIR: ${{ runner.temp }}\sw7049-eng16-cuda
         shell: cmd
-        run: call scripts\ci\real-weights\eng16-chained-denoise-cuda\run-cuda-mmaudio-small-16k-chained-denoise-proof.cmd
+        run: call scripts\ci\real-weights\eng16-chained-denoise-cuda\run-cuda-sa3-small-sfx-chained-denoise-proof.cmd
       - name: Upload CUDA chained denoise proof receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -567,7 +567,7 @@ pub(crate) fn denoise_mmdit_ode(
             let step_cfg = candle_audio::runner::active_chained_audio_guidance()
                 .map(f64::from)
                 .unwrap_or(cfg);
-            cfg_flow(&dit, cur, t, &cond, &empty, step_cfg).map_err(AudioError::from)
+            cfg_flow(&dit, cur, t, &cond, &empty, step_cfg)
         },
     )?;
     dit.unnormalize(&x).map_err(AudioError::from)
@@ -815,7 +815,9 @@ impl MmAudioPipeline {
     }
 }
 
-/// One CFG-combined flow at scalar timestep `t` (reference `ode_wrapper`): `cfg·v(cond) + (1−cfg)·v(empty)`.
+/// One CFG-combined flow at scalar timestep `t` (reference `ode_wrapper`): `cfg·v(cond) + (1−cfg)·v(empty)`,
+/// or the active chained-pass [`gen_core::guidance::GuidanceOperator`] (e.g. `cfg_zero_star`)
+/// dispatched through `candle_audio::runner::combine_active_audio_guidance` (`SW-7051`).
 pub(crate) fn cfg_flow(
     dit: &mmdit::MmAudioDit,
     latent: &Tensor,
@@ -823,15 +825,33 @@ pub(crate) fn cfg_flow(
     cond: &mmdit::Conditions,
     empty: &mmdit::Conditions,
     cfg: f64,
-) -> CResult<Tensor> {
+) -> AudioResult<Tensor> {
+    let active_op = candle_audio::runner::active_audio_pass_guidance_operator();
+    let non_plain_op = active_op.filter(|&op| op != gen_core::guidance::GuidanceOperator::PlainCfg);
     let bs = latent.dim(0)?;
     let tvec = Tensor::full(t as f32, (bs,), dit.device())?;
     if cfg < 1.0 {
-        return dit.predict_flow(latent, &tvec, cond);
+        if let Some(op) = non_plain_op {
+            return Err(AudioError::from(gen_core::Error::Unsupported(format!(
+                "mmaudio: guidance_operator {:?} requires CFG guidance >= 1.0 (got {cfg})",
+                op.name()
+            ))));
+        }
+        return dit
+            .predict_flow(latent, &tvec, cond)
+            .map_err(AudioError::from);
     }
     let vc = dit.predict_flow(latent, &tvec, cond)?;
     let ve = dit.predict_flow(latent, &tvec, empty)?;
-    (vc * cfg)? + (ve * (1.0 - cfg))?
+    if non_plain_op.is_some() {
+        return candle_audio::runner::combine_active_audio_guidance(
+            gen_core::guidance::GuidanceOperator::PlainCfg,
+            &vc,
+            Some(&ve),
+            gen_core::guidance::GuidanceCombineParams::new(cfg as f32, vc.dims()),
+        );
+    }
+    ((vc * cfg)? + (ve * (1.0 - cfg))?).map_err(AudioError::from)
 }
 
 /// A `seed`-seeded standard-Gaussian prior `(1, latent_seq_len, latent_dim)` — deterministic

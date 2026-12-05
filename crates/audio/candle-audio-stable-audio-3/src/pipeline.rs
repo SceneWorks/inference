@@ -1814,11 +1814,35 @@ impl StableAudio3Pipeline {
                     })?
                 }
             };
-            let flow_schedule = candle_audio::runner::FlowMatchSchedule::from_resolved_sigmas(
-                sigmas,
-                candle_audio::gen_core::AudioScheduleDirection::Descending,
-                1,
-            )?;
+            let strength = sampler_strength_for(prepared.reference.as_ref());
+            let shift = inference_shift(&diffusion.diffusion);
+            let effective_lengths = prepared.geometry.effective_lengths.clone();
+            let latent_length = prepared.geometry.latent_length;
+            let flow_schedule =
+                candle_audio::runner::FlowMatchSchedule::from_resolved_sigmas_with_builder(
+                    sigmas,
+                    candle_audio::gen_core::AudioScheduleDirection::Descending,
+                    1,
+                    move |pass_steps| {
+                        let rebuilt = build_schedule(
+                            pass_steps,
+                            strength,
+                            &shift,
+                            effective_lengths.as_deref(),
+                            latent_length,
+                        )?;
+                        match rebuilt {
+                            crate::sampler::Schedule::Shared(values) => Ok(values),
+                            crate::sampler::Schedule::PerExample(mut rows) => {
+                                rows.drain(..).next().ok_or_else(|| {
+                                    AudioError::Msg(
+                                        "Stable Audio 3 rebuilt chained schedule is empty".into(),
+                                    )
+                                })
+                            }
+                        }
+                    },
+                )?;
             let started_latents = if let Some(init_latents) = prepared.init_latents.as_ref() {
                 let pass0_start_sigma = candle_audio::runner::effective_chained_audio_start_sigma(
                     &flow_schedule,
@@ -1884,6 +1908,30 @@ impl StableAudio3Pipeline {
                         .map(f64::from)
                         .unwrap_or(parameters.guidance.cfg_scale);
                     crate::sampler::validate_guidance(step_guidance)?;
+                    if let Some(active_op) =
+                        candle_audio::runner::active_audio_pass_guidance_operator().filter(|&op| {
+                            op != candle_audio::gen_core::guidance::GuidanceOperator::PlainCfg
+                        })
+                    {
+                        if (step_guidance.cfg_scale - 1.0).abs() <= 1e-6 {
+                            return Err(AudioError::from(
+                                candle_audio::gen_core::Error::Unsupported(format!(
+                                    "Stable Audio 3: chained pass guidance_operator {:?} requires cfg_scale != 1.0 (got {})",
+                                    active_op.name(),
+                                    step_guidance.cfg_scale
+                                )),
+                            ));
+                        }
+                        if (step_guidance.apg_scale - 1.0).abs() > 1e-6 {
+                            return Err(AudioError::from(
+                                candle_audio::gen_core::Error::Unsupported(format!(
+                                    "Stable Audio 3: chained pass guidance_operator {:?} cannot combine with APG (apg_scale={})",
+                                    active_op.name(),
+                                    step_guidance.apg_scale
+                                )),
+                            ));
+                        }
+                    }
                     let t = Tensor::new(&[timestep as f32], &self.device)?;
                     let velocity = self.dit.forward_guided_with_cancel(
                         latents,
