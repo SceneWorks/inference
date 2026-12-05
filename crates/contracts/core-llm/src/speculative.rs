@@ -380,6 +380,24 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         reason: "run 47466085731: DFlash2 93.6/96.6 tok/s, MTP 75.9/71.3, plain 81.9/80.7 — \
                  against MTP 1.23/1.35 decode, 1.22/1.34 request",
     },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: true,
+        reason: "run 47467907196: DFlash2 127.9/144.2 tok/s, MTP 96.6/85.9, plain 106.2/106.1 — \
+                 against MTP 1.32/1.68 decode",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: true,
+        reason: "run 47467825592: DFlash2 121.0/130.6 tok/s, MTP 86.3/82.9, plain 95.3/95.4 — \
+                 against MTP 1.40/1.58 decode",
+    },
 ];
 
 /// The recorded decision for `backend`, `family`, `format` and `tier`, or `None` (not measured — `auto` keeps

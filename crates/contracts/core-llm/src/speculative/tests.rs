@@ -1697,6 +1697,8 @@ fn auto_block_draft_decisions_record_the_qwen4_runs() {
     use crate::{BlockDraftFormat, DecodeBackend, ResidentQuantization as R};
     let measured = [
         (DecodeBackend::CandleCuda, "q4", "47462730851"),
+        (DecodeBackend::CandleCuda, "q8", "47467907196"),
+        (DecodeBackend::CandleCuda, "bf16", "47467825592"),
         (DecodeBackend::Mlx, "q4", "47466085731"),
     ];
     let qwen4 = BlockDraftFamily::Qwen4;
