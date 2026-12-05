@@ -25,7 +25,8 @@
 //!   into re-noise to prevent double-noising); solver-history rules are explicit
 //!   ([`ChainedDenoiseHistoryPolicy`]); applicability is computed structurally from
 //!   [`crate::FeatureRouteStructure`] (`HOOK-4`); whole-job checked work/byte caps live in
-//!   `SW-7046` (`§6.15`) rather than an unversioned `MAX_DENOISE_PASSES` constant.
+//!   [`crate::WholeJobWorkLimits::v1`] (`§6.15`, `SW-7046`) rather than an unversioned
+//!   `MAX_DENOISE_PASSES` constant.
 //! - **Declined legacy surfaces**: the old `execute_denoise_plan` / `DenoisePassHost` loop and
 //!   hand-written `advanced.denoisePasses` JSON parser are intentionally NOT imported.
 
@@ -213,8 +214,8 @@ pub const SC20414_COMPATIBILITY_DISPOSITION: &[Sc20414DispositionEntry] = &[
         legacy_symbol: "MAX_DENOISE_PASSES",
         legacy_surface: "gen-core/src/denoise_passes.rs",
         disposition: Sc20414DispositionKind::SupersededByRunnerContract,
-        sga_target: "SW-7046 whole-job checked work & retained-byte limits (§6.15)",
-        rationale: "Unversioned hard-coded pass count cap is superseded by checked whole-job expanded work and retained-byte limits in SW-7046.",
+        sga_target: "gen_core::work_limits::WholeJobWorkLimits::v1() (§6.15)",
+        rationale: "Unversioned hard-coded pass count cap is superseded by versioned, checked whole-job expanded work and retained-byte limits (WholeJobWorkLimits::v1).",
     },
     Sc20414DispositionEntry {
         legacy_symbol: "DenoisePassSurface / Capabilities::supports_denoise_passes",
@@ -968,7 +969,11 @@ pub fn resolve_fresh_pass_schedule(
             "chained pass {pass_index}: denoise {denoise} must be finite and in (0.0, 1.0]"
         )));
     }
-    let schedule_steps = denoise_pass_schedule_steps(steps, denoise);
+    let schedule_steps = crate::work_limits::checked_denoise_pass_schedule_steps(
+        steps,
+        denoise,
+        &crate::work_limits::WholeJobWorkLimits::v1(),
+    )?;
     let full_sigmas = build_full_schedule(pass_index, scheduler_id, schedule_steps)?;
     if full_sigmas.len() < 2 {
         return Err(Error::Unsupported(format!(
@@ -1168,9 +1173,21 @@ impl ResolvedChainedDenoisePlan {
         Ok(total)
     }
 
-    /// Validate all structural, schedule, offset, finiteness, and transition/history invariants of
-    /// a [`ResolvedChainedDenoisePlan`] (used when loading persisted plans from JSON).
+    /// Validate all structural, schedule, offset, finiteness, transition/history, and
+    /// [`crate::WholeJobWorkLimits::v1`] invariants of a [`ResolvedChainedDenoisePlan`] (used when
+    /// loading persisted plans from JSON).
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_limits(1, &crate::work_limits::WholeJobWorkLimits::v1())
+    }
+
+    /// Validate all structural, schedule, offset, finiteness, transition/history, and whole-job
+    /// work limits invariants of a [`ResolvedChainedDenoisePlan`] against `limits` (`§6.15`).
+    pub fn validate_with_limits(
+        &self,
+        sample_count: u32,
+        limits: &crate::work_limits::WholeJobWorkLimits,
+    ) -> Result<()> {
+        limits.validate_version()?;
         if self.version != CHAINED_DENOISE_PASSES_SCHEMA_VERSION {
             return Err(Error::Unsupported(format!(
                 "unsupported ResolvedChainedDenoisePlan version {} (expected {})",
@@ -1188,6 +1205,7 @@ impl ResolvedChainedDenoisePlan {
                 "ResolvedChainedDenoisePlan must contain at least one pass".into(),
             ));
         }
+        crate::work_limits::validate_resolved_chained_plan_work(self, sample_count, limits)?;
 
         let mut seen_roles = BTreeSet::new();
         let mut expected_offset = 0usize;
@@ -1385,8 +1403,9 @@ impl ResolvedChainedDenoisePlan {
 }
 
 /// Resolve a versioned [`ChainedDenoisePassesSpec`] into an immutable [`ResolvedChainedDenoisePlan`],
-/// compiling each pass into [`ScheduleSourceKind::FreshPerPass`], deriving absolute domain-separated
-/// seeds, and validating solver-history & transition compatibility (`PIPE-2..4`, `DEC-3`, `DEC-4`).
+/// enforcing [`crate::WholeJobWorkLimits::v1`] BEFORE allocating pass/schedule vectors, compiling
+/// each pass into [`ScheduleSourceKind::FreshPerPass`], deriving absolute domain-separated seeds,
+/// and validating solver-history & transition compatibility (`PIPE-2..4`, `§6.15`, `DEC-3`, `DEC-4`).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_chained_denoise_plan(
     context: &str,
@@ -1398,8 +1417,87 @@ pub fn resolve_chained_denoise_plan(
     request_scheduler: Option<&str>,
     request_guidance: Option<f32>,
     defaults: &ChainedDenoisePassDefaults,
+    build_full_schedule: impl FnMut(usize, &str, usize) -> Result<Vec<f32>>,
+) -> Result<ResolvedChainedDenoisePlan> {
+    resolve_chained_denoise_plan_with_limits(
+        context,
+        spec,
+        base_seed,
+        sample_index,
+        1,
+        request_steps,
+        request_sampler,
+        request_scheduler,
+        request_guidance,
+        defaults,
+        &crate::work_limits::WholeJobWorkLimits::v1(),
+        build_full_schedule,
+    )
+}
+
+/// Resolve a versioned [`ChainedDenoisePassesSpec`] against explicit `sample_count` and
+/// [`crate::WholeJobWorkLimits`] BEFORE allocating pass/schedule vectors (`§6.15`, `M10`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_chained_denoise_plan_with_limits(
+    context: &str,
+    spec: &ChainedDenoisePassesSpec,
+    base_seed: u64,
+    sample_index: u32,
+    sample_count: u32,
+    request_steps: Option<u32>,
+    request_sampler: Option<&str>,
+    request_scheduler: Option<&str>,
+    request_guidance: Option<f32>,
+    defaults: &ChainedDenoisePassDefaults,
+    limits: &crate::work_limits::WholeJobWorkLimits,
     mut build_full_schedule: impl FnMut(usize, &str, usize) -> Result<Vec<f32>>,
 ) -> Result<ResolvedChainedDenoisePlan> {
+    limits.validate_version()?;
+    if spec.version != ChainedDenoisePassesSpec::VERSION {
+        return Err(Error::Unsupported(format!(
+            "{context}: chained_denoise_passes version {} is unsupported (expected {})",
+            spec.version,
+            ChainedDenoisePassesSpec::VERSION
+        )));
+    }
+    if spec.passes.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "{context}: chained_denoise_passes must contain at least one pass (omit the feature for a standard single-pass run)"
+        )));
+    }
+
+    // Pre-allocation whole-job work validation BEFORE allocating BTreeSets or schedule vectors!
+    let max_authored_usize = usize::try_from(limits.max_authored_passes).unwrap_or(usize::MAX);
+    let supports_guidance = request_guidance.is_some()
+        || defaults.guidance.is_some()
+        || spec
+            .passes
+            .iter()
+            .take(max_authored_usize)
+            .any(|p| p.guidance.is_some() || p.guidance_operator.is_some());
+    crate::work_limits::validate_chained_denoise_spec_work(
+        spec,
+        u64::from(sample_count.max(1)),
+        request_steps,
+        request_sampler,
+        request_guidance,
+        defaults.steps,
+        &defaults.sampler,
+        defaults.guidance,
+        supports_guidance,
+        false,
+        defaults.geometry,
+        crate::generator::OutputChannels::Rgb,
+        false,
+        1,
+        &[],
+        limits,
+    )
+    .map_err(|mut refusal| {
+        refusal.detail = format!("{context}: {}", refusal.detail);
+        Error::WholeJobWorkRefused(refusal)
+    })?;
+
     spec.validate_structure(context)?;
     let convention = PassSamplingConvention::from(defaults.prediction);
 
@@ -1732,13 +1830,30 @@ pub struct ChainedPassRunnerPlan {
 
 impl ChainedPassRunnerPlan {
     /// Compile a [`ResolvedChainedDenoisePlan`] into ordered [`CompiledChainedPass`] entries with
-    /// [`SliceSpec`] sequences consumable by [`run_driver_slices`].
+    /// [`SliceSpec`] sequences consumable by [`run_driver_slices`], validating whole-job work
+    /// limits BEFORE allocating pass/slice vectors (`§6.15`).
     pub fn compile_from_resolved(plan: &ResolvedChainedDenoisePlan) -> Result<Self> {
+        Self::compile_from_resolved_with_limits(
+            plan,
+            1,
+            &crate::work_limits::WholeJobWorkLimits::v1(),
+        )
+    }
+
+    /// Defense-in-depth compilation of [`ResolvedChainedDenoisePlan`] against explicit
+    /// `sample_count` and [`crate::WholeJobWorkLimits`] BEFORE allocating pass/slice vectors.
+    pub fn compile_from_resolved_with_limits(
+        plan: &ResolvedChainedDenoisePlan,
+        sample_count: u32,
+        limits: &crate::work_limits::WholeJobWorkLimits,
+    ) -> Result<Self> {
+        limits.validate_version()?;
         if plan.passes.is_empty() {
             return Err(Error::Unsupported(
                 "ChainedPassRunnerPlan requires at least one pass".into(),
             ));
         }
+        crate::work_limits::validate_resolved_chained_plan_work(plan, sample_count, limits)?;
         let mut compiled = Vec::with_capacity(plan.passes.len());
         let last_idx = plan.passes.len() - 1;
         for (idx, pass) in plan.passes.iter().enumerate() {
@@ -1803,17 +1918,38 @@ impl ChainedPassRunnerPlan {
 
     /// Compile a composed [`ComposedRenderPlan`] (including multi-phase pass 0 such as
     /// `low_res_start` + user chain + `hires_fix`) into a [`ChainedPassRunnerPlan`] whose every
-    /// pass and phase carries exact [`SliceSpec`]s for [`run_driver_slices`].
+    /// pass and phase carries exact [`SliceSpec`]s for [`run_driver_slices`], validating whole-job
+    /// work limits BEFORE allocating pass/slice vectors (`§6.15`).
     pub fn compile_from_composed(
         plan: &ComposedRenderPlan,
         base_seed: u64,
         sample_index: u32,
     ) -> Result<Self> {
+        Self::compile_from_composed_with_limits(
+            plan,
+            base_seed,
+            sample_index,
+            plan.sample_count.max(1),
+            &crate::work_limits::WholeJobWorkLimits::v1(),
+        )
+    }
+
+    /// Defense-in-depth compilation of [`ComposedRenderPlan`] against explicit `sample_count` and
+    /// [`crate::WholeJobWorkLimits`] BEFORE allocating pass/slice vectors (`§6.15`).
+    pub fn compile_from_composed_with_limits(
+        plan: &ComposedRenderPlan,
+        base_seed: u64,
+        sample_index: u32,
+        sample_count: u32,
+        limits: &crate::work_limits::WholeJobWorkLimits,
+    ) -> Result<Self> {
+        limits.validate_version()?;
         if plan.passes.is_empty() {
             return Err(Error::Unsupported(
                 "ComposedRenderPlan must contain at least one pass".into(),
             ));
         }
+        crate::work_limits::validate_composed_render_plan_work(plan, sample_count, limits)?;
         let mut compiled = Vec::with_capacity(plan.passes.len());
         let mut outer_step_offset = 0usize;
         let last_pass_idx = plan.passes.len() - 1;
@@ -3137,6 +3273,7 @@ mod tests {
         let composed = ComposedRenderPlan {
             route_id: "test_route".into(),
             backend: "mock".into(),
+            sample_count: 1,
             request_has_phases: false,
             pass0_has_conditioning: false,
             resolved_feature_order: vec![CHAINED_DENOISE_PASSES_FEATURE_ID.into()],
@@ -3207,6 +3344,7 @@ mod tests {
         let composed = ComposedRenderPlan {
             route_id: "low_res_chain".into(),
             backend: "mock".into(),
+            sample_count: 1,
             request_has_phases: false,
             pass0_has_conditioning: false,
             resolved_feature_order: vec![
@@ -3682,7 +3820,7 @@ mod tests {
             "LatentResample must multiply prior pass geometry (1024x1024 -> 2048x2048)"
         );
 
-        // Overflow refuses with Error::Unsupported instead of wrapping/panicking.
+        // Overflow refuses pre-allocation with typed WholeJobWorkOverflow instead of wrapping/panicking.
         let mut overflow_pass = ChainedDenoisePassEntry::new(2, 0.5);
         overflow_pass.transition = Some(ChainedDenoiseTransitionMode::LatentResample {
             spatial_factor: (2, 1),
@@ -3707,7 +3845,10 @@ mod tests {
             flow_schedule,
         )
         .unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)));
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobWorkOverflow
+        );
         assert!(err.to_string().contains("overflow"), "{err}");
     }
 
@@ -3765,5 +3906,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tr.kind, StreamTransitionKind::Renoise { sigma: 14.6 });
+    }
+
+    #[test]
+    fn sw7046_compile_defense_in_depth_and_sc20414_disposition_points_to_v1_limits() {
+        let entry = sc20414_disposition_by_symbol("MAX_DENOISE_PASSES").unwrap();
+        assert!(
+            entry.sga_target.contains("WholeJobWorkLimits::v1"),
+            "MAX_DENOISE_PASSES disposition should reference WholeJobWorkLimits::v1, got {}",
+            entry.sga_target
+        );
+
+        let spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(4, 1.0),
+            ChainedDenoisePassEntry::new(4, 0.5),
+        ]);
+        let defaults = ChainedDenoisePassDefaults::new(4, "euler", "normal").with_guidance(5.0);
+        let resolved = resolve_chained_denoise_plan(
+            "test_route",
+            &spec,
+            11,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &defaults,
+            flow_schedule,
+        )
+        .unwrap();
+
+        // Defense-in-depth in compile_from_resolved_with_limits refuses over-cap plan before slice alloc.
+        let tight = crate::WholeJobWorkLimits {
+            max_executed_outer_steps: 7,
+            ..crate::WholeJobWorkLimits::v1()
+        };
+        let err = ChainedPassRunnerPlan::compile_from_resolved_with_limits(&resolved, 1, &tight)
+            .unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded
+        );
     }
 }

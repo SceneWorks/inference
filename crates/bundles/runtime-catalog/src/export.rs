@@ -259,6 +259,7 @@ pub fn assemble_capabilities_export(
             crate_api_providers,
             memory_route_waivers,
         },
+        whole_job_work_limits: gen_core::WholeJobWorkLimits::v1(),
     }
 }
 
