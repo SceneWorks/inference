@@ -1849,6 +1849,11 @@ impl<S> PrefixStore<S> {
         else {
             return false;
         };
+        // Admission planned for the conversation's new end to replace it. Evictions since may let it
+        // fit a protected share, but the new end was admitted on that plan.
+        if self.entries[pos].replaceable && !self.entries[pos].protected {
+            return false;
+        }
         let existing_kind = self.entries[pos].kind;
         let target_kind = if kind.priority() > existing_kind.priority() {
             kind
@@ -3657,6 +3662,54 @@ mod tests {
                 assert!(store.contains_exact(&prompt[..8]) && !store.contains_exact(&first));
             }
         }
+    }
+
+    /// Admission decides on the promotion before it evicts for memory. Where it planned the new end to
+    /// replace the entry, the store does not promote the entry once an eviction has made room for it.
+    #[test]
+    fn an_entry_admitted_as_replaceable_is_not_promoted() {
+        let prompt: Vec<i32> = (0..12).collect();
+        let mut store = PrefixStore::new(1_000);
+        let document = vec![90, 91];
+        store.insert_with_meta(
+            document.clone(),
+            PrefixReuse::WholeEntry,
+            450,
+            "document",
+            PrefixKind::Document,
+            true,
+        );
+        let first = prompt[..4].to_vec();
+        store.insert(first.clone(), PrefixReuse::WholeEntry, 400, "first");
+        let (idx, _) = store.peek_match(&prompt, |_| Some(4)).unwrap();
+        let end = PlannedBoundary {
+            position: 8,
+            kind: PrefixKind::Conversation,
+            protected: false,
+        };
+        let shared = PlannedBoundary {
+            position: 4,
+            kind: PrefixKind::SharedRoot,
+            protected: true,
+        };
+        // 300 bytes are wanted and 290 are free: the document goes.
+        let admission = store.admit_planned_with(
+            300,
+            &[(end, 200)],
+            290,
+            PrefixPlannedContext {
+                prompt: Some(&prompt),
+                keep_match: Some(idx),
+                promote_reused: Some(shared),
+                conversation_reuse: Some(PrefixReuse::WholeEntry),
+                conversation_lasts: true,
+                ..PrefixPlannedContext::default()
+            },
+        );
+        assert_eq!((admission.kept, admission.evicted_entries), (vec![end], 1));
+        assert!(!store.contains_exact(&document));
+        assert!(!store.promote_protected(&first, shared.kind));
+        assert_eq!(store.protected_bytes(), 0);
     }
 
     /// Two chats that fit together keep their reuse while they grow in turns, although one takes
