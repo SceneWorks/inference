@@ -80,7 +80,8 @@ pub fn mask_has_any_allowed(packed: &[u32], vocab: usize) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Constraint {
     /// Output must be a single well-formed JSON value. (Object *shape* is not enforced — only that
-    /// the emitted text parses.)
+    /// the emitted text parses.) Each run of whitespace between tokens holds at most
+    /// [`MAX_INSIGNIFICANT_WHITESPACE`] characters.
     Json,
     /// Output must be a compact JSON document conforming to this schema (see
     /// [`json_schema`](crate::json_schema) for the subset and the output form).
@@ -444,6 +445,20 @@ impl<'a> JsonConstraint<'a> {
 /// Maximum JSON nesting depth (the bit-stack width).
 const MAX_DEPTH: u8 = 64;
 
+/// Most insignificant whitespace characters (`' '`, `'\t'`, `'\n'`, `'\r'` outside strings) one
+/// gap between structural tokens may hold — before the first value, between any two structural
+/// tokens, and after the complete document. Once a gap reaches this length only the next
+/// structural character (or, after a complete document, a stop token) is admitted.
+///
+/// JSON itself puts no bound on whitespace, so without one a sampler can stay in a whitespace-only
+/// state forever: a Qwen4-35B-A3B describer reply on Mac MLX wrote a key and then `\n` plus runs
+/// of spaces until all 4096 tokens were spent (SW-F394, SceneWorks run 47552414488). The bound
+/// still admits ordinary pretty-printed JSON: 34 characters hold one `\r\n` line break plus 32
+/// characters of indentation, which is 8 levels at 4 spaces, 16 levels at 2 spaces, or 32 tabs.
+/// A deeper pretty-printed document is still expressible: past the bound the writer continues
+/// compactly. Whitespace inside strings is content and is not counted.
+pub const MAX_INSIGNIFICANT_WHITESPACE: u8 = 34;
+
 /// Incremental JSON-prefix validator. Construct with [`JsonState::start`], feed accepted token text
 /// with [`JsonState::advance`], and gate the stop token on [`JsonState::can_stop`]. `Copy` (the
 /// open-container stack is packed into a `u64` bit-stack, one bit per depth) so per-step masking
@@ -454,6 +469,9 @@ pub struct JsonState {
     stack: u64,
     /// Number of currently-open containers (0..=`MAX_DEPTH`).
     depth: u8,
+    /// Length of the current run of insignificant whitespace (0..=[`MAX_INSIGNIFICANT_WHITESPACE`]).
+    /// Reset by every non-whitespace character, so it is 0 throughout a string.
+    ws: u8,
     mode: Mode,
 }
 
@@ -508,6 +526,7 @@ impl JsonState {
         Self {
             stack: 0,
             depth: 0,
+            ws: 0,
             mode: Mode::Value,
         }
     }
@@ -551,6 +570,16 @@ impl JsonState {
 
     fn pop(&mut self) {
         self.depth -= 1;
+    }
+
+    /// Consume one insignificant whitespace character, refusing it once the current gap already
+    /// holds [`MAX_INSIGNIFICANT_WHITESPACE`] of them.
+    fn space(&mut self) -> Result<(), ()> {
+        if self.ws >= MAX_INSIGNIFICANT_WHITESPACE {
+            return Err(());
+        }
+        self.ws += 1;
+        Ok(())
     }
 
     fn begin_value(&mut self, c: char) -> Result<bool, ()> {
@@ -599,14 +628,14 @@ impl JsonState {
         match self.top() {
             None => {
                 if is_ws(c) {
-                    Ok(())
+                    self.space()
                 } else {
                     Err(())
                 }
             }
             Some(false) => {
                 if is_ws(c) {
-                    Ok(())
+                    self.space()
                 } else if c == ',' {
                     self.mode = Mode::ObjKey;
                     Ok(())
@@ -620,7 +649,7 @@ impl JsonState {
             }
             Some(true) => {
                 if is_ws(c) {
-                    Ok(())
+                    self.space()
                 } else if c == ',' {
                     self.mode = Mode::Value;
                     Ok(())
@@ -636,11 +665,14 @@ impl JsonState {
     }
 
     fn feed(&mut self, c: char) -> Result<(), ()> {
+        if !is_ws(c) {
+            self.ws = 0;
+        }
         loop {
             match self.mode {
                 Mode::Value => {
                     if is_ws(c) {
-                        return Ok(());
+                        return self.space();
                     }
                     return if self.begin_value(c)? {
                         Ok(())
@@ -650,7 +682,7 @@ impl JsonState {
                 }
                 Mode::ArrayFirst => {
                     if is_ws(c) {
-                        return Ok(());
+                        return self.space();
                     }
                     if c == ']' {
                         self.pop();
@@ -665,7 +697,7 @@ impl JsonState {
                 }
                 Mode::ObjFirstKey => {
                     if is_ws(c) {
-                        return Ok(());
+                        return self.space();
                     }
                     return match c {
                         '"' => {
@@ -685,7 +717,7 @@ impl JsonState {
                 }
                 Mode::ObjKey => {
                     if is_ws(c) {
-                        return Ok(());
+                        return self.space();
                     }
                     return if c == '"' {
                         self.mode = Mode::Str {
@@ -699,7 +731,7 @@ impl JsonState {
                 }
                 Mode::Colon => {
                     if is_ws(c) {
-                        return Ok(());
+                        return self.space();
                     }
                     return if c == ':' {
                         self.mode = Mode::Value;
@@ -1104,6 +1136,173 @@ mod tests {
             m[9] && !m[2] && !m[8],
             "only stop once complete, no trailing whitespace"
         );
+    }
+
+    const MAX_WS: usize = MAX_INSIGNIFICANT_WHITESPACE as usize;
+
+    /// The reply prefix the Qwen4 describer looped on (SW-F394): a second `"` opened a key whose
+    /// text is `, `, and the closing `"` left the grammar expecting `:`.
+    const RUNAWAY_PREFIX: &str = "{\"description\": \"A man, ... the neck.\", \
+        \"style\": \"A digitally composed ... aesthetic.\",\", \"";
+
+    #[test]
+    fn whitespace_after_a_key_is_bounded_and_the_colon_stays_allowed() {
+        let key = run("{\"k\"").expect("a key is a valid prefix");
+        let full = key
+            .advance(&" ".repeat(MAX_WS))
+            .expect("a gap up to the bound is accepted");
+        for ws in [" ", "\n", "\t", "\r"] {
+            assert!(full.advance(ws).is_none(), "{ws:?} past the bound");
+        }
+        assert!(full.advance(":").is_some(), "the colon is still allowed");
+        assert!(full.advance(": 1}").is_some_and(JsonState::can_stop));
+        assert!(
+            key.advance(&" ".repeat(MAX_WS + 1)).is_none(),
+            "one piece longer than the bound is refused whole"
+        );
+        // Every structural position is bounded the same way.
+        for prefix in [
+            "",
+            "{",
+            "{\"k\":",
+            "[",
+            "[1",
+            "{\"k\": 1",
+            "{\"k\": 1,",
+            "{}",
+        ] {
+            let gap = run(prefix)
+                .and_then(|s| s.advance(&" ".repeat(MAX_WS)))
+                .unwrap_or_else(|| panic!("{prefix:?} admits a full gap"));
+            assert!(gap.advance(" ").is_none(), "{prefix:?} bounds its gap");
+        }
+    }
+
+    #[test]
+    fn pretty_printed_json_is_still_accepted() {
+        let value = serde_json::json!({
+            "description": "A man in a coat.",
+            "tags": ["portrait", {"light": {"key": "soft", "fill": [1, 2.5, null]}}],
+            "nested": {"a": {"b": {"c": {"d": {"e": true}}}}}
+        });
+        let two_space = serde_json::to_string_pretty(&value).unwrap();
+        let mut four_space = Vec::new();
+        let mut ser = serde_json::Serializer::with_formatter(
+            &mut four_space,
+            serde_json::ser::PrettyFormatter::with_indent(b"    "),
+        );
+        serde::Serialize::serialize(&value, &mut ser).unwrap();
+        let four_space = String::from_utf8(four_space).unwrap();
+        let tabs = {
+            let mut out = Vec::new();
+            let mut ser = serde_json::Serializer::with_formatter(
+                &mut out,
+                serde_json::ser::PrettyFormatter::with_indent(b"\t"),
+            );
+            serde::Serialize::serialize(&value, &mut ser).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let crlf = four_space.replace('\n', "\r\n");
+        for doc in [
+            two_space,
+            four_space,
+            tabs,
+            crlf,
+            "\n{\"k\" : 1}\n".to_string(),
+        ] {
+            assert!(is_complete(&doc), "pretty-printed JSON is accepted: {doc}");
+        }
+        // Eight levels at four spaces after a CRLF is exactly the bound.
+        let deepest = format!("[\r\n{}1]", " ".repeat(32));
+        assert!(is_complete(&deepest));
+    }
+
+    #[test]
+    fn the_observed_runaway_cannot_continue_with_whitespace() {
+        let key = run(RUNAWAY_PREFIX).expect("the observed prefix is a valid JSON prefix");
+        assert!(!key.can_stop());
+        let mut gap = key.advance("\n").expect("a line break after the key");
+        let mut spaces = 1;
+        while let Some(next) = gap.advance(" ") {
+            gap = next;
+            spaces += 1;
+            assert!(spaces <= MAX_WS, "the whitespace run must end at the bound");
+        }
+        assert_eq!(spaces, MAX_WS);
+        assert!(gap.advance(":").is_some(), "only the colon continues");
+        assert!(gap.advance("\"").is_none());
+    }
+
+    /// The same runaway driven through the token mask, over a vocabulary shaped like a BPE
+    /// tokenizer's: single and multi-space runs, newline-plus-indent pieces, and pieces that mix
+    /// whitespace with structure.
+    #[test]
+    fn the_mask_ends_a_whitespace_run_and_never_dead_ends() {
+        let pieces = [
+            "\n",                    // 0
+            " ",                     // 1
+            "  ",                    // 2
+            "    ",                  // 3
+            "        ",              // 4
+            "                ",      // 5: 16 spaces
+            "\n    ",                // 6
+            ":",                     // 7
+            ": \"",                  // 8
+            " :",                    // 9
+            "\"",                    // 10
+            "}",                     // 11
+            "x",                     // 12
+            ",\n    \"",             // 13
+            "",                      // 14: stop
+            &" ".repeat(MAX_WS + 1), // 15: one piece longer than the bound
+        ];
+        let t = table(&pieces);
+        let stop = 14u32;
+        let mut c = JsonConstraint::new(&t, [stop]);
+        assert!(c.accept_text(RUNAWAY_PREFIX));
+        let m = c.allowed().to_vec();
+        assert!(
+            m[7] && m[8] && m[9],
+            "colon pieces, with or without a leading space"
+        );
+        assert!(!m[15], "a whitespace piece longer than the bound is masked");
+        assert!(!m[10] && !m[11] && !m[12] && !m[stop as usize]);
+
+        // A sampler that always takes the longest whitespace piece the mask admits.
+        let mut steps = 0;
+        loop {
+            let (_, _, any) = c.allowed_packed_with_id();
+            assert!(any, "the mask always leaves a legal token");
+            let m = c.allowed().to_vec();
+            assert!(m[7], "the colon stays allowed at every step");
+            let Some(ws) = [5usize, 4, 3, 2, 1, 0, 6].into_iter().find(|&id| m[id]) else {
+                break;
+            };
+            c.accept(ws as u32);
+            steps += 1;
+            assert!(steps <= MAX_WS, "whitespace must run out");
+        }
+        let m = c.allowed().to_vec();
+        let allowed: Vec<usize> = (0..pieces.len()).filter(|&id| m[id]).collect();
+        assert_eq!(
+            allowed,
+            vec![7, 8],
+            "only pieces that start with the colon remain"
+        );
+
+        // A piece holding whitespace and structure resets the run.
+        c.accept(8); // ": \""
+        assert!(c.accept_text("v\""));
+        assert!(c.allows_text(",\n    \""));
+        c.accept(13);
+        assert!(c.accept_text("k\":1}"));
+        assert!(c.can_stop());
+
+        // After the document, trailing whitespace is bounded too and stop stays allowed.
+        assert!(c.accept_text(&" ".repeat(MAX_WS)));
+        let m = c.allowed().to_vec();
+        let allowed: Vec<usize> = (0..pieces.len()).filter(|&id| m[id]).collect();
+        assert_eq!(allowed, vec![stop as usize], "only the stop token remains");
     }
 
     #[test]
