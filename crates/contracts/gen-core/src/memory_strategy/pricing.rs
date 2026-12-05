@@ -5028,7 +5028,7 @@ mod sw_7047_chained_pricing_tests {
             ChainedDenoisePassEntry::new(4, 1.0),
             ChainedDenoisePassEntry {
                 steps: Some(4),
-                denoise: Some(0.5),
+                denoise: Some(1.0),
                 transition: Some(ChainedDenoiseTransitionMode::Continue),
                 ..Default::default()
             },
@@ -5041,7 +5041,10 @@ mod sw_7047_chained_pricing_tests {
                     feature_id: ChainedDenoisePassesFeature::ID.into(),
                     parameters: FeatureParameters::ChainedDenoisePasses {
                         spec: continue_spec,
-                        pass_schedules: Vec::new(),
+                        pass_schedules: vec![
+                            vec![1.0, 0.875, 0.75, 0.625, 0.5],
+                            vec![0.5, 0.375, 0.25, 0.125, 0.0],
+                        ],
                     },
                 }],
                 &limits,

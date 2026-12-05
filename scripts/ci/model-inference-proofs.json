@@ -308604,11 +308604,11 @@
     }
   },
   {
-    "package": "candle-audio-mmaudio",
+    "package": "candle-audio-stable-audio-3",
     "target": "chained_denoise_proof",
     "target_kind": "test",
-    "fqn": "sw7049_cuda_mmaudio_small_16k_chained_denoise_proof",
-    "source": "crates/audio/candle-audio-mmaudio/tests/chained_denoise_proof.rs",
+    "fqn": "sw7049_cuda_sa3_small_sfx_chained_denoise_proof",
+    "source": "crates/audio/candle-audio-stable-audio-3/tests/chained_denoise_proof.rs",
     "cargo_target_metadata": {
       "name": "chained_denoise_proof",
       "kind": [
@@ -308627,23 +308627,22 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "crates/audio/candle-audio-mmaudio/tests/chained_denoise_proof.rs::sw7049_cuda_mmaudio_small_16k_chained_denoise_proof; caller-provisioned MMAudio + DFN5B-CLIP snapshots",
-    "configuration_source": "crates/audio/candle-audio-mmaudio/tests/chained_denoise_proof.rs::sw7049_cuda_mmaudio_small_16k_chained_denoise_proof",
+    "fixture_identity": "crates/audio/candle-audio-stable-audio-3/tests/chained_denoise_proof.rs::sw7049_cuda_sa3_small_sfx_chained_denoise_proof; caller-provisioned Stable Audio 3 small-sfx snapshot",
+    "configuration_source": "crates/audio/candle-audio-stable-audio-3/tests/chained_denoise_proof.rs::sw7049_cuda_sa3_small_sfx_chained_denoise_proof",
     "required_environment": [
-      "MMAUDIO_CLIP_SNAPSHOT",
-      "MMAUDIO_MMAUDIO_SNAPSHOT"
+      "SA3_SMALL_SFX_SNAPSHOT"
     ],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, finite non-silent PCM, measurable divergence vs 8-step baseline, deterministic replay within frozen tolerance, populated ChainedDenoiseExecutionReport (2 passes, 10 outer steps), JSON receipt emitted to SW7049_PROOF_OUT_DIR, exact late static actual-FQN BODY",
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/audio/candle-audio-mmaudio/tests/chained_denoise_proof.rs::sw7049_cuda_mmaudio_small_16k_chained_denoise_proof",
+      "source_identity": "crates/audio/candle-audio-stable-audio-3/tests/chained_denoise_proof.rs::sw7049_cuda_sa3_small_sfx_chained_denoise_proof",
       "requirements": [
         {
-          "slot": "mmaudio-small-16k-model-weights",
+          "slot": "sa3-small-sfx-model-weights",
           "role": "tensor-input",
           "readers": [
-            "candle-core::PthTensors::get"
+            "candle-core::safetensors::MmapedSafetensors::new"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,

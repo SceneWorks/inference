@@ -10257,7 +10257,7 @@ mod tests {
                 .map(|idx| {
                     let mut entry = crate::ChainedDenoisePassEntry::new(1, 1.0);
                     if idx > 0 {
-                        entry.transition = Some(crate::ChainedDenoiseTransitionMode::Continue);
+                        entry.transition = Some(crate::ChainedDenoiseTransitionMode::Renoise);
                     }
                     entry
                 })
