@@ -7312,6 +7312,55 @@ fn a_block_draft_tree_verifies_an_image_request() {
     );
 }
 
+/// SW-F394: `sequence_logits` traces an image request through a Qwen3.5 vision provider. Its
+/// template renders message text only, so the image becomes placeholder text first, as it does for
+/// generation; the image's 64 features then land on the prompt's image tokens.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sequence_logits_traces_an_image_request_through_a_qwen35_vision_provider() {
+    use core_llm::{Content, Role};
+    let provider = qwen35_vl_provider_with_block_draft(core_llm::BlockDraftFormat::DFlash2);
+    let image_token = provider.vision.as_ref().unwrap().image_token_id;
+    let image = Content::Image(synthetic_image(256, 256, 0));
+    let text = Content::text("t3 t7 t11 t2 t7 t11 t3 t7 t11 t2");
+    for (id, content) in [
+        ("image_then_text", vec![image.clone(), text.clone()]),
+        ("text_then_image", vec![text, image]),
+    ] {
+        let request = TextLlmRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content,
+                thinking: None,
+                tool_calls: Vec::new(),
+            }],
+            max_new_tokens: 4,
+            ..Default::default()
+        };
+        let continuation = [5u32, 9, 13];
+        let mut rows = 0;
+        let inputs = provider
+            .sequence_logits(&request, &continuation, &mut |row| {
+                assert!(row.iter().all(|logit| logit.is_finite()));
+                rows += 1;
+            })
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        let images = inputs.ids.iter().filter(|&&t| t == image_token).count();
+        assert_eq!(images, 64, "{id}");
+        assert!(inputs.ids.ends_with(&[5, 9, 13]), "{id}");
+        assert_eq!(rows, inputs.ids.len(), "{id}");
+        assert!(inputs.positions.iter().all(|p| p.len() == rows));
+        assert!(!inputs.pixels.is_empty());
+        assert!(
+            !inputs.image_features.is_empty() && inputs.image_features.len().is_multiple_of(64)
+        );
+    }
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED provider::tests::sequence_logits_traces_an_image_request_through_a_qwen35_vision_provider"
+    );
+}
+
 /// A `block_draft` request's activations — the target's tapped rows the draft reads among them —
 /// are priced at the target's compute element: an f32 element (a Prism target's priced compute)
 /// holds exactly twice a bf16 one's, and the provider passes its own geometry's element.

@@ -5051,6 +5051,44 @@ fn prompt_lookup_is_greedy_exact_on_a_qwen35_multimodal_request() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::prompt_lookup_is_greedy_exact_on_a_qwen35_multimodal_request");
 }
 
+/// SW-F394: `sequence_logits` traces an image request through a Qwen3.5 vision provider. Its
+/// template renders message text only, so the image becomes placeholder text first, as it does for
+/// generation; the image's 64 features then land on the prompt's image tokens.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sequence_logits_traces_an_image_request_through_a_qwen35_vision_provider() {
+    let (_dir, provider) = synthetic_qwen35_vl_provider();
+    let image_token = provider.vision.as_ref().unwrap().image_token_id;
+    for prompt in image_fixture_prompts() {
+        let request = core_llm_testkit::bench_request(
+            &prompt,
+            core_llm::Speculative::Off,
+            &core_llm::Sampling::greedy(),
+            4,
+        );
+        let continuation = [5u32, 9, 13];
+        let mut rows = 0;
+        let inputs = provider
+            .sequence_logits(&request, &continuation, &mut |row| {
+                assert!(row.iter().all(|logit| logit.is_finite()));
+                rows += 1;
+            })
+            .unwrap_or_else(|e| panic!("{}: {e}", prompt.id));
+        let images = inputs.ids.iter().filter(|&&id| id == image_token).count();
+        assert_eq!(images, 64, "{}", prompt.id);
+        assert!(inputs.ids.ends_with(&[5, 9, 13]), "{}", prompt.id);
+        assert_eq!(rows, inputs.ids.len(), "{}", prompt.id);
+        assert!(inputs.positions.iter().all(|p| p.len() == rows));
+        assert!(!inputs.pixels.is_empty());
+        assert!(
+            !inputs.image_features.is_empty() && inputs.image_features.len().is_multiple_of(64)
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::sequence_logits_traces_an_image_request_through_a_qwen35_vision_provider");
+}
+
 /// sc-24446 (epic sc-24432 E1, E8): a Qwen3-VL (generic-causal) multimodal request decodes
 /// on the engine — its DeepStack / M-RoPE prefill fills the engine's step cache — and the
 /// engine's `off` stream is the reference loop's, token event for token event, on both image
