@@ -42,11 +42,10 @@ jobs:
   # both (the pre-epic one in its own persistent target directory beside the shared one) with the
   # commit and dirty flag stamped at compile time, so a stale binary is refused, not measured.
   #
-  # The box has two RTX PRO 6000s and CI's CUDA lanes use cuda:0. The campaign card is bound by
-  # UUID (SW-7200): `Select the campaign card by UUID` sets CUDA_VISIBLE_DEVICES to
-  # DECODE_BENCH_CUDA_UUID through the trusted System32 nvidia-smi and refuses when it is absent,
-  # so candle-llm's device 0 is that card whatever its index (`CUDA_DEVICE_ORDER=PCI_BUS_ID` keeps
-  # CUDA's numbering nvidia-smi's).
+  # The box has two identical RTX PRO 6000s. Once the builds are done, the runner script takes
+  # whichever has the room for the largest row, waits up to an hour for one, and holds the
+  # host-global lock on it for the whole campaign: processes that are compared run on one card.
+  # `summary.json` records the card under `card`.
   #
   # `timeout-minutes: 600` is a runaway guard, not a budget: two cold `--release --features cuda`
   # builds, then every row's runs back to back. Re-size it from the first campaign that completes.
@@ -65,9 +64,6 @@ jobs:
       DECODE_BENCH_PRE_EPIC_TARGET: ${{ github.workspace }}/../cargo-target-pre-epic
       # SW-7200: where a matrix's `hub:` pins are bound and staged.
       MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
-      # SW-7200: the card the campaign is measured on, selected by UUID: the step below sets
-      # CUDA_VISIBLE_DEVICES to it (fail closed when it is absent), so no index is assumed.
-      DECODE_BENCH_CUDA_UUID: GPU-e4b79931-7be6-f216-460a-f5405cfafffe
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       # The bottom rung of the arch ladder, not the hardware — see the note on `same-l-cuda`.
       CUDA_COMPUTE_CAP: "80"
@@ -117,10 +113,6 @@ jobs:
       - name: Copy the baseline driver into the pre-epic checkout
         shell: cmd
         run: copy /Y crates\contracts\core-llm\core-llm-testkit\baseline\speculative_bench_baseline.rs ..\inference-pre-epic\crates\llm\candle-llm\tests\speculative_bench_baseline.rs || exit /b 1
-      # Records every card's uuid / bus id and binds the campaign card by UUID, fail closed.
-      - name: Select the campaign card by UUID
-        shell: cmd
-        run: call scripts\ci\real-weights\candle-decode-speedups-bench\select-the-campaign-card-by-uuid.cmd
       # The runner builds both checkouts first (stamped: `SPECULATIVE_BENCH_BUILD_GIT_SHA`), then
       # alternates the epic and baseline processes per row.
       - name: Build both checkouts and run every matrix row (epic and baseline alternating)
@@ -156,17 +148,20 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'decode-speedups-bench-mlx'
     # The default runner is rw-starvector (nax-macos, the owner's dev Mac, used only on a loan).
     # Set "runner":"rw-llm" in the matrix for nax-macos-2, whose hub cache starts empty: only
-    # `hub:` pins are fetched there, so its rows must use `hub:` pins. Any other value runs on
+    # `hub:` pins are fetched there, so its rows must use `hub:` pins. Both Macs carry `rw-llm` now:
+    # "cv-validation" is the label only nax-macos-2 has. Any other value runs on
     # rw-starvector and the matrix validator refuses it once the job starts.
-    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.decode_bench_matrix || '{}').runner == 'rw-llm' && 'rw-llm' || 'rw-starvector' }}"]
-    timeout-minutes: 180
+    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.decode_bench_matrix || '{}').runner == 'cv-validation' && 'cv-validation' || fromJSON(inputs.decode_bench_matrix || '{}').runner == 'rw-llm' && 'rw-llm' || 'rw-starvector' }}"]
+    # The budget, and the build and the copy of a `local_copy` snapshot (114 GB from the share take
+    # about 25 minutes), which the budget does not count.
+    timeout-minutes: 240
     env:
       DECODE_BENCH_MATRIX: ${{ inputs.decode_bench_matrix }}
       DECODE_BENCH_SNAPSHOT_QWEN38: ${{ vars.BONSAI_QWEN38_SNAPSHOT }}
       DECODE_BENCH_SNAPSHOT_BONSAI_MLX: ${{ vars.BONSAI_MLX_SNAPSHOT }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
       DECODE_BENCH_BUDGET_MINUTES: "100"
-      DECODE_BENCH_TARGET_DIR: ${{ fromJSON(inputs.decode_bench_matrix || '{}').runner == 'rw-llm' && format('{0}/../decode-speedups-bench-target', github.workspace) || '/Volumes/Models/sceneworks-ci/decode-speedups-bench/cargo-target' }}
+      DECODE_BENCH_TARGET_DIR: ${{ (fromJSON(inputs.decode_bench_matrix || '{}').runner == 'rw-llm' || fromJSON(inputs.decode_bench_matrix || '{}').runner == 'cv-validation') && format('{0}/../decode-speedups-bench-target', github.workspace) || '/Volumes/Models/sceneworks-ci/decode-speedups-bench/cargo-target' }}
     steps:
       - shell: bash
         name: Prepare the persistent build target
@@ -191,6 +186,10 @@ jobs:
         run: source scripts/ci/real-weights/mlx-decode-speedups-bench/stage-the-pinned-hub-snapshots.sh
       - name: Build and run every matrix row
         run: source scripts/ci/real-weights/mlx-decode-speedups-bench/run-every-matrix-row.sh
+      - name: Remove a snapshot copy a cancelled run left
+        if: always()
+        shell: bash
+        run: rm -rf "${DECODE_BENCH_SCRATCH:-}"
       - name: Keep the decode-speedups benchmark documents
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

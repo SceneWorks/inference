@@ -416,7 +416,7 @@ pub(crate) enum GdnRefusal {
     Dtype,
     /// The key head (`linear_key_head_dim`) is not one the kernel serves.
     KeyDim,
-    /// A layer variant with no fused kernel (the SenseNova conv wrapper).
+    /// A layer variant with no fused kernel (a verify tree over f32 gate math).
     Variant,
     /// The cache has no checkpoint ring to write the step's states into.
     NoRing,
@@ -1045,21 +1045,18 @@ fn depthwise_conv_traced(
 ) -> Result<(Tensor, ConvTrace)> {
     let (_b, s, c) = x.dims3()?;
     let kk = weight.dim(1)?; // kernel size K (weight is [C, K])
-    let conv_plan = if float_accumulate {
-        Err(GdnRefusal::Variant)
-    } else {
-        plan_fused_prep(x).and_then(|()| {
-            if weight.dtype() == DType::BF16 && conv_state.dtype() == DType::BF16 {
-                Ok(())
-            } else {
-                Err(GdnRefusal::Dtype)
-            }
-        })
-    };
+    let conv_plan = plan_fused_prep(x).and_then(|()| {
+        if weight.dtype() == DType::BF16 && conv_state.dtype() == DType::BF16 {
+            Ok(())
+        } else {
+            Err(GdnRefusal::Dtype)
+        }
+    });
     note_gdn(conv_plan);
     if conv_plan.is_ok() {
         // One kernel for the concat, the K-tap conv and the SiLU, bit-identical to the chain below.
-        let (cat, out) = candle_quant_kernels::gdn_conv_silu(conv_state, x, weight)?;
+        let (cat, out) =
+            candle_quant_kernels::gdn_conv_silu(conv_state, x, weight, float_accumulate)?;
         return Ok((
             out,
             ConvTrace {
@@ -1491,6 +1488,9 @@ pub struct DeltaNetCache {
     /// `(position, conv tail, SSM state)` entries the last prefill captured — compact copies,
     /// never views of the ring ([`captured`](Self::captured)).
     captured: Vec<(i32, Tensor, Tensor)>,
+    /// The captures are for a prefill that runs as several forwards
+    /// ([`capture_across`](Self::capture_across)).
+    across: bool,
     /// The per-row states of a tree verify forward not yet kept or dropped (feature SW-F328).
     tree: Option<TreeStates>,
 }
@@ -1578,6 +1578,7 @@ impl DeltaNetCache {
                 ring: None,
                 captures: Vec::new(),
                 captured: Vec::new(),
+                across: false,
                 tree: None,
             });
         };
@@ -1590,6 +1591,7 @@ impl DeltaNetCache {
             ring: None,
             captures: Vec::new(),
             captured: Vec::new(),
+            across: false,
             tree: None,
         };
         if self.ring.is_none() && self.conv_state.is_none() {
@@ -1913,7 +1915,11 @@ impl DeltaNetCache {
                 note_gdn(Err(GdnRefusal::NoRing));
                 gated_delta_recurrence(q, k, v, g, beta, self.ssm_state.as_ref()).and_then(
                     |(y, final_state)| {
-                        Ok((y, (conv.tail_after(t - 1)?.contiguous()?, final_state)))
+                        // A copy: a view would keep the whole forward's convolution input alive.
+                        Ok((
+                            y,
+                            (conv.tail_after(t - 1)?.force_contiguous()?, final_state),
+                        ))
                     },
                 )
             }
@@ -1943,19 +1949,30 @@ impl DeltaNetCache {
     /// the prefix cache's boundary snapshot taken inside one prefill forward (sc-24446). Read it
     /// back with [`captured`](Self::captured).
     pub fn capture_at(&mut self, position: i32) {
-        self.captures = vec![position];
+        self.capture_at_many(&[position]);
     }
 
     /// Ask the next [`advance_prefill`](Self::advance_prefill) to capture states at every boundary
     /// in `positions` strictly inside that prefill (SW-F356).
     pub fn capture_at_many(&mut self, positions: &[i32]) {
         self.captures = positions.to_vec();
+        self.across = false;
+    }
+
+    /// [`capture_at_many`](Self::capture_at_many) for a prefill that runs as several forwards: a
+    /// position past one forward waits for the next ones, one at a forward's end is captured too,
+    /// and the captured states stay until captures are asked for again or dropped.
+    pub fn capture_across(&mut self, positions: &[i32]) {
+        self.captures = positions.to_vec();
+        self.captured.clear();
+        self.across = true;
     }
 
     /// Drop pending captures the last forward did not consume (it failed before reaching this
     /// layer): a later prefill must never capture a stale boundary.
     pub fn clear_capture(&mut self) {
         self.captures.clear();
+        self.across = false;
     }
 
     /// The `(conv tail, SSM state)` the last prefill captured at `position`, or `None` when it
@@ -2009,8 +2026,14 @@ impl DeltaNetCache {
         }
         let offset = self.offset;
         let next = offset + t as i32;
-        self.captured.clear();
+        if !self.across {
+            self.captured.clear();
+        }
         let pending = std::mem::take(&mut self.captures);
+        if self.across {
+            self.captures = pending.iter().copied().filter(|&p| p > next).collect();
+        }
+        let at_end = self.across && pending.contains(&next);
         let mut cuts: Vec<usize> = pending
             .into_iter()
             .filter(|&p| p > offset && p < next)
@@ -2019,7 +2042,7 @@ impl DeltaNetCache {
         cuts.sort_unstable();
         cuts.dedup();
         let state = self.ssm_state.as_ref();
-        let (y, last, captured_list) = if cuts.is_empty() {
+        let (y, last, mut captured_list) = if cuts.is_empty() {
             let (y, last) = gated_delta_recurrence(q, k, v, g, beta, state)?;
             (y, last, Vec::new())
         } else {
@@ -2038,6 +2061,9 @@ impl DeltaNetCache {
             (y, last, list)
         };
         let conv_tail = conv.tail_after(t - 1)?;
+        if at_end {
+            captured_list.push((next, conv_tail.force_contiguous()?, last.clone()));
+        }
         match self.ring.as_mut() {
             Some(ring) => {
                 // The write reuses the slot of position `next - slots`: stop listing it first.
@@ -2061,11 +2087,12 @@ impl DeltaNetCache {
                 self.ssm_state = Some(ssm_state);
             }
             None => {
-                self.conv_state = Some(conv_tail.contiguous()?);
+                // A copy: a view would keep the whole forward's convolution input alive.
+                self.conv_state = Some(conv_tail.force_contiguous()?);
                 self.ssm_state = Some(last);
             }
         }
-        self.captured = captured_list;
+        self.captured.extend(captured_list);
         self.offset = next;
         Ok(y)
     }
@@ -2590,6 +2617,7 @@ impl DeltaNetCache {
             ring,
             captures: Vec::new(),
             captured: self.captured.clone(),
+            across: false,
             tree: None,
         })
     }

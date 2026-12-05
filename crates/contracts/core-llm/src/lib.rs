@@ -28,6 +28,8 @@
 //!   offered tools render into the chat template (`tools` context), and the model's `<tool_call>`
 //!   output (Qwen3.6 XML or JSON/Hermes) is parsed back into structure; paired with the request
 //!   [`tools`](TextLlmRequest::tools) field and the `supports_tools` capability.
+//! - [`qwen4`] — the tensor-free half of Qwen4 (`qwen4_moe`): its config, its n-gram hash and the
+//!   memory-mapped reader of its lookup table, and its chat format.
 //! - [`Scheduler`] — backend-neutral continuous-batching policy (admission + per-sequence retire).
 //! - [`PrefixIndex`] — backend-neutral shared-prefix KV-reuse policy (longest-match + LRU).
 //! - [`BlockAllocator`] — backend-neutral paged-KV block allocation policy (refcounts + free list).
@@ -83,6 +85,7 @@ pub mod prefix;
 pub mod prepare;
 pub mod prism;
 pub mod progress;
+pub mod qwen4;
 pub mod registry;
 pub mod report;
 pub mod request;
@@ -117,7 +120,8 @@ pub use adapter::{
 };
 pub use block_draft::{
     block_draft_capabilities, block_draft_capabilities_for_tier, block_draft_refusal_reason,
-    BlockDraftConfig, BlockDraftFormat, BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision,
+    measured_block_draft_capabilities, measured_block_draft_depth, BlockDraftConfig,
+    BlockDraftFamily, BlockDraftFormat, BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision,
     BlockDraftRefusal, BlockDraftTarget, BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH,
     BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH, BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH,
     BLOCK_DRAFT_GROUP_SIZE, BLOCK_DRAFT_RECOMMENDED_DEPTH, BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS,
@@ -155,13 +159,13 @@ pub use load_activity::{
     LoadActivity, LoadActivityContext, LoadActivityFile, LoadActivityObserver, LoadActivityPhase,
     LoadActivityScope,
 };
-pub use message::{AudioRef, Content, ImageRef, Message, Role, VideoRef};
+pub use message::{merged_frame_timestamps, AudioRef, Content, ImageRef, Message, Role, VideoRef};
 pub use mtp_head::{
     admit_companion_head, check_companion_unused, companion_head_fallback,
     companion_head_payload_bytes, companion_head_weight_source, companion_mtp_prefix,
-    native_mtp_plan, read_companion_mtp_config, CompanionMtpGeometry, NativeMtp,
-    COMPANION_MTP_ALREADY_NATIVE, COMPANION_MTP_DROPPED, COMPANION_MTP_FAMILY_REFUSAL,
-    COMPANION_MTP_MODEL_TYPE, COMPANION_MTP_MOE_REFUSAL,
+    native_mtp_left_out, native_mtp_not_admitted, native_mtp_plan, read_companion_mtp_config,
+    CompanionMtpGeometry, NativeMtp, COMPANION_MTP_ALREADY_NATIVE, COMPANION_MTP_DROPPED,
+    COMPANION_MTP_FAMILY_REFUSAL, COMPANION_MTP_MODEL_TYPE, COMPANION_MTP_MOE_REFUSAL,
 };
 pub use output::{
     Channel, FinishReason, GenerationTimings, MtpStats, StreamEvent, TextLlmOutput, Usage,
@@ -214,12 +218,13 @@ pub use request::{
 };
 pub use resource::{
     admit_draft_load, admit_load_memory, admit_request_memory, admit_request_memory_with_geometry,
-    available_host_memory_bytes, checkpoint_payload_bytes, checkpoint_staging_bytes,
-    effective_memory_budget, estimate_chunked_request_bytes,
+    admit_working_room, available_host_memory_bytes, checkpoint_payload_bytes,
+    checkpoint_staging_bytes, effective_memory_budget, estimate_chunked_request_bytes,
     estimate_chunked_request_bytes_with_recurrent_copies, estimate_request_bytes,
     estimate_request_bytes_with_recurrent_copies, estimate_tiled_request_bytes_with_kv_bytes,
     estimate_tiled_request_bytes_with_recurrent_copies, operational_memory_override,
     tiled_prefill_activation_bytes, LlmMemoryGeometry, AVAILABLE_MEMORY_OVERRIDE,
+    DESCRIBED_PICTURE_SIDE, DESCRIBE_REQUEST_TOKENS,
 };
 pub use schedule::{Scheduler, SeqId, SeqSpec};
 pub use seal::{
@@ -235,30 +240,32 @@ pub use speculative::tree::{
 };
 pub use speculative::{
     accept_greedy_run, accept_token, auto_block_draft_decision, auto_block_draft_tier,
-    auto_prefers_block_draft, decode_clock, demotion_threshold, draft_compatibility,
-    draft_load_refusal, draft_model_capabilities, draft_refusal, draft_tokenizer_refusal,
-    draft_unpriced_refusal, fit_draft_context, greedy_commit, ngram_peek_match_len, ngram_propose,
-    no_proposer_fallback, prompt_lookup_capabilities, resolve_auto_candidates, resolve_speculative,
-    resolve_speculative_with, settle_draft, verify_depth_bound, with_decode_clock,
-    withdraws_auto_block_draft, withdraws_auto_draft_model, Acceptance, AcceptanceMonitor,
-    AdaptiveAction, AdaptiveSpeculativeController, AdaptiveStepInput, AdaptiveStepPlan,
-    AutoBlockDraftDecision, AutoCandidate, AutoCandidateContext, AutoSpeculativePlan, DecodeClock,
-    DemotionBasis, MonitorDecision, PlainDecode, ProposerKind, ResidentQuantization,
-    SpeculativePlan, SpeculativeResolution, StepCost, StepObservation, WallClock,
-    ACCEPTANCE_PROBE_VERIFIES, ADAPTIVE_COOLDOWN_VERIFIES, ADAPTIVE_GROW_ACCEPTANCE_RATIO,
-    ADAPTIVE_LOOKUP_DRY_STEPS, ADAPTIVE_LOOKUP_TRIGGER_MATCHES, ADAPTIVE_MAX_DEPTH_CHANGES,
-    ADAPTIVE_MAX_SWITCHES, ADAPTIVE_MAX_TREE_RESIZES, ADAPTIVE_PROBE_MIN_TIMED_STEPS,
-    ADAPTIVE_PROBE_STEPS, ADAPTIVE_SHRINK_ACCEPTANCE_RATIO, ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN,
-    ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO, ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO,
-    ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO, ADAPTIVE_UNTIMED_SWITCH_GAIN,
-    AUTO_BLOCK_DRAFT_DECISIONS, AUTO_BLOCK_DRAFT_NOT_ADMITTED, AUTO_DRAFT_MODEL_NOT_ADMITTED,
-    CANDLE_MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT, CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_AT_ONE_DRAFT,
+    auto_depth_not_admitted, auto_prefers_block_draft, decode_clock, demotion_threshold,
+    draft_compatibility, draft_load_refusal, draft_model_capabilities, draft_refusal,
+    draft_tokenizer_refusal, draft_unpriced_refusal, fit_draft_context, greedy_commit,
+    ngram_peek_match_len, ngram_propose, no_proposer_fallback, prompt_lookup_capabilities,
+    resolve_auto_candidates, resolve_speculative, resolve_speculative_with, settle_draft,
+    verify_depth_bound, with_decode_clock, withdraws_auto_block_draft, withdraws_auto_draft_model,
+    withdraws_mtp, Acceptance, AcceptanceMonitor, AdaptiveAction, AdaptiveSpeculativeController,
+    AdaptiveStepInput, AdaptiveStepPlan, AutoBlockDraftDecision, AutoCandidate,
+    AutoCandidateContext, AutoSpeculativePlan, DecodeClock, DemotionBasis, MonitorDecision,
+    PlainDecode, ProposerKind, ResidentQuantization, SpeculativePlan, SpeculativeResolution,
+    StepCost, StepObservation, WallClock, ACCEPTANCE_PROBE_VERIFIES, ADAPTIVE_COOLDOWN_VERIFIES,
+    ADAPTIVE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_LOOKUP_DRY_STEPS, ADAPTIVE_LOOKUP_TRIGGER_MATCHES,
+    ADAPTIVE_MAX_DEPTH_CHANGES, ADAPTIVE_MAX_SWITCHES, ADAPTIVE_MAX_TREE_RESIZES,
+    ADAPTIVE_PROBE_MIN_TIMED_STEPS, ADAPTIVE_PROBE_STEPS, ADAPTIVE_SHRINK_ACCEPTANCE_RATIO,
+    ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN, ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO,
+    ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO,
+    ADAPTIVE_UNTIMED_SWITCH_GAIN, AUTO_BLOCK_DRAFT_DECISIONS, AUTO_BLOCK_DRAFT_NOT_ADMITTED,
+    AUTO_DRAFT_MODEL_NOT_ADMITTED, CANDLE_MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT,
+    CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_AT_ONE_DRAFT,
     CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_PER_EXTRA_DRAFT, CAPTIONER_NO_PREFIX_CACHE,
     CAPTIONER_NO_PROPOSER, CLEAR_LOSS_CONFIDENCE_Z, CLEAR_LOSS_GAIN, CLEAR_LOSS_MIN_TIMED_STEPS,
     DRAFT_MODEL_NOT_LOADED, DRAFT_MODEL_RECOMMENDED_DEPTH, MAX_DRAFT_CATCHUP_TOKENS,
     MAX_MTP_CATCHUP_TOKENS, MEASURED_GAIN_MARGIN, MIN_TIMED_WINDOW_STEPS,
-    MTP_DEMOTE_BELOW_AT_ONE_DRAFT, MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT, MTP_RECOMMENDED_DEPTH,
-    NGRAM_PEEK_WINDOW_TOKENS, PLAIN_PROBE_MAX_STEPS, PLAIN_PROBE_STEPS, PROMPT_LOOKUP_DEMOTE_BELOW,
+    MTP_DEMOTE_BELOW_AT_ONE_DRAFT, MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT, MTP_NOT_ADMITTED,
+    MTP_RECOMMENDED_DEPTH, NGRAM_PEEK_WINDOW_TOKENS, PLAIN_PROBE_MAX_STEPS, PLAIN_PROBE_STEPS,
+    PROMPT_LOOKUP_DEMOTE_BELOW, PROMPT_LOOKUP_MAX_NGRAM, PROMPT_LOOKUP_NOT_ADMITTED,
     PROMPT_LOOKUP_RECOMMENDED_DEPTH, SHAPE_WARMUP_STEPS,
 };
 pub use starvector::{
@@ -275,7 +282,7 @@ pub use tap::{
     TapMaskMode, TapPolicy, TapPolicyError, TapSlot,
 };
 pub use template::{
-    ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, RenderOptions,
+    ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, PromptSegment, RenderOptions,
 };
 pub use text_llm::{CompletedTextLlm, TextLlm};
 pub use thinking::{ThinkingSegmenter, ThinkingSpan};

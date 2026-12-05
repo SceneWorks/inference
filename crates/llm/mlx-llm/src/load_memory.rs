@@ -1,8 +1,12 @@
 //! Header-only upper bounds for the actual MLX checkpoint load paths.
 use crate::primitives::projection::QuantSpec;
+use core_llm::qwen4::{is_table_tensor, Qwen4Moe};
 use core_llm::{Error, LoadSpec, Result};
 use serde_json::Value;
 use std::{fs::File, io::Read, path::Path};
+
+/// What the tensors of a Qwen4 snapshot's own MTP head are named by.
+pub(crate) const MTP_HEAD: &str = "mtp.";
 
 fn overflow() -> Error {
     Error::Load("MLX load memory estimate overflow".into())
@@ -25,6 +29,22 @@ fn overflow() -> Error {
 /// Every safetensors bound adds the load's host heap ([`host_bytes`]).
 pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
     required_bytes_with_adapter(spec, None)
+}
+
+/// [`required_bytes`] of the Qwen4 snapshot `spec` names when it loads without its MTP head; `None`
+/// for a snapshot of another family or without a head this runtime runs.
+pub(crate) fn required_bytes_without_qwen4_head(spec: &LoadSpec) -> Result<Option<u64>> {
+    let path = spec.source_path();
+    if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+        return Ok(None);
+    }
+    let mut facts = SnapshotFacts::read(path)?;
+    if facts.qwen4_head()? != Some(core_llm::NativeMtp::Build) {
+        return Ok(None);
+    }
+    facts.drop_qwen4_head()?;
+    let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
+    facts.required(quant).map(Some)
 }
 
 /// Like [`required_bytes`], reusing an already-validated PEFT adapter when the caller has already
@@ -134,7 +154,8 @@ fn adapter_required_bytes(
 pub(crate) struct SnapshotFacts {
     pub(crate) config: Value,
     pub(crate) headers: Vec<Value>,
-    /// Total `*.safetensors` bytes ([`core_llm::checkpoint_payload_bytes`]).
+    /// Total `*.safetensors` bytes ([`core_llm::checkpoint_payload_bytes`]), without a Qwen4 lookup
+    /// table: its rows are read from disk as tokens need them, so loading holds none of it.
     pub(crate) payload: u64,
     /// `tokenizer.json` bytes (0 when absent).
     pub(crate) tokenizer_bytes: u64,
@@ -149,7 +170,16 @@ impl SnapshotFacts {
             File::open(dir.join("config.json")).map_err(|e| Error::Load(e.to_string()))?,
         )
         .map_err(|e| Error::Load(e.to_string()))?;
-        let tokenizer_bytes = match std::fs::metadata(dir.join("tokenizer.json")) {
+        let qwen4 = Qwen4Moe::from_config(&config)
+            .map_err(Error::Unsupported)?
+            .is_some();
+        let tokenizer = dir.join("tokenizer.json");
+        let tokenizer = if qwen4 && !tokenizer.is_file() {
+            dir.join("tokenizer-compat").join("tokenizer.json")
+        } else {
+            tokenizer
+        };
+        let tokenizer_bytes = match std::fs::metadata(tokenizer) {
             Ok(meta) => meta.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(Error::Load(e.to_string())),
@@ -158,6 +188,7 @@ impl SnapshotFacts {
             .map_err(crate::error::to_core)?
         {
             Some(shards) => shards,
+            None if qwen4 => core_llm::qwen4::weight_shards(dir)?,
             None => safetensors_shards(dir)?,
         };
         let mut payload = 0u64;
@@ -166,28 +197,94 @@ impl SnapshotFacts {
             payload = payload
                 .checked_add(path.metadata()?.len())
                 .ok_or_else(overflow)?;
-            headers.push(read_safetensors_header(path)?);
+            let mut header = read_safetensors_header(path)?;
+            if qwen4 {
+                for tensor in header_tensors(&header)? {
+                    if is_table_tensor(tensor.name) {
+                        payload = payload.checked_sub(tensor.stored).ok_or_else(overflow)?;
+                    }
+                }
+                if let Some(tensors) = header.as_object_mut() {
+                    tensors.retain(|name, _| !is_table_tensor(name));
+                }
+            }
+            headers.push(header);
         }
         let source_load_extra = source_load_extra(&shards, &headers)?;
-        Ok(Self {
+        let mut facts = Self {
             config,
             headers,
             payload,
             tokenizer_bytes,
             source_load_extra,
-        })
+        };
+        if let Some(core_llm::NativeMtp::Fallback(_)) = facts.qwen4_head()? {
+            facts.drop_qwen4_head()?;
+        }
+        Ok(facts)
+    }
+
+    /// Whether the snapshot stores the tensor `name`.
+    pub(crate) fn stores(&self, name: &str) -> bool {
+        self.headers.iter().any(|header| header.get(name).is_some())
+    }
+
+    /// What the load makes of a Qwen4 snapshot's own MTP head; `None` for another family.
+    fn qwen4_head(&self) -> Result<Option<core_llm::NativeMtp>> {
+        let Some(qwen4) = Qwen4Moe::from_config(&self.config).map_err(Error::Unsupported)? else {
+            return Ok(None);
+        };
+        let (layers, dedicated) = qwen4
+            .mtp
+            .map_or((0, false), |head| (head.layers, head.dedicated_embeddings));
+        let mut names = self
+            .headers
+            .iter()
+            .filter_map(Value::as_object)
+            .flat_map(|header| header.keys());
+        let stored = names.any(|name| name.starts_with(MTP_HEAD));
+        core_llm::native_mtp_plan(layers, dedicated, stored).map(Some)
+    }
+
+    /// Forget the head's tensors, which the load then does not read.
+    fn drop_qwen4_head(&mut self) -> Result<()> {
+        for header in &mut self.headers {
+            for tensor in header_tensors(header)? {
+                if tensor.name.starts_with(MTP_HEAD) {
+                    self.payload = self
+                        .payload
+                        .checked_sub(tensor.stored)
+                        .ok_or_else(overflow)?;
+                }
+            }
+            if let Some(tensors) = header.as_object_mut() {
+                tensors.retain(|name, _| !name.starts_with(MTP_HEAD));
+            }
+        }
+        Ok(())
     }
 
     /// The bound a load at `quant` is charged ([`required_bytes`]).
     pub(crate) fn required(&self, quant: Option<QuantSpec>) -> Result<u64> {
         let cell = LoadCell::of(&self.config, &self.headers, quant);
         let main = self.main_verified_arrays(&cell)?;
-        let arrays = if cell.is_in(MATERIALIZED_VERIFIED) {
-            let is_qwen35 = matches!(
-                cell.model_type.as_str(),
-                "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
-            );
-            let materialized = materialized_bound_for(&self.headers, quant, is_qwen35)?;
+        // The published Qwen4 checkpoint is 68 GiB beside its lookup table, so the two-copy floor
+        // refuses it on the Macs that hold it. It loads in the Qwen3.5 decoder's materialize-at-load
+        // order, whose bound counts every array of every tier. A source with a codec of its own is
+        // outside that bound here as it is for the other families.
+        let qwen4 =
+            cell.conversion.is_some() && matches!(Qwen4Moe::from_config(&self.config), Ok(Some(_)));
+        let arrays = if qwen4 || cell.is_in(MATERIALIZED_VERIFIED) {
+            let is_qwen35 = qwen4
+                || matches!(
+                    cell.model_type.as_str(),
+                    "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
+                );
+            // A Qwen4 load that quantizes stores the embedding and the LM head at 8 bits.
+            let vocabulary = quant
+                .filter(|_| qwen4)
+                .map(|spec| QuantSpec { bits: 8, ..spec });
+            let materialized = materialized_bound_for(&self.headers, quant, vocabulary, is_qwen35)?;
             main.map_or(materialized, |main| main.min(materialized))
         } else if let Some(main) = main {
             main
@@ -832,13 +929,20 @@ fn media_tensor(name: &str) -> bool {
 }
 
 /// Dense matrices the decoders read with load-time quantization requested but never quantize:
-/// the MoE router and shared-expert gate, and Qwen3.5's per-head decay / delta-strength inputs.
+/// the MoE router and shared-expert gate, Qwen3.5's per-head decay / delta-strength inputs, and the
+/// small matrices Qwen4 adds (stream mixers, attention index, lookup projections).
 /// (Embeddings and the LM head are excluded by name below; conv kernels by their width.)
-const NEVER_QUANTIZED: [&str; 4] = [
+const NEVER_QUANTIZED: [&str; 10] = [
     ".mlp.gate.weight",
     "shared_expert_gate.weight",
     "linear_attn.in_proj_a.weight",
     "linear_attn.in_proj_b.weight",
+    ".input_mix_weight_down.weight",
+    ".input_mix_weight_up.weight",
+    ".block_inject_weight.weight",
+    ".indexer.index_qk_proj.weight",
+    ".ple.key_proj.weight",
+    ".ple.value_proj.weight",
 ];
 
 /// The packed words + scales + biases a decoder tensor quantizes to at load, if it does: every
@@ -921,12 +1025,14 @@ fn qwen35_horiz_fused_name(name: &str) -> bool {
 /// Each buffer is charged one 16 KiB page of rounding (three for a quantized triple).
 #[cfg(test)]
 fn materialized_bound(headers: &[Value], quant: Option<QuantSpec>) -> Result<u64> {
-    materialized_bound_for(headers, quant, false)
+    materialized_bound_for(headers, quant, None, false)
 }
 
+/// `vocabulary` is the format a load gives the embedding and the LM head, when it quantizes them.
 fn materialized_bound_for(
     headers: &[Value],
     quant: Option<QuantSpec>,
+    vocabulary: Option<QuantSpec>,
     qwen35_horiz_fusion: bool,
 ) -> Result<u64> {
     let r = ALLOCATION_ROUNDING;
@@ -949,7 +1055,11 @@ fn materialized_bound_for(
             let cast = t.float() && t.dtype != "BF16" && !t.quant_part();
             let per_expert = expert_index(t.name).is_some();
             let vector = t.shape.len() <= 1;
-            let quantized = quantized_at_load(&t, quant)?;
+            let quantized =
+                match vocabulary.filter(|_| crate::snapshot::is_vocabulary_matrix(t.name)) {
+                    Some(spec) => Some(quantized_bytes(t.elements, spec)?),
+                    None => quantized_at_load(&t, quant)?,
+                };
             let horiz_fused = qwen35_horiz_fusion
                 && !t.quant_part()
                 && !vector
@@ -1466,7 +1576,7 @@ mod tests {
                 );
                 assert_eq!(
                     required(&dir, Some(quantize)),
-                    materialized_bound_for(&facts.headers, Some(q), model_type == "qwen3_5")
+                    materialized_bound_for(&facts.headers, Some(q), None, model_type == "qwen3_5")
                         .unwrap()
                         + H,
                     "{model_type} {quantize:?}"

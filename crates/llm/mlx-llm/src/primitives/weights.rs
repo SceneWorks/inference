@@ -39,6 +39,9 @@ pub struct Weights {
     /// consumed them (sc-24446). Still [`contained`](Weights::contains) — layout probes keep
     /// answering — but no longer readable.
     released: HashSet<String>,
+    /// The snapshot directory a Qwen4 lookup table is read from. The table is far larger than
+    /// memory, so none of its tensors is in `tensors`.
+    pub(crate) lookup_dir: Option<std::path::PathBuf>,
 }
 
 /// What [`Weights::materialize_groups`] did, for the load's tests and probes.
@@ -64,7 +67,7 @@ pub const MATERIALIZE_PACE_SLACK_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The process's `phys_footprint` (macOS `rusage_info_v4`), for pacing a materialization against
 /// the Metal driver's asynchronous buffer release.
-mod footprint {
+pub(crate) mod footprint {
     use std::time::{Duration, Instant};
 
     extern "C" {
@@ -72,7 +75,7 @@ mod footprint {
     }
 
     /// The current footprint, or `0` if the kernel will not say (pacing then never waits).
-    pub(super) fn current() -> u64 {
+    pub(crate) fn current() -> u64 {
         let mut info = [0u64; 64];
         // SAFETY: `info` outlives the call and is larger than `rusage_info_v4`.
         let rc = unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) };
@@ -83,8 +86,16 @@ mod footprint {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// How often this thread waited.
+        pub(crate) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Wait (bounded) until `read` reports at most `limit`; how long it waited.
-    pub(super) fn wait_until_at_most(read: &mut dyn FnMut() -> u64, limit: u64) -> Duration {
+    pub(crate) fn wait_until_at_most(read: &mut dyn FnMut() -> u64, limit: u64) -> Duration {
+        #[cfg(test)]
+        WAITS.set(WAITS.get() + 1);
         let start = Instant::now();
         while read() > limit && start.elapsed() < MAX_WAIT {
             std::thread::sleep(Duration::from_millis(2));
@@ -92,7 +103,7 @@ mod footprint {
         start.elapsed()
     }
 
-    /// The longest one group waits: the driver's release was measured at ≤ 1.25 s.
+    /// The longest one wait: the driver's release was measured at ≤ 1.25 s.
     const MAX_WAIT: Duration = Duration::from_secs(3);
 }
 
@@ -117,6 +128,7 @@ impl Weights {
             source_reads: Default::default(),
             accessed: RefCell::new(HashSet::new()),
             released: HashSet::new(),
+            lookup_dir: None,
         }
     }
 
@@ -192,6 +204,24 @@ impl Weights {
 
     pub(crate) fn from_shards(shards: Vec<std::path::PathBuf>) -> Result<Self> {
         Self::from_selected_shards(&shards, |_| true)
+    }
+
+    /// Load a Qwen4 snapshot without its lookup table, which
+    /// [`NgramTable`](core_llm::qwen4::NgramTable) reads row by row instead. Files that hold nothing
+    /// else are not opened.
+    pub(crate) fn from_lookup_dir(dir: &Path) -> Result<Self> {
+        let shards = core_llm::qwen4::weight_shards(dir).map_err(|e| Error::Msg(e.to_string()))?;
+        let weights =
+            Self::from_selected_shards(&shards, |key| !core_llm::qwen4::is_table_tensor(key))?;
+        Ok(Self {
+            lookup_dir: Some(dir.to_path_buf()),
+            ..weights
+        })
+    }
+
+    /// The snapshot directory of a Qwen4 model's lookup table.
+    pub(crate) fn lookup_dir(&self) -> Option<&Path> {
+        self.lookup_dir.as_deref()
     }
 
     /// Cooperative-cancel counterpart to [`Self::from_file`].
@@ -544,6 +574,11 @@ impl Weights {
         for key in accessed {
             self.tensors.remove(&key);
         }
+    }
+
+    /// Forget every tensor whose key starts with `prefix`, so that the load reads none of them.
+    pub(crate) fn remove_prefix(&mut self, prefix: &str) {
+        self.tensors.retain(|key, _| !key.starts_with(prefix));
     }
 
     /// Every stored key **not** yet read — the complement of the access set. A loader-conformance

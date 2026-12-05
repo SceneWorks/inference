@@ -1037,7 +1037,7 @@ fn causal_provider() -> LlamaProvider {
     )
 }
 
-fn qwen35_mtp_provider() -> LlamaProvider {
+pub(super) fn qwen35_mtp_provider() -> LlamaProvider {
     qwen35_provider(crate::decode::engine::tests::qwen35(true))
 }
 
@@ -1124,7 +1124,7 @@ fn spec_request(speculative: core_llm::Speculative) -> TextLlmRequest {
 }
 
 /// Generate, returning the output and the token ids the stream carried.
-fn run(provider: &LlamaProvider, req: &TextLlmRequest) -> (TextLlmOutput, Vec<u32>) {
+pub(super) fn run(provider: &LlamaProvider, req: &TextLlmRequest) -> (TextLlmOutput, Vec<u32>) {
     let mut ids = Vec::new();
     let out = provider
         .generate(req, &mut |ev| {
@@ -1324,9 +1324,9 @@ fn speculative_requests_emit_the_off_tokens_and_off_is_the_plain_loop() {
 
 /// sc-24446 (E5): `auto` reaches the engine with its acceptance monitor and an explicit
 /// proposer does not. The synthetic hybrid's random MTP head never drafts a token the target
-/// accepts, so `auto` (MTP at the recommended depth) is demoted after its first window and
-/// the report says where, while the same proposer asked for explicitly runs to the end; both
-/// stream exactly `off`'s tokens.
+/// accepts, so `auto` (MTP at the recommended depth) leaves it within its first window for prompt
+/// lookup, which the looping reply makes right (SW-7237), and the report says where, while the same
+/// proposer asked for explicitly runs to the end; both stream exactly `off`'s tokens.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn auto_is_demoted_and_an_explicit_proposer_is_not() {
@@ -1343,7 +1343,7 @@ fn auto_is_demoted_and_an_explicit_proposer_is_not() {
         core_llm::with_decode_clock(None, || run(&provider, &request(Speculative::Auto)));
     let explicit = Speculative::proposer(SpeculativeProposer::Mtp, MLX_ROW.recommended_depths.mtp);
     let (asked, asked_ids) = run(&provider, &request(explicit));
-    assert_eq!(auto_ids, off_ids, "a demoted run decodes plainly");
+    assert_eq!(auto_ids, off_ids);
     assert_eq!(asked_ids, off_ids);
     let auto = auto.decode.unwrap();
     let asked = asked.decode.unwrap();
@@ -1351,23 +1351,22 @@ fn auto_is_demoted_and_an_explicit_proposer_is_not() {
         (auto.proposer, asked.proposer),
         (ProposerKind::Mtp, ProposerKind::Mtp)
     );
-    assert_eq!(
-        (auto.accepted_tokens, asked.accepted_tokens),
-        (0, 0),
-        "the fixture head never pays"
-    );
-    assert_eq!(
-        auto.speculative_demoted_at,
-        Some(1 + u64::from(core_llm::ACCEPTANCE_PROBE_VERIFIES)),
-        "{auto:?}"
-    );
     assert_eq!(asked.speculative_demoted_at, None, "{asked:?}");
+    assert_eq!(asked.accepted_tokens, 0, "the fixture head never pays");
+    let asked_adaptive = asked.adaptive_speculative.as_ref().unwrap();
+    assert!(!asked_adaptive.adaptive && asked_adaptive.proposer_switches == 0);
+    let adaptive = auto.adaptive_speculative.as_ref().unwrap();
+    assert_eq!(adaptive.final_proposer, ProposerKind::PromptLookup);
     assert!(
-        auto.proposed_tokens < asked.proposed_tokens,
-        "auto stopped proposing: {} vs {}",
-        auto.proposed_tokens,
-        asked.proposed_tokens
+        adaptive.events.iter().any(|e| {
+            e.kind == core_llm::AdaptiveEventKind::ProbeStarted
+                && e.from_proposer == ProposerKind::Mtp
+                && e.verify_step <= u64::from(core_llm::ACCEPTANCE_PROBE_VERIFIES)
+        }),
+        "{adaptive:?}"
     );
+    assert!(auto.accepted_tokens > 0 && auto.verify_steps < asked.verify_steps);
+    assert!(auto.proposed_tokens < asked.proposed_tokens);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::auto_is_demoted_and_an_explicit_proposer_is_not");
 }
@@ -2877,7 +2876,14 @@ fn a_qwen35_second_turn_restores_the_boundary_state_and_matches_a_cold_run() {
         let held = provider.prefix_cache_resident_bytes();
         assert!(held > 0 && held <= estimate, "{held} > {estimate}");
 
-        for next in ["t5 t7", "t8 t2 t6"] {
+        // The second turn finds the first one's conversation. Asking something else after the same
+        // reply finds what the turn before it kept: that reply too.
+        let replied = chat(
+            vec![user.clone(), Message::assistant(out1.text.clone())],
+            speculative,
+        );
+        let replied = rendered_ids(&provider, &replied, false).len();
+        for (next, reused) in [("t5 t7", boundary), ("t8 t2 t6", replied)] {
             let turn = chat(
                 vec![
                     user.clone(),
@@ -2889,7 +2895,7 @@ fn a_qwen35_second_turn_restores_the_boundary_state_and_matches_a_cold_run() {
             let (out, ids) = run(&provider, &turn);
             let report = out.decode.unwrap();
             assert_eq!(
-                report.prefix_hit_tokens, boundary as u64,
+                report.prefix_hit_tokens, reused as u64,
                 "{speculative:?}: restored at the boundary"
             );
             assert_eq!(report.prefix_cache.path, "hit");
@@ -2958,10 +2964,10 @@ fn tiny_prefix_snapshot() -> crate::test_fixture::Fixture {
 
 /// Sets the operational memory override for one scope (the crate's tests run on one thread,
 /// `.cargo/config.toml`, so no other test observes it).
-struct MemoryOverride;
+pub(super) struct MemoryOverride;
 
 impl MemoryOverride {
-    fn set(bytes: u64) -> Self {
+    pub(super) fn set(bytes: u64) -> Self {
         std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, bytes.to_string());
         Self
     }
@@ -5757,11 +5763,9 @@ fn a_request_reclaims_the_prefix_cache_up_to_the_admission_boundary() {
             1,
             "reclaimed"
         );
-        assert_eq!(
-            provider.prefix.borrow().len(),
-            1,
-            "only this request's entry"
-        );
+        // The two prompts open alike, so the evicted entry was the one this request matched: it
+        // was held to the last, and the request runs without keeping one of its own.
+        assert!(provider.prefix.borrow().is_empty());
     }
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::a_request_reclaims_the_prefix_cache_up_to_the_admission_boundary");
@@ -7308,6 +7312,55 @@ fn a_block_draft_tree_verifies_an_image_request() {
     );
 }
 
+/// SW-F394: `sequence_logits` traces an image request through a Qwen3.5 vision provider. Its
+/// template renders message text only, so the image becomes placeholder text first, as it does for
+/// generation; the image's 64 features then land on the prompt's image tokens.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sequence_logits_traces_an_image_request_through_a_qwen35_vision_provider() {
+    use core_llm::{Content, Role};
+    let provider = qwen35_vl_provider_with_block_draft(core_llm::BlockDraftFormat::DFlash2);
+    let image_token = provider.vision.as_ref().unwrap().image_token_id;
+    let image = Content::Image(synthetic_image(256, 256, 0));
+    let text = Content::text("t3 t7 t11 t2 t7 t11 t3 t7 t11 t2");
+    for (id, content) in [
+        ("image_then_text", vec![image.clone(), text.clone()]),
+        ("text_then_image", vec![text, image]),
+    ] {
+        let request = TextLlmRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content,
+                thinking: None,
+                tool_calls: Vec::new(),
+            }],
+            max_new_tokens: 4,
+            ..Default::default()
+        };
+        let continuation = [5u32, 9, 13];
+        let mut rows = 0;
+        let inputs = provider
+            .sequence_logits(&request, &continuation, &mut |row| {
+                assert!(row.iter().all(|logit| logit.is_finite()));
+                rows += 1;
+            })
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        let images = inputs.ids.iter().filter(|&&t| t == image_token).count();
+        assert_eq!(images, 64, "{id}");
+        assert!(inputs.ids.ends_with(&[5, 9, 13]), "{id}");
+        assert_eq!(rows, inputs.ids.len(), "{id}");
+        assert!(inputs.positions.iter().all(|p| p.len() == rows));
+        assert!(!inputs.pixels.is_empty());
+        assert!(
+            !inputs.image_features.is_empty() && inputs.image_features.len().is_multiple_of(64)
+        );
+    }
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED provider::tests::sequence_logits_traces_an_image_request_through_a_qwen35_vision_provider"
+    );
+}
+
 /// A `block_draft` request's activations — the target's tapped rows the draft reads among them —
 /// are priced at the target's compute element: an f32 element (a Prism target's priced compute)
 /// holds exactly twice a bf16 one's, and the provider passes its own geometry's element.
@@ -7471,9 +7524,13 @@ fn auto_block_draft_decision_is_keyed_on_the_resident_draft_and_target() {
         let provider = qwen35_provider_with_block_draft(format);
         assert!(!provider.model.is_quantized(), "the tiny target is dense");
         assert_eq!(provider.auto_block_draft_key(), Some((format, R::Dense)));
-        let recorded =
-            core_llm::auto_block_draft_decision(core_llm::DecodeBackend::Mlx, format, "bf16")
-                .expect("bf16 entry recorded cleanly in AUTO_BLOCK_DRAFT_DECISIONS");
+        let recorded = core_llm::auto_block_draft_decision(
+            core_llm::DecodeBackend::Mlx,
+            core_llm::BlockDraftFamily::Qwen35,
+            format,
+            "bf16",
+        )
+        .expect("bf16 entry recorded cleanly in AUTO_BLOCK_DRAFT_DECISIONS");
         assert!(!recorded.prefer, "live real-weight BF16 bench pending");
         assert_eq!(provider.auto_prefers_block_draft(), recorded.prefer);
     }
@@ -8163,6 +8220,7 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         .map(|i| Qwen35BatchSlotGeom {
             admitted_prompt: 256 + i * 192,
             max_new_tokens: 256 + (i as u32 % 3) * 64,
+            qwen4_state: 0,
             single_prefill_workspace: 64 << 20,
         })
         .collect();
@@ -8621,6 +8679,7 @@ fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cance
     let base_slot = Qwen35BatchSlotGeom {
         admitted_prompt: longest_prompt,
         max_new_tokens: 6,
+        qwen4_state: 0,
         single_prefill_workspace: 0,
     };
     let single_slot_bytes = qwen35_batch_persistent_slot_bytes(batch_geom, base_slot).unwrap();
@@ -8754,6 +8813,7 @@ fn multimodal_pre_vision_prefix_caches_hit_for_plain_and_block_draft() {
                     .unwrap()
                     .1,
                 &req_b_plain.messages,
+                None,
             )
             .unwrap();
         let Decoder::Qwen35(qmodel) = &warm_provider.model else {
@@ -8763,6 +8823,7 @@ fn multimodal_pre_vision_prefix_caches_hit_for_plain_and_block_draft() {
         let mut cold_c = qmodel.new_cache();
         let cold_logits = qmodel
             .prefill_with_deepstack(
+                &mm_b.expanded_ids,
                 &mm_b.embeds,
                 [t.as_slice(), h.as_slice(), w.as_slice()],
                 &mut cold_c,
@@ -8782,7 +8843,14 @@ fn multimodal_pre_vision_prefix_caches_hit_for_plain_and_block_draft() {
         .unwrap();
         let (sfx_e, sfx_p, sfx_m) = slice_multimodal_suffix(&mm_b, pre_vision_len).unwrap();
         let split_logits = qmodel
-            .prefill_with_deepstack(&sfx_e, sfx_p, &mut split_c, sfx_m, &mm_b.deepstack)
+            .prefill_with_deepstack(
+                &mm_b.expanded_ids[pre_vision_len..],
+                &sfx_e,
+                sfx_p,
+                &mut split_c,
+                sfx_m,
+                &mm_b.deepstack,
+            )
             .unwrap();
         let host_f32 = |a: &Array| {
             a.as_dtype(mlx_rs::Dtype::Float32)

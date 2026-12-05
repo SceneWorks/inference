@@ -1,11 +1,11 @@
 //! The block-draft proposer (epic SW-F360, stories SW-7193 and SW-7194): a block draft
 //! ([`BlockDraft`] — DSpine or DFlash2, as the checkpoint's `architectures` name it) proposing a
-//! whole block per step from the Qwen35 target's hidden rows at its `target_layer_ids`, verified
-//! by the engine's ordinary linear verifier and rolled back through the hybrid's checkpoint ring
+//! whole block per step from the target's hidden rows (Qwen35 or Qwen4) at its `target_layer_ids`,
+//! verified by the engine's ordinary linear verifier and rolled back through the hybrid's checkpoint ring
 //! ([`CheckpointRingRollback`]).
 //!
 //! The target side is [`TappedQwen35`]: the Qwen35 hybrid whose hidden rows, when a proposer asks
-//! for them, are the **tapped** layer outputs rather than the final-normalized rows — so the
+//! for them, are the **tapped** layers' rows rather than the final-normalized rows — so the
 //! engine, the prefix-cache prefill and the rollback are the unchanged ones, and every row the
 //! engine hands the proposer (the prompt's at warm-up, `[cur, accepted…]` at each commit) is a
 //! row the draft reads.
@@ -42,9 +42,10 @@ use crate::models::{
 use crate::primitives::input_ids;
 use crate::primitives::projection::Projection;
 
-/// The Qwen35 hybrid as a block draft's target: its hidden rows are the outputs of `layers`
-/// (0-based), concatenated, and a forward returns at most the last `keep` of them (the draft's
-/// context window, E5 — a long prefill never holds every prompt row's taps).
+/// The Qwen35 hybrid or Qwen4 as a block draft's target: its hidden rows are the outputs of `layers`
+/// (0-based; of Qwen4's four streams, what the next layer's attention reads), concatenated, and a
+/// forward returns at most the last `keep` of them (the draft's context window, E5 — a long prefill
+/// never holds every prompt row's taps).
 pub struct TappedQwen35<'m> {
     /// The target.
     pub model: &'m Qwen35Model,
@@ -379,6 +380,10 @@ impl<'d> BlockDraftProposer<'d> {
                 None => model.lm_head_rows(ids),
             },
         )?;
+        // The candidates are column by column in memory on the CPU device: they are taken from a
+        // gather along the second axis, and its sort keeps the order.
+        let cand = crate::primitives::contiguous(&cand)?;
+        let table = crate::primitives::contiguous(&table)?;
         MlxExecPolicy::new().materialize_all([&cand, &table])?;
         self.draft_forwards += 1;
         let k = cand.shape()[1] as usize;
@@ -524,14 +529,21 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
             Error::Msg("BlockDraftProposer: no target rows for the committed tokens".into())
         })?;
         let draft = self.draft;
-        draft.append_context(self.context_mut()?, rows)
+        let context = self.context_mut()?;
+        draft.append_context(context, rows)?;
+        // The rows of a paused stretch (SW-7386) run now, behind the plain steps, and not at the
+        // next proposal, which may be several of these away.
+        if rows.shape()[1] > draft.config().block_size as i32 {
+            MlxExecPolicy::new().async_eval(context.arrays())?;
+        }
+        Ok(())
     }
 }
 
 /// The rows of the block a proposal of `depth` drafts runs (anchor included) for a draft trained
 /// on `block_size`-row blocks, with `budget` drafts left in the token budget. A causal draft's
 /// first rows are the same whatever follows them, so it runs only the rows it proposes. A
-/// non-causal one (the published DFlash2 drafts) conditions every row on the whole block: it runs
+/// non-causal one (the DFlash2 drafts for Qwen3.8) conditions every row on the whole block: it runs
 /// the block it was trained on — shortened only where the token budget ends, as the reference
 /// does — and proposes its first `depth` rows.
 fn block_len(causal: bool, block_size: usize, depth: usize, budget: usize) -> usize {

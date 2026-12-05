@@ -453,12 +453,21 @@ fn moss_frozen_hf_headless_profile_is_scoped_and_accounts_all_norm_arrays() {
         assert_eq!(native.precision, PrecisionProfile::Native);
         assert_eq!(hf.precision, PrecisionProfile::MossFrozenHf);
         assert!(hf.lm_head.is_none() && hf.mtp.is_none() && !hf.prism && !hf.quantized);
-        assert_eq!(hf.norm.dtype(), Dtype::Float32);
+        let OutputNorm::Rms(norm) = &hf.norm else {
+            panic!("a Qwen3 decoder ends in an RMS norm")
+        };
+        assert_eq!(norm.dtype(), Dtype::Float32);
         let mut norm_elements = cfg.hidden_size as usize;
         for layer in &hf.layers {
             assert_eq!(layer.precision, PrecisionProfile::MossFrozenHf);
-            assert_eq!(layer.input_ln.dtype(), Dtype::Float32);
-            assert_eq!(layer.post_ln.dtype(), Dtype::Float32);
+            let Residual::Normed {
+                input_ln, post_ln, ..
+            } = &layer.residual
+            else {
+                panic!("a Qwen3 layer normalizes one residual")
+            };
+            assert_eq!(input_ln.dtype(), Dtype::Float32);
+            assert_eq!(post_ln.dtype(), Dtype::Float32);
             norm_elements += 2 * cfg.hidden_size as usize;
             match &layer.mixer {
                 Mixer::Attn(a) => {
@@ -938,6 +947,7 @@ fn mtp_prefill_projects_only_last_row_and_warm_cache_matches_full() {
     let mut visual_cache = model.new_cache();
     let (visual_prefill_hidden, visual_last) = model
         .prefill_hidden_and_last_logits_from_embeds_with_deepstack(
+            ids.as_slice(),
             &embeds,
             [&positions, &positions, &positions],
             &mut visual_cache,
@@ -1367,13 +1377,14 @@ fn a_companion_heads_norms_are_applied_as_one_plus_w() {
     );
     Array::save_safetensors(tensors.iter().map(|(k, v)| (k.as_str(), v)), None, &path).unwrap();
     model.attach_companion_mtp(&head).unwrap();
-    let applied = model
-        .mtp
-        .as_ref()
-        .unwrap()
-        .pre_fc_norm_embedding
-        .as_dtype(Dtype::Float32)
-        .unwrap();
+    let MtpFusion::Joined {
+        pre_fc_norm_embedding,
+        ..
+    } = &model.mtp.as_ref().unwrap().fusion
+    else {
+        panic!("a Qwen3.5 head joins its two inputs");
+    };
+    let applied = pre_fc_norm_embedding.as_dtype(Dtype::Float32).unwrap();
     assert_eq!(applied.as_slice::<f32>(), [0.5f32; 128]);
 }
 
@@ -1640,6 +1651,7 @@ fn multimodal_mtp_seed_uses_fused_embeddings_and_matches_text_equivalent() {
     let mut visual_cache = model.new_cache();
     let (visual_hidden, visual_logits) = model
         .prefill_hidden_and_last_logits_from_embeds_with_deepstack(
+            &ids,
             prompt.embeddings,
             prompt.positions,
             &mut visual_cache,
@@ -2910,6 +2922,7 @@ fn deepstack_fused_path_consumes_features_and_differs() {
     let mut trait_cache = crate::decode::Decode::make_cache(&model);
     let via_trait = crate::models::VlmDecode::prefill_with_deepstack(
         &model,
+        &[],
         &spliced,
         [&t, &h, &w],
         trait_cache.as_mut(),
@@ -3436,6 +3449,7 @@ fn sensenova_refuses_foreign_cache_with_same_virtual_depth() {
     let foreign = Qwen35Cache {
         layers,
         loop_plan: None,
+        streams: None,
     };
     assert!(foreign
         .check_plan(&cfg)

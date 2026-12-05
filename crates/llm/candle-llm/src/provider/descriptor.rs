@@ -264,7 +264,8 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
         && matches!(
             Architecture::from_config(&v),
             Ok(Architecture::Qwen35) | Ok(Architecture::Qwen3Vl)
-        );
+        )
+        && Qwen4Moe::from_config(&v).is_ok();
     // Gemma 4 is deliberately absent: its vision path is loaded but unvalidated and therefore
     // unadvertised (see `gemma4_vision_is_validated`). The probe must agree with the loaded
     // descriptor, or a model-first vision-required load would resolve here and then be rejected.
@@ -380,5 +381,5 @@ pub fn can_load(spec: &LoadSpec) -> bool {
     if v.get("vision_config").is_some() && !serves_multimodal {
         return false;
     }
-    arch.is_ok()
+    arch.is_ok() && Qwen4Moe::from_config(&v).is_ok()
 }

@@ -185,9 +185,8 @@ pub struct DecodeRecord {
     pub prefix_cache_reason: Option<&'static str>,
     /// Multi-boundary prefix checkpoint report (`core_llm::DecodeReport::prefix_checkpoints`).
     pub prefix_checkpoints: Option<core_llm::PrefixCheckpointReport>,
-    /// Tokens generated when `auto`'s acceptance monitor demoted the speculative engine to
-    /// token-at-a-time steps (sc-24446) — see
-    /// [`core_llm::DecodeReport::speculative_demoted_at`]; `None` when nothing was demoted.
+    /// Tokens generated when `auto` stopped drafting for the rest of the request (sc-24446) — see
+    /// [`core_llm::DecodeReport::speculative_demoted_at`]; `None` when it ended drafting.
     pub speculative_demoted_at: Option<u64>,
     /// [`core_llm::DecodeReport::speculative_monitor`]; `None` when no monitor judged a window.
     pub speculative_monitor: Option<core_llm::MonitorDecision>,
@@ -656,6 +655,7 @@ mod tests {
             replayed: 0,
             eager: 7,
             captured: 0,
+            fallbacks: 7,
             fallback_reason: Some("deltanet_state_unstable"),
         })
         .with_nvfp4_projections(Nvfp4PathTally {
@@ -803,7 +803,7 @@ mod tests {
         assert_eq!(spec.logits_to_host_per_token(), Some(0.0));
         assert_eq!(spec.sampler.label(), "device");
         // sc-24446: the engine's demotion point reaches the record and its report; a plain record
-        // was never demoted.
+        // never drafted.
         assert_eq!(spec.speculative_demoted_at, Some(7));
         assert_eq!(spec.report(false).speculative_demoted_at, Some(7));
         assert_eq!(plain.report(false).speculative_demoted_at, None);
@@ -841,6 +841,7 @@ mod tests {
                 replayed: 3,
                 eager: 1,
                 captured: 1,
+                fallbacks: 0,
                 fallback_reason: None,
             });
         assert_eq!(record.cuda_graphs.label(), "mixed");

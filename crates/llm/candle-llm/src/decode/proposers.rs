@@ -152,7 +152,8 @@ impl<'a> MtpProposer<'a> {
         }
         self.warm(prompt, Some(prompt_hidden))?;
         let rows = prompt_hidden.dim(1)?;
-        let last_hidden = prompt_hidden.narrow(1, rows - 1, 1)?.copy()?;
+        // The row alone: `copy` of a view keeps a buffer as large as the whole prompt's rows.
+        let last_hidden = prompt_hidden.narrow(1, rows - 1, 1)?.force_contiguous()?;
         let cache = std::mem::replace(&mut self.cache, self.mtp.new_cache());
         self.after_cur = None;
         let end_boundary = MtpBoundary {
@@ -294,7 +295,7 @@ impl Proposer for MtpProposer<'_> {
             if let Some(boundary_len) = cap {
                 self.captured.push(MtpBoundary {
                     cache: self.cache.clone(),
-                    hidden: target_rows(boundary_len - 1, 1)?.copy()?,
+                    hidden: target_rows(boundary_len - 1, 1)?.force_contiguous()?,
                     len: boundary_len,
                 });
             }
@@ -311,13 +312,9 @@ impl Proposer for MtpProposer<'_> {
             Error::Msg("MtpProposer: no previous target hidden row for the draft step".into())
         })?;
         let k = ctx.max_drafts;
-        let (mut draft_logits, mut feedback) = self.mtp.step_ids(
-            ctx.cur_ids,
-            previous_hidden,
-            0,
-            ctx.position,
-            &mut self.cache,
-        )?;
+        let (mut draft_logits, mut feedback) =
+            self.mtp
+                .step(ctx.cur, previous_hidden, 0, ctx.position, &mut self.cache)?;
         self.after_cur = Some(self.cache.clone());
 
         if sampler.device_greedy() {
@@ -433,7 +430,9 @@ pub struct NgramProposer {
 
 impl Default for NgramProposer {
     fn default() -> Self {
-        Self { max_ngram: 3 }
+        Self {
+            max_ngram: core_llm::PROMPT_LOOKUP_MAX_NGRAM,
+        }
     }
 }
 

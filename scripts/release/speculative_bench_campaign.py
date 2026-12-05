@@ -63,7 +63,7 @@ Subcommands:
 
 The matrix is JSON: ``{"rows": [ROW, ...]}``, each ``ROW`` an object with
 (the one optional top-level key besides ``rows`` is ``"runner"``, ``"rw-starvector"`` (default, the
-owner's Mac) or ``"rw-llm"`` (nax-macos-2); it only selects the MLX job's runner in the workflow
+owner's Mac), ``"rw-llm"`` (either Mac) or ``"cv-validation"`` (nax-macos-2); it only selects the MLX job's runner in the workflow
 and is not part of the plan)
 
   id                  ``[a-z0-9][a-z0-9._-]{0,63}``, unique; the row's output directory
@@ -95,11 +95,19 @@ and is not part of the plan)
                       the harness's)
   warmup              boolean (default true)
   draft, mtp_head     snapshot path (epic only)
+  draft_quantize      ``none`` (default) / ``q8`` / ``q4``, only with ``draft``: the format a block
+                      draft is loaded in. A block draft is never loaded as stored: ``none`` asks for
+                      nothing, and it loads at ``q8``. Every document row that ran one names the
+                      precision it ran at (``draft.precision``)
   prefix_cache_bytes  integer or ``"default"`` (a non-zero budget is epic only)
   without_mtp         boolean (default false; Candle lanes only): measure an MTP-free copy of the
                       Hugging Face cache snapshot ``snapshot`` names — every ``mtp.*`` tensor
                       dropped, ``mtp_num_hidden_layers`` 0 — kept at :func:`without_mtp_path`
                       and prepared by ``run`` when absent (both runs measure the same copy)
+  local_copy          boolean (default false): ``run`` copies the snapshot to ``--scratch`` before the
+                      row's first process and removes it after the last, so that a model which reads
+                      its files while it decodes is not measured with the network. The budget does not
+                      count the copy. A row's ``snapshot.storage`` says where its model was, copied or not
   model               the model (family) label recorded verbatim
   switches            ``{VARIABLE: value}`` for the lane's recorded runtime switches
                       (``CANDLE_LLM_CUDA_GRAPHS``, ``MLX_LLM_PIPELINING``, …); set for every
@@ -120,13 +128,17 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
+from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
 from typing import Any, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from scripts.ci import local_snapshot  # noqa: E402
 from scripts.ci.stage_pinned_hub_snapshots import resolve_hub_root  # noqa: E402
+from scripts.release import veda_cuda_guard  # noqa: E402
 
 SCHEMA = "sceneworks.decode-speedups.baseline/4"
 CAMPAIGN_SCHEMA = "sceneworks.decode-speedups.campaign/1"
@@ -155,6 +167,7 @@ PROPOSERS = ("mtp", "prompt_lookup", "draft_model", "block_draft")
 PATHS_SCHEMA = "sceneworks.decode-speedups.paths/1"
 RUNS = ("epic", "baseline")
 FORMATS = ("bf16", "q8", "q4", "nvfp4")
+DRAFT_FORMATS = ("none", "q8", "q4")
 THINKING = ("default", "off", "on", "xhigh", "medium", "low")
 PROMPT_SETS = (
     "default",
@@ -202,11 +215,13 @@ ROW_KEYS = {
     "repeats",
     "warmup",
     "draft",
+    "draft_quantize",
     "mtp_head",
     "prefix_cache_bytes",
     "model",
     "switches",
     "without_mtp",
+    "local_copy",
     "memory_cap_gib",
     "prompt_set",
     "constraint",
@@ -287,7 +302,7 @@ LANES = {
 
 
 # The MLX job's runner labels a matrix may select (`runs-on` reads the same key in the workflow).
-MATRIX_RUNNERS = ("rw-starvector", "rw-llm")
+MATRIX_RUNNERS = ("rw-starvector", "rw-llm", "cv-validation")
 
 
 class MatrixError(ValueError):
@@ -429,6 +444,8 @@ def plan_row(
         raise MatrixError(f"{tag}: snapshot must be an alias or an absolute path, got {snapshot!r}")
     if check_snapshot:
         _require_local(snapshot, tag, "snapshot")
+    if not isinstance(row.get("local_copy", False), bool):
+        raise MatrixError(f"{tag}: local_copy must be a boolean, got {row['local_copy']!r}")
     prepare = None
     without_mtp = row.get("without_mtp", False)
     if not isinstance(without_mtp, bool):
@@ -517,6 +534,15 @@ def plan_row(
                 _require_local(path, tag, key, file_ok=key == "mtp_head")
             knobs[variable] = path
             epic_only.append(key)
+    if "draft_quantize" in row:
+        precision = row["draft_quantize"]
+        if precision not in DRAFT_FORMATS:
+            raise MatrixError(
+                f"{tag}: draft_quantize must be one of {list(DRAFT_FORMATS)}, got {precision!r}"
+            )
+        if "draft" not in row:
+            raise MatrixError(f"{tag}: draft_quantize needs a draft")
+        knobs["SPECULATIVE_BENCH_DRAFT_QUANTIZE"] = precision
     if "prefix_cache_bytes" in row:
         budget = row["prefix_cache_bytes"]
         if budget != "default":
@@ -578,6 +604,8 @@ def plan_row(
         if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not 0 < cap <= 1024:
             raise MatrixError(f"{tag}: memory_cap_gib must be a positive number of GiB, got {cap!r}")
         planned["memory_cap_gib"] = cap
+    if row.get("local_copy"):
+        planned["local_copy"] = True
     if prepare:
         planned["prepare"] = prepare
     if pins:
@@ -784,6 +812,55 @@ _HF_SNAPSHOT_PARTS = re.compile(
 _COPY_CHUNK = 64 << 20
 
 
+#: What a load that quantizes on the card holds there beside its BF16 source, as a share of it: 8
+#: and 4 bits a value, and each block's scale.
+QUANTIZED_COPY = {"bf16": 0.0, "q8": 8.5 / 16, "q4": 4.5 / 16, "nvfp4": 4.5 / 16}
+
+
+def row_card_bytes(row: dict[str, Any]) -> int:
+    """What a row needs free on its card: what candle-llm admits the load against (its source and a
+    quarter, and the copy it quantizes), so the load never refuses a card claimed for it, and 1 GiB."""
+    env = row["env"]
+    snapshot = (row.get("prepare") or {}).get("without_mtp") or env["SPECULATIVE_BENCH_SNAPSHOT"]
+    total = loaded_bytes(snapshot) * (1.25 + QUANTIZED_COPY[env["SPECULATIVE_BENCH_FORMAT"]])
+    for knob in ("SPECULATIVE_BENCH_DRAFT", "SPECULATIVE_BENCH_MTP_HEAD"):
+        if env.get(knob):
+            total += loaded_bytes(env[knob]) * 1.25
+    return math.ceil(total) + 1024**3
+
+
+def claim_card(output: Path, required_bytes: int, wait_minutes: float):
+    """Whichever card has the room, waiting while other jobs hold it, or slow `nvidia-smi` down so far
+    that the guard cannot take its samples. The returned open lock is the claim."""
+    required_mib = -(-required_bytes // 1024**2)
+    deadline = time.monotonic() + wait_minutes * 60
+    while True:
+        try:
+            return veda_cuda_guard.claim_device(output, required_mib)
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
+            if time.monotonic() >= deadline:
+                raise
+            print(f"waiting for a card with {required_mib} MiB free: {error}", flush=True)
+            time.sleep(30)
+
+
+def loaded_bytes(path: str) -> int:
+    """The tensors of a snapshot that a load reads: all but Qwen4's n-gram table, which stays in its
+    file."""
+    root = Path(path)
+    if root.is_file():
+        return root.stat().st_size
+    total = sum(
+        _tensor_bytes(info)
+        for file in root.glob("*.safetensors")
+        for name, info in safetensors_header(file)[1].items()
+        if name != "__metadata__" and ".ngram_embedding." not in name
+    )
+    if not total:
+        raise CampaignError(f"{path} holds no weights")
+    return total
+
+
 def without_mtp_path(source: str) -> str | None:
     """Where the MTP-free copy of the Hugging Face cache snapshot ``source`` lives: the same
     ``models--<org>--<name>/snapshots/<revision>[/<subdir>]`` under ``prepared-without-mtp`` beside
@@ -806,7 +883,7 @@ def _is_mtp(key: str) -> bool:
     return key.startswith("mtp.")
 
 
-def _safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
+def safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
     """The byte offset a safetensors file's data starts at, and its header."""
     with path.open("rb") as source:
         length = int.from_bytes(source.read(8), "little")
@@ -827,7 +904,7 @@ def _tensor_bytes(info: dict[str, Any]) -> int:
 def _write_safetensors_without(source: Path, target: Path, drop) -> dict[str, int]:
     """Write ``source`` to ``target`` without the tensors ``drop`` names, the kept tensors' bytes
     unchanged and packed in their stored order; returns each dropped tensor's byte size."""
-    start, header = _safetensors_header(source)
+    start, header = safetensors_header(source)
     metadata = header.pop("__metadata__", None)
     dropped = {k: _tensor_bytes(v) for k, v in header.items() if drop(k)}
     kept = sorted(
@@ -920,7 +997,7 @@ def prepare_without_mtp(source: str, destination: str) -> bool:
                 target.write_text(_config_without_mtp(file.read_text(encoding="utf-8")), encoding="utf-8")
             except ValueError as error:
                 raise CampaignError(f"{file}: {error}") from error
-        elif file.suffix == ".safetensors" and any(map(_is_mtp, _safetensors_header(file)[1])):
+        elif file.suffix == ".safetensors" and any(map(_is_mtp, safetensors_header(file)[1])):
             dropped.update(_write_safetensors_without(file, target, _is_mtp))
         else:
             _link_or_copy(file, target)
@@ -1170,6 +1247,8 @@ def run_plan(
     guard: list[str],
     sha_override: bool,
     stop_starting_after: float | None = None,
+    claim_card_minutes: float | None = None,
+    scratch: Path | None = None,
     clock=None,
 ) -> int:
     """Check both checkouts, build them stamped, run every row (processes alternating between the
@@ -1178,13 +1257,22 @@ def run_plan(
     ``stop_starting_after`` (seconds from the end of the builds) bounds a loaned host
     (SW-7200): once it has passed, no further benchmark process starts — the one running is
     never interrupted, since signalling a GPU process mid-command-buffer can hang the device —
-    the row it stopped in stays ``complete: false`` and the summary records why."""
-    clock = clock or __import__("time").monotonic
+    the row it stopped in stays ``complete: false`` and the summary records why.
+
+    ``claim_card_minutes`` runs every process on one CUDA card, whichever has the room for the
+    largest row once the builds are done, waiting that long for one, and holds the host-global lock
+    on it until the last process has exited.
+
+    ``scratch`` is the folder for the copy of a ``local_copy`` row's snapshot."""
+    clock = clock or time.monotonic
     if plan.get("schema") != CAMPAIGN_SCHEMA or plan.get("document_schema") != SCHEMA:
         print(f"::error::the plan is not a {CAMPAIGN_SCHEMA} plan over {SCHEMA}", file=sys.stderr)
         return 1
     if (output / "summary.json").exists():
         print(f"::error::{output} already holds a campaign summary", file=sys.stderr)
+        return 1
+    if scratch is None and any(row.get("local_copy") for row in plan["rows"]):
+        print("::error::a row sets local_copy: pass --scratch", file=sys.stderr)
         return 1
     lane = LANES[plan["lane"]]
     expected = {"epic": epic_sha, "baseline": PRE_EPIC_SHA}
@@ -1234,7 +1322,22 @@ def run_plan(
             write_summary(output, summary)
             return 1
 
-    # The budget counts benchmark processes only: it starts once both builds are done.
+    if claim_card_minutes is not None:
+        try:
+            required = max(map(row_card_bytes, plan["rows"]))
+            # The open `lock` is the claim: it ends when this function returns.
+            device, lock, baseline = claim_card(output, required, claim_card_minutes)
+        except (CampaignError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"::error::no card for the campaign: {error}", file=sys.stderr)
+            write_summary(output, summary)
+            return 1
+        print(f"running on GPU {device['index']} ({device['uuid']})", flush=True)
+        summary["card"] = {"device": device, "baseline": baseline, "required_bytes": required}
+        for environ in environs.values():
+            environ["CUDA_VISIBLE_DEVICES"] = device["uuid"]
+
+    # The budget counts benchmark processes only: it starts once both builds are done, and a local
+    # copy moves it on.
     started = clock()
     failed = []
     for row in plan["rows"]:
@@ -1256,68 +1359,79 @@ def run_plan(
             entry["snapshot"]["prepared_from"] = row["prepare"]["without_mtp"]
         summary["rows"].append(entry)
         write_summary(output, summary)
-        try:
-            if row.get("prepare"):
-                prepare_without_mtp(row["prepare"]["without_mtp"], snapshot)
-            identity = snapshot_identity(snapshot)["sha256"]
-        except (CampaignError, OSError) as error:
-            failed.append(f"{row['id']}: {error}")
-            print(f"::error::{row['id']}: {error}")
-            entry["complete"] = True
-            write_summary(output, summary)
-            continue
-        entry["snapshot"]["identity"] = identity
-        for index in range(1, row["process_repeats"] + 1):
-            for run in row["runs"]:
-                name = f"{run}-{index}"
-                if stop_starting_after is not None and clock() - started > stop_starting_after:
-                    reason = (
-                        f"the time budget ({stop_starting_after / 60:.0f} min) passed before "
-                        f"{row['id']} {name} started; no further process ran"
-                    )
-                    summary["stopped"] = reason
-                    write_summary(output, summary)
-                    print(f"::error::{reason}", file=sys.stderr)
-                    for line in failed:
-                        print(line, file=sys.stderr)
-                    return 1
-                print(f"::group::{row['id']} {name}")
-                try:
-                    run_process(
-                        cargo=cargo,
-                        lane=lane,
-                        run=run,
-                        name=name,
-                        knobs=row["env"],
-                        environ=environs[run],
-                        cwd=roots[run],
-                        expected_sha=expected[run],
-                        directory=directory,
-                        guard=guard,
-                        sha_override=sha_override,
-                        cap_gib=row.get("memory_cap_gib"),
-                    )
-                    if snapshot_identity(snapshot)["sha256"] != identity:
-                        raise CampaignError("the snapshot's content changed during the process")
-                    status, error = "ok", None
-                except (CampaignError, OSError, ValueError) as failure:
-                    status, error = "failed", str(failure)
-                    failed.append(f"{row['id']} {name}: {error}")
-                    print(f"::error::{row['id']} {name}: {error}")
-                print("::endgroup::")
-                entry["processes"].append(
-                    {
-                        "run": run,
-                        "process": index,
-                        "document": f"{row['id']}/{name}.json",
-                        "status": status,
-                        "error": error,
-                        "snapshot_identity": identity,
-                        "switches": row["switches"],
-                        "guard": guard_summary(directory / f"{name}.log"),
+        with ExitStack() as row_copy:
+            try:
+                if row.get("prepare"):
+                    prepare_without_mtp(row["prepare"]["without_mtp"], snapshot)
+                entry["snapshot"]["storage"] = local_snapshot.storage(Path(snapshot))
+                if row.get("local_copy"):
+                    copying = clock()
+                    # The entry keeps the hub path, which names the model and its tier.
+                    snapshot = str(row_copy.enter_context(local_snapshot.local_copy(Path(snapshot), scratch)))
+                    started += clock() - copying
+                    entry["snapshot"]["storage"] = {
+                        **local_snapshot.storage(Path(snapshot)),
+                        "copied_from": entry["snapshot"]["storage"],
                     }
-                )
+                identity = snapshot_identity(snapshot)["sha256"]
+            except (CampaignError, OSError) as error:
+                failed.append(f"{row['id']}: {error}")
+                print(f"::error::{row['id']}: {error}")
+                entry["complete"] = True
                 write_summary(output, summary)
+                continue
+            entry["snapshot"]["identity"] = identity
+            for index in range(1, row["process_repeats"] + 1):
+                for run in row["runs"]:
+                    name = f"{run}-{index}"
+                    if stop_starting_after is not None and clock() - started > stop_starting_after:
+                        reason = (
+                            f"the time budget ({stop_starting_after / 60:.0f} min) passed before "
+                            f"{row['id']} {name} started; no further process ran"
+                        )
+                        summary["stopped"] = reason
+                        write_summary(output, summary)
+                        print(f"::error::{reason}", file=sys.stderr)
+                        for line in failed:
+                            print(line, file=sys.stderr)
+                        return 1
+                    print(f"::group::{row['id']} {name}")
+                    try:
+                        run_process(
+                            cargo=cargo,
+                            lane=lane,
+                            run=run,
+                            name=name,
+                            knobs={**row["env"], "SPECULATIVE_BENCH_SNAPSHOT": snapshot},
+                            environ=environs[run],
+                            cwd=roots[run],
+                            expected_sha=expected[run],
+                            directory=directory,
+                            guard=guard,
+                            sha_override=sha_override,
+                            cap_gib=row.get("memory_cap_gib"),
+                        )
+                        if snapshot_identity(snapshot)["sha256"] != identity:
+                            raise CampaignError("the snapshot's content changed during the process")
+                        status, error = "ok", None
+                    except (CampaignError, OSError, ValueError) as failure:
+                        status, error = "failed", str(failure)
+                        failed.append(f"{row['id']} {name}: {error}")
+                        print(f"::error::{row['id']} {name}: {error}")
+                    print("::endgroup::")
+                    entry["processes"].append(
+                        {
+                            "run": run,
+                            "process": index,
+                            "document": f"{row['id']}/{name}.json",
+                            "status": status,
+                            "error": error,
+                            "snapshot_identity": identity,
+                            "switches": row["switches"],
+                            "guard": guard_summary(directory / f"{name}.log"),
+                        }
+                    )
+                    write_summary(output, summary)
         entry["complete"] = True
         write_summary(output, summary)
     summary["complete"] = True
@@ -1369,6 +1483,8 @@ def command_run(args: argparse.Namespace) -> int:
             None if args.stop_starting_after_minutes is None
             else args.stop_starting_after_minutes * 60
         ),
+        claim_card_minutes=args.claim_card_minutes,
+        scratch=None if args.scratch is None else Path(args.scratch),
     )
 
 
@@ -3083,10 +3199,10 @@ _TIERS = re.compile(r"(?:candle-)?(?P<tier>q\d+|bf16|nvfp4)(?:-full)?")
 
 def path_label(row: dict[str, Any]) -> str:
     """The path a document row measured, from what it asked for: ``off``, ``auto``, the proposer
-    (``mtp``, ``prompt_lookup``, ``draft_model``), and for a block draft its format (from the
-    report's ``draft``) and verify layout — ``block_draft:dspine:tree``. A path that asked for a
-    tree says so whatever the proposer; one asked at the recommended depth (the depth ``auto``
-    runs) ends ``@recommended``."""
+    (``mtp``, ``prompt_lookup``, ``draft_model``), and for a block draft its format and precision
+    (from the report's ``draft``) and verify layout — ``block_draft:dspine:q8:tree``. A path that
+    asked for a tree says so whatever the proposer; one asked at the recommended depth (the depth
+    ``auto`` runs) ends ``@recommended``."""
     requested = row.get("requested")
     if isinstance(requested, str):
         return requested
@@ -3095,7 +3211,8 @@ def path_label(row: dict[str, Any]) -> str:
     tree = isinstance(verify, dict) and "tree" in verify
     suffix = "@recommended" if (requested or {}).get("depth") == "recommended" else ""
     if proposer == "block_draft":
-        fmt = (row.get("draft") or {}).get("format") or "unloaded"
+        draft = row.get("draft")
+        fmt = f"{draft['format']}:{draft['precision']}" if draft else "unloaded"
         return f"block_draft:{fmt}:{'tree' if tree else 'linear'}{suffix}"
     return f"{proposer}:tree{suffix}" if tree else f"{proposer}{suffix}"
 
@@ -3253,6 +3370,7 @@ def paths_report(directories: list[Path]) -> dict[str, Any]:
                             "row": process.row,
                             "process": process.index,
                             "group": group,
+                            "storage": (process.row_entry.get("snapshot") or {}).get("storage"),
                             "context": context,
                             "draft_source": (load.get("draft") or {}).get("source"),
                             "draft_refusal": (load.get("draft") or {}).get("refusal"),
@@ -3446,7 +3564,7 @@ def paths_markdown(report: dict[str, Any]) -> str:
         "for the draft's device work and anything still queued ahead of it (the previous verify), "
         "so it is an upper bound on the draft's own cost; rows marked `enqueue-only` left their "
         "drafts on the device (Candle greedy MTP / draft model), so it is a lower bound. Peak "
-        "GiB is the backend's reading (MLX allocator high-water; CUDA device-used at tokens, a "
+        "GiB is the backend's reading (MLX allocator high-water; CUDA memory in use at tokens, a "
         "lower bound) and `+request` what the request added over its start.",
         "",
     ]
@@ -3660,6 +3778,13 @@ def main(argv: list[str] | None = None) -> int:
         help="start no benchmark process once this many minutes have passed since the builds "
         "finished; the running one finishes (a loaned host's budget)",
     )
+    run.add_argument(
+        "--claim-card-minutes",
+        type=float,
+        help="run on one CUDA card of this Windows host, whichever has the room, held for the whole "
+        "campaign; wait this long for one",
+    )
+    run.add_argument("--scratch", help="folder on a local disk for the copy of a local_copy row's snapshot")
     run_options(run)
 
     local = commands.add_parser("local", help="the whole lane on this host, worktrees included")

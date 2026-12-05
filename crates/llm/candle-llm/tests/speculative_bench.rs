@@ -52,38 +52,17 @@ fn switches() -> Vec<(&'static str, serde_json::Value)> {
     switches
 }
 
-/// The device's bytes in use (`cuMemGetInfo` total minus free) on the CUDA card this process sees
-/// (SW-7200): device-wide, so it includes the weights; the bench reads it at every streamed token.
-/// `None` off CUDA.
 #[cfg(feature = "cuda")]
-fn cuda_used_bytes() -> Option<u64> {
-    static CONTEXT: std::sync::OnceLock<
-        Option<std::sync::Arc<candle_core::cuda_backend::cudarc::driver::CudaContext>>,
-    > = std::sync::OnceLock::new();
-    let context = CONTEXT
-        .get_or_init(|| {
-            let device = candle_core::Device::new_cuda(0).ok()?;
-            Some(
-                device
-                    .as_cuda_device()
-                    .ok()?
-                    .cuda_stream()
-                    .context()
-                    .clone(),
-            )
-        })
-        .as_ref()?;
-    let (free, total) = context.mem_get_info().ok()?;
-    Some((total - free) as u64)
-}
+#[path = "../../test-support/cuda_memory.rs"]
+mod cuda_memory;
 
 #[test]
 #[ignore = "needs a snapshot via SPECULATIVE_BENCH_SNAPSHOT and an output path via SPECULATIVE_BENCH_OUTPUT"]
 fn speculative_bench_writes_the_baseline_document() {
     #[cfg(feature = "cuda")]
     let memory = Some(core_llm_testkit::BenchMemory {
-        source: "cuda_device_used",
-        used: &cuda_used_bytes,
+        source: "cuda_device_used_without_idle_pool",
+        used: &|| cuda_memory::cuda_used_and_live_bytes().map(|(_, live)| live),
         peak: None,
     });
     #[cfg(not(feature = "cuda"))]
@@ -193,7 +172,8 @@ fn the_baseline_driver_runs_the_harness_prompt_set_and_budgets() {
 }
 
 /// The baseline driver reads `SPECULATIVE_BENCH_THINKING` exactly as the harness does: the same
-/// spellings set the same request controls, and the same values are refused.
+/// spellings set the same request controls, and the same values are refused. Only the harness knows
+/// `high`: the revision the baseline measures has no such effort.
 #[test]
 fn the_baseline_driver_parses_the_harness_thinking_settings() {
     use core_llm::TextLlmCapabilities;
@@ -216,7 +196,7 @@ fn the_baseline_driver_parses_the_harness_thinking_settings() {
         );
     }
     assert_eq!(baseline::Thinking::default().label, "default");
-    for bad in ["", "ON", "true", "high", "auto"] {
+    for bad in ["", "ON", "true", "maximum", "auto"] {
         assert!(BenchThinking::parse(bad).is_err(), "{bad}");
         assert!(baseline::parse_thinking(bad).is_err(), "{bad}");
     }

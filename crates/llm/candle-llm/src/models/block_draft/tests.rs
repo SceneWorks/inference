@@ -290,6 +290,7 @@ fn the_tiny_drafts_fit_the_tiny_target() {
         let cfg = tiny_config(format);
         assert!(cfg
             .mismatches(&core_llm::BlockDraftTarget {
+                family: core_llm::BlockDraftFamily::Qwen35,
                 hidden_size: target.config().hidden_size as usize,
                 num_layers: target.num_layers(),
                 vocab_size: target.config().vocab_size as usize,

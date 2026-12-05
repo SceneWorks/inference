@@ -15,10 +15,12 @@ pub mod block_draft;
 pub mod cancel;
 pub mod continuous;
 pub mod engine;
+pub mod image_encoding;
 pub mod observe;
 pub mod prefix;
 pub mod proposers;
 pub mod speculative;
+pub mod step_profile;
 pub mod stream;
 
 pub use batch::{generate_batch, BatchRequest};

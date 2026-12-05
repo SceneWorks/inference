@@ -37,7 +37,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mlx_rs::ops::split_sections;
+use mlx_rs::ops::{concatenate_axis, split_sections, stack_axis};
 use mlx_rs::{Array, Dtype};
 use serde_json::{json, Value};
 
@@ -254,7 +254,7 @@ fn array_payload(array: &Array) -> Result<(&'static str, Vec<u8>)> {
 /// (vision loaders are dense-only). The Qwen3.5/3.8 native MTP head's `mtp.fc` fusion projection
 /// is one too: the Qwen3.5 loader reads it through the same quantizing projection loader as the
 /// body, so a stored-quantized snapshot must carry its `weight`/`scales`/`biases` triple.
-pub const PROJECTION_SUFFIXES: [&str; 15] = [
+pub const PROJECTION_SUFFIXES: [&str; 17] = [
     "self_attn.q_proj.weight",
     "self_attn.k_proj.weight",
     "self_attn.v_proj.weight",
@@ -274,6 +274,8 @@ pub const PROJECTION_SUFFIXES: [&str; 15] = [
     "down_proj.weight",
     // Qwen3.5/3.8 native MTP head: concat(embedding, hidden) → hidden fusion.
     "mtp.fc.weight",
+    "mtp.fc_embedding.weight",
+    "mtp.fc_hidden.weight",
 ];
 
 /// Packed Phi-3 q‖k‖v attention projection, split into `q/k/v_proj` before quantizing.
@@ -338,6 +340,7 @@ fn is_unrecognized_projection(key: &str, arr: &Array) -> bool {
         || key.ends_with("linear_attn.in_proj_a.weight")
         || key.ends_with("linear_attn.in_proj_b.weight")
         || key.ends_with("linear_attn.conv1d.weight")
+        || key.ends_with("self_attn.indexer.index_qk_proj.weight")
     {
         return false;
     }
@@ -652,33 +655,8 @@ pub fn write_snapshot_tier(
 
     std::fs::create_dir_all(out_dir)?;
 
-    // A `quantization` block marks the snapshot pre-quantized so the loader reads the stored
-    // projections as-is (its `stored_quant` branch) rather than re-quantizing on load.
     if let Some(spec) = quantize {
-        let mut block = json!({ "group_size": spec.group_size, "bits": spec.bits });
-        if REMAINING_MATRIX_SPEC != spec {
-            let vlm = config.get("text_config").is_some();
-            let entries = block.as_object_mut().expect("a JSON object literal");
-            for base in &remaining {
-                entries.insert(
-                    crate::models::qwen35::mlx_lm_module_path(base, vlm),
-                    json!({
-                        "group_size": REMAINING_MATRIX_SPEC.group_size,
-                        "bits": REMAINING_MATRIX_SPEC.bits,
-                    }),
-                );
-            }
-        }
-        if let Value::Object(map) = &mut config {
-            map.insert("quantization".into(), block.clone());
-            if let Some(Value::Object(text)) = map.get_mut("text_config") {
-                text.insert("quantization".into(), block);
-            }
-        } else {
-            return Err(Error::Config(
-                "snapshot config.json is not a JSON object".into(),
-            ));
-        }
+        stamp_quantization(&mut config, spec, &remaining)?;
     }
     write_json_string(&out_dir.join("config.json"), &config)?;
 
@@ -707,6 +685,36 @@ pub fn write_snapshot_tier(
         quantized_remaining: remaining.len(),
         out_dir: out_dir.to_path_buf(),
     })
+}
+
+/// Mark a snapshot pre-quantized, so the loader reads the stored projections as they are instead of
+/// quantizing again. `remaining` names the matrices stored at [`REMAINING_MATRIX_SPEC`]: where that
+/// is not the body's format, each gets its own entry.
+fn stamp_quantization(config: &mut Value, spec: QuantSpec, remaining: &[String]) -> Result<()> {
+    let mut block = json!({ "group_size": spec.group_size, "bits": spec.bits });
+    if REMAINING_MATRIX_SPEC != spec {
+        let vlm = config.get("text_config").is_some();
+        let entries = block.as_object_mut().expect("a JSON object literal");
+        for base in remaining {
+            entries.insert(
+                crate::models::qwen35::mlx_lm_module_path(base, vlm),
+                json!({
+                    "group_size": REMAINING_MATRIX_SPEC.group_size,
+                    "bits": REMAINING_MATRIX_SPEC.bits,
+                }),
+            );
+        }
+    }
+    let Value::Object(map) = config else {
+        return Err(Error::Config(
+            "snapshot config.json is not a JSON object".into(),
+        ));
+    };
+    map.insert("quantization".into(), block.clone());
+    if let Some(Value::Object(text)) = map.get_mut("text_config") {
+        text.insert("quantization".into(), block);
+    }
+    Ok(())
 }
 
 /// Quantize a dense (bf16) projection weight and push its packed `weight`/`scales`/`biases` under
@@ -869,6 +877,22 @@ ArtifactInput,
             source.display()
         )));
     }
+    if !matches!(core_llm::qwen4::Qwen4Moe::from_config(&config), Ok(None)) {
+        if drop_native_mtp {
+            return Err(Error::Unsupported(
+                "every Qwen4 tier keeps the MTP head; a load that cannot hold it leaves it out"
+                    .into(),
+            ));
+        }
+        if quantize_remaining {
+            return Err(Error::Unsupported(
+                "a Qwen4 tier already stores its embedding and LM head at 8 bits; prepare the plain \
+                 Q4 or Q8"
+                    .into(),
+            ));
+        }
+        return write_qwen4_tier(source, out_dir, config, quantize);
+    }
     if drop_native_mtp {
         fn no_mtp_layers(map: &mut serde_json::Map<String, Value>) {
             if map.contains_key("mtp_num_hidden_layers") {
@@ -944,6 +968,191 @@ ArtifactInput,
     )?;
     copy_snapshot_sidecars(source, out_dir)?;
     Ok(report)
+}
+
+/// Bytes of arrays a Qwen4 tier is written in at a time, which bounds what a preparation holds.
+const QWEN4_FILE_BYTES: usize = 4_000_000_000;
+
+/// Write the Q4 or Q8 tier of a published Qwen4 snapshot.
+///
+/// It differs from the tiers [`write_snapshot_tier`] writes in what is too large for one array set
+/// or one file:
+/// - The lookup table never becomes an array. [`core_llm::qwen4::write_table`] streams it into
+///   files of its own, as Q4 or Q8 rows.
+/// - The weights are read, quantized and written a few gigabytes at a time.
+/// - A layer's routed experts stay one bank (`experts.gate_up_proj.{weight,scales,biases}`, and
+///   `down_proj`), which the loader uses as it is stored. A source with one tensor per expert gives
+///   the same banks.
+///
+/// The embedding and the LM head are stored at [`REMAINING_MATRIX_SPEC`]. The body and the MTP head
+/// take the tier's format. The vision encoder, the norms, the routers and the small matrices of the
+/// residual streams, the attention index and the lookup are copied.
+fn write_qwen4_tier(
+    source: &Path,
+    out_dir: &Path,
+    mut config: Value,
+    quantize: Option<QuantSpec>,
+) -> Result<SnapshotReport> {
+    let core = |e: core_llm::Error| Error::Msg(e.to_string());
+    let Some(spec) = quantize else {
+        return Err(Error::Unsupported(
+            "the published Qwen4 snapshot is the bf16 tier; use it as it is".into(),
+        ));
+    };
+    let table_format = qwen4_table_format(spec)?;
+    if ["quantization", "quantization_config"]
+        .iter()
+        .any(|key| !config[key].is_null() || !config["text_config"][key].is_null())
+    {
+        return Err(Error::Unsupported(format!(
+            "{} is already quantized; prepare a Qwen4 tier from the published bf16 snapshot",
+            source.display()
+        )));
+    }
+    let experts = Qwen35Config::from_json(&config)?
+        .moe
+        .map_or(0, |moe| moe.num_experts);
+    let mut inputs: BTreeMap<String, Array> = Weights::from_lookup_dir(source)?
+        .into_map()
+        .into_iter()
+        .collect();
+    fuse_experts(&mut inputs, experts)?;
+    if let Some((key, arr)) = inputs
+        .iter()
+        .find(|(key, arr)| is_unrecognized_projection(key, arr) && !is_qwen4_tier_matrix(key))
+    {
+        return Err(Error::Unsupported(format!(
+            "cannot quantize snapshot: `{key}` {:?} is not a matrix a Qwen4 tier knows how to store",
+            arr.shape()
+        )));
+    }
+
+    let stage = create_stage_dir(out_dir)?;
+    let result = (|| {
+        let mut remaining = Vec::new();
+        let mut quantized_projections = 0;
+        let mut weight_map = serde_json::Map::new();
+        let mut total_bytes = 0u64;
+        let mut files = 0;
+        let mut out: Vec<(String, Array)> = Vec::new();
+        while let Some((key, arr)) = inputs.pop_first() {
+            let base = key.strip_suffix(".weight").unwrap_or(&key);
+            if is_qwen4_tier_matrix(&key) {
+                push_quantized(&mut out, base, &read_then_cast(&arr)?, spec)?;
+                quantized_projections += 1;
+            } else if is_vocabulary_matrix(&key) {
+                push_quantized(
+                    &mut out,
+                    base,
+                    &read_then_cast(&arr)?,
+                    REMAINING_MATRIX_SPEC,
+                )?;
+                remaining.push(base.to_string());
+            } else {
+                out.push((key, arr));
+            }
+            let held: usize = out.iter().map(|(_, a)| a.nbytes()).sum();
+            if held < QWEN4_FILE_BYTES && !inputs.is_empty() {
+                continue;
+            }
+            files += 1;
+            let name = format!("model-{files:05}.safetensors");
+            materialize_outputs(&out)?;
+            Array::save_safetensors(
+                out.iter().map(|(k, v)| (k.as_str(), v)),
+                None,
+                stage.join(&name),
+            )
+            .map_err(|e| Error::Msg(format!("write {name}: {e}")))?;
+            weight_map.extend(out.drain(..).map(|(key, _)| (key, json!(name))));
+            total_bytes += held as u64;
+            mlx_rs::memory::clear_cache();
+        }
+        let table = core_llm::qwen4::write_table(source, &stage, table_format).map_err(core)?;
+        total_bytes += table.bytes;
+        weight_map.extend(table.weight_map.into_iter().map(|(k, f)| (k, json!(f))));
+
+        stamp_quantization(&mut config, spec, &remaining)?;
+        write_json_string(&stage.join("config.json"), &config)?;
+        let num_tensors = weight_map.len();
+        write_json_string(
+            &stage.join("model.safetensors.index.json"),
+            &json!({"metadata": {"total_size": total_bytes}, "weight_map": weight_map}),
+        )?;
+        let mut tokenizer = source.join("tokenizer.json");
+        if !tokenizer.is_file() {
+            tokenizer = source.join("tokenizer-compat/tokenizer.json");
+        }
+        std::fs::copy(&tokenizer, stage.join("tokenizer.json"))
+            .map_err(|e| Error::Msg(format!("copy {}: {e}", tokenizer.display())))?;
+        let tokenizer_config = source.join("tokenizer_config.json");
+        if tokenizer_config.is_file() {
+            std::fs::copy(tokenizer_config, stage.join("tokenizer_config.json"))?;
+        }
+        copy_snapshot_sidecars(source, &stage)?;
+        std::fs::rename(&stage, out_dir)?;
+        Ok(SnapshotReport {
+            num_tensors,
+            quantized: Some(spec),
+            quantized_projections,
+            quantized_remaining: remaining.len(),
+            out_dir: out_dir.to_path_buf(),
+        })
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(stage);
+    }
+    result
+}
+
+/// The lookup table's rows in the tier whose body is stored as `spec`.
+pub(crate) fn qwen4_table_format(spec: QuantSpec) -> Result<core_llm::qwen4::RowBlocks> {
+    match spec.bits {
+        4 => Ok(core_llm::qwen4::RowBlocks::Q4),
+        8 => Ok(core_llm::qwen4::RowBlocks::Q8),
+        bits => Err(Error::Unsupported(format!(
+            "a Qwen4 tier is Q4 or Q8, not Q{bits}"
+        ))),
+    }
+}
+
+/// Whether a Qwen4 tier stores `key` in the body's format.
+fn is_qwen4_tier_matrix(key: &str) -> bool {
+    is_projection(key) || is_qwen35_stacked_expert(key)
+}
+
+/// The token embedding or the LM head, which a Qwen4 tier stores at [`REMAINING_MATRIX_SPEC`].
+pub(crate) fn is_vocabulary_matrix(key: &str) -> bool {
+    key == "lm_head.weight" || key.ends_with("embed_tokens.weight")
+}
+
+/// Join each layer's experts into the two banks of the published layout: each expert's gate rows,
+/// then its up rows, and the down projections. The joins stay lazy.
+fn fuse_experts(tensors: &mut BTreeMap<String, Array>, experts: i32) -> Result<()> {
+    let first = "mlp.experts.0.gate_proj.weight";
+    let layers: Vec<String> = tensors
+        .keys()
+        .filter_map(|key| key.strip_suffix(first).map(str::to_string))
+        .collect();
+    for layer in layers {
+        let mut take = |expert: i32, name: &str| {
+            let key = format!("{layer}mlp.experts.{expert}.{name}.weight");
+            tensors.remove(&key).ok_or(Error::MissingTensor(key))
+        };
+        let (mut gate_up, mut down) = (Vec::new(), Vec::new());
+        for expert in 0..experts {
+            let halves = [take(expert, "gate_proj")?, take(expert, "up_proj")?];
+            gate_up.push(concatenate_axis(&halves, 0)?);
+            down.push(take(expert, "down_proj")?);
+        }
+        for (suffix, bank) in [
+            (QWEN35_EXPERT_GATE_UP_SUFFIX, gate_up),
+            (QWEN35_EXPERT_DOWN_SUFFIX, down),
+        ] {
+            tensors.insert(format!("{layer}{suffix}"), stack_axis(&bank, 0)?);
+        }
+    }
+    Ok(())
 }
 
 /// A dense export keeps the release index loadable and authenticates the staged

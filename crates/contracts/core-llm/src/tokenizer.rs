@@ -6,17 +6,36 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{json, Value};
+use tokenizers::tokenizer::{
+    Model, NormalizedString, Normalizer, OffsetType, PreTokenizedString, PreTokenizer,
+};
 
 use crate::constraint::ConstraintDecodeTable;
 use crate::error::{Error, Result};
+use crate::template::PromptSegment;
 
 /// A loaded tokenizer.
 #[derive(Clone)]
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
+    /// The only tokens that can be a reply's markers, or `None` when a marker may be spelled out of
+    /// any tokens.
+    structural: Option<HashSet<u32>>,
+    /// Clones share them.
+    remembered: Arc<Mutex<EncodedTexts>>,
 }
+
+/// Long message texts and their tokens, the last used at the end.
+type EncodedTexts = Vec<(String, Arc<[u32]>)>;
+
+/// The shortest message text whose tokens are remembered, and how much text is at most. Every turn of
+/// a conversation encodes all of its messages again, and again for each earlier position its cache
+/// may be kept at: 25 to 40 ms each time for 26,000 tokens.
+const REMEMBERED_MIN_BYTES: usize = 4 << 10;
+const REMEMBERED_BYTES: usize = 4 << 20;
 
 /// Stateful tokenizer decoder that emits only newly stable text for each token id.
 ///
@@ -48,7 +67,11 @@ impl Tokenizer {
         let inner = tokenizers::Tokenizer::from_file(path)
             .map_err(|e| Error::Load(format!("tokenizer {}: {e}", path.display())))?;
         crate::__model_input_result!(
-            Ok(Self { inner }),
+            Ok(Self {
+                inner,
+                structural: None,
+                remembered: Arc::default(),
+            }),
             "core-llm::tokenizer::Tokenizer::from_file",
             Tokenizer,
             &[path]
@@ -59,7 +82,46 @@ impl Tokenizer {
     pub fn from_json(json: &str) -> Result<Self> {
         let inner: tokenizers::Tokenizer =
             serde_json::from_str(json).map_err(|e| Error::Load(format!("tokenizer json: {e}")))?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            structural: None,
+            remembered: Arc::default(),
+        })
+    }
+
+    /// Load a `tokenizer.json` whose chat format marks structure with control tokens only, never with
+    /// text that spells them. `markers` are the ones a reply is split on: decoding keeps them even
+    /// when it skips special tokens.
+    pub(crate) fn from_file_with_markers(path: &Path, markers: &[&str]) -> Result<Self> {
+        let load = || -> std::result::Result<Self, String> {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let mut document: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let mut found = 0;
+            for token in document["added_tokens"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                if markers.iter().any(|marker| token["content"] == *marker) {
+                    token["special"] = Value::Bool(false);
+                    found += 1;
+                }
+            }
+            if found != markers.len() {
+                return Err(format!("not all of {markers:?} are added tokens"));
+            }
+            let mut tokenizer =
+                Self::from_json(&document.to_string()).map_err(|e| e.to_string())?;
+            let added = tokenizer.inner.get_added_tokens_decoder();
+            tokenizer.structural = Some(added.into_keys().collect());
+            Ok(tokenizer)
+        };
+        crate::__model_input_result!(
+            load().map_err(|e| Error::Load(format!("tokenizer {}: {e}", path.display()))),
+            "core-llm::tokenizer::Tokenizer::from_file",
+            Tokenizer,
+            &[path]
+        )
     }
 
     /// Build a native Hugging Face byte-level BPE tokenizer from a stock snapshot that ships
@@ -176,6 +238,82 @@ impl Tokenizer {
             .encode(text, add_special_tokens)
             .map_err(|e| Error::Msg(format!("encode: {e}")))?;
         Ok(enc.get_ids().to_vec())
+    }
+
+    /// Encode the pieces of a rendered prompt, each on its own and without automatic BOS/EOS. In a
+    /// piece that is not control text, a control token's spelling becomes the ordinary tokens of
+    /// that text.
+    pub fn encode_segments(&self, segments: &[PromptSegment]) -> Result<Vec<u32>> {
+        let _progress =
+            crate::GenerationProgressScope::enter(crate::GenerationPhase::EncodingPrompt);
+        let mut ids = Vec::new();
+        for segment in segments {
+            if !segment.control && segment.text.len() >= REMEMBERED_MIN_BYTES {
+                ids.extend_from_slice(&self.encode_message(&segment.text)?);
+                continue;
+            }
+            let encoded = if segment.control {
+                self.inner.encode(segment.text.as_str(), false)
+            } else {
+                self.encode_ordinary(&segment.text)
+            };
+            let encoded = encoded.map_err(|e| Error::Msg(format!("encode: {e}")))?;
+            ids.extend_from_slice(encoded.get_ids());
+        }
+        Ok(ids)
+    }
+
+    /// The tokens of a long message text: those of the last time, where it was encoded before.
+    fn encode_message(&self, text: &str) -> Result<Arc<[u32]>> {
+        let remembered = || {
+            self.remembered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        {
+            let mut texts = remembered();
+            if let Some(at) = texts.iter().position(|(known, _)| known == text) {
+                texts[at..].rotate_left(1);
+                return Ok(texts[texts.len() - 1].1.clone());
+            }
+        }
+        let encoded = self.encode_ordinary(text);
+        let encoded = encoded.map_err(|e| Error::Msg(format!("encode: {e}")))?;
+        let ids: Arc<[u32]> = encoded.get_ids().into();
+        if text.len() <= REMEMBERED_BYTES {
+            let mut texts = remembered();
+            texts.retain(|(known, _)| known != text);
+            texts.push((text.into(), ids.clone()));
+            let mut bytes: usize = texts.iter().map(|(known, _)| known.len()).sum();
+            while bytes > REMEMBERED_BYTES {
+                bytes -= texts.remove(0).0.len();
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The tokenizer's own pipeline without the step that looks for added tokens in the text.
+    fn encode_ordinary(&self, text: &str) -> tokenizers::Result<tokenizers::Encoding> {
+        let mut normalized = NormalizedString::from(text);
+        if let Some(normalizer) = self.inner.get_normalizer() {
+            normalizer.normalize(&mut normalized)?;
+        }
+        let mut pieces = PreTokenizedString::from(normalized);
+        if let Some(pre_tokenizer) = self.inner.get_pre_tokenizer() {
+            pre_tokenizer.pre_tokenize(&mut pieces)?;
+        }
+        pieces.tokenize(|piece| self.inner.get_model().tokenize(piece.get()))?;
+        pieces.into_encoding(None, 0, OffsetType::Byte)
+    }
+
+    /// Whether a generated token can be, or be part of, a reply's `<think>` or `<tool_call>` marker.
+    /// A model that has dedicated marker tokens may also write their spelling as plain text, which
+    /// is then part of the answer. `true` for every token of a tokenizer without that distinction.
+    ///
+    /// Pass it to [`ThinkingSegmenter::push_token`](crate::ThinkingSegmenter::push_token) and
+    /// [`ToolCallSegmenter::push_token`](crate::ToolCallSegmenter::push_token).
+    pub fn is_structural(&self, id: u32) -> bool {
+        self.structural.as_ref().is_none_or(|ids| ids.contains(&id))
     }
 
     /// Decode token ids back to text.
@@ -400,6 +538,43 @@ mod tests {
         assert_eq!(ids, vec![1, 2]);
         let text = t.decode(&ids, false).unwrap();
         assert!(text.contains("hello") && text.contains("world"));
+    }
+
+    /// A long message text is encoded once, with the tokens a fresh tokenizer gives it, and the texts
+    /// kept for that stay within their bound.
+    #[test]
+    fn the_tokens_of_long_message_texts_are_remembered() {
+        let t = Tokenizer::from_json(ADDED_TOKENS_JSON).unwrap();
+        let kept = || -> Vec<usize> {
+            let texts = t.remembered.lock().unwrap();
+            texts.iter().map(|(text, _)| text.len()).collect()
+        };
+        let long = |words: usize| "hello <eos> world ".repeat(words);
+        let (first, second) = (long(300), long(301));
+        let data = |text: &str| [PromptSegment::data(text)];
+        let encode = |text: &str| t.encode_segments(&data(text)).unwrap();
+        for text in [&first, &second, &first] {
+            let fresh = Tokenizer::from_json(ADDED_TOKENS_JSON).unwrap();
+            assert_eq!(encode(text), fresh.encode_segments(&data(text)).unwrap());
+        }
+        assert_eq!(kept(), [second.len(), first.len()], "the last used last");
+        assert!(Arc::ptr_eq(
+            &t.encode_message(&first).unwrap(),
+            &t.clone().encode_message(&first).unwrap()
+        ));
+
+        // Short texts are not kept, nor is the same text where its control tokens count.
+        let control = t.encode_segments(&[PromptSegment::control(&*first)]);
+        assert_ne!(control.unwrap(), encode(&first));
+        encode("hello world");
+        assert_eq!(kept(), [second.len(), first.len()]);
+
+        // Texts that fill the bound push the oldest out; one beyond it is not kept at all.
+        let large = "world ".repeat(REMEMBERED_BYTES / 6 - 1000);
+        encode(&large);
+        assert_eq!(kept(), [first.len(), large.len()]);
+        encode(&"world ".repeat(REMEMBERED_BYTES / 6 + 1));
+        assert_eq!(kept(), [first.len(), large.len()]);
     }
 
     #[test]

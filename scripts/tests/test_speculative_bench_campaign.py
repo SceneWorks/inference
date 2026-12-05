@@ -213,6 +213,7 @@ class PlanTests(unittest.TestCase):
                         "snapshot": "C:\\models\\target",
                         "runs": ["epic"],
                         "draft": "C:\\models\\draft",
+                        "draft_quantize": "q8",
                         "prefix_cache_bytes": "default",
                         "sampling": "greedy",
                     }
@@ -220,6 +221,7 @@ class PlanTests(unittest.TestCase):
             }
         )["rows"]
         self.assertEqual(epic["env"]["SPECULATIVE_BENCH_DRAFT"], "C:\\models\\draft")
+        self.assertEqual(epic["env"]["SPECULATIVE_BENCH_DRAFT_QUANTIZE"], "q8")
         self.assertEqual(epic["env"]["SPECULATIVE_BENCH_PREFIX_CACHE_BYTES"], "default")
         self.assertEqual(epic["env"]["SPECULATIVE_BENCH_SAMPLING"], '"greedy"')
         (mlx,) = plan(
@@ -257,7 +259,7 @@ class PlanTests(unittest.TestCase):
     def test_the_optional_matrix_runner_is_accepted_for_both_macs_and_not_planned(self) -> None:
         good = {"id": "r", "snapshot": "qwen38"}
         base = campaign.plan_matrix(json.dumps({"rows": [good]}), SNAPSHOTS)
-        for runner in ("rw-starvector", "rw-llm"):
+        for runner in ("rw-starvector", "rw-llm", "cv-validation"):
             with self.subTest(runner):
                 plan = campaign.plan_matrix(json.dumps({"rows": [good], "runner": runner}), SNAPSHOTS)
                 self.assertEqual(plan, base)
@@ -341,6 +343,12 @@ class PlanTests(unittest.TestCase):
             "multi-line model": {"rows": [{**good, "model": "a\nb"}]},
             "relative draft": {"rows": [{**good, "runs": ["epic"], "draft": "draft"}]},
             "draft on baseline": {"rows": [{**good, "draft": "/models/draft"}]},
+            "draft precision without a draft": {
+                "rows": [{**good, "runs": ["epic"], "draft_quantize": "q8"}]},
+            "unknown draft precision": {"rows": [
+                {**good, "runs": ["epic"], "draft": "/models/draft", "draft_quantize": "bf16"}]},
+            "null draft precision": {"rows": [
+                {**good, "runs": ["epic"], "draft": "/models/draft", "draft_quantize": None}]},
             "mtp head on baseline": {"rows": [{**good, "mtp_head": "/models/head"}]},
             "cache on baseline": {"rows": [{**good, "prefix_cache_bytes": 1024}]},
             "default cache on baseline": {"rows": [{**good, "prefix_cache_bytes": "default"}]},
@@ -736,6 +744,59 @@ class RunTests(unittest.TestCase):
             summary["builds"], {"epic": {"status": "ok"}, "baseline": {"status": "ok"}}
         )
 
+    def test_every_process_runs_on_the_one_card_claimed_for_the_largest_row(self) -> None:
+        held = open(self.directory / "lock", "w", encoding="utf-8")
+        card = {"index": 1, "uuid": "GPU-b", "free_mib": 97000}
+        rows = [{"id": "a", "snapshot": "qwen38", "process_repeats": 1},
+                {"id": "b", "snapshot": "qwen38", "format": "q8", "process_repeats": 1}]
+        with mock.patch.object(campaign, "loaded_bytes", return_value=1600), \
+                mock.patch.object(campaign.veda_cuda_guard, "claim_device",
+                                  return_value=(card, held, {"reserved": 1})) as claim:
+            code, output, summary, records = self.run_plan(rows, "--claim-card-minutes", "0")
+        self.assertEqual(code, 0, summary)
+        # 1,600 bytes, a quarter more, the q8 copy, and 1 GiB; whole MiB.
+        self.assertEqual(summary["card"]["required_bytes"], 1600 + 400 + 850 + 1024**3)
+        claim.assert_called_once_with(output, 1025)
+        self.assertEqual(summary["card"]["device"], card)
+        self.assertEqual(len([r for r in records if not r["build"]]), 4)
+        for record in records:
+            self.assertEqual(record["env"].get("CUDA_VISIBLE_DEVICES"), None if record["build"] else "GPU-b")
+
+    def test_without_a_card_no_process_runs(self) -> None:
+        for error in (RuntimeError("busy"), subprocess.TimeoutExpired("nvidia-smi", 1.9)):
+            with self.subTest(error), mock.patch.object(campaign, "loaded_bytes", return_value=1600), \
+                    mock.patch.object(campaign.veda_cuda_guard, "claim_device", side_effect=error):
+                code, _, summary, records = self.run_plan(
+                    [{"id": "a", "snapshot": "qwen38"}], "--claim-card-minutes", "0")
+                self.assertEqual((code, summary["rows"], summary["complete"]), (1, [], False))
+                self.assertTrue(all(record["build"] for record in records))
+
+    def test_a_busy_host_is_waited_for_and_then_refused(self) -> None:
+        with mock.patch.object(campaign.veda_cuda_guard, "claim_device",
+                               side_effect=[RuntimeError("busy"), subprocess.TimeoutExpired("nvidia-smi", 1.9),
+                                            TimeoutError("sampling deadline"), "card"]) as claim, \
+                mock.patch.object(campaign.time, "sleep"), mock.patch("builtins.print"):
+            self.assertEqual(campaign.claim_card(Path("out"), 3 * 1024**3 + 1, 1), "card")
+            claim.assert_called_with(Path("out"), 3 * 1024 + 1)
+            self.assertEqual(claim.call_count, 4)
+            for error in (RuntimeError("busy"), subprocess.TimeoutExpired("nvidia-smi", 1.9)):
+                claim.side_effect = error
+                with self.assertRaises(type(error)):
+                    campaign.claim_card(Path("out"), 1, 0)
+
+    def test_the_card_holds_the_weights_without_the_ngram_table(self) -> None:
+        header = json.dumps({
+            "__metadata__": {"format": "pt"},
+            "model.layers.0.ngram_embedding.weight": {"dtype": "U8", "shape": [90], "data_offsets": [0, 90]},
+            "lm_head.weight": {"dtype": "U8", "shape": [10], "data_offsets": [90, 100]},
+        }).encode()
+        (self.snapshot / "model.safetensors").write_bytes(
+            len(header).to_bytes(8, "little") + header + bytes(100))
+        self.assertEqual(campaign.loaded_bytes(str(self.snapshot)), 10)
+        (self.snapshot / "model.safetensors").unlink()
+        with self.assertRaises(campaign.CampaignError):
+            campaign.loaded_bytes(str(self.snapshot))
+
     def test_a_without_mtp_row_is_prepared_once_and_both_runs_measure_the_copy(self) -> None:
         source = write_hf_snapshot(self.directory / "huggingface")
         copy_path = campaign.without_mtp_path(str(source))
@@ -749,7 +810,8 @@ class RunTests(unittest.TestCase):
         for entry in summary["rows"]:
             self.assertEqual(
                 entry["snapshot"],
-                {"path": copy_path, "identity": identity, "prepared_from": str(source)},
+                {"path": copy_path, "identity": identity, "prepared_from": str(source),
+                 "storage": campaign.local_snapshot.storage(Path(copy_path))},
             )
         self.assertNotIn("mtp.fc.weight", read_safetensors(Path(copy_path) / "model-00002-of-00002.safetensors")[0])
 
@@ -792,6 +854,43 @@ class RunTests(unittest.TestCase):
                 self.assertTrue(
                     all(p["status"] == "failed" and p["error"] for p in processes), processes
                 )
+
+    def test_a_local_copy_row_runs_from_the_copy_and_keeps_its_hub_path(self) -> None:
+        scratch = self.directory / "scratch"
+        rows = [
+            {"id": "a", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 2, "local_copy": True},
+            {"id": "b", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 1},
+        ]
+        code, output, summary, records = self.run_plan(rows, "--scratch", str(scratch))
+        self.assertEqual(code, 0, summary)
+        copy = str(scratch / self.snapshot.name)
+        self.assertEqual(
+            [r["env"]["SPECULATIVE_BENCH_SNAPSHOT"] for r in records if not r["build"]],
+            [copy, copy, str(self.snapshot)],
+        )
+        self.assertEqual(list(scratch.iterdir()), [])
+        a, b = summary["rows"]
+        self.assertEqual(a["snapshot"]["path"], str(self.snapshot))
+        self.assertEqual(a["snapshot"]["identity"], b["snapshot"]["identity"])
+        self.assertEqual(a["snapshot"]["storage"]["copied_from"], b["snapshot"]["storage"])
+        self.assertNotIn("copied_from", b["snapshot"]["storage"])
+        # Without a folder for the copy nothing is built.
+        code, _, summary, records = self.run_plan(rows)
+        self.assertEqual((code, summary, records), (1, None, []))
+
+    def test_a_copy_that_does_not_fit_fails_its_row_only(self) -> None:
+        with mock.patch.object(campaign.local_snapshot, "free_gb", return_value=3):
+            code, _, summary, records = self.run_plan(
+                [
+                    {"id": "a", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 1, "local_copy": True},
+                    {"id": "b", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 1},
+                ],
+                "--scratch",
+                str(self.directory / "scratch"),
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual([len(row["processes"]) for row in summary["rows"]], [0, 1])
+        self.assertEqual(len([r for r in records if not r["build"]]), 1)
 
     def test_a_failed_build_stops_before_any_row(self) -> None:
         code, _, summary, records = self.run_plan(
@@ -2212,8 +2311,8 @@ class PathsReportTests(unittest.TestCase):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def campaign(self):
-        dspine = {"source": "/hub/dspine", "format": "dspine", "precision": "bf16"}
-        dflash = {"source": "/hub/dflash2", "format": "dflash2", "precision": "bf16"}
+        dspine = {"source": "/hub/dspine", "format": "dspine", "precision": "q8"}
+        dflash = {"source": "/hub/dflash2", "format": "dflash2", "precision": "q8"}
         tree = {"accepted_per_tree_pass": 3.5, "rows_per_pass": 9.0}
 
         def a(run, k):
@@ -2292,7 +2391,7 @@ class PathsReportTests(unittest.TestCase):
         report = campaign.paths_report([self.campaign()])
         self.assertEqual(report["refusals"], [])
         self.assertEqual(report["schema"], campaign.PATHS_SCHEMA)
-        dspine = self.summary(report, "block_draft:dspine:linear")
+        dspine = self.summary(report, "block_draft:dspine:q8:linear")
         self.assertEqual(dspine["group"]["tier"], "q4")
         self.assertAlmostEqual(dspine["speedup_vs_off"]["decode_tok_s"]["predictable"], 3.0)
         self.assertAlmostEqual(dspine["speedup_vs_off"]["decode_tok_s"]["open_ended"], 1.5)
@@ -2300,10 +2399,10 @@ class PathsReportTests(unittest.TestCase):
         self.assertAlmostEqual(dspine["draft_ms_per_pass"], 18.0)
         self.assertTrue(dspine["draft_time_host_synchronized"])
         self.assertEqual(dspine["memory_added_bytes"], (1 << 30) + (1 << 20))
-        tree = self.summary(report, "block_draft:dspine:tree")
+        tree = self.summary(report, "block_draft:dspine:q8:tree")
         self.assertEqual(tree["accepted_per_tree_pass"], 3.5)
         # DFlash2's process ran its own `off` at 8 tok/s: its ratio is 1.2, not 9.6 / 10.
-        dflash = self.summary(report, "block_draft:dflash2:linear")
+        dflash = self.summary(report, "block_draft:dflash2:q8:linear")
         self.assertAlmostEqual(dflash["speedup_vs_off"]["decode_tok_s"]["all"], 1.2)
         # The MTP draft time was enqueue-only (drafts left on the device).
         self.assertFalse(self.summary(report, "mtp@recommended")["draft_time_host_synchronized"])
@@ -2313,9 +2412,28 @@ class PathsReportTests(unittest.TestCase):
         self.assertEqual(probe["ran"], ["none"])
         self.assertIn("tokenizer vocabulary", probe["draft_refusal"])
         # Reused-context samples are their own context.
-        reused = self.summary(report, "block_draft:dspine:linear", "reused", "default")
+        reused = self.summary(report, "block_draft:dspine:q8:linear", "reused", "default")
         self.assertEqual(reused["prompts"], 1)
         self.assertAlmostEqual(reused["speedup_vs_off"]["decode_tok_s"]["all"], 2.0)
+
+    def test_a_draft_at_two_precisions_is_two_paths(self) -> None:
+        def at(precision, tok_s):
+            draft = {"source": "/hub/dflash2", "format": "dflash2", "precision": precision}
+            return lambda run, k: paths_document([
+                path_row("chat", "open_ended", "off", tok_s=10.0, wall=6000.0),
+                path_row("chat", "open_ended", REC_BLOCK, tok_s=tok_s, wall=3000.0,
+                         proposer="block_draft", draft=draft, accepted=1.0, draft_ms=100.0)])
+
+        directory = write_campaign(self.directory / "precisions", [
+            {"id": f"draft-{precision}", "runs": ["epic"], "process_repeats": 1,
+             "document": at(precision, tok_s), "snapshot": "/hub/models--org--qwen4/snapshots/r/q4"}
+            for precision, tok_s in (("q8", 20.0), ("q4", 30.0))], lane="mlx")
+        report = campaign.paths_report([directory])
+        for precision, ratio in (("q8", 2.0), ("q4", 3.0)):
+            path = f"block_draft:dflash2:{precision}:linear@recommended"
+            self.assertAlmostEqual(
+                self.summary(report, path)["speedup_vs_off"]["decode_tok_s"]["all"], ratio)
+            self.assertIn(f"| {path} |", campaign.paths_markdown(report))
 
     def test_auto_inputs_compare_each_block_draft_with_mtp_through_off(self) -> None:
         report = campaign.paths_report([self.campaign()])
@@ -2323,17 +2441,17 @@ class PathsReportTests(unittest.TestCase):
         # Only what `auto` would run: each block draft at its recommended depth, linear.
         self.assertEqual(
             sorted(inputs),
-            [("block_draft:dflash2:linear@recommended", "cold"),
-             ("block_draft:dspine:linear@recommended", "cold")],
+            [("block_draft:dflash2:q8:linear@recommended", "cold"),
+             ("block_draft:dspine:q8:linear@recommended", "cold")],
         )
-        dspine = inputs[("block_draft:dspine:linear@recommended", "cold")]["decode_tok_s"]
+        dspine = inputs[("block_draft:dspine:q8:linear@recommended", "cold")]["decode_tok_s"]
         # MTP at its recommended depth is 1.5x off in process A (the 4x max-depth row is not the
         # comparison); DSpine 3.0x / 1.5x: 2.0x / 1.0x over it.
         self.assertAlmostEqual(dspine["vs_mtp"], math_sqrt(2.0))
         self.assertAlmostEqual(dspine["vs_mtp_min"], 1.0)
         self.assertFalse(dspine["beats_mtp_on_every_prompt"])
         # DFlash2's process has no MTP row; its ratio meets MTP's through each process's `off`.
-        dflash = inputs[("block_draft:dflash2:linear@recommended", "cold")]["decode_tok_s"]
+        dflash = inputs[("block_draft:dflash2:q8:linear@recommended", "cold")]["decode_tok_s"]
         self.assertAlmostEqual(dflash["vs_mtp"], 0.8)
         self.assertFalse(dflash["beats_mtp_on_every_prompt"])
 
@@ -2346,7 +2464,7 @@ class PathsReportTests(unittest.TestCase):
                                   str(out.with_suffix(".md"))])
         self.assertEqual(code, 0)
         markdown = out.with_suffix(".md").read_text(encoding="utf-8")
-        self.assertIn("| block_draft:dspine:tree | block_draft |", markdown)
+        self.assertIn("| block_draft:dspine:q8:tree | block_draft |", markdown)
         self.assertIn("## Block-draft inputs for `auto`", markdown)
         self.assertIn("enqueue-only", markdown)
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
@@ -2396,6 +2514,24 @@ class TimeBudgetTests(unittest.TestCase):
         self.assertEqual(second["processes"], [])
         runs = [json.loads(line) for line in self.record.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sum(not r["build"] for r in runs), 2)
+
+    def test_the_budget_does_not_count_a_local_copy(self) -> None:
+        output = self.directory / "out"
+        output.mkdir()
+        rows = [{"id": "q", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 2, "local_copy": True}]
+        planned = plan({"rows": rows}, {"DECODE_BENCH_SNAPSHOT_QWEN38": str(self.snapshot)})
+        # The copy takes from 10 to 1010; the processes would start 10 and 290 seconds into the budget.
+        ticks = iter([0.0, 10.0, 1010.0, 1010.0, 1290.0])
+        with mock.patch.dict(os.environ, {"FAKE_RECORD": str(self.record)}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = campaign.run_plan(
+                planned, roots={"epic": self.directory / "epic"}, target_dirs={},
+                epic_sha=EPIC_SHA, output=output, cargo=sys.executable, guard=[], sha_override=False,
+                stop_starting_after=300.0, scratch=self.directory / "scratch", clock=lambda: next(ticks),
+            )
+        self.assertEqual(code, 0)
+        with self.assertRaisesRegex(campaign.MatrixError, "local_copy must be a boolean"):
+            plan({"rows": [{**rows[0], "local_copy": 1}]}, {"DECODE_BENCH_SNAPSHOT_QWEN38": str(self.snapshot)})
 
 
 class GuardTests(unittest.TestCase):
@@ -2485,7 +2621,7 @@ class MlxTreeGuardTests(unittest.TestCase):
 
 
 class CudaCardSelectionTests(unittest.TestCase):
-    """SW-7200: the CUDA half binds its card by UUID and refuses when it is absent or ambiguous."""
+    """SW-7200: a lane binds its card by UUID and refuses when it is absent or ambiguous."""
 
     def setUp(self) -> None:
         path = REPOSITORY / "scripts" / "ci" / "decode_bench_select_cuda_card.py"

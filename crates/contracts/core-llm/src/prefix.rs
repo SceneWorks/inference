@@ -611,6 +611,42 @@ pub struct BoundaryCandidates {
     pub prev_message: Option<usize>,
     /// End of conversation / prompt header before the final generation lead-in.
     pub conversation_end: Option<usize>,
+    /// Whether the prompt up to [`conversation_end`](Self::conversation_end) also begins the next
+    /// turn's. A template that drops the reasoning of past turns rewrites it for the next user
+    /// message.
+    pub conversation_lasts: bool,
+}
+
+/// Whether `messages` render the same in the next turn: after the result of the tool call they end
+/// in, otherwise after a reply and the next user message.
+fn conversation_lasts(
+    template: &dyn crate::template::ChatTemplate,
+    messages: &[crate::message::Message],
+    req: &crate::request::TextLlmRequest,
+    date_string: Option<&str>,
+) -> bool {
+    use crate::message::{Message, Role};
+    let options = crate::template::RenderOptions {
+        add_generation_prompt: false,
+        enable_thinking: req.enable_thinking_kwarg(),
+        reasoning_effort: req.reasoning_effort,
+        preserve_thinking: req.preserve_thinking,
+        tools: &req.tools,
+        date_string,
+    };
+    let mut next = messages.to_vec();
+    if messages.last().is_some_and(|m| !m.tool_calls.is_empty()) {
+        next.push(Message::text(Role::Tool, "a"));
+    } else {
+        next.extend([Message::assistant("a"), Message::user("a")]);
+    }
+    match (
+        template.render_with(messages, &options),
+        template.render_with(&next, &options),
+    ) {
+        (Ok(now), Ok(next)) => next.starts_with(&now),
+        _ => false,
+    }
 }
 
 /// Render `prefix_messages` without a generation prompt and return its token length iff it is
@@ -624,7 +660,7 @@ pub fn render_prefix_boundary(
     date_string: Option<&str>,
 ) -> Option<usize> {
     let rendered = template
-        .render_with(
+        .render_segments(
             prefix_messages,
             &crate::template::RenderOptions {
                 add_generation_prompt: false,
@@ -636,7 +672,7 @@ pub fn render_prefix_boundary(
             },
         )
         .ok()?;
-    let ids = tokenizer.encode(&rendered, false).ok()?;
+    let ids = tokenizer.encode_segments(&rendered).ok()?;
     let len = ids.len();
     (len > 0 && len < prompt_ids.len() && ids.iter().zip(prompt_ids).all(|(&a, &b)| a as i32 == b))
         .then_some(len)
@@ -696,7 +732,7 @@ pub fn resolve_document_boundary(
                     "{prefix_str}{sentinel}{suffix_str}"
                 ))];
                 let rendered = template
-                    .render_with(
+                    .render_segments(
                         &modified,
                         &crate::template::RenderOptions {
                             add_generation_prompt: true,
@@ -708,7 +744,7 @@ pub fn resolve_document_boundary(
                         },
                     )
                     .ok()?;
-                tokenizer.encode(&rendered, false).ok()
+                tokenizer.encode_segments(&rendered).ok()
             };
             let ids_a = tokenize_with_sentinel('\u{E000}')?;
             let ids_b = tokenize_with_sentinel('\u{E001}')?;
@@ -785,6 +821,8 @@ pub fn resolve_boundary_candidates(
             shared_root,
             prev_message,
             conversation_end,
+            conversation_lasts: conversation_end.is_some()
+                && conversation_lasts(template, messages, req, date_string),
         },
         doc_unaligned,
     )
@@ -1034,6 +1072,8 @@ struct StoredPrefix<S> {
     hit_count: u64,
     reused_tokens_total: u64,
     last_used_tick: u64,
+    /// Admission counted on the next snapshot of its conversation taking its place.
+    replaceable: bool,
 }
 
 /// A hit: the stored state and how many leading prompt positions it covers.
@@ -1113,6 +1153,10 @@ pub struct PrefixPlannedContext<'a> {
     /// Reuse mode of the request's final `Conversation` snapshot, if one is stored (`AnyPrefix`
     /// supersedes matching unprotected `AnyPrefix` entries at store time).
     pub conversation_reuse: Option<PrefixReuse>,
+    /// [`BoundaryCandidates::conversation_lasts`]: the next turn can resume from the request's
+    /// `Conversation` snapshot, so a [`PrefixReuse::WholeEntry`] one replaces the matched entry when
+    /// the budget does not hold both.
+    pub conversation_lasts: bool,
 }
 
 /// Result of [`PrefixStore::admit_planned`].
@@ -1711,7 +1755,13 @@ impl<S> PrefixStore<S> {
         }
 
         while self.resident_bytes.saturating_add(bytes) > self.budget_bytes {
-            let idx = match self.pick_unprotected_victim(false) {
+            let replaced = self.entries.iter().position(|e| {
+                e.replaceable
+                    && !e.protected
+                    && e.adapter_key.as_deref() == adapter_key
+                    && tokens.starts_with(&e.tokens)
+            });
+            let idx = match replaced.or_else(|| self.pick_unprotected_victim(false)) {
                 Some(idx) => idx,
                 None if protected => {
                     unreachable!("protected cap check leaves room for protected entries")
@@ -1739,6 +1789,7 @@ impl<S> PrefixStore<S> {
             hit_count: 0,
             reused_tokens_total: 0,
             last_used_tick: self.tick,
+            replaceable: false,
         });
         self.stats.inserted += 1;
         PrefixInsertOutcome {
@@ -1798,6 +1849,11 @@ impl<S> PrefixStore<S> {
         else {
             return false;
         };
+        // Admission planned for the conversation's new end to replace it. Evictions since may let it
+        // fit a protected share, but the new end was admitted on that plan.
+        if self.entries[pos].replaceable && !self.entries[pos].protected {
+            return false;
+        }
         let existing_kind = self.entries[pos].kind;
         let target_kind = if kind.priority() > existing_kind.priority() {
             kind
@@ -2047,7 +2103,10 @@ impl<S> PrefixStore<S> {
         let mut blocked_only_by_protected = false;
         while !working.is_empty() {
             match self.simulate_evictions(&working, required, available, ctx) {
-                Ok(mut victim_indices) => {
+                Ok((mut victim_indices, replaced)) => {
+                    if let Some(e) = keep_idx.and_then(|i| self.entries.get_mut(i)) {
+                        e.replaceable = replaced;
+                    }
                     victim_indices.sort_unstable_by(|a, b| b.cmp(a));
                     let evicted_before = self.stats.evicted;
                     let mut freed = 0u64;
@@ -2073,15 +2132,19 @@ impl<S> PrefixStore<S> {
                     // If the remaining protected candidates exceed their combined protected cap,
                     // drop the lowest-priority protected boundary before touching unprotected ones.
                     let drop_prot = !self.combined_protected_cap_ok(&working);
+                    // The end of the conversation is what its next turn resumes from; an earlier
+                    // message only serves an edited one, so it goes first. A request that edits the
+                    // last message of a long chat then reuses none of it: a caller that asks about
+                    // one long context again and again names it in `PrefixCheckpointPolicy::document`.
+                    let rank = |b: &PlannedBoundary| {
+                        let conversation = b.kind == PrefixKind::Conversation;
+                        (b.protected, conversation, b.kind.priority(), b.position)
+                    };
                     let drop_idx = working
                         .iter()
                         .enumerate()
                         .filter(|(_, (b, _))| !drop_prot || b.protected)
-                        .min_by(|(ia, (a, _)), (ib, (b, _))| {
-                            (a.protected, a.kind.priority(), a.position)
-                                .cmp(&(b.protected, b.kind.priority(), b.position))
-                                .then_with(|| ia.cmp(ib))
-                        })
+                        .min_by_key(|(i, (b, _))| (rank(b), *i))
                         .map(|(i, _)| i)
                         .expect("non-empty working set");
                     working.remove(drop_idx);
@@ -2183,7 +2246,7 @@ impl<S> PrefixStore<S> {
         required: u64,
         available: u64,
         ctx: PrefixPlannedContext<'_>,
-    ) -> Result<Vec<usize>, bool> {
+    ) -> Result<(Vec<usize>, bool), bool> {
         let w_prot_bytes = working
             .iter()
             .filter(|(b, _)| b.protected)
@@ -2200,22 +2263,64 @@ impl<S> PrefixStore<S> {
         let effective_adapter =
             normalize_adapter_key_ref(ctx.adapter_key.or(self.active_adapter.as_deref()));
         let keep_pin = ctx.keep_match.filter(|&i| i < self.entries.len());
+        // The kind an unprotected entry is promoted to, where its share of the budget holds it beside
+        // the protected entries of a higher priority.
+        let promoted_kind = |index: usize, boundary: PlannedBoundary, excluded: &[bool]| {
+            let entry = &self.entries[index];
+            let kind = if boundary.kind.priority() > entry.kind.priority() {
+                boundary.kind
+            } else {
+                entry.kind
+            };
+            let higher_existing: u64 = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| {
+                    !excluded[*i] && e.protected && e.kind.priority() > kind.priority()
+                })
+                .map(|(_, e)| e.bytes)
+                .sum();
+            (higher_existing.saturating_add(entry.bytes) <= self.protected_cap_for(kind))
+                .then_some(kind)
+        };
+        let mut excluded = vec![false; self.entries.len()];
         let promo_pin = match (ctx.promote_reused, ctx.prompt) {
             (Some(pb), Some(prompt)) if pb.position > 0 && pb.position <= prompt.len() => {
                 let slice = &prompt[..pb.position];
-                self.entries.iter().position(|e| {
-                    e.adapter_key.as_deref() == effective_adapter && e.tokens == slice
-                })
+                self.entries
+                    .iter()
+                    .position(|e| {
+                        e.adapter_key.as_deref() == effective_adapter && e.tokens == slice
+                    })
+                    // One too large to be promoted is an entry like any other.
+                    .filter(|&i| {
+                        self.entries[i].protected || promoted_kind(i, pb, &excluded).is_some()
+                    })
             }
             _ => None,
         };
+        let has_conversation = working
+            .iter()
+            .any(|(b, _)| !b.protected && b.kind == PrefixKind::Conversation);
         let has_any_prefix_conv = ctx.conversation_reuse == Some(PrefixReuse::AnyPrefix)
             && ctx.prompt.is_some()
-            && working
-                .iter()
-                .any(|(b, _)| !b.protected && b.kind == PrefixKind::Conversation);
+            && has_conversation;
+        // The request resumes from the matched entry and then leaves its conversation's new end,
+        // which replaces that entry if the budget does not hold both. A root other conversations
+        // share stays.
+        let replaced = keep_pin.map(|i| &self.entries[i]).filter(|e| {
+            ctx.conversation_reuse == Some(PrefixReuse::WholeEntry)
+                && ctx.conversation_lasts
+                && has_conversation
+                && !e.protected
+                && e.kind.priority() < PrefixKind::SharedRoot.priority()
+                && promo_pin != keep_pin
+        });
+        let has_earlier = working
+            .iter()
+            .any(|(b, _)| !b.protected && b.kind != PrefixKind::Conversation);
 
-        let mut excluded = vec![false; self.entries.len()];
         let mut order = Vec::new();
         let mut freed_avail = 0u64;
         let mut sim_resident = self.resident_bytes;
@@ -2264,27 +2369,8 @@ impl<S> PrefixStore<S> {
 
         let (promo_extra_prot, promo_target_kind) = match (promo_pin, ctx.promote_reused) {
             (Some(pi), Some(pb)) if !excluded[pi] && !self.entries[pi].protected => {
-                let target_kind = if pb.kind.priority() > self.entries[pi].kind.priority() {
-                    pb.kind
-                } else {
-                    self.entries[pi].kind
-                };
-                let cap = self.protected_cap_for(target_kind);
-                let bytes = self.entries[pi].bytes;
-                let higher_existing: u64 = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, e)| {
-                        !excluded[*i] && e.protected && e.kind.priority() > target_kind.priority()
-                    })
-                    .map(|(_, e)| e.bytes)
-                    .sum();
-                if bytes <= cap && higher_existing.saturating_add(bytes) <= cap {
-                    (bytes, Some(target_kind))
-                } else {
-                    (0, None)
-                }
+                let kind = promoted_kind(pi, pb, &excluded);
+                (kind.map_or(0, |_| self.entries[pi].bytes), kind)
             }
             _ => (0, None),
         };
@@ -2415,9 +2501,19 @@ impl<S> PrefixStore<S> {
                 if need == 0 {
                     break;
                 }
+                // Until the replaced entry goes the memory holds both, so it covers no shortfall there.
+                if short == 0 && replaced.is_some_and(|e| over_budget <= e.bytes) {
+                    break;
+                }
                 if let Some(idx) =
                     self.pick_unprotected_victim_excluding(&excluded, keep_pin, promo_pin)
                 {
+                    // An earlier message's end does not cost a conversation that took a turn since
+                    // this one its entry.
+                    let tick = self.entries[idx].last_used_tick;
+                    if has_earlier && replaced.is_some_and(|e| tick > e.last_used_tick) {
+                        return Err(false);
+                    }
                     excluded[idx] = true;
                     order.push(idx);
                     let e = &self.entries[idx];
@@ -2444,7 +2540,7 @@ impl<S> PrefixStore<S> {
             }
         }
 
-        Ok(order)
+        Ok((order, replaced.is_some()))
     }
 
     fn reclaim_for_keeping_idx(
@@ -2926,6 +3022,7 @@ mod tests {
             shared_root: Some(40),
             prev_message: Some(80), // collides with document -> must keep Document + protected: true
             conversation_end: Some(150),
+            conversation_lasts: false,
         };
         // Inactive policy -> only conversation_end on WholeEntry; empty on AnyPrefix.
         let off_whole = plan_prefix_boundaries(
@@ -3066,6 +3163,7 @@ mod tests {
             shared_root: Some(40),
             prev_message: Some(60),
             conversation_end: Some(80),
+            conversation_lasts: false,
         };
         let capped = plan_prefix_boundaries(
             600,
@@ -3276,6 +3374,7 @@ mod tests {
             shared_root: None,
             prev_message: Some(100),
             conversation_end: None,
+            conversation_lasts: false,
         };
         let plan = plan_prefix_boundaries_with_exact(
             turn2_prompt.len(),
@@ -3315,6 +3414,7 @@ mod tests {
             keep_match: Some(match_idx),
             promote_reused: plan.promote_reused,
             conversation_reuse: Some(PrefixReuse::AnyPrefix),
+            conversation_lasts: false,
         };
         // Full headroom keeps both Document@60 and superseded Conversation@150 without evicting
         // Turn-1 before restore.
@@ -3398,6 +3498,7 @@ mod tests {
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
+                conversation_lasts: false,
             },
         );
         assert!(adm.admission.snapshot);
@@ -3419,6 +3520,7 @@ mod tests {
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
+                conversation_lasts: false,
             },
         );
         assert!(!no_snap.admission.snapshot);
@@ -3435,12 +3537,239 @@ mod tests {
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
+                conversation_lasts: false,
             },
         );
         assert!(!bare_req.admission.snapshot);
         assert_eq!(bare_req.evicted_entries, 1);
         assert_eq!(bare_req.admission.available, 1_100);
         assert!(!store.contains_exact(&[1, 2, 3, 4]));
+    }
+
+    /// A conversation whose state takes more than half the budget keeps its newest end, turn after
+    /// turn: the new end replaces the matched one, and is kept before an earlier message's.
+    #[test]
+    fn admit_planned_replaces_a_matched_whole_entry_over_half_the_budget() {
+        let at = |position, kind| PlannedBoundary {
+            position,
+            kind,
+            protected: false,
+        };
+        let prompt: Vec<i32> = (0..12).collect();
+        let (message, end) = (
+            at(6, PrefixKind::MessageBoundary),
+            at(8, PrefixKind::Conversation),
+        );
+        let planned = [(message, 610), (end, 620)];
+        let admit = |store: &mut PrefixStore<&str>, available, conversation_lasts| {
+            let (idx, reused) = store.peek_match(&prompt, |_| Some(4)).unwrap();
+            assert_eq!(reused, 4);
+            store.admit_planned_with(
+                300,
+                &planned,
+                available,
+                PrefixPlannedContext {
+                    prompt: Some(&prompt),
+                    keep_match: Some(idx),
+                    conversation_reuse: Some(PrefixReuse::WholeEntry),
+                    conversation_lasts,
+                    ..PrefixPlannedContext::default()
+                },
+            )
+        };
+        let store = |protected| {
+            let mut store = PrefixStore::new(1_000);
+            store.insert_with_meta(
+                prompt[..4].to_vec(),
+                PrefixReuse::WholeEntry,
+                600,
+                "first",
+                match protected {
+                    true => PrefixKind::Document,
+                    false => PrefixKind::Conversation,
+                },
+                protected,
+            );
+            store
+        };
+
+        let cold = PrefixStore::<&str>::new(1_000).admit_planned(300, &planned, 10_000);
+        assert_eq!(cold.kept, [end]);
+
+        let mut held = store(false);
+        let admission = admit(&mut held, 920, true);
+        assert_eq!(admission.kept, [end]);
+        assert_eq!(admission.evicted_entries, 0);
+        assert!(held.contains_exact(&prompt[..4]), "restored from first");
+        held.insert(prompt[..8].to_vec(), PrefixReuse::WholeEntry, 620, "second");
+        assert_eq!(held.keys(), [&prompt[..8]]);
+
+        // Until the new end is stored the memory holds both.
+        assert!(!admit(&mut store(false), 919, true).admission.snapshot);
+        // A protected entry stays, and so does one whose successor the next turn cannot resume from.
+        assert!(!admit(&mut store(true), 10_000, true).admission.snapshot);
+        assert!(!admit(&mut store(false), 10_000, false).admission.snapshot);
+    }
+
+    /// The same where the request would also promote the matched entry to a root that stays: one that
+    /// is too large for that does not hold up its own successor.
+    #[test]
+    fn admit_planned_replaces_a_matched_entry_too_large_to_promote() {
+        let prompt: Vec<i32> = (0..12).collect();
+        let at = |position, kind, protected| PlannedBoundary {
+            position,
+            kind,
+            protected,
+        };
+        let end = at(8, PrefixKind::Conversation, false);
+        // Half the budget of 1,000 is for protected entries.
+        for (held, root, promoted) in [(600, 0, false), (500, 0, true), (400, 450, false)] {
+            let mut store = PrefixStore::new(1_000);
+            if root > 0 {
+                let tokens = vec![90, 91];
+                store.insert_with_meta(
+                    tokens,
+                    PrefixReuse::WholeEntry,
+                    root,
+                    "document",
+                    PrefixKind::Document,
+                    true,
+                );
+            }
+            let first = prompt[..4].to_vec();
+            store.insert(first.clone(), PrefixReuse::WholeEntry, held, "first");
+            let (idx, _) = store.peek_match(&prompt, |_| Some(4)).unwrap();
+            let shared = at(4, PrefixKind::SharedRoot, true);
+            let admission = store.admit_planned_with(
+                300,
+                &[(end, 520)],
+                10_000,
+                PrefixPlannedContext {
+                    prompt: Some(&prompt),
+                    keep_match: Some(idx),
+                    promote_reused: Some(shared),
+                    conversation_reuse: Some(PrefixReuse::WholeEntry),
+                    conversation_lasts: true,
+                    ..PrefixPlannedContext::default()
+                },
+            );
+            assert_eq!(store.promote_protected(&first, shared.kind), promoted);
+            let kept = if promoted { vec![] } else { vec![end] };
+            assert_eq!(admission.kept, kept, "{held} beside {root}");
+            assert!(store.contains_exact(&first), "restored from first");
+            if !promoted {
+                store.insert(prompt[..8].to_vec(), PrefixReuse::WholeEntry, 520, "second");
+                assert!(store.contains_exact(&prompt[..8]) && !store.contains_exact(&first));
+            }
+        }
+    }
+
+    /// Admission decides on the promotion before it evicts for memory. Where it planned the new end to
+    /// replace the entry, the store does not promote the entry once an eviction has made room for it.
+    #[test]
+    fn an_entry_admitted_as_replaceable_is_not_promoted() {
+        let prompt: Vec<i32> = (0..12).collect();
+        let mut store = PrefixStore::new(1_000);
+        let document = vec![90, 91];
+        store.insert_with_meta(
+            document.clone(),
+            PrefixReuse::WholeEntry,
+            450,
+            "document",
+            PrefixKind::Document,
+            true,
+        );
+        let first = prompt[..4].to_vec();
+        store.insert(first.clone(), PrefixReuse::WholeEntry, 400, "first");
+        let (idx, _) = store.peek_match(&prompt, |_| Some(4)).unwrap();
+        let end = PlannedBoundary {
+            position: 8,
+            kind: PrefixKind::Conversation,
+            protected: false,
+        };
+        let shared = PlannedBoundary {
+            position: 4,
+            kind: PrefixKind::SharedRoot,
+            protected: true,
+        };
+        // 300 bytes are wanted and 290 are free: the document goes.
+        let admission = store.admit_planned_with(
+            300,
+            &[(end, 200)],
+            290,
+            PrefixPlannedContext {
+                prompt: Some(&prompt),
+                keep_match: Some(idx),
+                promote_reused: Some(shared),
+                conversation_reuse: Some(PrefixReuse::WholeEntry),
+                conversation_lasts: true,
+                ..PrefixPlannedContext::default()
+            },
+        );
+        assert_eq!((admission.kept, admission.evicted_entries), (vec![end], 1));
+        assert!(!store.contains_exact(&document));
+        assert!(!store.promote_protected(&first, shared.kind));
+        assert_eq!(store.protected_bytes(), 0);
+    }
+
+    /// Two chats that fit together keep their reuse while they grow in turns, although one takes
+    /// more than half the budget and each later turn also plans the end of its previous message.
+    #[test]
+    fn admit_planned_does_not_evict_another_chat_for_one_that_fits_in_its_own_place() {
+        for plan_message in [false, true] {
+            let mut store: PrefixStore<usize> = PrefixStore::new(1_000);
+            // One turn of chat `id`, whose snapshots take a byte a token; returns what it reused.
+            let mut turn = |id: i32, len: usize| {
+                let prompt = vec![id; len + 1];
+                let hit = store.peek_match(&prompt, |&held| Some(held));
+                let at = |position, kind| {
+                    let boundary = PlannedBoundary {
+                        position,
+                        kind,
+                        protected: false,
+                    };
+                    (boundary, position as u64)
+                };
+                let mut planned = vec![at(len, PrefixKind::Conversation)];
+                if plan_message && hit.is_some() {
+                    planned.insert(0, at(len - 5, PrefixKind::MessageBoundary));
+                }
+                let admission = store.admit_planned_with(
+                    100,
+                    &planned,
+                    10_000,
+                    PrefixPlannedContext {
+                        prompt: Some(&prompt),
+                        keep_match: hit.map(|(idx, _)| idx),
+                        conversation_reuse: Some(PrefixReuse::WholeEntry),
+                        conversation_lasts: true,
+                        ..PrefixPlannedContext::default()
+                    },
+                );
+                let reused = store
+                    .lookup(&prompt, |&held| Some(held))
+                    .map_or(0, |hit| hit.reused);
+                for b in admission.kept {
+                    store.insert_with_meta(
+                        prompt[..b.position].to_vec(),
+                        PrefixReuse::WholeEntry,
+                        b.position as u64,
+                        b.position,
+                        b.kind,
+                        b.protected,
+                    );
+                }
+                reused
+            };
+            let reused: Vec<[usize; 2]> = (0..4)
+                .map(|n| [turn(1, 600 + 10 * n), turn(2, 300 + 10 * n)])
+                .collect();
+            assert_eq!(
+                reused,
+                [[0, 0], [600, 300], [610, 310], [620, 320]],
+                "message planned: {plan_message}"
+            );
+        }
     }
 
     #[test]

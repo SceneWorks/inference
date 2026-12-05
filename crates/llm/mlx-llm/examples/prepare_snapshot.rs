@@ -16,6 +16,11 @@
 //! `--without-mtp` writes the snapshot without its native MTP head
 //! ([`mlx_llm::write_hf_snapshot_without_native_mtp`]; HF safetensors sources only).
 //!
+//! A Qwen4 snapshot has `q4` and `q8` only, always with its MTP head. Its embedding and LM head are
+//! 8-bit in both, its lookup table is stored in rows of the tier's width, its experts as the fused
+//! banks the loader builds, and its vision encoder as published. Its bf16 tier is the published
+//! snapshot itself, which `dense` returns untouched.
+//!
 //! The decode-speedups benchmark (epic sc-24432, sc-24446) loads its large Q4 MLX rows from a
 //! snapshot prepared here rather than quantizing at load: MLX load admission prices a load-time
 //! quantization at twice the BF16 source (`mlx_llm::load_memory`), which refuses Qwen3.8-27B and

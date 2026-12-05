@@ -1811,6 +1811,7 @@ mod tests {
                 keep_match: Some(match_idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
+                conversation_lasts: false,
             },
         );
         assert!(adm.admission.snapshot);
@@ -2124,6 +2125,7 @@ mod tests {
                 shared_root: None,
                 prev_message: Some(8),
                 conversation_end: None,
+                conversation_lasts: false,
             },
             core_llm::NearTailConfig::default(),
             |pos| pc.contains_exact(&turn2[..pos]),
@@ -2751,21 +2753,18 @@ mod engine_tests {
             "causal"
         );
 
-        let (_, off) = text_model();
-        let (_, mut on) = text_model();
-        on.set_device_positions(true);
+        // A hybrid's prefix restores into caches of the model that made it only.
+        let (_, mut model) = text_model();
         let mut pc = PrefixCache::with_budget(1 << 30);
         let conversation = vec![3, 9, 4, 11, 3, 9, 4, 11];
         let mut p1 = conversation.clone();
         p1.extend_from_slice(&[40, 41]);
-        turn(&off, &mut NoProposer, &mut pc, &p1, Some(8), 5);
+        turn(&model, &mut NoProposer, &mut pc, &p1, Some(8), 5);
         let mut p = conversation;
         p.extend_from_slice(&[20, 21, 22, 40, 41]);
-        assert_eq!(
-            restored_logits(&on, &mut pc, &p),
-            restored_logits(&off, &mut pc, &p),
-            "hybrid"
-        );
+        let off = restored_logits(&model, &mut pc, &p);
+        model.set_device_positions(true);
+        assert_eq!(restored_logits(&model, &mut pc, &p), off, "hybrid");
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::prefix::engine_tests::a_restored_suffix_prefill_attends_as_a_cold_prefill");

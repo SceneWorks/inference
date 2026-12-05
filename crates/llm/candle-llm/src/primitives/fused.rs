@@ -5,13 +5,56 @@
 
 #[cfg(not(feature = "cuda"))]
 pub use candle_layers::fused::note_not_attempted;
+#[cfg(feature = "cuda")]
+pub use candle_layers::fused::{attempt, outcome, try_fused};
 pub use candle_layers::fused::{
     fused_kernels_enabled, fused_policy_guard, fused_tally, note_fused, note_reference,
     set_fused_kernels, FusedPolicyGuard, FusedTally, FUSED_KERNELS_ENV, REASON_CUDA_FEATURE_OFF,
     REASON_DISABLED,
 };
-#[cfg(feature = "cuda")]
-pub use candle_layers::fused::{outcome, try_fused};
+
+/// `leaf`'s outputs have the same bits with the fused kernels on, which serve all of it, and off.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn assert_fused_is_the_chain(
+    what: &str,
+    leaf: impl Fn() -> crate::error::Result<Vec<candle_core::Tensor>>,
+) {
+    use candle_core::DType;
+    let bits = |enabled: bool| {
+        let _guard = fused_policy_guard(Some(enabled));
+        let start = fused_tally();
+        let outputs = leaf().unwrap();
+        let tally = fused_tally().since(&start);
+        let route = if enabled { "fused" } else { "reference" };
+        assert_eq!(tally.label(), route, "{what}: {tally:?}");
+        let bits = |t: &candle_core::Tensor| -> Vec<u32> {
+            let t = t.flatten_all().unwrap();
+            match t.dtype() {
+                DType::U32 => t.to_vec1().unwrap(),
+                // Widening is exact, so it tells every two values apart.
+                _ => {
+                    let t = t.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap();
+                    t.into_iter().map(f32::to_bits).collect()
+                }
+            }
+        };
+        outputs
+            .iter()
+            .map(|t| (t.dims().to_vec(), t.dtype(), bits(t)))
+            .collect::<Vec<_>>()
+    };
+    let (fused, chain) = (bits(true), bits(false));
+    assert_eq!(fused.len(), chain.len(), "{what}");
+    for (i, (fused, chain)) in fused.iter().zip(&chain).enumerate() {
+        assert_eq!(
+            (&fused.0, fused.1),
+            (&chain.0, chain.1),
+            "{what}, output {i}"
+        );
+        let differ = fused.2.iter().zip(&chain.2).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "{what}, output {i}, of {}", chain.2.len());
+    }
+}
 
 #[cfg(test)]
 mod tests {

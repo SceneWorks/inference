@@ -1,6 +1,7 @@
 //! `speculative.rs`'s unit tests, moved out of the production file as pure code motion (sc-27409).
 
 use super::*;
+use crate::BlockDraftFamily;
 
 /// A defaults-table row's recommended depths, spelled out so these tests do not move with the
 /// table.
@@ -65,6 +66,41 @@ fn ngram_returns_empty_without_a_match() {
     assert_eq!(ngram_propose(&[1, 2, 3, 4], 3, 4), Vec::<i32>::new());
     assert_eq!(ngram_propose(&[1], 3, 4), Vec::<i32>::new());
     assert_eq!(ngram_propose(&[], 3, 4), Vec::<i32>::new());
+}
+
+/// The one backward pass finds what one search per n-gram length did: the longest n-gram first, its
+/// most recent occurrence (SW-7386).
+#[test]
+fn ngram_proposal_is_the_most_recent_longest_match() {
+    let searched = |tokens: &[i32], max_ngram: usize, max_proposal: usize| {
+        let len = tokens.len();
+        (1..=max_ngram.min(len.saturating_sub(1)))
+            .rev()
+            .find_map(|n| {
+                (n..len)
+                    .rev()
+                    .find(|&from| tokens[from - n..from] == tokens[len - n..])
+            })
+            .map_or(Vec::new(), |from| {
+                tokens[from..(from + max_proposal).min(len)].to_vec()
+            })
+    };
+    let mut x = 1u32;
+    for case in 0..3000 {
+        let tokens: Vec<i32> = (0..case % 24)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 16) as i32 % 3
+            })
+            .collect();
+        for max_ngram in 1..=4 {
+            assert_eq!(
+                ngram_propose(&tokens, max_ngram, 4),
+                searched(&tokens, max_ngram, 4),
+                "{tokens:?} {max_ngram}"
+            );
+        }
+    }
 }
 
 // --- mode resolution and the greedy commit (sc-24130) ---
@@ -1580,7 +1616,8 @@ fn auto_prefers_a_block_draft_only_when_asked() {
         for format in BlockDraftFormat::ALL {
             for tier in ["q4", "q8", "bf16"] {
                 let prefer =
-                    auto_block_draft_decision(backend, format, tier).is_some_and(|d| d.prefer);
+                    auto_block_draft_decision(backend, BlockDraftFamily::Qwen35, format, tier)
+                        .is_some_and(|d| d.prefer);
                 let expected = (backend == DecodeBackend::Mlx && tier != "bf16")
                     || (backend == DecodeBackend::CandleCuda
                         && format == BlockDraftFormat::DFlash2
@@ -1620,8 +1657,9 @@ fn auto_block_draft_decisions_record_the_mlx_campaign() {
             "cold 1.13/1.10, reused 1.07/1.06",
         ),
     ] {
-        let d = auto_block_draft_decision(DecodeBackend::Mlx, format, tier)
-            .unwrap_or_else(|| panic!("MLX {format:?} {tier} is recorded"));
+        let d =
+            auto_block_draft_decision(DecodeBackend::Mlx, BlockDraftFamily::Qwen35, format, tier)
+                .unwrap_or_else(|| panic!("MLX {format:?} {tier} is recorded"));
         assert!(d.prefer, "MLX {format:?} {tier} beat MTP");
         assert!(d.reason.contains(runs), "{}", d.reason);
         assert!(d.reason.contains("44587316639"), "{}", d.reason);
@@ -1630,21 +1668,63 @@ fn auto_block_draft_decisions_record_the_mlx_campaign() {
     // SW-7353: bf16 cells are explicitly tracked alongside q4/q8, remaining non-preferred while
     // live real-weight bf16 benchmark verification against MTP is pending.
     for format in BlockDraftFormat::ALL {
-        let d = auto_block_draft_decision(DecodeBackend::Mlx, format, "bf16")
-            .unwrap_or_else(|| panic!("MLX {format:?} bf16 is recorded"));
+        let d =
+            auto_block_draft_decision(DecodeBackend::Mlx, BlockDraftFamily::Qwen35, format, "bf16")
+                .unwrap_or_else(|| panic!("MLX {format:?} bf16 is recorded"));
         assert!(!d.prefer, "pending live bf16 campaign");
         assert!(d.reason.contains("SW-7353"), "{}", d.reason);
         assert!(d.reason.contains("pending"), "{}", d.reason);
     }
     // Six CUDA (q4, q8, bf16) and six MLX (q4, q8, bf16) entries; MLX quantized tiers and
     // Candle/CUDA BF16 DFlash2 (run 47280977455) prefer.
-    assert_eq!(AUTO_BLOCK_DRAFT_DECISIONS.len(), 12);
-    for d in AUTO_BLOCK_DRAFT_DECISIONS {
+    let qwen35 = AUTO_BLOCK_DRAFT_DECISIONS
+        .iter()
+        .filter(|d| d.family == BlockDraftFamily::Qwen35);
+    assert_eq!(qwen35.clone().count(), 12);
+    for d in qwen35 {
         let expected = (d.backend == DecodeBackend::Mlx && d.tier != "bf16")
             || (d.backend == DecodeBackend::CandleCuda
                 && d.format == BlockDraftFormat::DFlash2
                 && d.tier == "bf16");
         assert_eq!(d.prefer, expected, "{d:?}");
+    }
+}
+
+/// SW-F394: on Qwen4, `auto` runs the DFlash2 draft where it was measured faster than the model's own
+/// head and than plain decoding, and the head on every tier without a measurement.
+#[test]
+fn auto_block_draft_decisions_record_the_qwen4_runs() {
+    use crate::{BlockDraftFormat, DecodeBackend, ResidentQuantization as R};
+    // (backend, tier, run, whether the draft beat MTP)
+    let measured = [
+        (DecodeBackend::CandleCuda, "q4", "47462730851", true),
+        (DecodeBackend::CandleCuda, "q8", "47467907196", true),
+        (DecodeBackend::CandleCuda, "bf16", "47490745908", true),
+        (DecodeBackend::Mlx, "q4", "47466085731", true),
+        (DecodeBackend::Mlx, "q8", "47466167747", true),
+        (DecodeBackend::Mlx, "bf16", "47486103979", true),
+    ];
+    let qwen4 = BlockDraftFamily::Qwen4;
+    for backend in DecodeBackend::ALL {
+        for format in BlockDraftFormat::ALL {
+            for (tier, resident) in [("q4", R::Bits(4)), ("q8", R::Bits(8)), ("bf16", R::Dense)] {
+                let run = measured
+                    .iter()
+                    .find(|row| (row.0, row.1) == (backend, tier))
+                    .filter(|_| format == BlockDraftFormat::DFlash2);
+                let recorded = auto_block_draft_decision(backend, qwen4, format, tier);
+                assert_eq!(recorded.is_some(), run.is_some(), "{backend:?} {tier}");
+                if let (Some(recorded), Some(run)) = (recorded, run) {
+                    assert!(recorded.reason.contains(run.2), "{}", recorded.reason);
+                    assert_eq!(recorded.prefer, run.3, "{}", recorded.reason);
+                }
+                assert_eq!(
+                    auto_prefers_block_draft(backend, qwen4, Some(format), resident),
+                    run.is_some_and(|run| run.3),
+                    "{backend:?} {format:?} {tier}"
+                );
+            }
+        }
     }
 }
 
@@ -1657,15 +1737,24 @@ fn auto_block_draft_decisions_record_the_cuda_campaign() {
         (BlockDraftFormat::DFlash2, "q8", "2.00x plain vs MTP 2.04x"),
         (BlockDraftFormat::DSpine, "q8", "1.92x plain vs MTP 2.04x"),
     ] {
-        let d = auto_block_draft_decision(DecodeBackend::CandleCuda, format, tier)
-            .unwrap_or_else(|| panic!("CUDA {format:?} {tier} is recorded"));
+        let d = auto_block_draft_decision(
+            DecodeBackend::CandleCuda,
+            BlockDraftFamily::Qwen35,
+            format,
+            tier,
+        )
+        .unwrap_or_else(|| panic!("CUDA {format:?} {tier} is recorded"));
         assert!(!d.prefer, "CUDA {format:?} {tier} loses to MTP");
         assert!(d.reason.contains("44516873473"), "{}", d.reason);
         assert!(d.reason.contains(numbers), "{}", d.reason);
     }
-    let dflash_bf16 =
-        auto_block_draft_decision(DecodeBackend::CandleCuda, BlockDraftFormat::DFlash2, "bf16")
-            .expect("CUDA DFlash2 bf16 is recorded");
+    let dflash_bf16 = auto_block_draft_decision(
+        DecodeBackend::CandleCuda,
+        BlockDraftFamily::Qwen35,
+        BlockDraftFormat::DFlash2,
+        "bf16",
+    )
+    .expect("CUDA DFlash2 bf16 is recorded");
     assert!(
         dflash_bf16.prefer,
         "CUDA DFlash2 bf16 beats MTP on every prompt in run 47280977455"
@@ -1676,9 +1765,13 @@ fn auto_block_draft_decisions_record_the_cuda_campaign() {
         dflash_bf16.reason
     );
 
-    let dspine_bf16 =
-        auto_block_draft_decision(DecodeBackend::CandleCuda, BlockDraftFormat::DSpine, "bf16")
-            .expect("CUDA DSpine bf16 is recorded");
+    let dspine_bf16 = auto_block_draft_decision(
+        DecodeBackend::CandleCuda,
+        BlockDraftFamily::Qwen35,
+        BlockDraftFormat::DSpine,
+        "bf16",
+    )
+    .expect("CUDA DSpine bf16 is recorded");
     assert!(
         !dspine_bf16.prefer,
         "pending live CUDA DSpine bf16 benchmark"
@@ -1692,20 +1785,28 @@ fn auto_block_draft_decisions_record_the_cuda_campaign() {
     assert_eq!(
         auto_block_draft_decision(
             DecodeBackend::CandleCuda,
+            BlockDraftFamily::Qwen35,
             BlockDraftFormat::DFlash2,
             "nvfp4"
         ),
         None
     );
     assert_eq!(
-        auto_block_draft_decision(DecodeBackend::CandleMetal, BlockDraftFormat::DFlash2, "q4"),
+        auto_block_draft_decision(
+            DecodeBackend::CandleMetal,
+            BlockDraftFamily::Qwen35,
+            BlockDraftFormat::DFlash2,
+            "q4"
+        ),
         None
     );
-    // One entry per (backend, format, tier).
+    // One entry per (backend, family, format, tier).
     for (i, a) in AUTO_BLOCK_DRAFT_DECISIONS.iter().enumerate() {
-        assert!(AUTO_BLOCK_DRAFT_DECISIONS[i + 1..]
-            .iter()
-            .all(|b| (a.backend, a.format, a.tier) != (b.backend, b.format, b.tier)));
+        assert!(AUTO_BLOCK_DRAFT_DECISIONS[i + 1..].iter().all(|b| (
+            a.backend, a.family, a.format, a.tier
+        ) != (
+            b.backend, b.family, b.format, b.tier
+        )));
     }
 }
 
@@ -1727,11 +1828,13 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
     // No resident draft, an unknown tier, or a recorded `prefer: false` all leave `auto` on MTP.
     assert!(!auto_prefers_block_draft(
         DecodeBackend::CandleCuda,
+        BlockDraftFamily::Qwen35,
         None,
         R::Bits(8)
     ));
     assert!(!auto_prefers_block_draft(
         DecodeBackend::CandleCuda,
+        BlockDraftFamily::Qwen35,
         Some(BlockDraftFormat::DFlash2),
         R::Unknown
     ));
@@ -1739,6 +1842,7 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
         for bits in [4, 8] {
             assert!(!auto_prefers_block_draft(
                 DecodeBackend::CandleCuda,
+                BlockDraftFamily::Qwen35,
                 Some(format),
                 R::Bits(bits)
             ));
@@ -1750,6 +1854,7 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
         for bits in [4, 8] {
             assert!(auto_prefers_block_draft(
                 DecodeBackend::Mlx,
+                BlockDraftFamily::Qwen35,
                 Some(format),
                 R::Bits(bits)
             ));
@@ -1757,6 +1862,7 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
         for resident in [R::Dense, R::Unknown, R::Bits(6)] {
             assert!(!auto_prefers_block_draft(
                 DecodeBackend::Mlx,
+                BlockDraftFamily::Qwen35,
                 Some(format),
                 resident
             ));
@@ -1764,6 +1870,7 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
     }
     assert!(!auto_prefers_block_draft(
         DecodeBackend::Mlx,
+        BlockDraftFamily::Qwen35,
         None,
         R::Bits(4)
     ));
@@ -1777,7 +1884,7 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
             other => panic!("unrecorded tier {other}"),
         };
         assert_eq!(
-            auto_prefers_block_draft(d.backend, Some(d.format), resident),
+            auto_prefers_block_draft(d.backend, d.family, Some(d.format), resident),
             d.prefer
         );
     }

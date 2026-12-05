@@ -48,7 +48,7 @@ pub fn compute_g(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     Ok(g.as_dtype(a.dtype())?)
 }
 
-fn is_supported_float(dtype: Dtype) -> bool {
+pub(super) fn is_supported_float(dtype: Dtype) -> bool {
     matches!(dtype, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16)
 }
 
@@ -340,7 +340,7 @@ thread_local! {
         const { std::cell::OnceCell::new() };
 }
 
-fn force_unfused_prep() -> bool {
+pub(super) fn force_unfused_prep() -> bool {
     #[cfg(test)]
     {
         FORCE_UNFUSED_PREP.with(std::cell::Cell::get)
@@ -824,9 +824,10 @@ thread_local! {
     /// Test-only switch routing [`gated_delta_recurrence`] to the op-by-op reference on this thread,
     /// so a model-level test can compare the production dispatch against the reference path.
     static FORCE_OPS_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Test-only switch routing [`prepare_gdn_recurrence_inputs`] and [`rms_norm_gated`] onto the
-    /// unfused op-by-op path on this thread, so parity proofs can compare fused kernels against
-    /// the op chain on the same GPU stream.
+    /// Test-only switch routing [`prepare_gdn_recurrence_inputs`], [`rms_norm_gated`] and the
+    /// kernels of [`decode_kernels`](super::decode_kernels) onto the unfused op-by-op path on this
+    /// thread, so parity proofs can compare fused kernels against the op chain on the same GPU
+    /// stream.
     static FORCE_UNFUSED_PREP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1598,6 +1599,29 @@ pub fn causal_depthwise_conv_traced_f32_accum(
     causal_depthwise_conv_traced_impl(x, weight, conv_state, true)
 }
 
+/// [`causal_depthwise_conv_traced_f32_accum`] for Qwen4, the tokens of a decode or verify step in one
+/// kernel. Other models keep their operations, as [`decode_kernels`](super::decode_kernels) says.
+pub(crate) fn causal_depthwise_conv_traced_fused(
+    x: &Array,
+    weight: &Array,
+    conv_state: &Array,
+) -> Result<(Array, ConvTrace)> {
+    let s = x.shape()[1];
+    if super::decode_kernels::kernel_stream().is_some() && s <= CHAIN_CONV_MAX_S {
+        let parents: Vec<i32> = (-1..s - 1).collect();
+        let fused = try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, true)?;
+        if let Some((out, cat)) = fused {
+            let trace = ConvTrace {
+                cat,
+                tokens: s,
+                tail: weight.shape()[1] - 1,
+            };
+            return Ok((out, trace));
+        }
+    }
+    causal_depthwise_conv_traced_f32_accum(x, weight, conv_state)
+}
+
 fn causal_depthwise_conv_traced_impl(
     x: &Array,
     weight: &Array,
@@ -1618,6 +1642,20 @@ fn causal_depthwise_conv_traced_impl(
             tail: kk - 1,
         },
     ))
+}
+
+/// A causal depthwise conv whose taps are `dilation` rows apart, then SiLU, rounding as the frozen
+/// Transformers path does. `cat` `[B, (K - 1) * dilation + S, C]` is the input after the rows
+/// before it, `weight` `[C, K]`; returns `[B, S, C]`.
+pub(crate) fn dilated_causal_depthwise_conv(
+    cat: &Array,
+    weight: &Array,
+    dilation: i32,
+) -> Result<Array> {
+    let s = cat.shape()[1] - (weight.shape()[1] - 1) * dilation;
+    depthwise_conv_windows(cat, cat.dtype(), weight, true, |j| {
+        slice_seq(cat, j * dilation, j * dilation + s)
+    })
 }
 
 /// The short conv's arithmetic over caller-chosen input windows: `window(j)` is the `[B, S, C]`
@@ -1709,8 +1747,13 @@ pub fn tree_depthwise_conv_for_plan(
     windows: &[Vec<i32>],
     accumulate_f32: bool,
 ) -> Result<(Array, Array)> {
+    let parents: Vec<i32> = plan
+        .parents
+        .iter()
+        .map(|p| p.map_or(-1i32, |v| v as i32))
+        .collect();
     if let Some((out, cat)) =
-        try_fused_gdn_tree_conv1d(x, weight, conv_state, plan, accumulate_f32)?
+        try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, accumulate_f32)?
     {
         return Ok((out, cat));
     }
@@ -1718,12 +1761,14 @@ pub fn tree_depthwise_conv_for_plan(
 }
 
 const TREE_CONV_MAX_K: i32 = 16;
+/// Tokens of a decode or verify step, which the tree kernel convolves as a tree with one branch.
+const CHAIN_CONV_MAX_S: i32 = 16;
 
 fn try_fused_gdn_tree_conv1d(
     x: &Array,
     weight: &Array,
     conv_state: &Array,
-    plan: &TreePlan,
+    parents: &[i32],
     accumulate_f32: bool,
 ) -> Result<Option<(Array, Array)>> {
     let stream = Stream::task_local_or_default();
@@ -1746,7 +1791,7 @@ fn try_fused_gdn_tree_conv1d(
     let k = wsh[1];
     if b != 1
         || r <= 0
-        || r as usize != plan.rows()
+        || r as usize != parents.len()
         || c <= 0
         || wsh[0] != c
         || !(2..=TREE_CONV_MAX_K).contains(&k)
@@ -1754,14 +1799,11 @@ fn try_fused_gdn_tree_conv1d(
     {
         return Ok(None);
     }
-    let parents_i32: Vec<i32> = plan
-        .parents
-        .iter()
-        .map(|p| p.map_or(-1i32, |v| v as i32))
-        .collect();
-    let parents_arr = Array::from_slice(&parents_i32, &[r]);
+    let parents_arr = Array::from_slice(parents, &[r]);
     let r_len_arr = Array::from_int(r);
     let l = r + k - 1;
+    #[cfg(test)]
+    super::decode_kernels::testing::count();
     mlx_rs::transforms::compile::prepare_retained_compilation_thread();
     let mut outs = GDN_TREE_CONV_KERNEL.with(|cell| -> Result<Vec<Array>> {
         let kernel = cell
@@ -2056,8 +2098,10 @@ pub struct DeltaNetCache {
     /// ([`capture_at`](DeltaNetCache::capture_at) /
     /// [`capture_at_many`](DeltaNetCache::capture_at_many)), if any.
     captures: Vec<i32>,
-    /// `(position, conv_state, ssm_state)` entries the last forward captured.
+    /// `(position, conv_state, ssm_state)` entries the last forward captured, or the forwards up to
+    /// `capture_end` ([`capture_across`](DeltaNetCache::capture_across)).
     captured: Vec<(i32, Array, Array)>,
+    capture_end: i32,
     /// The per-row states of a tree verify forward not yet kept or dropped (feature SW-F328).
     tree: Option<TreeStates>,
     /// The tree the next forward verifies ([`arm_tree`](DeltaNetCache::arm_tree)).
@@ -2196,16 +2240,25 @@ impl DeltaNetCache {
         }
         let conv_state = conv.tail_after(t - 1)?;
         let offset = self.offset;
-        self.captured.clear();
-        let pending = std::mem::take(&mut self.captures);
-        let mut cuts: Vec<i32> = if recording {
-            Vec::new()
+        let mut pending = std::mem::take(&mut self.captures);
+        let mut at_end = false;
+        if offset < self.capture_end {
+            at_end = !recording && pending.contains(&(offset + t));
+            self.captures = pending
+                .iter()
+                .copied()
+                .filter(|&p| p > offset + t)
+                .collect();
         } else {
-            pending
-                .into_iter()
-                .filter(|&p| p > offset && p < offset + t)
-                .collect()
-        };
+            self.captured.clear();
+        }
+        if recording {
+            pending.clear();
+        }
+        let mut cuts: Vec<i32> = pending
+            .into_iter()
+            .filter(|&p| p > offset && p < offset + t)
+            .collect();
         cuts.sort_unstable();
         cuts.dedup();
         let (y, ssm_state) = if !cuts.is_empty() {
@@ -2256,6 +2309,10 @@ impl DeltaNetCache {
             }
             (y, last)
         };
+        if at_end {
+            self.captured
+                .push((offset + t, conv_state.clone(), ssm_state.clone()));
+        }
         self.conv_state = Some(conv_state);
         self.ssm_state = Some(ssm_state);
         self.offset += t;
@@ -2435,11 +2492,27 @@ impl DeltaNetCache {
         self.captures = positions.to_vec();
     }
 
+    /// The prefill that the pending captures belong to runs in several forwards, up to position
+    /// `end`: each takes the boundaries it passes or stops at and leaves the rest to the next, and
+    /// the captured states stay until a forward past `end`. Without a pending capture this does
+    /// nothing, so that the steps of a reply do not keep the prompt's states.
+    pub fn capture_across(&mut self, end: i32) {
+        if !self.captures.is_empty() {
+            self.capture_end = end;
+        }
+    }
+
     /// Drop any pending [`capture_at`](Self::capture_at) /
     /// [`capture_at_many`](Self::capture_at_many) the last forward did not consume: a later
     /// forward must never capture a stale boundary.
     pub fn clear_capture(&mut self) {
         self.captures.clear();
+        self.capture_end = 0;
+    }
+
+    /// The captured states, for a caller that computes them.
+    pub(crate) fn captured_arrays(&self) -> impl Iterator<Item = &Array> {
+        self.captured.iter().flat_map(|(_, conv, ssm)| [conv, ssm])
     }
 
     /// This layer as it was after `position`, from the state the last forward captured there — no
@@ -2561,6 +2634,7 @@ impl DeltaNetCache {
         self.window = None;
         self.captures.clear();
         self.captured.clear();
+        self.capture_end = 0;
         self.tree = None;
         self.tree_plan = None;
     }

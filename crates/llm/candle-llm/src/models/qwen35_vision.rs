@@ -414,13 +414,23 @@ impl VisionBlock {
         head_dim: usize,
         norm_eps: f64,
         cu_seqlens: &[usize],
+        attention_scores: usize,
     ) -> Result<Tensor> {
         let y = __model_proof_output!(layer_norm(x, &self.n1_w, &self.n1_b, norm_eps))?;
-        let x = x.broadcast_add(&self.attn(&y, cos, sin, num_heads, head_dim, cu_seqlens)?)?;
+        let x = x.broadcast_add(&self.attn(
+            &y,
+            cos,
+            sin,
+            num_heads,
+            head_dim,
+            cu_seqlens,
+            attention_scores,
+        )?)?;
         let y = __model_proof_output!(layer_norm(&x, &self.n2_w, &self.n2_b, norm_eps))?;
         Ok(x.broadcast_add(&self.mlp(&y)?)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attn(
         &self,
         x: &Tensor,
@@ -429,6 +439,7 @@ impl VisionBlock {
         num_heads: usize,
         head_dim: usize,
         cu_seqlens: &[usize],
+        attention_scores: usize,
     ) -> Result<Tensor> {
         let n = x.dim(0)?;
         let hidden = num_heads * head_dim;
@@ -459,7 +470,7 @@ impl VisionBlock {
             cu_seqlens,
             scale,
             softmax_last_dim,
-            AttentionPlan::budgeted(attention_budget_from_usize(ATTN_SCORES_BUDGET)),
+            AttentionPlan::budgeted(attention_budget_from_usize(attention_scores)),
         )?;
         let out = out.transpose(0, 1)?.contiguous()?.reshape((n, hidden))?;
         self.proj.forward(&out)
@@ -524,6 +535,8 @@ pub struct Qwen35VisionModel {
     merger: PatchMerger,
     deepstack_mergers: Vec<PatchMerger>,
     cfg: Qwen35VisionConfig,
+    /// The most attention scores a block computes at once.
+    attention_scores: usize,
 }
 
 impl Qwen35VisionModel {
@@ -718,6 +731,7 @@ impl Qwen35VisionModel {
             merger,
             deepstack_mergers,
             cfg,
+            attention_scores: ATTN_SCORES_BUDGET,
         })
     }
 
@@ -823,7 +837,42 @@ impl Qwen35VisionModel {
             merger,
             deepstack_mergers,
             cfg,
+            attention_scores: ATTN_SCORES_BUDGET,
         })
+    }
+
+    /// The tensors of a published encoder of this geometry.
+    pub(crate) fn required_keys(prefix: &str, cfg: &Qwen35VisionConfig) -> Vec<String> {
+        let mut modules = vec!["patch_embed.proj".to_owned()];
+        for block in 0..cfg.depth {
+            modules.extend(
+                [
+                    "norm1",
+                    "norm2",
+                    "attn.qkv",
+                    "attn.proj",
+                    "mlp.linear_fc1",
+                    "mlp.linear_fc2",
+                ]
+                .map(|module| format!("blocks.{block}.{module}")),
+            );
+        }
+        let taps = 0..cfg.deepstack_visual_indexes.len();
+        for merger in std::iter::once("merger".to_owned())
+            .chain(taps.map(|tap| format!("deepstack_merger_list.{tap}")))
+        {
+            modules.extend(["norm", "linear_fc1", "linear_fc2"].map(|m| format!("{merger}.{m}")));
+        }
+        let mut keys = vec![join(prefix, "pos_embed.weight")];
+        for module in modules {
+            keys.extend(["weight", "bias"].map(|p| join(prefix, &format!("{module}.{p}"))));
+        }
+        keys
+    }
+
+    /// The most attention scores a block computes at once.
+    pub(crate) fn attention_scores(&self) -> usize {
+        self.attention_scores
     }
 
     /// The tower geometry.
@@ -865,6 +914,17 @@ impl Qwen35VisionModel {
         pixel_values: &Tensor,
         grid_thw: &[[i32; 3]],
     ) -> Result<Qwen35VisionOutput> {
+        self.forward_within(pixel_values, grid_thw, self.attention_scores)
+    }
+
+    /// [`Self::forward_with_deepstack`], computing at most `attention_scores` attention scores at
+    /// once.
+    pub(crate) fn forward_within(
+        &self,
+        pixel_values: &Tensor,
+        grid_thw: &[[i32; 3]],
+        attention_scores: usize,
+    ) -> Result<Qwen35VisionOutput> {
         let cfg = &self.cfg;
         let merge = cfg.spatial_merge_size;
         let head_dim = cfg.head_dim() as usize;
@@ -897,6 +957,7 @@ impl Qwen35VisionModel {
                 head_dim,
                 norm_eps,
                 &cu,
+                attention_scores,
             )?;
             if let Some(tap) = cfg
                 .deepstack_visual_indexes

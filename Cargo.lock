@@ -1453,7 +1453,9 @@ dependencies = [
 name = "core-llm"
 version = "0.0.0"
 dependencies = [
+ "half",
  "libc",
+ "memmap2",
  "minijinja",
  "minijinja-contrib",
  "sceneworks-load-progress",
@@ -1471,6 +1473,7 @@ name = "core-llm-testkit"
 version = "0.0.0"
 dependencies = [
  "core-llm",
+ "image",
  "serde_json",
  "tempfile",
 ]

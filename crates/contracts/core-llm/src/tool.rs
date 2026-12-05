@@ -10,8 +10,8 @@
 //! reasoning has been split off.
 //!
 //! Two on-the-wire call formats are recognised inside a `<tool_call>…</tool_call>` block:
-//! - **Qwen3.6 XML** — `<function=name><parameter=key>\nvalue\n</parameter>…</function>`, the format
-//!   the Qwen3.6 chat template instructs the model to emit.
+//! - **Qwen XML** — `<function=name><parameter=key>\nvalue\n</parameter>…</function>`, the format
+//!   the Qwen3.6 and Qwen4 chat templates instruct the model to emit.
 //! - **JSON / Hermes** — `{"name": …, "arguments": {…}}`, the Qwen2.5 / Hermes convention.
 //!
 //! Argument values emitted by the XML form are raw text; they are coerced to their declared
@@ -67,20 +67,90 @@ impl ToolSpec {
         Value::Object(obj)
     }
 
-    /// The declared JSON-Schema `type` of each named parameter, for output coercion. Reads
-    /// `parameters.properties.<name>.type`; a missing or non-object schema yields an empty map (so
-    /// every argument is then treated as a string).
-    fn param_types(&self) -> HashMap<String, String> {
-        let mut out = HashMap::new();
-        if let Some(props) = self.parameters.get("properties").and_then(Value::as_object) {
-            for (k, schema) in props {
-                if let Some(t) = schema.get("type").and_then(Value::as_str) {
-                    out.insert(k.clone(), t.to_string());
-                }
-            }
-        }
-        out
+    /// The schema of each named parameter, for output coercion. A missing or non-object
+    /// `parameters.properties` yields an empty map (so every argument is then treated as a string).
+    fn param_schemas(&self) -> Map<String, Value> {
+        self.parameters
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
     }
+}
+
+/// The JSON-Schema type of one parameter as Qwen4's parser infers it: the stated type, the first
+/// non-null alternative of a union, else what `properties`, `items` or `enum` imply.
+fn schema_type(schema: &Value) -> Option<String> {
+    match &schema["type"] {
+        Value::String(ty) => return Some(ty.to_lowercase()),
+        Value::Array(types) => {
+            let named = types.iter().filter_map(Value::as_str);
+            let ty = named.into_iter().find(|ty| *ty != "null").unwrap_or("null");
+            return Some(ty.to_lowercase());
+        }
+        _ => {}
+    }
+    for union in ["anyOf", "oneOf"] {
+        if let Some(choices) = schema[union].as_array() {
+            return choices
+                .iter()
+                .filter_map(schema_type)
+                .find(|ty| ty != "null");
+        }
+    }
+    if schema.get("properties").is_some() {
+        return Some("object".into());
+    }
+    if schema.get("items").is_some() {
+        return Some("array".into());
+    }
+    let values: Vec<&Value> = schema["enum"]
+        .as_array()?
+        .iter()
+        .filter(|value| !value.is_null())
+        .collect();
+    let all = |test: fn(&Value) -> bool| values.iter().all(|value| test(value));
+    let ty = if values.is_empty() {
+        "null"
+    } else if all(Value::is_string) {
+        "string"
+    } else if all(Value::is_boolean) {
+        "boolean"
+    } else if all(|v| v.is_i64() || v.is_u64()) {
+        "integer"
+    } else if all(Value::is_number) {
+        "number"
+    } else {
+        return None;
+    };
+    Some(ty.into())
+}
+
+/// `raw` as Qwen4's parser converts it: the JSON value of type `ty` (any type when `None`), or `None`
+/// when it is not one and stays text.
+fn typed_value(raw: &str, ty: Option<&str>) -> Option<Value> {
+    if ty == Some("string") {
+        return None;
+    }
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let matches = match ty {
+        Some("integer") => {
+            if let Some(whole) = value
+                .as_f64()
+                .filter(|v| value.is_f64() && v.fract() == 0.0 && v.abs() < 2f64.powi(63))
+            {
+                return Some(Value::from(whole as i64));
+            }
+            value.is_i64() || value.is_u64()
+        }
+        Some("number") => value.is_number(),
+        Some("boolean") => value.is_boolean(),
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("null") => value.is_null(),
+        _ => true,
+    };
+    matches.then_some(value)
 }
 
 /// A tool / function call: the model's output (parsed from a `<tool_call>` block by
@@ -137,8 +207,10 @@ const CLOSE: &str = "</tool_call>";
 /// outside a block is ordinary content.
 #[derive(Clone, Debug)]
 pub struct ToolCallSegmenter {
-    /// Declared parameter types per tool name, for output coercion.
-    schemas: HashMap<String, HashMap<String, String>>,
+    /// Declared parameter schemas per tool name, for output coercion.
+    schemas: HashMap<String, Map<String, Value>>,
+    /// Coerce by Qwen4's rules ([`qwen4`](Self::qwen4)).
+    qwen4: bool,
     /// Whether we are currently inside a `<tool_call>` block.
     in_call: bool,
     /// Decoded content received but not yet emitted — the tail that might still begin `<tool_call>`.
@@ -151,18 +223,31 @@ pub struct ToolCallSegmenter {
 
 impl ToolCallSegmenter {
     /// Build a segmenter that coerces arguments against `tools`' declared schemas. Pass `&[]` to keep
-    /// every argument as a raw string (no schema-typed coercion).
+    /// every argument as a raw string (no schema-typed coercion). An argument whose schema has no
+    /// plain `type` stays a string, as in the parser Qwen published with Qwen3-Coder, whose call
+    /// format Qwen3.5 and Qwen3.8 use.
     pub fn new(tools: &[ToolSpec]) -> Self {
         let schemas = tools
             .iter()
-            .map(|t| (t.name.clone(), t.param_types()))
+            .map(|t| (t.name.clone(), t.param_schemas()))
             .collect();
         Self {
             schemas,
+            qwen4: false,
             in_call: false,
             pending: String::new(),
             body: String::new(),
             calls: Vec::new(),
+        }
+    }
+
+    /// [`new`](Self::new) for a Qwen4 model, whose published parser infers a type the schema leaves
+    /// out, reads an argument without any type as JSON when it is JSON, and keeps the text of a value
+    /// that does not fit its type.
+    pub fn qwen4(tools: &[ToolSpec]) -> Self {
+        Self {
+            qwen4: true,
+            ..Self::new(tools)
         }
     }
 
@@ -176,6 +261,38 @@ impl ToolCallSegmenter {
     /// produce several content runs) or only extend a partial marker / a block body (none). Empty
     /// runs are never returned.
     pub fn push(&mut self, delta: &str) -> Vec<String> {
+        self.scan(delta, 0)
+    }
+
+    /// Feed the text that `token` decoded to, for a tokenizer that has dedicated marker tokens.
+    /// `structural` is [`Tokenizer::is_structural`](crate::Tokenizer::is_structural) of that token.
+    /// Text of any other token is content or call body as it is, even when it spells a marker: an
+    /// argument may hold `</tool_call>`.
+    pub fn push_token(&mut self, delta: &str, structural: bool) -> Vec<String> {
+        if structural {
+            // A tokenizer without dedicated marker tokens marks every token structural, so its
+            // `</tool_call>` can span several deltas: search from far enough back to see a marker
+            // the delta completes. The `<tool_call>` search already covers all held-back text.
+            let mut searched = self.body.len().saturating_sub(CLOSE.len() - 1);
+            while !self.body.is_char_boundary(searched) {
+                searched -= 1;
+            }
+            return self.scan(delta, searched);
+        }
+        if self.in_call {
+            self.body.push_str(delta);
+            return Vec::new();
+        }
+        self.pending.push_str(delta);
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        vec![std::mem::take(&mut self.pending)]
+    }
+
+    /// [`push`](Self::push), taking the first `searched` bytes of an open block's body as holding no
+    /// close marker.
+    fn scan(&mut self, delta: &str, mut searched: usize) -> Vec<String> {
         if self.in_call {
             self.body.push_str(delta);
         } else {
@@ -185,9 +302,11 @@ impl ToolCallSegmenter {
         loop {
             if self.in_call {
                 // Inside a block: consume up to the close marker, parse the body, return to content.
-                let Some(pos) = self.body.find(CLOSE) else {
+                let Some(pos) = self.body[searched..].find(CLOSE) else {
                     break; // still accumulating this block's body
                 };
+                let pos = searched + pos;
+                searched = 0;
                 let block = self.body[..pos].to_string();
                 let rest = self.body[pos + CLOSE.len()..].to_string();
                 self.body.clear();
@@ -270,33 +389,38 @@ impl ToolCallSegmenter {
     }
 
     /// Coerce each raw-string argument to its declared schema type (number / integer / boolean /
-    /// array / object → JSON-parsed; string / unknown / unknown-tool → kept as-is). A value that does
+    /// array / object → JSON-parsed; string / undeclared / unknown-tool → kept as-is). A value that does
     /// not parse as the declared type is left as the raw string rather than dropped.
     fn coerce(&self, mut call: ToolCall) -> ToolCall {
-        let Some(types) = self.schemas.get(&call.name) else {
+        let Some(schemas) = self.schemas.get(&call.name) else {
             return call;
         };
         for (k, v) in call.arguments.iter_mut() {
-            let Value::String(s) = v else { continue };
-            let ty = types.get(k).map(String::as_str).unwrap_or("string");
-            if ty != "string" {
-                if let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) {
-                    *v = parsed;
+            let (Value::String(raw), Some(schema)) = (&*v, schemas.get(k)) else {
+                continue;
+            };
+            let typed = if self.qwen4 {
+                typed_value(raw, schema_type(schema).as_deref())
+            } else {
+                match schema["type"].as_str() {
+                    None | Some("string") => None,
+                    Some(_) => serde_json::from_str(raw.trim()).ok(),
                 }
+            };
+            if let Some(typed) = typed {
+                *v = typed;
             }
         }
         call
     }
 }
 
-/// Parse the Qwen3.6 XML call body: `<function=NAME>` then zero or more
-/// `<parameter=KEY>VALUE</parameter>`, then `</function>`. Each value is taken verbatim between its
-/// tags and trimmed of the surrounding whitespace the template wraps it in. Returns `None` if there
-/// is no `<function=…>` opening with a non-empty name.
+/// Parse the Qwen XML call body: `<function=NAME>` then zero or more
+/// `<parameter=KEY>VALUE</parameter>`, then `</function>`. Returns `None` if there is no
+/// `<function=…>` opening with a non-empty name.
 fn parse_xml_call(body: &str) -> Option<ToolCall> {
     const FN: &str = "<function=";
     const PARAM: &str = "<parameter=";
-    const PARAM_END: &str = "</parameter>";
     let fstart = body.find(FN)? + FN.len();
     let nend = body[fstart..].find('>')? + fstart;
     let name = body[fstart..nend].trim().to_string();
@@ -309,13 +433,35 @@ fn parse_xml_call(body: &str) -> Option<ToolCall> {
         let kstart = ps + PARAM.len();
         let kend = rest[kstart..].find('>')? + kstart;
         let key = rest[kstart..kend].trim().to_string();
-        let vstart = kend + 1;
-        let vend = rest[vstart..].find(PARAM_END)? + vstart;
-        let value = rest[vstart..vend].trim().to_string();
-        arguments.insert(key, Value::String(value));
-        rest = &rest[vend + PARAM_END.len()..];
+        let (value, after) = parse_xml_value(&rest[kend + 1..])?;
+        arguments.insert(key, Value::String(value.to_string()));
+        rest = after;
     }
     Some(ToolCall { name, arguments })
+}
+
+/// Split a parameter's value from what follows its `</parameter>`. The format puts a value on lines
+/// of its own, and then everything between the two line breaks is the value: a code argument keeps
+/// its indentation, and may contain `</parameter>` inside a line. A model may leave out the second
+/// line break, so a `</parameter>` that the call continues or ends after also closes the value. A
+/// value written inline ends at the first `</parameter>` and is trimmed.
+fn parse_xml_value(text: &str) -> Option<(&str, &str)> {
+    const END: &str = "</parameter>";
+    if let Some(framed) = text.strip_prefix("\r\n").or(text.strip_prefix('\n')) {
+        for (at, _) in framed.match_indices(END) {
+            let (value, after) = (&framed[..at], &framed[at + END.len()..]);
+            if let Some(value) = value.strip_suffix('\n') {
+                return Some((value.strip_suffix('\r').unwrap_or(value), after));
+            }
+            let next = after.trim_start();
+            if next.is_empty() || next.starts_with("<parameter=") || next.starts_with("</function>")
+            {
+                return Some((value, after));
+            }
+        }
+    }
+    let (value, after) = text.split_once(END)?;
+    Some((value.trim(), after))
 }
 
 /// Parse a JSON / Hermes call body: `{"name": "...", "arguments": {...}}` (arguments may also be a
@@ -407,6 +553,107 @@ mod tests {
         // Argument order is insertion order, not alphabetical.
         let keys: Vec<&String> = args.keys().collect();
         assert_eq!(keys, vec!["location", "days", "metric"]);
+    }
+
+    /// A code argument is the text between the line breaks the format adds, not a trimmed copy.
+    #[test]
+    fn xml_value_on_its_own_lines_is_verbatim() {
+        for (value, expected) in [
+            (
+                "\n    def f():\n        pass\n\n",
+                "    def f():\n        pass\n",
+            ),
+            ("\r\n  x\r\n", "  x"),
+            ("\na </parameter> b\n", "a </parameter> b"),
+            ("\n\n", ""),
+            (" inline ", "inline"),
+        ] {
+            let call = format!(
+                "<tool_call><function=f><parameter=x>{value}</parameter>\
+                 <parameter=y>\n1\n</parameter></function></tool_call>"
+            );
+            let (_, calls) = run(&[], &[&call]);
+            let arguments = json!({"x": expected, "y": "1"});
+            assert_eq!(Value::from(calls[0].arguments.clone()), arguments);
+        }
+    }
+
+    /// A value on its own line whose closing tag is not: the next parameter is still its own.
+    #[test]
+    fn xml_value_without_its_closing_line_break_ends_at_its_tag() {
+        for (first, expected) in [("\nfoo", "foo"), ("\n", ""), ("\n  a\n  b", "  a\n  b")] {
+            for end in ["\n</function>\n", "</function>", ""] {
+                let call = format!(
+                    "<tool_call>\n<function=f>\n<parameter=a>{first}</parameter>\n\
+                     <parameter=b>\nbar\n</parameter>\n<parameter=c>{first}</parameter>{end}\
+                     </tool_call>"
+                );
+                let arguments = json!({"a": expected, "b": "bar", "c": expected});
+                let chars: Vec<String> = call.chars().map(String::from).collect();
+                let streamed: Vec<&str> = chars.iter().map(String::as_str).collect();
+                for deltas in [&[call.as_str()][..], &streamed] {
+                    let (content, calls) = run(&[], deltas);
+                    assert_eq!(content, "");
+                    assert_eq!(calls.len(), 1, "{call}");
+                    assert_eq!(Value::from(calls[0].arguments.clone()), arguments, "{call}");
+                }
+            }
+        }
+    }
+
+    /// Only Qwen4's parser infers a type. The earlier models keep the text of an argument whose
+    /// schema states none, and read any JSON, `null` included, for one that does.
+    #[test]
+    fn an_argument_without_a_stated_type_stays_text_before_qwen4() {
+        for (schema, raw, expected) in [
+            (json!({}), "12345", json!("12345")),
+            (json!({"enum": [1, 2]}), "1", json!("1")),
+            (json!({"anyOf": [{"type": "integer"}]}), "1", json!("1")),
+            (json!({"type": ["integer", "null"]}), "1", json!("1")),
+            (json!({"type": "integer"}), "1", json!(1)),
+            (json!({"type": "integer"}), "null", Value::Null),
+            (json!({"type": "integer"}), "x", json!("x")),
+        ] {
+            let parameters = json!({"type": "object", "properties": {"x": schema.clone()}});
+            let call = format!(
+                "<tool_call><function=f><parameter=x>\n{raw}\n</parameter></function></tool_call>"
+            );
+            let (_, calls) = run(&[ToolSpec::new("f", "", parameters)], &[&call]);
+            assert_eq!(calls[0].arguments["x"], expected, "{schema}");
+        }
+    }
+
+    #[test]
+    fn a_qwen4_argument_is_coerced_only_to_a_value_of_its_type() {
+        for (schema, raw, expected) in [
+            (json!({"type": "integer"}), "2.0", json!(2)),
+            (json!({"type": "integer"}), "2.5", json!("2.5")),
+            (json!({"type": "boolean"}), "1", json!("1")),
+            (json!({"type": ["null", "INTEGER"]}), "7", json!(7)),
+            (
+                json!({"oneOf": [{"type": "null"}, {"items": {}}]}),
+                "[1]",
+                json!([1]),
+            ),
+            (json!({"enum": ["1", "2"]}), "1", json!("1")),
+            (json!({"enum": [1, 2]}), "1", json!(1)),
+            (json!({"enum": [true]}), "true", json!(true)),
+            (json!({"enum": [0.5, 1]}), "1", json!(1)),
+            (json!({"properties": {}}), "{\"a\": 1}", json!({"a": 1})),
+            (json!({"properties": {}}), "[]", json!("[]")),
+            // A parameter whose type nobody stated may be any JSON value, or plain text.
+            (json!({}), "[1]", json!([1])),
+            (json!({}), "plain", json!("plain")),
+        ] {
+            let parameters = json!({"type": "object", "properties": {"x": schema.clone()}});
+            let tool = ToolSpec::new("f", "", parameters);
+            let call = format!(
+                "<tool_call><function=f><parameter=x>\n{raw}\n</parameter></function></tool_call>"
+            );
+            let mut seg = ToolCallSegmenter::qwen4(&[tool]);
+            assert!(seg.push(&call).is_empty());
+            assert_eq!(seg.calls()[0].arguments["x"], expected, "{schema}");
+        }
     }
 
     #[test]
@@ -524,5 +771,97 @@ mod tests {
         );
         assert_eq!(content, "I'll look that up for you. ");
         assert_eq!(calls[0].arguments.get("location"), Some(&json!("Tokyo")));
+    }
+
+    /// Drive a segmenter as a provider does for a tokenizer without dedicated marker tokens: every
+    /// delta goes through [`push_token`](ToolCallSegmenter::push_token) as structural.
+    fn run_legacy_tokens(tools: &[ToolSpec], deltas: &[&str]) -> (String, Vec<ToolCall>) {
+        let mut seg = ToolCallSegmenter::new(tools);
+        let mut content = String::new();
+        for d in deltas {
+            content.extend(seg.push_token(d, true));
+        }
+        content.extend(seg.flush());
+        (content, seg.take_calls())
+    }
+
+    #[test]
+    fn legacy_tokens_find_a_close_marker_split_across_deltas_before_answer_text() {
+        let (content, calls) = run_legacy_tokens(
+            &[weather_tool()],
+            &[
+                "<tool_call>",
+                "\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n",
+                "</",
+                "tool",
+                "_call",
+                ">",
+                " It is sunny.",
+            ],
+        );
+        assert_eq!(content, " It is sunny.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments.get("location"), Some(&json!("Paris")));
+    }
+
+    #[test]
+    fn legacy_tokens_find_a_split_close_marker_before_a_second_call() {
+        let (content, calls) = run_legacy_tokens(
+            &[weather_tool()],
+            &[
+                "<tool_call>",
+                "\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n",
+                "</tool",
+                "_call>\n<tool",
+                "_call>\n<function=get_weather>\n<parameter=location>\nRome\n</parameter>\n</function>\n",
+                "</tool_",
+                "call>",
+            ],
+        );
+        assert_eq!(content, "\n");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments.get("location"), Some(&json!("Paris")));
+        assert_eq!(calls[1].arguments.get("location"), Some(&json!("Rome")));
+    }
+
+    #[test]
+    fn legacy_tokens_parse_a_json_call_whose_close_marker_is_split() {
+        // The last delta ends the stream inside nothing: flush must not see leftover close markup.
+        let (content, calls) = run_legacy_tokens(
+            &[weather_tool()],
+            &[
+                "<tool_call>",
+                r#"{"name": "get_weather", "arguments": {"location": "Paris", "days": 2}}"#,
+                "</",
+                "tool_call",
+                ">",
+            ],
+        );
+        assert_eq!(content, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments.get("days"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn a_dedicated_close_token_does_not_complete_a_marker_begun_as_argument_text() {
+        // Qwen4: a value may spell part of `</tool_call>` as ordinary text; the dedicated close
+        // token that follows still closes the block at its own position.
+        let mut seg = ToolCallSegmenter::qwen4(&[weather_tool()]);
+        let mut content: Vec<String> = Vec::new();
+        content.extend(seg.push_token("<tool_call>", true));
+        content.extend(seg.push_token(
+            "\n<function=get_weather>\n<parameter=location>\na</tool_call",
+            false,
+        ));
+        content.extend(seg.push_token("\n</parameter>\n</function>\n", false));
+        content.extend(seg.push_token("</tool_call>", true));
+        content.extend(seg.flush());
+        assert!(content.is_empty(), "{content:?}");
+        let calls = seg.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments.get("location"),
+            Some(&json!("a</tool_call"))
+        );
     }
 }

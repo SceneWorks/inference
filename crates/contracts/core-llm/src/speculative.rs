@@ -219,15 +219,17 @@ pub fn resolve_speculative_with(
     }
 }
 
-/// Whether `auto` runs a resident block draft ahead of MTP on one backend, block-draft format and
-/// target tier (SW-7200) — a decision the paired speculative-paths campaign
+/// Whether `auto` runs a resident block draft ahead of MTP on one backend, target family,
+/// block-draft format and target tier (SW-7200) — a decision the paired speculative-paths campaign
 /// (`scripts/release/speculative_bench_campaign.py paths`) measured, with the reason. A block draft
-/// is trained for one target model and the load refuses it on any other, so the format names the
-/// model; the tier is the target's resident projection format (`q4`, `q8`, `bf16`).
+/// is trained for one target model and the load refuses it on any other, so the family and the
+/// format name the model; the tier is the target's resident projection format (`q4`, `q8`, `bf16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoBlockDraftDecision {
     /// The decode backend measured.
     pub backend: crate::DecodeBackend,
+    /// The target's decoder.
+    pub family: crate::BlockDraftFamily,
     /// The resident draft's format.
     pub format: crate::BlockDraftFormat,
     /// The target's resident tier (`q4`, `q8`, `bf16`).
@@ -254,11 +256,16 @@ pub struct AutoBlockDraftDecision {
 /// (`DFlash2` clamped to `7`) with `draft_lm_head_quantize` in `{none, q4, q8}` on RTX PRO 6000
 /// (`cuda-windows`, graphs on) and Apple M5 Max (`mlx`), plus Q4/Q8 Candle/CUDA re-verification
 /// with SW-7353 fused top-k, DynamicConv2, DFlash2 CUDA graph capture, and device greedy chain.
+///
+/// Qwen4 rows (SW-F394) are measured on the describer's own requests: a picture description as JSON
+/// (two prompts, temperature 0.4, 256 tokens, cold context only), with RadixArk's DFlash2 draft at
+/// `q8` beside the model's own MTP head. A tier is added when it is measured.
 pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     // Candle/CUDA — pre-SW-7353 baseline campaign run 44516873473; re-measurement with SW-7353
     // fused CUDA kernels, DFlash2 CUDA graphs, and device greedy chain is pending.
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: false,
@@ -266,6 +273,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q4",
         prefer: false,
@@ -273,6 +281,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: false,
@@ -280,6 +289,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q8",
         prefer: false,
@@ -287,6 +297,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
         prefer: true,
@@ -294,6 +305,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "bf16",
         prefer: false,
@@ -303,6 +315,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     // (the q4 cold rows); bf16 depth 8 / shadow lm_head wired in SW-7353 pending live bf16 sweep.
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: true,
@@ -311,6 +324,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: true,
@@ -318,6 +332,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q4",
         prefer: true,
@@ -325,6 +340,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q8",
         prefer: true,
@@ -332,6 +348,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
         prefer: false,
@@ -339,23 +356,81 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "bf16",
         prefer: false,
         reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live MLX bf16 benchmark vs MTP pending",
     },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q4",
+        prefer: true,
+        reason: "run 47462730851: DFlash2 143.9/145.5 tok/s, MTP 88.6/90.5, plain 111.6/112.6 — \
+                 against MTP 1.62/1.61 decode, 1.49/1.30 request",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q4",
+        prefer: true,
+        reason: "run 47466085731: DFlash2 93.6/96.6 tok/s, MTP 75.9/71.3, plain 81.9/80.7 — \
+                 against MTP 1.23/1.35 decode, 1.22/1.34 request",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: true,
+        reason: "run 47467907196: DFlash2 127.9/144.2 tok/s, MTP 96.6/85.9, plain 106.2/106.1 — \
+                 against MTP 1.32/1.68 decode",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: true,
+        reason: "run 47467825592: DFlash2 121.0/130.6 tok/s, MTP 86.3/82.9, plain 95.3/95.4 — \
+                 against MTP 1.40/1.58 decode; run 47490745908 at depth 6: DFlash2 135.1/140.5, \
+                 MTP 83.6/82.8, plain 93.7/94.2",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: true,
+        reason: "run 47466167747: DFlash2 90.8/82.4 tok/s, MTP 70.4/67.0, plain 70.4/70.0 — \
+                 against MTP 1.29/1.23 decode",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: true,
+        reason: "run 47486103979: DFlash2 at depth 2 66.8/65.9 tok/s, MTP 54.4/55.5, plain \
+                 52.8/51.3 — against MTP 1.23/1.19 decode (at the bf16 default depth it lost: \
+                 41.6/39.3, run 47469334148)",
+    },
 ];
 
-/// The recorded decision for `backend`, `format` and `tier`, or `None` (not measured — `auto` keeps
+/// The recorded decision for `backend`, `family`, `format` and `tier`, or `None` (not measured — `auto` keeps
 /// its MTP-then-prompt-lookup order).
 pub fn auto_block_draft_decision(
     backend: crate::DecodeBackend,
+    family: crate::BlockDraftFamily,
     format: crate::BlockDraftFormat,
     tier: &str,
 ) -> Option<&'static AutoBlockDraftDecision> {
     AUTO_BLOCK_DRAFT_DECISIONS
         .iter()
-        .find(|d| d.backend == backend && d.format == format && d.tier == tier)
+        .find(|d| (d.backend, d.family, d.format, d.tier) == (backend, family, format, tier))
 }
 
 /// What a loaded target's projections actually hold — the resident fact the tier an
@@ -390,16 +465,17 @@ pub fn auto_block_draft_tier(resident: ResidentQuantization) -> Option<&'static 
 
 /// The `auto_prefers_block_draft` argument of [`resolve_speculative_with`] for a provider on
 /// `backend` holding `resident_draft` (its format, `None` with no block draft resident) beside a
-/// target whose projections hold `resident`: the recorded decision's `prefer`, `false` when no
+/// `family` target whose projections hold `resident`: the recorded decision's `prefer`, `false` when no
 /// draft is resident, the tier is unknown or nothing is recorded.
 pub fn auto_prefers_block_draft(
     backend: crate::DecodeBackend,
+    family: crate::BlockDraftFamily,
     resident_draft: Option<crate::BlockDraftFormat>,
     resident: ResidentQuantization,
 ) -> bool {
     resident_draft
         .zip(auto_block_draft_tier(resident))
-        .and_then(|(format, tier)| auto_block_draft_decision(backend, format, tier))
+        .and_then(|(format, tier)| auto_block_draft_decision(backend, family, format, tier))
         .is_some_and(|d| d.prefer)
 }
 
@@ -477,6 +553,9 @@ pub const MTP_RECOMMENDED_DEPTH: u32 = 3;
 /// never pipelined the way the plain token-at-a-time loop is — the cost [`AcceptanceMonitor`]
 /// weighs when it demotes `auto`. Recorded per backend in [`crate::defaults`].
 pub const PROMPT_LOOKUP_RECOMMENDED_DEPTH: u32 = 4;
+
+/// The longest trailing n-gram prompt lookup matches ([`ngram_propose`]).
+pub const PROMPT_LOOKUP_MAX_NGRAM: usize = 3;
 
 /// The prompt-lookup advertisement every text decoder carries (both backends' decoders run the
 /// proposer through their step engine, so it needs nothing from the checkpoint), at the
@@ -911,7 +990,10 @@ pub fn with_decode_clock<R>(clock: Option<Rc<dyn DecodeClock>>, f: impl FnOnce()
 /// Times a verify shape (`1 + drafts` tokens) must have run in a request before a step of that
 /// shape is timed: Candle's CUDA-graph runner spends a shape's first three steps on an eager
 /// warm-up, the capture and a verified first replay; other backends need one (kernel selection
-/// or compilation, allocator growth), so three is the common bound.
+/// or compilation, allocator growth), so three is the common bound. The runner may first run a
+/// shape on a wider one's graph for a while and do this work later, so its engine also names each
+/// step that did it
+/// ([`note_step_untimed`](AdaptiveSpeculativeController::note_step_untimed)).
 pub const SHAPE_WARMUP_STEPS: u32 = 3;
 
 /// Timed plain steps a timed `auto` request takes before its first proposal: the samples its
@@ -984,6 +1066,13 @@ pub const CLEAR_LOSS_MAX_TIMED_STEPS: usize = 4 * ACCEPTANCE_PROBE_VERIFIES as u
 /// clear-loss check adds to the mean before comparing the gain with [`CLEAR_LOSS_GAIN`]: the
 /// one-sided 95 % normal quantile.
 pub const CLEAR_LOSS_CONFIDENCE_Z: f64 = 1.645;
+
+/// Standard errors (of the earlier steps' tokens per step, from their sample variance) by which a
+/// losing window must fall short of the steps before it to be judged without them (SW-7386). Wide,
+/// because a request has tens of windows and accepted drafts come in runs: at the one-sided 95 %
+/// quantile a proposer that gains 25 % on lumpy acceptance was given up in half of 600-token
+/// requests. A head that stops accepting after steady steps is past it in its first such window.
+const CHANGED_WINDOW_Z: f64 = 4.0;
 
 /// A timed speculative step whose wall time **per verified token** (`1 + drafts`) is longer than
 /// this many times the stretch's median per-token step time (a window, or the clear-loss
@@ -1452,10 +1541,30 @@ impl Stretch {
     /// The clear-loss check's optimism: the steps' mean tokens per step plus
     /// [`CLEAR_LOSS_CONFIDENCE_Z`] standard errors (their sample variance), over the mean.
     fn optimistic_tokens_factor(&self) -> f64 {
-        let n = f64::from(self.steps);
-        let mean = self.tokens as f64 / n;
-        let variance = ((self.tokens_sq as f64 / n - mean * mean) * n / (n - 1.0)).max(0.0);
-        (mean + CLEAR_LOSS_CONFIDENCE_Z * (variance / n).sqrt()) / mean
+        self.tokens_factor(CLEAR_LOSS_CONFIDENCE_Z)
+    }
+
+    /// The mean tokens per step plus `z` standard errors, over the mean.
+    fn tokens_factor(&self, z: f64) -> f64 {
+        let (mean, n) = (self.mean_tokens(), f64::from(self.steps));
+        (mean + z * (self.tokens_variance() / n).sqrt()) / mean
+    }
+
+    fn mean_tokens(&self) -> f64 {
+        self.tokens as f64 / f64::from(self.steps)
+    }
+
+    fn tokens_variance(&self) -> f64 {
+        let (mean, n) = (self.mean_tokens(), f64::from(self.steps));
+        ((self.tokens_sq as f64 / n - mean * mean) * n / (n - 1.0)).max(0.0)
+    }
+
+    /// Whether these steps commit fewer tokens each than `earlier` ones did, by more than the
+    /// spread of those explains ([`CHANGED_WINDOW_Z`]).
+    fn commits_fewer_than(&self, earlier: &Self) -> bool {
+        let (n, before) = (f64::from(self.steps), f64::from(earlier.steps));
+        let error = (earlier.tokens_variance() * (1.0 / n + 1.0 / before)).sqrt();
+        self.mean_tokens() < earlier.mean_tokens() - CHANGED_WINDOW_Z * error
     }
 }
 
@@ -1483,21 +1592,24 @@ pub fn ngram_propose(tokens: &[i32], max_ngram: usize, max_proposal: usize) -> V
     if len < 2 || max_ngram == 0 || max_proposal == 0 {
         return Vec::new();
     }
+    let (last, before) = (tokens[len - 1], &tokens[..len - 1]);
     let max_n = max_ngram.min(len - 1);
-    for n in (1..=max_n).rev() {
-        let suffix = &tokens[len - n..];
-        // Search earlier start positions, most-recent first; the match must end before the suffix.
-        for start in (0..=len - n - 1).rev() {
-            if &tokens[start..start + n] == suffix {
-                let from = start + n;
-                let to = (from + max_proposal).min(len);
-                if from < to {
-                    return tokens[from..to].to_vec();
-                }
+    // The most recent end of a match, per the longest match it ends: one backward pass, which a
+    // paused request makes per plain token (SW-7386).
+    let (mut best, mut from) = (0, len);
+    for (end, _) in before.iter().enumerate().rev().filter(|(_, &t)| t == last) {
+        let n = 1
+            + (1..max_n.min(end + 1))
+                .take_while(|&i| tokens[end - i] == tokens[len - 1 - i])
+                .count();
+        if n > best {
+            (best, from) = (n, end + 1);
+            if best == max_n {
+                break;
             }
         }
     }
-    Vec::new()
+    tokens[from..(from + max_proposal).min(len)].to_vec()
 }
 
 /// How many leading draft tokens a **greedy** target accepts: the length of the prefix of `drafts`
@@ -1618,17 +1730,18 @@ pub mod adaptive;
 pub mod tree;
 
 pub use adaptive::{
-    ngram_peek_match_len, resolve_auto_candidates, withdraws_auto_draft_model, AdaptiveAction,
-    AdaptiveCostSummary, AdaptiveEventKind, AdaptiveSpeculativeController,
-    AdaptiveSpeculativeEvent, AdaptiveSpeculativeReport, AdaptiveStepInput, AdaptiveStepPlan,
-    AutoCandidate, AutoCandidateContext, AutoSpeculativePlan, StepCost, ADAPTIVE_COOLDOWN_VERIFIES,
+    auto_depth_not_admitted, ngram_peek_match_len, resolve_auto_candidates,
+    withdraws_auto_draft_model, withdraws_mtp, AdaptiveAction, AdaptiveCostSummary,
+    AdaptiveEventKind, AdaptiveSpeculativeController, AdaptiveSpeculativeEvent,
+    AdaptiveSpeculativeReport, AdaptiveStepInput, AdaptiveStepPlan, AutoCandidate,
+    AutoCandidateContext, AutoSpeculativePlan, StepCost, ADAPTIVE_COOLDOWN_VERIFIES,
     ADAPTIVE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_LOOKUP_DRY_STEPS, ADAPTIVE_LOOKUP_TRIGGER_MATCHES,
     ADAPTIVE_MAX_DEPTH_CHANGES, ADAPTIVE_MAX_SWITCHES, ADAPTIVE_MAX_TREE_RESIZES,
     ADAPTIVE_PROBE_MIN_TIMED_STEPS, ADAPTIVE_PROBE_STEPS, ADAPTIVE_SHRINK_ACCEPTANCE_RATIO,
     ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN, ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO,
     ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO,
     ADAPTIVE_UNTIMED_SWITCH_GAIN, AUTO_DRAFT_MODEL_NOT_ADMITTED, MAX_DRAFT_CATCHUP_TOKENS,
-    MAX_MTP_CATCHUP_TOKENS, NGRAM_PEEK_WINDOW_TOKENS,
+    MAX_MTP_CATCHUP_TOKENS, MTP_NOT_ADMITTED, NGRAM_PEEK_WINDOW_TOKENS, PROMPT_LOOKUP_NOT_ADMITTED,
 };
 
 #[cfg(test)]

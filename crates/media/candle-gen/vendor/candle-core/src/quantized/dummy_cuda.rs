@@ -54,6 +54,10 @@ impl QCudaStorage {
         Err(Error::NotCompiledWithCudaSupport)
     }
 
+    pub fn narrow(&self, _start: usize, _len: usize) -> Result<Self> {
+        Err(Error::NotCompiledWithCudaSupport)
+    }
+
     pub fn device_ptr(&self) -> Result<*const u8> {
         Err(Error::NotCompiledWithCudaSupport)
     }

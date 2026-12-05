@@ -27,6 +27,8 @@ pub mod proposers;
 pub mod record;
 pub mod speculative;
 pub mod step;
+#[doc(hidden)]
+pub mod step_profile;
 pub mod stream;
 
 pub use batch::{generate_batch, BatchRequest};
@@ -42,11 +44,10 @@ pub use engine::{
     RewindableConstraintMask, SpeculativePrompt, SpeculativeRun, TokenSampler,
 };
 pub use graph::{
-    cuda_graphs_enabled, cuda_graphs_scope, graph_demoted_step_admission_bytes,
-    graph_param_cache_load_bytes, graph_tally, graph_workspace_admission_bytes,
-    graph_workspace_admission_bytes_with_hidden_row, graph_workspace_tree_admission_bytes,
-    set_cuda_graphs, CudaGraphsScope, GraphRunner, GraphTally, GraphWorkspace, CUDA_GRAPHS_ENV,
-    PARAM_CACHE_ADMISSION_BYTES,
+    cuda_graphs_enabled, cuda_graphs_scope, graph_param_cache_load_bytes, graph_tally,
+    graph_workspace_admission_bytes, graph_workspace_admission_bytes_with_hidden_row,
+    graph_workspace_tree_admission_bytes, set_cuda_graphs, CudaGraphsScope, GraphRunner,
+    GraphTally, GraphWorkspace, CUDA_GRAPHS_ENV, PARAM_CACHE_ADMISSION_BYTES,
 };
 pub use prefix::{
     generate_cached, prefill_restored, prefill_restored_with_plan, Boundary, PrefixCache,
