@@ -14,6 +14,7 @@
 
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{argmax_axis, TryIndexOp};
 use mlx_rs::ops::{concatenate_axis, multiply};
@@ -854,8 +855,12 @@ pub(crate) fn greedy_chain_device(cand: &Array, table: &Array) -> Result<Array> 
                 .output_shape([1, n], Dtype::Int32)
                 .template_arg("N", n)
                 .template_arg("K", k)
-                .grid(1, 1, 1)
-                .thread_group(1, 1, 1)
+                .launch(
+                    "sc_block_draft_greedy_chain_v1",
+                    &[&cand_c, &table_c],
+                    [1, 1, 1],
+                    [1, 1, 1],
+                )?
                 .run_device(&stream)?)
         })?;
         return outputs.pop().ok_or_else(|| {

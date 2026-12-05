@@ -201,7 +201,7 @@ pub fn parse_request_params(text: &str) -> Result<RequestParams, String> {
     let schema = v
         .pointer("/response_format/json_schema/schema")
         .ok_or_else(|| format!("{REPO}: {T2I_PARAMS} has no response_format schema"))?;
-    let t2i_schema = JsonSchema::compile(schema)
+    let t2i_schema = JsonSchema::compile_compact(schema)
         .map_err(|e| format!("{REPO}: {T2I_PARAMS} response_format: {e}"))?;
     let min_p = v.get("min_p").and_then(Value::as_f64).unwrap_or(0.0);
     if min_p != 0.0 {
@@ -297,7 +297,7 @@ pub fn edit_reply_schema(aspect: &AspectSelection) -> Result<JsonSchema, String>
         }
         AspectSelection::Explicit(r) => serde_json::json!({"type": "string", "enum": [r]}),
     };
-    JsonSchema::compile(&serde_json::json!({
+    JsonSchema::compile_compact(&serde_json::json!({
         "type": "object",
         "properties": {
             "expanded_caption": {"type": "string"},

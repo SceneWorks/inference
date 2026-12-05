@@ -26,6 +26,7 @@
 
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::nn::{silu, softplus};
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, exp, multiply, subtract, sum_axis};
@@ -431,8 +432,12 @@ fn try_fused_gdn_qkv_prep(
             .template_arg("Dv", dv)
             .template_arg("NORM_F32", norm_f32)
             .template_arg("SCALE_F32", scale_f32)
-            .grid(32, total_rows, 1)
-            .thread_group(32, tg_y, 1)
+            .launch(
+                "sceneworks_gdn_qkv_prep",
+                &[conv_out, &eps_arr, &scale_arr, &total_rows_arr],
+                [32, total_rows, 1],
+                [32, tg_y, 1],
+            )?
             .run_device(&stream)?)
     })?;
     let v = outs.pop().expect("three gdn_qkv_prep outputs");
@@ -506,8 +511,12 @@ fn try_fused_gdn_gates_prep(
             .template_arg("TP", a_log.dtype())
             .template_arg("Hv", hv)
             .template_arg("ROUND_G_TO_A", round_g_to_a)
-            .grid(grid_x, 1, 1)
-            .thread_group(tg, 1, 1)
+            .launch(
+                "sceneworks_gdn_gates_prep",
+                &[a_in, b_in, a_log, dt_bias, &total_elems_arr],
+                [grid_x, 1, 1],
+                [tg, 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     let beta = outs.pop().expect("two gdn_gates_prep outputs");
@@ -1229,8 +1238,12 @@ fn launch_kernel(
         .template_arg("Dv", dv)
         .template_arg("Hk", hk)
         .template_arg("Hv", hv)
-        .grid(32, dv, b * hv)
-        .thread_group(32, rows, 1)
+        .launch(
+            name,
+            &[q, k, v, g, beta, &state, &steps],
+            [32, dv, b * hv],
+            [32, rows, 1],
+        )?
         .run_device(stream)?;
     Ok(out)
 }
@@ -1838,8 +1851,12 @@ fn try_fused_gdn_tree_conv1d(
             .template_arg("K", k)
             .template_arg("C", c)
             .template_arg("ACCUMULATE_F32", accumulate_f32)
-            .grid(grid_x, l, 1)
-            .thread_group(tg, 1, 1)
+            .launch(
+                "sceneworks_gdn_tree_conv1d",
+                &[conv_state, x, weight, &parents_arr, &r_len_arr],
+                [grid_x, l, 1],
+                [tg, 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     let out = outs.pop().expect("two gdn_tree_conv1d outputs");
@@ -1951,8 +1968,12 @@ fn try_fused_gdn_tree_verify(
             .template_arg("R_CAP", r_cap)
             .template_arg("TG_Y", tg_y)
             .template_arg("HAS_STATE", has_state)
-            .grid(32, dv_grid, hv)
-            .thread_group(32, tg_y, 1)
+            .launch(
+                "sceneworks_gdn_tree_verify",
+                &[q, k, v, g, beta, state_in, &parents_arr, &r_len_arr],
+                [32, dv_grid, hv],
+                [32, tg_y, 1],
+            )?
             .run_device(&stream)?)
     })?;
     let y = outs.pop().expect("single gdn_tree_verify output");
@@ -2043,8 +2064,12 @@ fn try_fused_rms_norm_gated(
             .output_shape(x.shape().to_vec(), x.dtype())
             .template_arg("T", x.dtype())
             .template_arg("Dv", dv)
-            .grid(32, total_rows, 1)
-            .thread_group(32, tg_y, 1)
+            .launch(
+                "sceneworks_rms_norm_gated",
+                &[x, weight, gate, &eps_arr, &total_rows_arr],
+                [32, total_rows, 1],
+                [32, tg_y, 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(Some(outs.pop().expect("single rms_norm_gated output")))

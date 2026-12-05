@@ -768,6 +768,7 @@ impl SparseMoe {
 // Read only E+1 boundaries for the three operators, regardless of prompt length. Token data,
 // sorted IDs, and expert operands stay on device. Each active expert receives a contiguous batch.
 pub fn routed_offsets(ids: &Array, experts: usize) -> Result<Vec<i32>> {
+    use mlx_layers::KernelLaunch;
     use mlx_rs::fast::MetalKernel;
     thread_local! {static KERNEL:std::cell::RefCell<Option<MetalKernel>>=const{std::cell::RefCell::new(None)};}
     const SOURCE: &str = r#"
@@ -802,8 +803,7 @@ pub fn routed_offsets(ids: &Array, experts: usize) -> Result<Vec<i32>> {
             .output_shape([count], Dtype::Int32)
             .template_arg("E", count - 1)
             .template_arg("P", pairs)
-            .grid(count, 1, 1)
-            .thread_group(32, 1, 1)
+            .launch("sc_routed_offsets_v1", &[ids], [count, 1, 1], [32, 1, 1])?
             .run()?
             .remove(0))
     })?;

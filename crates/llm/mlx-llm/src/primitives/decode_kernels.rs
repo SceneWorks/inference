@@ -12,6 +12,7 @@
 use std::cell::OnceCell;
 use std::thread::LocalKey;
 
+use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::{Array, Dtype, Stream};
 
@@ -175,8 +176,12 @@ pub(crate) fn few_rows(x: &Array, w: &Array) -> Result<Option<Array>> {
             .template_arg("S", rows)
             .template_arg("N", columns)
             .template_arg("K", width)
-            .grid(32, groups, 1)
-            .thread_group(32, row_group(groups), 1)
+            .launch(
+                FEW_ROWS_PRODUCT.name,
+                &[x, w],
+                [32, groups, 1],
+                [32, row_group(groups), 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(out.pop())
@@ -243,8 +248,12 @@ pub(crate) fn rms_norm_f32(x: &Array, weight: &Array, eps: f32) -> Result<Option
             .template_arg("T", x.dtype())
             .template_arg("D", width)
             .template_arg("W", weights)
-            .grid(32, rows, 1)
-            .thread_group(32, row_group(rows), 1)
+            .launch(
+                RMS_NORM.name,
+                &[x, weight],
+                [32, rows, 1],
+                [32, row_group(rows), 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(out.pop())
@@ -280,8 +289,7 @@ pub(crate) fn divided_silu(x: &Array, n: i32) -> Result<Option<Array>> {
             .output_shape(x.shape().to_vec(), x.dtype())
             .template_arg("T", x.dtype())
             .template_arg("N", n)
-            .grid(size, 1, 1)
-            .thread_group(group(size), 1, 1)
+            .launch(SCALED_SILU.name, &[x], [size, 1, 1], [group(size), 1, 1])?
             .run_device(&stream)?)
     })?;
     Ok(out.pop())
@@ -335,8 +343,12 @@ pub(crate) fn mix_streams(gates: &Array, streams: &Array, count: i32) -> Result<
             .template_arg("T", streams.dtype())
             .template_arg("S", count)
             .template_arg("H", hidden)
-            .grid(hidden, rows, 1)
-            .thread_group(group(hidden), 1, 1)
+            .launch(
+                MIX_STREAMS.name,
+                &[gates, streams],
+                [hidden, rows, 1],
+                [group(hidden), 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(out.pop())
@@ -392,8 +404,12 @@ pub(crate) fn write_streams(
             .template_arg("T", streams.dtype())
             .template_arg("S", count)
             .template_arg("H", hidden)
-            .grid(hidden, count, rows)
-            .thread_group(group(hidden), 1, 1)
+            .launch(
+                WRITE_STREAMS.name,
+                &[streams, output, inject],
+                [hidden, count, rows],
+                [group(hidden), 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(out.pop())
@@ -459,8 +475,12 @@ pub(crate) fn rms_norm_gated_f32(
             .template_arg("T", gate.dtype())
             .template_arg("D", width)
             .template_arg("SILU", silu)
-            .grid(32, rows, 1)
-            .thread_group(32, row_group(rows), 1)
+            .launch(
+                GATED_NORM.name,
+                &[x, weight, gate],
+                [32, rows, 1],
+                [32, row_group(rows), 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(out.pop())
@@ -517,8 +537,12 @@ pub(crate) fn silu_times(gate: &Array, up: Option<&Array>) -> Result<Option<Arra
             .template_arg("T", gate.dtype())
             .template_arg("H", hidden)
             .template_arg("JOINED", up.is_none())
-            .grid(hidden, rows, 1)
-            .thread_group(group(hidden), 1, 1)
+            .launch(
+                SWIGLU.name,
+                &[gate, ups],
+                [hidden, rows, 1],
+                [group(hidden), 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(out.pop())
@@ -602,8 +626,12 @@ pub(crate) fn route_experts(logits: &Array, k: i32) -> Result<Option<(Array, Arr
             .template_arg("T", logits.dtype())
             .template_arg("E", experts)
             .template_arg("K", k)
-            .grid(32, rows, 1)
-            .thread_group(32, row_group(rows), 1)
+            .launch(
+                ROUTE.name,
+                &[logits],
+                [32, rows, 1],
+                [32, row_group(rows), 1],
+            )?
             .run_device(&stream)?)
     })?;
     let weights = out.pop();
@@ -664,8 +692,12 @@ pub(crate) fn join_experts(
             .template_arg("T", dtype)
             .template_arg("K", k)
             .template_arg("H", hidden)
-            .grid(hidden, rows, 1)
-            .thread_group(group(hidden), 1, 1)
+            .launch(
+                JOIN.name,
+                &[routed, weights, shared, gate],
+                [hidden, rows, 1],
+                [group(hidden), 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(out.pop())

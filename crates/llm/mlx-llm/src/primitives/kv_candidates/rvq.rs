@@ -13,6 +13,7 @@
 //! `W = ceil(D / floor(32/b))`), norms `[S,B,Hkv]` (`f16`).
 
 use half::f16;
+use mlx_layers::KernelLaunch;
 use mlx_rs::fast::{MetalKernel, OutputArg};
 use mlx_rs::{Array, Dtype};
 
@@ -399,8 +400,16 @@ impl CompressedKvCandidate for RvqKvCandidate {
                 shape: rotated.shape().to_vec(),
                 dtype: Dtype::Float32,
             })
-            .grid(grid_x, 1, 1)
-            .thread_group(32, 1, 1)
+            .launch(
+                "sc20677_rvq_online",
+                &[
+                    &[&rotated, &params],
+                    &device.iter().chain(&constants[1..]).collect::<Vec<_>>()[..],
+                ]
+                .concat(),
+                [grid_x, 1, 1],
+                [32, 1, 1],
+            )?
             .template_arg("D", dim as i32)
             .template_arg("VPT", (dim / 32) as i32)
             .template_arg("KB", key_bits as i32)

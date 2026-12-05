@@ -219,10 +219,10 @@ mod tests {
             "</think>",
             "",
         ];
-        let table = ConstraintDecodeTable {
-            pieces: pieces.iter().map(|s| (*s).to_string()).collect(),
-            special: HashSet::from([7u32]),
-        };
+        let table = ConstraintDecodeTable::new(
+            pieces.iter().map(|s| (*s).to_string()).collect(),
+            HashSet::from([7u32]),
+        );
 
         // While reasoning is active, forced_tokens stays empty and packed bitmask tracks reasoning.
         let mut mask =

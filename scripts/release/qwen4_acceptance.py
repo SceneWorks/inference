@@ -30,7 +30,10 @@ whose keys are all optional::
      "memory_cap_gib": the process footprint at which the MLX run is stopped,
      "card_free_gib": 22.5 or [23.5, 22.5], to play the scenario with only so much of the CUDA card free,
      "mac_memory_gib": 32 or [32, 36, 48], to play the scenario as Macs with so much memory would,
-     "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation"}
+     "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation",
+     "draft": a block draft to load beside the model, a `hub:` pin or an absolute directory, at its default q8
+              (MLX only, SW-F394),
+     "env": {"MLX_LLM_KERNEL_TRACE": "1", "MLX_LLM_GDN_KERNEL": "0", ..}, switches of the MLX run (`RUN_SWITCHES`)}
 
 ``run`` (Windows/CUDA) picks a card with room for the load, plays the scenario with the
 ``run_conversations`` example and checks the record, against ``<output>/reference`` when that exists.
@@ -79,6 +82,11 @@ from scripts.release import speculative_bench_campaign, veda_cuda_guard  # noqa:
 
 REQUEST_ENV = "QWEN4_REQUEST"
 SNAPSHOT_ENV = "QWEN4_SNAPSHOT"
+#: Where the draft of a request with `draft` is staged, and how `run_conversations` is told of it.
+DRAFT_SNAPSHOT_ENV, DRAFT_ENV = "QWEN4_DRAFT_SNAPSHOT", "RUN_CONVERSATIONS_DRAFT"
+#: The switches a request's `env` may set on the MLX run, to "0" or "1".
+RUN_SWITCHES = ("MLX_LLM_KERNEL_TRACE", "MLX_LLM_GDN_KERNEL", "MLX_LLM_PIPELINING", "MLX_LLM_DEVICE_SAMPLER",
+                "MLX_LLM_FUSED_ROTATION")
 OFFICIAL = "hub:Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
 GIB = 1024**3
 #: What `prepare_snapshot` writes for a Qwen4-35B-A3B tier, in GB, rounded up.
@@ -273,7 +281,7 @@ def step_output(name: str, value: str) -> None:
 def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """The validated plan and scenario of ``$QWEN4_REQUEST``."""
     request = read_request(environ, {
-        "local_copy",
+        "local_copy", "draft", "env",
         "model", "prepare", "conversations", "scenario_file", "speculative", "reference_run", "profile",
         "memory_cap_gib", "card_free_gib", "mac_memory_gib"})
     model = request.get("model", OFFICIAL)
@@ -339,8 +347,28 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     if len(sizes) > 1:
         raise RequestError("card_free_gib is of the CUDA run and mac_memory_gib of the MLX run, so a request has one")
 
+    draft, draft_source = request.get("draft"), None
+    if draft is not None:
+        if not isinstance(draft, str) or any(ord(c) < 32 for c in draft):
+            raise RequestError("draft must be a one-line string")
+        try:
+            draft_pin = speculative_bench_campaign.hub_pin(draft, environ, "draft")
+        except speculative_bench_campaign.MatrixError as error:
+            raise RequestError(str(error)) from error
+        if draft_pin is None and not absolute(draft):
+            raise RequestError(f"draft must be a hub: pin or an absolute directory, got {draft!r}")
+        draft, draft_source = draft_pin or (draft, None)
+    switches = request.get("env", {})
+    if not isinstance(switches, dict) or any(
+            name not in RUN_SWITCHES or value not in ("0", "1") for name, value in switches.items()):
+        raise RequestError(f"env sets switches of {RUN_SWITCHES} to \"0\" or \"1\"")
+
     snapshot, source = pin or (model, None)
     document = {"model": model, "snapshot": snapshot, **sizes}
+    if draft is not None:
+        document["draft"] = draft
+    if switches:
+        document["env"] = switches
     if profile:
         document["profile"] = True
     if cap is not None:
@@ -357,9 +385,10 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         if model != OFFICIAL or "prepare" in request or "describe" not in names:
             raise RequestError("the reference is of the official bf16 checkpoint's `describe` conversation")
         document["reference_run"] = run_id(request, "reference_run")
-    if source:
+    staged = {name: pin for name, pin in ((SNAPSHOT_ENV, source), (DRAFT_SNAPSHOT_ENV, draft_source)) if pin}
+    if staged:
         # The shape scripts/ci/stage_pinned_hub_snapshots.py stages.
-        document |= {"asset_setup": "hub-snapshots", "hub_snapshots": {SNAPSHOT_ENV: source}}
+        document |= {"asset_setup": "hub-snapshots", "hub_snapshots": staged}
     return document, {"conversations": conversations}
 
 
@@ -1172,12 +1201,14 @@ def run_on_mac(output: Path, snapshot: Path, binary: Path, run_minutes: float,
                memory_bytes: int | None = None) -> bool:
     """Run on this Mac's GPU under the external footprint guard, which ends the process at the cap. With
     `memory_bytes`, as a Mac with so much memory would."""
-    receipt = snapshot_bytes(snapshot)
-    cap = read_json(output / "plan.json").get("memory_cap_gib") or -(-receipt["weight_bytes"] // GIB) + MLX_MARGIN_GIB
+    receipt, document = snapshot_bytes(snapshot), read_json(output / "plan.json")
+    cap = document.get("memory_cap_gib") or -(-receipt["weight_bytes"] // GIB) + MLX_MARGIN_GIB
     print(f"the run is stopped at a process footprint of {cap} GiB", flush=True)
     command = [sys.executable, "-I", str(REPOSITORY / "scripts/ci/mlx_tree_guard.py"), str(cap),
                str(run_minutes * 60), "--", *run_command(output, binary, snapshot)]
-    environ = dict(os.environ)
+    environ = dict(os.environ) | document.get("env", {})
+    if "draft" in document:
+        environ[DRAFT_ENV] = document["draft"]
     if memory_bytes:
         mac = receipt["mac"] = {"memory_bytes": memory_bytes, "available_bytes": memory_bytes - MAC_SYSTEM_BYTES,
                                 "working_set_bytes": working_set_bytes(memory_bytes)}
@@ -1269,6 +1300,8 @@ def main() -> int:
             raise RequestError("card_free_gib is of the qwen4-cuda run; a Mac has mac_memory_gib")
         if args.command in ("run", "reference") and "mac_memory_gib" in document:
             raise RequestError("mac_memory_gib is of the qwen4-mlx run; a card has card_free_gib")
+        if args.command in ("run", "reference") and {"draft", "env"} & set(document):
+            raise RequestError("draft and env are of the qwen4-mlx run")
         if args.command in ("run", "run-mlx"):
             binary = args.binary.resolve()
             with snapshot_to_run(args.output, args.preparer.resolve(), args.scratch) as snapshot:

@@ -4726,10 +4726,10 @@ fn forced_tokens_jump_forward_preserves_exact_distribution_and_cuts_forwards() {
         "}",
         "",
     ];
-    let table = ConstraintDecodeTable {
-        pieces: pieces.iter().map(|s| (*s).to_string()).collect(),
-        special: HashSet::from([8u32]),
-    };
+    let table = ConstraintDecodeTable::new(
+        pieces.iter().map(|s| (*s).to_string()).collect(),
+        HashSet::from([8u32]),
+    );
     let constraint_spec = Constraint::JsonSchema(schema);
     let target = FixedJsonTarget {
         logits_row: vec![0.0, 0.0, 0.0, 1.4, 2.2, 1.4, 2.2, 0.0, 0.0],

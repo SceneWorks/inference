@@ -454,7 +454,7 @@ pub fn build_constraint_decode_table(inner: &tokenizers::Tokenizer) -> Constrain
         })
         .collect();
 
-    ConstraintDecodeTable { pieces, special }
+    ConstraintDecodeTable::new(pieces, special)
 }
 
 #[cfg(test)]

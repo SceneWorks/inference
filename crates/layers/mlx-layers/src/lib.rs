@@ -20,6 +20,7 @@ pub mod convrot_int8;
 pub mod error;
 pub mod exec_policy;
 pub mod int8_gemm;
+pub mod kernel_trace;
 pub mod llm_projection;
 pub mod mlp;
 pub mod norm;
@@ -38,6 +39,7 @@ pub use adapters::{
     LinearFacts, LokrFactors, ScaleContext,
 };
 pub use error::{Error, Result};
+pub use kernel_trace::KernelLaunch;
 pub use llm_projection::{
     quantize_on_stored_grid, KvProjection, Projection, QuantGrid, QuantSpec, QuantizedEmbedding,
     QuantizedLinear,
