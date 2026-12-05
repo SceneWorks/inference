@@ -456,7 +456,9 @@ fn auto_gives_up_a_block_draft_for_the_head() {
     };
     let prompt = provider.render_request(&request, &request.messages);
     let prompt = prompt.unwrap().1.len();
+    // Priced under the load's CUDA-graph switch, which the request runs under, not the process's.
     let price = |&(proposer, drafts): &(ProposerKind, u32)| {
+        let _graphs = crate::decode::cuda_graphs_scope(provider.load_record.cuda_graphs);
         let route = DecodeRoute::Engine { proposer, drafts };
         provider.request_bytes(route, prompt, 200, 0).unwrap()
     };
