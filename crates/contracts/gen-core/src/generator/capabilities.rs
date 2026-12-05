@@ -1669,6 +1669,104 @@ impl Capabilities {
                 req,
             )?;
         }
+        if let Some(spec) = &req.features.chained_denoise_passes {
+            if req.features.phases.is_some() {
+                return Err(Error::Unsupported(format!(
+                    "{id}: chained_denoise_passes conflicts with multi-phase denoise (phases)"
+                )));
+            }
+            spec.validate_structure(id)?;
+            for (index, pass) in spec.passes.iter().enumerate() {
+                if !self.supports_guidance && pass.guidance.is_some() {
+                    return Err(Error::Unsupported(format!(
+                        "{id}: chained_denoise_passes pass {index} sets guidance on a route without a guidance axis"
+                    )));
+                }
+                if let Some(ref sampler) = pass.sampler {
+                    if !self.samplers.contains(&sampler.as_str()) {
+                        return Err(Error::Unsupported(format!(
+                            "{id}: chained_denoise_passes pass {index} uses unsupported sampler {:?} (supported: {:?})",
+                            sampler.as_str(),
+                            self.samplers
+                        )));
+                    }
+                }
+                if let Some(ref scheduler) = pass.scheduler {
+                    if !self.schedulers.contains(&scheduler.as_str()) {
+                        return Err(Error::Unsupported(format!(
+                            "{id}: chained_denoise_passes pass {index} uses unsupported scheduler {:?} (supported: {:?})",
+                            scheduler.as_str(),
+                            self.schedulers
+                        )));
+                    }
+                }
+                if let Some(op) = pass.guidance_operator {
+                    if !self.supports_guidance {
+                        return Err(Error::Unsupported(format!(
+                            "{id}: chained_denoise_passes pass {index} sets guidance_operator {:?} on a route without a guidance axis",
+                            op.name()
+                        )));
+                    }
+                    match op {
+                        crate::guidance::GuidanceOperator::PlainCfg => {
+                            if !self.supported_guidance_methods.is_empty()
+                                && !self.supported_guidance_methods.contains(&"cfg")
+                            {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses unsupported guidance_operator {:?} (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::Pag => {
+                            if self.pag.is_none() {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses guidance_operator \"pag\" on a route without PAG support"
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::CfgRescale => {
+                            if !self.supported_guidance_methods.contains(&"cfg_rescale") {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses unsupported guidance_operator {:?} (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::Apg => {
+                            if !self.supported_guidance_methods.contains(&"apg") {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses unsupported guidance_operator {:?} (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::CfgPp => {
+                            if !self.supported_guidance_methods.contains(&"cfg_pp") {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses unsupported guidance_operator {:?} (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                        crate::guidance::GuidanceOperator::QwenChannelL2NormRescale
+                        | crate::guidance::GuidanceOperator::BooguResidualCfgNegated => {
+                            if !self.supported_guidance_methods.contains(&op.name()) {
+                                return Err(Error::Unsupported(format!(
+                                    "{id}: chained_denoise_passes pass {index} uses route-specific guidance_operator {:?} which is not supported by this route (supported guidance methods: {:?})",
+                                    op.name(),
+                                    self.supported_guidance_methods
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(source) = &req.source_image {
             if !self.supports_low_res_start {
                 return Err(Error::Unsupported(format!(
@@ -1698,5 +1796,182 @@ impl Capabilities {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod chained_pass_capability_tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::guidance::GuidanceOperator;
+    use crate::{ChainedDenoisePassEntry, ChainedDenoisePassesSpec, PagCapability};
+
+    fn base_caps() -> Capabilities {
+        Capabilities {
+            supports_guidance: true,
+            samplers: vec!["euler", "dpmpp_2m"],
+            schedulers: vec!["normal", "karras"],
+            supported_guidance_methods: vec!["cfg", "cfg_rescale", "apg", "cfg_pp"],
+            min_size: 256,
+            max_size: 2048,
+            max_count: 4,
+            pag: Some(PagCapability {
+                num_blocks: 32,
+                block_domain: Cow::Borrowed("test_blocks"),
+                default_layers: vec![16],
+                default_start: 0.0,
+                default_stop: 1.0,
+                recommended_scale: 1.5,
+                max_scale: crate::DEFAULT_PAG_MAX_SCALE,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn req_with_pass(pass: ChainedDenoisePassEntry) -> GenerationRequest {
+        GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            features: crate::FeatureParams {
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry::new(4, 1.0),
+                    pass,
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chained_pass_validates_per_pass_sampler_and_scheduler_against_capabilities() {
+        let caps = base_caps();
+
+        // Valid per-pass sampler & scheduler pass through.
+        let mut ok_pass = ChainedDenoisePassEntry::new(3, 0.5);
+        ok_pass.sampler = Some("dpmpp_2m".into());
+        ok_pass.scheduler = Some("karras".into());
+        caps.validate_request("test", &req_with_pass(ok_pass))
+            .unwrap();
+
+        // Unsupported per-pass sampler is refused.
+        let mut bad_sampler = ChainedDenoisePassEntry::new(3, 0.5);
+        bad_sampler.sampler = Some("uni_pc".into());
+        let err = caps
+            .validate_request("test", &req_with_pass(bad_sampler))
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("unsupported sampler"), "{err}");
+
+        // Unsupported per-pass scheduler is refused.
+        let mut bad_scheduler = ChainedDenoisePassEntry::new(3, 0.5);
+        bad_scheduler.scheduler = Some("sgm_uniform".into());
+        let err = caps
+            .validate_request("test", &req_with_pass(bad_scheduler))
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("unsupported scheduler"), "{err}");
+    }
+
+    #[test]
+    fn chained_pass_validates_per_pass_guidance_operator_against_capabilities() {
+        let caps = base_caps();
+
+        // Valid standard operators pass through when supported.
+        for op in [
+            GuidanceOperator::PlainCfg,
+            GuidanceOperator::CfgRescale,
+            GuidanceOperator::Apg,
+            GuidanceOperator::CfgPp,
+            GuidanceOperator::Pag,
+        ] {
+            let mut pass = ChainedDenoisePassEntry::new(3, 0.5);
+            pass.guidance_operator = Some(op);
+            caps.validate_request("test", &req_with_pass(pass))
+                .unwrap_or_else(|e| panic!("expected {op:?} to pass, got {e}"));
+        }
+
+        // PlainCfg also passes when supports_guidance=true and supported_guidance_methods is empty.
+        let mut implicit_cfg_caps = base_caps();
+        implicit_cfg_caps.supported_guidance_methods.clear();
+        let mut plain_pass = ChainedDenoisePassEntry::new(3, 0.5);
+        plain_pass.guidance_operator = Some(GuidanceOperator::PlainCfg);
+        implicit_cfg_caps
+            .validate_request("test", &req_with_pass(plain_pass))
+            .unwrap();
+
+        // Any guidance_operator is refused when supports_guidance == false.
+        let mut no_guidance_caps = base_caps();
+        no_guidance_caps.supports_guidance = false;
+        for op in [
+            GuidanceOperator::PlainCfg,
+            GuidanceOperator::CfgRescale,
+            GuidanceOperator::Pag,
+        ] {
+            let mut pass = ChainedDenoisePassEntry::new(3, 0.5);
+            pass.guidance_operator = Some(op);
+            let err = no_guidance_caps
+                .validate_request("test", &req_with_pass(pass))
+                .unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)));
+            assert!(err.to_string().contains("without a guidance axis"), "{err}");
+        }
+
+        // Pag is refused when self.pag is None.
+        let mut no_pag_caps = base_caps();
+        no_pag_caps.pag = None;
+        let mut pag_pass = ChainedDenoisePassEntry::new(3, 0.5);
+        pag_pass.guidance_operator = Some(GuidanceOperator::Pag);
+        let err = no_pag_caps
+            .validate_request("test", &req_with_pass(pag_pass))
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("without PAG support"), "{err}");
+
+        // CfgRescale / Apg / CfgPp refused when missing from supported_guidance_methods.
+        let mut cfg_only_caps = base_caps();
+        cfg_only_caps.supported_guidance_methods = vec!["cfg"];
+        for op in [
+            GuidanceOperator::CfgRescale,
+            GuidanceOperator::Apg,
+            GuidanceOperator::CfgPp,
+        ] {
+            let mut pass = ChainedDenoisePassEntry::new(3, 0.5);
+            pass.guidance_operator = Some(op);
+            let err = cfg_only_caps
+                .validate_request("test", &req_with_pass(pass))
+                .unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)));
+            assert!(
+                err.to_string().contains("unsupported guidance_operator"),
+                "{err}"
+            );
+        }
+
+        // Route-specific operators refused unless explicitly supported by route capabilities.
+        for op in [
+            GuidanceOperator::QwenChannelL2NormRescale,
+            GuidanceOperator::BooguResidualCfgNegated,
+        ] {
+            let mut pass = ChainedDenoisePassEntry::new(3, 0.5);
+            pass.guidance_operator = Some(op);
+            let err = caps
+                .validate_request("test", &req_with_pass(pass.clone()))
+                .unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)));
+            assert!(
+                err.to_string().contains("route-specific guidance_operator"),
+                "{err}"
+            );
+
+            // When explicitly advertised by the route, it passes.
+            let mut specialized_caps = base_caps();
+            specialized_caps.supported_guidance_methods.push(op.name());
+            specialized_caps
+                .validate_request("test", &req_with_pass(pass))
+                .unwrap();
+        }
     }
 }

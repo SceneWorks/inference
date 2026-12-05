@@ -46,6 +46,24 @@ pub mod audio_transform;
 pub mod block_stack;
 pub mod block_window;
 pub mod caption;
+pub mod chained_passes;
+pub use chained_passes::{
+    apply_chained_pass_boundary_transition, apply_guarded_stream_transition,
+    chained_pass_renoise_seed, chained_pass_seed, denoise_pass_renoise_seed,
+    denoise_pass_schedule_steps, denoise_pass_seed, execute_chained_pass_plan,
+    resolve_chained_denoise_plan, resolve_fresh_pass_schedule, sc20414_disposition_by_symbol,
+    terminal_pass_segment, validate_chained_pass_stream_boundary,
+    validate_pass_history_compatibility, ChainedDenoiseExecutionReport,
+    ChainedDenoiseHistoryPolicy, ChainedDenoisePassDefaults, ChainedDenoisePassEntry,
+    ChainedDenoisePassReport, ChainedDenoisePassesSpec, ChainedDenoiseSeedPolicy,
+    ChainedDenoiseTransitionMode, ChainedPassRunnerHooks, ChainedPassRunnerPlan,
+    CompiledChainedPass, FreshPassScheduleResolution, PassSamplingConvention,
+    ResolvedChainedDenoisePass, ResolvedChainedDenoisePlan, Sc20414DispositionEntry,
+    Sc20414DispositionKind, CHAINED_DENOISE_PASSES_FEATURE_ID,
+    CHAINED_DENOISE_PASSES_SCHEMA_VERSION, DEFAULT_PASS_DENOISE, DENOISE_PASS_RENOISE_SALT,
+    DENOISE_PASS_SAMPLE_SALT, DENOISE_PASS_SEED_SALT, SC20414_COMPATIBILITY_DISPOSITION,
+    SC20414_DISPOSITION_VERSION,
+};
 pub mod checkpoint_codec;
 pub mod checkpoint_facts;
 pub mod chunk;
@@ -94,11 +112,11 @@ pub use feature::{
     transition_clean_estimate_with_noise_f32, transition_packed_clean_estimate_f32,
     transition_packed_clean_estimate_with_noise_f32, unpack_packed_latents_f32,
     validate_low_res_start_conditioning, validate_low_res_start_request, BlockResidencyFeature,
-    BoundaryState, BoundedAttentionFeature, BoundedDecodeFeature, ComposedBlockResidencyConfig,
-    ComposedBoundedAttentionConfig, ComposedBoundedDecodeConfig, ComposedDenoisePhase,
-    ComposedHeadChunkedAttentionConfig, ComposedPassPlan, ComposedPhaseTransition,
-    ComposedRenderPlan, EquivalentMemoryMeasureSpec, EstimateProvenance, EstimateSource,
-    EvaluationKind, FeatureApplicability, FeatureClass, FeatureHookBinding,
+    BoundaryState, BoundedAttentionFeature, BoundedDecodeFeature, ChainedDenoisePassesFeature,
+    ComposedBlockResidencyConfig, ComposedBoundedAttentionConfig, ComposedBoundedDecodeConfig,
+    ComposedDenoisePhase, ComposedHeadChunkedAttentionConfig, ComposedPassPlan,
+    ComposedPhaseTransition, ComposedRenderPlan, EquivalentMemoryMeasureSpec, EstimateProvenance,
+    EstimateSource, EvaluationKind, FeatureApplicability, FeatureClass, FeatureHookBinding,
     FeatureInapplicabilityCode, FeatureInapplicabilityReason, FeatureInvocation,
     FeatureMemoryEffect, FeatureParameterDomain, FeatureParameterSchema, FeatureParameterSpec,
     FeatureParameters, FeatureRegistry, FeatureRelations, FeatureRouteStructure, FeatureSpec,

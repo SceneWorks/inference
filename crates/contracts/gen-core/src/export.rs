@@ -1567,6 +1567,7 @@ impl ExportedFeatureMemoryEffectV2 {
             TransitionResidency::InDeviceLatentUnpackResizeRepack => {
                 "in_device_latent_unpack_resize_repack"
             }
+            TransitionResidency::InDeviceLatentRenoise => "in_device_latent_renoise",
             TransitionResidency::PixelRoundTripProducedReference => {
                 "pixel_round_trip_produced_reference"
             }
@@ -3928,6 +3929,70 @@ mod tests {
             reparsed.non_diffusion_audio_route_ids(),
             vec!["sample_kokoro"]
         );
+    }
+
+    /// HOOK-4 (`SW-7045`): removing the structural preconditions (`render_plan` or diffusion
+    /// `ModelBinding`) from a `RouteRecord` flips `chained_denoise_passes` availability in
+    /// `CapabilitiesExportV2` with zero table edits.
+    #[test]
+    fn sw7045_chained_denoise_passes_export_flips_on_structural_preconditions() {
+        let supported = sample_low_res_route();
+        let exported_ok = ExportedRouteV2::from_route_record(&supported, None, false);
+        let feat_ok = exported_ok
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes must appear in CapabilitiesExportV2");
+        assert!(
+            feat_ok.applicable,
+            "diffusion route with render_plan must export chained_denoise_passes applicable=true"
+        );
+        assert_eq!(feat_ok.class, "recipe");
+        assert_eq!(feat_ok.version, 1);
+        assert_eq!(feat_ok.parameter_schema["version"], 1);
+        assert_eq!(feat_ok.parameter_schema["passes"]["type"], "pass_chain");
+
+        // Remove `render_plan` precondition -> flips to false with `missing_render_plan`, no table edit.
+        let mut no_plan = sample_low_res_route();
+        no_plan.bindings.render_plan = None;
+        let exported_no_plan = ExportedRouteV2::from_route_record(&no_plan, None, false);
+        let feat_no_plan = exported_no_plan
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes present");
+        assert!(!feat_no_plan.applicable);
+        assert!(feat_no_plan
+            .reasons
+            .iter()
+            .any(|r| r.code == "missing_render_plan"));
+
+        // Switch denoiser to NonDiffusion -> flips to false with `non_diffusion_route`, no table edit.
+        let mut non_diff = sample_low_res_route();
+        non_diff.structure.denoiser = ModelBinding::non_diffusion("custom_ar_model");
+        let exported_non_diff = ExportedRouteV2::from_route_record(&non_diff, None, false);
+        let feat_non_diff = exported_non_diff
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes present");
+        assert!(!feat_non_diff.applicable);
+        assert!(feat_non_diff
+            .reasons
+            .iter()
+            .any(|r| r.code == "non_diffusion_route"));
+
+        // Round-trip through canonical CapabilitiesExportV2 JSON preserves applicability truth.
+        let route_id = exported_ok.route_id.clone();
+        let export = sample_export(exported_ok);
+        let bytes = export.to_canonical_json_bytes().unwrap();
+        let reparsed = CapabilitiesExportV2::from_json_bytes(&bytes).unwrap();
+        let reparsed_feat = reparsed.routes[&route_id]
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes preserved after round-trip");
+        assert!(reparsed_feat.applicable);
     }
 }
 

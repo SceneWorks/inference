@@ -615,9 +615,9 @@ impl StreamTransitionKind {
                 StreamBoundarySemantics::NoisyXSigma,
             )),
             Self::Renoise { sigma } => {
-                if !sigma.is_finite() || !(0.0..=1.0).contains(sigma) || *sigma == 0.0 {
+                if !sigma.is_finite() || *sigma <= 0.0 {
                     return Err(Error::Unsupported(format!(
-                        "transition '{transition_id}': Renoise sigma={sigma} must be finite and in (0.0, 1.0]"
+                        "transition '{transition_id}': Renoise sigma={sigma} must be finite and > 0.0"
                     )));
                 }
                 Ok((
@@ -1120,6 +1120,29 @@ mod tests {
             ]),
         )
         .is_err());
+
+        // VE/EDM renoise sigmas > 1.0 are preserved without clamping; <= 0 / NaN / Inf are refused.
+        let ve_renoise = StreamTransition::new(
+            "ve_edm_renoise",
+            vec![StreamId::Video],
+            StreamTransitionKind::Renoise { sigma: 14.6 },
+        )
+        .unwrap();
+        assert_eq!(
+            ve_renoise.kind,
+            StreamTransitionKind::Renoise { sigma: 14.6 }
+        );
+        for bad_sigma in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                StreamTransition::new(
+                    "bad_renoise_sigma",
+                    vec![StreamId::Video],
+                    StreamTransitionKind::Renoise { sigma: bad_sigma },
+                )
+                .is_err(),
+                "expected refusal for sigma={bad_sigma}"
+            );
+        }
 
         // Learned upsampler with 0 workspace bytes violates MEM-3 and is refused.
         assert!(StreamTransition::new(
