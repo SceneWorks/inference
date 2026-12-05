@@ -680,6 +680,25 @@ fn qwen4_request_bytes(
         .checked_add(cfg.qwen4_state_bytes(element, tokens, keep, route.is_mtp())?)
 }
 
+/// What a load of the model `config` describes leaves free before it takes anything optional.
+fn working_room(config: &serde_json::Value) -> CoreResult<u64> {
+    match Qwen4Moe::from_config(config) {
+        Ok(Some(_)) => describe_bytes(config),
+        _ => Ok(0),
+    }
+}
+
+/// What the load of a snapshot needs ([`LlamaProvider::load_memory_estimate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadMemoryEstimate {
+    /// With everything the snapshot holds.
+    pub required_bytes: u64,
+    /// Without its MTP head, for a Qwen4 snapshot that has one.
+    pub without_mtp_head_bytes: Option<u64>,
+    /// What the load leaves free for a request, or else loads without the head. Zero for another family.
+    pub working_room_bytes: u64,
+}
+
 /// What describing a picture needs on the Qwen4 model `config` describes, once it is loaded: the
 /// price of a request with a photograph of a megapixel and a few thousand prompt tokens
 /// ([`LlamaProvider::speculative_request_bytes`]).
@@ -2052,10 +2071,8 @@ impl LlamaProvider {
         // would leave too little to work with.
         let mut native_head = true;
         let working_room = match read_config_value(spec.source_path()) {
-            Ok(config) if matches!(Qwen4Moe::from_config(&config), Ok(Some(_))) => {
-                describe_bytes(&config)?
-            }
-            _ => 0,
+            Ok(config) => working_room(&config)?,
+            Err(_) => 0,
         };
         let fits = core_llm::admit_load_memory(required, available);
         let fits_alone = fits.is_ok();
@@ -2272,6 +2289,16 @@ impl LlamaProvider {
             Err(why) => DraftReport::refused(source, why).named_in(&mut self.load_report.fallbacks),
         };
         self.load_report.draft = Some(report);
+    }
+
+    /// What [`load`](Self::load) admits the snapshot `spec` names against, read from its headers.
+    pub fn load_memory_estimate(spec: &LoadSpec) -> CoreResult<LoadMemoryEstimate> {
+        let config = read_config_value(spec.source_path())?;
+        Ok(LoadMemoryEstimate {
+            required_bytes: crate::load_memory::required_bytes(spec)?,
+            without_mtp_head_bytes: crate::load_memory::required_bytes_without_qwen4_head(spec)?,
+            working_room_bytes: working_room(&config)?,
+        })
     }
 
     /// [`load`](Self::load) after admission: the target decoder, its tokenizer, template and
@@ -3044,6 +3071,7 @@ impl LlamaProvider {
             Ok(())
         };
 
+        let encoding = crate::decode::image_encoding::begin();
         for m in messages {
             for c in &m.content {
                 match c {
@@ -3080,6 +3108,8 @@ impl LlamaProvider {
                 }
             }
         }
+
+        drop(encoding);
 
         // Expand both placeholder tokens to their per-occurrence counts. Each call only touches its
         // own token, so order across the two is preserved and the result interleaves correctly.

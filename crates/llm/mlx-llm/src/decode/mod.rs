@@ -15,6 +15,7 @@ pub mod block_draft;
 pub mod cancel;
 pub mod continuous;
 pub mod engine;
+pub mod image_encoding;
 pub mod observe;
 pub mod prefix;
 pub mod proposers;
