@@ -5413,9 +5413,12 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             '--stop-starting-after-minutes "$DECODE_BENCH_BUDGET_MINUTES"',
             '--epic-target-dir "$DECODE_BENCH_TARGET_DIR"',
             '--guard "python3.12 -I scripts/ci/mlx_tree_guard.py {cap_gib} ',
+            '--scratch "$DECODE_BENCH_SCRATCH"',
         ):
             if fragment not in run:
                 errors.append(f"the run step lacks {fragment!r}")
+        if not any(s.get("if") == "always()" and 'rm -rf "${DECODE_BENCH_SCRATCH:-}"' in s.get("run", "") for s in steps):
+            errors.append("a cancelled run leaves its snapshot copy")
         if "--pre-epic-root" in run:
             errors.append("the MLX lane measures epic rows only")
         # rust-lang/rust#157750: a stripped release build failed `castaway` with E0463.
