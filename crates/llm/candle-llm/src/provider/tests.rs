@@ -2416,6 +2416,16 @@ fn qwen35_fully_quantized_tiers_store_load_and_price_every_language_matrix() {
             }
         }
 
+        // The tier `auto` looks a block draft up by: the full Q4 one mixes widths and has no name.
+        let named = |dir: &std::path::Path| {
+            let provider = super::LlamaProvider::load(&spec_at(dir, None)).unwrap();
+            core_llm::auto_block_draft_tier(provider.load_record().target_quantization())
+        };
+        match quant {
+            Quantize::Q4 => assert_eq!((named(&full), named(&plain)), (None, Some("q4"))),
+            _ => assert_eq!((named(&full), named(&plain)), (Some("q8"), Some("q8"))),
+        }
+
         let census = loaded_census(&spec_at(&full, None));
         let plain_census = loaded_census(&spec_at(&plain, None));
         let expected_extra_ggml = if body.bits() == 8 { 0 } else { 3 };

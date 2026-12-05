@@ -1623,9 +1623,6 @@ fn auto_prefers_a_block_draft_only_when_asked() {
                         && format == BlockDraftFormat::DFlash2
                         && tier == "bf16");
                 assert_eq!(prefer, expected, "{backend:?} {format:?} {tier}");
-                // Nothing is measured on Qwen4 yet: `auto` runs its MTP head.
-                let qwen4 = BlockDraftFamily::Qwen4;
-                assert!(auto_block_draft_decision(backend, qwen4, format, tier).is_none());
             }
         }
     }
@@ -1680,13 +1677,49 @@ fn auto_block_draft_decisions_record_the_mlx_campaign() {
     }
     // Six CUDA (q4, q8, bf16) and six MLX (q4, q8, bf16) entries; MLX quantized tiers and
     // Candle/CUDA BF16 DFlash2 (run 47280977455) prefer.
-    assert_eq!(AUTO_BLOCK_DRAFT_DECISIONS.len(), 12);
-    for d in AUTO_BLOCK_DRAFT_DECISIONS {
+    let qwen35 = AUTO_BLOCK_DRAFT_DECISIONS
+        .iter()
+        .filter(|d| d.family == BlockDraftFamily::Qwen35);
+    assert_eq!(qwen35.clone().count(), 12);
+    for d in qwen35 {
         let expected = (d.backend == DecodeBackend::Mlx && d.tier != "bf16")
             || (d.backend == DecodeBackend::CandleCuda
                 && d.format == BlockDraftFormat::DFlash2
                 && d.tier == "bf16");
         assert_eq!(d.prefer, expected, "{d:?}");
+    }
+}
+
+/// SW-F394: on Qwen4, `auto` runs the DFlash2 draft where it was measured faster than the model's own
+/// head and than plain decoding, and the head on every tier without a measurement.
+#[test]
+fn auto_block_draft_decisions_record_the_qwen4_runs() {
+    use crate::{BlockDraftFormat, DecodeBackend, ResidentQuantization as R};
+    let measured = [
+        (DecodeBackend::CandleCuda, "q4", "47462730851"),
+        (DecodeBackend::Mlx, "q4", "47466085731"),
+    ];
+    let qwen4 = BlockDraftFamily::Qwen4;
+    for backend in DecodeBackend::ALL {
+        for format in BlockDraftFormat::ALL {
+            for (tier, resident) in [("q4", R::Bits(4)), ("q8", R::Bits(8)), ("bf16", R::Dense)] {
+                let run = measured
+                    .iter()
+                    .find(|row| (row.0, row.1) == (backend, tier))
+                    .filter(|_| format == BlockDraftFormat::DFlash2)
+                    .map(|row| row.2);
+                let recorded = auto_block_draft_decision(backend, qwen4, format, tier);
+                assert_eq!(recorded.is_some(), run.is_some(), "{backend:?} {tier}");
+                if let (Some(recorded), Some(run)) = (recorded, run) {
+                    assert!(recorded.reason.contains(run), "{}", recorded.reason);
+                }
+                assert_eq!(
+                    auto_prefers_block_draft(backend, qwen4, Some(format), resident),
+                    run.is_some(),
+                    "{backend:?} {format:?} {tier}"
+                );
+            }
+        }
     }
 }
 
@@ -1762,7 +1795,7 @@ fn auto_block_draft_decisions_record_the_cuda_campaign() {
         ),
         None
     );
-    // One entry per (backend, format, tier).
+    // One entry per (backend, family, format, tier).
     for (i, a) in AUTO_BLOCK_DRAFT_DECISIONS.iter().enumerate() {
         assert!(AUTO_BLOCK_DRAFT_DECISIONS[i + 1..].iter().all(|b| (
             a.backend, a.family, a.format, a.tier

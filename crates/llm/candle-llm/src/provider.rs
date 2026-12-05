@@ -3362,6 +3362,9 @@ impl LlamaProvider {
             Decoder::Qwen35(m) => m.weight_census(),
             Decoder::Causal(m) => m.weight_census(),
         }));
+        if let Decoder::Qwen35(m) = &model {
+            load_record.target_quantization = Some(m.resident_quantization());
+        }
         if let (Decoder::Qwen35(_), Some(mtp)) = (&model, &mtp) {
             load_record.record_predictor(&mtp.weight_census());
         }

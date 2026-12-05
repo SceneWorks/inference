@@ -213,6 +213,7 @@ class PlanTests(unittest.TestCase):
                         "snapshot": "C:\\models\\target",
                         "runs": ["epic"],
                         "draft": "C:\\models\\draft",
+                        "draft_quantize": "q8",
                         "prefix_cache_bytes": "default",
                         "sampling": "greedy",
                     }
@@ -220,6 +221,7 @@ class PlanTests(unittest.TestCase):
             }
         )["rows"]
         self.assertEqual(epic["env"]["SPECULATIVE_BENCH_DRAFT"], "C:\\models\\draft")
+        self.assertEqual(epic["env"]["SPECULATIVE_BENCH_DRAFT_QUANTIZE"], "q8")
         self.assertEqual(epic["env"]["SPECULATIVE_BENCH_PREFIX_CACHE_BYTES"], "default")
         self.assertEqual(epic["env"]["SPECULATIVE_BENCH_SAMPLING"], '"greedy"')
         (mlx,) = plan(
@@ -341,6 +343,12 @@ class PlanTests(unittest.TestCase):
             "multi-line model": {"rows": [{**good, "model": "a\nb"}]},
             "relative draft": {"rows": [{**good, "runs": ["epic"], "draft": "draft"}]},
             "draft on baseline": {"rows": [{**good, "draft": "/models/draft"}]},
+            "draft precision without a draft": {
+                "rows": [{**good, "runs": ["epic"], "draft_quantize": "q8"}]},
+            "unknown draft precision": {"rows": [
+                {**good, "runs": ["epic"], "draft": "/models/draft", "draft_quantize": "bf16"}]},
+            "null draft precision": {"rows": [
+                {**good, "runs": ["epic"], "draft": "/models/draft", "draft_quantize": None}]},
             "mtp head on baseline": {"rows": [{**good, "mtp_head": "/models/head"}]},
             "cache on baseline": {"rows": [{**good, "prefix_cache_bytes": 1024}]},
             "default cache on baseline": {"rows": [{**good, "prefix_cache_bytes": "default"}]},
@@ -2303,8 +2311,8 @@ class PathsReportTests(unittest.TestCase):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def campaign(self):
-        dspine = {"source": "/hub/dspine", "format": "dspine", "precision": "bf16"}
-        dflash = {"source": "/hub/dflash2", "format": "dflash2", "precision": "bf16"}
+        dspine = {"source": "/hub/dspine", "format": "dspine", "precision": "q8"}
+        dflash = {"source": "/hub/dflash2", "format": "dflash2", "precision": "q8"}
         tree = {"accepted_per_tree_pass": 3.5, "rows_per_pass": 9.0}
 
         def a(run, k):
@@ -2383,7 +2391,7 @@ class PathsReportTests(unittest.TestCase):
         report = campaign.paths_report([self.campaign()])
         self.assertEqual(report["refusals"], [])
         self.assertEqual(report["schema"], campaign.PATHS_SCHEMA)
-        dspine = self.summary(report, "block_draft:dspine:linear")
+        dspine = self.summary(report, "block_draft:dspine:q8:linear")
         self.assertEqual(dspine["group"]["tier"], "q4")
         self.assertAlmostEqual(dspine["speedup_vs_off"]["decode_tok_s"]["predictable"], 3.0)
         self.assertAlmostEqual(dspine["speedup_vs_off"]["decode_tok_s"]["open_ended"], 1.5)
@@ -2391,10 +2399,10 @@ class PathsReportTests(unittest.TestCase):
         self.assertAlmostEqual(dspine["draft_ms_per_pass"], 18.0)
         self.assertTrue(dspine["draft_time_host_synchronized"])
         self.assertEqual(dspine["memory_added_bytes"], (1 << 30) + (1 << 20))
-        tree = self.summary(report, "block_draft:dspine:tree")
+        tree = self.summary(report, "block_draft:dspine:q8:tree")
         self.assertEqual(tree["accepted_per_tree_pass"], 3.5)
         # DFlash2's process ran its own `off` at 8 tok/s: its ratio is 1.2, not 9.6 / 10.
-        dflash = self.summary(report, "block_draft:dflash2:linear")
+        dflash = self.summary(report, "block_draft:dflash2:q8:linear")
         self.assertAlmostEqual(dflash["speedup_vs_off"]["decode_tok_s"]["all"], 1.2)
         # The MTP draft time was enqueue-only (drafts left on the device).
         self.assertFalse(self.summary(report, "mtp@recommended")["draft_time_host_synchronized"])
@@ -2404,9 +2412,28 @@ class PathsReportTests(unittest.TestCase):
         self.assertEqual(probe["ran"], ["none"])
         self.assertIn("tokenizer vocabulary", probe["draft_refusal"])
         # Reused-context samples are their own context.
-        reused = self.summary(report, "block_draft:dspine:linear", "reused", "default")
+        reused = self.summary(report, "block_draft:dspine:q8:linear", "reused", "default")
         self.assertEqual(reused["prompts"], 1)
         self.assertAlmostEqual(reused["speedup_vs_off"]["decode_tok_s"]["all"], 2.0)
+
+    def test_a_draft_at_two_precisions_is_two_paths(self) -> None:
+        def at(precision, tok_s):
+            draft = {"source": "/hub/dflash2", "format": "dflash2", "precision": precision}
+            return lambda run, k: paths_document([
+                path_row("chat", "open_ended", "off", tok_s=10.0, wall=6000.0),
+                path_row("chat", "open_ended", REC_BLOCK, tok_s=tok_s, wall=3000.0,
+                         proposer="block_draft", draft=draft, accepted=1.0, draft_ms=100.0)])
+
+        directory = write_campaign(self.directory / "precisions", [
+            {"id": f"draft-{precision}", "runs": ["epic"], "process_repeats": 1,
+             "document": at(precision, tok_s), "snapshot": "/hub/models--org--qwen4/snapshots/r/q4"}
+            for precision, tok_s in (("q8", 20.0), ("q4", 30.0))], lane="mlx")
+        report = campaign.paths_report([directory])
+        for precision, ratio in (("q8", 2.0), ("q4", 3.0)):
+            path = f"block_draft:dflash2:{precision}:linear@recommended"
+            self.assertAlmostEqual(
+                self.summary(report, path)["speedup_vs_off"]["decode_tok_s"]["all"], ratio)
+            self.assertIn(f"| {path} |", campaign.paths_markdown(report))
 
     def test_auto_inputs_compare_each_block_draft_with_mtp_through_off(self) -> None:
         report = campaign.paths_report([self.campaign()])
@@ -2414,17 +2441,17 @@ class PathsReportTests(unittest.TestCase):
         # Only what `auto` would run: each block draft at its recommended depth, linear.
         self.assertEqual(
             sorted(inputs),
-            [("block_draft:dflash2:linear@recommended", "cold"),
-             ("block_draft:dspine:linear@recommended", "cold")],
+            [("block_draft:dflash2:q8:linear@recommended", "cold"),
+             ("block_draft:dspine:q8:linear@recommended", "cold")],
         )
-        dspine = inputs[("block_draft:dspine:linear@recommended", "cold")]["decode_tok_s"]
+        dspine = inputs[("block_draft:dspine:q8:linear@recommended", "cold")]["decode_tok_s"]
         # MTP at its recommended depth is 1.5x off in process A (the 4x max-depth row is not the
         # comparison); DSpine 3.0x / 1.5x: 2.0x / 1.0x over it.
         self.assertAlmostEqual(dspine["vs_mtp"], math_sqrt(2.0))
         self.assertAlmostEqual(dspine["vs_mtp_min"], 1.0)
         self.assertFalse(dspine["beats_mtp_on_every_prompt"])
         # DFlash2's process has no MTP row; its ratio meets MTP's through each process's `off`.
-        dflash = inputs[("block_draft:dflash2:linear@recommended", "cold")]["decode_tok_s"]
+        dflash = inputs[("block_draft:dflash2:q8:linear@recommended", "cold")]["decode_tok_s"]
         self.assertAlmostEqual(dflash["vs_mtp"], 0.8)
         self.assertFalse(dflash["beats_mtp_on_every_prompt"])
 
@@ -2437,7 +2464,7 @@ class PathsReportTests(unittest.TestCase):
                                   str(out.with_suffix(".md"))])
         self.assertEqual(code, 0)
         markdown = out.with_suffix(".md").read_text(encoding="utf-8")
-        self.assertIn("| block_draft:dspine:tree | block_draft |", markdown)
+        self.assertIn("| block_draft:dspine:q8:tree | block_draft |", markdown)
         self.assertIn("## Block-draft inputs for `auto`", markdown)
         self.assertIn("enqueue-only", markdown)
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
