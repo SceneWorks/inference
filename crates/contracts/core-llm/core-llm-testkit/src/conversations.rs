@@ -14,7 +14,7 @@
 //! | `max_new_tokens` | the budget of each reply |
 //! | `system` | optional system prompt |
 //! | `thinking` | optional [`BenchThinking`] spelling (default `default`) |
-//! | `sampling` | optional [`parse_bench_sampling`](crate::parse_bench_sampling) spec (default `"greedy"`); the seed is 0 |
+//! | `sampling` | optional [`parse_bench_sampling`] spec (default `"greedy"`); the seed is 0 |
 //! | `speculative` | optional [`BenchOption`] its requests draft under (default: none asked for, so plain decoding) |
 //! | `tools` | optional `[{"name", "description", "parameters"}]` |
 //! | `tool_results` | tool name → the result text returned for every call to it |
