@@ -28,12 +28,14 @@ class MatrixTests(unittest.TestCase):
                 # Two models and three drafts, all staged before the run.
                 self.assertEqual(len(plan["hub_snapshots"]), 5)
                 self.assertEqual(["memory_cap_gib" in row for row in plan["rows"]], [lane == "mlx"] * 3)
+                # Only Qwen4 reads its files while it decodes, and only the Macs' hub is a share.
+                self.assertEqual(["local_copy" in row for row in plan["rows"]], [lane == "mlx", False, False])
 
 
-def entry(model, path, rate, *, tier="q8", prompt="scene", requested=None, ran=None, fallbacks=()):
+def entry(model, path, rate, *, tier="q8", prompt="scene", requested=None, ran=None, fallbacks=(), storage=None):
     return {"row": f"{model}-{tier}", "group": {"backend": "mlx", "model": model}, "path": path,
             "requested": requested or path, "ran": ran, "prompt_id": prompt, "fallbacks": list(fallbacks),
-            "measurement": {"decode_tok_s": rate}}
+            "measurement": {"decode_tok_s": rate}, "storage": storage}
 
 
 class VerdictTests(unittest.TestCase):
@@ -54,6 +56,16 @@ class VerdictTests(unittest.TestCase):
         self.assertIn("2.00 times the rate of Qwen3.8 with `mtp@recommended`", text)
         result, _ = self.verdict(*slow, entry("qwen4", "auto", 24.0), entry("qwen4", "off", 50.0))
         self.assertFalse(result["passed"])
+
+    def test_the_verdict_names_the_storage_of_both_models(self):
+        share = {"kind": "network share", "mount": "/Volumes/Models"}
+        local = {"kind": "internal SSD", "mount": "/data"}
+        result, text = self.verdict(entry("qwen38", "auto", 18.0, storage=share),
+                                    entry("qwen4", "auto", 50.0, storage={**local, "copied_from": share}),
+                                    entry("qwen4", "off", 40.0, storage=local))
+        self.assertTrue(result["passed"])
+        self.assertIn("- Qwen4 storage: internal SSD (/data); internal SSD (/data), copied there from "
+                      "network share (/Volumes/Models)\n- Qwen3.8 storage: network share (/Volumes/Models)\n", text)
 
     def test_a_setting_that_did_not_run_or_a_missing_row_fails_by_name(self):
         good = [entry("qwen38", "auto", 18.0), entry("qwen4", "auto", 50.0)]

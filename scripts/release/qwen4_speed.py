@@ -16,7 +16,11 @@ and at their largest depth. Qwen3.8 also runs its other block draft, DSpine.
 
 ``verdict`` reads the downloaded artifact directories of any number of those runs. Per backend and
 tier it compares the mean decode rate of Qwen4 with ``auto``, which is what a request gets, with the
-fastest setting of Qwen3.8, and exits 1 unless Qwen4 is faster everywhere and every row finished.
+fastest setting of Qwen3.8, and exits 1 unless Qwen4 is faster everywhere and every row finished. It
+says which storage each model was on.
+
+Qwen4 reads its n-gram table from its files while it decodes, and the hub folder of the Macs is a network
+share, so its row of an ``mlx`` matrix runs from a copy on the runner's disk. Qwen3.8 is in memory once loaded.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from typing import Any
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
+from scripts.ci import local_snapshot  # noqa: E402
 from scripts.release import speculative_bench_campaign as campaign  # noqa: E402
 
 TIERS = ("q4", "q8", "bf16")
@@ -51,11 +56,13 @@ MTP, BLOCK = ([{"proposer": proposer, "depth": depth, "verify": "linear"} for de
 
 def matrix(lane: str, tier: str, qwen4: str, draft: str, process_repeats: int) -> dict[str, Any]:
     def row(name: str, model: str, snapshot: str, draft: str, options: list[Any]) -> dict[str, Any]:
-        cap = {"memory_cap_gib": MEMORY_CAP_GIB[model][tier]} if lane == "mlx" else {}
+        mac = {"memory_cap_gib": MEMORY_CAP_GIB[model][tier]} if lane == "mlx" else {}
+        if lane == "mlx" and model == "qwen4":
+            mac["local_copy"] = True
         return {
             "id": f"{name}-{tier}", "model": model, "snapshot": snapshot, "draft": draft, "runs": ["epic"],
             "process_repeats": process_repeats, "prompt_set": "describer_json", "constraint": "json",
-            "sampling": {"temperature": 0.4, "top_p": 0.9}, "thinking": "off", "options": options, **cap,
+            "sampling": {"temperature": 0.4, "top_p": 0.9}, "thinking": "off", "options": options, **mac,
         }
 
     qwen38 = QWEN38_BF16 if tier == "bf16" else f"{QWEN38[lane]}/{tier}-full"
@@ -72,6 +79,7 @@ def matrix(lane: str, tier: str, qwen4: str, draft: str, process_repeats: int) -
 def verdict(directories: list[Path]) -> dict[str, Any]:
     report = campaign.paths_report(directories)
     rates: dict[tuple[str, str], dict[str, dict[str, list[float]]]] = {}
+    storages: dict[tuple[str, str], dict[str, set[str]]] = {}
     problems = report["refusals"] + [f"not finished: {item}" for item in report["incomplete"]]
     for entry in report["entries"]:
         rate = entry["measurement"]["decode_tok_s"]
@@ -83,11 +91,14 @@ def verdict(directories: list[Path]) -> dict[str, Any]:
                             f"{'; '.join(entry['fallbacks']) or 'no reason given'}")
             continue
         key = entry["group"]["backend"], entry["row"].rsplit("-", 1)[1]
+        storages.setdefault(key, {}).setdefault(entry["group"]["model"], set()).add(
+            local_snapshot.described(entry.get("storage")))
         rates.setdefault(key, {}).setdefault(entry["group"]["model"], {}).setdefault(path, []).append(rate)
     comparisons = []
     for (backend, tier), models in sorted(rates.items()):
         means = {model: {path: sum(v) / len(v) for path, v in paths.items()} for model, paths in models.items()}
-        comparison: dict[str, Any] = {"backend": backend, "tier": tier, "mean_decode_tok_s": means}
+        comparison: dict[str, Any] = {"backend": backend, "tier": tier, "mean_decode_tok_s": means,
+                                      "storage": {model: sorted(read) for model, read in storages[backend, tier].items()}}
         if "auto" in means.get("qwen4", {}) and means.get("qwen38"):
             best = max(means["qwen38"], key=means["qwen38"].get)
             comparison |= {"qwen38_best": best, "ratio": means["qwen4"]["auto"] / means["qwen38"][best]}
@@ -105,6 +116,8 @@ def markdown(result: dict[str, Any]) -> str:
         if "ratio" in item:
             lines += [f"Qwen4 with `auto` decodes at {item['ratio']:.2f} times the rate of Qwen3.8 with "
                       f"`{item['qwen38_best']}`.", ""]
+        lines += [f"- {name} storage: {'; '.join(item['storage'][model])}"
+                  for model, name in (("qwen4", "Qwen4"), ("qwen38", "Qwen3.8")) if model in item["storage"]] + [""]
         lines += ["| setting | Qwen4 tok/s | Qwen3.8 tok/s |", "|---|---|---|"]
         means = item["mean_decode_tok_s"]
         for path in sorted({path for paths in means.values() for path in paths}):

@@ -19,6 +19,7 @@ whose keys are all optional::
 
     {"model": "hub:<org>/<name>@<40-hex revision>[/<subfolder>]" or an absolute snapshot directory,
      "prepare": "q4" or "q8", to run that tier of a `hub:` model, built by this run and deleted after it,
+     "local_copy": true to run from a copy on the runner's own disk, made by this run and deleted after it,
      "conversations": ["describe", "chat"],
      "scenario_file": "a scenario in this repository to play as well",
      "speculative": what every conversation drafts with, an option of the speculative benchmark: "off",
@@ -70,7 +71,7 @@ from typing import Any
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
-from scripts.ci import wddm_process_memory as wddm  # noqa: E402
+from scripts.ci import local_snapshot, wddm_process_memory as wddm  # noqa: E402
 from scripts.ci.qwen38_full_tiers import headroom  # noqa: E402
 from scripts.release import speculative_bench_campaign, veda_cuda_guard  # noqa: E402
 
@@ -264,6 +265,7 @@ def step_output(name: str, value: str) -> None:
 def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """The validated plan and scenario of ``$QWEN4_REQUEST``."""
     request = read_request(environ, {
+        "local_copy",
         "model", "prepare", "conversations", "scenario_file", "speculative", "reference_run", "profile",
         "memory_cap_gib", "card_free_gib", "mac_memory_gib"})
     model = request.get("model", OFFICIAL)
@@ -339,6 +341,10 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         if request["prepare"] not in TIER_GB or source is None or source["subfolder"]:
             raise RequestError("prepare is q4 or q8, of a hub: pin of a whole repository")
         document["prepare"] = request["prepare"]
+    if request.get("local_copy", False) is not False:
+        if request["local_copy"] is not True or "prepare" in request:
+            raise RequestError("local_copy must be true or false, and a prepared tier is on the local disk already")
+        document["local_copy"] = True
     if "reference_run" in request:
         if model != OFFICIAL or "prepare" in request or "describe" not in names:
             raise RequestError("the reference is of the official bf16 checkpoint's `describe` conversation")
@@ -758,7 +764,8 @@ def markdown(summary: dict[str, Any]) -> str:
     if mac:
         result += f" as a Mac with {mac['memory_bytes'] / GIB:g} GiB" + (": REFUSED" if mac["refused"] else "")
     lines = [f"## Qwen4 acceptance: {result}", "",
-             f"Model `{summary['model']}`, " + ("not loaded." if seconds is None else f"loaded in {seconds:.0f} s."), ""]
+             f"Model `{summary['model']}`, " + ("not loaded." if seconds is None else f"loaded in {seconds:.0f} s.")
+             + f" Its storage: {local_snapshot.described(summary.get('storage'))}.", ""]
     for item in summary["checks"]:
         lines.append(f"- {'pass' if item['passed'] else '**FAIL**'}: {item['check']}")
         if not item["passed"]:
@@ -901,11 +908,13 @@ def summarize(output: Path) -> bool:
     reference, refusal = output / "reference", load_refusal(output)
     document = read_json(output / "plan.json")
     model = document["model"] + (f", prepared as {document['prepare']}" if "prepare" in document else "")
+    model += ", copied to the runner's own disk" if "local_copy" in document else ""
     if refusal:
         record, checked = {"load_seconds": None, "load": None}, check_refused_load(refusal, run)
     else:
         record = read_json(output / "record.json")
         checked = check(record, run, reference if reference.is_dir() else None)
+    checked["storage"] = run.get("storage")
     summary = {"model": model, "shard_bytes": run["shard_bytes"],
                "load_seconds": record["load_seconds"], "load": record["load"],
                "load_estimate": record.get("load_estimate"), **checked}
@@ -953,9 +962,14 @@ def prepare_tier(preparer: Path, source: Path, folder: Path, tier: str, wrapper:
 
 @contextmanager
 def snapshot_to_run(output: Path, preparer: Path, scratch: Path):
-    """The directory to load: the plan's snapshot, or the tier of it to prepare, which lives in
-    `scratch` until the run is over."""
-    snapshot, tier = snapshot_of(output), read_json(output / "plan.json").get("prepare")
+    """The directory to load: the plan's snapshot, or its copy or the tier of it to prepare, which
+    live in `scratch` until the run is over."""
+    document, snapshot = read_json(output / "plan.json"), snapshot_of(output)
+    if document.get("local_copy"):
+        with local_snapshot.local_copy(snapshot, scratch) as folder:
+            yield folder
+        return
+    tier = document.get("prepare")
     if tier is None:
         yield snapshot
         return
@@ -1164,8 +1178,10 @@ def run_on_mac(output: Path, snapshot: Path, binary: Path, run_minutes: float,
     return finish(output, returncode)
 
 
-def snapshot_bytes(snapshot: Path) -> dict[str, int]:
-    return {"shard_bytes": shard_bytes(snapshot), "weight_bytes": weight_bytes(snapshot)}
+def snapshot_bytes(snapshot: Path) -> dict[str, Any]:
+    """What `run.json` says of the snapshot a run loads: its sizes and the storage it is on."""
+    return {"shard_bytes": shard_bytes(snapshot), "weight_bytes": weight_bytes(snapshot),
+            "storage": local_snapshot.storage(snapshot)}
 
 
 def weight_bytes(snapshot: Path) -> int:
@@ -1195,6 +1211,8 @@ def run_reference(output: Path, wait_minutes: float, run_minutes: float) -> bool
     described = "describe" in [c["id"] for c in read_json(output / "scenario.json")["conversations"]]
     if document["model"] != OFFICIAL or "prepare" in document or not described:
         raise RequestError("the reference is of the official bf16 checkpoint's `describe` conversation")
+    if "local_copy" in document:
+        raise RequestError("local_copy is of a run of the engine, not of the transformers reference")
     snapshot = snapshot_of(output)
     python = reference_python()  # complete before a card is claimed
     (output / "reference").mkdir()
@@ -1247,7 +1265,7 @@ def main() -> int:
             passed = run_reference(args.output, args.wait_minutes, args.run_minutes)
         else:
             passed = summarize(args.output)
-    except RequestError as error:
+    except (RequestError, local_snapshot.CopyError) as error:
         print(f"::error::{error}")
         return 1
     return 0 if passed else 1

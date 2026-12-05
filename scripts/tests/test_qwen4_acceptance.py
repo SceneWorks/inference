@@ -816,6 +816,35 @@ class PreparedTierTests(unittest.TestCase):
             self.assertEqual(len(commands), 1)
 
 
+class LocalCopyTests(unittest.TestCase):
+    def test_a_request_asks_for_a_copy_of_the_model_itself(self):
+        self.assertIs(plan({"local_copy": True, "reference_run": 1})[0]["local_copy"], True)
+        self.assertNotIn("local_copy", plan({"local_copy": False})[0])
+        for request in ({"local_copy": 1}, {"local_copy": "true"}, {"local_copy": True, "prepare": "q4"}):
+            with self.subTest(request), self.assertRaisesRegex(acceptance.RequestError, "local_copy must"):
+                plan(request)
+
+    def test_the_copy_is_what_runs_and_the_summary_names_its_storage(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, scratch = Path(folder, "output"), Path(folder, "scratch")
+            output.mkdir()
+            (output / "config.json").write_text("{}", encoding="utf-8")
+            acceptance.write_json(output / "plan.json", {"snapshot": str(output), "local_copy": True})
+            with mock.patch("sys.stdout"), \
+                    acceptance.snapshot_to_run(output, Path("preparer"), scratch) as snapshot:
+                self.assertEqual(snapshot, scratch / "output")
+                self.assertTrue((snapshot / "config.json").is_file())
+                self.assertIn("kind", acceptance.snapshot_bytes(snapshot)["storage"])
+            self.assertFalse(snapshot.exists())
+            acceptance.write_json(output / "plan.json", {"model": acceptance.OFFICIAL, "local_copy": True})
+            acceptance.write_json(output / "scenario.json", {"conversations": [{"id": "describe"}]})
+            with self.assertRaisesRegex(acceptance.RequestError, "local_copy is of a run of the engine"):
+                acceptance.run_reference(output, 1, 1)
+        text = acceptance.markdown({"model": "m", "load_seconds": 3.0, **acceptance.check(good_record(), RUN),
+                                    "storage": {"kind": "internal SSD", "mount": "/data"}})
+        self.assertIn("loaded in 3 s. Its storage: internal SSD (/data).", text)
+
+
 class ReferenceTests(unittest.TestCase):
     """Six prompt tokens, two of them the image, and a reply of three."""
 

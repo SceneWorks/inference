@@ -802,7 +802,8 @@ class RunTests(unittest.TestCase):
         for entry in summary["rows"]:
             self.assertEqual(
                 entry["snapshot"],
-                {"path": copy_path, "identity": identity, "prepared_from": str(source)},
+                {"path": copy_path, "identity": identity, "prepared_from": str(source),
+                 "storage": campaign.local_snapshot.storage(Path(copy_path))},
             )
         self.assertNotIn("mtp.fc.weight", read_safetensors(Path(copy_path) / "model-00002-of-00002.safetensors")[0])
 
@@ -845,6 +846,43 @@ class RunTests(unittest.TestCase):
                 self.assertTrue(
                     all(p["status"] == "failed" and p["error"] for p in processes), processes
                 )
+
+    def test_a_local_copy_row_runs_from_the_copy_and_keeps_its_hub_path(self) -> None:
+        scratch = self.directory / "scratch"
+        rows = [
+            {"id": "a", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 2, "local_copy": True},
+            {"id": "b", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 1},
+        ]
+        code, output, summary, records = self.run_plan(rows, "--scratch", str(scratch))
+        self.assertEqual(code, 0, summary)
+        copy = str(scratch / self.snapshot.name)
+        self.assertEqual(
+            [r["env"]["SPECULATIVE_BENCH_SNAPSHOT"] for r in records if not r["build"]],
+            [copy, copy, str(self.snapshot)],
+        )
+        self.assertEqual(list(scratch.iterdir()), [])
+        a, b = summary["rows"]
+        self.assertEqual(a["snapshot"]["path"], str(self.snapshot))
+        self.assertEqual(a["snapshot"]["identity"], b["snapshot"]["identity"])
+        self.assertEqual(a["snapshot"]["storage"]["copied_from"], b["snapshot"]["storage"])
+        self.assertNotIn("copied_from", b["snapshot"]["storage"])
+        # Without a folder for the copy nothing is built.
+        code, _, summary, records = self.run_plan(rows)
+        self.assertEqual((code, summary, records), (1, None, []))
+
+    def test_a_copy_that_does_not_fit_fails_its_row_only(self) -> None:
+        with mock.patch.object(campaign.local_snapshot, "free_gb", return_value=3):
+            code, _, summary, records = self.run_plan(
+                [
+                    {"id": "a", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 1, "local_copy": True},
+                    {"id": "b", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 1},
+                ],
+                "--scratch",
+                str(self.directory / "scratch"),
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual([len(row["processes"]) for row in summary["rows"]], [0, 1])
+        self.assertEqual(len([r for r in records if not r["build"]]), 1)
 
     def test_a_failed_build_stops_before_any_row(self) -> None:
         code, _, summary, records = self.run_plan(
@@ -2449,6 +2487,24 @@ class TimeBudgetTests(unittest.TestCase):
         self.assertEqual(second["processes"], [])
         runs = [json.loads(line) for line in self.record.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sum(not r["build"] for r in runs), 2)
+
+    def test_the_budget_does_not_count_a_local_copy(self) -> None:
+        output = self.directory / "out"
+        output.mkdir()
+        rows = [{"id": "q", "snapshot": "qwen38", "runs": ["epic"], "process_repeats": 2, "local_copy": True}]
+        planned = plan({"rows": rows}, {"DECODE_BENCH_SNAPSHOT_QWEN38": str(self.snapshot)})
+        # The copy takes from 10 to 1010; the processes would start 10 and 290 seconds into the budget.
+        ticks = iter([0.0, 10.0, 1010.0, 1010.0, 1290.0])
+        with mock.patch.dict(os.environ, {"FAKE_RECORD": str(self.record)}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = campaign.run_plan(
+                planned, roots={"epic": self.directory / "epic"}, target_dirs={},
+                epic_sha=EPIC_SHA, output=output, cargo=sys.executable, guard=[], sha_override=False,
+                stop_starting_after=300.0, scratch=self.directory / "scratch", clock=lambda: next(ticks),
+            )
+        self.assertEqual(code, 0)
+        with self.assertRaisesRegex(campaign.MatrixError, "local_copy must be a boolean"):
+            plan({"rows": [{**rows[0], "local_copy": 1}]}, {"DECODE_BENCH_SNAPSHOT_QWEN38": str(self.snapshot)})
 
 
 class GuardTests(unittest.TestCase):

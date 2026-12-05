@@ -151,7 +151,9 @@ jobs:
     # `hub:` pins are fetched there, so its rows must use `hub:` pins. Any other value runs on
     # rw-starvector and the matrix validator refuses it once the job starts.
     runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.decode_bench_matrix || '{}').runner == 'rw-llm' && 'rw-llm' || 'rw-starvector' }}"]
-    timeout-minutes: 180
+    # The budget, and the build and the copy of a `local_copy` snapshot (114 GB from the share take
+    # about 25 minutes), which the budget does not count.
+    timeout-minutes: 240
     env:
       DECODE_BENCH_MATRIX: ${{ inputs.decode_bench_matrix }}
       DECODE_BENCH_SNAPSHOT_QWEN38: ${{ vars.BONSAI_QWEN38_SNAPSHOT }}
@@ -183,6 +185,10 @@ jobs:
         run: source scripts/ci/real-weights/mlx-decode-speedups-bench/stage-the-pinned-hub-snapshots.sh
       - name: Build and run every matrix row
         run: source scripts/ci/real-weights/mlx-decode-speedups-bench/run-every-matrix-row.sh
+      - name: Remove a snapshot copy a cancelled run left
+        if: always()
+        shell: bash
+        run: rm -rf "${DECODE_BENCH_SCRATCH:-}"
       - name: Keep the decode-speedups benchmark documents
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
