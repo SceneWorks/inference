@@ -32,10 +32,10 @@ use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 /// With [`core_llm::AVAILABLE_MEMORY_OVERRIDE`] this makes a run one of a smaller Mac. That variable is
-/// the memory such a Mac has for this process, and this one is what MLX's buffers may reach there before it
-/// releases the freed ones it keeps: 95% of the working set Metal recommends for the machine. It is also
-/// where MLX then waits for running work before it starts more, which such a Mac does much later, so a run
-/// whose arrays passed it says nothing about that Mac.
+/// the memory such a Mac has for this process, and this one the GPU's working set Metal recommends there.
+/// MLX releases the freed buffers it keeps once its buffers reach it, where such a Mac does at 95% of it. It
+/// also waits for running work once its arrays alone pass it, which such a Mac does only at 95% of its whole
+/// memory, so a run whose arrays passed it says nothing about that Mac.
 const MLX_LIMIT: &str = "RUN_CONVERSATIONS_MLX_LIMIT_BYTES";
 
 fn main() -> Result<(), String> {

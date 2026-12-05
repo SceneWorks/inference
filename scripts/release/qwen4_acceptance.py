@@ -46,7 +46,9 @@ part of the model in system memory, and, as one to repeat, when another amount w
 process held part by part: the load, and the image, prompt and decode of each request.
 With ``mac_memory_gib`` it does so once per value, in ``<output>/mac-<value>-gib``. The run is told that only
 the memory is available which a Mac of that size has beside macOS and other programs (``MAC_SYSTEM_BYTES``),
-less what the run holds by then, and MLX releases freed buffers where it would on such a Mac. Nothing holds the
+less what the run holds by then, and MLX releases freed buffers at the GPU's working set of such a Mac, at
+most 5% later than it would there. It fails where MLX's arrays pass that working set, where such a Mac is slow
+and where this run's MLX waits for running work, which such a Mac does only later. Nothing holds the
 rest of the memory, so a run could take more than it was told of. One that does fails.
 ``reference`` (Windows/CUDA) runs ``qwen4_reference.py`` on a card with room into the same directory.
 ``check`` reads a finished record again.
@@ -116,14 +118,18 @@ HOLDER = REPOSITORY / "scripts/release/cuda_card_holder.py"
 #: What macOS and the programs beside this one hold of a Mac's memory. A guess, on the low side for a Mac in
 #: use: the idle runner of run 47456115677, with 128 GiB, had 120.3 free.
 MAC_SYSTEM_BYTES = 8 * GIB
-#: The part of a Mac's memory that Metal recommends as the GPU's working set, rounded down. llama.cpp logs it:
-#: on macOS 26 and later 24.0 of 32 GiB (ggml-org/llama.cpp#24413), 28.1 of 36 (ollama#19905), 37.4 of 48
-#: (llama.cpp#20141) and 51.8 of 64 (llama.cpp#21104).
+#: The GPU's working set that Metal recommends for a Mac of so many GiB, in bytes, on macOS 26 and later, as
+#: llama.cpp logs it in MB of a million bytes: 25769.80 of 32 GiB (ggml-org/llama.cpp#24413), 30150.67 of 36
+#: (ollama/ollama#19905), 40200.90 of 48 (ggml-org/llama.cpp#20141) and 55662.79 of 64 (ggml-org/llama.cpp#21104).
+#:
+#: It is where MLX 0.32 releases the freed buffers it keeps, at 95% of it (`gc_limit_` in
+#: mlx/backend/metal/allocator.cpp). Past it the GPU is slow: mlx-lm warns of a model near it that "This can be
+#: slow" and has macOS wire more memory, which SceneWorks does not. MLX does not stop there: it waits for running
+#: work only once its arrays pass its memory limit, which is 95% of the Mac's memory there (`block_limit_`, and
+#: `eval_impl` in mlx/transforms.cpp).
+MAC_WORKING_SETS = {32: 25_769_800_000, 36: 30_150_670_000, 48: 40_200_900_000, 64: 55_662_790_000}
+#: The part of a Mac's memory taken as its working set where it is not known: less than any of those.
 MAC_WORKING_SET = 0.75
-#: MLX releases the freed buffers it keeps once its buffers reach this part of that. `set_memory_limit` is how a
-#: run is told, and it also makes MLX wait for running work once its arrays alone pass it. A Mac of that size
-#: waits at 95% of its whole memory, so a run whose arrays passed the limit did not run as it would there.
-MLX_RELEASE = 0.95
 #: `MLX_LIMIT` of the MLX `run_conversations` example.
 MLX_LIMIT_ENV = "RUN_CONVERSATIONS_MLX_LIMIT_BYTES"
 #: A load or a request the model refused because it does not fit, as `core_llm` words it.
@@ -450,8 +456,9 @@ def answered(record: dict[str, Any] | None, refused: dict[str, str], checks: lis
     }
 
 
-def mlx_limit(mac: dict[str, int]) -> int:
-    return int(mac["working_set_bytes"] * MLX_RELEASE)
+def working_set_bytes(memory_bytes: int) -> int:
+    gib, rest = divmod(memory_bytes, GIB)
+    return MAC_WORKING_SETS[gib] if not rest and gib in MAC_WORKING_SETS else int(memory_bytes * MAC_WORKING_SET)
 
 
 def check_mac(record: dict[str, Any] | None, run: dict[str, Any], refused: dict[str, str],
@@ -462,8 +469,8 @@ def check_mac(record: dict[str, Any] | None, run: dict[str, Any], refused: dict[
         active = max(row["mlx_active_bytes"] for row in memory_parts(record))
         expect("mac: the process stayed within the memory such a Mac has for it",
                footprint is not None and footprint <= mac["available_bytes"], footprint)
-        expect("mac: MLX's arrays stayed within the limit it was given, so it never held the run back",
-               active <= mlx_limit(mac), active)
+        expect("mac: MLX's arrays stayed within the GPU's working set on such a Mac, so the run was never held back",
+               active <= mac["working_set_bytes"], active)
     told = [request["admission_told_bytes"] for request in (record or {}).get("memory_requests", [])]
     return {
         **answered(record, refused, checks), **mac,
@@ -853,7 +860,7 @@ def card_markdown(card: dict[str, Any], speed: list[dict[str, Any]]) -> list[str
 def mac_markdown(mac: dict[str, Any]) -> list[str]:
     lines = ["", "| on a Mac of this size | |", "|---|---|",
              f"| memory beside macOS and other programs, GiB | {in_gib(mac['available_bytes'])} |",
-             f"| MLX's limit, {MLX_RELEASE:.0%} of the GPU's working set, GiB | {in_gib(mlx_limit(mac))} |",
+             f"| the GPU's working set, and MLX's limit here, GiB | {in_gib(mac['working_set_bytes'])} |",
              f"| the model loads | {answer(mac['loaded'])} |"]
     if mac["loaded"]:
         lines += [
@@ -1173,8 +1180,8 @@ def run_on_mac(output: Path, snapshot: Path, binary: Path, run_minutes: float,
     environ = dict(os.environ)
     if memory_bytes:
         mac = receipt["mac"] = {"memory_bytes": memory_bytes, "available_bytes": memory_bytes - MAC_SYSTEM_BYTES,
-                                "working_set_bytes": int(memory_bytes * MAC_WORKING_SET)}
-        environ |= {ADMISSION_ENV: str(mac["available_bytes"]), MLX_LIMIT_ENV: str(mlx_limit(mac))}
+                                "working_set_bytes": working_set_bytes(memory_bytes)}
+        environ |= {ADMISSION_ENV: str(mac["available_bytes"]), MLX_LIMIT_ENV: str(mac["working_set_bytes"])}
     log = output / "run.log"
     with log.open("wb") as handle:
         returncode = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=environ).returncode

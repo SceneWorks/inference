@@ -422,7 +422,7 @@ class MlxTests(unittest.TestCase):
         passed, told, runs = self.small([32, 36, 48], use)
         self.assertFalse(passed)
         self.assertEqual([available for available, _ in told], [24 * GIB, 28 * GIB, 40 * GIB])
-        self.assertAlmostEqual(told[0][1] / GIB, 32 * 0.75 * 0.95)
+        self.assertEqual([limit for _, limit in told], [25_769_800_000, 30_150_670_000, 40_200_900_000])
         (refused, text), (plain, plain_text), (full, _) = runs
         self.assertIn("## Qwen4 acceptance: FAIL as a Mac with 32 GiB: REFUSED", text)
         self.assertIn("| the model loads | no |", text)
@@ -436,18 +436,18 @@ class MlxTests(unittest.TestCase):
 
     def test_a_run_that_took_more_than_such_a_mac_has_fails(self):
         def use(folder, _):
-            record = mac_record(active=28 * GIB)
+            record = mac_record(active=29 * GIB)
             del record["memory_requests"][1]
             acceptance.write_json(folder / "record.json", record)
         passed, _, [(summary, _)] = self.small(36, use, footprint=28 * GIB + 1)
         self.assertFalse(passed)
         self.assertEqual([c["check"] for c in summary["checks"] if not c["passed"]], [
             "mac: the process stayed within the memory such a Mac has for it",
-            "mac: MLX's arrays stayed within the limit it was given, so it never held the run back"])
+            "mac: MLX's arrays stayed within the GPU's working set on such a Mac, so the run was never held back"])
 
-    def test_arrays_over_mlxs_limit_fail_within_the_working_set_too(self):
-        """Past the limit MLX waits for running work, which a Mac of that size does not do there."""
-        limit = int(int(32 * GIB * 0.75) * 0.95)
+    def test_arrays_over_the_working_set_fail(self):
+        """Past it the GPU of such a Mac is slow, and MLX here waits for running work."""
+        limit = 25_769_800_000
         for active in (limit, limit + 1):
             def use(folder, _):
                 record = mac_record(active)
