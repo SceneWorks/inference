@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Film planner draft (film_planner.rs PLAN_JSON_CONTRACT)",
+  "type": "object",
+  "properties": {
+    "loras": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "shots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "beatId": {
+            "type": "string"
+          },
+          "beat": {
+            "type": "string"
+          },
+          "framing": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "negativePrompt": {
+            "type": "string"
+          },
+          "targetDurationSeconds": {
+            "type": "number"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "startState": {
+            "type": "string"
+          },
+          "endState": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "dialogue": {
+            "type": "string"
+          },
+          "conditioning": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string"
+              },
+              "firstFrameRole": {
+                "type": "string"
+              },
+              "lastFrameRole": {
+                "type": "string"
+              },
+              "referenceRoles": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "chainFromShotId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "additionalProperties": false
+          },
+          "seed": {
+            "type": "integer"
+          },
+          "continuityRoles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "beatId",
+          "beat",
+          "framing",
+          "prompt",
+          "targetDurationSeconds",
+          "startState",
+          "endState",
+          "audio",
+          "conditioning"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "shots"
+  ],
+  "additionalProperties": false
+}

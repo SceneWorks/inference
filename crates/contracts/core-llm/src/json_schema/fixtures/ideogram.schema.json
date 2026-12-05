@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ideogram structured caption (ideogram_image_caption_v1.txt, ideogram_image_caption_moodboard_v1.txt)",
+  "type": "object",
+  "properties": {
+    "high_level_description": {
+      "type": "string"
+    },
+    "style_description": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "aesthetics": {
+              "type": "string"
+            },
+            "lighting": {
+              "type": "string"
+            },
+            "medium": {
+              "type": "string"
+            },
+            "photo": {
+              "type": "string"
+            },
+            "color_palette": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^#[0-9A-F]{6}$"
+              },
+              "maxItems": 16
+            }
+          },
+          "required": [
+            "photo"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "aesthetics": {
+              "type": "string"
+            },
+            "lighting": {
+              "type": "string"
+            },
+            "medium": {
+              "type": "string"
+            },
+            "art_style": {
+              "type": "string"
+            },
+            "color_palette": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^#[0-9A-F]{6}$"
+              },
+              "maxItems": 16
+            }
+          },
+          "required": [
+            "art_style"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "compositional_deconstruction": {
+      "type": "object",
+      "properties": {
+        "background": {
+          "type": "string"
+        },
+        "elements": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "obj"
+                  },
+                  "bbox": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    },
+                    "minItems": 4,
+                    "maxItems": 4
+                  },
+                  "desc": {
+                    "type": "string"
+                  },
+                  "color_palette": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^#[0-9A-F]{6}$"
+                    },
+                    "maxItems": 5
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "text"
+                  },
+                  "bbox": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    },
+                    "minItems": 4,
+                    "maxItems": 4
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "desc": {
+                    "type": "string"
+                  },
+                  "color_palette": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^#[0-9A-F]{6}$"
+                    },
+                    "maxItems": 5
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "background",
+        "elements"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "compositional_deconstruction"
+  ],
+  "additionalProperties": false
+}

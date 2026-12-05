@@ -12,10 +12,15 @@
 //! implementation in the workspace: `sceneworks-gen-core` re-exports it (`gen_core::JsonState`)
 //! instead of keeping its historical duplicate.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use crate::json_schema::{JsonSchema, SchemaState};
+
+mod trie;
+
+use trie::{CharStep, VocabTrie};
 
 /// Process-unique monotonic identifier generator for cached packed allow bitsets.
 static NEXT_MASK_ID: AtomicU64 = AtomicU64::new(1);
@@ -83,8 +88,9 @@ pub enum Constraint {
     /// the emitted text parses.) Each run of whitespace between tokens holds at most
     /// [`MAX_INSIGNIFICANT_WHITESPACE`] characters.
     Json,
-    /// Output must be a compact JSON document conforming to this schema (see
-    /// [`json_schema`](crate::json_schema) for the subset and the output form).
+    /// Output must be a JSON document conforming to this schema, with insignificant whitespace
+    /// bounded as for [`Constraint::Json`] (see [`json_schema`](crate::json_schema) for the
+    /// subset and the output form).
     JsonSchema(JsonSchema),
 }
 
@@ -132,20 +138,42 @@ impl Constraint {
 /// `special == true` (BOS/EOS/turn markers). Added tokens that are NOT special are ordinary
 /// content — they keep their decoded text in `pieces` and are maskable/allowable like any base
 /// vocab token. See [`tokenizer::build_constraint_decode_table`](crate::tokenizer::build_constraint_decode_table).
+///
+/// The first constrained mask builds a character trie over `pieces` (minus `special`) and keeps it
+/// with the table, so every constraint over the same table shares it. Change `pieces` or
+/// `special` only before the table's first mask.
 #[derive(Clone, Debug)]
 pub struct ConstraintDecodeTable {
     /// `pieces[id]` is the literal decoded text of token `id` (empty for special ids).
     pub pieces: Vec<String>,
     /// Special token ids (added tokens with `special == true`), never valid as JSON content.
     pub special: HashSet<u32>,
+    trie: OnceLock<VocabTrie>,
+}
+
+impl ConstraintDecodeTable {
+    /// A table over `pieces` with the `special` ids.
+    pub fn new(pieces: Vec<String>, special: HashSet<u32>) -> Self {
+        Self {
+            pieces,
+            special,
+            trie: OnceLock::new(),
+        }
+    }
+
+    fn trie(&self) -> &VocabTrie {
+        self.trie
+            .get_or_init(|| VocabTrie::build(&self.pieces, &self.special))
+    }
 }
 
 struct CachedMask {
-    allow: Vec<bool>,
     allow_packed: Vec<u32>,
     mask_id: u64,
     any_allowed: bool,
     sole_non_stop: Option<u32>,
+    /// When this mask was last read, for least-recently-used eviction.
+    used: u64,
 }
 
 /// Drives per-step logit masking for JSON-constrained decoding (story 7166).
@@ -163,29 +191,63 @@ pub struct JsonConstraint<'a> {
     table: &'a ConstraintDecodeTable,
     grammar: Grammar,
     stop_ids: HashSet<u32>,
+    /// The current state's mask as one `bool` per token, unpacked from its cached bitset when
+    /// [`allowed`](Self::allowed) is first asked for it at that state.
     allow: Vec<bool>,
+    /// The state `allow` was unpacked for.
+    allow_key: Option<GrammarKey>,
+    /// Scratch for the next mask's bitset.
     allow_packed: Vec<u32>,
     /// Masks already computed, keyed by the grammar state they were computed for. A mask is a
     /// pure function of that state (every piece's admission and the stop gate read nothing
     /// else), so a state seen before — every token inside one long string value, say — reuses
-    /// its mask instead of re-running the grammar over the whole vocabulary.
+    /// its mask instead of re-running the grammar over the whole vocabulary. Bounded by
+    /// [`MASK_CACHE_STATES`], evicting the least recently used.
     masks: HashMap<GrammarKey, CachedMask>,
-    /// Insertion order of `masks`, oldest first, for the bounded eviction.
-    mask_order: VecDeque<GrammarKey>,
+    /// The clock behind [`CachedMask::used`].
+    clock: u64,
+    /// One grammar state per trie depth for the vocabulary walk, allocated on first use.
+    json_walk: Vec<JsonState>,
+    schema_walk: Vec<SchemaState>,
 }
 
-/// How many distinct grammar states' masks a [`JsonConstraint`] keeps (~8 MiB bool + ~1 MiB packed
-/// bitsets for a 248k vocabulary at this bound).
-const MASK_CACHE_STATES: usize = 32;
+/// How many distinct grammar states' masks a [`JsonConstraint`] keeps: enough for every state one
+/// reply of the SceneWorks schemas passes through. One entry holds a packed bit per token (31,000
+/// bytes for a 248,000-token vocabulary) plus its ~420-byte key: about 8 MB at this bound.
+const MASK_CACHE_STATES: usize = 256;
+
+/// The plain-JSON grammar's step, for the vocabulary walk.
+struct PlainJson;
+
+impl CharStep for PlainJson {
+    type State = JsonState;
+    fn step(&self, from: &JsonState, c: char, into: &mut JsonState) -> bool {
+        *into = *from;
+        into.feed(c).is_ok()
+    }
+}
+
+impl CharStep for JsonSchema {
+    type State = SchemaState;
+    fn step(&self, from: &SchemaState, c: char, into: &mut SchemaState) -> bool {
+        self.step_into(from, c, into)
+    }
+}
 
 /// The part of a [`Grammar`] its mask depends on (the schema program is fixed per constraint).
+///
+/// A [`SchemaState`] stores its live states inline (a few hundred bytes) so masking copies no heap
+/// state; at most [`MASK_CACHE_STATES`] keys exist, so the unboxed variant costs little.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum GrammarKey {
     Json(JsonState),
     Schema(SchemaState),
 }
 
-/// The grammar a [`JsonConstraint`] drives, with its live state.
+/// The grammar a [`JsonConstraint`] drives, with its live state. One per constraint, so the
+/// inline [`SchemaState`] stays unboxed (see [`GrammarKey`]).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Grammar {
     Json(JsonState),
@@ -197,7 +259,7 @@ impl Grammar {
         Some(match self {
             Grammar::Json(state) => Grammar::Json(state.advance(piece)?),
             Grammar::Schema(schema, state) => {
-                Grammar::Schema(schema.clone(), schema.advance(*state, piece)?)
+                Grammar::Schema(schema.clone(), schema.advance_from(state, piece)?)
             }
         })
     }
@@ -205,7 +267,7 @@ impl Grammar {
     fn admits(&self, piece: &str) -> bool {
         match self {
             Grammar::Json(state) => state.advance(piece).is_some(),
-            Grammar::Schema(schema, state) => schema.advance(*state, piece).is_some(),
+            Grammar::Schema(schema, state) => schema.advance_from(state, piece).is_some(),
         }
     }
 
@@ -257,9 +319,12 @@ impl<'a> JsonConstraint<'a> {
             grammar,
             stop_ids: stop_ids.into_iter().collect(),
             allow,
+            allow_key: None,
             allow_packed,
             masks: HashMap::new(),
-            mask_order: VecDeque::new(),
+            clock: 0,
+            json_walk: Vec::new(),
+            schema_walk: Vec::new(),
         }
     }
 
@@ -272,55 +337,52 @@ impl<'a> JsonConstraint<'a> {
 
     fn ensure_mask(&mut self) -> &CachedMask {
         let key = self.grammar.key();
-        if !self.masks.contains_key(&key) {
-            let (any_allowed, sole_non_stop) = self.compute_allowed();
-            let mask_id = alloc_mask_id();
-            if self.mask_order.len() >= MASK_CACHE_STATES {
-                if let Some(oldest) = self.mask_order.pop_front() {
-                    if let Some(reuse) = self.masks.remove(&oldest) {
-                        let fresh_allow = std::mem::replace(&mut self.allow, reuse.allow);
-                        let fresh_packed =
-                            std::mem::replace(&mut self.allow_packed, reuse.allow_packed);
-                        self.masks.insert(
-                            key,
-                            CachedMask {
-                                allow: fresh_allow,
-                                allow_packed: fresh_packed,
-                                mask_id,
-                                any_allowed,
-                                sole_non_stop,
-                            },
-                        );
-                        self.mask_order.push_back(key);
-                        return &self.masks[&key];
-                    }
-                }
-            }
-            let fresh_allow =
-                std::mem::replace(&mut self.allow, vec![false; self.table.pieces.len()]);
-            let fresh_packed = std::mem::replace(
-                &mut self.allow_packed,
-                vec![0u32; self.table.pieces.len().div_ceil(32)],
-            );
-            self.masks.insert(
-                key,
-                CachedMask {
-                    allow: fresh_allow,
-                    allow_packed: fresh_packed,
-                    mask_id,
-                    any_allowed,
-                    sole_non_stop,
-                },
-            );
-            self.mask_order.push_back(key);
+        self.clock += 1;
+        let used = self.clock;
+        if let Some(hit) = self.masks.get_mut(&key) {
+            hit.used = used;
+            return &self.masks[&key];
         }
+        let (any_allowed, sole_non_stop) = self.compute_allowed();
+        // Reuse the evicted entry's bitset as the next scratch space.
+        let spare = if self.masks.len() >= MASK_CACHE_STATES {
+            let oldest = *self
+                .masks
+                .iter()
+                .min_by_key(|(_, m)| m.used)
+                .map(|(k, _)| k)
+                .expect("a full cache has entries");
+            self.masks.remove(&oldest).expect("present").allow_packed
+        } else {
+            Vec::new()
+        };
+        let allow_packed = std::mem::replace(&mut self.allow_packed, spare);
+        self.masks.insert(
+            key,
+            CachedMask {
+                allow_packed,
+                mask_id: alloc_mask_id(),
+                any_allowed,
+                sole_non_stop,
+                used,
+            },
+        );
         &self.masks[&key]
     }
 
     /// The allow mask for the current step: `allow[id]` is true iff token `id` is permitted next.
     /// Stop tokens are gated on [`JsonState::can_stop`]; special/added tokens are never JSON content.
     pub fn allowed(&mut self) -> &[bool] {
-        &self.ensure_mask().allow
+        let key = self.grammar.key();
+        self.ensure_mask();
+        if self.allow_key != Some(key) {
+            let packed = &self.masks[&key].allow_packed;
+            for (id, slot) in self.allow.iter_mut().enumerate() {
+                *slot = packed[id >> 5] >> (id & 31) & 1 == 1;
+            }
+            self.allow_key = Some(key);
+        }
+        &self.allow
     }
 
     /// Compact LSB-first `u32` packed allow bitset (`ceil(vocab / 32)` words) for the current
@@ -367,30 +429,45 @@ impl<'a> JsonConstraint<'a> {
         out
     }
 
-    /// Compute the current state's boolean and packed masks into the scratch buffers.
+    /// Compute the current state's packed mask into the scratch bitset: walk the table's trie
+    /// with the grammar (exactly the tokens whose whole text the grammar accepts, specials
+    /// excluded), then gate the stop ids on completion.
     fn compute_allowed(&mut self) -> (bool, Option<u32>) {
         let can_stop = self.grammar.can_stop();
-        let words = self.allow.len().div_ceil(32);
-        self.allow_packed.clear();
-        self.allow_packed.resize(words, 0);
-        let mut allowed_count = 0usize;
-        let mut sole_id = 0u32;
-        for (id, slot) in self.allow.iter_mut().enumerate() {
-            let id_u = id as u32;
-            let ok = if self.stop_ids.contains(&id_u) {
-                can_stop
-            } else if self.table.special.contains(&id_u) {
-                false
-            } else {
-                self.grammar.admits(&self.table.pieces[id])
-            };
-            *slot = ok;
-            if ok {
-                self.allow_packed[id >> 5] |= 1u32 << (id & 31);
-                allowed_count += 1;
-                sole_id = id_u;
+        let trie = self.table.trie();
+        let vocab = self.table.pieces.len();
+        let packed = &mut self.allow_packed;
+        packed.clear();
+        packed.resize(vocab.div_ceil(32), 0);
+        match &self.grammar {
+            Grammar::Json(state) => {
+                self.json_walk.resize(trie.depth(), *state);
+                self.json_walk[0] = *state;
+                trie.walk(&PlainJson, &mut self.json_walk, packed);
+            }
+            Grammar::Schema(schema, state) => {
+                self.schema_walk.resize(trie.depth(), *state);
+                self.schema_walk[0] = *state;
+                trie.walk(schema, &mut self.schema_walk, packed);
             }
         }
+        for &id in &self.stop_ids {
+            let id = id as usize;
+            if id < vocab {
+                let bit = 1u32 << (id & 31);
+                if can_stop {
+                    packed[id >> 5] |= bit;
+                } else {
+                    packed[id >> 5] &= !bit;
+                }
+            }
+        }
+        let allowed_count: u32 = packed.iter().map(|w| w.count_ones()).sum();
+        let sole_id = packed
+            .iter()
+            .position(|&w| w != 0)
+            .map_or(0, |i| (i * 32) as u32 + packed[i].trailing_zeros());
+        let allowed_count = allowed_count as usize;
         let any_allowed = allowed_count > 0;
         let sole_non_stop = if allowed_count == 1
             && !self.stop_ids.contains(&sole_id)
@@ -496,7 +573,7 @@ enum Esc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum NumPart {
+pub(crate) enum NumPart {
     Sign,
     IntZero,
     IntDigits,
@@ -508,7 +585,7 @@ enum NumPart {
 }
 
 impl NumPart {
-    fn complete(self) -> bool {
+    pub(crate) fn complete(self) -> bool {
         matches!(
             self,
             NumPart::IntZero | NumPart::IntDigits | NumPart::FracDigits | NumPart::ExpDigits
@@ -516,7 +593,7 @@ impl NumPart {
     }
 }
 
-fn is_ws(c: char) -> bool {
+pub(crate) fn is_ws(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
@@ -830,7 +907,7 @@ impl JsonState {
     }
 }
 
-fn num_extend(part: NumPart, c: char) -> Option<NumPart> {
+pub(crate) fn num_extend(part: NumPart, c: char) -> Option<NumPart> {
     match part {
         NumPart::Sign => match c {
             '0' => Some(NumPart::IntZero),
@@ -1007,10 +1084,10 @@ mod tests {
     }
 
     fn table(pieces: &[&str]) -> ConstraintDecodeTable {
-        ConstraintDecodeTable {
-            pieces: pieces.iter().map(|s| s.to_string()).collect(),
-            special: HashSet::new(),
-        }
+        ConstraintDecodeTable::new(
+            pieces.iter().map(|s| s.to_string()).collect(),
+            HashSet::new(),
+        )
     }
 
     #[test]
@@ -1097,7 +1174,8 @@ mod tests {
         }))
         .unwrap();
         // ids: 0="{\"r\":" 1="{" 2=" " 3="\"1" 4=":1\"" 5="6:9\"" 6="0" 7="}" 8="\n" 9=eos
-        // 10="{\"s\":" 11="\"16:9\"}"
+        // 10="{\"s\":" 11="\"16:9\"}" 12=35 spaces
+        let long_gap = " ".repeat(MAX_WS + 1);
         let t = table(&[
             "{\"r\":",
             "{",
@@ -1111,31 +1189,180 @@ mod tests {
             "",
             "{\"s\":",
             "\"16:9\"}",
+            &long_gap,
         ]);
         let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(schema), &t, [9u32]);
         let m = c.allowed().to_vec();
         assert!(m[0] && m[1], "the object opens, in one token or two");
-        assert!(!m[2] && !m[8], "no leading whitespace");
+        assert!(m[2] && m[8], "leading whitespace is insignificant");
+        assert!(!m[12], "a gap longer than the bound is masked");
         assert!(!m[10], "an undeclared key is masked");
         assert!(!m[9], "no stop before the document");
         c.accept(0);
         let m = c.allowed().to_vec();
         assert!(m[3] && m[11], "an enum value may start or complete here");
-        assert!(!m[2], "no whitespace after the colon");
+        assert!(m[2] && m[8], "whitespace after the colon");
         c.accept(3); // "\"1"
         let m = c.allowed().to_vec();
         assert!(m[4] && m[5], "both enum values remain");
         assert!(!m[6], "\"10\" is not in the enum");
+        assert!(!m[2], "no whitespace inside an enum value");
         c.accept(5); // "6:9\""
         let m = c.allowed().to_vec();
-        assert!(m[7] && !m[9], "the object must close before stopping");
+        assert!(
+            m[7] && m[2] && !m[9],
+            "the object must close before stopping"
+        );
         c.accept(7);
         assert!(c.can_stop());
         let m = c.allowed().to_vec();
+        assert!(m[9] && m[2] && m[8], "stop, or bounded trailing whitespace");
+        assert!(!m[7] && !m[12]);
+    }
+
+    /// The SW-F394 runaway under the describer schema, through the token mask: after a value, `,`
+    /// then `"` admits only the remaining key names.
+    #[test]
+    fn schema_mask_after_comma_quote_admits_only_remaining_keys() {
+        let schema = crate::JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "description": {"type": "string"},
+                "style": {"type": "string"},
+                "camera": {"type": "string"}
+            },
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let pieces = [
+            "\"",
+            ",",
+            "\", \"",
+            "style",
+            "st",
+            "camera",
+            "description",
+            "x",
+            " ",
+            "\n  ",
+            "",
+            "\":",
+            "}",
+        ];
+        let t = table(&pieces);
+        let stop = 10u32;
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(schema), &t, [stop]);
+        assert!(c.accept_text("{\n  \"description\": \"A man, ... the neck.\""));
+        let m = c.allowed().to_vec();
+        let allowed: Vec<usize> = (0..pieces.len()).filter(|&id| m[id]).collect();
+        assert_eq!(allowed, vec![1, 8, 9, 12], "`,`, whitespace or `}}`");
+        c.accept(1);
+        c.accept(9);
+        c.accept(0);
+        let m = c.allowed().to_vec();
+        let allowed: Vec<usize> = (0..pieces.len()).filter(|&id| m[id]).collect();
+        assert_eq!(allowed, vec![3, 4, 5], "only the remaining key names");
+        c.accept(4);
+        let m = c.allowed().to_vec();
         assert!(
-            m[9] && !m[2] && !m[8],
-            "only stop once complete, no trailing whitespace"
+            !m[3] && !m[0] && !m[11],
+            "\"st\" continues only as \"style\""
         );
+    }
+
+    /// Forcing stays exact with alternatives: a token is forced only when it is the only legal
+    /// one, so an optional property or a live `anyOf` branch stops the jump.
+    #[test]
+    fn schema_forced_tokens_stop_at_optional_properties_and_alternatives() {
+        let compile = |v: serde_json::Value| crate::JsonSchema::compile(&v).unwrap();
+        // ids: 0="{\"a\":\"x\"" 1=",\"b\":\"y\"" 2="}" 3=eos
+        let t = table(&["{\"a\":\"x\"", ",\"b\":\"y\"", "}", ""]);
+        let props = serde_json::json!({"a": {"const": "x"}, "b": {"const": "y"}});
+        let both = compile(serde_json::json!({"type": "object", "properties": props,
+            "required": ["a", "b"], "additionalProperties": false}));
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(both), &t, [3u32]);
+        assert_eq!(c.forced_tokens(8), vec![0, 1, 2]);
+        let optional_b = compile(serde_json::json!({"type": "object", "properties": props,
+            "required": ["a"], "additionalProperties": false}));
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(optional_b), &t, [3u32]);
+        assert_eq!(c.forced_tokens(8), vec![0], "`,` or `}}` may follow");
+
+        // Two branches sharing `{"k":"`: forced through the shared text, not past it.
+        // ids: 0="{\"k\":\"" 1="p\"}" 2="q\"}" 3=eos
+        let t = table(&["{\"k\":\"", "p\"}", "q\"}", ""]);
+        let any_of = compile(serde_json::json!({"anyOf": [
+            {"type": "object", "properties": {"k": {"const": "p"}}, "required": ["k"],
+             "additionalProperties": false},
+            {"type": "object", "properties": {"k": {"const": "q"}}, "required": ["k"],
+             "additionalProperties": false}
+        ]}));
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(any_of), &t, [3u32]);
+        assert_eq!(c.forced_tokens(8), vec![0]);
+        c.accept(0);
+        assert_eq!(
+            c.forced_tokens(8),
+            Vec::<i32>::new(),
+            "two branches stay live"
+        );
+        c.accept(2);
+        assert!(c.can_stop());
+
+        // A whitespace token is a legal alternative at every structural position.
+        let t = table(&["{\"a\":\"x\"", ",\"b\":\"y\"", "}", "", " "]);
+        let both = compile(serde_json::json!({"type": "object", "properties": props,
+            "required": ["a", "b"], "additionalProperties": false}));
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(both), &t, [3u32]);
+        assert_eq!(c.forced_tokens(8), Vec::<i32>::new());
+    }
+
+    /// Schema masks remembered per state equal fresh ones, and a rewind (restart + replay of the
+    /// committed tokens, as both backends do) lands on the same state and mask, inside `anyOf`
+    /// alternatives and optional properties included.
+    #[test]
+    fn schema_masks_survive_restart_and_replay() {
+        let schema = crate::JsonSchema::compile(&serde_json::json!({"anyOf": [
+            {"type": "object", "properties": {"p": {"type": "string"},
+             "w": {"type": "string"}, "f": {"const": ""}},
+             "required": ["p"], "additionalProperties": false},
+            {"type": "object", "properties": {"p": {"type": "string"},
+             "w": {"const": ""}, "f": {"type": "string"}},
+             "required": ["p"], "additionalProperties": false}
+        ]}))
+        .unwrap();
+        let constraint = Constraint::JsonSchema(schema);
+        let pieces = [
+            "{", "\"p\"", ":", " \"", "abc", "\"", ",", "\n  ", "\"w\":", "\"\"", "\"f\"", "x",
+            "}", "", "3:2",
+        ];
+        let t = table(&pieces);
+        let eos = 13u32;
+        let doc: Vec<u32> = vec![
+            0, 7, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 6, 10, 2, 3, 11, 5, 7, 12,
+        ];
+        let mut live = JsonConstraint::for_constraint(&constraint, &t, [eos]);
+        let mut accepted = Vec::new();
+        for (step, &id) in doc.iter().enumerate() {
+            let mut fresh = JsonConstraint::for_constraint(&constraint, &t, [eos]);
+            for &a in &accepted {
+                fresh.accept(a);
+            }
+            assert_eq!(live.allowed(), fresh.allowed(), "step {step}");
+            assert!(
+                live.allowed()[id as usize],
+                "step {step}: {:?}",
+                pieces[id as usize]
+            );
+            if step % 5 == 4 {
+                live.restart();
+                for &a in &accepted {
+                    live.accept(a);
+                }
+                assert_eq!(live.allowed(), fresh.allowed(), "after restart at {step}");
+            }
+            live.accept(id);
+            accepted.push(id);
+        }
+        assert!(live.can_stop());
     }
 
     const MAX_WS: usize = MAX_INSIGNIFICANT_WHITESPACE as usize;
@@ -1303,6 +1530,246 @@ mod tests {
         let m = c.allowed().to_vec();
         let allowed: Vec<usize> = (0..pieces.len()).filter(|&id| m[id]).collect();
         assert_eq!(allowed, vec![stop as usize], "only the stop token remains");
+    }
+
+    /// A BPE-shaped synthetic vocabulary: every printable ASCII character, JSON structure and
+    /// indentation pieces, and pseudo-random words (most with a leading space, some ending in
+    /// punctuation or a quote, some CJK). Ends with a special id and the stop id.
+    fn synthetic_table(words: usize) -> (ConstraintDecodeTable, u32, u32) {
+        let mut seen = HashSet::new();
+        let mut pieces: Vec<String> = Vec::new();
+        let mut add = |p: String, pieces: &mut Vec<String>| {
+            if !p.is_empty() && seen.insert(p.clone()) {
+                pieces.push(p);
+            }
+        };
+        for c in (0x20u8..0x7f).map(char::from) {
+            add(c.to_string(), &mut pieces);
+        }
+        for p in [
+            "\n",
+            "\n\n",
+            "\t",
+            "\r\n",
+            "  ",
+            "    ",
+            "\n  ",
+            "\n    ",
+            "\n      ",
+            "\n        ",
+            "\",",
+            "\":",
+            "\":\"",
+            "\": \"",
+            "{\"",
+            "\"}",
+            "\"},",
+            "\",\n",
+            "\",\n  ",
+            "\",\n    ",
+            "\",\"",
+            "\", \"",
+            "[{",
+            "}]",
+            "},",
+            "},{",
+            "\":[",
+            "\": [",
+            " {",
+            " [",
+            " \"",
+            "\"\n",
+            "\n}",
+            "\n  }",
+            "\n  ]",
+            "{\n",
+            "[\n",
+            "\\n",
+            "\\\"",
+            "\\u",
+            "_",
+            "_arm",
+            "_leg",
+            "_line",
+            "#",
+            "#FF",
+            "obj",
+            "text",
+        ] {
+            add(p.to_string(), &mut pieces);
+        }
+        let mut x: u64 = 42;
+        let mut next = |n: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let letters = b"etaoinshrdlucmfwypvbgkjqxz";
+        while pieces.len() < words {
+            let kind = next(10);
+            let mut p = String::new();
+            if kind < 6 {
+                p.push(' ');
+            }
+            for _ in 0..1 + next(9) {
+                p.push(char::from(letters[(next(26) * next(26) / 26) as usize]));
+            }
+            match next(20) {
+                0 => p.push(','),
+                1 => p.push('.'),
+                2 => p.push('"'),
+                3 => p.push_str("\","),
+                _ => {}
+            }
+            if kind == 9 {
+                p = (0..1 + next(3))
+                    .map(|_| char::from_u32(0x4e00 + next(2000) as u32).unwrap())
+                    .collect();
+            }
+            add(p, &mut pieces);
+        }
+        let special = pieces.len() as u32;
+        pieces.push("<|im_end|>".into());
+        let stop = pieces.len() as u32;
+        pieces.push(String::new());
+        (
+            ConstraintDecodeTable::new(pieces, HashSet::from([special, stop])),
+            special,
+            stop,
+        )
+    }
+
+    /// Greedy longest-match tokenization over `table` (every ASCII character is a token).
+    fn tokenize(table: &ConstraintDecodeTable, text: &str) -> Vec<u32> {
+        let ids: HashMap<&str, u32> = table
+            .pieces
+            .iter()
+            .enumerate()
+            .filter(|(id, p)| !p.is_empty() && !table.special.contains(&(*id as u32)))
+            .map(|(id, p)| (p.as_str(), id as u32))
+            .collect();
+        let bounds: Vec<usize> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .collect();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + 1 < bounds.len() {
+            let (id, len) = (1..=12)
+                .rev()
+                .filter(|len| at + len < bounds.len())
+                .find_map(|len| {
+                    ids.get(&text[bounds[at]..bounds[at + len]])
+                        .map(|&id| (id, len))
+                })
+                .unwrap_or_else(|| panic!("no token at {at} in {text}"));
+            out.push(id);
+            at += len;
+        }
+        out
+    }
+
+    /// The mask a per-token scan computes: what the trie walk must equal.
+    fn full_scan(c: &JsonConstraint<'_>) -> Vec<bool> {
+        let can_stop = c.grammar.can_stop();
+        (0..c.table.pieces.len())
+            .map(|id| {
+                let id_u = id as u32;
+                if c.stop_ids.contains(&id_u) {
+                    can_stop
+                } else if c.table.special.contains(&id_u) {
+                    false
+                } else {
+                    c.grammar.admits(&c.table.pieces[id])
+                }
+            })
+            .collect()
+    }
+
+    /// The fixture replies, compact and indented, with their schemas.
+    fn fixture_replies() -> Vec<(&'static str, crate::JsonSchema, Vec<String>)> {
+        use crate::json_schema::tests::{fixture, fixture_cases, forms};
+        fixture_cases()
+            .into_iter()
+            .map(|(name, good, _)| {
+                let texts = good
+                    .iter()
+                    .flat_map(|doc| forms(doc).into_iter().take(2))
+                    .collect();
+                (name, fixture(name), texts)
+            })
+            .collect()
+    }
+
+    /// The trie walk admits exactly what a token-by-token scan admits, at every state of every
+    /// fixture reply, under the schema and under plain JSON.
+    #[test]
+    fn trie_masks_equal_full_scans_on_every_fixture_reply_state() {
+        let (t, _, stop) = synthetic_table(3_000);
+        for (name, schema, texts) in fixture_replies() {
+            for text in &texts {
+                let doc = tokenize(&t, text);
+                for constraint in [Constraint::Json, Constraint::JsonSchema(schema.clone())] {
+                    let mut c = JsonConstraint::for_constraint(&constraint, &t, [stop]);
+                    for (step, &id) in doc.iter().enumerate() {
+                        let expected = full_scan(&c);
+                        let got = c.allowed().to_vec();
+                        assert!(
+                            got == expected,
+                            "{name} {:?} step {step}: {text}",
+                            constraint.kind()
+                        );
+                        assert!(expected[id as usize], "{name} step {step}");
+                        c.accept(id);
+                    }
+                    assert!(c.can_stop(), "{name}: {text}");
+                    let expected = full_scan(&c);
+                    assert_eq!(c.allowed(), expected.as_slice());
+                }
+            }
+        }
+    }
+
+    /// Guards the masking cost of schema mode on the fixture replies: each distinct grammar state
+    /// is computed once (the cache holds a reply's working set), and the trie walk prunes most of
+    /// the vocabulary outside strings.
+    #[test]
+    fn fixture_replies_compute_each_state_once_and_the_walk_prunes() {
+        let (t, _, stop) = synthetic_table(3_000);
+        let nodes = t.trie().ch_len();
+        eprintln!("trie: {} nodes, {} bytes", nodes, t.trie().bytes());
+        for (name, schema, texts) in fixture_replies() {
+            for text in &texts {
+                let doc = tokenize(&t, text);
+                let constraint = Constraint::JsonSchema(schema.clone());
+                let mut c = JsonConstraint::for_constraint(&constraint, &t, [stop]);
+                let mut ids = HashSet::new();
+                let mut keys = HashSet::new();
+                let mut stepped = 0usize;
+                for &id in &doc {
+                    let (_, mask_id, _) = c.allowed_packed_with_id();
+                    if ids.insert(mask_id) {
+                        let Grammar::Schema(_, state) = &c.grammar else {
+                            unreachable!()
+                        };
+                        let mut walk = vec![*state; t.trie().depth()];
+                        let mut allow = vec![0u32; t.pieces.len().div_ceil(32)];
+                        stepped += t.trie().walk(&schema, &mut walk, &mut allow);
+                    }
+                    keys.insert(c.grammar.key());
+                    c.accept(id);
+                }
+                assert_eq!(ids.len(), keys.len(), "{name}: a state was computed twice");
+                let per_miss = stepped as f64 / (ids.len() * nodes) as f64;
+                assert!(
+                    per_miss < 0.25,
+                    "{name}: the walk visits {per_miss:.3} of the trie"
+                );
+                assert!(keys.len() <= MASK_CACHE_STATES, "{name}: {}", keys.len());
+            }
+        }
     }
 
     #[test]

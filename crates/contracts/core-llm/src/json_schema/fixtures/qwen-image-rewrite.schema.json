@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Qwen-Image 2.1 prompt rewrite (PE-T2I / PE-I2I)",
+  "anyOf": [
+    {
+      "type": "object",
+      "properties": {
+        "rewritten_prompt": {
+          "type": "string"
+        },
+        "wh_ratio": {
+          "type": "string"
+        },
+        "ratio_follow": {
+          "type": "string",
+          "const": ""
+        }
+      },
+      "required": [
+        "rewritten_prompt"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "rewritten_prompt": {
+          "type": "string"
+        },
+        "wh_ratio": {
+          "type": "string",
+          "const": ""
+        },
+        "ratio_follow": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rewritten_prompt"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

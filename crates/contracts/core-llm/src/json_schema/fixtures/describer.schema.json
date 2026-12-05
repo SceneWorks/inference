@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SceneWorks batch describer reply ([OUTPUT] of image_batch_describe_v1.txt)",
+  "type": "object",
+  "properties": {
+    "description": {
+      "type": "string"
+    },
+    "style": {
+      "type": "string"
+    },
+    "camera": {
+      "type": "string"
+    },
+    "composition": {
+      "type": "string"
+    },
+    "lighting": {
+      "type": "string"
+    },
+    "environment": {
+      "type": "string"
+    },
+    "pose": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "body_line": {
+            "type": "string"
+          },
+          "stance": {
+            "type": "string"
+          },
+          "facing": {
+            "type": "string"
+          },
+          "torso": {
+            "type": "string"
+          },
+          "head": {
+            "type": "string"
+          },
+          "left_arm": {
+            "type": "string"
+          },
+          "right_arm": {
+            "type": "string"
+          },
+          "left_leg": {
+            "type": "string"
+          },
+          "right_leg": {
+            "type": "string"
+          },
+          "depth": {
+            "type": "string"
+          },
+          "placement": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}
