@@ -1377,15 +1377,26 @@ impl<P: Proposer> Proposer for Corrected<'_, P> {
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
         let reads = crate::primitives::host_sync_count();
-        let Some(Drafts::Device(ids)) = self.proposer.propose(ctx, sampler)?.drafts else {
+        let Some(Drafts::Device(drafted)) = self.proposer.propose(ctx, sampler)?.drafts else {
             panic!("greedy drafts stay on the device");
         };
-        if self.kind() == core_llm::ProposerKind::BlockDraft {
-            let reads = crate::primitives::host_sync_count() - reads;
-            assert_eq!(reads, 0, "a block draft does not wait for the device");
-        }
-        let ids: Vec<u32> = ids.flatten_all()?.to_vec1()?;
+        let reads = crate::primitives::host_sync_count() - reads;
         let at = ctx.history.len();
+        if self.kind() == core_llm::ProposerKind::BlockDraft {
+            // On CUDA the draft records its step as a graph the second time it runs a block of some
+            // length in a request, and compares the graph's result with the eager one then and the
+            // next time. Each comparison reads one number. After that no proposal waits.
+            let of_this_length = |(_, ids): &&(usize, Vec<i32>)| ids.len() == drafted.elem_count();
+            let before = self.proposed.iter().filter(of_this_length).count();
+            let compares = drafted.device().is_cuda() && (1..=2).contains(&before);
+            assert!(
+                reads <= u64::from(compares),
+                "a block draft waits for the device: {reads} reads at {at}, after {before} \
+                 proposals of {} tokens",
+                drafted.elem_count()
+            );
+        }
+        let ids: Vec<u32> = drafted.flatten_all()?.to_vec1()?;
         let kept = match at {
             _ if at >= self.right_from => ids.len(),
             _ => self.proposed.len() % (ids.len() + 1),

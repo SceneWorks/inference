@@ -404,7 +404,9 @@ impl<'d> BlockDraftProposer<'d> {
     }
 
     /// Run one draft proposal completely on the device (`[1, depth]` `U32`), clearing host-side
-    /// `candidates` and `table` so plain greedy proposals issue zero host syncs (SW-7353 AC1).
+    /// `candidates` and `table` so plain greedy proposals issue zero host syncs (SW-7353 AC1). Only
+    /// the second and the third run of a DFlash2 block length in a request read one number each on
+    /// CUDA: a graph of the step is recorded then, and compared with the eager step.
     fn run_draft_device(&mut self, ctx: &ProposeContext<'_>) -> Result<Tensor> {
         let position = ctx.position - self.rope_delta;
         let (draft, target) = (self.draft, self.target);

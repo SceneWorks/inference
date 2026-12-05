@@ -260,6 +260,12 @@ fn a_pause_loses_none_of_the_rows_its_draft_needs() {
             "{what}: no pause in {at:?}"
         );
         assert_draft_saw_only(&truth, &model, &draft, &proposer.proposed, &what);
+        if device.is_cuda() {
+            // Recorded and replayed graphs, and why the draft stopped using them.
+            let graphs = draft.draft_graph_stats(proposer.proposer.context().unwrap());
+            println!("{what}: the draft's own graphs: {graphs:?}");
+            assert!(graphs.1 > 0 && graphs.2.is_none(), "{what}: {graphs:?}");
+        }
         if device.is_cuda() && stepping {
             // One graph per number of tokens, which returns the draft's rows too.
             let graphs = run.record.cuda_graphs;
