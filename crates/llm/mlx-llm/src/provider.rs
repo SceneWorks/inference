@@ -682,13 +682,13 @@ fn qwen4_request_bytes(
 
 /// What describing a picture needs on the Qwen4 model `config` describes, once it is loaded: the
 /// price of a request with a photograph of a megapixel and a few thousand prompt tokens
-/// ([`LlamaProvider::speculative_request_bytes`]).
-fn describe_bytes(config: &serde_json::Value) -> CoreResult<u64> {
+/// ([`LlamaProvider::speculative_request_bytes`]). Without an encoder in the snapshot
+/// (`has_encoder`), that of the tokens alone.
+fn describe_bytes(config: &serde_json::Value, has_encoder: bool) -> CoreResult<u64> {
     let cfg = Qwen35Config::from_json(config).map_err(to_core)?;
-    let vision = match config.get("vision_config") {
-        Some(_) => Some(Qwen35VisionConfig::from_json(config).map_err(to_core)?),
-        None => None,
-    };
+    let vision = has_encoder
+        .then(|| Qwen35VisionConfig::from_json(config).map_err(to_core))
+        .transpose()?;
     let encoding = vision.map_or(Some(0), |vision| {
         let side = core_llm::DESCRIBED_PICTURE_SIDE;
         let patches = (side / vision.patch_size.max(1) as usize).pow(2);
@@ -2053,7 +2053,10 @@ impl LlamaProvider {
         let mut native_head = true;
         let working_room = match read_config_value(spec.source_path()) {
             Ok(config) if matches!(Qwen4Moe::from_config(&config), Ok(Some(_))) => {
-                describe_bytes(&config)?
+                let facts = crate::load_memory::SnapshotFacts::read(spec.source_path())?;
+                let has_encoder = config.get("vision_config").is_some_and(|v| v.is_object())
+                    && facts.stores("model.visual.patch_embed.proj.weight");
+                describe_bytes(&config, has_encoder)?
             }
             _ => 0,
         };
@@ -5545,11 +5548,16 @@ impl LlamaProvider {
                     &self.descriptor.capabilities,
                     !flags.block_draft_withheld && self.auto_prefers_block_draft(),
                 );
+                let left_out = core_llm::native_mtp_left_out(
+                    speculative_mode,
+                    &self.descriptor.capabilities,
+                    &self.load_report.fallbacks,
+                );
                 let fb: Vec<String> = flags
                     .block_draft_withheld
                     .then(|| core_llm::AUTO_BLOCK_DRAFT_NOT_ADMITTED.to_string())
                     .into_iter()
-                    .chain(resolution.fallback)
+                    .chain(left_out.or(resolution.fallback))
                     .collect();
                 (resolution.plan, fb, None)
             };

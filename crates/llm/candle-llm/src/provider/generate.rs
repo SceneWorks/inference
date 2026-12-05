@@ -722,11 +722,16 @@ impl LlamaProvider {
                 admitted_prompt,
                 req.max_new_tokens,
             );
+            let left_out = core_llm::native_mtp_left_out(
+                speculative,
+                &self.descriptor.capabilities,
+                &self.load_record.fallbacks,
+            );
             let fb: Vec<String> = flags
                 .block_draft_withheld
                 .then(|| core_llm::AUTO_BLOCK_DRAFT_NOT_ADMITTED.to_string())
                 .into_iter()
-                .chain(resolution.fallback)
+                .chain(left_out.or(resolution.fallback))
                 .collect();
             (resolution.plan, fb, None)
         };

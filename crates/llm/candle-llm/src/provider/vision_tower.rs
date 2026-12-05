@@ -180,10 +180,10 @@ impl VisionTower {
 /// What the Qwen4 snapshot in `dir` needs free once it is loaded to describe a picture
 /// ([`VisionTower::describe_bytes`]); `0` without an encoder.
 pub(super) fn describe_bytes(dir: &Path, device: &Device, config: &Value) -> CoreResult<u64> {
-    if config.get("vision_config").is_none() {
+    // The load also takes a config that describes no encoder for a text model's.
+    let Ok(vision) = Qwen35VisionConfig::from_json(config) else {
         return Ok(0);
-    }
-    let vision = Qwen35VisionConfig::from_json(config).map_err(to_core)?;
+    };
     VisionTower::on_demand(dir, device, &vision)?.map_or(Ok(0), |tower| {
         tower
             .describe_bytes()

@@ -756,7 +756,7 @@ fn a_request_is_priced_linearly_in_its_context() {
 /// it stands for is priced at.
 #[test]
 fn a_load_leaves_room_to_describe_a_picture() {
-    let room = describe_bytes(&published_config()).unwrap() as f64 / GIB;
+    let room = describe_bytes(&published_config(), true).unwrap() as f64 / GIB;
     println!("{room:.2} GiB");
     assert!((3.0..8.0).contains(&room), "{room}");
 }
@@ -1252,7 +1252,7 @@ fn a_head_that_does_not_fit_is_left_out() {
         all
     };
     // The head is loaded where the model with it leaves room to describe a picture.
-    let room = describe_bytes(&read_config_value(whole.path()).unwrap()).unwrap();
+    let room = describe_bytes(&read_config_value(whole.path()).unwrap(), true).unwrap();
     assert!(room > 0);
     let provider = load_in(with + room).unwrap();
     assert!(has_head(&provider));
@@ -1278,6 +1278,26 @@ fn a_head_that_does_not_fit_is_left_out() {
         );
     }
     assert!(load_in(without - 1).is_err());
+
+    // A text model is one without the encoder's tensors, also where its config says `null`, and
+    // leaves no room to encode a picture.
+    let text = snapshot_with(|tensors| {
+        tensors.retain(|name, _| !name.starts_with("model.visual."));
+    });
+    let spec = LoadSpec::dense(text.path().display().to_string());
+    let with = crate::load_memory::required_bytes(&spec).unwrap();
+    let mut config = read_config_value(text.path()).unwrap();
+    let text_room = describe_bytes(&config, false).unwrap();
+    assert!(text_room < room);
+    for vision in [config["vision_config"].clone(), serde_json::Value::Null] {
+        config["vision_config"] = vision;
+        std::fs::write(text.path().join("config.json"), config.to_string()).unwrap();
+        for (bytes, head) in [(with + text_room, true), (with + text_room - 1, false)] {
+            let provider = super::with_load_budget(bytes, || LlamaProvider::load(&spec)).unwrap();
+            assert!(provider.vision.is_none());
+            assert_eq!(has_head(&provider), head, "{bytes}");
+        }
+    }
 }
 
 /// A request drafts with the most its memory has room for, and names what it went without: the head
@@ -1398,6 +1418,18 @@ fn a_request_without_room_for_the_head_runs_without_it() {
             assert_eq!(report.proposer, ProposerKind::None);
             assert_eq!(report.fallbacks, [core_llm::MTP_NOT_ADMITTED]);
         }
+
+        // A request for a head the load had no room for gets the load's reason.
+        let spec = LoadSpec::dense(dir.path().display().to_string());
+        let needed = crate::load_memory::required_bytes(&spec).unwrap();
+        let short = super::with_load_budget(needed, || LlamaProvider::load(&spec)).unwrap();
+        let report = run(&short, &asking(&req, mtp)).0.decode.unwrap();
+        assert_eq!(report.proposer, ProposerKind::None);
+        assert!(
+            report.fallbacks.len() == 1 && report.fallbacks[0].contains("no room for the head"),
+            "{:?}",
+            report.fallbacks
+        );
 
         // A model that has no head says so too, and `auto` drafts from the prompt.
         let absent = headless();

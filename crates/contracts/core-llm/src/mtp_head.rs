@@ -104,10 +104,31 @@ pub fn native_mtp_plan(
 
 const NATIVE_MTP_DROPPED: &str = "the model loaded without its MTP head";
 
+const NATIVE_MTP_NO_ROOM: &str = "mtp: no room for the head";
+
 /// The load fallback for a native head that could run but does not fit beside its target, which
 /// does (`refusal` is the load's with the head).
 pub fn native_mtp_not_admitted(refusal: &Error) -> String {
-    format!("mtp: no room for the head ({refusal}); {NATIVE_MTP_DROPPED}")
+    format!("{NATIVE_MTP_NO_ROOM} ({refusal}); {NATIVE_MTP_DROPPED}")
+}
+
+/// The fallback of a request that names `mtp` on a model whose load left the head out for lack of
+/// room, as its `load_fallbacks` say ([`native_mtp_not_admitted`]); `None` for any other request.
+pub fn native_mtp_left_out(
+    mode: crate::Speculative,
+    capabilities: &crate::TextLlmCapabilities,
+    load_fallbacks: &[String],
+) -> Option<String> {
+    let mtp = crate::SpeculativeProposer::Mtp;
+    let names_mtp =
+        matches!(mode, crate::Speculative::Proposer { proposer, .. } if proposer == mtp);
+    if !names_mtp || capabilities.proposer(mtp).is_some() {
+        return None;
+    }
+    let why = load_fallbacks
+        .iter()
+        .find(|why| why.starts_with(NATIVE_MTP_NO_ROOM))?;
+    crate::no_proposer_fallback(mode, why)
 }
 
 /// A companion head's safetensors payload under `dir` — the model-agnostic half of a backend's
@@ -426,6 +447,33 @@ mod tests {
             dir.path().join("mtp.safetensors")
         );
         assert!(read_companion_mtp_config(dir.path()).is_ok());
+    }
+
+    /// Only a request that names `mtp`, on a model without one, gets the load's reason.
+    #[test]
+    fn a_request_for_a_head_left_out_for_room_says_so() {
+        use crate::{Speculative, SpeculativeProposer, TextLlmCapabilities};
+        let refusal = crate::admit_load_memory(2, 1).unwrap_err();
+        let load = [
+            "prefix_cache: off".to_string(),
+            native_mtp_not_admitted(&refusal),
+        ];
+        let mtp = Speculative::proposer(SpeculativeProposer::Mtp, 3);
+        let none = TextLlmCapabilities::default();
+        let said = native_mtp_left_out(mtp, &none, &load).unwrap();
+        assert!(
+            said.starts_with("speculative: `mtp` is not available for this model (mtp: no room")
+                && said.contains(&refusal.to_string()),
+            "{said}"
+        );
+        assert_eq!(native_mtp_left_out(mtp, &none, &load[..1]), None);
+        let lookup = Speculative::proposer(SpeculativeProposer::PromptLookup, 3);
+        for mode in [Speculative::Off, Speculative::Auto, lookup] {
+            assert_eq!(native_mtp_left_out(mode, &none, &load), None);
+        }
+        let mut companion = none;
+        companion.advertise_mtp(3, 3);
+        assert_eq!(native_mtp_left_out(mtp, &companion, &load), None);
     }
 
     fn target() -> CompanionMtpGeometry {
