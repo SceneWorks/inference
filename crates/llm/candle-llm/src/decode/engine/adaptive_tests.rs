@@ -81,6 +81,8 @@ struct ScriptedTarget {
     verify_extra_per_draft: Duration,
     expensive_after_step: Option<usize>,
     expensive_verify: Duration,
+    /// Says what a graph runner would of a step, and adds to its time.
+    graph_step: fn(usize) -> Duration,
     cancel_on_forward: Option<(u64, CancelFlag)>,
     forwards: Cell<u64>,
     supports_tree: bool,
@@ -99,6 +101,7 @@ impl ScriptedTarget {
             verify_extra_per_draft: Duration::from_micros(600),
             expensive_after_step: None,
             expensive_verify: Duration::from_millis(22),
+            graph_step: |_| Duration::ZERO,
             cancel_on_forward: None,
             forwards: Cell::new(0),
             supports_tree: false,
@@ -191,7 +194,9 @@ impl StepModel for ScriptedTarget {
             );
         }
         if !request.prefill {
+            let step = self.step_shapes.borrow().len();
             self.step_shapes.borrow_mut().push((n, request.want_hidden));
+            self.clock.advance((self.graph_step)(step));
         }
         if !request.prefill && n > 1 {
             if cache.provisioned_overshoot > 0 {
@@ -1196,6 +1201,69 @@ fn a_request_starts_plain_for_as_long_as_it_is_told() {
         assert_eq!(report.speculative_demoted_at, None);
         let adaptive = report.adaptive_speculative.unwrap();
         assert_eq!(adaptive.plain_reason.is_none(), drafting, "{adaptive:?}");
+    }
+}
+
+/// A step on which the graph runner also ran eagerly, long after its shape's first steps, is left out
+/// of what the shape costs. One that fell back to eager is not: that is how the request goes on.
+#[test]
+fn a_step_that_records_a_graph_is_not_timed() {
+    use crate::decode::graph::{note_eager, REASON_SHAPE};
+    /// The third window of sixteen begins here, after the plain probe.
+    const LATE: usize = PLAIN_PROBE_MAX_STEPS as usize + 32;
+    let recording: fn(usize) -> Duration = |step| {
+        if !(LATE..LATE + 3).contains(&step) {
+            return Duration::ZERO;
+        }
+        note_eager(None);
+        Duration::from_millis(30)
+    };
+    let refused: fn(usize) -> Duration = |_| {
+        note_eager(Some(REASON_SHAPE));
+        Duration::ZERO
+    };
+    let prompt: Vec<i32> = (10..26).collect();
+    let seq: Vec<i32> = (0..154).map(|i| 30 + i).collect();
+    for (graph_step, timed_steps) in [(recording, 13), (refused, 16)] {
+        let clock = Rc::new(FakeClock::default());
+        let mut target = ScriptedTarget::new(256, prompt.len(), seq.clone(), clock.clone());
+        target.graph_step = graph_step;
+        let mut proposer = MockPrimaryProposer::new(
+            ProposerKind::Mtp,
+            256,
+            prompt.len(),
+            seq.clone(),
+            clock.clone(),
+            Duration::from_millis(1),
+            std::iter::once(0..seq.len()).collect(),
+        );
+        let run = with_decode_clock(Some(clock), || {
+            generate_speculative_adaptive(
+                &target,
+                &mut proposer,
+                SpeculativePrompt::Tokens(&prompt),
+                &greedy_config(seq.len()),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+                None,
+                None,
+                Speculative::Auto,
+                0,
+                AdaptiveEngineConfig {
+                    adaptive_plan: Some(AutoSpeculativePlan::single(ProposerKind::Mtp, 2, 2)),
+                    provisioned_max_depth: Some(2),
+                    plain_reason: None,
+                    plain_start: 0,
+                },
+            )
+        })
+        .unwrap();
+        let judged = run.record.report(false).speculative_monitor.unwrap();
+        assert_eq!((judged.window, judged.timed_steps), (3, timed_steps));
+        // A step takes 10 ms, 0.6 for each of two drafts and 1 to draft them.
+        assert_eq!(judged.timed_ns, u64::from(timed_steps) * 12_200_000);
     }
 }
 

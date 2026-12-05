@@ -60,6 +60,7 @@ use core_llm::{
 };
 
 use crate::decode::cancel::{cancel_scope, CancelFlag};
+use crate::decode::graph::graph_tally;
 use crate::decode::record::{DecodePath, DecodeRecord, RequestSpan};
 use crate::decode::speculative::SpeculativeStats;
 use crate::decode::step::{LogitsScope, StepModel, StepRequest, StepTokens, TreeVerify};
@@ -1228,6 +1229,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             !demoted && !probing && step_plan.proposer == kind && kind != ProposerKind::None;
         let step_started = clock.as_ref().map(|c| c.now());
         let step_syncs = host_sync_count();
+        let step_graphs = graph_tally();
         let mut catchup_ns = 0u64;
         let mut proposal_ns = 0u64;
         let verify_ns;
@@ -1719,6 +1721,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             0
         };
         controller.note_step_tree_rows(verified_tree_rows);
+        if graph_tally().since(&step_graphs).one_time_work() {
+            controller.note_step_untimed();
+        }
         controller.observe_step(AdaptiveStepInput {
             accepted,
             drafts: num_drafts,

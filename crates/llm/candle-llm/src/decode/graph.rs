@@ -50,6 +50,14 @@
 //! named the same way ([`REASON_HOST_UPLOAD_IN_CAPTURE`] / [`REASON_HOST_READ_IN_CAPTURE`]).
 //! Outside the guard candle's eager behaviour is unchanged.
 //!
+//! ## A shape without a graph of its own
+//! A step up to three tokens shorter than a captured one first runs on the wider graph:
+//! its last token is repeated, and what came of the repeats is dropped from the outputs and the cache.
+//! After 32 such steps the shape gets its own graph. The guarantee for a padded step is that it equals
+//! an eager step of the **wide** length, bit for bit, not one of its own length. In bf16 or quantized
+//! arithmetic the two can differ in the last bits, so a token nearly tied with another can come out
+//! differently, as it already can where `auto` varies its depth.
+//!
 //! ## Verification before trust
 //! A graph is only ever used after two bit-exact self-checks, at the capture step and at the
 //! first replay (a *new* position): each launches the graph, rolls the cache back, runs the eager
@@ -340,6 +348,12 @@ impl GraphTally {
         }
     }
 
+    /// Whether a step with these counts ran eagerly on the way to a graph — a warm-up or a self-check —
+    /// so its time is not what a later step of its shape takes.
+    pub(crate) fn one_time_work(&self) -> bool {
+        self.eager > self.fallbacks && !super::step_profile::profiling()
+    }
+
     /// The graph path a request's steps took (E3, sc-24441), for
     /// [`DecodeReport::graph_path`](core_llm::DecodeReport::graph_path): `captured` when a
     /// captured, verified graph served at least one step (the rest — warm-up, self-checks,
@@ -409,7 +423,7 @@ fn note_replayed() {
     });
 }
 
-fn note_eager(reason: Option<&'static str>) {
+pub(crate) fn note_eager(reason: Option<&'static str>) {
     TALLY.with(|t| {
         let mut v = t.get();
         v.eager = v.eager.wrapping_add(1);
