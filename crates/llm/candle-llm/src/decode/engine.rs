@@ -699,6 +699,9 @@ pub struct AdaptiveEngineConfig {
     pub provisioned_max_depth: Option<usize>,
     /// Explicit or fallback plain-decode reason when no proposer runs.
     pub plain_reason: Option<String>,
+    /// Tokens `auto` decodes plain before it tries its proposer
+    /// ([`AdaptiveSpeculativeController::starting_plain`]).
+    pub plain_start: u32,
 }
 
 /// [`generate_speculative_with`] for a request that asked for `speculative_mode` (sc-24446): under
@@ -1076,7 +1079,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     } else {
         tree_rows.min(core_llm::MAX_TREE_ROWS as usize)
     };
-    controller = controller.with_tree_rows(tree_rows as u32);
+    controller = controller
+        .with_tree_rows(tree_rows as u32)
+        .starting_plain(adaptive_cfg.plain_start);
     if tree_rows > 0 {
         stats.tree = Some(TreeVerifyReport {
             max_rows: tree_rows as u32,

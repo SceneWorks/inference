@@ -1215,10 +1215,12 @@ fn speculative_requests_give_the_plain_reply() {
                     _ => ProposerKind::Mtp,
                 };
                 assert_eq!(report.proposer, drafted_by, "{name}, {speculative:?}");
-                if drafted_by == ProposerKind::Mtp {
+                // On a GPU `auto` decodes the first tokens plain, which is all of these replies.
+                let drafts = speculative != Speculative::Auto || !provider.model.device().is_cuda();
+                if drafted_by == ProposerKind::Mtp && drafts {
                     assert!(report.proposed_tokens > 0, "{name}, {speculative:?}");
                 }
-                if drafted_by == ProposerKind::Mtp && head_agrees {
+                if drafted_by == ProposerKind::Mtp && drafts && head_agrees {
                     assert!(
                         report.accepted_tokens * 5 > report.proposed_tokens,
                         "{name}"
@@ -1648,6 +1650,11 @@ fn a_second_turn_continues_from_the_first() {
                     assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
                     if speculative != Speculative::Off {
                         assert_eq!(report.proposer, ProposerKind::Mtp);
+                    }
+                    // On a GPU `auto` decodes the first tokens plain, which is all of this reply.
+                    if speculative != Speculative::Off
+                        && (speculative != Speculative::Auto || !provider.model.device().is_cuda())
+                    {
                         assert!(report.proposed_tokens > 0);
                     }
                     places.insert(report.prefix_hit_tokens % 4);

@@ -16,7 +16,7 @@ use std::time::Duration;
 use candle_core::{Device, Tensor};
 use core_llm::{
     with_decode_clock, AdaptiveEventKind, AutoCandidate, AutoSpeculativePlan, DecodeClock,
-    ProposerKind, Speculative, SpeculativeProposer,
+    ProposerKind, Speculative, SpeculativeProposer, PLAIN_PROBE_MAX_STEPS,
 };
 
 use super::*;
@@ -520,6 +520,7 @@ fn adaptive_resizes_depth_and_switches_between_primary_prompt_lookup_and_plain()
                 adaptive_plan: Some(mtp_and_lookup_plan(2, 5)),
                 provisioned_max_depth: Some(6),
                 plain_reason: None,
+                plain_start: 0,
             },
         )
     })
@@ -753,6 +754,7 @@ fn adaptive_preserves_greedy_and_stochastic_semantics_through_penalties_constrai
                         adaptive_plan: Some(mtp_and_lookup_plan(2, 4)),
                         provisioned_max_depth: Some(6),
                         plain_reason: None,
+                        plain_start: 0,
                     },
                 )
             } else {
@@ -778,6 +780,7 @@ fn adaptive_preserves_greedy_and_stochastic_semantics_through_penalties_constrai
                         adaptive_plan: Some(mtp_and_lookup_plan(2, 4)),
                         provisioned_max_depth: Some(6),
                         plain_reason: None,
+                        plain_start: 0,
                     },
                 )
             }
@@ -905,6 +908,7 @@ fn explicit_off_and_explicit_proposer_are_authoritative_and_auto_stayed_plain_re
                 adaptive_plan: None,
                 provisioned_max_depth: None,
                 plain_reason: Some("speculative: disabled by request".into()),
+                plain_start: 0,
             },
         )
     })
@@ -999,6 +1003,7 @@ fn explicit_off_and_explicit_proposer_are_authoritative_and_auto_stayed_plain_re
                 adaptive_plan: Some(plain_plan),
                 provisioned_max_depth: None,
                 plain_reason: Some("speculative: no eligible proposer advertised".into()),
+                plain_start: 0,
             },
         )
     })
@@ -1093,6 +1098,7 @@ fn adaptive_switch_to_prompt_lookup_runs_linear_when_primary_does_not_build_tree
                     adaptive_plan: Some(plan),
                     provisioned_max_depth: Some(6),
                     plain_reason: None,
+                    plain_start: 0,
                 },
             )
         })
@@ -1129,6 +1135,67 @@ fn adaptive_switch_to_prompt_lookup_runs_linear_when_primary_does_not_build_tree
             primary_kind,
             adaptive.events
         );
+    }
+}
+
+/// A request that starts plain takes steps of one token, and drafts from then on as it would have: the
+/// proposer is handed what it missed.
+#[test]
+fn a_request_starts_plain_for_as_long_as_it_is_told() {
+    let prompt: Vec<i32> = (10..26).collect();
+    let seq: Vec<i32> = (0..120).map(|i| 30 + i).collect();
+    for (plain_start, drafting) in [(0, true), (40, true), (200, false)] {
+        let clock = Rc::new(FakeClock::default());
+        let target = ScriptedTarget::new(256, prompt.len(), seq.clone(), clock.clone());
+        let mut proposer = MockPrimaryProposer::new(
+            ProposerKind::Mtp,
+            256,
+            prompt.len(),
+            seq.clone(),
+            clock.clone(),
+            Duration::from_millis(1),
+            std::iter::once(0..seq.len()).collect(),
+        );
+        let run = with_decode_clock(Some(clock), || {
+            generate_speculative_adaptive(
+                &target,
+                &mut proposer,
+                SpeculativePrompt::Tokens(&prompt),
+                &greedy_config(seq.len()),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+                None,
+                None,
+                Speculative::Auto,
+                0,
+                AdaptiveEngineConfig {
+                    adaptive_plan: Some(mtp_and_lookup_plan(2, 4)),
+                    provisioned_max_depth: Some(6),
+                    plain_reason: None,
+                    plain_start,
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(run.output.tokens, seq);
+        let shapes = target.step_shapes.borrow();
+        let plain = shapes.iter().take_while(|s| s.0 == 1).count();
+        let expected = match plain_start {
+            0 => PLAIN_PROBE_MAX_STEPS as usize,
+            n => seq.len().min(n as usize + 1) - 1,
+        };
+        assert_eq!(plain, expected, "{plain_start}: {:?}", *shapes);
+        assert_eq!(!proposer.propose_depths.is_empty(), drafting);
+        if drafting {
+            let missed = proposer.catch_up_calls.iter().map(|call| call.0.len());
+            assert_eq!(missed.sum::<usize>(), plain);
+        }
+        let report = run.record.report(false);
+        assert_eq!(report.speculative_demoted_at, None);
+        let adaptive = report.adaptive_speculative.unwrap();
+        assert_eq!(adaptive.plain_reason.is_none(), drafting, "{adaptive:?}");
     }
 }
 
@@ -1188,6 +1255,7 @@ fn adaptive_keeps_want_hidden_and_hands_over_a_long_lookup_phase_in_pieces() {
                 adaptive_plan: Some(mtp_and_lookup_plan(2, 4)),
                 provisioned_max_depth: Some(6),
                 plain_reason: None,
+                plain_start: 0,
             },
         )
     })
@@ -1287,6 +1355,7 @@ fn adaptive_charges_mtp_catch_up_to_switch_cost_and_summary() {
                     adaptive_plan: Some(mtp_and_lookup_plan(2, 5)),
                     provisioned_max_depth: Some(6),
                     plain_reason: None,
+                    plain_start: 0,
                 },
             )
         })
@@ -1537,6 +1606,7 @@ fn adaptive_charges_draft_model_catch_up_to_switch_cost_and_summary() {
                     adaptive_plan: Some(plan.clone()),
                     provisioned_max_depth: Some(6),
                     plain_reason: None,
+                    plain_start: 0,
                 },
             )
         })
@@ -2027,6 +2097,7 @@ fn adaptive_tree_sizing_updates_budget_on_candle_engine() {
                 adaptive_plan: Some(plan),
                 provisioned_max_depth: Some(5),
                 plain_reason: None,
+                plain_start: 0,
             },
         )
     })
@@ -2328,6 +2399,7 @@ fn a_paused_proposer_drafts_again_with_the_plain_output() {
                             adaptive_plan: plan,
                             provisioned_max_depth: Some(3),
                             plain_reason: None,
+                            plain_start: 0,
                         },
                     )
                 })
@@ -2471,6 +2543,7 @@ fn a_paused_lookup_drafts_again_once_the_text_repeats() {
                 }),
                 provisioned_max_depth: Some(6),
                 plain_reason: None,
+                plain_start: 0,
             },
         )
     })
