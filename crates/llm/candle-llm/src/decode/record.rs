@@ -655,6 +655,7 @@ mod tests {
             replayed: 0,
             eager: 7,
             captured: 0,
+            fallbacks: 7,
             fallback_reason: Some("deltanet_state_unstable"),
         })
         .with_nvfp4_projections(Nvfp4PathTally {
@@ -840,6 +841,7 @@ mod tests {
                 replayed: 3,
                 eager: 1,
                 captured: 1,
+                fallbacks: 0,
                 fallback_reason: None,
             });
         assert_eq!(record.cuda_graphs.label(), "mixed");

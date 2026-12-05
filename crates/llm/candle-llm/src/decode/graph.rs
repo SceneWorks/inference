@@ -317,19 +317,22 @@ pub struct GraphTally {
     pub eager: u64,
     /// Graphs that passed both self-checks (at most one per step shape).
     pub captured: u64,
-    /// Why the most recent eager step happened when a graph was wanted (`None` if the runner
-    /// was never asked, or every eager step was a warm-up / self-check).
+    /// The eager steps that happened although a graph was wanted.
+    pub fallbacks: u64,
+    /// Why the most recent of them did (`None` if there was none: the runner was never asked, or
+    /// every eager step was a warm-up / self-check).
     pub fallback_reason: Option<&'static str>,
 }
 
 impl GraphTally {
-    /// The counts accumulated since `start` (the reason is the latest one).
+    /// The counts accumulated since `start` (the reason is the latest one since then).
     pub fn since(&self, start: &GraphTally) -> GraphTally {
         GraphTally {
             replayed: self.replayed.wrapping_sub(start.replayed),
             eager: self.eager.wrapping_sub(start.eager),
             captured: self.captured.wrapping_sub(start.captured),
-            fallback_reason: if self.eager != start.eager {
+            fallbacks: self.fallbacks.wrapping_sub(start.fallbacks),
+            fallback_reason: if self.fallbacks != start.fallbacks {
                 self.fallback_reason
             } else {
                 None
@@ -385,6 +388,7 @@ thread_local! {
             replayed: 0,
             eager: 0,
             captured: 0,
+            fallbacks: 0,
             fallback_reason: None,
         })
     };
@@ -410,6 +414,7 @@ fn note_eager(reason: Option<&'static str>) {
         let mut v = t.get();
         v.eager = v.eager.wrapping_add(1);
         if reason.is_some() {
+            v.fallbacks = v.fallbacks.wrapping_add(1);
             v.fallback_reason = reason;
         }
         t.set(v);
@@ -2459,6 +2464,7 @@ mod tests {
         assert_eq!(eager_only.eager, 2);
         assert_eq!(eager_only.replayed, 0);
         assert_eq!(eager_only.label(), "eager");
+        assert_eq!(eager_only.fallbacks, 1);
         assert_eq!(eager_only.fallback_reason, Some(REASON_SHAPE));
         assert_eq!(
             eager_only.describe(),
@@ -2467,12 +2473,16 @@ mod tests {
         note_replayed();
         let mixed = graph_tally().since(&start);
         assert_eq!(mixed.label(), "mixed");
-        let only_replay = graph_tally().since(&GraphTally {
-            eager: graph_tally().eager,
-            ..start
-        });
-        assert_eq!(only_replay.label(), "graph");
-        assert_eq!(only_replay.fallback_reason, None);
+        // The next request on the thread: its warm-up is no fallback, whatever the last one's was.
+        let next = graph_tally();
+        note_replayed();
+        assert_eq!(graph_tally().since(&next).label(), "graph");
+        note_eager(None);
+        let next = graph_tally().since(&next);
+        assert_eq!(
+            next.describe(),
+            "graph: mixed replayed=1 eager=1 captured=0"
+        );
         assert_eq!(GraphTally::default().label(), "none");
         assert_eq!(
             GraphTally::default().describe(),
