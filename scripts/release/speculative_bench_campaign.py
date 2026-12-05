@@ -95,6 +95,10 @@ and is not part of the plan)
                       the harness's)
   warmup              boolean (default true)
   draft, mtp_head     snapshot path (epic only)
+  draft_quantize      ``none`` (default) / ``q8`` / ``q4``, only with ``draft``: the format a block
+                      draft is loaded in. A block draft is never loaded as stored: ``none`` asks for
+                      nothing, and it loads at ``q8``. Every document row that ran one names the
+                      precision it ran at (``draft.precision``)
   prefix_cache_bytes  integer or ``"default"`` (a non-zero budget is epic only)
   without_mtp         boolean (default false; Candle lanes only): measure an MTP-free copy of the
                       Hugging Face cache snapshot ``snapshot`` names — every ``mtp.*`` tensor
@@ -163,6 +167,7 @@ PROPOSERS = ("mtp", "prompt_lookup", "draft_model", "block_draft")
 PATHS_SCHEMA = "sceneworks.decode-speedups.paths/1"
 RUNS = ("epic", "baseline")
 FORMATS = ("bf16", "q8", "q4", "nvfp4")
+DRAFT_FORMATS = ("none", "q8", "q4")
 THINKING = ("default", "off", "on", "xhigh", "medium", "low")
 PROMPT_SETS = (
     "default",
@@ -210,6 +215,7 @@ ROW_KEYS = {
     "repeats",
     "warmup",
     "draft",
+    "draft_quantize",
     "mtp_head",
     "prefix_cache_bytes",
     "model",
@@ -528,6 +534,15 @@ def plan_row(
                 _require_local(path, tag, key, file_ok=key == "mtp_head")
             knobs[variable] = path
             epic_only.append(key)
+    if "draft_quantize" in row:
+        precision = row["draft_quantize"]
+        if precision not in DRAFT_FORMATS:
+            raise MatrixError(
+                f"{tag}: draft_quantize must be one of {list(DRAFT_FORMATS)}, got {precision!r}"
+            )
+        if "draft" not in row:
+            raise MatrixError(f"{tag}: draft_quantize needs a draft")
+        knobs["SPECULATIVE_BENCH_DRAFT_QUANTIZE"] = precision
     if "prefix_cache_bytes" in row:
         budget = row["prefix_cache_bytes"]
         if budget != "default":
@@ -3184,10 +3199,10 @@ _TIERS = re.compile(r"(?:candle-)?(?P<tier>q\d+|bf16|nvfp4)(?:-full)?")
 
 def path_label(row: dict[str, Any]) -> str:
     """The path a document row measured, from what it asked for: ``off``, ``auto``, the proposer
-    (``mtp``, ``prompt_lookup``, ``draft_model``), and for a block draft its format (from the
-    report's ``draft``) and verify layout — ``block_draft:dspine:tree``. A path that asked for a
-    tree says so whatever the proposer; one asked at the recommended depth (the depth ``auto``
-    runs) ends ``@recommended``."""
+    (``mtp``, ``prompt_lookup``, ``draft_model``), and for a block draft its format and precision
+    (from the report's ``draft``) and verify layout — ``block_draft:dspine:q8:tree``. A path that
+    asked for a tree says so whatever the proposer; one asked at the recommended depth (the depth
+    ``auto`` runs) ends ``@recommended``."""
     requested = row.get("requested")
     if isinstance(requested, str):
         return requested
@@ -3196,7 +3211,8 @@ def path_label(row: dict[str, Any]) -> str:
     tree = isinstance(verify, dict) and "tree" in verify
     suffix = "@recommended" if (requested or {}).get("depth") == "recommended" else ""
     if proposer == "block_draft":
-        fmt = (row.get("draft") or {}).get("format") or "unloaded"
+        draft = row.get("draft")
+        fmt = f"{draft['format']}:{draft['precision']}" if draft else "unloaded"
         return f"block_draft:{fmt}:{'tree' if tree else 'linear'}{suffix}"
     return f"{proposer}:tree{suffix}" if tree else f"{proposer}{suffix}"
 

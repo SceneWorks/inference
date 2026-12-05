@@ -24,13 +24,9 @@ fn attach(provider: &mut LlamaProvider, draft: &Path) {
     let cfg = BlockDraftConfig::read(draft).unwrap();
     let mut weights = Weights::from_dir(draft).unwrap();
     let model = DFlash2Draft::from_weights(&mut weights, cfg, None).unwrap();
-    let capabilities = &mut provider.descriptor.capabilities;
-    let depths = core_llm::block_draft_capabilities(
-        core_llm::verify_depth_bound(capabilities),
-        model.config().max_depth(),
-        recommended_depths(),
-    );
-    capabilities.speculative.push(depths);
+    let depths =
+        provider.block_draft_capabilities(model.config().format, model.config().max_depth());
+    provider.descriptor.capabilities.speculative.push(depths);
     provider.block_draft = Some(ResidentBlockDraft {
         model: crate::models::BlockDraft::DFlash2(model),
         shadow_head: None,
@@ -136,6 +132,47 @@ fn a_qwen4_block_draft_loads_and_a_mismatched_one_is_refused() {
     }
 }
 
+/// `auto` looks the draft up by the model's own tier, prepared or quantized at load, though a tier's
+/// embedding and LM head always have 8 bits.
+#[test]
+fn a_qwen4_tier_is_the_one_auto_looks_the_draft_up_by() {
+    use core_llm::ResidentQuantization as R;
+    let (source, draft) = (snapshot_to_quantize(false), wide_draft());
+    let out = tempfile::tempdir().unwrap();
+    let key = |dir: &Path, quantize| {
+        let mut spec = LoadSpec::dense(dir.display().to_string());
+        spec.quantize = quantize;
+        let mut provider = LlamaProvider::load(&spec).unwrap();
+        attach(&mut provider, draft.path());
+        provider.auto_block_draft_key()
+    };
+    let expected = |resident| Some((core_llm::BlockDraftFormat::DFlash2, resident));
+    assert_eq!(key(source.path(), None), expected(R::Dense));
+    // The blocks in the configs of SceneWorks/qwen4-35b-a3b-heretic-mlx.
+    let q4 = json!({
+        "group_size": 64, "bits": 4,
+        "language_model.lm_head": {"group_size": 64, "bits": 8},
+        "language_model.model.embed_tokens": {"group_size": 64, "bits": 8},
+    });
+    let q8 = json!({"group_size": 64, "bits": 8});
+    for (quantize, resident, block) in [
+        (Quantize::Q4, R::Bits(4), q4),
+        (Quantize::Q8, R::Bits(8), q8),
+    ] {
+        let out = out.path().join(format!("{quantize:?}"));
+        prepare(source.path(), &out, quantize);
+        let config = std::fs::read(out.join("config.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        assert_eq!(config["quantization"], block);
+        assert_eq!(
+            tier_shapes(&published_config(), quantize).1["quantization"],
+            block
+        );
+        assert_eq!(key(&out, None), expected(resident));
+        assert_eq!(key(source.path(), Some(quantize)), expected(resident));
+    }
+}
+
 /// A request that drafts with the block draft pays for the draft's own memory, and for the prompt's
 /// rows a second time, because a long prompt's pieces are joined.
 #[test]
@@ -159,6 +196,14 @@ fn a_block_draft_route_pays_for_the_prompts_joined_rows() {
                 - price(SpeculativeRoute::PromptLookup { width: 7 }),
             own + joined
         );
+    }
+}
+
+/// What `auto` drafts with first: the block draft where it was measured faster, else the head.
+fn auto_runs(provider: &LlamaProvider) -> ProposerKind {
+    match provider.auto_prefers_block_draft() {
+        true => ProposerKind::BlockDraft,
+        false => ProposerKind::Mtp,
     }
 }
 
@@ -217,9 +262,9 @@ pub(crate) fn draft_that_agrees() -> tempfile::TempDir {
 }
 
 /// Greedy replies are the plain ones token for token when the block draft proposes, for every kind of
-/// request, below the attention budget and above it. `auto` keeps the model's own head, and a tree of
-/// drafts runs as the linear draft it holds. After a refused draft the request still completes, names
-/// why, and decodes plainly.
+/// request, below the attention budget and above it, and when `auto` chooses. A tree of drafts runs as
+/// the linear draft it holds. After a refused draft the request still completes, names why, and decodes
+/// plainly, and `auto` runs the model's own head.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn block_draft_requests_give_the_plain_reply() {
@@ -257,7 +302,8 @@ fn block_draft_requests_give_the_plain_reply() {
                 }
                 let (out, ids) = fresh(&asking(request, Speculative::Auto));
                 assert_eq!(ids, expected, "{budget}, {agrees}, {name}, auto");
-                assert_eq!(out.decode.unwrap().proposer, ProposerKind::Mtp, "{name}");
+                let report = out.decode.unwrap();
+                assert_eq!(report.proposer, auto_runs(&provider), "{name}");
             }
             println!("{budget}, {agrees}: {} of {} accepted", counts.0, counts.1);
             assert!(!agrees || counts.0 * 5 > counts.1);
@@ -294,6 +340,9 @@ fn block_draft_requests_give_the_plain_reply() {
             "{:?}",
             report.fallbacks
         );
+        let (out, ids) = run(&provider, &asking(&request, Speculative::Auto));
+        assert_eq!(ids, expected);
+        assert_eq!(out.decode.unwrap().proposer, ProposerKind::Mtp);
         crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::block_draft::block_draft_requests_give_the_plain_reply");
@@ -377,6 +426,14 @@ fn a_block_draft_runs_on_every_tier() {
         for dir in tiers {
             let mut provider = load(&dir);
             attach(&mut provider, draft.path());
+            // A dense tier drafts at the depth measured fastest for Qwen4 on MLX.
+            if provider.model.resident_quantization() == core_llm::ResidentQuantization::Dense {
+                let capabilities = &provider.descriptor().capabilities;
+                let block = capabilities
+                    .proposer(SpeculativeProposer::BlockDraft)
+                    .unwrap();
+                assert_eq!(block.recommended_depth, 2, "{}", dir.display());
+            }
             let request = text_request("a question of several words");
             let (_, expected) = run(&provider, &asking(&request, Speculative::Off));
             provider.clear_prefix_cache();
@@ -386,10 +443,111 @@ fn a_block_draft_runs_on_every_tier() {
             assert_eq!(report.proposer, ProposerKind::BlockDraft);
             assert_eq!(report.fallbacks, [""; 0]);
             assert!(report.proposed_tokens > 0);
+            provider.clear_prefix_cache();
+            let (reply, ids) = run(&provider, &asking(&request, Speculative::Auto));
+            let report = reply.decode.unwrap();
+            assert_eq!(ids, expected, "{}", dir.display());
+            assert_eq!(report.proposer, auto_runs(&provider), "{}", dir.display());
         }
         crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::block_draft::a_block_draft_runs_on_every_tier");
+    });
+}
+
+/// `auto` on a tier where the draft was measured faster drafts with it as deep as the request has
+/// memory for. Without room for it the request drafts with the head, then from the prompt, then
+/// decodes plainly, and names what it went without.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn auto_gives_up_a_block_draft_for_the_head() {
+    fp32_on_cpu(|| {
+        let (source, draft) = (snapshot_to_quantize(false), wide_draft());
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path().join("q4");
+        prepare(source.path(), &out, Quantize::Q4);
+        let mut provider = load(&out);
+        attach(&mut provider, draft.path());
+        assert!(provider.auto_prefers_block_draft());
+        let mut request = text_request(&"abcde ".repeat(100));
+        request.max_new_tokens = 200;
+        let prompt = provider.render_prompt(&request, &request.messages);
+        let prompt = prompt.unwrap().1.len();
+        let price = |&(proposer, depth): &(ProposerKind, u32)| {
+            let width = depth as usize;
+            let route = match proposer {
+                ProposerKind::BlockDraft => SpeculativeRoute::BlockDraft { width },
+                ProposerKind::Mtp => SpeculativeRoute::Mtp { width },
+                ProposerKind::PromptLookup => SpeculativeRoute::PromptLookup { width },
+                _ => SpeculativeRoute::Plain,
+            };
+            let bytes = provider.speculative_request_bytes(route, None, prompt, 200, 0);
+            bytes.unwrap()
+        };
+        let capabilities = &provider.descriptor().capabilities;
+        let order = [
+            (ProposerKind::BlockDraft, SpeculativeProposer::BlockDraft),
+            (ProposerKind::Mtp, SpeculativeProposer::Mtp),
+            (
+                ProposerKind::PromptLookup,
+                SpeculativeProposer::PromptLookup,
+            ),
+        ];
+        let mut choices = Vec::new();
+        for (kind, proposer) in order {
+            let mut depth = capabilities.proposer(proposer).unwrap().recommended_depth;
+            while depth > 0 {
+                choices.push((kind, depth));
+                depth /= 2;
+            }
+        }
+        choices.push((ProposerKind::None, 0));
+        let expected = run(&provider, &asking(&request, Speculative::Off)).1;
+        let mut taken = Vec::new();
+        let memories = choices
+            .iter()
+            .flat_map(|choice| [price(choice), price(choice) - 1]);
+        for memory in memories.filter(|&memory| memory >= price(&(ProposerKind::None, 0))) {
+            provider.clear_prefix_cache();
+            let (out, ids) = {
+                let _memory = super::super::tests::MemoryOverride::set(memory);
+                run(&provider, &asking(&request, Speculative::Auto))
+            };
+            assert_eq!(ids, expected, "{memory}");
+            let report = out.decode.unwrap();
+            let adaptive = report.adaptive_speculative.unwrap();
+            let started = (adaptive.initial_proposer, adaptive.initial_depth);
+            let fits = choices.iter().find(|&choice| price(choice) <= memory);
+            assert_eq!(Some(&started), fits, "{memory}: {:?}", report.fallbacks);
+            let named = |why: &str| report.fallbacks.iter().any(|name| name == why);
+            let place = |kind| {
+                order
+                    .iter()
+                    .position(|o| o.0 == kind)
+                    .unwrap_or(order.len())
+            };
+            let passed = |kind| place(kind) < place(started.0);
+            let draft = named(core_llm::AUTO_BLOCK_DRAFT_NOT_ADMITTED);
+            assert_eq!(draft, passed(ProposerKind::BlockDraft), "{memory}");
+            let head = named(core_llm::MTP_NOT_ADMITTED);
+            assert_eq!(head, passed(ProposerKind::Mtp), "{memory}");
+            taken.push(started.0);
+        }
+        // The head is taken where it costs less than the shallowest draft.
+        let cheaper = |kind| price(&(kind, 1)) < price(&(ProposerKind::BlockDraft, 1));
+        for (kind, _) in order {
+            let expected = kind == ProposerKind::BlockDraft || cheaper(kind);
+            assert!(!expected || taken.contains(&kind), "{kind:?}: {taken:?}");
+        }
+        assert!(taken.contains(&ProposerKind::None), "{taken:?}");
+        let fell_back = [ProposerKind::Mtp, ProposerKind::PromptLookup];
+        assert!(
+            taken.iter().any(|kind| fell_back.contains(kind)),
+            "{taken:?}"
+        );
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::block_draft::auto_gives_up_a_block_draft_for_the_head");
     });
 }
 

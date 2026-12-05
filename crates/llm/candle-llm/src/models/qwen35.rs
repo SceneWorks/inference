@@ -5004,6 +5004,22 @@ impl Qwen35Model {
         census
     }
 
+    /// What the decoder's projections hold, which is what `auto` looks a block draft up by (SW-7200).
+    /// The LM head of a Qwen4 tier has 8 bits at either width
+    /// ([`Qwen35Config::is_qwen4_vocabulary_matrix`]), so it does not count there.
+    pub(crate) fn resident_quantization(&self) -> core_llm::ResidentQuantization {
+        let mut projections = self.weight_census().projections;
+        if let Some(head) = &self.lm_head {
+            if self.cfg.is_qwen4_vocabulary_matrix("lm_head.weight") {
+                let mut own = WeightCensus::default();
+                own.projections.record(head);
+                projections.ggml.count -= own.projections.ggml.count;
+                projections.ggml_8bit -= own.projections.ggml_8bit;
+            }
+        }
+        projections.resident_quantization()
+    }
+
     /// Shallow handles to the actual loaded dense headless tensors for development-only
     /// frozen-encoder audits. No payload clones or device probes; packed/MoE paths refuse.
     #[cfg(feature = "test-support")]

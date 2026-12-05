@@ -257,7 +257,9 @@ pub struct AutoBlockDraftDecision {
 /// (`cuda-windows`, graphs on) and Apple M5 Max (`mlx`), plus Q4/Q8 Candle/CUDA re-verification
 /// with SW-7353 fused top-k, DynamicConv2, DFlash2 CUDA graph capture, and device greedy chain.
 ///
-/// Qwen4 has no entry yet: its draft is not measured against its MTP head, which `auto` runs.
+/// Qwen4 rows (SW-F394) are measured on the describer's own requests: a picture description as JSON
+/// (two prompts, temperature 0.4, 256 tokens, cold context only), with RadixArk's DFlash2 draft at
+/// `q8` beside the model's own MTP head. A tier is added when it is measured.
 pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     // Candle/CUDA — pre-SW-7353 baseline campaign run 44516873473; re-measurement with SW-7353
     // fused CUDA kernels, DFlash2 CUDA graphs, and device greedy chain is pending.
@@ -359,6 +361,62 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         tier: "bf16",
         prefer: false,
         reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live MLX bf16 benchmark vs MTP pending",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q4",
+        prefer: true,
+        reason: "run 47462730851: DFlash2 143.9/145.5 tok/s, MTP 88.6/90.5, plain 111.6/112.6 — \
+                 against MTP 1.62/1.61 decode, 1.49/1.30 request",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q4",
+        prefer: true,
+        reason: "run 47466085731: DFlash2 93.6/96.6 tok/s, MTP 75.9/71.3, plain 81.9/80.7 — \
+                 against MTP 1.23/1.35 decode, 1.22/1.34 request",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: true,
+        reason: "run 47467907196: DFlash2 127.9/144.2 tok/s, MTP 96.6/85.9, plain 106.2/106.1 — \
+                 against MTP 1.32/1.68 decode",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: true,
+        reason: "run 47467825592: DFlash2 121.0/130.6 tok/s, MTP 86.3/82.9, plain 95.3/95.4 — \
+                 against MTP 1.40/1.58 decode; run 47490745908 at depth 6: DFlash2 135.1/140.5, \
+                 MTP 83.6/82.8, plain 93.7/94.2",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: true,
+        reason: "run 47466167747: DFlash2 90.8/82.4 tok/s, MTP 70.4/67.0, plain 70.4/70.0 — \
+                 against MTP 1.29/1.23 decode",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: true,
+        reason: "run 47486103979: DFlash2 at depth 2 66.8/65.9 tok/s, MTP 54.4/55.5, plain \
+                 52.8/51.3 — against MTP 1.23/1.19 decode (at the bf16 default depth it lost: \
+                 41.6/39.3, run 47469334148)",
     },
 ];
 

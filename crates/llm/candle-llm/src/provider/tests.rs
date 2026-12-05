@@ -2416,6 +2416,16 @@ fn qwen35_fully_quantized_tiers_store_load_and_price_every_language_matrix() {
             }
         }
 
+        // The tier `auto` looks a block draft up by: the full Q4 one mixes widths and has no name.
+        let named = |dir: &std::path::Path| {
+            let provider = super::LlamaProvider::load(&spec_at(dir, None)).unwrap();
+            core_llm::auto_block_draft_tier(provider.load_record().target_quantization())
+        };
+        match quant {
+            Quantize::Q4 => assert_eq!((named(&full), named(&plain)), (None, Some("q4"))),
+            _ => assert_eq!((named(&full), named(&plain)), (Some("q8"), Some("q8"))),
+        }
+
         let census = loaded_census(&spec_at(&full, None));
         let plain_census = loaded_census(&spec_at(&plain, None));
         let expected_extra_ggml = if body.bits() == 8 { 0 } else { 3 };
@@ -3584,6 +3594,7 @@ fn a_draft_model_request_is_refused_without_room_for_the_draft() {
         .usage
         .prompt_tokens as usize;
     let price = |plan| {
+        let _graphs = crate::decode::cuda_graphs_scope(Some(provider.request_cuda_graphs()));
         let (route, _) = provider.decode_route(plan);
         provider.request_bytes(route, prompt, budget, 0).unwrap()
     };
@@ -6423,7 +6434,7 @@ mod prefix_cache {
             prompt.len(),
             req.max_new_tokens,
             0,
-            false,
+            provider.request_cuda_graphs(),
         )
         .unwrap()
     }
@@ -7798,6 +7809,8 @@ fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cance
         .map(|r| provider.render_request(r, &r.messages).unwrap().1.len())
         .max()
         .unwrap();
+    // Priced under the CUDA-graph switch the requests run under, not the process's.
+    let graphs = crate::decode::cuda_graphs_scope(Some(provider.request_cuda_graphs()));
     let single_req_bytes = [
         super::DecodeRoute::Reference,
         super::DecodeRoute::Engine {
@@ -7825,6 +7838,7 @@ fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cance
             0,
         )
         .unwrap();
+    drop(graphs);
     let base_slot = super::generate::Qwen35BatchSlotGeom {
         admitted_prompt: longest_prompt,
         max_new_tokens: clamp_new_tokens,

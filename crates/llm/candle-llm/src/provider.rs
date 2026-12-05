@@ -2429,10 +2429,13 @@ impl LlamaProvider {
                     base_bound
                 };
                 self.descriptor.capabilities.speculative.push(
-                    core_llm::block_draft_capabilities_for_tier(
+                    core_llm::measured_block_draft_capabilities(
                         verify_bound,
                         draft.model.config().max_depth(),
                         recommended_depths(self.model.device()),
+                        crate::device::decode_backend(self.model.device()),
+                        self.model.block_draft_family(),
+                        draft.model.config().format,
                         resident,
                     ),
                 );
@@ -2513,6 +2516,16 @@ impl LlamaProvider {
             (ProposerKind::BlockDraft, Some(d)) => d.model.config().tap_width() as u64,
             _ => 0,
         }
+    }
+
+    /// The CUDA-graph switch this provider's requests run under: the load's (sc-24139). A provider
+    /// built from parts (no load settled a policy) takes its model's device's default — never the
+    /// default of the device this process would select (sc-24446: a CPU model in a CUDA build
+    /// would otherwise price graph memory it can never capture).
+    fn request_cuda_graphs(&self) -> bool {
+        self.load_record.cuda_graphs.unwrap_or_else(|| {
+            crate::decode::graph::cuda_graphs_default_for(self.model.device().is_cuda())
+        })
     }
 
     /// What a request on `route` is admitted against before any preprocessing: the target's
@@ -3362,6 +3375,9 @@ impl LlamaProvider {
             Decoder::Qwen35(m) => m.weight_census(),
             Decoder::Causal(m) => m.weight_census(),
         }));
+        if let Decoder::Qwen35(m) = &model {
+            load_record.target_quantization = Some(m.resident_quantization());
+        }
         if let (Decoder::Qwen35(_), Some(mtp)) = (&model, &mtp) {
             load_record.record_predictor(&mtp.weight_census());
         }

@@ -1442,6 +1442,7 @@ fn an_mtp_route_pays_for_its_head() {
     };
     for (prompt, new) in [(40, 16), (100_000, 8_192)] {
         let price = |proposer| {
+            let _graphs = crate::decode::cuda_graphs_scope(Some(provider.request_cuda_graphs()));
             let route = DecodeRoute::Engine {
                 proposer,
                 drafts: 3,
@@ -1657,7 +1658,9 @@ fn a_request_without_room_for_the_head_runs_without_it() {
         .unwrap()
         .1
         .len();
+    // Priced under the CUDA-graph switch the request runs under, not the process's.
     let price = |proposer, drafts| {
+        let _graphs = crate::decode::cuda_graphs_scope(Some(provider.request_cuda_graphs()));
         let route = DecodeRoute::Engine { proposer, drafts };
         provider.request_bytes(route, prompt, 24, 0).unwrap()
     };

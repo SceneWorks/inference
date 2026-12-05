@@ -34,7 +34,9 @@ pub const BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH: u32 = 12;
 
 /// Default recommended linear block-draft depth for dense BF16 targets (deeper than quantized
 /// tiers' [`BLOCK_DRAFT_RECOMMENDED_DEPTH`], clamped by each draft's trained `max_depth()` and
-/// backend `verify_bound`).
+/// backend `verify_bound`). Set for Qwen3.8-27B (SW-7353; measured on Candle/CUDA in run
+/// 47280977455, where DFlash2 runs it clamped to its block); a target measured faster at another
+/// depth has it in [`measured_block_draft_depth`].
 pub const BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH: u32 = 8;
 
 /// Chunk size (in vocabulary rows) used when quantizing a dense BF16 target's `lm_head` into a
@@ -1350,6 +1352,51 @@ pub fn block_draft_capabilities_for_tier(
         max_depth,
         recommended_depth: depths.block_draft_for_tier(resident).min(max_depth).max(1),
     }
+}
+
+/// The depth a `format` block draft beside a `family` target of `resident` tier on `backend` was
+/// measured fastest at, where that is not the backend row's depth for the tier
+/// ([`RecommendedDepths::block_draft_for_tier`](crate::RecommendedDepths::block_draft_for_tier)).
+pub fn measured_block_draft_depth(
+    backend: crate::DecodeBackend,
+    family: BlockDraftFamily,
+    format: crate::BlockDraftFormat,
+    resident: crate::ResidentQuantization,
+) -> Option<u32> {
+    use crate::{BlockDraftFormat as Format, DecodeBackend as Backend, ResidentQuantization as R};
+    match (backend, family, format, resident) {
+        // Qwen4-35B-A3B bf16 on the M5 Max, run 47486103979, tok/s scene / portrait: depth 2
+        // 66.8 / 65.9, 3 67.0 / 63.4, 4 58.5 / 56.5, 6 52.5 / 49.0, and 41.6 / 39.3 at the bf16
+        // default (run 47469334148); MTP 54.4 / 55.5, plain 52.8 / 51.3. Depth 2 is as fast as 3 on
+        // the scene and 4% faster on the portrait. Each verify row routes to 8 more of 256 experts.
+        (Backend::Mlx, BlockDraftFamily::Qwen4, Format::DFlash2, R::Dense) => Some(2),
+        // Qwen4-35B-A3B bf16 on CUDA, run 47490745908, tok/s scene / portrait: depth 2 128.1 /
+        // 123.9, 3 142.2 / 129.6, 4 134.8 / 132.9, 6 135.1 / 140.5, and 120.9 / 129.5 at the bf16
+        // default (clamped to 7); MTP 83.6 / 82.8, plain 93.7 / 94.2. Depth 6 has the best mean
+        // (137.8) and the best slower case (135.1).
+        (Backend::CandleCuda, BlockDraftFamily::Qwen4, Format::DFlash2, R::Dense) => Some(6),
+        _ => None,
+    }
+}
+
+/// [`block_draft_capabilities_for_tier`] for a `format` draft beside a `family` target on
+/// `backend`, recommending the depth measured fastest there ([`measured_block_draft_depth`]) where
+/// there is one.
+pub fn measured_block_draft_capabilities(
+    verify_bound: u32,
+    draft_max: u32,
+    depths: &crate::RecommendedDepths,
+    backend: crate::DecodeBackend,
+    family: BlockDraftFamily,
+    format: crate::BlockDraftFormat,
+    resident: crate::ResidentQuantization,
+) -> crate::ProposerCapabilities {
+    let mut capabilities =
+        block_draft_capabilities_for_tier(verify_bound, draft_max, depths, resident);
+    if let Some(depth) = measured_block_draft_depth(backend, family, format, resident) {
+        capabilities.recommended_depth = depth.min(capabilities.max_depth).max(1);
+    }
+    capabilities
 }
 
 #[cfg(test)]
