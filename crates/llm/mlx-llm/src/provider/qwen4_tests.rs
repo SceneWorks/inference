@@ -203,7 +203,9 @@ fn pictures_are_encoded_before_the_prompt(
             seen.push((running, get_active_memory(), get_cache_memory()));
         });
     }));
-    provider.prepare_multimodal(ids, &req.messages).unwrap();
+    provider
+        .prepare_multimodal(ids, &req.messages, None)
+        .unwrap();
     crate::decode::image_encoding::observe(None);
     let [(true, before, _), (false, after, freed)] = SEEN.take()[..] else {
         panic!("one encoding begins and ends")
@@ -230,7 +232,9 @@ fn an_image_request_and_a_video_request_match_the_reference() {
             for case in ["image", "video"] {
                 let req = requests.request(case);
                 let (_, ids) = provider.render_prompt(&req, &req.messages).unwrap();
-                let mm = provider.prepare_multimodal(&ids, &req.messages).unwrap();
+                let mm = provider
+                    .prepare_multimodal(&ids, &req.messages, None)
+                    .unwrap();
                 pictures_are_encoded_before_the_prompt(&provider, &req, &ids);
                 assert_eq!(
                     mm.expanded_ids,
@@ -425,7 +429,9 @@ fn prepare(source: &Path, out: &Path, quantize: Quantize) -> core_llm::PrepareRe
 fn image_logits(provider: &LlamaProvider) -> Vec<f32> {
     let req = Requests::open().request("image");
     let (_, ids) = provider.render_prompt(&req, &req.messages).unwrap();
-    let mm = provider.prepare_multimodal(&ids, &req.messages).unwrap();
+    let mm = provider
+        .prepare_multimodal(&ids, &req.messages, None)
+        .unwrap();
     let Decoder::Qwen35(model) = &provider.model else {
         panic!("Qwen4 runs on the Qwen3.5 decoder")
     };
@@ -1739,6 +1745,100 @@ fn requests_in_a_batch_reply_as_they_do_alone() {
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::requests_in_a_batch_reply_as_they_do_alone");
     });
+}
+
+/// The driver returns the encoder's buffers late, so where there is no room for them and the prompt, the
+/// prompt waits for that. Elsewhere it does not.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_prompt_in_little_memory_waits_for_the_encoder() {
+    const HELD: u64 = 1 << 30;
+    fp32_on_cpu(|| {
+        let dir = snapshot_with_budget(12, false);
+        let provider = load(dir.path());
+        let mut req = asking(&Requests::open().request("image"), Speculative::Off);
+        req.max_new_tokens = 4;
+        let ids = provider.render_prompt(&req, &req.messages).unwrap().1;
+
+        // The driver holds 2 GiB more for 40 reads after the encoder.
+        let reads = std::cell::Cell::new(0);
+        let mut slow = || {
+            reads.set(reads.get() + 1);
+            HELD + if (2..42).contains(&reads.get()) {
+                2 * HELD
+            } else {
+                0
+            }
+        };
+        let mm = provider.prepare_multimodal(&ids, &req.messages, Some(&mut slow));
+        let prompt = mm.unwrap().expanded_ids.len();
+        assert_eq!(reads.get(), 42);
+
+        // It never does, and the request is cancelled meanwhile.
+        let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
+        let mut reads = 0;
+        let mut never = || {
+            reads += 1;
+            if reads == 5 {
+                req.cancel.cancel();
+            }
+            reads * 2 * HELD
+        };
+        let mm = provider.prepare_multimodal(&ids, &req.messages, Some(&mut never));
+        assert!(matches!(mm, Err(CoreError::Canceled)));
+        assert_eq!(reads, 5);
+        req.cancel = Default::default();
+
+        let images = collect_images(&req.messages);
+        let vision = provider.vision.as_ref().unwrap();
+        let workspace = vision.estimate_workspace(&images, &[]).unwrap().1
+            + request_media_workspace_bytes(&req.messages).unwrap();
+        let price = |workspace| {
+            provider
+                .speculative_request_bytes(SpeculativeRoute::Plain, None, prompt, 4, workspace)
+                .unwrap()
+        };
+        let waits = || footprint::WAITS.take();
+        waits();
+        let expected = run(&provider, &req).1;
+        assert_eq!(waits(), 0);
+        let in_memory = |bytes| {
+            provider.clear_prefix_cache();
+            let _memory = super::tests::MemoryOverride::set(bytes);
+            assert_eq!(run(&provider, &req).1, expected, "{bytes}");
+            waits()
+        };
+        assert_eq!(in_memory(price(workspace)), 1);
+        assert_eq!(in_memory(price(workspace) + 64 * workspace), 0);
+
+        // The least memory in which two of them run together.
+        let together = |bytes| {
+            provider.clear_prefix_cache();
+            let _memory = super::tests::MemoryOverride::set(bytes);
+            waits();
+            let replies = provider.generate_batch(&[req.clone(), req.clone()], &mut |_, _| {});
+            let batched = replies.iter().all(|reply| {
+                let reply = reply.as_ref().unwrap();
+                reply.decode.as_ref().unwrap().path == "continuous"
+            });
+            (batched, waits())
+        };
+        let (mut no, mut yes) = (price(workspace), 4 * price(workspace) + 64 * workspace);
+        assert_eq!(together(yes), (true, 0));
+        assert!(!together(no).0);
+        while yes - no > workspace / 8 {
+            let between = no + (yes - no) / 2;
+            *if together(between).0 {
+                &mut yes
+            } else {
+                &mut no
+            } = between;
+        }
+        assert_eq!(together(yes), (true, 2));
+    });
+    crate::model_inference_device::record_model_inference_device();
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::a_prompt_in_little_memory_waits_for_the_encoder");
 }
 
 /// The precision a request runs in by default, on the device it runs on.

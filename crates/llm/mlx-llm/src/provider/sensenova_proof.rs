@@ -63,7 +63,7 @@ impl LlamaProvider {
         };
         let (_, ids) = self.render_prompt(req, &messages)?;
         let prepared = if visual {
-            Some(self.prepare_multimodal(&ids, &req.messages)?)
+            Some(self.prepare_multimodal(&ids, &req.messages, None)?)
         } else {
             None
         };

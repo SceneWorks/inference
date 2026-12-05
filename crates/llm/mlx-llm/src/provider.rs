@@ -61,6 +61,7 @@ use crate::primitives::attention::{prefill_attention_tile_bytes, SDPA_MAX_FUSED_
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::sampler::SamplingParams;
+use crate::primitives::weights::{footprint, MATERIALIZE_PACE_SLACK_BYTES};
 use crate::primitives::{dtype_bytes, input_ids, Weights};
 use crate::prism::PrismMlxPack;
 use mlx_rs::ops::concatenate_axis;
@@ -694,6 +695,32 @@ fn working_room(source: &Path) -> CoreResult<u64> {
     }
 }
 
+/// Whether a request's prompt has to wait until macOS has the memory of its vision encoder back.
+///
+/// Admission prices the larger of the two, but the Metal driver returns a buffer up to 1.25 s after MLX
+/// gave it up. A picture of 1,008 tokens had 0.88 GiB outstanding right after the encoder on the published
+/// q4 model (run 47467767276). That matters only where there is no room for both.
+fn waits_for_the_encoder(required: u64, vision_workspace: u64, available: u64) -> bool {
+    vision_workspace > 0 && required.saturating_add(vision_workspace) > available
+}
+
+/// Wait until the process holds what it did before the encoder ran, and the `rows` that made, or until
+/// the request is cancelled, at most as long as [`footprint::wait_until_at_most`] does.
+fn wait_for_encoder_memory(
+    read: &mut dyn FnMut() -> u64,
+    held_before: u64,
+    rows: u64,
+) -> Result<(), crate::error::Error> {
+    use crate::decode::cancel::check_prefill;
+    footprint::wait_until_at_most(
+        &mut || check_prefill().map_or(0, |()| read()),
+        held_before
+            .saturating_add(rows)
+            .saturating_add(MATERIALIZE_PACE_SLACK_BYTES),
+    );
+    check_prefill()
+}
+
 /// What the load of a snapshot needs ([`LlamaProvider::load_memory_estimate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadMemoryEstimate {
@@ -1282,7 +1309,7 @@ fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
     Ok(cfg
         .load_bytes_with_shadow_head(precision, effective_shadow)
         .saturating_add(chunk_concat_transient)
-        + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
+        + MATERIALIZE_PACE_SLACK_BYTES)
 }
 
 /// What a load does with its named draft model (sc-24436), decided before any weight is read.
@@ -3035,10 +3062,13 @@ impl LlamaProvider {
         })
     }
 
+    /// The prompt with its pictures encoded. With `footprint`, which reads what the process holds, a
+    /// Qwen4 prompt also waits until macOS has the encoder's memory back ([`waits_for_the_encoder`]).
     fn prepare_multimodal(
         &self,
         prompt_ids: &[i32],
         messages: &[Message],
+        mut footprint: Option<&mut dyn FnMut() -> u64>,
     ) -> CoreResult<MultimodalPrefill> {
         let vision = self.vision.as_ref().ok_or_else(|| {
             CoreError::Load("qwen-vl vision: provider has no vision tower".into())
@@ -3074,6 +3104,7 @@ impl LlamaProvider {
         };
 
         let encoding = crate::decode::image_encoding::begin();
+        let held_before = footprint.as_mut().map(|read| read());
         for m in messages {
             for c in &m.content {
                 match c {
@@ -3114,10 +3145,15 @@ impl LlamaProvider {
         if self.model.qwen4().is_some() {
             // Computed with the first piece of the prompt, the encoder's buffers would still be there
             // when that piece needs its own.
+            let rows = || feats.iter().chain(deepstack_by_tap.iter().flatten());
             MlxExecPolicy::new()
-                .materialize_all(feats.iter().chain(deepstack_by_tap.iter().flatten()))
+                .materialize_all(rows())
                 .map_err(|e| to_core(e.into()))?;
             mlx_rs::memory::clear_cache();
+            if let Some((read, held_before)) = footprint.zip(held_before) {
+                let rows = rows().map(|a| a.nbytes() as u64).sum();
+                wait_for_encoder_memory(read, held_before, rows).map_err(to_core)?;
+            }
         }
         drop(encoding);
 
@@ -4083,6 +4119,7 @@ struct PreparedQwen35Slot {
     prompt: String,
     prompt_ids: Vec<i32>,
     multimodal: bool,
+    vision_workspace: u64,
     geom: Qwen35BatchSlotGeom,
 }
 
@@ -4591,6 +4628,7 @@ impl LlamaProvider {
                     prompt,
                     prompt_ids,
                     multimodal,
+                    vision_workspace,
                     geom,
                 })
             })();
@@ -4617,23 +4655,26 @@ impl LlamaProvider {
             }
         };
         let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared.iter().map(|p| p.geom).collect();
-        let potential_available = {
+        let mut available_to_batch = {
             let prefix = self.prefix.borrow();
             available.saturating_add(prefix.resident_bytes())
         };
         let mut max_batch =
-            select_qwen35_batch_concurrency(batch_geom, &slot_geoms, potential_available);
+            select_qwen35_batch_concurrency(batch_geom, &slot_geoms, available_to_batch);
         if max_batch >= 2 {
             if let Some(peak) = qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch) {
-                let reclaimed_avail = self.prefix.borrow_mut().reclaim_for(peak, available);
+                available_to_batch = self.prefix.borrow_mut().reclaim_for(peak, available);
                 max_batch =
-                    select_qwen35_batch_concurrency(batch_geom, &slot_geoms, reclaimed_avail);
+                    select_qwen35_batch_concurrency(batch_geom, &slot_geoms, available_to_batch);
             }
         }
         // Tight memory: clamp cleanly down to B=1 and let `TextLlm::generate` run each slot individually.
         if max_batch < 2 {
             return results;
         }
+
+        let batch_peak =
+            qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch).unwrap_or(u64::MAX);
 
         if let Err(error) = self.note_execution_stream() {
             let core = to_core(error);
@@ -4686,12 +4727,16 @@ impl LlamaProvider {
                 let stop_active = !req.stop.is_empty();
                 let prompt_ids = p.prompt_ids.clone();
                 let multimodal = p.multimodal;
+                let waits =
+                    waits_for_the_encoder(batch_peak, p.vision_workspace, available_to_batch);
                 let max_new_tokens = req.max_new_tokens;
                 let orig_messages = &req.messages;
                 let prefill: crate::decode::continuous::HybridPrefillFn<'_> = if multimodal {
                     Box::new(move |m| {
+                        let mut held = footprint::current;
+                        let footprint = waits.then_some(&mut held as &mut dyn FnMut() -> u64);
                         let mm = self
-                            .prepare_multimodal(&prompt_ids, orig_messages)
+                            .prepare_multimodal(&prompt_ids, orig_messages, footprint)
                             .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
                         validate_context_window(max_context, mm.expanded_ids.len(), max_new_tokens)
                             .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
@@ -6169,7 +6214,17 @@ impl LlamaProvider {
         let qwen_prefill_started = (multimodal && !gemma4_mm_request).then(Instant::now);
         let mm = if multimodal && !gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
-            Some(self.prepare_multimodal(&prompt_ids, &req.messages)?)
+            let waits = waits_for_the_encoder(
+                required.saturating_add(snapshot_bytes),
+                vision_workspace,
+                planned_admission.admission.available,
+            );
+            let mut held = footprint::current;
+            Some(self.prepare_multimodal(
+                &prompt_ids,
+                &req.messages,
+                waits.then_some(&mut held as &mut dyn FnMut() -> u64),
+            )?)
         } else {
             None
         };

@@ -67,7 +67,7 @@ pub const MATERIALIZE_PACE_SLACK_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The process's `phys_footprint` (macOS `rusage_info_v4`), for pacing a materialization against
 /// the Metal driver's asynchronous buffer release.
-mod footprint {
+pub(crate) mod footprint {
     use std::time::{Duration, Instant};
 
     extern "C" {
@@ -75,7 +75,7 @@ mod footprint {
     }
 
     /// The current footprint, or `0` if the kernel will not say (pacing then never waits).
-    pub(super) fn current() -> u64 {
+    pub(crate) fn current() -> u64 {
         let mut info = [0u64; 64];
         // SAFETY: `info` outlives the call and is larger than `rusage_info_v4`.
         let rc = unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) };
@@ -86,8 +86,16 @@ mod footprint {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// How often this thread waited.
+        pub(crate) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Wait (bounded) until `read` reports at most `limit`; how long it waited.
-    pub(super) fn wait_until_at_most(read: &mut dyn FnMut() -> u64, limit: u64) -> Duration {
+    pub(crate) fn wait_until_at_most(read: &mut dyn FnMut() -> u64, limit: u64) -> Duration {
+        #[cfg(test)]
+        WAITS.set(WAITS.get() + 1);
         let start = Instant::now();
         while read() > limit && start.elapsed() < MAX_WAIT {
             std::thread::sleep(Duration::from_millis(2));
@@ -95,7 +103,7 @@ mod footprint {
         start.elapsed()
     }
 
-    /// The longest one group waits: the driver's release was measured at ≤ 1.25 s.
+    /// The longest one wait: the driver's release was measured at ≤ 1.25 s.
     const MAX_WAIT: Duration = Duration::from_secs(3);
 }
 

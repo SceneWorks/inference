@@ -8764,6 +8764,7 @@ fn multimodal_pre_vision_prefix_caches_hit_for_plain_and_block_draft() {
                     .unwrap()
                     .1,
                 &req_b_plain.messages,
+                None,
             )
             .unwrap();
         let Decoder::Qwen35(qmodel) = &warm_provider.model else {
