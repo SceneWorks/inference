@@ -5685,10 +5685,10 @@ pub(crate) mod tests {
             "}",
             "",
         ];
-        let table = ConstraintDecodeTable {
-            pieces: pieces.iter().map(|s| (*s).to_string()).collect(),
-            special: HashSet::from([8u32]),
-        };
+        let table = ConstraintDecodeTable::new(
+            pieces.iter().map(|s| (*s).to_string()).collect(),
+            HashSet::from([8u32]),
+        );
 
         // Target model returning fixed non-uniform logits over [3, 4] and equal logits elsewhere,
         // recording target forwards and exposing sequential hidden rows [1, n, 1].

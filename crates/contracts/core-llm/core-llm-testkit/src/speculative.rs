@@ -603,7 +603,7 @@ pub fn describer_json_schema() -> Result<JsonSchema, String> {
 
 /// Compiled H3 text-to-image prompt-expansion JSON schema (`expanded_caption`, `aspect_ratio`).
 pub fn h3_expand_t2i_schema() -> Result<JsonSchema, String> {
-    JsonSchema::compile(&json!({
+    JsonSchema::compile_compact(&json!({
         "type": "object",
         "properties": {
             "expanded_caption": {"type": "string"},

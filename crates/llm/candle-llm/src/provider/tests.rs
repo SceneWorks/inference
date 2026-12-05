@@ -378,8 +378,8 @@ fn schema_constraint_applies_after_reasoning_closes_and_survives_rewind() {
     let constraint = core_llm::Constraint::JsonSchema(schema);
     // ids: 0="plan" 1="</think>" 2="\n\n" 3="{\"r\":" 4="\"1:1\"" 5="}" 6=eos 7="{\"x\":"
     // 8="</think>{\"r\":"
-    let table = core_llm::ConstraintDecodeTable {
-        pieces: vec![
+    let table = core_llm::ConstraintDecodeTable::new(
+        vec![
             "plan".into(),
             "</think>".into(),
             "\n\n".into(),
@@ -390,8 +390,8 @@ fn schema_constraint_applies_after_reasoning_closes_and_survives_rewind() {
             "{\"x\":".into(),
             "</think>{\"r\":".into(),
         ],
-        special: [6].into_iter().collect(),
-    };
+        [6].into_iter().collect(),
+    );
     let mut mask = JsonMask::for_constraint(&constraint, &table, [6], true);
     let m = mask.allowed().to_vec();
     assert!(m[0] && m[2] && m[7], "reasoning text is free");
@@ -421,10 +421,10 @@ fn schema_constraint_applies_after_reasoning_closes_and_survives_rewind() {
 
 #[test]
 fn reasoning_boundary_commits_same_token_json_in_release_builds() {
-    let table = core_llm::ConstraintDecodeTable {
-        pieces: vec!["</think>{}".into(), String::new(), "{".into()],
-        special: [1].into_iter().collect(),
-    };
+    let table = core_llm::ConstraintDecodeTable::new(
+        vec!["</think>{}".into(), String::new(), "{".into()],
+        [1].into_iter().collect(),
+    );
     let mut mask = JsonMask::new(&table, [1], true);
     assert!(mask.allowed()[0]);
     mask.accept(0);
@@ -446,8 +446,8 @@ fn reasoning_boundary_commits_same_token_json_in_release_builds() {
 
 #[test]
 fn json_constraint_waits_for_split_reasoning_close_and_rewinds_phase() {
-    let table = ConstraintDecodeTable {
-        pieces: vec![
+    let table = ConstraintDecodeTable::new(
+        vec![
             "reason".into(),
             "</thi".into(),
             "nk>".into(),
@@ -456,8 +456,8 @@ fn json_constraint_waits_for_split_reasoning_close_and_rewinds_phase() {
             "</think>x".into(),
             String::new(),
         ],
-        special: [6].into_iter().collect(),
-    };
+        [6].into_iter().collect(),
+    );
     let mut mask = JsonMask::new(&table, [6], true);
     assert!(mask.allowed()[0]);
     assert!(

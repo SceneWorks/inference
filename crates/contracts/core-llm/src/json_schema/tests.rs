@@ -7,7 +7,7 @@ fn schema(v: Value) -> JsonSchema {
     JsonSchema::compile(&v).unwrap()
 }
 
-fn fixture(name: &str) -> JsonSchema {
+pub(crate) fn fixture(name: &str) -> JsonSchema {
     let text = match name {
         "describer" => include_str!("fixtures/describer.schema.json"),
         "ideogram" => include_str!("fixtures/ideogram.schema.json"),
@@ -22,7 +22,7 @@ fn fixture(name: &str) -> JsonSchema {
 
 /// `value` compact, pretty-printed at two and four spaces and with tabs, and with CRLF breaks.
 /// The crate's `serde_json` keeps key order, so every form lists keys in schema order.
-fn forms(value: &Value) -> Vec<String> {
+pub(crate) fn forms(value: &Value) -> Vec<String> {
     let indented = |indent: &[u8]| {
         let mut out = Vec::new();
         let mut ser = serde_json::Serializer::with_formatter(
@@ -155,7 +155,7 @@ fn patterns_match_anchored_regular_expressions() {
     assert!(!neg.accepts(r#""xbz""#));
     // A pattern string never admits a character JSON must escape.
     let any = schema(json!({"type": "string", "pattern": "^.*$"}));
-    assert!(!any.accepts(r#""a\"b""#));
+    assert!(!any.accepts("\"a\\\"b\""));
 }
 
 #[test]
@@ -587,16 +587,15 @@ fn whitespace_is_bounded_at_every_structural_position() {
     assert!(!schema(json!({"type": "null"})).accepts("nu ll"));
 }
 
-/// Realistic replies for every SceneWorks target schema, accepted compact and indented, and the
-/// hand-written refusals from the schema checker.
-#[test]
-fn the_sceneworks_target_schemas_accept_realistic_replies() {
+/// Each SceneWorks target schema's fixture name with realistic replies it accepts and the
+/// hand-written replies the schema checker refuses.
+pub(crate) fn fixture_cases() -> Vec<(&'static str, Vec<Value>, Vec<Value>)> {
     let slots = json!({
         "label": "woman_1", "body_line": "upright", "stance": "standing", "facing": "toward camera",
         "torso": "straight", "head": "level", "left_arm": "hidden", "right_arm": "raised",
         "left_leg": "straight", "right_leg": "bent", "depth": "none", "placement": "center"
     });
-    let cases: [(&str, Vec<Value>, Vec<Value>); 5] = [
+    vec![
         (
             "describer",
             vec![
@@ -693,8 +692,14 @@ fn the_sceneworks_target_schemas_accept_realistic_replies() {
             ],
             vec![json!({"wh_ratio": "3:2"})],
         ),
-    ];
-    for (name, good, bad) in cases {
+    ]
+}
+
+/// Realistic replies for every SceneWorks target schema, accepted compact and indented, and the
+/// hand-written refusals from the schema checker.
+#[test]
+fn the_sceneworks_target_schemas_accept_realistic_replies() {
+    for (name, good, bad) in fixture_cases() {
         let s = fixture(name);
         for doc in &good {
             for text in forms(doc) {
@@ -809,4 +814,129 @@ fn schemas_outside_the_subset_are_refused_by_name() {
 fn equality_is_by_source_schema() {
     assert_eq!(t2i(), t2i());
     assert_ne!(t2i(), schema(json!({"type": "string"})));
+}
+
+/// `\u` surrogates follow `serde_json`: a high surrogate needs its low half at once, a lone low
+/// surrogate is refused, and a pair counts as one character.
+#[test]
+fn unicode_escapes_pair_surrogates_as_serde_json_does() {
+    let any = schema(json!({"type": "string"}));
+    for text in [
+        r#""😀""#,
+        r#""😀x""#,
+        r#""éA""#,
+        r#""\uD800""#,
+        r#""\uD800ab""#,
+        r#""\uDC00""#,
+        r#""\uDC00\uD800x""#,
+        r#""\uD800\uD800""#,
+        r#""\uD800\n""#,
+        r#""\uD800A""#,
+        r#""􏿿""#,
+        r#""""#,
+    ] {
+        assert_eq!(
+            any.accepts(text),
+            serde_json::from_str::<String>(text).is_ok(),
+            "{text}"
+        );
+    }
+    // Refused as soon as the text shows it, so a mask never leads into a dead end.
+    let high = any.advance(any.start(), r#""\uD83D"#).unwrap();
+    assert!(any.advance(high, "a").is_none());
+    assert!(any.advance(high, "\\n").is_none());
+    assert!(any.advance(high, "\\uD").is_some());
+    assert!(any.advance(high, "\\uD8").is_none());
+    assert!(any.advance(high, "\\u0").is_none());
+    assert!(any.advance(any.start(), r#""\uDC"#).is_none());
+
+    let two = schema(json!({"type": "string", "maxLength": 2}));
+    for (text, ok) in [
+        (r#""😀a""#, true),
+        (r#""a😀""#, true),
+        (r#""😀ab""#, false),
+        (r#""\uD800ab""#, false),
+        (r#""\uDC00\uD800x""#, false),
+    ] {
+        assert_eq!(two.accepts(text), ok, "{text}");
+    }
+}
+
+#[test]
+fn bounds_of_65535_saturate_instead_of_overflowing() {
+    let long = schema(json!({"type": "string", "minLength": 65535}));
+    let at_min = long
+        .advance(long.start(), &format!("\"{}", "a".repeat(65535)))
+        .unwrap();
+    let past = long.advance(at_min, "bc").unwrap();
+    assert_eq!(past, at_min, "the count stays at the minimum");
+    assert!(long.advance(past, "\"").is_some_and(|s| long.can_stop(s)));
+    assert!(!long.accepts(&format!("\"{}\"", "a".repeat(65534))));
+
+    let many = schema(json!({"type": "array", "items": {"type": "integer"}, "minItems": 65535}));
+    let items = vec!["0"; 65536].join(",");
+    assert!(many.accepts(&format!("[{items}]")));
+    assert!(!many.accepts(&format!("[{}]", vec!["0"; 65534].join(","))));
+}
+
+/// A state set that outgrows [`MAX_LIVE_STATES`] while entering a value is refused, never
+/// truncated. Compile-time sizing rules this out for a compiled schema, so the program is built by
+/// hand: an array whose items are 17 alternatives.
+#[test]
+fn an_overflow_while_entering_a_value_refuses_the_state() {
+    let branches = MAX_LIVE_STATES as u32 + 1;
+    let mut nodes = vec![
+        Node::End,
+        Node::Array {
+            item: 3,
+            next: END,
+            min: 0,
+            max: None,
+            slot: None,
+        },
+        Node::ArraySep { array: 1 },
+        Node::Split((4..4 + branches).collect()),
+    ];
+    for _ in 0..branches {
+        nodes.push(Node::Choice {
+            texts: vec!["null".chars().collect()],
+            next: 2,
+        });
+    }
+    let s = JsonSchema {
+        source: Value::Null,
+        program: Arc::new(Program {
+            nodes,
+            root: 1,
+            whitespace: true,
+        }),
+    };
+    let open = s.advance(s.start(), "[").unwrap();
+    assert!(s.advance(open, "n").is_none());
+}
+
+#[test]
+fn compact_schemas_accept_no_insignificant_whitespace() {
+    let v = t2i().source().clone();
+    let compact = JsonSchema::compile_compact(&v).unwrap();
+    assert_ne!(compact, t2i(), "the whitespace form is part of equality");
+    assert!(compact.accepts(r#"{"expanded_caption":"A b","aspect_ratio":"1:1"}"#));
+    for bad in [
+        r#" {"expanded_caption":"A","aspect_ratio":"1:1"}"#,
+        r#"{ "expanded_caption":"A","aspect_ratio":"1:1"}"#,
+        r#"{"expanded_caption" :"A","aspect_ratio":"1:1"}"#,
+        r#"{"expanded_caption": "A","aspect_ratio":"1:1"}"#,
+        r#"{"expanded_caption":"A" ,"aspect_ratio":"1:1"}"#,
+        r#"{"expanded_caption":"A","aspect_ratio":"1:1" }"#,
+        "{\"expanded_caption\":\"A\",\"aspect_ratio\":\"1:1\"}\n",
+    ] {
+        assert!(!compact.accepts(bad), "{bad}");
+        assert!(t2i().accepts(bad), "{bad}");
+    }
+    let arrays =
+        JsonSchema::compile_compact(&json!({"type": "array", "items": {"type": "number"}}))
+            .unwrap();
+    assert!(arrays.accepts("[1,2.5]"));
+    assert!(!arrays.accepts("[1, 2.5]"));
+    assert!(!arrays.accepts("[ ]"));
 }
