@@ -2429,10 +2429,13 @@ impl LlamaProvider {
                     base_bound
                 };
                 self.descriptor.capabilities.speculative.push(
-                    core_llm::block_draft_capabilities_for_tier(
+                    core_llm::measured_block_draft_capabilities(
                         verify_bound,
                         draft.model.config().max_depth(),
                         recommended_depths(self.model.device()),
+                        crate::device::decode_backend(self.model.device()),
+                        self.model.block_draft_family(),
+                        draft.model.config().format,
                         resident,
                     ),
                 );

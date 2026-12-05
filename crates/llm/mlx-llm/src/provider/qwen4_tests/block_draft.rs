@@ -24,13 +24,9 @@ fn attach(provider: &mut LlamaProvider, draft: &Path) {
     let cfg = BlockDraftConfig::read(draft).unwrap();
     let mut weights = Weights::from_dir(draft).unwrap();
     let model = DFlash2Draft::from_weights(&mut weights, cfg, None).unwrap();
-    let capabilities = &mut provider.descriptor.capabilities;
-    let depths = core_llm::block_draft_capabilities(
-        core_llm::verify_depth_bound(capabilities),
-        model.config().max_depth(),
-        recommended_depths(),
-    );
-    capabilities.speculative.push(depths);
+    let depths =
+        provider.block_draft_capabilities(model.config().format, model.config().max_depth());
+    provider.descriptor.capabilities.speculative.push(depths);
     provider.block_draft = Some(ResidentBlockDraft {
         model: crate::models::BlockDraft::DFlash2(model),
         shadow_head: None,
@@ -430,6 +426,14 @@ fn a_block_draft_runs_on_every_tier() {
         for dir in tiers {
             let mut provider = load(&dir);
             attach(&mut provider, draft.path());
+            // A dense tier drafts at the depth measured fastest for Qwen4 on MLX.
+            if provider.model.resident_quantization() == core_llm::ResidentQuantization::Dense {
+                let capabilities = &provider.descriptor().capabilities;
+                let block = capabilities
+                    .proposer(SpeculativeProposer::BlockDraft)
+                    .unwrap();
+                assert_eq!(block.recommended_depth, 2, "{}", dir.display());
+            }
             let request = text_request("a question of several words");
             let (_, expected) = run(&provider, &asking(&request, Speculative::Off));
             provider.clear_prefix_cache();

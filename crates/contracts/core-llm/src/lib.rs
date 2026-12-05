@@ -120,11 +120,12 @@ pub use adapter::{
 };
 pub use block_draft::{
     block_draft_capabilities, block_draft_capabilities_for_tier, block_draft_refusal_reason,
-    BlockDraftConfig, BlockDraftFamily, BlockDraftFormat, BlockDraftHead, BlockDraftLoadGroup,
-    BlockDraftPrecision, BlockDraftRefusal, BlockDraftTarget,
-    BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH, BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH,
-    BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH, BLOCK_DRAFT_GROUP_SIZE, BLOCK_DRAFT_RECOMMENDED_DEPTH,
-    BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS, DFLASH2_CONVS,
+    measured_block_draft_capabilities, measured_block_draft_depth, BlockDraftConfig,
+    BlockDraftFamily, BlockDraftFormat, BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision,
+    BlockDraftRefusal, BlockDraftTarget, BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH,
+    BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH, BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH,
+    BLOCK_DRAFT_GROUP_SIZE, BLOCK_DRAFT_RECOMMENDED_DEPTH, BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS,
+    DFLASH2_CONVS,
 };
 pub use cancel::{
     active_load_cancel, check_load_canceled, install_load_cancel, CancelFlag, LoadCancelGuard,

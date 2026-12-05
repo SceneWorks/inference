@@ -2254,21 +2254,9 @@ impl LlamaProvider {
         })();
         let report = match outcome {
             Ok(draft) => {
-                let resident = self.model.resident_quantization();
-                let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
-                let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
-                    base_bound.max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
-                } else {
-                    base_bound
-                };
-                self.descriptor.capabilities.speculative.push(
-                    core_llm::block_draft_capabilities_for_tier(
-                        verify_bound,
-                        draft.model.config().max_depth(),
-                        recommended_depths(),
-                        resident,
-                    ),
-                );
+                let config = draft.model.config();
+                let capabilities = self.block_draft_capabilities(config.format, config.max_depth());
+                self.descriptor.capabilities.speculative.push(capabilities);
                 self.block_draft = Some(draft);
                 DraftReport::resident(source)
             }
@@ -5324,6 +5312,32 @@ impl LlamaProvider {
         if self.model.qwen4().is_some() {
             mlx_rs::memory::clear_cache();
         }
+    }
+
+    /// What a resident `format` block draft trained on blocks of `draft_max` drafts is advertised
+    /// at beside this target: up to the target's verify bound, raised for a dense target, at the
+    /// depth measured fastest for it ([`core_llm::measured_block_draft_capabilities`]).
+    fn block_draft_capabilities(
+        &self,
+        format: core_llm::BlockDraftFormat,
+        draft_max: u32,
+    ) -> core_llm::ProposerCapabilities {
+        let resident = self.model.resident_quantization();
+        let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
+        let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
+            base_bound.max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
+        } else {
+            base_bound
+        };
+        core_llm::measured_block_draft_capabilities(
+            verify_bound,
+            draft_max,
+            recommended_depths(),
+            core_llm::DecodeBackend::Mlx,
+            self.model.block_draft_family(),
+            format,
+            resident,
+        )
     }
 
     /// Whether `auto` runs this provider's resident block draft ahead of MTP (SW-7200): the

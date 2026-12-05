@@ -374,6 +374,39 @@ fn the_advertisement_is_bounded_by_the_verify_depth_and_the_trained_block() {
     assert_eq!(depths.with_block_draft_bf16(1).block_draft_bf16, 4);
     let bf16_configured =
         block_draft_capabilities_for_tier(15, 15, &configured, crate::ResidentQuantization::Dense);
+    // A depth measured faster for one backend, target family and draft format replaces the bf16
+    // default there only.
+    use crate::{
+        measured_block_draft_capabilities as measured, BlockDraftFamily as Family,
+        BlockDraftFormat as Format, DecodeBackend as Backend, ResidentQuantization as R,
+    };
+    let qwen4_mac = |format, resident| {
+        let cap = measured(
+            12,
+            7,
+            &depths,
+            Backend::Mlx,
+            Family::Qwen4,
+            format,
+            resident,
+        );
+        (cap.max_depth, cap.recommended_depth)
+    };
+    assert_eq!(qwen4_mac(Format::DFlash2, R::Dense), (7, 2));
+    assert_eq!(qwen4_mac(Format::DFlash2, R::Bits(4)), (7, 4));
+    assert_eq!(qwen4_mac(Format::DSpine, R::Dense), (7, 7));
+    for (backend, family) in [
+        (Backend::CandleCuda, Family::Qwen4),
+        (Backend::Mlx, Family::Qwen35),
+        (Backend::CandleCuda, Family::Qwen35),
+    ] {
+        let cap = measured(12, 7, &depths, backend, family, Format::DFlash2, R::Dense);
+        assert_eq!(
+            (cap.max_depth, cap.recommended_depth),
+            (7, 7),
+            "{backend:?} {family:?}"
+        );
+    }
     assert_eq!(
         (bf16_configured.max_depth, bf16_configured.recommended_depth),
         (15, 12)
