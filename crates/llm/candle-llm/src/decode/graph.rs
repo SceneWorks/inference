@@ -52,12 +52,11 @@
 //!
 //! ## Verification before trust
 //! A graph is only ever used after two bit-exact self-checks, at the capture step and at the
-//! first replay (a *new* position): each runs the eager step, rolls the cache back, launches
-//! the graph at the same position, compares every logit (and hidden) element on the device,
-//! then rolls back and re-runs the eager step so the cache holds the eager state. Any
+//! first replay (a *new* position): each launches the graph, rolls the cache back, runs the eager
+//! step at the same position and compares every logit (and hidden) element on the device. The
+//! eager step comes last, so the cache holds its state and the caller gets its outputs. Any
 //! difference — a stale scalar, a reallocated temporary, an unstable state address — throws
-//! the graph away, keeps the eager result and names the reason. The reference path is never
-//! changed by the runner (E2).
+//! the graph away and names the reason. The reference path is never changed by the runner (E2).
 //!
 //! ## Fallback, never failure
 //! Every refusal is a **named** reason on the per-thread [`GraphTally`], reported per request
@@ -135,7 +134,8 @@ pub const REASON_FLASH_ATTN_STREAM: &str = "flash_attn_stream";
 /// Fallback reason: the step shape is not capturable (empty, or more tokens than
 /// [`GraphRunner::MAX_CAPTURED_TOKENS`] — a prefill is never captured).
 pub const REASON_SHAPE: &str = "shape";
-/// Fallback reason: the cache cannot roll back to the step start, so the self-check cannot run.
+/// Fallback reason: the cache could not take a step of this length back
+/// ([`DecodeCache::can_take_back`]), so the self-check cannot run.
 pub const REASON_ROLLBACK_UNAVAILABLE: &str = "rollback_unavailable";
 /// Fallback reason: the runner could not prepare or read back a graph step — allocating or
 /// filling the staging tensors (tokens, positions), the cache's replay bookkeeping, or copying
@@ -313,7 +313,7 @@ pub struct GraphTally {
     /// Graph launches that ran a step: every replay, the first-replay self-check included.
     pub replayed: u64,
     /// Eager executions of a step through the runner: fallbacks, warm-ups, prefills, and each
-    /// self-check's eager reference and eager re-run.
+    /// self-check's eager step.
     pub eager: u64,
     /// Graphs that passed both self-checks (at most one per step shape).
     pub captured: u64,
@@ -1326,31 +1326,57 @@ pub(crate) mod cuda {
         }
     }
 
-    /// A captured, verified graph for one step shape, with the staging tensors its kernels read
-    /// and write.
-    pub(super) struct Captured {
-        graph: Graph,
+    /// What the kernels of one step shape read and write: its ids, logits and hidden rows.
+    #[derive(Clone)]
+    pub(super) struct Staging {
         ids: Tensor,
         logits: Tensor,
         hidden: Option<Tensor>,
-        /// Replays served so far; the first one is still verified against eager.
-        replays: u64,
     }
 
-    impl Captured {
-        fn staging_bytes(&self) -> usize {
+    impl Staging {
+        /// For steps of `tokens` ids with outputs like `out`.
+        fn like(out: &StepOutput, tokens: usize, device: &Device) -> Result<Self> {
+            Ok(Self {
+                ids: Tensor::zeros((1, tokens), DType::U32, device)?,
+                logits: out.logits.zeros_like()?,
+                hidden: match &out.hidden {
+                    Some(h) => Some(h.zeros_like()?),
+                    None => None,
+                },
+            })
+        }
+
+        fn bytes(&self) -> usize {
             tensor_bytes(&self.ids)
                 .saturating_add(tensor_bytes(&self.logits))
                 .saturating_add(self.hidden.as_ref().map_or(0, tensor_bytes))
         }
     }
 
+    /// A captured, verified graph for one step shape.
+    pub(super) struct Captured {
+        graph: Graph,
+        staging: Staging,
+        /// Replays served so far; the first one is still verified against eager.
+        replays: u64,
+    }
+
     /// Per-shape progress: an eager warm-up seen, or a graph held.
     pub(super) enum Shape {
-        /// One eager step of this shape has run (kernels compiled); the next one captures.
-        Warmed,
+        /// One eager step of this shape has run (kernels compiled), whose outputs fit the staging;
+        /// the next one captures.
+        Warmed(Staging),
         Graph(Captured),
+        /// The graph of a wider step has run this many steps of the shape.
+        Padded(u32),
     }
+
+    /// How many steps of a shape a wider one's graph runs, and how many tokens wider it may be. A
+    /// token more costs a step of Qwen4 about 1.5 ms, a graph of its own 150 ms: the wider graph costs
+    /// as much after a hundred steps that are one token short, and after thirty that are three.
+    pub(super) const PADDED_STEPS: u32 = 32;
+    const PADDED_TOKENS: usize = 3;
 
     pub(super) struct CapturedTree {
         graph: Graph,
@@ -1390,6 +1416,16 @@ pub(crate) mod cuda {
             self.tree_shapes.clear();
         }
 
+        /// The narrowest graph that can run a step of shape `key` with its last token repeated.
+        fn wider(&self, key: ShapeKey) -> Option<ShapeKey> {
+            if key.tokens < 2 || key.scope != LogitsScope::All {
+                return None;
+            }
+            (key.tokens + 1..=key.tokens + PADDED_TOKENS)
+                .map(|tokens| ShapeKey { tokens, ..key })
+                .find(|key| matches!(self.shapes.get(key), Some(Shape::Graph(c)) if c.replays > 0))
+        }
+
         pub(super) fn graphs(&self) -> usize {
             self.shapes
                 .values()
@@ -1407,8 +1443,10 @@ pub(crate) mod cuda {
                 .shapes
                 .values()
                 .map(|s| match s {
-                    Shape::Graph(c) => c.staging_bytes(),
-                    Shape::Warmed => 0,
+                    Shape::Graph(Captured { staging, .. }) | Shape::Warmed(staging) => {
+                        staging.bytes()
+                    }
+                    Shape::Padded(_) => 0,
                 })
                 .fold(0usize, usize::saturating_add);
             let tree_staging = self
@@ -1705,26 +1743,28 @@ pub(crate) mod cuda {
         })
     }
 
-    /// The eager reference of a self-check: run the eager step at `base`, then roll the cache
-    /// back to `base` for the graph to run the same position. `Err(out)` when the cache cannot
-    /// roll back: the runner is refused and `out` — the eager step, which the cache holds — is
-    /// the step's answer.
-    fn eager_reference<M: StepModel>(
+    /// The end of every self-check: take the cache back to `base`, where the graph just ran the step,
+    /// and run it eagerly there. The cache keeps the eager step's state — a replay that wrote a stale
+    /// position can still match eager's outputs this once — and the caller gets its outputs. The flag
+    /// says whether the graph's outputs, in `graph`, are the same; the runner is refused if not.
+    fn check<M: StepModel>(
         runner: &GraphRunner<'_, M>,
         cache: &mut M::Cache,
         request: StepRequest<'_>,
         base: i32,
-    ) -> Result<std::result::Result<StepOutput, StepOutput>> {
-        let _timed = event("graph: eager step to compare with", 0);
+        graph: &StepOutput,
+        what: &str,
+    ) -> Result<(StepOutput, bool)> {
+        restore(runner, cache, base, what)?;
+        let timed = event("graph: eager step to compare with", 0);
         let eager = runner.model.forward_step(cache, request)?;
-        if let Err(e) = cache.rollback_to(base) {
-            eprintln!("[cuda-graph] cannot roll back for the self-check: {e}");
-            refuse(runner, REASON_ROLLBACK_UNAVAILABLE);
-            note_eager(Some(REASON_ROLLBACK_UNAVAILABLE));
-            return Ok(Err(eager));
+        drop(timed);
+        let refused = self_check(graph, &eager, what);
+        note_eager(refused);
+        if let Some(reason) = refused {
+            refuse(runner, reason);
         }
-        note_eager(None);
-        Ok(Ok(eager))
+        Ok((eager, refused.is_none()))
     }
 
     /// Compare the graph's outputs with the eager reference: `None` when bit-identical, the
@@ -1762,15 +1802,23 @@ pub(crate) mod cuda {
         let model = runner.model;
         enum Plan {
             WarmUp,
-            Capture,
+            Capture(Staging),
             VerifyReplay,
             Replay,
+            Padded(ShapeKey, u32),
         }
         let plan = {
             let inner = runner.inner.borrow();
+            let padded = |steps| match inner.cuda.wider(key) {
+                Some(wider) if steps < PADDED_STEPS && cache.can_take_back(wider.tokens) => {
+                    Plan::Padded(wider, steps)
+                }
+                _ => Plan::WarmUp,
+            };
             match inner.cuda.shapes.get(&key) {
-                None => Plan::WarmUp,
-                Some(Shape::Warmed) => Plan::Capture,
+                None => padded(0),
+                Some(Shape::Padded(steps)) => padded(*steps),
+                Some(Shape::Warmed(staging)) => Plan::Capture(staging.clone()),
                 Some(Shape::Graph(c)) if c.replays == 0 => Plan::VerifyReplay,
                 Some(Shape::Graph(_)) => Plan::Replay,
             }
@@ -1786,6 +1834,12 @@ pub(crate) mod cuda {
             note_eager(None);
             return Ok(out);
         }
+        // A check launches the graph before it runs the eager step.
+        if matches!(plan, Plan::WarmUp) && !cache.can_take_back(key.tokens) {
+            refuse(runner, REASON_ROLLBACK_UNAVAILABLE);
+            note_eager(Some(REASON_ROLLBACK_UNAVAILABLE));
+            return model.forward_step(cache, request);
+        }
         match plan {
             Plan::WarmUp => {
                 // The step's host data goes up first, outside the guard (see `guarded_request`).
@@ -1794,70 +1848,46 @@ pub(crate) mod cuda {
                 let request = guarded_request(&request, &ids);
                 // Under the parameter-cache guard: every layout parameter this shape's step uploads
                 // lands in the cache the capture step then reuses (see the module docs).
-                let _htod = dev.enable_cuda_graph_htod_cache();
-                let _timed = event("graph: eager step before recording", key.tokens);
-                let out = model.forward_step(cache, request)?;
-                note_eager(None);
-                runner
-                    .inner
-                    .borrow_mut()
-                    .cuda
-                    .shapes
-                    .insert(key, Shape::Warmed);
-                Ok(out)
-            }
-            Plan::Capture => {
-                // The step's host data goes up first, outside the guard (see `guarded_request`).
-                let ids = request.tokens.ids(&device)?;
-                model.stage_step(cache, &request.tokens)?;
-                let request = guarded_request(&request, &ids);
-                // The guard spans the eager reference and the recording: the recording must find
-                // every layout parameter cached (a miss fails the step, never records an upload).
                 let htod = dev.enable_cuda_graph_htod_cache();
-                // The eager reference first: the warm-up proved the step runs, its outputs give
-                // the staging tensors their shapes, and it is what the caller gets either way.
-                let eager = match eager_reference(runner, cache, request.clone(), base)? {
-                    Ok(eager) => eager,
-                    Err(eager) => return Ok(eager),
-                };
-                // Staging, outside the capture: the id / output tensors the graph reads and
-                // writes, the step's tokens and positions. Nothing here advances the cache.
-                let staged = (|| -> Result<(Tensor, Tensor, Option<Tensor>)> {
-                    let ids = Tensor::zeros((1, key.tokens), DType::U32, &device)?;
-                    let logits = eager.logits.zeros_like()?;
-                    let hidden = match &eager.hidden {
-                        Some(h) => Some(h.zeros_like()?),
-                        None => None,
-                    };
-                    stage_tokens(&ids, &request.tokens, &device)?;
-                    model.stage_step(cache, &request.tokens)?;
-                    Ok((ids, logits, hidden))
-                })();
-                let (ids, logits, hidden) = match staged {
-                    Ok(s) => s,
+                let timed = event("graph: eager step before recording", key.tokens);
+                let out = model.forward_step(cache, request)?;
+                drop(timed);
+                drop(htod);
+                match Staging::like(&out, key.tokens, &device) {
+                    Ok(staging) => {
+                        let mut inner = runner.inner.borrow_mut();
+                        inner.cuda.shapes.insert(key, Shape::Warmed(staging));
+                        note_eager(None);
+                    }
                     Err(e) => {
                         eprintln!("[cuda-graph] staging the capture failed: {e}");
-                        return fall_back(runner, cache, request, base, REASON_STAGING_FAILED);
+                        refuse(runner, REASON_STAGING_FAILED);
+                        note_eager(Some(REASON_STAGING_FAILED));
                     }
-                };
+                }
+                Ok(out)
+            }
+            Plan::Capture(staging) => {
+                // The step's host data goes up first, outside the guard (see `guarded_request`), its
+                // tokens into the tensor the graph reads. Nothing here advances the cache.
+                let staged = stage_tokens(&staging.ids, &request.tokens, &device)
+                    .and_then(|()| model.stage_step(cache, &request.tokens));
+                if let Err(e) = staged {
+                    eprintln!("[cuda-graph] staging the capture failed: {e}");
+                    return fall_back(runner, cache, request, base, REASON_STAGING_FAILED);
+                }
+                let request = guarded_request(&request, &staging.ids);
+                // The recording must find every layout parameter cached (a miss fails the step,
+                // never records an upload).
+                let htod = dev.enable_cuda_graph_htod_cache();
                 let reserved_before = reserved_graph_mem(&dev).unwrap_or(0);
                 let timed = event("graph: record", key.tokens);
                 let captured = capture(&dev, || {
-                    let out = model.forward_step(
-                        cache,
-                        StepRequest {
-                            tokens: StepTokens::Device(&ids),
-                            scope: request.scope,
-                            want_hidden: request.want_hidden,
-                            prefill: request.prefill,
-                            snapshot_at: request.snapshot_at,
-                            snapshot_points: request.snapshot_points.clone(),
-                        },
-                    )?;
-                    stage_outputs(&logits, hidden.as_ref(), out)
+                    let out = model.forward_step(cache, request.clone())?;
+                    stage_outputs(&staging.logits, staging.hidden.as_ref(), out)
                 });
-                drop(htod);
                 drop(timed);
+                drop(htod);
                 // From here every failure falls back through `fall_back`, which takes the cache
                 // back to the step start: the recording advanced its Rust-side state (or part of
                 // it, on a failed step), and a launch wrote its device state.
@@ -1892,66 +1922,57 @@ pub(crate) mod cuda {
                 }
                 drop(timed);
                 let launched = StepOutput {
-                    logits: logits.clone(),
-                    hidden: hidden.clone(),
+                    logits: staging.logits.clone(),
+                    hidden: staging.hidden.clone(),
                 };
                 let what = format!("the capture check of the {}-token step", key.tokens);
-                if let Some(reason) = self_check(&launched, &eager, &what) {
-                    drop(graph);
-                    return fall_back(runner, cache, request, base, reason);
+                let (eager, same) = check(runner, cache, request, base, &launched, &what)?;
+                if same {
+                    let reserved_after = reserved_graph_mem(&dev).unwrap_or(reserved_before);
+                    let mut inner = runner.inner.borrow_mut();
+                    inner.cuda.graph_reserved_bytes = inner
+                        .cuda
+                        .graph_reserved_bytes
+                        .saturating_add(reserved_after.saturating_sub(reserved_before) as usize);
+                    inner.cuda.shapes.insert(
+                        key,
+                        Shape::Graph(Captured {
+                            graph,
+                            staging,
+                            replays: 0,
+                        }),
+                    );
                 }
-                // Verified: leave the eager step's state in the cache (the launch wrote the same
-                // positions) and keep the graph for its first replay.
-                restore(runner, cache, base, "the capture check")?;
-                let _timed = event("graph: eager step to keep", key.tokens);
-                let eager = model.forward_step(cache, request)?;
-                note_eager(None);
-                let reserved_after = reserved_graph_mem(&dev).unwrap_or(reserved_before);
-                let mut inner = runner.inner.borrow_mut();
-                inner.cuda.graph_reserved_bytes = inner
-                    .cuda
-                    .graph_reserved_bytes
-                    .saturating_add(reserved_after.saturating_sub(reserved_before) as usize);
-                inner.cuda.shapes.insert(
-                    key,
-                    Shape::Graph(Captured {
-                        graph,
-                        ids,
-                        logits,
-                        hidden,
-                        replays: 0,
-                    }),
-                );
                 Ok(eager)
             }
             Plan::VerifyReplay => {
                 // The first replay at a *new* position is verified against eager — the check
                 // that catches a stale scalar or an unstable state address, which the capture
-                // step's own check (same inputs, same position) cannot. Eager first: until the
-                // replay runs, a cache that cannot roll back still holds the eager step.
-                let eager = match eager_reference(runner, cache, request.clone(), base)? {
-                    Ok(eager) => eager,
-                    Err(eager) => return Ok(eager),
-                };
+                // step's own check (same inputs, same position) cannot.
                 let replayed = match replay(runner, cache, &request, key) {
                     Ok(out) => out,
                     Err(reason) => return fall_back(runner, cache, request, base, reason),
                 };
                 let what = format!("the first replay of the {}-token step", key.tokens);
-                if let Some(reason) = self_check(&replayed, &eager, &what) {
-                    return fall_back(runner, cache, request, base, reason);
-                }
-                // Verified: leave the eager step's state in the cache — a replay that wrote a
-                // stale position can still match eager's outputs this once.
-                restore(runner, cache, base, "the first-replay check")?;
-                let _timed = event("graph: eager step to keep", key.tokens);
-                let eager = model.forward_step(cache, request)?;
-                note_eager(None);
-                note_captured();
-                if let Some(Shape::Graph(c)) = runner.inner.borrow_mut().cuda.shapes.get_mut(&key) {
-                    c.replays = 1;
+                let (eager, same) = check(runner, cache, request, base, &replayed, &what)?;
+                if same {
+                    note_captured();
+                    let mut inner = runner.inner.borrow_mut();
+                    if let Some(Shape::Graph(c)) = inner.cuda.shapes.get_mut(&key) {
+                        c.replays = 1;
+                    }
                 }
                 Ok(eager)
+            }
+            Plan::Padded(wider, steps) => {
+                match replay_padded(runner, cache, &request, base, wider) {
+                    Ok(out) => {
+                        let mut inner = runner.inner.borrow_mut();
+                        inner.cuda.shapes.insert(key, Shape::Padded(steps + 1));
+                        Ok(out)
+                    }
+                    Err(reason) => fall_back(runner, cache, request, base, reason),
+                }
             }
             Plan::Replay => match replay(runner, cache, &request, key) {
                 Ok(out) => {
@@ -2002,7 +2023,7 @@ pub(crate) mod cuda {
             );
             return Err(REASON_LAUNCH_FAILED);
         };
-        let staged = stage_tokens(&c.ids, &request.tokens, runner.model.device())
+        let staged = stage_tokens(&c.staging.ids, &request.tokens, runner.model.device())
             .and_then(|()| runner.model.stage_step(cache, &request.tokens))
             .and_then(|()| cache.replay_advance(key.tokens));
         if let Err(e) = staged {
@@ -2013,7 +2034,7 @@ pub(crate) mod cuda {
             eprintln!("[cuda-graph] launch failed: {e:?}");
             return Err(REASON_LAUNCH_FAILED);
         }
-        match copy_outputs(&c.logits, c.hidden.as_ref()) {
+        match copy_outputs(&c.staging.logits, c.staging.hidden.as_ref()) {
             Ok(out) => {
                 note_replayed();
                 Ok(out)
@@ -2023,6 +2044,53 @@ pub(crate) mod cuda {
                 Err(REASON_STAGING_FAILED)
             }
         }
+    }
+
+    /// [`replay`] of a step by the graph of a wider one: the last token is repeated, and what came of
+    /// the repeats is left out of the outputs and taken back from the cache.
+    fn replay_padded<M: StepModel>(
+        runner: &GraphRunner<'_, M>,
+        cache: &mut M::Cache,
+        request: &StepRequest<'_>,
+        base: i32,
+        wider: ShapeKey,
+    ) -> std::result::Result<StepOutput, &'static str> {
+        let failed = |e: Error| {
+            eprintln!("[cuda-graph] padding the step failed: {e}");
+            REASON_STAGING_FAILED
+        };
+        let (on_host, on_device);
+        let (tokens, n) = match &request.tokens {
+            StepTokens::Host(ids) => {
+                let mut padded = ids.to_vec();
+                padded.resize(wider.tokens, *ids.last().expect("a step has tokens"));
+                on_host = padded;
+                (StepTokens::Host(&on_host), ids.len())
+            }
+            StepTokens::Device(ids) => {
+                let pad = || -> Result<(Tensor, usize)> {
+                    let n = ids.dim(1)?;
+                    let repeats = ids.narrow(1, n - 1, 1)?.repeat((1, wider.tokens - n))?;
+                    Ok((Tensor::cat(&[*ids, &repeats], 1)?, n))
+                };
+                let (padded, n) = pad().map_err(failed)?;
+                on_device = padded;
+                (StepTokens::Device(&on_device), n)
+            }
+        };
+        let padded = StepRequest {
+            tokens,
+            ..request.clone()
+        };
+        let out = replay(runner, cache, &padded, wider)?;
+        let trim = || -> Result<StepOutput> {
+            cache.rollback_to(base + n as i32)?;
+            Ok(StepOutput {
+                logits: out.logits.narrow(1, 0, n)?,
+                hidden: out.hidden.map(|rows| rows.narrow(1, 0, n)).transpose()?,
+            })
+        };
+        trim().map_err(failed)
     }
 
     fn trim_tree_output(out: TreeOutput, active_rows: usize) -> Result<TreeOutput> {
@@ -2733,7 +2801,7 @@ mod tests {
 // Every `unsafe` block here carries the invariant it relies on (sc-27399, sc-27400).
 #[warn(clippy::undocumented_unsafe_blocks)]
 mod cuda_tests {
-    use super::cuda::{bit_identical, capture, Abandoned};
+    use super::cuda::{bit_identical, capture, Abandoned, PADDED_STEPS};
     use super::*;
     use crate::decode::cancel::CancelFlag;
     use crate::decode::engine::{
@@ -3152,6 +3220,7 @@ mod cuda_tests {
         len: i32,
         /// `(position, copy of the state at that position)`, newest last.
         checkpoints: Vec<(i32, Tensor)>,
+        forgetful: bool,
         support: std::result::Result<(), &'static str>,
         /// The fallback test: keep a fresh tensor from every step (an escaping allocation).
         kept: Vec<Tensor>,
@@ -3160,10 +3229,10 @@ mod cuda_tests {
 
     impl SyntheticCache {
         fn checkpoint(&mut self) -> Result<()> {
-            if capturing() {
+            if capturing() || self.forgetful {
                 // A real stable-address cache writes its checkpoint into a preallocated ring
-                // slot; this mock skips the copy inside a capture (the runner's
-                // `replay_advance` takes the checkpoint outside it).
+                // slot; this mock skips the copy inside a capture (the staging before it and the
+                // runner's `replay_advance` take the checkpoint outside it).
                 return Ok(());
             }
             if self.checkpoints.last().is_some_and(|(p, _)| *p == self.len) {
@@ -3205,6 +3274,9 @@ mod cuda_tests {
             self.len = n;
             Ok(())
         }
+        fn can_take_back(&self, _: usize) -> bool {
+            !self.forgetful
+        }
         fn reset(&mut self) {
             self.len = 0;
             self.checkpoints.clear();
@@ -3226,7 +3298,7 @@ mod cuda_tests {
             if !capturing() {
                 self.staged.set(self.staged.get() + 1);
             }
-            Ok(())
+            self.checkpoint()
         }
         fn replay_advance(&mut self, n: usize) -> Result<()> {
             self.checkpoint()?;
@@ -3272,6 +3344,7 @@ mod cuda_tests {
                 state: Tensor::zeros((1, self.n), DType::F32, &self.device).unwrap(),
                 len: 0,
                 checkpoints: Vec::new(),
+                forgetful: self.misbehave.get() == Some("forgetful"),
                 support: match self.misbehave.get() {
                     Some("declared") => Err("mock_cache_declared_unstable"),
                     _ => Ok(()),
@@ -3449,10 +3522,10 @@ mod cuda_tests {
         let tally = record.cuda_graphs;
         eprintln!("[runner] synthetic decode: {}", tally.describe());
         assert_eq!(tally.captured, 1, "one graph for the 1-token shape");
-        // Prefill (5 tokens, eager) + warm-up + the capture step and the verified first replay
-        // (each an eager reference and the eager re-run that leaves the cache in the eager
-        // state): 6 eager executions; the verified replay and the other 36 decode steps replay.
-        assert_eq!(tally.eager, 6);
+        // Prefill (5 tokens, eager) + warm-up + the capture step and the verified first replay (each
+        // compared with an eager step): 4 eager executions; the verified replay and the other 36
+        // decode steps replay.
+        assert_eq!(tally.eager, 4);
         assert_eq!(tally.replayed, 37);
         assert_eq!(tally.fallback_reason, None);
         assert_eq!(tally.label(), "mixed");
@@ -3464,13 +3537,12 @@ mod cuda_tests {
             census.describe()
         );
         assert_eq!(census.refusal(), None);
-        // Model calls: prefill, warm-up, the capture step (eager reference, the recording, the
-        // eager re-run) and the verified replay's eager reference and re-run; replays never call
-        // the model.
+        // Model calls: prefill, warm-up, the capture step (the recording and the eager step) and the
+        // verified replay's eager step; replays never call the model.
         let eager_calls = model.steps.get() - steps_before;
         assert_eq!(
             eager_calls,
-            1 + 1 + 3 + 2,
+            1 + 1 + 2 + 1,
             "eager model calls through the runner"
         );
         let workspace = runner.workspace();
@@ -3585,10 +3657,10 @@ mod cuda_tests {
     }
 
     /// Every fallback is named and never fails the request: a cache that declares itself
-    /// unstable, a step that reads the device during capture, a step whose allocation escapes
-    /// the graph, a step that bakes a Rust-side scalar into the capture (caught by the first
-    /// replay's self-check). Each request finishes token-identical to the same model run bare,
-    /// on the same device, with no graph kept.
+    /// unstable, one that cannot take a step back, a step that reads the device during capture, a
+    /// step whose allocation escapes the graph, a step that bakes a Rust-side scalar into the capture
+    /// (caught by the first replay's self-check). Each request finishes token-identical to the same
+    /// model run bare, on the same device, with no graph kept.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn synthetic_misbehaviour_falls_back_with_a_named_reason() {
@@ -3601,6 +3673,7 @@ mod cuda_tests {
         // (misbehaviour, reason, graph launches: the first-replay check's own replay)
         for (misbehaviour, expected, launches) in [
             ("declared", "mock_cache_declared_unstable", 0),
+            ("forgetful", REASON_ROLLBACK_UNAVAILABLE, 0),
             ("host_read", REASON_SYNC_IN_CAPTURE, 0),
             ("escape", REASON_ALLOCATION_ESCAPED_CAPTURE, 0),
             ("scalar", REASON_REPLAY_MISMATCH, 1),
@@ -4198,6 +4271,52 @@ mod cuda_tests {
                     "{what}"
                 );
             }
+
+            // A step of two or three tokens runs on the graph of four: it gives what the wider step
+            // gives for them, and leaves the state behind its own last token. One of two tokens gets a
+            // graph of its own after many.
+            let runner = GraphRunner::new(&model);
+            let [mut cache, mut bare] = [(); 2].map(|()| {
+                let mut cache = model.new_cache_for(4_096, 4).unwrap();
+                let prompt = StepRequest::last(&long[..17]);
+                model.forward_step(&mut cache, prompt).unwrap();
+                cache
+            });
+            for step in long[17..33].chunks_exact(4) {
+                runner
+                    .forward_step(&mut cache, StepRequest::all(step))
+                    .unwrap();
+                model
+                    .forward_step(&mut bare, StepRequest::all(step))
+                    .unwrap();
+            }
+            assert_eq!(runner.captured_graphs(), 1);
+            let start = graph_tally();
+            let widths = [2].repeat(PADDED_STEPS as usize).into_iter();
+            for rows in widths.chain([3, 4, 3]) {
+                let at = bare.len() as usize;
+                let what = format!("qwen4 {dtype:?}, {rows} tokens at {at} on a graph of four");
+                let step = &long[at..at + rows];
+                let graph = runner
+                    .forward_step(&mut cache, StepRequest::all(step))
+                    .unwrap();
+                let wide = [step, &[step[rows - 1]].repeat(4 - rows)].concat();
+                let eager = model
+                    .forward_step(&mut bare, StepRequest::all(&wide))
+                    .unwrap();
+                bare.rollback_to((at + rows) as i32).unwrap();
+                let eager = eager.logits.narrow(1, 0, rows).unwrap();
+                assert!(bit_identical(&graph.logits, &eager).unwrap(), "{what}");
+                assert_eq!(cache.len(), bare.len(), "{what}");
+            }
+            let tally = graph_tally().since(&start);
+            assert_eq!((tally.eager, tally.fallback_reason), (0, None));
+            assert_eq!(tally.replayed, u64::from(PADDED_STEPS) + 3);
+            let at = cache.len() as usize;
+            runner
+                .forward_step(&mut cache, StepRequest::all(&long[at..at + 2]))
+                .unwrap();
+            assert_eq!(graph_tally().since(&start).eager, 1);
         }
 
         #[cfg(feature = "model-inference-proof")]
