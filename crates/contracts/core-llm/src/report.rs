@@ -350,7 +350,10 @@ pub struct DecodeReport {
     /// on a stop token, a stop string or a cancel (MLX pipelined decode, story sc-24439) — never
     /// emitted. `0` on a loop that does not look ahead (every Candle path).
     pub discarded_forwards: u64,
-    /// Tokens generated when the pause this request ended in began; `None` if it ended drafting.
+    /// Tokens generated when the pause this request ended in began. `None` if no running proposer
+    /// was paused, or it resumed: a request that starts plain and whose tries of its proposer all
+    /// fail has `None` here and says so in [`adaptive_speculative`](Self::adaptive_speculative)'s
+    /// `plain_reason`.
     ///
     /// `auto` pauses a proposer that loses to plain decoding (sc-24446, E5; SW-7386) on its
     /// measured gain or, where timing could not decide, on its static break-even

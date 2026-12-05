@@ -932,7 +932,10 @@ pub fn with_decode_clock<R>(clock: Option<Rc<dyn DecodeClock>>, f: impl FnOnce()
 /// Times a verify shape (`1 + drafts` tokens) must have run in a request before a step of that
 /// shape is timed: Candle's CUDA-graph runner spends a shape's first three steps on an eager
 /// warm-up, the capture and a verified first replay; other backends need one (kernel selection
-/// or compilation, allocator growth), so three is the common bound.
+/// or compilation, allocator growth), so three is the common bound. The runner may first run a
+/// shape on a wider one's graph for a while and do this work later, so its engine also names each
+/// step that did it
+/// ([`note_step_untimed`](AdaptiveSpeculativeController::note_step_untimed)).
 pub const SHAPE_WARMUP_STEPS: u32 = 3;
 
 /// Timed plain steps a timed `auto` request takes before its first proposal: the samples its

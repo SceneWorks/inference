@@ -914,6 +914,7 @@ pub struct AdaptiveSpeculativeController {
     tree_resizes: u32,
     prev_tree_baseline: Option<(u32, f64)>,
     pending_tree_rows: Option<usize>,
+    pending_untimed: bool,
 
     probe_steps: u32,
     plain_ns: Vec<u64>,
@@ -1050,6 +1051,7 @@ impl AdaptiveSpeculativeController {
                 tree_resizes: 0,
                 prev_tree_baseline: None,
                 pending_tree_rows: None,
+                pending_untimed: false,
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -1151,6 +1153,7 @@ impl AdaptiveSpeculativeController {
                 tree_resizes: 0,
                 prev_tree_baseline: None,
                 pending_tree_rows: None,
+                pending_untimed: false,
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -1240,6 +1243,7 @@ impl AdaptiveSpeculativeController {
             tree_resizes: 0,
             prev_tree_baseline: None,
             pending_tree_rows: None,
+            pending_untimed: false,
             probe_steps: 0,
             plain_ns: Vec::new(),
             shapes: Vec::new(),
@@ -1349,6 +1353,14 @@ impl AdaptiveSpeculativeController {
         self.pending_tree_rows = Some(verified_rows);
     }
 
+    /// Say that the upcoming [`observe_step`](Self::observe_step) did one-time work, so its time is
+    /// not what a step of its shape costs: a CUDA-graph runner records a shape's graph when it
+    /// decides to, not at the shape's first steps only
+    /// ([`SHAPE_WARMUP_STEPS`](super::SHAPE_WARMUP_STEPS)).
+    pub fn note_step_untimed(&mut self) {
+        self.pending_untimed = true;
+    }
+
     /// Provisioned tree candidate bound (`0` when tree verification is disabled).
     pub fn provisioned_tree_rows(&self) -> u32 {
         self.provisioned_tree_rows
@@ -1451,7 +1463,8 @@ impl AdaptiveSpeculativeController {
         self.demoted || self.pause.is_some()
     }
 
-    /// The generated tokens at which a losing proposer was paused, where it did not resume since
+    /// The generated tokens at which a losing proposer was paused. `None` where no running proposer
+    /// was paused, as in a request that [started plain](Self::starting_plain), or it resumed
     /// ([`DecodeReport::speculative_demoted_at`](crate::DecodeReport::speculative_demoted_at)).
     pub fn paused_at(&self) -> Option<u64> {
         self.pause
@@ -1496,6 +1509,7 @@ impl AdaptiveSpeculativeController {
             }
         }
         let pending_tree = self.pending_tree_rows.take();
+        let untimed = std::mem::take(&mut self.pending_untimed);
         if !self.adaptive || self.demoted {
             return AdaptiveAction::Continue;
         }
@@ -1514,8 +1528,8 @@ impl AdaptiveSpeculativeController {
             0
         };
         let step_work_ns = total_ns.saturating_sub(switch_overhead_ns);
-        let elapsed_ns =
-            (self.timed && step_work_ns > 0 && seen >= SHAPE_WARMUP_STEPS).then_some(step_work_ns);
+        let warm = seen >= SHAPE_WARMUP_STEPS && !untimed;
+        let elapsed_ns = (self.timed && step_work_ns > 0 && warm).then_some(step_work_ns);
         if input.drafts == 0 {
             self.note_plain_ns(elapsed_ns);
         }
@@ -2892,6 +2906,15 @@ impl AdaptiveSpeculativeController {
         pause.failed += 1;
         pause.guess = None;
         let (failed, wait) = (pause.failed, pause.wait);
+        let reason = format!(
+            "paused `{}` did not gain in {failed} tries; the last: {seen}; the next after {wait} \
+             plain tokens",
+            proposer.label()
+        );
+        // What the request began with is no longer why it decodes plain.
+        if pause.at == 0 {
+            self.plain_reason = Some(reason.clone());
+        }
         // The try's own start, and the outcome of the one before it in this pause: a long reply
         // has many, and one entry that counts them says as much.
         self.events.pop();
@@ -2906,11 +2929,7 @@ impl AdaptiveSpeculativeController {
             from_depth: depth,
             to_proposer: ProposerKind::None,
             to_depth: 0,
-            reason: format!(
-                "paused `{}` did not gain in {failed} tries; the last: {seen}; the next after \
-                 {wait} plain tokens",
-                proposer.label()
-            ),
+            reason,
         });
         AdaptiveAction::SwitchProposer {
             from: proposer,
@@ -4244,6 +4263,29 @@ mod tests {
         );
     }
 
+    /// A shape's graph may be recorded long after its first steps: the engine says which steps did
+    /// that, and a window is judged by the others.
+    #[test]
+    fn a_step_that_did_one_time_work_is_not_timed() {
+        // 1.75 tokens in 14 ms beat plain steps of 10 ms. Three steps of 50 ms in a window of sixteen
+        // are too many and too short to be taken for stalls.
+        let (accepts, usual, recording) = ([3, 0, 0, 0], [10, 11, 13, 14], [50; 4]);
+        for (marked, steps, ms, gains) in [(true, 13, 13 * 14, true), (false, 16, 332, false)] {
+            let mut run = Depths::new();
+            for step in 0..48 {
+                let late = (32..35).contains(&step);
+                if late && marked {
+                    run.ctrl.note_step_untimed();
+                }
+                run.step(&accepts, if late { recording } else { usual });
+            }
+            let judged = run.ctrl.last_monitor_decision().unwrap();
+            assert_eq!((judged.window, judged.timed_steps), (3, steps));
+            assert_eq!(judged.timed_ns, ms * 1_000_000);
+            assert_eq!(judged.gain().unwrap() > 1.0, gains, "{judged:?}");
+        }
+    }
+
     /// A request that starts plain drafts after its first tokens, where a try of its head gains. It
     /// has lost nothing before, and says so.
     #[test]
@@ -4271,6 +4313,12 @@ mod tests {
             );
             assert_eq!(report.events[1].kind, AdaptiveEventKind::FallbackToPlain);
             assert_eq!(report.events[1].token_offset, 0);
+            // A try that fails is why it stays plain; its head never ran, so it was not paused.
+            if let Some(why) = report.plain_reason {
+                assert_eq!(why, report.events.last().unwrap().reason);
+                assert!(why.contains("did not gain in 1 tries"), "{why}");
+            }
+            assert_eq!(run.ctrl.paused_at(), None);
         }
 
         // Lookup starts where it would have gained, long before the head is tried.
