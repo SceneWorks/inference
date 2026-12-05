@@ -399,7 +399,7 @@ fn schema_constraint_applies_after_reasoning_closes_and_survives_rewind() {
     let checkpoint = mask.checkpoint();
     let m = mask.allowed().to_vec();
     assert!(m[3], "the answer opens with the schema's first key");
-    assert!(!m[2], "no whitespace after </think>");
+    assert!(m[2], "bounded whitespace may precede the answer");
     assert!(!m[7], "an undeclared key is masked");
     mask.accept(3);
     mask.accept(4);
@@ -408,7 +408,7 @@ fn schema_constraint_applies_after_reasoning_closes_and_survives_rewind() {
     mask.rewind(checkpoint);
     let m = mask.allowed().to_vec();
     assert!(
-        m[3] && !m[6] && !m[2],
+        m[3] && !m[6] && !m[7],
         "rewind restores the schema state, not plain JSON"
     );
 }
