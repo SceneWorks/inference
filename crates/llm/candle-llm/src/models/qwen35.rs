@@ -4600,7 +4600,7 @@ impl Qwen35Mtp {
         Self::check_rows(embeddings, previous_hidden)?;
         let piece = match &self.fusion {
             MtpFusion::Joined { .. } => rows,
-            MtpFusion::Streams(_) => qwen4::PREFILL_CHUNK,
+            MtpFusion::Streams(_) => qwen4::prefill_chunk(),
         };
         for at in (0..rows).step_by(piece) {
             if at > 0 {
@@ -5802,7 +5802,7 @@ impl Qwen35Model {
     /// head reads where the other decoders' passes return hidden states still to be normalized,
     /// and the rows `kept` asks for.
     ///
-    /// A long prompt runs in pieces of [`qwen4::PREFILL_CHUNK`] tokens, so the attention masks and
+    /// A long prompt runs in pieces of [`qwen4::prefill_chunk`] tokens, so the attention masks and
     /// every layer's streams are never held for all of it. Between them a canceled request stops
     /// with [`Error::Canceled`], and its cache is of no further use.
     fn streams_hidden(
@@ -5827,7 +5827,7 @@ impl Qwen35Model {
         state.settle()?;
         let (mut mixed, mut rows) = (Vec::new(), Vec::new());
         let (total, mut at) = (ids.len(), 0);
-        for ids in ids.chunks(qwen4::PREFILL_CHUNK) {
+        for ids in ids.chunks(qwen4::prefill_chunk()) {
             if at > 0 {
                 check_canceled()?;
             }

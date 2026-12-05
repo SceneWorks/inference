@@ -162,9 +162,9 @@ pub use message::{merged_frame_timestamps, AudioRef, Content, ImageRef, Message,
 pub use mtp_head::{
     admit_companion_head, check_companion_unused, companion_head_fallback,
     companion_head_payload_bytes, companion_head_weight_source, companion_mtp_prefix,
-    native_mtp_not_admitted, native_mtp_plan, read_companion_mtp_config, CompanionMtpGeometry,
-    NativeMtp, COMPANION_MTP_ALREADY_NATIVE, COMPANION_MTP_DROPPED, COMPANION_MTP_FAMILY_REFUSAL,
-    COMPANION_MTP_MODEL_TYPE, COMPANION_MTP_MOE_REFUSAL,
+    native_mtp_left_out, native_mtp_not_admitted, native_mtp_plan, read_companion_mtp_config,
+    CompanionMtpGeometry, NativeMtp, COMPANION_MTP_ALREADY_NATIVE, COMPANION_MTP_DROPPED,
+    COMPANION_MTP_FAMILY_REFUSAL, COMPANION_MTP_MODEL_TYPE, COMPANION_MTP_MOE_REFUSAL,
 };
 pub use output::{
     Channel, FinishReason, GenerationTimings, MtpStats, StreamEvent, TextLlmOutput, Usage,
@@ -217,12 +217,13 @@ pub use request::{
 };
 pub use resource::{
     admit_draft_load, admit_load_memory, admit_request_memory, admit_request_memory_with_geometry,
-    available_host_memory_bytes, checkpoint_payload_bytes, checkpoint_staging_bytes,
-    effective_memory_budget, estimate_chunked_request_bytes,
+    admit_working_room, available_host_memory_bytes, checkpoint_payload_bytes,
+    checkpoint_staging_bytes, effective_memory_budget, estimate_chunked_request_bytes,
     estimate_chunked_request_bytes_with_recurrent_copies, estimate_request_bytes,
     estimate_request_bytes_with_recurrent_copies, estimate_tiled_request_bytes_with_kv_bytes,
     estimate_tiled_request_bytes_with_recurrent_copies, operational_memory_override,
     tiled_prefill_activation_bytes, LlmMemoryGeometry, AVAILABLE_MEMORY_OVERRIDE,
+    DESCRIBED_PICTURE_SIDE, DESCRIBE_REQUEST_TOKENS,
 };
 pub use schedule::{Scheduler, SeqId, SeqSpec};
 pub use seal::{

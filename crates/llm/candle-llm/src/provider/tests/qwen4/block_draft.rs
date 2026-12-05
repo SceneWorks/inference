@@ -93,6 +93,27 @@ fn a_qwen4_block_draft_loads_and_a_mismatched_one_is_refused() {
     }
 }
 
+/// A named draft is loaded where the model with it leaves room to describe a picture, as the head is.
+#[test]
+fn a_draft_without_room_to_work_is_left_out() {
+    let dir = snapshot();
+    let mut spec = spec_at(dir.path(), None);
+    let target = LlamaProvider::load_memory_estimate(&spec, false).unwrap();
+    let draft = LoadSpec::dense(testdata("tiny_dflash2").display().to_string());
+    let draft = LlamaProvider::draft_memory_estimate(&draft, false, Some(&Device::Cpu)).unwrap();
+    let config = read_json(dir.path(), "config.json").unwrap();
+    let needed = target.host_required_bytes
+        + draft.host_required_bytes
+        + describe_bytes(dir.path(), &Device::Cpu, &config).unwrap();
+    spec.draft_source = Some(testdata("tiny_dflash2").display().to_string());
+    for (memory, loaded) in [(needed, true), (needed - 1, false)] {
+        let provider = with_load_budget(memory, || LlamaProvider::load(&spec)).unwrap();
+        assert!(provider.mtp.is_some());
+        assert_eq!(provider.block_draft.is_some(), loaded);
+        assert_eq!(provider.draft_report.unwrap().is_resident(), loaded);
+    }
+}
+
 /// A request that drafts with the block draft pays for the draft's own memory, and for the prompt's
 /// rows a second time, because a long prompt's pieces are joined.
 #[test]

@@ -17,6 +17,10 @@ pub(super) fn is_vision_tensor(name: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('.'))
 }
 
+/// The most attention scores an encoder computes at once for a request short of memory
+/// ([`SmallPieces`]): 50 MB of them where [`CONSTRAINED_ATTN_SCORES_BUDGET`] is 800 MB.
+const SMALL_ATTN_SCORES: usize = 4 * 1024 * 1024;
+
 /// The encoder of a loaded model.
 pub(super) struct VisionTower {
     config: Qwen35VisionConfig,
@@ -84,9 +88,51 @@ impl VisionTower {
         &self.config
     }
 
-    /// The most attention scores the encoder computes at once.
-    pub(super) fn attention_scores(&self) -> u64 {
-        self.attention_scores as u64
+    /// The most attention scores the encoder computes at once for a request of this thread.
+    pub(super) fn attention_scores(&self) -> usize {
+        if SmallPieces::active() {
+            self.attention_scores.min(SMALL_ATTN_SCORES)
+        } else {
+            self.attention_scores
+        }
+    }
+
+    /// The bytes encoding `tokens` visual tokens needs beside the encoder, with the `pixels` bytes
+    /// they are made of. `None` on overflow.
+    pub(super) fn workspace_bytes(&self, tokens: usize, pixels: u64) -> Option<u64> {
+        let cfg = &self.config;
+        let dim = |n: i32| n.max(0) as u64;
+        let layers = (cfg.depth + cfg.deepstack_visual_indexes.len() + 2) as u64;
+        let activations = (tokens as u64)
+            .checked_mul(dim(cfg.hidden_size))?
+            .checked_mul(layers)?
+            .checked_mul(4)?;
+        // The tower attends over unmerged patches, not the merged language tokens.
+        // Pricing all frames together is conservative even when attention is frame-local.
+        let merge = cfg.spatial_merge_size.max(1) as u64;
+        let patches = (tokens as u64).checked_mul(merge)?.checked_mul(merge)?;
+        // A block computes a tile of the scores at a time, of one patch's row at least.
+        let row = patches.checked_mul(dim(cfg.num_heads))?;
+        let attention = row
+            .checked_mul(patches)?
+            .min(row.max(self.attention_scores() as u64))
+            .checked_mul(12)?;
+        let mlp = patches
+            .checked_mul(dim(cfg.intermediate_size))?
+            .checked_mul(12)?;
+        pixels
+            .checked_add(activations)?
+            .checked_add(attention)?
+            .checked_add(mlp)
+    }
+
+    /// What describing a picture ([`core_llm::DESCRIBED_PICTURE_SIDE`]) needs: the encoder and its
+    /// workspace. It is freed before the prompt runs, which needs less than that.
+    fn describe_bytes(&self) -> Option<u64> {
+        let side = core_llm::DESCRIBED_PICTURE_SIDE;
+        let token = (self.config.patch_size * self.config.spatial_merge_size).max(1) as usize;
+        let workspace = self.workspace_bytes((side / token).pow(2), (side * side * 12) as u64)?;
+        self.load_bytes().checked_add(workspace)
     }
 
     /// Device bytes [`Self::get`] adds: the encoder's, unless it is loaded.
@@ -112,12 +158,7 @@ impl VisionTower {
         let source = self.source.as_ref().ok_or_else(|| {
             CoreError::Load("qwen-vl vision: the encoder has nowhere to load from".into())
         })?;
-        let tower = Arc::new(
-            source
-                .read(&self.config)
-                .map_err(to_core)?
-                .with_attention_scores(self.attention_scores),
-        );
+        let tower = Arc::new(source.read(&self.config).map_err(to_core)?);
         *slot = Some(tower.clone());
         Ok(tower)
     }
@@ -134,6 +175,20 @@ impl VisionTower {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// What the Qwen4 snapshot in `dir` needs free once it is loaded to describe a picture
+/// ([`VisionTower::describe_bytes`]); `0` without an encoder.
+pub(super) fn describe_bytes(dir: &Path, device: &Device, config: &Value) -> CoreResult<u64> {
+    // The load also takes a config that describes no encoder for a text model's.
+    let Ok(vision) = Qwen35VisionConfig::from_json(config) else {
+        return Ok(0);
+    };
+    VisionTower::on_demand(dir, device, &vision)?.map_or(Ok(0), |tower| {
+        tower
+            .describe_bytes()
+            .ok_or_else(|| CoreError::Load("the snapshot's vision encoder is too large".into()))
+    })
 }
 
 impl TowerSource {

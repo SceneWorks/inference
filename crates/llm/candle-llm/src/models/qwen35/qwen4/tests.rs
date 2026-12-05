@@ -859,6 +859,14 @@ fn a_long_prompt_runs_in_pieces() {
     let last = |logits: Tensor| gap(&logits.narrow(1, length - 301, 301).unwrap(), &pieces);
     let whole = run(&model, &mut model.new_cache(), &tokens, &[length]);
     assert_eq!(last(whole), 0.0);
+    // The smaller pieces of a request short of memory.
+    let small = {
+        let _small = SmallPieces::begin();
+        run(&model, &mut model.new_cache(), &tokens, &[length])
+    };
+    let small = last(small);
+    println!("in pieces of {SMALL_PREFILL_CHUNK}: {small:e}");
+    assert!(small < TOLERANCE && !SmallPieces::active());
 
     let embeds = model.embed_input_ids(&ids(&model, &tokens)).unwrap();
     let positions: Vec<i32> = (0..length as i32).collect();
