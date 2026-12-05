@@ -305,6 +305,7 @@ permissions:
 # serializes primary Qwen dispatches without holding the other hosts' shared lock.
 # Explicit synthetic proofs and the CPU-only primary-Mac iOS prequant routes
 # retain each run/attempt queue entry; the single primary listener serializes them.
+# The decode speed benchmark on the Mac has its own group: it shares no host with the Windows runs.
 # Every other event, profile and runner retains the shared physical-host group.
 concurrency:
   group: >-
@@ -324,7 +325,9 @@ concurrency:
         github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-tiers-mlx' &&
         'inference-qwen4-tiers-mlx' ||
         github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-tiers-candle' &&
-        'inference-qwen4-tiers-candle' || 'inference-real-weights-physical-host' }}
+        'inference-qwen4-tiers-candle' ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'decode-speedups-bench-mlx' &&
+        'inference-decode-speedups-bench-mlx' || 'inference-real-weights-physical-host' }}
   cancel-in-progress: false
 
 # BUILD ARTIFACTS OUTSIDE THE DIRECTORY `actions/checkout` CLEANS.

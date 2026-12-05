@@ -364,6 +364,9 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                 # SW-7383: one run per backend, because a backend's tiers go to one repository.
                 if event == "workflow_dispatch" and profile in ("qwen4-tiers-mlx", "qwen4-tiers-candle"):
                     expected = f"inference-{profile}"
+                # SW-7385: the Mac speed benchmark shares no host with the Windows runs.
+                if event == "workflow_dispatch" and profile == "decode-speedups-bench-mlx":
+                    expected = f"inference-{profile}"
                 # Separate runs, revisions and phases on the primary must all share one group.
                 variants = (("1", "a" * 40, "probe"), ("2", "b" * 40, "edit"),
                             ("3", "c" * 40, "imports"), ("4", "d" * 40, "full"),
