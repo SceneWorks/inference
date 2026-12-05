@@ -371,12 +371,18 @@ others, log = Path({others!r}), Path({log!r})
 held = 2 << 28  # its context
 
 
+def amount():
+    while not (text := others.read_text()):  # the test is writing it
+        pass
+    return text
+
+
 class Cuda:
     def __getattr__(self, name):
         def call(*args):
             global held
             if name == "cuMemGetInfo_v2":
-                args[0]._obj.value = (96 << 30) - held - int(others.read_text())
+                args[0]._obj.value = (96 << 30) - held - int(amount())
                 args[1]._obj.value = 96 << 30
             elif name == "cuMemAlloc_v2":
                 held += args[1].value
