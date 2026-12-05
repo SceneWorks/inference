@@ -1,6 +1,6 @@
 //! Projection over original Comfy E4M3FN, E5M2 or MXFP8 bytes. Scalar sources
 //! select floating or scaled FP8 activations. MXFP8 uses one E8M0 scale per 32 input channels.
-use crate::{Error, Result};
+use crate::{Error, KernelLaunch, Result};
 use gen_core::comfy_quant::{validate_mxfp8_geometry, ComfyQuantFormat};
 use mlx_rs::{fast::MetalKernel, ops::indexing::IndexOp, Array, Dtype};
 use std::cell::RefCell;
@@ -357,12 +357,16 @@ impl Fp8Linear {
                     .template_arg("ROW", i32::from(rowwise))
                     .template_arg("MX", mx)
                     .template_arg("E5", e5)
-                    .grid(
-                        xb.checked_mul(32).ok_or("FP8 activation grid overflow")?,
-                        m,
-                        1,
-                    )
-                    .thread_group(32, 1, 1)
+                    .launch(
+                        "sc_fp8_activation_v1",
+                        &[&input, &sx],
+                        [
+                            xb.checked_mul(32).ok_or("FP8 activation grid overflow")?,
+                            m,
+                            1,
+                        ],
+                        [32, 1, 1],
+                    )?
                     .run()?
                     .remove(0)
             };
@@ -386,8 +390,12 @@ impl Fp8Linear {
                 .template_arg("MX", mx)
                 .template_arg("E5", e5)
                 .template_arg("WEIGHT_ONLY", i32::from(self.weight_only))
-                .grid(ng, mg, 1)
-                .thread_group(128, 1, 1)
+                .launch(
+                    "sc_fp8_project_v2",
+                    &[&q, &self.codes, &sw, &sx],
+                    [ng, mg, 1],
+                    [128, 1, 1],
+                )?
                 .run()?
                 .remove(0))
         })?;

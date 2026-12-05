@@ -12,6 +12,7 @@
 //! directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
 //! a decode step ([`mlx_llm::decode::step_profile`]) and counts the kernels they run.
+//! `RUN_CONVERSATIONS_DRAFT=<directory>` loads that block draft beside the model.
 
 #[cfg(target_os = "macos")]
 #[path = "../../test-support/metal_work.rs"]
@@ -38,6 +39,9 @@ use std::time::Instant;
 /// memory, so a run whose arrays passed it says nothing about that Mac.
 const MLX_LIMIT: &str = "RUN_CONVERSATIONS_MLX_LIMIT_BYTES";
 
+/// A block draft to load beside the model, at its default precision, as a describer does (SW-F394).
+const DRAFT: &str = "RUN_CONVERSATIONS_DRAFT";
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (snapshot, scenario, record, compare) =
@@ -61,7 +65,8 @@ fn main() -> Result<(), String> {
         let limit = limit.parse().map_err(|e| format!("{MLX_LIMIT}: {e}"))?;
         memory::set_memory_limit(limit);
     }
-    let spec = LoadSpec::dense(snapshot);
+    let mut spec = LoadSpec::dense(snapshot);
+    spec.draft_source = std::env::var(DRAFT).ok().filter(|draft| !draft.is_empty());
 
     let mut header = Map::new();
     header.insert("backend".into(), json!("mlx"));

@@ -47,7 +47,7 @@ use mlx_rs::{
     Array, Dtype,
 };
 #[cfg(any(test, feature = "test-support"))]
-use {mlx_rs::fast::MetalKernel, std::cell::RefCell};
+use {crate::KernelLaunch, mlx_rs::fast::MetalKernel, std::cell::RefCell};
 
 /// Output-column width of the decoded weight tile the H3 memory model still charges
 /// (`gen_core::h3_memory::NativeBackend::Mlx { tile_columns }`).
@@ -458,8 +458,12 @@ impl W4A8Linear {
                         _ => 0,
                     },
                 )
-                .grid(m, 1, 1)
-                .thread_group(m.min(256), 1, 1)
+                .launch(
+                    "sc_w4a8_int8_quant_v1",
+                    &[&rotated],
+                    [m, 1, 1],
+                    [m.min(256), 1, 1],
+                )?
                 .run()?
                 .into_iter();
             let codes = q.next().ok_or("W4A8 quantizer returned no codes")?;
@@ -475,8 +479,12 @@ impl W4A8Linear {
                     .template_arg("K", k)
                     .template_arg("OUT0", out0)
                     .template_arg("WORK", cols * k)
-                    .grid(cols * k, 1, 1)
-                    .thread_group((cols * k).min(256), 1, 1)
+                    .launch(
+                        "sc_w4a8_int8_dequant_v1",
+                        &[&self.packed, &self.s_rel, &self.codebook],
+                        [cols * k, 1, 1],
+                        [(cols * k).min(256), 1, 1],
+                    )?
                     .run()?
                     .remove(0);
                 let channel = slice_axis(&self.s_channel, 0, out0, cols)?;
@@ -488,8 +496,12 @@ impl W4A8Linear {
                     .template_arg("T", x.dtype())
                     .template_arg("K", k)
                     .template_arg("N", cols)
-                    .grid(32, cols, m)
-                    .thread_group(32, 1, 1)
+                    .launch(
+                        "sc_convrot_int8_project_v1",
+                        &[&codes, &scratch, &scales, &channel, &tile_bias],
+                        [32, cols, m],
+                        [32, 1, 1],
+                    )?
                     .run()?;
                 let tile = tile.remove(0);
                 eval([&tile])?;

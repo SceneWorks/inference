@@ -14,11 +14,13 @@
 //! | `max_new_tokens` | the budget of each reply |
 //! | `system` | optional system prompt |
 //! | `thinking` | optional [`BenchThinking`] spelling (default `default`) |
-//! | `sampling` | optional [`parse_bench_sampling`] spec (default `"greedy"`); the seed is 0 |
+//! | `sampling` | optional [`parse_bench_sampling`] spec (default `"greedy"`) |
+//! | `seed` | optional seed of the sampler, or `null` for none (default 0) |
 //! | `speculative` | optional [`BenchOption`] its requests draft under (default: none asked for, so plain decoding) |
 //! | `tools` | optional `[{"name", "description", "parameters"}]` |
 //! | `tool_results` | tool name → the result text returned for every call to it |
 //! | `schema` | optional JSON Schema every reply is constrained to |
+//! | `constraint` | optional `"json"`: every reply is any JSON value (not with `schema`) |
 //!
 //! When a reply calls tools, their results are appended and the model replies again, at most
 //! [`MAX_TOOL_ROUNDS`] times per user turn.
@@ -229,7 +231,14 @@ fn request(spec: &Value) -> Result<TextLlmRequest, String> {
         .and_then(|n| u32::try_from(n).ok())
         .ok_or("a conversation needs `max_new_tokens`")?;
     let mut request = TextLlmRequest::new(Vec::new(), max_new_tokens);
-    request.seed = Some(0);
+    request.seed = match spec.get("seed") {
+        None => Some(0),
+        Some(Value::Null) => None,
+        Some(seed) => Some(
+            seed.as_u64()
+                .ok_or("`seed` must be a non-negative integer or null")?,
+        ),
+    };
     if let Some(sampling) = spec.get("sampling") {
         request.sampling = parse_bench_sampling(&sampling.to_string())?;
     } else {
@@ -239,6 +248,13 @@ fn request(spec: &Value) -> Result<TextLlmRequest, String> {
     if let Some(schema) = spec.get("schema") {
         let schema = JsonSchema::compile(schema).map_err(|e| format!("schema: {e}"))?;
         request.constraint = Some(Constraint::JsonSchema(schema));
+    }
+    match (spec.get("constraint"), &request.constraint) {
+        (None, _) => {}
+        (Some(constraint), None) if constraint == "json" => {
+            request.constraint = Some(Constraint::Json);
+        }
+        _ => return Err("`constraint` must be \"json\", without `schema`".into()),
     }
     for tool in spec["tools"].as_array().into_iter().flatten() {
         request.tools.push(ToolSpec::new(
@@ -525,5 +541,24 @@ mod tests {
         );
         let features = std::fs::read(dir.path().join("features.f32")).unwrap();
         assert_eq!(features, [0, 0, 0, 63, 0, 0, 0, 64]);
+    }
+
+    #[test]
+    fn a_conversation_may_ask_for_any_json_and_an_unseeded_sampler() {
+        let spec = json!({"max_new_tokens": 8, "constraint": "json", "seed": null});
+        let asked = request(&spec).unwrap();
+        assert!(matches!(asked.constraint, Some(Constraint::Json)));
+        assert_eq!(asked.seed, None);
+        let plain = request(&json!({"max_new_tokens": 8})).unwrap();
+        assert!(plain.constraint.is_none());
+        assert_eq!(plain.seed, Some(0));
+        let schema = json!({"type": "object"});
+        for wrong in [
+            json!({"max_new_tokens": 8, "constraint": "regex"}),
+            json!({"max_new_tokens": 8, "constraint": "json", "schema": schema}),
+            json!({"max_new_tokens": 8, "seed": -1}),
+        ] {
+            assert!(request(&wrong).is_err(), "{wrong}");
+        }
     }
 }

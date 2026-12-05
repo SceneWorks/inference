@@ -38,6 +38,7 @@ use crate::error::{Error, Result};
 use crate::primitives::packed_group_affine_kv::{
     packed_metal_head_dimension_supported, PackedCodeBits, PACKED_METAL_QUANT_GROUP_SIZE,
 };
+use mlx_layers::KernelLaunch;
 use mlx_rs::fast::{MetalKernel, OutputArg};
 use mlx_rs::{Array, Dtype};
 
@@ -1352,6 +1353,17 @@ enum KernelLayout {
     Paged,
 }
 
+impl KernelLayout {
+    /// The full name of this layout's attention kernel `kernel` (e.g. `sc20676_tiled`).
+    fn kernel_name(self, kernel: &str) -> String {
+        let prefix = match self {
+            KernelLayout::Contiguous => "sc20676",
+            KernelLayout::Paged => "sc20680_paged",
+        };
+        format!("{prefix}_{kernel}")
+    }
+}
+
 /// The six attention kernels of one [`KernelLayout`] (per-row, fp32 tiled, NAX tiled; each as a
 /// single pass and as a split-KV partial pass). Every pair shares the reduction pass.
 struct KernelSet {
@@ -1365,19 +1377,9 @@ struct KernelSet {
 
 impl KernelSet {
     fn new(layout: KernelLayout) -> Result<Self> {
-        let (prefix, inputs, extents, tile_extents): (_, &[&str], _, _) = match layout {
-            KernelLayout::Contiguous => (
-                "sc20676",
-                &ATTEND_INPUTS,
-                CONTIGUOUS_EXTENTS,
-                CONTIGUOUS_EXTENTS,
-            ),
-            KernelLayout::Paged => (
-                "sc20680_paged",
-                &PAGED_ATTEND_INPUTS,
-                PAGED_ROW_EXTENTS,
-                PAGED_TILE_EXTENTS,
-            ),
+        let (inputs, extents, tile_extents): (&[&str], _, _) = match layout {
+            KernelLayout::Contiguous => (&ATTEND_INPUTS, CONTIGUOUS_EXTENTS, CONTIGUOUS_EXTENTS),
+            KernelLayout::Paged => (&PAGED_ATTEND_INPUTS, PAGED_ROW_EXTENTS, PAGED_TILE_EXTENTS),
         };
         let body = |template: &str, marker: &str, epilogue: &str, extents: &str| {
             template
@@ -1388,7 +1390,7 @@ impl KernelSet {
         let nax_header = format!("{tiled_header}{NAX_HEADER}");
         let kernel = |name: &str, outputs: &[&str], source: String, header: &str| {
             MetalKernel::with_options(
-                &format!("{prefix}_{name}"),
+                &layout.kernel_name(name),
                 inputs,
                 outputs,
                 &source,
@@ -2238,6 +2240,7 @@ impl PackedMetalKernel {
                     inputs,
                     validated,
                     [&set.nax_single, &set.nax_partial],
+                    "nax",
                     tiles,
                     NAX_SIMD_GROUPS,
                     NAX_BLOCK_TOKENS,
@@ -2257,6 +2260,7 @@ impl PackedMetalKernel {
                     inputs,
                     validated,
                     [&set.tiled_single, &set.tiled_partial],
+                    "tiled",
                     tiles,
                     TILED_SIMD_GROUPS,
                     tiled_block_tokens(validated.head_dimension),
@@ -2352,6 +2356,7 @@ impl PackedMetalKernel {
         inputs: &BoundInputs<'_>,
         validated: &ValidatedDispatch,
         [single, partial]: [&MetalKernel; 2],
+        family: &str,
         tiles: usize,
         simd_groups: usize,
         block_tokens: usize,
@@ -2389,8 +2394,12 @@ impl PackedMetalKernel {
                     shape: query_shape,
                     dtype: inputs.query.dtype(),
                 })
-                .grid(grid_x, kv_rows, 1)
-                .thread_group(threads, 1, 1)
+                .launch(
+                    &inputs.layout.kernel_name(family),
+                    &inputs.arrays,
+                    [grid_x, kv_rows, 1],
+                    [threads, 1, 1],
+                )?
                 .run()?
                 .into_iter()
                 .next()
@@ -2410,8 +2419,12 @@ impl PackedMetalKernel {
                 shape: vec![query_rows, splits_i32],
                 dtype: Dtype::Float32,
             })
-            .grid(grid_x, kv_rows, splits_i32)
-            .thread_group(threads, 1, 1)
+            .launch(
+                &inputs.layout.kernel_name(&format!("{family}_split")),
+                &inputs.arrays,
+                [grid_x, kv_rows, splits_i32],
+                [threads, 1, 1],
+            )?
             .run()?
             .into_iter();
         let (Some(part_acc), Some(part_max), Some(part_sum)) =
@@ -2448,8 +2461,12 @@ impl PackedMetalKernel {
                 shape: query.shape().to_vec(),
                 dtype: query.dtype(),
             })
-            .grid(simd, query_rows, 1)
-            .thread_group(simd, 1, 1)
+            .launch(
+                "sc20676_reduce",
+                &[part_acc, part_max, part_sum],
+                [simd, query_rows, 1],
+                [simd, 1, 1],
+            )?
             .template_arg("D", head_dimension)
             .run()?
             .into_iter()
@@ -2519,8 +2536,12 @@ impl PackedMetalKernel {
                     shape: query_shape,
                     dtype: inputs.query.dtype(),
                 })
-                .grid(threads, rows, 1)
-                .thread_group(threads, 1, 1)
+                .launch(
+                    &inputs.layout.kernel_name("attend"),
+                    &inputs.arrays,
+                    [threads, rows, 1],
+                    [threads, 1, 1],
+                )?
                 .run()?
                 .into_iter()
                 .next()
@@ -2540,8 +2561,12 @@ impl PackedMetalKernel {
                 shape: vec![query_rows, splits_i32],
                 dtype: Dtype::Float32,
             })
-            .grid(split_threads, rows, 1)
-            .thread_group(threads, 1, 1)
+            .launch(
+                &inputs.layout.kernel_name("split"),
+                &inputs.arrays,
+                [split_threads, rows, 1],
+                [threads, 1, 1],
+            )?
             .run()?
             .into_iter();
         let (Some(part_acc), Some(part_max), Some(part_sum)) =
@@ -2841,8 +2866,12 @@ pub(crate) fn quantize_group_affine_flush(
             .output(kc)
             .output(ks)
             .output(kz)
-            .grid(key_threads, 1, 1)
-            .thread_group(key_threads.min(256), 1, 1)
+            .launch(
+                "sc20676_quant_k",
+                &[key_residual, fresh_keys, &key_params],
+                [key_threads, 1, 1],
+                [key_threads.min(256), 1, 1],
+            )?
             .template_arg("D", d)
             .template_arg("BITS", code_bits)
             .run()?;
@@ -2855,8 +2884,12 @@ pub(crate) fn quantize_group_affine_flush(
             .output(vc)
             .output(vs)
             .output(vz)
-            .grid(value_threads, 1, 1)
-            .thread_group(value_threads.min(256), 1, 1)
+            .launch(
+                "sc20676_quant_v",
+                &[value_residual, fresh_values, &value_params],
+                [value_threads, 1, 1],
+                [value_threads.min(256), 1, 1],
+            )?
             .template_arg("D", d)
             .template_arg("BITS", code_bits)
             .run()?;

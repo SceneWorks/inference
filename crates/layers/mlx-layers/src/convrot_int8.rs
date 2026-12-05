@@ -1,6 +1,8 @@
 //! Descriptor-driven symmetric INT8 projections, not MLX's affine Q8 format (sc-26683).
 //! Only activations and the tiny rotation matrix are floating; stored weights stay I8.
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::KernelLaunch;
 use crate::Result;
 use gen_core::convrot_int8::{ConvRotInt8, MAX_DESCRIPTOR_BYTES};
 #[cfg(any(test, feature = "test-support"))]
@@ -424,8 +426,12 @@ impl ConvRotLinear {
                         _ => 0,
                     },
                 )
-                .grid(m, 1, 1)
-                .thread_group(m.min(256), 1, 1)
+                .launch(
+                    "sc_convrot_int8_quant_v1",
+                    &[&rotated],
+                    [m, 1, 1],
+                    [m.min(256), 1, 1],
+                )?
                 .run()?
                 .into_iter();
             let codes = q.next().ok_or("ConvRot quantizer returned no codes")?;
@@ -437,8 +443,12 @@ impl ConvRotLinear {
                 .template_arg("T", x.dtype())
                 .template_arg("K", k)
                 .template_arg("N", n)
-                .grid(32, n, m)
-                .thread_group(32, 1, 1)
+                .launch(
+                    "sc_convrot_int8_project_v1",
+                    &[&codes, &self.codes, &scales, &self.scales, &bias],
+                    [32, n, m],
+                    [32, 1, 1],
+                )?
                 .run()?;
             Ok(out.remove(0).reshape(&self.output_shape(x))?)
         })

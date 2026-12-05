@@ -27,6 +27,7 @@
 //! Scores are computed in f32 (the reference keeps BF16 logits and edges); the verifier commits
 //! only the target's tokens, so the draft's rounding moves acceptance, never the output.
 
+use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{take_along_axis, TryIndexOp};
 use mlx_rs::ops::{add, argpartition_axis, concatenate_axis, matmul, multiply, sort_axis, tanh};
@@ -218,8 +219,12 @@ fn convolve_metal(
             .template_arg("GROUPS", groups)
             .template_arg("STAGES", stages)
             .template_arg("STAGE", stage)
-            .grid(total, 1, 1)
-            .thread_group(tg, 1, 1)
+            .launch(
+                "sc_dflash2_convolve2_v1",
+                &[&hidden_c, &dyn_c, &base_c],
+                [total, 1, 1],
+                [tg, 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     Ok(outputs.pop())

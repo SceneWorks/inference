@@ -45,6 +45,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{argmax, argmax_axis, IndexOp};
 use mlx_rs::ops::{
@@ -1273,8 +1274,22 @@ pub(crate) fn apply_mask_rep_pres_device(
             ])
             .output_shape([rows as i32, vocab as i32], Dtype::Float32)
             .template_arg("T", dt)
-            .grid(total, 1, 1)
-            .thread_group(tg, 1, 1)
+            .launch(
+                "sc_apply_mask_rep_pres_v1",
+                &[
+                    &logits_t,
+                    &flat_masks,
+                    &rmi,
+                    &pen.rep_bits,
+                    &pen.base_pres,
+                    &pen.extra_ids,
+                    &pen.extra_offs,
+                    &meta,
+                    &fparams,
+                ],
+                [total, 1, 1],
+                [tg, 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     outputs
@@ -1890,8 +1905,24 @@ pub fn verify_linear_device(
                 &meta,
             ])
             .output_shape([(k + 3) as i32], Dtype::Int32)
-            .grid(256, 1, 1)
-            .thread_group(256, 1, 1)
+            .launch(
+                "sc_speculative_verify_linear_v1",
+                &[
+                    &p_probs,
+                    &drafts_arr,
+                    &q_kinds_arr,
+                    &q_dense_rows_arr,
+                    &q_dense,
+                    &q_sparse_offs_arr,
+                    &q_sparse_ids_arr,
+                    &q_sparse_w_arr,
+                    &u_arr,
+                    &stop_arr,
+                    &meta,
+                ],
+                [256, 1, 1],
+                [256, 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     let out = outputs
@@ -2358,8 +2389,25 @@ pub fn verify_tree_device(
             ])
             .output_shape([(3 + 2 * rows) as i32], Dtype::Int32)
             .output_shape([vocab as i32], Dtype::Float32)
-            .grid(256, 1, 1)
-            .thread_group(256, 1, 1)
+            .launch(
+                "sc_speculative_verify_tree_v1",
+                &[
+                    &p_probs,
+                    &node_tokens_arr,
+                    &child_offs_arr,
+                    &child_ids_arr,
+                    &q_kinds_arr,
+                    &q_dense_arr,
+                    &q_sparse_offs_arr,
+                    &q_sparse_ids_arr,
+                    &q_sparse_w_arr,
+                    &u_arr,
+                    &stop_arr,
+                    &meta,
+                ],
+                [256, 1, 1],
+                [256, 1, 1],
+            )?
             .run_device(&stream)?)
     })?;
     // outputs is [out, scratch]

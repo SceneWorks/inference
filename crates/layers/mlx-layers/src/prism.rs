@@ -18,6 +18,7 @@ use mlx_rs::ops::{dequantize, multiply, quantized_matmul};
 use mlx_rs::{Array, Dtype, Stream};
 
 use crate::llm_projection::{Error, Result};
+use crate::KernelLaunch;
 
 /// Environment variable of [`FUSED_ROTATION`].
 pub const FUSED_ROTATION_ENV: &str = "MLX_LLM_FUSED_ROTATION";
@@ -508,8 +509,12 @@ pub fn fused_block_hadamard(
             .input(signs)
             .input(scale)
             .output_shape(x.shape().to_vec(), x.dtype())
-            .grid(threads, rows, 1)
-            .thread_group(threads, 1, 1)
+            .launch(
+                "sceneworks_prism_fused_rotation",
+                &[x, signs, scale],
+                [threads, rows, 1],
+                [threads, 1, 1],
+            )?
             .template_arg("T", x.dtype())
             .template_arg("N", block)
             .template_arg("R", radix)

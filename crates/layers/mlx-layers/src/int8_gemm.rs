@@ -43,7 +43,7 @@
 //! The per-row activation quantizers are one threadgroup per row with a cooperative absmax (an
 //! order-independent `max`, so bit-identical to the serial loop) and coalesced code writes.
 
-use crate::Result;
+use crate::{KernelLaunch, Result};
 use mlx_rs::{fast::MetalKernel, Array, Dtype};
 use std::cell::RefCell;
 
@@ -386,9 +386,9 @@ pub fn quantize_rows(
 ) -> Result<(Array, Array)> {
     let (m, k) = (m as i32, k as i32);
     with_kernels(|kernels| {
-        let kernel = match numerator {
-            Numerator::ConvRot => &kernels.quant_convrot,
-            Numerator::W4A8 => &kernels.quant_w4a8,
+        let (kernel, name) = match numerator {
+            Numerator::ConvRot => (&kernels.quant_convrot, "sc_convrot_int8_quant_v2"),
+            Numerator::W4A8 => (&kernels.quant_w4a8, "sc_w4a8_int8_quant_v2"),
         };
         let mut out = kernel
             .apply()
@@ -399,8 +399,12 @@ pub fn quantize_rows(
             .template_arg("M", m)
             .template_arg("K", k)
             .template_arg("DTYPE", dtype_code(act))
-            .grid(QUANT_THREADS as i32, m, 1)
-            .thread_group(QUANT_THREADS as i32, 1, 1)
+            .launch(
+                name,
+                &[x],
+                [QUANT_THREADS as i32, m, 1],
+                [QUANT_THREADS as i32, 1, 1],
+            )?
             .run()?
             .into_iter();
         let codes = out.next().ok_or("INT8 quantizer returned no codes")?;
@@ -439,28 +443,31 @@ pub fn project(
     check_geometry(m, n, k).map_err(crate::Error::Msg)?;
     let ((gx, gy, gz), (tx, ty, tz)) = gemm_dispatch(m, n);
     with_kernels(|kernels| {
-        let dispatch = match weight {
-            Weight::ConvRot { codes: w } => kernels
-                .gemm_convrot
-                .apply()
-                .inputs([codes, w, sx, sw, bias]),
+        let (kernel, name, inputs) = match weight {
+            Weight::ConvRot { codes: w } => (
+                &kernels.gemm_convrot,
+                "sc_int8_gemm_convrot_v1",
+                vec![codes, w, sx, sw, bias],
+            ),
             Weight::W4A8 {
                 packed,
                 s_rel,
                 codebook,
-            } => kernels
-                .gemm_w4a8
-                .apply()
-                .inputs([codes, packed, s_rel, codebook, sx, sw, bias]),
+            } => (
+                &kernels.gemm_w4a8,
+                "sc_int8_gemm_w4a8_v1",
+                vec![codes, packed, s_rel, codebook, sx, sw, bias],
+            ),
         };
-        let mut y = dispatch
+        let mut y = kernel
+            .apply()
+            .inputs(inputs.iter().copied())
             .output_shape([m as i32, n as i32], out)
             .template_arg("T", out)
             .template_arg("M", m as i32)
             .template_arg("N", n as i32)
             .template_arg("K", k as i32)
-            .grid(gx, gy, gz)
-            .thread_group(tx, ty, tz)
+            .launch(name, &inputs, [gx, gy, gz], [tx, ty, tz])?
             .run()?;
         Ok(y.remove(0))
     })

@@ -125,6 +125,21 @@ class PlanTests(unittest.TestCase):
             with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
                 plan(request)
 
+    def test_an_mlx_run_may_load_a_draft_and_set_switches(self):
+        switches = {"MLX_LLM_KERNEL_TRACE": "1", "MLX_LLM_GDN_KERNEL": "0"}
+        document, _ = plan({"draft": f"hub:a/d@{'1' * 40}", "env": switches})
+        self.assertEqual(document["hub_snapshots"]["QWEN4_DRAFT_SNAPSHOT"],
+                         {"repository": "a/d", "revision": "1" * 40, "subfolder": ""})
+        self.assertIn("QWEN4_SNAPSHOT", document["hub_snapshots"])
+        self.assertTrue(document["draft"].endswith(f"models--a--d/snapshots/{'1' * 40}"))
+        self.assertEqual(document["env"], switches)
+        document, _ = plan({"model": "/tiers/q4", "draft": "/drafts/dflash2"})
+        self.assertEqual(document, {"model": "/tiers/q4", "snapshot": "/tiers/q4", "draft": "/drafts/dflash2"})
+        for request in ({"draft": "a/d"}, {"draft": 3}, {"draft": "hub:a/d@main"}, {"env": {"PATH": "1"}},
+                        {"env": {"MLX_LLM_GDN_KERNEL": 0}}, {"env": []}):
+            with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
+                plan(request)
+
     def test_a_profile_plays_no_conversation(self):
         document, _ = plan({"model": "/tiers/q4", "profile": True})
         self.assertIs(document["profile"], True)
@@ -326,6 +341,7 @@ class MlxTests(unittest.TestCase):
 
             def guarded(command, stdout, stderr, env):
                 commands.append(command)
+                self.env = env
                 stdout.write((summary + "\n").encode())
                 acceptance.write_json(output / "record.json", good_record())
                 return mock.Mock(returncode=0)
@@ -363,6 +379,14 @@ class MlxTests(unittest.TestCase):
             command = acceptance.run_command(output, Path("binary"), output)
             self.assertEqual(command[5:], [str(output / "reference"), str(output / "trace")])
             self.assertTrue((output / "trace").is_dir())
+
+    def test_a_draft_and_the_switches_reach_the_binary(self):
+        self.run_mlx({"model": "/tiers/q4", "draft": "/drafts/dflash2", "env": {"MLX_LLM_GDN_KERNEL": "0"}})
+        self.assertEqual(self.env[acceptance.DRAFT_ENV], "/drafts/dflash2")
+        self.assertEqual(self.env["MLX_LLM_GDN_KERNEL"], "0")
+        self.run_mlx({"model": "/tiers/q4"})
+        self.assertNotIn(acceptance.DRAFT_ENV, self.env)
+        self.assertNotIn("MLX_LLM_GDN_KERNEL", self.env)
 
     def test_a_process_that_held_the_table_fails(self):
         passed, _, _ = self.run_mlx({}, f"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes={SHARDS}")
