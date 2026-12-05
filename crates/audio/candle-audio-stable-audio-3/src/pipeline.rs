@@ -1779,6 +1779,78 @@ impl StableAudio3Pipeline {
             });
             Ok(())
         };
+        let conditioning = DitConditioning {
+            positive_prompt: &prepared.positive.embeddings,
+            negative_prompt: prepared.negative.as_ref().map(|value| &value.embeddings),
+            negative_prompt_mask: prepared
+                .negative
+                .as_ref()
+                .map(|value| &value.attention_mask),
+            seconds_total: &seconds,
+            local_conditioning: &prepared.local,
+            padding: Some(&prepared.padding),
+        };
+        if candle_audio::runner::has_active_chained_audio_context() {
+            if self.dit.objective() == DiffusionObjective::V {
+                return Err(AudioError::Msg(
+                    "Stable Audio 3 RF samplers reject the unreachable v-diffusion objective"
+                        .into(),
+                ));
+            }
+            let started = crate::sampler::initialized_start(
+                &prepared.initial,
+                prepared.init_latents.as_ref(),
+                sampler_strength_for(prepared.reference.as_ref()),
+                &schedule,
+            )?;
+            let sigmas: &[f32] = match &schedule {
+                crate::sampler::Schedule::Shared(values) => values.as_slice(),
+                crate::sampler::Schedule::PerExample(rows) => {
+                    rows.first().map(Vec::as_slice).ok_or_else(|| {
+                        AudioError::Msg("Stable Audio 3 chained schedule is empty".into())
+                    })?
+                }
+            };
+            let flow_schedule = candle_audio::runner::FlowMatchSchedule::from_resolved_sigmas(
+                sigmas,
+                candle_audio::gen_core::AudioScheduleDirection::Descending,
+                1,
+            )?;
+            let evals_per_step = if (parameters.guidance.cfg_scale - 1.0).abs() > 1e-6
+                || (parameters.guidance.apg_scale - 1.0).abs() > 1e-6
+            {
+                2
+            } else {
+                1
+            };
+            let (sampled, _state) = candle_audio::runner::run_tensor_flow_euler(
+                "stable_audio_3_flow_euler",
+                "flow-match-euler",
+                &flow_schedule,
+                candle_audio::runner::EulerUpdateOp::MulDt,
+                evals_per_step,
+                started.latents,
+                parameters.seed,
+                cancel,
+                on_progress,
+                |_step_idx, latents, timestep, cancel| {
+                    let is_step_canceled = || cancel.is_cancelled();
+                    if is_step_canceled() {
+                        return Err(AudioError::Canceled);
+                    }
+                    let t = Tensor::new(&[timestep as f32], &self.device)?;
+                    let velocity = self.dit.forward_guided_with_cancel(
+                        latents,
+                        &t,
+                        &conditioning,
+                        parameters.guidance,
+                        &is_step_canceled,
+                    )?;
+                    Ok(velocity.to_dtype(latents.dtype())?)
+                },
+            )?;
+            return Ok(sampled);
+        }
         let sampled = sample_dit(
             &self.dit,
             SampleDitArgs {
@@ -1793,17 +1865,7 @@ impl StableAudio3Pipeline {
                 ..SampleDitArgs::new(
                     parameters.sampler,
                     &schedule,
-                    DitConditioning {
-                        positive_prompt: &prepared.positive.embeddings,
-                        negative_prompt: prepared.negative.as_ref().map(|value| &value.embeddings),
-                        negative_prompt_mask: prepared
-                            .negative
-                            .as_ref()
-                            .map(|value| &value.attention_mask),
-                        seconds_total: &seconds,
-                        local_conditioning: &prepared.local,
-                        padding: Some(&prepared.padding),
-                    },
+                    conditioning,
                     parameters.guidance,
                 )
             },

@@ -339,34 +339,31 @@ mod tests {
     /// signature change — or a scanner mis-split — fails this inventory loudly instead of quietly
     /// shifting which argument "the one before the closure" names.
     const SAMPLER_ARGUMENTS_BEFORE_PREDICT: usize = 8;
+    /// [`candle_gen::run_flow_sampler_spans`]'s argument count before the predict closure.
+    const SPANS_SAMPLER_ARGUMENTS_BEFORE_PREDICT: usize = 11;
 
-    /// The arguments of every `run_flow_sampler(` call in `source`, one entry per call site, covering
-    /// the arguments **before** the predict closure — the window the `preview` argument sits in.
-    ///
-    /// The window is bounded by the call's own bracket balance and ends at the first top-level `|`
-    /// (the predict closure's parameter list). It deliberately does **not** key off a closure
-    /// parameter name. Bounding at a `|x,` literal was the earlier shape of this scan, and a route
-    /// naming that parameter anything else (`|latent,`, `|x_t,`) silently widened its window to the
-    /// next call site — or, for a file's last site, to end of file — swallowing its own closure body
-    /// and every comment after it. Any `Some(&preview)` in that text then satisfied the site,
-    /// including prose: a route left dark reported green. A missing bound is a **failure** here, not
-    /// a wider window.
-    ///
-    /// Comments are dropped and runs of whitespace collapse to one space, so each returned argument
-    /// is its source text on a single line. The match is textual, so writing `run_flow_sampler(` in
-    /// prose is read as a call site and fails the scan — name it without the paren in comments.
-    fn sampler_call_sites(file: &str, source: &str) -> Vec<Vec<String>> {
-        const CALL: &str = "run_flow_sampler(";
+    /// The arguments of every `run_flow_sampler(` or `run_flow_sampler_spans(` call in `source`,
+    /// returning `(expected_arg_count, args)` before the predict closure — the window the `preview`
+    /// argument sits in.
+    fn sampler_call_sites(file: &str, source: &str) -> Vec<(usize, Vec<String>)> {
+        const CALLS: &[(&str, usize)] = &[
+            ("run_flow_sampler(", SAMPLER_ARGUMENTS_BEFORE_PREDICT),
+            (
+                "run_flow_sampler_spans(",
+                SPANS_SAMPLER_ARGUMENTS_BEFORE_PREDICT,
+            ),
+        ];
         let mut sites = Vec::new();
-        let mut cursor = 0usize;
-        while let Some(at) = source[cursor..].find(CALL) {
-            let args_start = cursor + at + CALL.len();
-            sites.push(sampler_call_arguments(
-                file,
-                sites.len(),
-                &source[args_start..],
-            ));
-            cursor = args_start;
+        for &(call, expected_args) in CALLS {
+            let mut cursor = 0usize;
+            while let Some(at) = source[cursor..].find(call) {
+                let args_start = cursor + at + call.len();
+                sites.push((
+                    expected_args,
+                    sampler_call_arguments(file, sites.len(), &source[args_start..]),
+                ));
+                cursor = args_start;
+            }
         }
         sites
     }
@@ -488,12 +485,12 @@ mod tests {
                  pass a preview hook and be named in this inventory.",
                 sites.len()
             );
-            for (index, args) in sites.iter().enumerate() {
+            for (index, (expected_args, args)) in sites.iter().enumerate() {
                 assert_eq!(
                     args.len(),
-                    SAMPLER_ARGUMENTS_BEFORE_PREDICT,
+                    *expected_args,
                     "{file} sampler site #{index}: expected \
-                     {SAMPLER_ARGUMENTS_BEFORE_PREDICT} arguments before the predict closure, \
+                     {expected_args} arguments before the predict closure, \
                      parsed {args:?}"
                 );
                 // Positional, not `contains`: the preview is the argument immediately before the
@@ -518,8 +515,8 @@ mod tests {
     fn the_trainer_sample_render_is_deliberately_unhooked() {
         let sites = sampler_call_sites("training.rs", include_str!("training.rs"));
         assert_eq!(sites.len(), 1);
-        let args = &sites[0];
-        assert_eq!(args.len(), SAMPLER_ARGUMENTS_BEFORE_PREDICT, "{args:?}");
+        let (expected_args, args) = &sites[0];
+        assert_eq!(args.len(), *expected_args, "{args:?}");
         assert!(
             !args.iter().any(|arg| arg.contains("preview")),
             "the trainer sample render has no PreviewSink to emit into: {args:?}"

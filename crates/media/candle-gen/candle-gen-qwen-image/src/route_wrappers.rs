@@ -155,14 +155,15 @@ impl QwenEditGenerator {
                 .as_mut()
                 .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
         };
-        let _run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
-        self.generate_report_inner(req, execution, on_progress)
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        self.generate_report_inner(req, execution, Some(&run), on_progress)
     }
 
     fn generate_report_inner(
         &self,
         request: &GenerationRequest,
         execution: Option<&gen_core::PreparedMemoryExecution>,
+        run: Option<&gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let effective_memory = execution
@@ -196,7 +197,12 @@ impl QwenEditGenerator {
             .true_cfg
             .or(request.guidance)
             .unwrap_or(default_guidance);
-        let base_seed = request.seed.unwrap_or(0);
+        let base_seed = run.map_or_else(|| request.seed.unwrap_or(0), |r| r.plan().base_seed());
+        if let Some(run) = run {
+            run.begin_conditioning()?;
+            run.end_conditioning()?;
+            run.begin_rendering()?;
+        }
         let admitted_guard = candle_gen::lock_recover(&self.active_admission);
         if let Some(admitted) = admitted_guard.as_ref() {
             if request.count != 1 {
@@ -205,19 +211,31 @@ impl QwenEditGenerator {
                     self.descriptor.id, request.count
                 )));
             }
+            if let Some(run) = run {
+                run.reset_image_denoise_phases();
+            }
             let edit_req = build_edit_request(request, steps, guidance, base_seed, self.lightning);
-            return admitted.model.generate_with_memory_context_with_execution(
+            let report = admitted.model.generate_with_memory_context_with_execution(
                 &admitted.context,
                 execution,
+                run,
                 &edit_req,
                 &references,
                 on_progress,
-            );
+            )?;
+            if let Some(run) = run {
+                run.finish_image_denoise_phases()?;
+                run.finish_rendering();
+            }
+            return Ok(report);
         }
         drop(admitted_guard);
         let mut images = Vec::with_capacity(request.count as usize);
         let mut pag = None;
         for idx in 0..request.count {
+            if let Some(run) = run {
+                run.reset_image_denoise_phases();
+            }
             let edit_req = build_edit_request(
                 request,
                 steps,
@@ -225,15 +243,24 @@ impl QwenEditGenerator {
                 base_seed.wrapping_add(idx as u64),
                 self.lightning,
             );
-            let report = self
-                .model
-                .generate_with_report(&edit_req, &references, on_progress)?;
+            let report = self.model.generate_with_report_and_run(
+                &edit_req,
+                &references,
+                run,
+                on_progress,
+            )?;
+            if let Some(run) = run {
+                run.finish_image_denoise_phases()?;
+            }
             if pag.is_none() {
                 pag = report.pag;
             }
             if let Some(GenerationOutput::Images(mut imgs)) = report.output {
                 images.append(&mut imgs);
             }
+        }
+        if let Some(run) = run {
+            run.finish_rendering();
         }
         Ok(gen_core::GenerationReport {
             pag,
@@ -371,7 +398,7 @@ impl Generator for QwenEditGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        let report = self.generate_report_inner(request, None, on_progress)?;
+        let report = self.generate_report_inner(request, None, None, on_progress)?;
         report.output.ok_or_else(|| {
             gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
         })
@@ -562,9 +589,67 @@ impl QwenFunControlGenerator {
                 .as_mut()
                 .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
         };
-        let _run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
-        self.generate(req, on_progress)
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        self.generate_with_optional_run(req, Some(&run), on_progress)
             .map(gen_core::GenerationReport::from_output)
+    }
+
+    fn generate_with_optional_run(
+        &self,
+        request: &GenerationRequest,
+        run: Option<&gen_core::RenderRun<'_, '_>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.validate(request)?;
+        let (control_image, cond_scale) = extract_control_input(request, self.descriptor.id)?;
+        let steps = crate::resolve_steps(request.steps);
+        let guidance = request
+            .true_cfg
+            .or(request.guidance)
+            .unwrap_or(DEFAULT_GUIDANCE);
+        let control_scale = cond_scale
+            .or(request.control_scale)
+            .unwrap_or(DEFAULT_CONTROL_SCALE);
+        let base_seed = run.map_or_else(|| request.seed.unwrap_or(0), |r| r.plan().base_seed());
+        if let Some(run) = run {
+            run.begin_conditioning()?;
+            run.end_conditioning()?;
+            run.begin_rendering()?;
+        }
+        let mut images = Vec::with_capacity(request.count as usize);
+        for idx in 0..request.count {
+            if let Some(run) = run {
+                run.reset_image_denoise_phases();
+            }
+            let control_req = QwenFunControlRequest {
+                prompt: request.prompt.clone(),
+                negative: request.negative_prompt.clone().unwrap_or_default(),
+                width: request.width,
+                height: request.height,
+                steps,
+                sampler: request.sampler.as_deref().map(str::to_owned),
+                scheduler: request.scheduler.as_deref().map(str::to_owned),
+                scheduler_shift: request.scheduler_shift,
+                guidance,
+                control_scale,
+                seed: base_seed.wrapping_add(idx as u64),
+                cancel: request.cancel.clone(),
+                preview: request.preview.clone(),
+                pag: request.features.pag.clone(),
+            };
+            images.push(
+                self.model
+                    .generate_with_run(&control_req, control_image, run, on_progress)
+                    .map_err(gen_core::Error::from)?,
+            );
+            if let Some(run) = run {
+                run.finish_image_denoise_phases()?;
+            }
+        }
+        if let Some(run) = run {
+            run.finish_rendering();
+        }
+        Ok(GenerationOutput::Images(images))
     }
 }
 
@@ -641,42 +726,7 @@ impl Generator for QwenFunControlGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.validate(request)?;
-        let (control_image, cond_scale) = extract_control_input(request, self.descriptor.id)?;
-        let steps = crate::resolve_steps(request.steps);
-        let guidance = request
-            .true_cfg
-            .or(request.guidance)
-            .unwrap_or(DEFAULT_GUIDANCE);
-        let control_scale = cond_scale
-            .or(request.control_scale)
-            .unwrap_or(DEFAULT_CONTROL_SCALE);
-        let base_seed = request.seed.unwrap_or(0);
-        let mut images = Vec::with_capacity(request.count as usize);
-        for idx in 0..request.count {
-            let control_req = QwenFunControlRequest {
-                prompt: request.prompt.clone(),
-                negative: request.negative_prompt.clone().unwrap_or_default(),
-                width: request.width,
-                height: request.height,
-                steps,
-                sampler: request.sampler.as_deref().map(str::to_owned),
-                scheduler: request.scheduler.as_deref().map(str::to_owned),
-                scheduler_shift: request.scheduler_shift,
-                guidance,
-                control_scale,
-                seed: base_seed.wrapping_add(idx as u64),
-                cancel: request.cancel.clone(),
-                preview: request.preview.clone(),
-                pag: request.features.pag.clone(),
-            };
-            images.push(
-                self.model
-                    .generate(&control_req, control_image, on_progress)
-                    .map_err(gen_core::Error::from)?,
-            );
-        }
-        Ok(GenerationOutput::Images(images))
+        self.generate_with_optional_run(request, None, on_progress)
     }
 }
 

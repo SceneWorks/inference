@@ -316,7 +316,7 @@ impl QwenFunControl {
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
         let (image, pag) = self
-            .generate_inner(req, control, on_progress)
+            .generate_inner(req, control, None, on_progress)
             .map_err(candle_gen::gen_core::Error::from)?;
         Ok(candle_gen::gen_core::GenerationReport {
             pag,
@@ -332,7 +332,17 @@ impl QwenFunControl {
         control: &Image,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
-        self.generate_inner(req, control, on_progress)
+        self.generate_with_run(req, control, None, on_progress)
+    }
+
+    pub(crate) fn generate_with_run(
+        &self,
+        req: &QwenFunControlRequest,
+        control: &Image,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<Image> {
+        self.generate_inner(req, control, run, on_progress)
             .map(|(image, _)| image)
     }
 
@@ -340,6 +350,7 @@ impl QwenFunControl {
         &self,
         req: &QwenFunControlRequest,
         control: &Image,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
         if req.cancel.is_cancelled() {
@@ -417,11 +428,15 @@ impl QwenFunControl {
         // lives inside the closure. The projector unpacks to `[1, 16, H/8, W/8]` before applying the
         // QwenVae fit.
         let preview = crate::preview::hook(&req.preview, req.width, req.height);
+        let spans = run.map_or_else(|| vec![0..total_steps], |run| run.plan().denoise_spans());
 
-        let latents = candle_gen::run_flow_sampler(
+        let latents = candle_gen::run_flow_sampler_spans(
             req.sampler.as_deref(),
             candle_gen::gen_core::sampling::TimestepConvention::Sigma,
             &sigmas,
+            &spans,
+            run,
+            false,
             latents,
             req.seed,
             &req.cancel,

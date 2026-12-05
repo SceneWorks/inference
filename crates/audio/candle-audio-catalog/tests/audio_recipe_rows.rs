@@ -427,3 +427,130 @@ fn retained_eng16_diffusion_rows_export_clean_inventory_memory_rungs_and_adapter
         ]
     );
 }
+
+#[test]
+fn sw7049_audio_chained_denoise_cohort_qualification() {
+    use candle_audio_catalog::gen_core::feature::{
+        ComposedPassPlan, ComposedRenderPlan, FeatureInvocation, FeatureParameters,
+    };
+    use candle_audio_catalog::gen_core::{
+        ChainedDenoiseHistoryPolicy, ChainedDenoisePassEntry, ChainedDenoisePassesFeature,
+        ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode, Modality, RenderStage,
+    };
+
+    let registry = candle_audio_catalog::provider_registry().expect("audio registry");
+    let feature_registry = FeatureRegistry::standard();
+    let export = build_synthetic_export_with_audio(&registry);
+    let chain_id = ChainedDenoisePassesFeature::ID;
+
+    let mut eligible = Vec::new();
+    let mut ineligible = Vec::new();
+    let valid_spec = ChainedDenoisePassesSpec::new(vec![
+        ChainedDenoisePassEntry {
+            pass_role: Some("coarse".into()),
+            steps: Some(6),
+            denoise: Some(1.0),
+            transition: Some(ChainedDenoiseTransitionMode::Start),
+            history: Some(ChainedDenoiseHistoryPolicy::Reset),
+            ..Default::default()
+        },
+        ChainedDenoisePassEntry {
+            pass_role: Some("refine".into()),
+            steps: Some(4),
+            denoise: Some(0.5),
+            transition: Some(ChainedDenoiseTransitionMode::Renoise),
+            history: Some(ChainedDenoiseHistoryPolicy::Reset),
+            ..Default::default()
+        },
+    ]);
+
+    for (route_id, exported) in &export.audio_routes {
+        let feat = exported
+            .features
+            .iter()
+            .find(|f| f.feature_id == chain_id)
+            .unwrap_or_else(|| panic!("{route_id} missing {chain_id} export entry"));
+        if feat.applicable {
+            assert!(
+                feat.reasons.is_empty(),
+                "{route_id}: eligible route must carry empty reasons"
+            );
+            eligible.push(route_id.as_str());
+            let structure = registry
+                .feature_route_structure(route_id)
+                .unwrap_or_else(|| panic!("{route_id} missing FeatureRouteStructure"));
+            assert_eq!(structure.modality, Modality::Audio);
+            let base = ComposedRenderPlan {
+                route_id: route_id.clone(),
+                backend: structure.backend.clone(),
+                sample_count: 1,
+                request_has_phases: false,
+                pass0_has_conditioning: false,
+                resolved_feature_order: Vec::new(),
+                passes: vec![ComposedPassPlan::single_phase_audio(
+                    0,
+                    64,
+                    "euler",
+                    1.0,
+                    vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                    [
+                        RenderStage::Schedule,
+                        RenderStage::PromptPrep,
+                        RenderStage::Encode,
+                        RenderStage::Init,
+                        RenderStage::Enter,
+                        RenderStage::Denoise,
+                        RenderStage::Exit,
+                        RenderStage::PostLatent,
+                        RenderStage::Decode,
+                        RenderStage::Output,
+                    ],
+                )
+                .expect("audio pass plan")],
+            };
+            let composed = feature_registry
+                .compose(
+                    &structure,
+                    base,
+                    &[FeatureInvocation {
+                        feature_id: chain_id.to_owned(),
+                        parameters: FeatureParameters::ChainedDenoisePasses {
+                            spec: valid_spec.clone(),
+                            pass_schedules: Vec::new(),
+                        },
+                    }],
+                )
+                .unwrap_or_else(|e| panic!("{route_id} failed 2-pass chain compile: {e}"));
+            assert_eq!(composed.passes.len(), 2, "{route_id}");
+            assert_eq!(
+                composed
+                    .passes
+                    .iter()
+                    .map(|p| p.executed_steps)
+                    .sum::<usize>(),
+                10,
+                "{route_id}"
+            );
+        } else {
+            ineligible.push(route_id.as_str());
+            assert!(
+                feat.reasons
+                    .iter()
+                    .any(|r| r.code == FeatureInapplicabilityCode::NonDiffusionRoute.as_str()),
+                "{route_id}: ineligible audio route must carry non_diffusion_route, got {:?}",
+                feat.reasons
+            );
+        }
+    }
+
+    assert_eq!(
+        eligible.len(),
+        10,
+        "expected 10 eligible audio routes: {eligible:?}"
+    );
+    assert_eq!(
+        ineligible.len(),
+        11,
+        "expected 11 ineligible audio routes: {ineligible:?}"
+    );
+}

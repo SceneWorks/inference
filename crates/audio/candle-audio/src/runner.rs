@@ -595,6 +595,12 @@ fn record_active_audio_chained_report(report: &ChainedDenoiseExecutionReport) {
     });
 }
 
+/// Returns `true` when an enclosing [`run_audio_render_plan`] has armed an unconsumed
+/// `chained_denoise_passes` context on the current thread (`SW-7049`).
+pub fn has_active_chained_audio_context() -> bool {
+    peek_unconsumed_audio_chained_context().is_some()
+}
+
 fn peek_unconsumed_audio_chained_context(
 ) -> Option<(String, ChainedDenoisePassesSpec, usize, String, Option<f32>)> {
     ACTIVE_AUDIO_CHAINED_CONTEXT.with(|cell| {

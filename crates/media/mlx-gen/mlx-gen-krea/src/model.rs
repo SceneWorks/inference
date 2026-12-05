@@ -1565,7 +1565,9 @@ impl Krea {
                 plan.check_request(&self.descriptor, req)?;
                 plan.check_load_spec(&self.file_pin_spec)?;
                 match self.descriptor.id {
-                    KREA_2_RAW_ID if !plan.adapter_phases().is_empty() => {}
+                    KREA_2_RAW_ID
+                        if !plan.adapter_phases().is_empty()
+                            || plan.chained_denoise_passes().is_some() => {}
                     KREA_2_TURBO_ID if plan.adapter_phases().is_empty() => {}
                     id => {
                         return Err(Error::Unsupported(format!(
@@ -1583,6 +1585,12 @@ impl Krea {
                 // This plan stays inside the loaded generator. In particular, a
                 // direct caller may have omitted file pins for its PiD or adapters.
                 compiled = compile_turbo_plan(&self.descriptor, req, None)?;
+                Some(&compiled)
+            }
+            None if self.descriptor.id == KREA_2_RAW_ID
+                && req.features.chained_denoise_passes.is_some() =>
+            {
+                compiled = compile_raw_single_phase_plan(&self.descriptor, req, None)?;
                 Some(&compiled)
             }
             None => None,
@@ -2334,11 +2342,52 @@ fn compile_multiphase_plan(
     )?)
 }
 
+fn compile_raw_single_phase_plan(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    admitted_load: Option<&LoadSpec>,
+) -> Result<RenderPlan> {
+    let reference_strength =
+        resolve_img2img_reference(descriptor.id, req)?.map(|(_, strength)| strength);
+    let trajectory = resolve_krea_trajectory(req, true, krea_steps(req, true), reference_strength)?;
+    let solver = gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
+    let pass = gen_core::render::PackedImagePass {
+        pixel_stride: RES_MULTIPLE,
+        token_width: 64,
+        sampler: solver.name(),
+        guidance: req.guidance.unwrap_or(DEFAULT_RAW_GUIDANCE),
+        sigmas: trajectory.sigmas[trajectory.start_step..].to_vec(),
+        executed_steps: trajectory.executed_steps(),
+        capture_sigma: trajectory.capture_sigma,
+    };
+    let plan = match admitted_load {
+        Some(spec) => {
+            RenderPlan::packed_image_trajectory_with_exact_load(descriptor, spec, req, pass)
+        }
+        None => RenderPlan::packed_image_trajectory(descriptor, req, pass),
+    }?;
+    Ok(plan)
+}
+
 pub(crate) fn compile_raw_render_plan(
     spec: &LoadSpec,
     req: &GenerationRequest,
 ) -> gen_core::Result<Option<RenderPlan>> {
+    if req.features.phases.is_some() && req.features.chained_denoise_passes.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{KREA_2_RAW_ID}: chained_denoise_passes conflicts with multi-phase denoise (phases)"
+        )));
+    }
     if req.features.phases.is_none() {
+        if req.features.chained_denoise_passes.is_some() {
+            let descriptor = raw_descriptor();
+            validate_request(&descriptor, req)?;
+            return Ok(Some(compile_raw_single_phase_plan(
+                &descriptor,
+                req,
+                Some(spec),
+            )?));
+        }
         return Ok(None);
     }
     let descriptor = raw_descriptor();

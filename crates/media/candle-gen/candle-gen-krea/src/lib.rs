@@ -1038,6 +1038,9 @@ impl KreaGenerator {
             (KREA_2_TURBO_ID, false, true) | (KREA_2_RAW_ID, true, false) => {
                 plan.check_load_spec(&self.file_pin_spec)?;
             }
+            (KREA_2_RAW_ID, false, true) if plan.chained_denoise_passes().is_some() => {
+                plan.check_load_spec(&self.file_pin_spec)?;
+            }
             _ => {
                 return Err(gen_core::Error::Unsupported(
                     "Candle Krea planned execution supports ordinary Turbo and multi-phase Raw"
@@ -1260,6 +1263,9 @@ impl KreaGenerator {
         let turbo = run
             .as_ref()
             .filter(|_| self.descriptor.id == KREA_2_TURBO_ID);
+        let raw_single = run.as_ref().filter(|r| {
+            self.descriptor.id == KREA_2_RAW_ID && r.plan().adapter_phases().is_empty()
+        });
         let multiphase = run
             .as_ref()
             .filter(|run| !run.plan().adapter_phases().is_empty());
@@ -1392,7 +1398,7 @@ impl KreaGenerator {
             req.use_pid(),
             &mut progress,
             |_| {
-                if let Some(run) = turbo {
+                if let Some(run) = turbo.or(raw_single) {
                     run.begin_conditioning()?;
                 }
                 Ok(())
@@ -1492,7 +1498,7 @@ impl KreaGenerator {
                         req,
                         reference,
                         &self.device,
-                        turbo,
+                        turbo.or(raw_single),
                         on_progress,
                     ))
                 }
@@ -1513,17 +1519,24 @@ impl KreaGenerator {
                     } else if raw {
                         if let Some((reference, strength)) = reference {
                             let vae_encoder = resident.img2img_encoder()?;
-                            pipeline::render_base_img2img(
+                            pipeline::render_base_img2img_with_run(
                                 comps,
                                 &vae_encoder,
                                 req,
                                 reference,
                                 strength,
                                 &self.device,
+                                raw_single,
                                 on_progress,
                             )
                         } else {
-                            pipeline::render_base(comps, req, &self.device, on_progress)
+                            pipeline::render_base_with_run(
+                                comps,
+                                req,
+                                &self.device,
+                                raw_single,
+                                on_progress,
+                            )
                         }
                     } else {
                         let encoder = reference.map(|_| resident.img2img_encoder()).transpose()?;
@@ -4524,7 +4537,17 @@ fn compile_raw_render_plan(
     if req.features.nag.is_some() {
         raw_descriptor().capabilities.resolve_nag(req)?;
     }
+    if req.features.phases.is_some() && req.features.chained_denoise_passes.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{KREA_2_RAW_ID}: chained_denoise_passes conflicts with multi-phase denoise (phases)"
+        )));
+    }
     if req.features.phases.is_none() {
+        if req.features.chained_denoise_passes.is_some() {
+            let descriptor = raw_descriptor();
+            validate_krea_request(&descriptor, req)?;
+            return pipeline::compile_raw_single_phase_plan(&descriptor, req, Some(spec)).map(Some);
+        }
         return Ok(None);
     }
     validate_phases(KREA_2_RAW_ID, req)?;

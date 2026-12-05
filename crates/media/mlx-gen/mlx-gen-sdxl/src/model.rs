@@ -2219,7 +2219,10 @@ impl<'a, 'p, 's> crate::stages::FamilyStages for SdxlRenderPlan<'a, 'p, 's> {
     type Retained = SdxlInit<'a>;
 
     fn build_init(&self, seed: u64) -> Result<(mlx_rs::Array, SdxlInit<'a>)> {
-        if self.request.sampling.route().is_curated() {
+        let chained = self
+            .run
+            .is_some_and(|run| run.plan().chained_denoise_passes().is_some());
+        if self.request.sampling.route().is_curated() || chained {
             self.build_curated_init()
         } else {
             self.build_ancestral_init(seed)
@@ -2255,10 +2258,20 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
     fn build_curated_init(&self) -> Result<(mlx_rs::Array, SdxlInit<'a>)> {
         let steps = self.request.sampling.steps();
         let ms = DiscreteModelSampling::sdxl(self.alpha_schedule);
-        let full_sigmas = self
-            .request
-            .sampling
-            .curated_full_sigmas(self.alpha_schedule)?;
+        let full_sigmas = if self.request.sampling.route().is_curated() {
+            self.request
+                .sampling
+                .curated_full_sigmas(self.alpha_schedule)?
+        } else {
+            let scheduler = self
+                .request
+                .req
+                .scheduler
+                .as_deref()
+                .and_then(mlx_gen::gen_core::sampling::Scheduler::from_name)
+                .unwrap_or(mlx_gen::gen_core::sampling::Scheduler::Normal);
+            mlx_gen::gen_core::sampling::schedule_sigmas(scheduler, &ms, steps)
+        };
         let noise = mlx_rs::random::normal::<f32>(&self.latent_shape, None, None, None)?;
         // Raw k-diffusion σ-space init: txt2img `ε·σ_max`; img2img runs the strength-tail of the
         // schedule, seeded `x₀ + ε·σ_start` (diffusers EulerDiscrete add_noise). A strength that

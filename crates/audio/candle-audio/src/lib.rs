@@ -58,6 +58,7 @@ const _: fn() = || {
 };
 
 pub use gen_core;
+pub use serde_json;
 // Re-export the generator registration macro. The audio lane is **generators-only**
 // (audio-backend-strategy.md; enforced by `runtime-catalog::validate_audio`), so only the
 // generator macro is re-exported — a provider needing another kind belongs in a media family.

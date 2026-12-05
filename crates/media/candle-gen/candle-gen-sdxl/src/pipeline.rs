@@ -1446,18 +1446,36 @@ impl Pipeline {
             let init = Tensor::from_vec(noise, (1, 4, lat_h, lat_w), &Device::Cpu)?
                 .to_device(&self.device)?;
 
+            let chained_active = run.is_some_and(|r| r.plan().chained_denoise_passes().is_some());
             let latents = if let Some((policy, cond)) = &lightning_ctx {
-                self.denoise_lightning(
-                    &init,
-                    policy,
-                    cond,
-                    unet,
-                    run,
-                    &req.cancel,
-                    on_progress,
-                    total,
-                    &req.preview,
-                )?
+                if chained_active {
+                    self.denoise_curated(
+                        req,
+                        curated.unwrap_or("euler"),
+                        &init,
+                        init_clean.as_ref(),
+                        &text_embeddings,
+                        unet,
+                        steps,
+                        use_guide,
+                        guidance,
+                        seed,
+                        run,
+                        on_progress,
+                    )?
+                } else {
+                    self.denoise_lightning(
+                        &init,
+                        policy,
+                        cond,
+                        unet,
+                        run,
+                        &req.cancel,
+                        on_progress,
+                        total,
+                        &req.preview,
+                    )?
+                }
             } else if let Some(name) = curated {
                 // The default path (sc-10826): `curated` is `Some` for every non-lightning render, so
                 // the omitted-sampler default (→ the curated `ddim`) and every explicit curated name

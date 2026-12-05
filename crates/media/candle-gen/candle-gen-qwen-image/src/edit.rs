@@ -732,6 +732,7 @@ impl QwenEdit {
         static_latents: &Tensor,
         cond_grids: &[(usize, usize)],
         resolved_pag: Option<&candle_gen::gen_core::PagResolved>,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, u32)> {
         let (lat_h, lat_w) = pipeline::latent_dims(req.width, req.height);
@@ -785,11 +786,15 @@ impl QwenEdit {
         // result back to `noise_seq` — so the projector is handed target tokens only and unpacks them
         // to `[1, 16, H/8, W/8]` before applying the QwenVae fit.
         let preview = crate::preview::hook(&req.preview, req.width, req.height);
+        let spans = run.map_or_else(|| vec![0..total_steps], |run| run.plan().denoise_spans());
 
-        let latents = candle_gen::run_flow_sampler(
+        let latents = candle_gen::run_flow_sampler_spans(
             req.sampler.as_deref(),
             candle_gen::gen_core::sampling::TimestepConvention::Sigma,
             &sigmas,
+            &spans,
+            run,
+            false,
             latents,
             req.seed,
             &req.cancel,
@@ -924,13 +929,23 @@ impl QwenEdit {
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
+        self.generate_with_report_and_run(req, references, None, on_progress)
+    }
+
+    pub(crate) fn generate_with_report_and_run(
+        &self,
+        req: &QwenEditRequest,
+        references: &[Image],
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
         let (image, pag) = run_edit_request(
             &self.lifecycle,
             || {
                 read_with_prepared_spec(self.prepared_spec.as_ref(), || {
                     ensure_ordinary_generate_allowed(self.admitted_context.as_ref())?;
                     validate_memory_authority(req, self.admitted_context.as_ref())?;
-                    self.generate_inner(req, references, on_progress)
+                    self.generate_inner_with_execution(req, references, None, run, on_progress)
                 })
             },
             || sync_device(&self.device),
@@ -1005,6 +1020,7 @@ impl QwenEdit {
         self.generate_with_memory_context_with_execution(
             context,
             None,
+            None,
             req,
             references,
             on_progress,
@@ -1015,6 +1031,7 @@ impl QwenEdit {
         &self,
         context: &MemoryRunContext,
         execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         req: &QwenEditRequest,
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
@@ -1045,7 +1062,7 @@ impl QwenEdit {
                     )
                     .map_err(|error| CandleError::Msg(error.to_string()))?;
                     validate_memory_request(context, contract, spec, req, references.len())?;
-                    self.generate_inner_with_execution(req, references, execution, on_progress)
+                    self.generate_inner_with_execution(req, references, execution, run, on_progress)
                 })
             },
             || sync_device(&self.device),
@@ -1106,7 +1123,7 @@ impl QwenEdit {
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
-        self.generate_inner_with_execution(req, references, None, on_progress)
+        self.generate_inner_with_execution(req, references, None, None, on_progress)
     }
 
     fn generate_inner_with_execution(
@@ -1114,6 +1131,7 @@ impl QwenEdit {
         req: &QwenEditRequest,
         references: &[Image],
         execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
         if req.cancel.is_cancelled() {
@@ -1163,6 +1181,7 @@ impl QwenEdit {
                     &static_latents,
                     &cond_grids,
                     resolved_pag.as_ref(),
+                    run,
                     on_progress,
                 );
                 candle_gen::synchronize_result(&self.device, result)
