@@ -33,7 +33,9 @@ use std::time::Instant;
 
 /// With [`core_llm::AVAILABLE_MEMORY_OVERRIDE`] this makes a run one of a smaller Mac. That variable is
 /// the memory such a Mac has for this process, and this one is what MLX's buffers may reach there before it
-/// releases the freed ones it keeps: 95% of the working set Metal recommends for the machine.
+/// releases the freed ones it keeps: 95% of the working set Metal recommends for the machine. It is also
+/// where MLX then waits for running work before it starts more, which such a Mac does much later, so a run
+/// whose arrays passed it says nothing about that Mac.
 const MLX_LIMIT: &str = "RUN_CONVERSATIONS_MLX_LIMIT_BYTES";
 
 fn main() -> Result<(), String> {
@@ -100,11 +102,13 @@ fn main() -> Result<(), String> {
         requests: RefCell::default(),
     };
     let used = || Some(memory::get_active_memory() as u64);
+    // Called before the clock of the next request starts.
+    let settle = || measured.settle();
     let peak = || Some(measured.peak.get());
     let memory = BenchMemory {
         source: "mlx_allocator",
         used: &used,
-        peak: Some((&|| (), &peak)),
+        peak: Some((&settle, &peak)),
     };
     let mut document = core_llm_testkit::run_conversations(
         &measured,
@@ -113,6 +117,7 @@ fn main() -> Result<(), String> {
         header,
         Some(&memory),
     )?;
+    measured.settle();
     document["memory_requests"] = json!(measured.requests.take());
     let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
     std::fs::write(record, text + "\n").map_err(|e| format!("write {record}: {e}"))?;
@@ -160,6 +165,19 @@ struct Measured<'a> {
     requests: RefCell<Vec<Value>>,
 }
 
+impl Measured<'_> {
+    /// Complete the last request's row. It waits for the driver, so it is not part of the request.
+    fn settle(&self) {
+        let mut requests = self.requests.borrow_mut();
+        let at = requests.len();
+        let Some(row) = requests.last_mut().filter(|row| row["after"].is_null()) else {
+            return;
+        };
+        row["after"] = Reading::settled().to_json();
+        println!("memory of request {}: {row}", at - 1);
+    }
+}
+
 impl TextLlm for Measured<'_> {
     fn descriptor(&self) -> &TextLlmDescriptor {
         self.provider.descriptor()
@@ -199,11 +217,10 @@ impl TextLlm for Measured<'_> {
         let row = json!({
             "before": before.to_json(),
             "parts": parts,
-            "after": Reading::settled().to_json(),
+            "after": null,
             "admission_told_bytes": told,
             "error": reply.as_ref().err().map(ToString::to_string),
         });
-        println!("memory of request {}: {row}", self.requests.borrow().len());
         self.requests.borrow_mut().push(row);
         reply
     }

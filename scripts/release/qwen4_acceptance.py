@@ -120,7 +120,9 @@ MAC_SYSTEM_BYTES = 8 * GIB
 #: on macOS 26 and later 24.0 of 32 GiB (ggml-org/llama.cpp#24413), 28.1 of 36 (ollama#19905), 37.4 of 48
 #: (llama.cpp#20141) and 51.8 of 64 (llama.cpp#21104).
 MAC_WORKING_SET = 0.75
-#: MLX releases the freed buffers it keeps once its buffers reach this part of that.
+#: MLX releases the freed buffers it keeps once its buffers reach this part of that. `set_memory_limit` is how a
+#: run is told, and it also makes MLX wait for running work once its arrays alone pass it. A Mac of that size
+#: waits at 95% of its whole memory, so a run whose arrays passed the limit did not run as it would there.
 MLX_RELEASE = 0.95
 #: `MLX_LIMIT` of the MLX `run_conversations` example.
 MLX_LIMIT_ENV = "RUN_CONVERSATIONS_MLX_LIMIT_BYTES"
@@ -448,6 +450,10 @@ def answered(record: dict[str, Any] | None, refused: dict[str, str], checks: lis
     }
 
 
+def mlx_limit(mac: dict[str, int]) -> int:
+    return int(mac["working_set_bytes"] * MLX_RELEASE)
+
+
 def check_mac(record: dict[str, Any] | None, run: dict[str, Any], refused: dict[str, str],
               checks: list[dict[str, Any]], expect) -> dict[str, Any]:
     """What a user of a Mac of the size in `run`'s `mac` gets, and whether the run took no more than it has."""
@@ -456,8 +462,8 @@ def check_mac(record: dict[str, Any] | None, run: dict[str, Any], refused: dict[
         active = max(row["mlx_active_bytes"] for row in memory_parts(record))
         expect("mac: the process stayed within the memory such a Mac has for it",
                footprint is not None and footprint <= mac["available_bytes"], footprint)
-        expect("mac: MLX's arrays stayed within the GPU's working set on such a Mac",
-               active <= mac["working_set_bytes"], active)
+        expect("mac: MLX's arrays stayed within the limit it was given, so it never held the run back",
+               active <= mlx_limit(mac), active)
     told = [request["admission_told_bytes"] for request in (record or {}).get("memory_requests", [])]
     return {
         **answered(record, refused, checks), **mac,
@@ -775,7 +781,7 @@ def markdown(summary: dict[str, Any]) -> str:
     if card:
         lines += card_markdown(card, summary["speed"])
     if mac:
-        lines += mac_markdown(mac, summary["speed"])
+        lines += mac_markdown(mac)
     if summary["reference"]:
         lines += reference_markdown(summary["reference"])
     if summary["memory"]:
@@ -784,6 +790,8 @@ def markdown(summary: dict[str, Any]) -> str:
                   f"{'not measured: too few requests ran' if value is None else f'{value / GIB:.2f}'} |"
                   for key, value in summary["memory"].items()]
     lines += parts_markdown(summary["memory_parts"], summary.get("load_estimate"))
+    if mac:
+        lines += ["", "The speeds are those of the Mac that ran this, not of one of this size."]
     lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | asked for | proposer | "
               "accepted of drafted | paused at token |", "|---|---|---|---|---|---|---|---|---|---|"]
     for row in summary["speed"]:
@@ -842,17 +850,17 @@ def card_markdown(card: dict[str, Any], speed: list[dict[str, Any]]) -> list[str
     return lines + ["", DRIVER_NOTE]
 
 
-def mac_markdown(mac: dict[str, Any], speed: list[dict[str, Any]]) -> list[str]:
+def mac_markdown(mac: dict[str, Any]) -> list[str]:
     lines = ["", "| on a Mac of this size | |", "|---|---|",
              f"| memory beside macOS and other programs, GiB | {in_gib(mac['available_bytes'])} |",
-             f"| the GPU's working set, GiB | {in_gib(mac['working_set_bytes'])} |",
+             f"| MLX's limit, {MLX_RELEASE:.0%} of the GPU's working set, GiB | {in_gib(mlx_limit(mac))} |",
              f"| the model loads | {answer(mac['loaded'])} |"]
     if mac["loaded"]:
         lines += [
             *answered_markdown(mac),
             f"| highest footprint of the process, GiB | {in_gib(mac['process_footprint_peak_bytes'])} |",
             f"| highest active memory of MLX, GiB | {in_gib(mac['mlx_active_peak_bytes'])} |"]
-    return lines + told_markdown(mac, speed)
+    return lines + told_markdown(mac, [])
 
 
 def parts_markdown(rows: list[dict[str, Any]], estimate: dict[str, Any] | None) -> list[str]:
@@ -1166,8 +1174,7 @@ def run_on_mac(output: Path, snapshot: Path, binary: Path, run_minutes: float,
     if memory_bytes:
         mac = receipt["mac"] = {"memory_bytes": memory_bytes, "available_bytes": memory_bytes - MAC_SYSTEM_BYTES,
                                 "working_set_bytes": int(memory_bytes * MAC_WORKING_SET)}
-        environ |= {ADMISSION_ENV: str(mac["available_bytes"]),
-                    MLX_LIMIT_ENV: str(int(mac["working_set_bytes"] * MLX_RELEASE))}
+        environ |= {ADMISSION_ENV: str(mac["available_bytes"]), MLX_LIMIT_ENV: str(mlx_limit(mac))}
     log = output / "run.log"
     with log.open("wb") as handle:
         returncode = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=environ).returncode

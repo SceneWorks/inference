@@ -443,7 +443,22 @@ class MlxTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertEqual([c["check"] for c in summary["checks"] if not c["passed"]], [
             "mac: the process stayed within the memory such a Mac has for it",
-            "mac: MLX's arrays stayed within the GPU's working set on such a Mac"])
+            "mac: MLX's arrays stayed within the limit it was given, so it never held the run back"])
+
+    def test_arrays_over_mlxs_limit_fail_within_the_working_set_too(self):
+        """Past the limit MLX waits for running work, which a Mac of that size does not do there."""
+        limit = int(int(32 * GIB * 0.75) * 0.95)
+        for active in (limit, limit + 1):
+            def use(folder, _):
+                record = mac_record(active)
+                del record["memory_requests"][1]
+                acceptance.write_json(folder / "record.json", record)
+            passed, told, [(_, text)] = self.small(32, use)
+            self.assertEqual((passed, told[0][1]), (active == limit, limit))
+            # A speed is named as the runner's, and the table of the smaller Mac has none.
+            table, speeds = text.split("The speeds are those of the Mac that ran this")
+            self.assertNotIn("tok/s", table)
+            self.assertIn("| decode tok/s |", speeds)
 
     def test_a_crash_of_a_smaller_mac_is_not_an_answer(self):
         passed, _, runs = self.small(36, lambda folder, log: 1)
