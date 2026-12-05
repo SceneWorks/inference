@@ -1700,6 +1700,7 @@ fn auto_block_draft_decisions_record_the_qwen4_runs() {
         (DecodeBackend::CandleCuda, "q8", "47467907196"),
         (DecodeBackend::CandleCuda, "bf16", "47467825592"),
         (DecodeBackend::Mlx, "q4", "47466085731"),
+        (DecodeBackend::Mlx, "q8", "47466167747"),
     ];
     let qwen4 = BlockDraftFamily::Qwen4;
     for backend in DecodeBackend::ALL {
