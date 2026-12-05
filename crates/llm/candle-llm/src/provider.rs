@@ -46,6 +46,7 @@ use crate::error::to_core;
 use crate::gguf::GgufCheckpoint;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
+use crate::models::qwen35::qwen4::SmallPieces;
 use crate::models::{
     BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
     Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel,
@@ -108,7 +109,7 @@ pub use sequence_logits::SequenceInputs;
 #[cfg(test)]
 pub(crate) use snapshot_headers::write_test_snapshot_tensors;
 use snapshot_headers::*;
-use vision_tower::{is_vision_tensor, VisionTower};
+use vision_tower::{describe_bytes, is_vision_tensor, VisionTower};
 
 /// The prefix-cache reason for a failed [`PrefixCache::store`]: the paged backing's typed refusal
 /// (`Unsupported` — the only one a snapshot raises) is named as such; anything else is a failed
@@ -818,38 +819,9 @@ impl Qwen35Vision {
                     .saturating_mul(12),
             );
         }
-        let activations = (tokens as u64)
-            .checked_mul(cfg.hidden_size.max(0) as u64)
-            .and_then(|v| {
-                v.checked_mul((cfg.depth + cfg.deepstack_visual_indexes.len() + 2) as u64)
-            })
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
-        // The tower attends over unmerged patches, not the merged language tokens.
-        // Pricing all frames together is conservative even when attention is frame-local.
-        let patches = (tokens as u64)
-            .checked_mul(merge as u64)
-            .and_then(|v| v.checked_mul(merge as u64))
-            .ok_or_else(|| CoreError::InvalidRequest("visual patch geometry overflow".into()))?;
-        let attention = patches
-            .checked_mul(cfg.num_heads.max(0) as u64)
-            .and_then(|row| {
-                let scores = row.checked_mul(patches)?;
-                // A block computes a tile of them at a time, of one patch's row at least.
-                Some(scores.min(row.max(self.tower.attention_scores())))
-            })
-            .and_then(|v| v.checked_mul(12))
-            .ok_or_else(|| {
-                CoreError::InvalidRequest("visual attention workspace overflow".into())
-            })?;
-        let mlp = patches
-            .checked_mul(cfg.intermediate_size.max(0) as u64)
-            .and_then(|v| v.checked_mul(12))
-            .ok_or_else(|| CoreError::InvalidRequest("visual MLP workspace overflow".into()))?;
-        let required = pixels
-            .checked_add(activations)
-            .and_then(|v| v.checked_add(attention))
-            .and_then(|v| v.checked_add(mlp))
+        let required = self
+            .tower
+            .workspace_bytes(tokens, pixels)
             .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
         Ok((tokens, required))
     }
@@ -872,7 +844,7 @@ impl Qwen35Vision {
         let out = self
             .tower
             .get()?
-            .forward_with_deepstack(&pixels, &grid)
+            .forward_within(&pixels, &grid, self.tower.attention_scores())
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid[0]))
     }
@@ -919,7 +891,7 @@ impl Qwen35Vision {
         let out = self
             .tower
             .get()?
-            .forward_with_deepstack(&pixels, &[grid])
+            .forward_within(&pixels, &[grid], self.tower.attention_scores())
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid))
     }
@@ -2124,22 +2096,48 @@ impl LlamaProvider {
         let mut fallbacks = Vec::new();
         let mut native_head = true;
         let (mut host_required, mut device_required, mut device_available, fits) = admit(true)?;
-        if let Err(refusal) = fits {
-            if !read_json(source_path, "config.json").is_some_and(|c| is_qwen4(&c)) {
-                return Err(refusal);
-            }
-            let fits;
-            (host_required, device_required, device_available, fits) = admit(false)?;
+        // What a Qwen4 load leaves free where its requests allocate, before anything optional.
+        let working_room = read_json(source_path, "config.json")
+            .filter(is_qwen4)
+            .map(|config| describe_bytes(source_path, &device, &config))
+            .transpose()?;
+        let spare = |host: u64, device: Option<(u64, u64)>| {
+            let (required, available) = device.unwrap_or((host, host_available));
+            available.saturating_sub(required)
+        };
+        let refusal = match (fits, working_room) {
+            (Err(refusal), None) => return Err(refusal),
+            (Err(refusal), Some(_)) => Some(refusal),
+            (Ok(()), room) => core_llm::admit_working_room(
+                spare(host_required, device_required.zip(device_available)),
+                room.unwrap_or(0),
+            )
+            .err(),
+        };
+        if let Some(refusal) = refusal {
+            let (host, required, available, fits) = admit(false)?;
             fits?;
-            native_head = false;
-            fallbacks.push(core_llm::native_mtp_not_admitted(&refusal));
+            // A snapshot without a head costs the same.
+            if (host, required) != (host_required, device_required) {
+                (host_required, device_required, device_available) = (host, required, available);
+                native_head = false;
+                fallbacks.push(core_llm::native_mtp_not_admitted(&refusal));
+            }
         }
+        // A draft and a companion head are optional too.
+        let set_aside = working_room
+            .unwrap_or(0)
+            .min(spare(host_required, device_required.zip(device_available)));
+        let (host_optional, device_optional) = match device_available {
+            Some(available) => (host_available, Some(available - set_aside)),
+            None => (host_available - set_aside, None),
+        };
         // A named draft (sc-24436, E7) is priced beside the admitted target in both domains.
         let draft = Self::admit_draft(
             spec,
             device.is_cuda(),
-            (host_required, host_available),
-            device_required.zip(device_available),
+            (host_required, host_optional),
+            device_required.zip(device_optional),
             Some(&device),
         )?;
         let draft_estimate = draft
@@ -2161,8 +2159,8 @@ impl LlamaProvider {
         let mtp_head = spec.mtp_head_source.as_deref().and_then(|source| {
             admit_companion_head(
                 Path::new(source),
-                (host_admitted, host_available),
-                device_admitted.zip(device_available),
+                (host_admitted, host_optional),
+                device_admitted.zip(device_optional),
                 &device,
             )
             .map_err(|reason| fallbacks.push(reason))

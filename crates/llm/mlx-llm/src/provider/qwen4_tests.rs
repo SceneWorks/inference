@@ -752,6 +752,15 @@ fn a_request_is_priced_linearly_in_its_context() {
     );
 }
 
+/// The room a load of the published model leaves before it loads the head, which is what the request
+/// it stands for is priced at.
+#[test]
+fn a_load_leaves_room_to_describe_a_picture() {
+    let room = describe_bytes(&published_config()).unwrap() as f64 / GIB;
+    println!("{room:.2} GiB");
+    assert!((3.0..8.0).contains(&room), "{room}");
+}
+
 /// Only the layers that attend keep K/V.
 #[test]
 fn the_geometry_counts_the_layers_that_attend() {
@@ -1229,10 +1238,24 @@ fn a_head_that_does_not_fit_is_left_out() {
         all.retain(|why| !why.starts_with("prefix_cache: "));
         all
     };
-    let provider = load_in(with).unwrap();
+    // The head is loaded where the model with it leaves room to describe a picture.
+    let room = describe_bytes(&read_config_value(whole.path()).unwrap()).unwrap();
+    assert!(room > 0);
+    let provider = load_in(with + room).unwrap();
     assert!(has_head(&provider));
     assert_eq!(fallbacks(&provider), [""; 0]);
-    for bytes in [with - 1, without] {
+    // The room is the loaded model's own price of that request.
+    let (side, (prompt, new)) = (
+        core_llm::DESCRIBED_PICTURE_SIDE,
+        core_llm::DESCRIBE_REQUEST_TOKENS,
+    );
+    let picture = ImageRef::new(side as u32, side as u32, vec![0; side * side * 3]).unwrap();
+    let vision = provider.vision.as_ref().unwrap();
+    let encoding = vision.estimate_workspace(&[&picture], &[]).unwrap().1;
+    let price =
+        provider.speculative_request_bytes(SpeculativeRoute::Plain, None, prompt, new, encoding);
+    assert_eq!(price, Some(room));
+    for bytes in [with + room - 1, without] {
         let provider = load_in(bytes).unwrap();
         let fallbacks = fallbacks(&provider);
         assert!(!has_head(&provider));

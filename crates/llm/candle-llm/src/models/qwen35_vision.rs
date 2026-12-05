@@ -875,12 +875,6 @@ impl Qwen35VisionModel {
         self.attention_scores
     }
 
-    /// Compute at most `scores` attention scores at once.
-    pub(crate) fn with_attention_scores(mut self, scores: usize) -> Self {
-        self.attention_scores = scores;
-        self
-    }
-
     /// The tower geometry.
     pub fn config(&self) -> &Qwen35VisionConfig {
         &self.cfg
@@ -920,6 +914,17 @@ impl Qwen35VisionModel {
         pixel_values: &Tensor,
         grid_thw: &[[i32; 3]],
     ) -> Result<Qwen35VisionOutput> {
+        self.forward_within(pixel_values, grid_thw, self.attention_scores)
+    }
+
+    /// [`Self::forward_with_deepstack`], computing at most `attention_scores` attention scores at
+    /// once.
+    pub(crate) fn forward_within(
+        &self,
+        pixel_values: &Tensor,
+        grid_thw: &[[i32; 3]],
+        attention_scores: usize,
+    ) -> Result<Qwen35VisionOutput> {
         let cfg = &self.cfg;
         let merge = cfg.spatial_merge_size;
         let head_dim = cfg.head_dim() as usize;
@@ -952,7 +957,7 @@ impl Qwen35VisionModel {
                 head_dim,
                 norm_eps,
                 &cu,
-                self.attention_scores,
+                attention_scores,
             )?;
             if let Some(tap) = cfg
                 .deepstack_visual_indexes

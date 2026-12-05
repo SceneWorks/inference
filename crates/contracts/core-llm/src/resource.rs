@@ -299,6 +299,24 @@ pub fn admit_load_memory(required: u64, available: u64) -> Result<()> {
     Ok(())
 }
 
+/// What a Qwen4 load leaves room for before it loads an accelerator: describing a photograph of a
+/// megapixel (this many pixels a side) beside a few thousand tokens of text.
+pub const DESCRIBED_PICTURE_SIDE: usize = 1024;
+
+/// The prompt of that request, with the picture, and its reply.
+pub const DESCRIBE_REQUEST_TOKENS: (usize, u32) = (3072, 512);
+
+/// Whether a load that leaves `spare` bytes leaves a request the `needed` ones it works with: what is
+/// optional in the model is left out where it does not.
+pub fn admit_working_room(spare: u64, needed: u64) -> Result<()> {
+    if needed > spare {
+        return Err(Error::InvalidRequest(format!(
+            "load admission: it leaves {spare} bytes for requests, and a request that describes a picture needs {needed}"
+        )));
+    }
+    Ok(())
+}
+
 /// Load admission for a target plus a named draft model (epic sc-24432 E7, story sc-24436): the
 /// draft's weights are admitted **beside** the target's, never instead of them. `Err` when the
 /// target alone does not fit — the ordinary load refusal, a draft never masks it; `Ok(None)` when

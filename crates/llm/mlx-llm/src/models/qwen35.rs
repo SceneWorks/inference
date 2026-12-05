@@ -323,7 +323,7 @@ thread_local! {
 /// The decoder's compute dtype: bf16 ([`BF16_COMPUTE`]) — or, in a test, the dtype
 /// [`with_compute_dtype`] runs it in.
 #[inline]
-fn compute() -> Dtype {
+pub(crate) fn compute() -> Dtype {
     if let Some(dtype) = COMPUTE_OVERRIDE.with(std::cell::Cell::get) {
         return dtype;
     }

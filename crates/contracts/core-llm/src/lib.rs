@@ -217,12 +217,13 @@ pub use request::{
 };
 pub use resource::{
     admit_draft_load, admit_load_memory, admit_request_memory, admit_request_memory_with_geometry,
-    available_host_memory_bytes, checkpoint_payload_bytes, checkpoint_staging_bytes,
-    effective_memory_budget, estimate_chunked_request_bytes,
+    admit_working_room, available_host_memory_bytes, checkpoint_payload_bytes,
+    checkpoint_staging_bytes, effective_memory_budget, estimate_chunked_request_bytes,
     estimate_chunked_request_bytes_with_recurrent_copies, estimate_request_bytes,
     estimate_request_bytes_with_recurrent_copies, estimate_tiled_request_bytes_with_kv_bytes,
     estimate_tiled_request_bytes_with_recurrent_copies, operational_memory_override,
     tiled_prefill_activation_bytes, LlmMemoryGeometry, AVAILABLE_MEMORY_OVERRIDE,
+    DESCRIBED_PICTURE_SIDE, DESCRIBE_REQUEST_TOKENS,
 };
 pub use schedule::{Scheduler, SeqId, SeqSpec};
 pub use seal::{

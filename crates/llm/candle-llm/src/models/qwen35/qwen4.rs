@@ -6,6 +6,7 @@
 //! The streams travel between layers as one `[B, S, count · hidden]` tensor. Norms, reductions and
 //! index scores run in f32 whatever the compute dtype is, as the reference's do.
 
+use std::cell::Cell;
 use std::path::Path;
 
 use candle_core::D;
@@ -24,13 +25,54 @@ pub(super) use fixed::{Fixed, Size, Visible};
 /// wide as the hidden state, so a long prompt run in one pass would hold them for all of it.
 pub(crate) const PREFILL_CHUNK: usize = 4096;
 
+/// [`PREFILL_CHUNK`] for a request short of memory ([`SmallPieces`]). In a published model a piece of
+/// 4,096 tokens works with 1.8 GB, and one of 1,024 with a quarter of that.
+const SMALL_PREFILL_CHUNK: usize = 1024;
+
+thread_local! {
+    static SMALL_PIECES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, this thread prices and runs a prompt and its images in smaller pieces than usual:
+/// slower, with the same result, for a request that does not fit otherwise.
+pub(crate) struct SmallPieces {
+    before: bool,
+}
+
+impl SmallPieces {
+    pub(crate) fn begin() -> Self {
+        Self {
+            before: SMALL_PIECES.replace(true),
+        }
+    }
+
+    pub(crate) fn active() -> bool {
+        SMALL_PIECES.get()
+    }
+}
+
+impl Drop for SmallPieces {
+    fn drop(&mut self) {
+        SMALL_PIECES.set(self.before);
+    }
+}
+
+/// Positions of a prompt that are in the decoder at a time on this thread.
+pub(super) fn prefill_chunk() -> usize {
+    if SmallPieces::active() {
+        SMALL_PREFILL_CHUNK
+    } else {
+        PREFILL_CHUNK
+    }
+}
+
 /// An upper bound of the device bytes a request allocates when its prompt is `prompt` tokens and it
 /// reaches `positions` positions, drafts included, `keep` of which a step may take back: what it
 /// keeps between steps, and the most it works with at a time. `recurrent` is what its linear layers
 /// hold, `head` whether the MTP head drafts, and `experts` the most the routed experts allocate for
 /// a forward of that many rows. `None` on overflow.
 ///
-/// A prompt is in the decoder one [`PREFILL_CHUNK`] at a time, and one tile of
+/// A prompt is in the decoder one [`prefill_chunk`] at a time, and one tile of
 /// [`EAGER_ATTN_QUERY_CHUNK_SIZE`] queries of one attention layer holds scores at a time, so no
 /// term grows faster than the context.
 pub(crate) fn request_bytes(
@@ -85,7 +127,7 @@ pub(crate) fn request_bytes(
 
     // One piece: eight f32 rows per stream, which is how the shared estimate prices the one hidden
     // row per token of the other decoders, and the experts.
-    let rows = prompt.max(keep).min(PREFILL_CHUNK);
+    let rows = prompt.max(keep).min(prefill_chunk());
     let piece = (rows as u64)
         .checked_mul(qwen4.residual_streams.count as u64 * 8 * hidden * wide)?
         .checked_add(experts(rows))?;

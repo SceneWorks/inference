@@ -435,13 +435,15 @@ impl TextLlm for LlamaProvider {
 /// On Qwen4 a few more drafts can cost more than the MTP head does: each keeps a recurrent state per
 /// linear layer, and beside a short prompt on CUDA copies its experts. So there `auto` tries its
 /// proposer at shallower depths before it withdraws it, MTP before prompt lookup, and then runs
-/// plain. `mtp_withheld` withdraws the head for an explicit `mtp` request too.
+/// plain. `mtp_withheld` withdraws the head for an explicit `mtp` request too. Before any of that,
+/// and whatever the request asked for, it runs in `small_pieces`, which cost it least.
 #[derive(Clone, Copy, Debug, Default)]
 struct AutoResolveFlags {
     block_draft_withheld: bool,
     draft_model_withheld: bool,
     mtp_withheld: bool,
     prompt_lookup_withheld: bool,
+    small_pieces: bool,
     /// The deepest `auto` may draft, its adaptive growth included.
     depth_limit: Option<u32>,
 }
@@ -568,6 +570,7 @@ impl LlamaProvider {
         });
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(policy));
         let cuda_graphs_on = cuda_graphs_enabled();
+        let _small_pieces = flags.small_pieces.then(SmallPieces::begin);
 
         // Multimodal (Qwen-VL + image/video content): replace image/video blocks with the Qwen-VL
         // placeholder text so the (vision-free) chat template renders the vision framing
@@ -1152,6 +1155,21 @@ impl LlamaProvider {
             required.saturating_add(snapshot_bytes),
             planned_admission.admission.available,
         ) {
+            if qwen4
+                && !flags.small_pieces
+                && matches!(error, CoreError::RequestResourceExhausted(_))
+            {
+                drop(_cuda_graphs_scope);
+                drop(_progress);
+                return self.generate_resolving(
+                    req,
+                    on_event,
+                    AutoResolveFlags {
+                        small_pieces: true,
+                        ..flags
+                    },
+                );
+            }
             // Under `auto`, first clamp adaptive depth growth headroom back to `recommended_depth`
             // so a tight request that previously fit is never refused for adaptive ceiling sizing,
             // and on Qwen4 further down to one draft; then withdraw an un-admitted proposer and

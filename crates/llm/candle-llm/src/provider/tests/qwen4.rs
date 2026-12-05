@@ -585,6 +585,44 @@ fn a_request_short_of_memory_frees_the_vision_encoder() {
     assert_eq!(least(&text), needed + resident);
     assert_eq!(ask(&image).unwrap().text, ample.text);
 
+    // A larger image also runs in smaller pieces, with the same features and the same reply, and where
+    // `auto` has no room to draft it decodes plainly.
+    let pixels = (0..160 * 160 * 3).map(|i| (i * 7 % 251) as u8).collect();
+    let picture = ImageRef::new(160, 160, pixels).unwrap();
+    let large = request(vec![
+        Content::Image(picture.clone()),
+        Content::text("What is it?"),
+    ]);
+    let vision = provider.vision.as_ref().unwrap();
+    let encode = || {
+        let (_, workspace) = vision.estimate_workspace(&[&picture], &[]).unwrap();
+        (workspace, vision.encode(&picture).unwrap().0)
+    };
+    let (workspace, features) = encode();
+    let (small_workspace, small_features) = {
+        let _small = SmallPieces::begin();
+        encode()
+    };
+    let gap = (features - small_features).unwrap().abs().unwrap();
+    let gap: f32 = gap.max_all().unwrap().to_scalar().unwrap();
+    println!("in smaller tiles: {gap:e}, {small_workspace} of {workspace} bytes");
+    assert!(gap < 1e-4, "{gap}");
+    vision.tower.release();
+    let needed = least(&large);
+    assert!(workspace > small_workspace && workspace > needed);
+    let ample = ask(&large).unwrap().text;
+    for speculative in [Speculative::Off, Speculative::Auto] {
+        vision.tower.release();
+        let asked = TextLlmRequest {
+            speculative: Some(speculative),
+            ..large.clone()
+        };
+        let short = with_load_budget(needed, || ask(&asked)).unwrap();
+        assert_eq!(short.text, ample);
+        assert_eq!(short.decode.unwrap().proposer, ProposerKind::None);
+        assert!(!loaded());
+    }
+
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_request_short_of_memory_frees_the_vision_encoder");
 }
@@ -781,6 +819,93 @@ fn the_published_model_is_charged_what_it_holds() {
         let refused = with_load_budget(1 << 30, || LlamaProvider::load(&spec));
         let refused = refused.err().unwrap().to_string();
         assert!(refused.contains("memory"), "{refused}");
+    }
+}
+
+/// The q4 tier on a card with 24 GB or less, from run 47452884811: the memory the model was told of
+/// when so much was free, and what its load left in use with the head. The load keeps the head where
+/// describing a picture fits beside it, and the request fits with the head left out down to 21.5 GiB.
+#[cfg(unix)]
+#[test]
+fn a_small_card_has_room_to_describe_a_picture() {
+    const MB: f64 = 1e6;
+    let published: Value =
+        serde_json::from_slice(&std::fs::read(testdata("config.json")).unwrap()).unwrap();
+    let (tensors, config) = tier_shapes(&published, Quantize::Q4);
+    let dir = tempfile::tempdir().unwrap();
+    write_headers(dir.path(), &config, &tensors, 5_000_000_000);
+    let required = |head| {
+        let spec = spec_at(dir.path(), None);
+        let price = LlamaProvider::load_memory_estimate_for_device_with_adapter(
+            &spec, true, true, None, None, head,
+        );
+        price.unwrap().device_required_bytes.unwrap()
+    };
+    let head = required(true) - required(false);
+    let vision = Qwen35VisionConfig::from_json(&config).unwrap();
+    let tower = VisionTower::on_demand(dir.path(), &Device::Cpu, &vision);
+    let tower = tower.unwrap().unwrap();
+    // The fox of that run: 84 x 48 patches, whose pixels are charged once more on their way in.
+    let pixels = 1_344 * 768 * 12;
+    let encoding = || tower.load_bytes() + tower.workspace_bytes(1_008, pixels).unwrap() + pixels;
+    let usual = encoding();
+    assert_eq!(usual, 2_959_309_760);
+
+    // Answering needs less than encoding did. The experts' rows are those of the indexed q4 kernels.
+    let cfg = Qwen35Config::from_json(&config).unwrap();
+    let recurrent = 30 * 2 * (3 * 8192 * 2 + 32 * 128 * 128 * 4);
+    let answering = |prompt: usize, new: usize| -> u64 {
+        crate::models::qwen35::qwen4::request_bytes(
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            DType::BF16,
+            [prompt, prompt + new, 1],
+            recurrent,
+            false,
+            |rows| 189_440 * rows as u64,
+        )
+        .unwrap()
+        .into_iter()
+        .sum()
+    };
+    let room = describe_bytes(dir.path(), &Device::Cpu, &config).unwrap();
+    let (prompt, new) = core_llm::DESCRIBE_REQUEST_TOKENS;
+    let (short, long) = (answering(prompt, new as usize), answering(6_000, 512));
+    assert!(short < room, "{short} of {room}");
+
+    let small = SmallPieces::begin();
+    let (small_usual, small_long) = (encoding(), answering(6_000, 512));
+    drop(small);
+    println!(
+        "load {:.0} MB with the head, which is {:.0}; room {:.0}; encoding {:.0}, small {:.0}; \
+         answering {:.0}, 6,000 tokens {:.0}, small {:.0}",
+        required(true) as f64 / MB,
+        head as f64 / MB,
+        room as f64 / MB,
+        usual as f64 / MB,
+        small_usual as f64 / MB,
+        short as f64 / MB,
+        long as f64 / MB,
+        small_long as f64 / MB,
+    );
+
+    // With the CUDA graphs' parameter cache, which this build has no price for.
+    let required = 21_009_654_112;
+    let in_use = 20_762_098_880;
+    for (free, told, with_head) in [
+        (23.5, 24_731_525_120, true),
+        (22.5, 23_657_783_296, false),
+        (21.5, 22_584_041_472, false),
+    ] {
+        let keeps = core_llm::admit_working_room(told - required, room).is_ok();
+        assert_eq!(keeps, with_head, "{free}");
+        let left = told - in_use + if keeps { 0 } else { head };
+        let needed = if usual <= left { usual } else { small_usual };
+        println!("{free} GiB free: head {keeps}, {left} bytes left, {needed} needed");
+        assert!(
+            needed <= left && small_long <= left,
+            "{free}: {needed} of {left}"
+        );
     }
 }
 
@@ -1464,15 +1589,41 @@ fn a_head_that_does_not_fit_is_left_out() {
         let _memory = super::prefix_cache::MemoryOverride::set(bytes);
         LlamaProvider::load(&spec_at(whole.path(), None))
     };
-    assert!(load_in(with).unwrap().mtp.is_some());
-    let provider = load_in(with - 1).unwrap();
-    assert!(provider.mtp.is_none());
+    // The head is loaded where the model with it leaves room to describe a picture.
+    let config = read_json(whole.path(), "config.json").unwrap();
+    let room = describe_bytes(whole.path(), &Device::Cpu, &config).unwrap();
+    assert!(room > 0);
+    let provider = load_in(with + room).unwrap();
+    assert!(provider.mtp.is_some());
+    let side = core_llm::DESCRIBED_PICTURE_SIDE;
+    let picture = ImageRef::new(side as u32, side as u32, vec![0; side * side * 3]).unwrap();
+    let vision = provider.vision.as_ref().unwrap();
+    let encoding = vision.estimate_workspace(&[&picture], &[]).unwrap().1;
+    assert_eq!(room, vision.tower.load_bytes() + encoding);
+    for (memory, why) in [
+        (with + room - 1, "describes a picture"),
+        (with, "describes a picture"),
+        (with - 1, "loading this model"),
+    ] {
+        let provider = load_in(memory).unwrap();
+        assert!(provider.mtp.is_none());
+        let fallbacks = provider.load_report().unwrap().fallbacks;
+        assert!(
+            fallbacks.len() == 1
+                && fallbacks[0].starts_with("mtp: no room for the head")
+                && fallbacks[0].contains(why),
+            "{fallbacks:?}"
+        );
+    }
+    assert!(load_in(without / 2).is_err());
+    // A model without a head has none to leave out.
+    let _memory = super::prefix_cache::MemoryOverride::set(without);
+    let provider = LlamaProvider::load(&spec_at(absent.path(), None)).unwrap();
     let fallbacks = provider.load_report().unwrap().fallbacks;
     assert!(
-        fallbacks.len() == 1 && fallbacks[0].starts_with("mtp: no room for the head"),
+        fallbacks.iter().all(|why| !why.contains("no room")),
         "{fallbacks:?}"
     );
-    assert!(load_in(without / 2).is_err());
 }
 
 /// A request drafts with the most its memory has room for, and names what it went without: the head

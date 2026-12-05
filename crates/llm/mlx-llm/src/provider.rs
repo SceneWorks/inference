@@ -508,106 +508,38 @@ impl Decoder {
         }
     }
 
-    /// What Qwen4 adds to a request of `prompt` + `new` tokens, `0` for every other decoder: the
-    /// residual streams beyond the first (the shared estimate prices one as the hidden state) over
-    /// the one piece of the prompt that is in the decoder at a time, and the lookup and index state
-    /// the cache keeps. On an MTP route also the streams of every prompt token twice, because
-    /// joining the pieces and shifting them by one token each copy them.
+    /// [`qwen4_request_bytes`] of this decoder, `0` for another family's.
     fn qwen4_request_bytes(&self, route: SpeculativeRoute, prompt: usize, new: u32) -> Option<u64> {
-        let Decoder::Qwen35(model) = self else {
-            return Some(0);
-        };
-        let cfg = model.config();
-        let Some(qwen4) = &cfg.qwen4 else {
-            return Some(0);
-        };
-        let element = crate::primitives::nn::dtype_bytes(model.compute_dtype());
-        let row = (cfg.stream_width() as u64).checked_mul(element)?;
-        let beyond_first = row - row / qwen4.residual_streams.count as u64;
-        let piece = prompt.min(crate::models::qwen35::qwen4::PREFILL_TOKENS as usize);
-        let prompt_rows = if route.is_mtp() { 2 * prompt as u64 } else { 0 };
-        let keep = route.width() + 1;
-        let tokens = prompt.checked_add(new as usize)?.checked_add(keep)?;
-        (piece as u64)
-            .checked_mul(beyond_first.checked_mul(8)?)?
-            .checked_add(row.checked_mul(prompt_rows)?)?
-            .checked_add(cfg.qwen4_state_bytes(element, tokens, keep, route.is_mtp())?)
+        match self {
+            Decoder::Qwen35(m) if m.config().qwen4.is_some() => {
+                let element = crate::primitives::nn::dtype_bytes(m.compute_dtype());
+                qwen4_request_bytes(m.config(), element, route, prompt, new)
+            }
+            _ => Some(0),
+        }
     }
 
     fn memory_geometry(&self) -> LlmMemoryGeometry {
-        let (query_heads, kv_heads, head_dim, layers, hidden, intermediate, vocab, recurrent) =
-            match self {
-                Decoder::Causal(m) => {
-                    let c = m.config();
-                    (
-                        c.num_heads,
-                        c.num_kv_heads,
-                        c.head_dim,
-                        c.num_layers,
-                        c.hidden_size,
-                        c.intermediate_size,
-                        c.vocab_size,
-                        0,
-                    )
+        match self {
+            Decoder::Causal(m) => {
+                let c = m.config();
+                LlmMemoryGeometry {
+                    query_heads: c.num_heads.max(0) as u64,
+                    kv_heads: c.num_kv_heads.max(0) as u64,
+                    head_dim: c.head_dim.max(0) as u64,
+                    layers: c.num_layers as u64,
+                    element_bytes: priced_compute_element_bytes(m.compute_dtype(), false),
+                    score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
+                    hidden_size: c.hidden_size as u64,
+                    intermediate_size: c.intermediate_size as u64,
+                    vocab_size: c.vocab_size as u64,
+                    recurrent_bytes: 0,
                 }
-                Decoder::Qwen35(m) => {
-                    let c = m.config();
-                    let (attention, recurrent) = if c.sensenova_loop.is_some() || c.qwen4.is_some()
-                    {
-                        let full = (0..c.visit_count())
-                            .filter(|&i| !c.is_linear(c.physical(i)))
-                            .count();
-                        let recurrent_state = u64::from(c.linear_num_value_heads as u32)
-                            * c.linear_value_head_dim as u64
-                            * c.linear_key_head_dim as u64
-                            * 4;
-                        let conv_width = 2 * c.linear_num_key_heads * c.linear_key_head_dim
-                            + c.linear_num_value_heads * c.linear_value_head_dim;
-                        let conv_tail =
-                            (c.linear_conv_kernel_dim - 1) as u64 * conv_width as u64 * 2;
-                        (
-                            full,
-                            (c.visit_count() - full) as u64 * (conv_tail + recurrent_state),
-                        )
-                    } else {
-                        (
-                            c.num_layers,
-                            (c.num_layers as u64)
-                                .saturating_mul(c.linear_num_value_heads as u64)
-                                .saturating_mul(c.linear_value_head_dim as u64)
-                                .saturating_mul(
-                                    (c.linear_key_head_dim + c.linear_conv_kernel_dim) as u64,
-                                )
-                                .saturating_mul(4),
-                        )
-                    };
-                    (
-                        c.num_heads,
-                        c.num_kv_heads,
-                        c.head_dim,
-                        attention,
-                        c.hidden_size,
-                        c.intermediate_size,
-                        c.vocab_size,
-                        recurrent,
-                    )
-                }
-            };
-        let (compute, prism) = match self {
-            Decoder::Causal(m) => (m.compute_dtype(), false),
-            Decoder::Qwen35(m) => (m.compute_dtype(), m.is_prism()),
-        };
-        LlmMemoryGeometry {
-            query_heads: query_heads.max(0) as u64,
-            kv_heads: kv_heads.max(0) as u64,
-            head_dim: head_dim.max(0) as u64,
-            layers: layers as u64,
-            element_bytes: priced_compute_element_bytes(compute, prism),
-            score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
-            hidden_size: hidden as u64,
-            intermediate_size: intermediate as u64,
-            vocab_size: vocab as u64,
-            recurrent_bytes: recurrent,
+            }
+            Decoder::Qwen35(m) => qwen35_memory_geometry(
+                m.config(),
+                priced_compute_element_bytes(m.compute_dtype(), m.is_prism()),
+            ),
         }
     }
 
@@ -682,6 +614,112 @@ impl Decoder {
     }
 }
 
+/// [`Decoder::memory_geometry`] of a Qwen3.5 decoder whose activations are priced at `element_bytes`.
+fn qwen35_memory_geometry(c: &Qwen35Config, element_bytes: u64) -> LlmMemoryGeometry {
+    let (attention, recurrent) = if c.sensenova_loop.is_some() || c.qwen4.is_some() {
+        let full = (0..c.visit_count())
+            .filter(|&i| !c.is_linear(c.physical(i)))
+            .count();
+        let recurrent_state = u64::from(c.linear_num_value_heads as u32)
+            * c.linear_value_head_dim as u64
+            * c.linear_key_head_dim as u64
+            * 4;
+        let conv_width = 2 * c.linear_num_key_heads * c.linear_key_head_dim
+            + c.linear_num_value_heads * c.linear_value_head_dim;
+        let conv_tail = (c.linear_conv_kernel_dim - 1) as u64 * conv_width as u64 * 2;
+        (
+            full,
+            (c.visit_count() - full) as u64 * (conv_tail + recurrent_state),
+        )
+    } else {
+        (
+            c.num_layers,
+            (c.num_layers as u64)
+                .saturating_mul(c.linear_num_value_heads as u64)
+                .saturating_mul(c.linear_value_head_dim as u64)
+                .saturating_mul((c.linear_key_head_dim + c.linear_conv_kernel_dim) as u64)
+                .saturating_mul(4),
+        )
+    };
+    LlmMemoryGeometry {
+        query_heads: c.num_heads.max(0) as u64,
+        kv_heads: c.num_kv_heads.max(0) as u64,
+        head_dim: c.head_dim.max(0) as u64,
+        layers: attention as u64,
+        element_bytes,
+        score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
+        hidden_size: c.hidden_size as u64,
+        intermediate_size: c.intermediate_size as u64,
+        vocab_size: c.vocab_size as u64,
+        recurrent_bytes: recurrent,
+    }
+}
+
+/// What Qwen4 adds to a request of `prompt` + `new` tokens: the residual streams beyond the first
+/// (the shared estimate prices one as the hidden state) over the one piece of the prompt that is in
+/// the decoder at a time, and the lookup and index state the cache keeps. On an MTP route also the
+/// streams of every prompt token twice, because joining the pieces and shifting them by one token
+/// each copy them.
+fn qwen4_request_bytes(
+    cfg: &Qwen35Config,
+    element: u64,
+    route: SpeculativeRoute,
+    prompt: usize,
+    new: u32,
+) -> Option<u64> {
+    let streams = cfg.qwen4.as_ref()?.residual_streams.count as u64;
+    let row = (cfg.stream_width() as u64).checked_mul(element)?;
+    let beyond_first = row - row / streams;
+    let piece = prompt.min(crate::models::qwen35::qwen4::PREFILL_TOKENS as usize);
+    let prompt_rows = if route.is_mtp() { 2 * prompt as u64 } else { 0 };
+    let keep = route.width() + 1;
+    let tokens = prompt.checked_add(new as usize)?.checked_add(keep)?;
+    (piece as u64)
+        .checked_mul(beyond_first.checked_mul(8)?)?
+        .checked_add(row.checked_mul(prompt_rows)?)?
+        .checked_add(cfg.qwen4_state_bytes(element, tokens, keep, route.is_mtp())?)
+}
+
+/// What describing a picture needs on the Qwen4 model `config` describes, once it is loaded: the
+/// price of a request with a photograph of a megapixel and a few thousand prompt tokens
+/// ([`LlamaProvider::speculative_request_bytes`]).
+fn describe_bytes(config: &serde_json::Value) -> CoreResult<u64> {
+    let cfg = Qwen35Config::from_json(config).map_err(to_core)?;
+    let vision = match config.get("vision_config") {
+        Some(_) => Some(Qwen35VisionConfig::from_json(config).map_err(to_core)?),
+        None => None,
+    };
+    let encoding = vision.map_or(Some(0), |vision| {
+        let side = core_llm::DESCRIBED_PICTURE_SIDE;
+        let patches = (side / vision.patch_size.max(1) as usize).pow(2);
+        let merged = vision.spatial_merge_size.max(1) as usize;
+        let pixels = (side * side * 12) as u64;
+        vision_workspace_bytes(&vision, patches / (merged * merged), pixels, patches)
+    });
+    let (prompt, new) = core_llm::DESCRIBE_REQUEST_TOKENS;
+    let element = priced_compute_element_bytes(crate::models::qwen35::compute(), false);
+    encoding
+        .and_then(|encoding| {
+            estimate_mlx_request_bytes(
+                prompt,
+                new,
+                qwen35_memory_geometry(&cfg, element),
+                encoding,
+                0,
+                MlxWorkspaceContract::Qwen4(&cfg),
+            )
+        })
+        .zip(qwen4_request_bytes(
+            &cfg,
+            element,
+            SpeculativeRoute::Plain,
+            prompt,
+            new,
+        ))
+        .and_then(|(shared, qwen4)| shared.checked_add(qwen4))
+        .ok_or_else(|| CoreError::Load("the model's request price overflows".into()))
+}
+
 /// The Qwen-VL vision side of the provider: the ViT tower, the image preprocessor, and the
 /// multimodal token ids needed to expand placeholders and assign M-RoPE positions. Present when the
 /// loaded `qwen3_5` (Qwen3.6) or `qwen3_vl` (Qwen3-VL) checkpoint carries `model.visual.*`. The two
@@ -754,36 +792,7 @@ impl Qwen35Vision {
                     .saturating_mul(12),
             );
         }
-        let activations = (tokens as u64)
-            .checked_mul(cfg.hidden_size.max(0) as u64)
-            .and_then(|v| {
-                v.checked_mul((cfg.depth + cfg.deepstack_visual_indexes.len() + 2) as u64)
-            })
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
-        // The tower attends over unmerged patches, not the merged language tokens.
-        // Pricing all frames together is conservative even when attention is frame-local.
-        let patches = (tokens as u64)
-            .checked_mul(merge as u64)
-            .and_then(|v| v.checked_mul(merge as u64))
-            .ok_or_else(|| CoreError::InvalidRequest("visual patch geometry overflow".into()))?;
-        let attention = patches
-            .checked_mul(patches)
-            .and_then(|v| v.checked_mul(cfg.num_heads.max(0) as u64))
-            .and_then(|v| v.checked_mul(12))
-            .zip(vision_attention_bytes(cfg, largest_frame))
-            .map(|(whole, tiled)| whole.min(tiled))
-            .ok_or_else(|| {
-                CoreError::InvalidRequest("visual attention workspace overflow".into())
-            })?;
-        let mlp = patches
-            .checked_mul(cfg.intermediate_size.max(0) as u64)
-            .and_then(|v| v.checked_mul(12))
-            .ok_or_else(|| CoreError::InvalidRequest("visual MLP workspace overflow".into()))?;
-        let required = pixels
-            .checked_add(activations)
-            .and_then(|v| v.checked_add(attention))
-            .and_then(|v| v.checked_add(mlp))
+        let required = vision_workspace_bytes(cfg, tokens, pixels, largest_frame)
             .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
         Ok((tokens, required))
     }
@@ -824,6 +833,37 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid))
     }
+}
+
+/// What encoding `tokens` visual tokens needs beside the tower, with the `pixels` bytes they are made
+/// of, when the largest frame has `largest_frame` patches. `None` on overflow.
+fn vision_workspace_bytes(
+    cfg: &Qwen35VisionConfig,
+    tokens: usize,
+    pixels: u64,
+    largest_frame: usize,
+) -> Option<u64> {
+    let dim = |n: i32| n.max(0) as u64;
+    let activations = (tokens as u64)
+        .checked_mul(dim(cfg.hidden_size))?
+        .checked_mul((cfg.depth + cfg.deepstack_visual_indexes.len() + 2) as u64)?
+        .checked_mul(4)?;
+    // The tower attends over unmerged patches, not the merged language tokens.
+    // Pricing all frames together is conservative even when attention is frame-local.
+    let merge = cfg.spatial_merge_size.max(1) as u64;
+    let patches = (tokens as u64).checked_mul(merge)?.checked_mul(merge)?;
+    let attention = patches
+        .checked_mul(patches)?
+        .checked_mul(dim(cfg.num_heads))?
+        .checked_mul(12)?
+        .min(vision_attention_bytes(cfg, largest_frame)?);
+    let mlp = patches
+        .checked_mul(dim(cfg.intermediate_size))?
+        .checked_mul(12)?;
+    pixels
+        .checked_add(activations)?
+        .checked_add(attention)?
+        .checked_add(mlp)
 }
 
 /// Scores a Qwen-VL vision tower holds at once. It attends within one frame at a time, in the tiles
@@ -2008,19 +2048,33 @@ impl LlamaProvider {
             load_memory_budget()?,
         )?;
         let mut fallbacks = Vec::new();
-        // A Qwen4 snapshot that fits only without its own MTP head loads without it.
+        // A Qwen4 snapshot loads without its own MTP head where it fits only then, or where the head
+        // would leave too little to work with.
         let mut native_head = true;
-        if let Err(refusal) = core_llm::admit_load_memory(required, available) {
+        let working_room = match read_config_value(spec.source_path()) {
+            Ok(config) if matches!(Qwen4Moe::from_config(&config), Ok(Some(_))) => {
+                describe_bytes(&config)?
+            }
+            _ => 0,
+        };
+        let fits = core_llm::admit_load_memory(required, available);
+        let fits_alone = fits.is_ok();
+        if let Err(refusal) =
+            fits.and_then(|()| core_llm::admit_working_room(available - required, working_room))
+        {
             match crate::load_memory::required_bytes_without_qwen4_head(spec)? {
                 Some(without) if without <= available => {
                     required = without;
                     native_head = false;
                     fallbacks.push(core_llm::native_mtp_not_admitted(&refusal));
                 }
+                _ if fits_alone => {}
                 _ => return Err(refusal),
             }
         }
-        let draft = DraftPlan::admit(spec, required, available)?;
+        // A draft and a companion head are optional too.
+        let for_optional = available - working_room.min(available - required);
+        let draft = DraftPlan::admit(spec, required, for_optional)?;
         let mut admitted = match &draft {
             DraftPlan::Load(draft_spec) => {
                 required.saturating_add(draft_required_bytes(draft_spec)?)
@@ -2031,7 +2085,7 @@ impl LlamaProvider {
         // admitted draft, and a head that does not fit is refused by name while the target still
         // loads (E2).
         let mtp_head = spec.mtp_head_source.as_deref().and_then(|source| {
-            admit_companion_head(Path::new(source), admitted, available)
+            admit_companion_head(Path::new(source), admitted, for_optional)
                 .map_err(|reason| fallbacks.push(reason))
                 .ok()
         });
