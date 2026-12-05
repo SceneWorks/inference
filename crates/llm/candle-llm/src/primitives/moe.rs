@@ -10,7 +10,8 @@
 //! (`moe_router_host_read`).
 //!
 //! **Dispatch.** A decode-sized step — at most [`DEVICE_DISPATCH_MAX_ROWS`] tokens — runs every
-//! (token, slot) pair's expert on its one row, with the routes as device data:
+//! (token, slot) pair's expert on its one row, with the routes as device data. So does a short piece
+//! of a prompt, at most a token per expert, where the indexed kernels serve the bank:
 //!
 //! * **Indexed** (CUDA): one launch per projection of [`IndexedExperts`] — each pair's expert id
 //!   is read on the device and its weight read **in place** through a load-time device table of
@@ -29,7 +30,7 @@
 //! accumulated in ascending expert order, the order the grouped loop below adds them, so a
 //! one-token step reproduces the grouped dispatch's sums.
 //!
-//! * **Grouped**: larger batches (a prefill), and a bank no device dispatch serves — Prism-packed
+//! * **Grouped**: larger batches (a long prefill), and a bank no device dispatch serves — Prism-packed
 //!   experts (no Prism MoE checkpoint is in the supported set: Prism GGUF synthesizes a dense
 //!   Qwen3.5 config, the MLX Prism release is the dense Bonsai), a bank whose experts mix formats
 //!   or carry a bias, NVFP4 with the decode GEMV switched off or a non-bf16 activation, an indexed
@@ -61,8 +62,8 @@ use crate::primitives::nn::{sigmoid_round_once, swiglu, swiglu_round_once};
 use crate::primitives::projection::{Projection, WeightCensus};
 
 /// The most tokens a step may route through a device dispatch. Decode steps (one token per
-/// sequence, a handful of sequences) fit; a prefill goes grouped, where each expert's weights are
-/// read once for all of its tokens instead of once per (token, slot) pair.
+/// sequence, a handful of sequences) fit; a long prefill goes grouped, where each expert's weights
+/// are read once for all of its tokens instead of once per (token, slot) pair.
 pub const DEVICE_DISPATCH_MAX_ROWS: usize = 8;
 
 /// The graph-capture refusal of a model whose MoE bank is dispatched from host-read routes. A
@@ -428,7 +429,7 @@ impl ExpertBank {
     }
 
     /// The part of [`step_bytes_per_token`](Self::step_bytes_per_token) that copies no expert: the
-    /// grouped dispatch, which is the only one a prefill takes, or the indexed one.
+    /// grouped dispatch or the indexed one, whichever takes more.
     fn routed_bytes_per_token(&self, act: DType, slots: usize) -> u64 {
         let e = act.size_in_bytes();
         let (inter, hidden) = self.dims();
@@ -595,20 +596,29 @@ impl SparseMoe {
     }
 
     /// The device dispatch a `t`-row step takes on a GPU, or [`Dispatch::Grouped`]: indexed when
-    /// the indexed kernels serve the bank, else gathered for a stacked bank — both only for a
-    /// decode-sized step. The one dispatch decision — [`forward`](Self::forward) and
+    /// the indexed kernels serve the bank, else gathered for a stacked bank and a decode-sized step.
+    /// The one dispatch decision — [`forward`](Self::forward) and
     /// [`graph_refusal`](Self::graph_refusal) both read it.
     fn device_dispatch(&self, t: usize) -> Dispatch {
-        if t > DEVICE_DISPATCH_MAX_ROWS {
-            return Dispatch::Grouped;
-        }
-        if self.bank.indexed_refusal(self.dtype).is_none() {
+        if self.indexes(t) && self.bank.indexed_refusal(self.dtype).is_none() {
             return Dispatch::Indexed;
         }
         match self.bank.layout {
-            Layout::Stacked { .. } => Dispatch::Gathered,
-            Layout::PerExpert(_) => Dispatch::Grouped,
+            Layout::Stacked { .. } if t <= DEVICE_DISPATCH_MAX_ROWS => Dispatch::Gathered,
+            _ => Dispatch::Grouped,
         }
+    }
+
+    /// Whether `t` rows are few enough for the indexed kernels: a decode step, or a piece of a prompt
+    /// with at most a row per expert.
+    ///
+    /// The grouped dispatch issues about fifteen operations for every expert any row is routed to,
+    /// and a hundred rows reach most of them. On an RTX PRO 6000 the 40 layers of Qwen4-35B, 256
+    /// experts each, took 0.7 to 1 s for the hundred new tokens of a conversation's next turn. An
+    /// indexed row costs about 0.8 ms there in steps of one to four, so as many rows as experts should
+    /// take about 0.2 s.
+    fn indexes(&self, t: usize) -> bool {
+        t <= DEVICE_DISPATCH_MAX_ROWS.max(self.num_experts)
     }
 
     /// Why a decode step through this block cannot be captured as a CUDA graph, if it cannot: a
@@ -1332,6 +1342,24 @@ mod tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED primitives::moe::tests::the_graph_refusal_matches_the_dispatch_forward_takes");
     }
 
+    /// The indexed kernels take a decode step, and a piece of a prompt of up to a row per expert. A
+    /// bank they refuse, as any bank off CUDA, keeps the decode-sized limit.
+    #[test]
+    fn the_indexed_kernels_take_up_to_a_row_per_expert() {
+        let most = |experts: usize| {
+            let moe = block(experts, 4, 4, NORM, None);
+            assert!(moe.indexed_refusal().is_some());
+            let device = |t: &usize| moe.device_dispatch(*t) != Dispatch::Grouped;
+            assert_eq!(
+                (1..=40).filter(device).max(),
+                Some(DEVICE_DISPATCH_MAX_ROWS)
+            );
+            (1..=40).filter(|&t| moe.indexes(t)).max()
+        };
+        assert_eq!(most(4), Some(DEVICE_DISPATCH_MAX_ROWS));
+        assert_eq!(most(32), Some(32));
+    }
+
     /// Timing, not a gate: the stacked device dispatch against the grouped dispatch on the CPU at
     /// a real-model-shaped layer (64 experts, k = 8, hidden 1024, expert FFN 512). Run by hand:
     ///
@@ -1555,8 +1583,8 @@ mod tests {
 }
 
 /// The indexed dispatch on a CUDA device (sc-24440): for every expert format a bank can hold, a
-/// decode step routes and runs every expert on the device — indexed, no host read, nothing
-/// gathered — and agrees with the grouped per-expert dispatch: bit for bit at one token for GGML
+/// decode step and a piece of a prompt of up to a row per expert route and run every expert on the
+/// device — indexed, no host read, nothing gathered — and agree with the grouped per-expert dispatch: bit for bit at one token for GGML
 /// and NVFP4 (the kernels are those projections' own decode forwards), to rounding otherwise.
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) mod cuda_tests {
@@ -1623,7 +1651,7 @@ pub(crate) mod cuda_tests {
     }
 
     fn block(dev: &Device, dtype: DType, h: usize, inter: usize, fmt: Fmt) -> SparseMoe {
-        let e = 8;
+        let e = 12;
         let mut rng = SplitMix64::new(0x2444_0300);
         let router = randn(&[e, h], &mut rng, dev, dtype);
         let swiglu = |rng: &mut SplitMix64, fmt: Fmt| SwiGlu {
@@ -1753,7 +1781,7 @@ pub(crate) mod cuda_tests {
                 tables > 0 && tables <= priced,
                 "{fmt:?} {dtype:?}: {tables} table bytes vs {priced} priced"
             );
-            for t in [1usize, 3, DEVICE_DISPATCH_MAX_ROWS] {
+            for t in [1, 3, DEVICE_DISPATCH_MAX_ROWS, moe.num_experts()] {
                 let x = randn(&[1, t, h], &mut SplitMix64::new(t as u64 + 9), &dev, dtype);
                 let before = (
                     host_sync_count(),
@@ -1794,6 +1822,19 @@ pub(crate) mod cuda_tests {
                     );
                 }
             }
+            // One row more and the experts are run one by one, from routes read on the host.
+            let t = moe.num_experts() + 1;
+            let x = randn(&[1, t, h], &mut SplitMix64::new(7), &dev, dtype);
+            let before = (host_sync_count(), moe_indexed_dispatch_count());
+            moe.forward(&x).unwrap();
+            assert_eq!(
+                (
+                    host_sync_count() - before.0,
+                    moe_indexed_dispatch_count() - before.1
+                ),
+                (1, 0),
+                "{fmt:?} {dtype:?} t={t}"
+            );
         }
 
         #[cfg(feature = "model-inference-proof")]
