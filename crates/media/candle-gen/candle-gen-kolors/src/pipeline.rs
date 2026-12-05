@@ -903,9 +903,10 @@ impl Pipeline {
                 time_ids,
             )?;
             let eps = if use_guide {
+                let step_guidance = candle_gen::resolve_active_chained_pass_guidance(guidance);
                 let ch = eps.chunk(2, 0)?;
                 let (uncond, cond) = (&ch[0], &ch[1]);
-                gen_core::guidance::cfg(&candle_gen::CandleLatentOps, cond, uncond, guidance)?
+                gen_core::guidance::cfg(&candle_gen::CandleLatentOps, cond, uncond, step_guidance)?
             } else {
                 eps
             };
@@ -922,9 +923,12 @@ impl Pipeline {
                         return Ok(init.to_dtype(DType::F32)?);
                     }
                 }
+                let init_sigma = run
+                    .effective_chained_start_sigma(&model_sampling, run_sigmas)
+                    .map_err(CandleError::from)?;
                 let prior = match init_latents {
-                    Some(init) => (init + (noise * run_sigmas[0] as f64)?)?,
-                    None => (noise * run_sigmas[0] as f64)?,
+                    Some(init) => (init + (noise * init_sigma as f64)?)?,
+                    None => (noise * init_sigma as f64)?,
                 };
                 let spans = run.plan().denoise_spans();
                 candle_gen::sampler::run_curated_sampler_spans(

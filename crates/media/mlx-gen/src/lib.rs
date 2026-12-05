@@ -230,19 +230,20 @@ pub use runtime::{
     BASE_SNAPSHOT_COMPONENT, COMFYUI_TEXT_ENCODER_COMPONENT, COMFYUI_VAE_COMPONENT, VAE_COMPONENT,
 };
 pub use sampler::{
-    active_pass_guidance_operator, combine_guidance_operator, combine_pass_guidance,
-    curated_sampler_names, curated_scheduler_names, resample_mlx_latent_bilinear,
-    resample_mlx_latent_bilinear_with_geometry, resolve_flow_schedule,
-    resolve_flow_schedule_with_shift, resolve_schedule, run_av_curated_sampler, run_cfgpp_sampler,
+    active_chained_pass_guidance, active_pass_guidance_operator, combine_guidance_operator,
+    combine_pass_guidance, curated_sampler_names, curated_scheduler_names,
+    resample_mlx_latent_bilinear, resample_mlx_latent_bilinear_with_geometry,
+    resolve_active_chained_pass_guidance, resolve_flow_schedule, resolve_flow_schedule_with_shift,
+    resolve_schedule, run_av_curated_sampler, run_cfgpp_sampler,
     run_cfgpp_sampler_with_latent_hook, run_cfgpp_sampler_with_phase_transition_spans,
     run_curated_sampler, run_curated_sampler_with_latent_hook,
     run_curated_sampler_with_phase_transition_spans, run_flow_sampler,
     run_flow_sampler_with_latent_hook, run_flow_sampler_with_latent_hook_spans,
     run_flow_sampler_with_phase_transition_spans, run_mlx_chained_denoise_plan,
-    run_mlx_planned_denoise, with_pass_guidance_operator, AlphaSchedule, AvLatents,
-    DiffusionSampler, FlowMatchSampler, LcmSampler, LightningSampler, MlxAvLatentOps,
-    MlxChainedPassCallbacks, MlxCuratedPassDriver, MlxLatentOps, MlxPhaseTransitionFn,
-    NoopMlxChainedPassCallbacks, SamplerRun, TcdSampler,
+    run_mlx_planned_denoise, with_chained_pass_guidance, with_pass_guidance_operator,
+    AlphaSchedule, AvLatents, DiffusionSampler, FlowMatchSampler, LcmSampler, LightningSampler,
+    MlxAvLatentOps, MlxChainedPassCallbacks, MlxCuratedPassDriver, MlxLatentOps,
+    MlxPhaseTransitionFn, NoopMlxChainedPassCallbacks, SamplerRun, TcdSampler,
 };
 pub use scheduler::FlowMatchEuler;
 pub use tiling::{TilingConfig, VaeTiling, VideoDecodeMemoryProfile};

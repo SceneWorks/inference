@@ -6476,7 +6476,7 @@ jobs:
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 7200 -- /bin/bash -e {0}
     name: ENG-16 chained denoise proof (MLX)
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'eng16-chained-denoise-mlx'
-    runs-on: [self-hosted, macOS, ARM64, rw-mage]
+    runs-on: [self-hosted, macOS, ARM64, rw-mage, cv-validation]
     timeout-minutes: 60
     env:
       ZIMAGE_SNAPSHOT: ${{ vars.ZIMAGE_SNAPSHOT }}
@@ -6484,6 +6484,11 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Resolve runner-local snapshot paths
         run: python3.12 scripts/release/resolve_snapshot_paths.py ZIMAGE_SNAPSHOT
+      - name: Report runner disk headroom
+        continue-on-error: true
+        run: >-
+          scripts/ci/report_runner_disk_headroom.sh
+          ZIMAGE_SNAPSHOT
       - name: Install pinned reference Python
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/uv-cache

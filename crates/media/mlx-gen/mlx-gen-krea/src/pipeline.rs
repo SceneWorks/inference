@@ -1075,7 +1075,15 @@ impl KreaHeavy {
             |seed| {
                 let noise = init_noise(opts.height, opts.width, seed)?;
                 match clean {
-                    Some(clean) => add_noise_by_interpolation(clean, &noise, sigmas[0]),
+                    Some(clean) => {
+                        let flow_ms = mlx_gen::gen_core::sampling::FlowModelSampling::new(
+                            mlx_gen::gen_core::sampling::TimestepConvention::Sigma,
+                        );
+                        let init_sigma = run
+                            .effective_chained_start_sigma(&flow_ms, sigmas)
+                            .map_err(mlx_gen::Error::from)?;
+                        add_noise_by_interpolation(clean, &noise, init_sigma)
+                    }
                     None => Ok(noise),
                 }
             },
@@ -2653,6 +2661,7 @@ pub fn krea_uses_cfg(guidance: f32) -> bool {
 /// and the trainer preview (`training::render_sample`) can never drift again (sc-10009). The caller runs
 /// this only when [`krea_uses_cfg`] holds (a single conditional forward otherwise).
 pub(crate) fn krea_cfg_combine(v_cond: &Array, v_uncond: &Array, guidance: f32) -> Result<Array> {
+    let guidance = mlx_gen::resolve_active_chained_pass_guidance(guidance);
     Ok(add(
         v_cond,
         &multiply(&subtract(v_cond, v_uncond)?, scalar(guidance))?,

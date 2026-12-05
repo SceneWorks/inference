@@ -2286,7 +2286,11 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
                     Some(run) => run.plan().denoise_sigmas().to_vec(),
                     None => curated_strength_schedule(&full_sigmas, steps, strength),
                 };
-                let init = add(x0, &multiply(&noise, scalar(rs[0]))?)?;
+                let init_sigma = match self.run {
+                    Some(run) => run.effective_chained_start_sigma(&ms, &rs)?,
+                    None => rs[0],
+                };
+                let init = add(x0, &multiply(&noise, scalar(init_sigma))?)?;
                 (rs, init)
             }
             SdxlInitLatents::Noise => {
@@ -2294,7 +2298,11 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
                     Some(run) => run.plan().denoise_sigmas().to_vec(),
                     None => full_sigmas,
                 };
-                let init = multiply(&noise, scalar(rs[0]))?;
+                let init_sigma = match self.run {
+                    Some(run) => run.effective_chained_start_sigma(&ms, &rs)?,
+                    None => rs[0],
+                };
+                let init = multiply(&noise, scalar(init_sigma))?;
                 (rs, init)
             }
         };

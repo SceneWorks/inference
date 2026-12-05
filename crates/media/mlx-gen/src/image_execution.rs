@@ -150,8 +150,9 @@ pub fn complete_image_attempt(
 }
 
 /// Record the structured chained-denoise execution receipt emitted by the shared MLX chained
-/// runner (`SW-7047` / `OPT-6`). Attached automatically to [`GenerationReport::chained_denoise`]
-/// when running inside [`complete_image_report_attempt`].
+/// runner (`SW-7047` / `OPT-6`). Attached automatically to
+/// [`crate::gen_core::GenerationReport::chained_denoise`] when running inside
+/// [`complete_image_report_attempt`].
 pub fn chained_denoise(report: crate::gen_core::ChainedDenoiseExecutionReport) {
     CURRENT.with(|current| {
         if let Some(observed) = current.borrow_mut().as_mut() {

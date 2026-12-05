@@ -224,13 +224,14 @@ impl TensorBackend for MlxLayerBackend {
     }
 
     fn cfg_combine(&self, cond: &Array, uncond: &Array, guidance: f32) -> Result<Array> {
+        let effective_guidance = crate::sampler::resolve_active_chained_pass_guidance(guidance);
         let shape: Vec<usize> = cond.shape().iter().map(|&d| d as usize).collect();
         crate::sampler::combine_pass_guidance(
             crate::sampler::active_pass_guidance_operator(),
             crate::gen_core::guidance::GuidanceOperator::PlainCfg,
             cond,
             Some(uncond),
-            crate::gen_core::guidance::GuidanceCombineParams::new(guidance, &shape),
+            crate::gen_core::guidance::GuidanceCombineParams::new(effective_guidance, &shape),
         )
     }
 

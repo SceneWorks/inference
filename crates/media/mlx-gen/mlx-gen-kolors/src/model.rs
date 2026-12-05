@@ -1076,15 +1076,16 @@ impl KolorsHeavy {
         let noise = noise.as_dtype(Dtype::Float32)?;
         let run_sigmas = run.plan().denoise_sigmas();
         let spans = run.plan().denoise_spans();
+        let init_sigma = run.effective_chained_start_sigma(&ms, run_sigmas)?;
         let init = if let Some(x0) = init_latents {
             let strength = strength.clamp(0.0, 1.0);
             mlx_gen::image_execution::scalar("kolors.strength", strength);
             add(
                 &x0.as_dtype(Dtype::Float32)?,
-                &multiply(&noise, scalar(run_sigmas[0]))?,
+                &multiply(&noise, scalar(init_sigma))?,
             )?
         } else {
-            multiply(&noise, scalar(run_sigmas[0]))?
+            multiply(&noise, scalar(init_sigma))?
         };
         let (conditioning, pooled, time_ids) =
             cfg_conditioning(pos, neg, cfg, height, width, cfg_batching)?;

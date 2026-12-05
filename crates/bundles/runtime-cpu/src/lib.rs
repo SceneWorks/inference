@@ -1105,6 +1105,7 @@ mod tests {
             .any(|d| d.kind == ExportDisagreementKind::LlmModelsMismatch));
     }
 
+    #[cfg(all(feature = "media", feature = "audio"))]
     #[test]
     fn sw7049_candle_cpu_and_cuda_chained_denoise_cohort_qualification() {
         use crate::gen_core::feature::{

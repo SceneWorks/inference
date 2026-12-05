@@ -71,6 +71,26 @@ pub fn emit_preview<F>(
     emit_preview_with_sigma(sink, counter, sigmas, sigma, |_| project());
 }
 
+std::thread_local! {
+    static ACTIVE_CHAINED_PREVIEW_STEP: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+}
+
+pub(crate) fn active_chained_preview_step() -> Option<(u32, u32)> {
+    ACTIVE_CHAINED_PREVIEW_STEP.with(Cell::get)
+}
+
+pub(crate) fn with_chained_preview_step<R>(current: u32, total: u32, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(u32, u32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_CHAINED_PREVIEW_STEP.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = ACTIVE_CHAINED_PREVIEW_STEP.with(|cell| cell.replace(Some((current, total))));
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Run a provider-owned projection that also receives the schedule sigma for this frame.
 ///
 /// This is additive to [`emit_preview`]: existing providers keep their zero-argument projection
@@ -90,16 +110,22 @@ pub fn emit_preview_with_sigma<F>(
     if !sink.is_active() {
         return;
     }
-    let Some(current) = counter.next(sigmas, sigma) else {
-        return;
-    };
+    let (current, total) =
+        if let Some((chained_current, chained_total)) = active_chained_preview_step() {
+            (chained_current, chained_total)
+        } else {
+            let Some(current) = counter.next(sigmas, sigma) else {
+                return;
+            };
+            (current, counter.total())
+        };
     if let Ok(image) = project(Some(sigma)) {
         // Consumer callbacks may synchronously invoke other generators. Keep their work out of
         // this provider's execution observations while retaining the provider-owned projection.
         crate::image_execution::without_capture(|| {
             sink.emit(PreviewFrame {
                 current,
-                total: counter.total(),
+                total,
                 image,
             });
         });

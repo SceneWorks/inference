@@ -298,6 +298,138 @@ pub fn terminal_pass_segment(sigmas: &[f32], steps: u32) -> &[f32] {
     &sigmas[sigmas.len() - keep..]
 }
 
+fn resample_descending_sigmas(base_sigmas: &[f32], schedule_steps: usize) -> Vec<f32> {
+    let steps = schedule_steps.max(1);
+    let m = base_sigmas.len().saturating_sub(1);
+    if m == 0 {
+        return base_sigmas.to_vec();
+    }
+    if steps == m {
+        return base_sigmas.to_vec();
+    }
+    let mut out = Vec::with_capacity(steps + 1);
+    for j in 0..=steps {
+        if j == 0 {
+            out.push(base_sigmas[0]);
+        } else if j == steps {
+            out.push(base_sigmas[m]);
+        } else {
+            let pos = (j as f64) * (m as f64) / (steps as f64);
+            let lo = (pos.floor() as usize).min(m - 1);
+            let hi = (lo + 1).min(m);
+            let frac = pos - (lo as f64);
+            let s = (1.0 - frac) * f64::from(base_sigmas[lo]) + frac * f64::from(base_sigmas[hi]);
+            out.push(s as f32);
+        }
+    }
+    out
+}
+
+/// Build a pass's full fresh sigma schedule while preserving the request/route scheduler and
+/// flow shift whenever an authored pass omits `scheduler` (`SW-7051`, `PIPE-4`).
+pub fn build_inherited_pass_schedule(
+    plan: &crate::RenderPlan,
+    ms: &dyn ModelSampling,
+    base_sigmas: &[f32],
+    explicit_pass_scheduler: bool,
+    sched_name: &str,
+    schedule_steps: usize,
+) -> Result<Vec<f32>> {
+    use crate::sampling::{schedule_sigmas, FlowModelSampling, Scheduler, TimestepConvention};
+
+    let schedule_steps = schedule_steps.max(1);
+    let base_steps = base_sigmas.len().saturating_sub(1);
+
+    if !explicit_pass_scheduler && base_sigmas.len() >= 2 && schedule_steps == base_steps {
+        return Ok(base_sigmas.to_vec());
+    }
+
+    if let Some(sched) = Scheduler::from_name(sched_name) {
+        if ms.prediction() == PredictionType::Flow {
+            if let Some(shift) = plan.scheduler_shift() {
+                if !shift.is_finite() || shift <= 0.0 {
+                    return Err(Error::Unsupported(format!(
+                        "{}: scheduler_shift must be finite and > 0, got {shift}",
+                        plan.provider_id()
+                    )));
+                }
+                let shifted = FlowModelSampling::with_shift(TimestepConvention::Sigma, shift.ln());
+                return Ok(schedule_sigmas(sched, &shifted, schedule_steps));
+            }
+        }
+        return Ok(schedule_sigmas(sched, ms, schedule_steps));
+    }
+
+    if base_sigmas.len() >= 2 && schedule_steps == base_steps {
+        return Ok(base_sigmas.to_vec());
+    }
+    if ms.prediction() == PredictionType::Flow {
+        if let Some(shift) = plan.scheduler_shift() {
+            if !shift.is_finite() || shift <= 0.0 {
+                return Err(Error::Unsupported(format!(
+                    "{}: scheduler_shift must be finite and > 0, got {shift}",
+                    plan.provider_id()
+                )));
+            }
+            let shifted = FlowModelSampling::with_shift(TimestepConvention::Sigma, shift.ln());
+            return Ok(schedule_sigmas(Scheduler::Normal, &shifted, schedule_steps));
+        }
+    }
+    if base_sigmas.len() >= 3 {
+        return Ok(resample_descending_sigmas(base_sigmas, schedule_steps));
+    }
+    Ok(schedule_sigmas(Scheduler::Normal, ms, schedule_steps))
+}
+
+/// Resolve the effective starting sigma for pass 0 of a [`crate::RenderPlan`] (`SW-7051`).
+///
+/// - When `chained_denoise_passes` is inactive (`None`), returns `base_sigmas[0]` verbatim so
+///   single-pass renders stay bit-identical.
+/// - When `chained_denoise_passes` is active, compiles pass 0's fresh schedule using
+///   [`build_inherited_pass_schedule`] and returns its entry sigma (`terminal_pass_segment[0]`),
+///   so callers initializing txt2img (`noise * sigma`) or img2img (`clean + noise * sigma` /
+///   `(1 - sigma) * clean + sigma * noise`) start at pass 0's exact compiled entry sigma even
+///   when pass 0 specifies `denoise < 1.0`.
+pub fn effective_chained_start_sigma(
+    plan: &crate::RenderPlan,
+    ms: &dyn ModelSampling,
+    base_sigmas: &[f32],
+) -> Result<f32> {
+    let base_entry = base_sigmas.first().copied().unwrap_or(0.0);
+    let Some(spec) = plan.chained_denoise_passes() else {
+        return Ok(base_entry);
+    };
+    let Some(pass0) = spec.passes.first() else {
+        return Ok(base_entry);
+    };
+    let default_steps = u32::try_from(plan.executed_steps()).unwrap_or(1).max(1);
+    let steps = pass0.steps.unwrap_or(default_steps).max(1);
+    let denoise = pass0.denoise.unwrap_or(DEFAULT_PASS_DENOISE);
+    if !denoise.is_finite() || denoise <= 0.0 || denoise > 1.0 {
+        return Err(Error::Unsupported(format!(
+            "{}: pass 0 denoise {denoise} must be finite in (0.0, 1.0]",
+            plan.provider_id()
+        )));
+    }
+    let explicit_sched = pass0.scheduler.is_some();
+    let sched_name = pass0
+        .scheduler
+        .as_deref()
+        .or_else(|| plan.scheduler())
+        .unwrap_or("native");
+    let schedule_steps = denoise_pass_schedule_steps(steps, denoise);
+    let full = build_inherited_pass_schedule(
+        plan,
+        ms,
+        base_sigmas,
+        explicit_sched,
+        sched_name,
+        schedule_steps,
+    )?;
+    let segment = terminal_pass_segment(&full, steps);
+    Ok(segment.first().copied().unwrap_or(base_entry))
+}
+
 /// Deterministic pass seed derived from `(job_seed, pass_index)` (`sc-20414` identity):
 /// - `pass_index == 0` returns `job_seed` unchanged (bit-exact single-pass identity);
 /// - `pass_index > 0` mixes [`DENOISE_PASS_SEED_SALT`] and finalizes via `splitmix64`.
@@ -358,7 +490,7 @@ pub const fn chained_pass_seed(
 /// Stream-scoped boundary re-noise seed (`PIPE-4`, `PIPE-11`).
 ///
 /// When `stream` is `None` (the standard single-stream path), returns
-/// [`denoise_pass_renoise_seed(pass_seed)`] verbatim. When `stream` is `Some(stream_id)`,
+/// [`denoise_pass_renoise_seed`]`(pass_seed)` verbatim. When `stream` is `Some(stream_id)`,
 /// domain-separates per stream via SHA-256 over `(pass_seed, DENOISE_PASS_RENOISE_SALT, stream_id)`
 /// so concurrent streams (e.g., video + audio) never draw identical re-noise tensors.
 #[must_use]

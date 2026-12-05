@@ -184,12 +184,13 @@ impl TensorBackend for CandleLayerBackend {
     }
 
     fn cfg_combine(&self, cond: &Tensor, uncond: &Tensor, guidance: f32) -> Result<Tensor> {
+        let effective_guidance = crate::sampler::resolve_active_chained_pass_guidance(guidance);
         crate::sampler::combine_pass_guidance(
             crate::sampler::active_pass_guidance_operator(),
             crate::gen_core::guidance::GuidanceOperator::PlainCfg,
             cond,
             Some(uncond),
-            crate::gen_core::guidance::GuidanceCombineParams::new(guidance, cond.dims()),
+            crate::gen_core::guidance::GuidanceCombineParams::new(effective_guidance, cond.dims()),
         )
     }
 

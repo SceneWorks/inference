@@ -49,9 +49,9 @@ pub mod caption;
 pub mod chained_passes;
 pub use chained_passes::{
     apply_chained_pass_boundary_transition, apply_chained_pass_boundary_transition_with,
-    apply_guarded_stream_transition, chained_pass_renoise_seed, chained_pass_seed,
-    denoise_pass_renoise_seed, denoise_pass_schedule_steps, denoise_pass_seed,
-    execute_chained_pass_plan, resolve_chained_denoise_plan,
+    apply_guarded_stream_transition, build_inherited_pass_schedule, chained_pass_renoise_seed,
+    chained_pass_seed, denoise_pass_renoise_seed, denoise_pass_schedule_steps, denoise_pass_seed,
+    effective_chained_start_sigma, execute_chained_pass_plan, resolve_chained_denoise_plan,
     resolve_chained_denoise_plan_with_limits, resolve_fresh_pass_schedule,
     sc20414_disposition_by_symbol, terminal_pass_segment, validate_chained_pass_stream_boundary,
     validate_pass_history_compatibility, ChainedDenoiseExecutionReport,

@@ -855,6 +855,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "media", feature = "audio"))]
     #[test]
     fn sw7049_macos_mlx_chained_denoise_cohort_qualification() {
         use crate::gen_core::feature::{

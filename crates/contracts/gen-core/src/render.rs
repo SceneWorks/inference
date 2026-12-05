@@ -1413,6 +1413,19 @@ impl RenderPlan {
         }
     }
 
+    /// Whether this pass carries a source image (img2img) or reference image conditioning,
+    /// meaning the starting latent blends clean image content with noise rather than pure noise.
+    pub fn has_source_or_reference_image(&self) -> bool {
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => {
+                inputs.source_image.is_some() || inputs.references > 0
+            }
+            RenderPlanPayload::Audio { inputs, .. } => {
+                !matches!(inputs.conditioning, AudioConditioningBinding::None)
+            }
+        }
+    }
+
     /// Replace a compiled single-reference input with a declaration that an earlier pass
     /// produces it, keeping the compiled geometry and strength.
     fn into_produced_reference(mut self, produced: ProducedReference) -> Result<Self> {
@@ -1541,6 +1554,22 @@ impl RenderPlan {
         match &self.payload {
             RenderPlanPayload::Image { pass, .. } => &pass.phase.sampler,
             RenderPlanPayload::Audio { pass, .. } => &pass.sampler,
+        }
+    }
+    /// Request-level scheduler override bound to this plan, when specified.
+    pub fn scheduler(&self) -> Option<&str> {
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => inputs.scheduler.as_deref(),
+            RenderPlanPayload::Audio { inputs, .. } => inputs.scheduler.as_deref(),
+        }
+    }
+    /// Request-level flow scheduler shift override bound to this plan, when specified.
+    pub fn scheduler_shift(&self) -> Option<f32> {
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => inputs.scheduler_shift,
+            RenderPlanPayload::Audio { inputs, .. } => {
+                inputs.scheduler_shift_bits.map(f32::from_bits)
+            }
         }
     }
     pub fn capture_sigma(&self) -> f32 {
@@ -1855,6 +1884,7 @@ pub struct RenderRun<'p, 's> {
     next_denoise_phase: Cell<usize>,
     active_denoise_phase: Cell<Option<usize>>,
     in_decode_phase: Cell<bool>,
+    pass0_entry_sigma_applied: Cell<bool>,
     decode_executions: RefCell<Vec<DecodeDriverExecution>>,
 }
 
@@ -1879,6 +1909,7 @@ impl<'p, 's> RenderRun<'p, 's> {
             next_denoise_phase: Cell::new(0),
             active_denoise_phase: Cell::new(None),
             in_decode_phase: Cell::new(false),
+            pass0_entry_sigma_applied: Cell::new(false),
             decode_executions: RefCell::new(Vec::new()),
         }
     }
@@ -1969,6 +2000,24 @@ impl<'p, 's> RenderRun<'p, 's> {
 
     pub fn plan(&self) -> &RenderPlan {
         self.plan
+    }
+
+    /// Resolve pass 0's effective starting sigma for initial latent construction (`SW-7051`) and
+    /// record that the caller initialized the starting latent at pass 0's entry sigma so the
+    /// chained sampler adapter does not double-rescale it.
+    pub fn effective_chained_start_sigma(
+        &self,
+        ms: &dyn crate::sampling::ModelSampling,
+        base_sigmas: &[f32],
+    ) -> Result<f32> {
+        let sigma = crate::effective_chained_start_sigma(self.plan, ms, base_sigmas)?;
+        self.pass0_entry_sigma_applied.set(true);
+        Ok(sigma)
+    }
+
+    /// Whether the caller initialized the starting latent via [`Self::effective_chained_start_sigma`].
+    pub fn pass0_entry_sigma_applied(&self) -> bool {
+        self.pass0_entry_sigma_applied.get()
     }
 
     /// Cooperative cancellation flag bound to this render run.

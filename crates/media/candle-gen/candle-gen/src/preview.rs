@@ -326,6 +326,22 @@ impl<'a> PreviewHook<'a> {
         let counter = self.schedule.map_or(counter, |(counter, _)| counter);
         emit_preview_at(self.sink, counter, step, || (self.project)(latents, None));
     }
+
+    /// Step-index-keyed emission carrying the active schedule `sigma` for VE renormalization —
+    /// used by chained multi-pass execution where consecutive passes have independent schedules
+    /// whose σ values may overlap, so frame numbering keys on the job-wide outer step index
+    /// (`pass.outer_step_offset + local_step`) while projectors still receive `Some(sigma)`.
+    pub fn emit_step_with_sigma(
+        &self,
+        counter: &PreviewCounter,
+        step: usize,
+        sigma: f32,
+        latents: &Tensor,
+    ) {
+        emit_preview_at(self.sink, counter, step, || {
+            (self.project)(latents, Some(sigma))
+        });
+    }
 }
 
 impl std::fmt::Debug for PreviewHook<'_> {

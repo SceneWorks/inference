@@ -1473,6 +1473,7 @@ pub fn denoise_curated_planned(
         evaluation.set(current + 1);
         diagnostic_curated_input(current, timestep, cfg_on, false, plan, x_in, &x16);
         let eps = if cfg_on {
+            let step_cfg = mlx_gen::resolve_active_chained_pass_guidance(cfg);
             let (eps_text, eps_neg) = guided_eps_pair(
                 unet,
                 &x16,
@@ -1485,7 +1486,7 @@ pub fn denoise_curated_planned(
                 ip,
                 plan,
             )?;
-            gen_core::guidance::cfg(&MlxLatentOps, &eps_text, &eps_neg, cfg)?
+            gen_core::guidance::cfg(&MlxLatentOps, &eps_text, &eps_neg, step_cfg)?
         } else {
             forward_eps(
                 unet,

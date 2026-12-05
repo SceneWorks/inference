@@ -1871,15 +1871,23 @@ fn render_turbo_from_context(
     let total_steps = sigmas.len().saturating_sub(1);
     let canonical_solver = gen_core::sampling::canonical_solver_or_euler(sampler);
 
+    let chained_active = run.is_some_and(|r| r.plan().chained_denoise_passes().is_some());
     let init = |seed| {
         let noise = init_noise(req.height, req.width, seed, device)?;
         if let Some(clean) = &clean {
-            add_noise_by_interpolation(clean, &noise, sigmas[0])
+            let init_sigma = if chained_active {
+                let flow_ms = gen_core::sampling::FlowModelSampling::new(TimestepConvention::Sigma);
+                run.expect("chained_active implies Some(run)")
+                    .effective_chained_start_sigma(&flow_ms, sigmas)
+                    .map_err(CandleError::from)?
+            } else {
+                sigmas[0]
+            };
+            add_noise_by_interpolation(clean, &noise, init_sigma)
         } else {
             Ok(noise)
         }
     };
-    let chained_active = run.is_some_and(|r| r.plan().chained_denoise_passes().is_some());
     let spans = run.map_or_else(
         || std::iter::once(0..total_steps).collect(),
         |r| r.plan().denoise_spans(),
@@ -3434,6 +3442,7 @@ pub(crate) fn krea_cfg_combine(
     v_uncond: &Tensor,
     guidance: f32,
 ) -> Result<Tensor> {
+    let guidance = candle_gen::resolve_active_chained_pass_guidance(guidance);
     let guided = ((v_cond - v_uncond)? * guidance as f64)?;
     Ok((v_cond + guided)?)
 }

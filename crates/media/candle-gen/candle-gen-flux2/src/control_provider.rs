@@ -910,7 +910,10 @@ impl Flux2Control {
             candle_gen::gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
         let total_steps = sigmas.len().saturating_sub(1);
         let mut eval_idx = 0usize;
-        let spans = run.map_or_else(|| vec![0..total_steps], |run| run.plan().denoise_spans());
+        let spans = run.map_or_else(
+            || std::iter::once(0..total_steps).collect(),
+            |run| run.plan().denoise_spans(),
+        );
         // The driver does cancel + progress + the integrator step. The control forward lives inside the
         // predict closure so a multi-eval solver re-runs it. dev is guidance-distilled: a single forward
         // feeding the embedded guidance scalar (no negative pass). FLUX.2 embeds σ×1000.
