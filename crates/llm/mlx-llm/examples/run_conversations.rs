@@ -1,31 +1,51 @@
 //! Load a snapshot once, play scripted conversations against it and record every reply, its
-//! timings and the MLX allocator's bytes (SW-7385). The scenario and the record are described in
+//! timings and the memory it took (SW-7385). The scenario and the record are described in
 //! [`core_llm_testkit::conversations`].
 //!
 //! ```text
+//! run_conversations estimate <snapshot>
 //! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
 //! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations profile <snapshot> <profile.json>
 //! ```
 //!
-//! With a reference directory, `run` also writes the files that compare the model with it
+//! `estimate` prints what a load is admitted against, read from the headers alone. With a reference
+//! directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
 //! a decode step ([`mlx_llm::decode::step_profile`]) and counts the kernels they run.
 
 #[cfg(target_os = "macos")]
 #[path = "../../test-support/metal_work.rs"]
 mod metal_work;
+#[path = "../../test-support/mlx_memory.rs"]
+mod mlx_memory;
 
-use core_llm::{LoadSpec, TextLlm};
+use core_llm::{
+    GenerationPhase, GenerationProgressObserver, LoadSpec, StreamEvent, TextLlm, TextLlmDescriptor,
+    TextLlmOutput, TextLlmRequest,
+};
 use core_llm_testkit::{run_reference_sequence, BenchMemory, SequenceTrace};
 use mlx_llm::LlamaProvider;
+use mlx_memory::Reading;
 use mlx_rs::memory;
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
+
+/// With [`core_llm::AVAILABLE_MEMORY_OVERRIDE`] this makes a run one of a smaller Mac. That variable is
+/// the memory such a Mac has for this process, and this one the GPU's working set Metal recommends there.
+/// MLX releases the freed buffers it keeps once its buffers reach it, where such a Mac does at 95% of it. It
+/// also waits for running work once its arrays alone pass it, which such a Mac does only at 95% of its whole
+/// memory, so a run whose arrays passed it says nothing about that Mac.
+const MLX_LIMIT: &str = "RUN_CONVERSATIONS_MLX_LIMIT_BYTES";
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (snapshot, scenario, record, compare) =
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["estimate", snapshot] => {
+                println!("{}", estimate(&LoadSpec::dense(snapshot))?);
+                return Ok(());
+            }
             ["run", snapshot, scenario, record] => (snapshot, scenario, record, None),
             ["run", snapshot, scenario, record, reference, output] => {
                 (snapshot, scenario, record, Some((reference, output)))
@@ -34,38 +54,73 @@ fn main() -> Result<(), String> {
             ["profile", snapshot, output] => {
                 return profile::run(snapshot, output.as_ref())
             }
-            _ => return Err("usage: run_conversations run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
+            _ => return Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
         };
-    let used = || Some(memory::get_active_memory() as u64);
-    let reset = || memory::reset_peak_memory();
-    let peak = || Some(memory::get_peak_memory() as u64);
+    let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
+    if let Ok(limit) = std::env::var(MLX_LIMIT) {
+        let limit = limit.parse().map_err(|e| format!("{MLX_LIMIT}: {e}"))?;
+        memory::set_memory_limit(limit);
+    }
+    let spec = LoadSpec::dense(snapshot);
 
     let mut header = Map::new();
     header.insert("backend".into(), json!("mlx"));
-    header.insert("device_bytes_before_load".into(), json!(used()));
+    header.insert("metal_device".into(), mlx_memory::metal_device()?);
+    header.insert(
+        "host_available_bytes_before_load".into(),
+        json!(core_llm::available_host_memory_bytes()),
+    );
+    header.insert("load_estimate".into(), estimate(&spec)?);
+    let before = Reading::now();
+    header.insert("memory_before_load".into(), before.to_json());
+    header.insert(
+        "device_bytes_before_load".into(),
+        json!(memory::get_active_memory()),
+    );
+    mlx_memory::begin("load");
     let started = Instant::now();
-    let provider =
-        LlamaProvider::load(&LoadSpec::dense(snapshot)).map_err(|e| format!("load: {e}"))?;
+    let provider = LlamaProvider::load(&spec).map_err(|e| format!("load: {e}"))?;
     header.insert(
         "load_seconds".into(),
         json!(started.elapsed().as_secs_f64()),
     );
-    header.insert("device_bytes_after_load".into(), json!(used()));
-    header.insert("device_bytes_load_peak".into(), json!(peak()));
+    let (load, peak) = mlx_memory::end();
+    header.insert(
+        "device_bytes_after_load".into(),
+        json!(memory::get_active_memory()),
+    );
+    header.insert("device_bytes_load_peak".into(), json!(peak));
+    header.insert("memory_load".into(), load);
+    header.insert("memory_after_load".into(), Reading::settled().to_json());
     header.insert("provider".into(), json!(provider.descriptor().id));
     header.insert("family".into(), json!(provider.descriptor().family));
+
+    let measured = Measured {
+        provider: &provider,
+        free,
+        peak: Cell::new(0),
+        requests: RefCell::default(),
+    };
+    let used = || Some(memory::get_active_memory() as u64);
+    // Called before the clock of the next request starts.
+    let settle = || measured.settle();
+    let peak = || Some(measured.peak.get());
     let memory = BenchMemory {
         source: "mlx_allocator",
         used: &used,
-        peak: Some((&reset, &peak)),
+        peak: Some((&settle, &peak)),
     };
-    core_llm_testkit::run_conversations(
-        &provider,
+    let mut document = core_llm_testkit::run_conversations(
+        &measured,
         scenario.as_ref(),
         record.as_ref(),
         header,
         Some(&memory),
     )?;
+    measured.settle();
+    document["memory_requests"] = json!(measured.requests.take());
+    let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
+    std::fs::write(record, text + "\n").map_err(|e| format!("write {record}: {e}"))?;
     println!("wrote {record}");
     let Some((reference, output)) = compare else {
         return Ok(());
@@ -86,6 +141,89 @@ fn main() -> Result<(), String> {
         reference.as_ref(),
         output.as_ref(),
     )
+}
+
+fn estimate(spec: &LoadSpec) -> Result<Value, String> {
+    let e = LlamaProvider::load_memory_estimate(spec).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "required_bytes": e.required_bytes,
+        "without_mtp_head_bytes": e.without_mtp_head_bytes,
+        "working_room_bytes": e.working_room_bytes,
+    }))
+}
+
+/// The provider, with what the process held during every request it was given: `before` it, at the most
+/// in each of its `parts` (`start` is until its first work, then `image`, `prompt` and `decode`), and
+/// `after` it, once the driver has released what MLX gave back.
+struct Measured<'a> {
+    provider: &'a LlamaProvider,
+    /// What a smaller Mac has for a process that holds nothing yet. Every admission reads the override anew and
+    /// takes it as it is, so before a request it is lowered by what the process holds by then.
+    free: Option<u64>,
+    /// The highest active memory of MLX in the last request.
+    peak: Cell<u64>,
+    requests: RefCell<Vec<Value>>,
+}
+
+impl Measured<'_> {
+    /// Complete the last request's row. It waits for the driver, so it is not part of the request.
+    fn settle(&self) {
+        let mut requests = self.requests.borrow_mut();
+        let at = requests.len();
+        let Some(row) = requests.last_mut().filter(|row| row["after"].is_null()) else {
+            return;
+        };
+        row["after"] = Reading::settled().to_json();
+        println!("memory of request {}: {row}", at - 1);
+    }
+}
+
+impl TextLlm for Measured<'_> {
+    fn descriptor(&self) -> &TextLlmDescriptor {
+        self.provider.descriptor()
+    }
+
+    fn load_report(&self) -> Option<core_llm::LoadReport> {
+        self.provider.load_report()
+    }
+
+    fn validate(&self, request: &TextLlmRequest) -> core_llm::Result<()> {
+        self.provider.validate(request)
+    }
+
+    fn generate(
+        &self,
+        request: &TextLlmRequest,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> core_llm::Result<TextLlmOutput> {
+        let before = Reading::now();
+        let told = self.free.map(|free| free.saturating_sub(before.footprint));
+        if let Some(told) = told {
+            std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, told.to_string());
+        }
+        let mut request = request.clone();
+        request.progress = Some(GenerationProgressObserver::new(|phase| match phase {
+            Some(GenerationPhase::Prefilling) => mlx_memory::begin("prompt"),
+            Some(GenerationPhase::Generating) => mlx_memory::begin("decode"),
+            Some(GenerationPhase::EncodingPrompt) | None => {}
+        }));
+        mlx_llm::decode::image_encoding::observe(Some(|running| {
+            mlx_memory::begin(if running { "image" } else { "prompt" });
+        }));
+        mlx_memory::begin("start");
+        let reply = self.provider.generate(&request, on_event);
+        let (parts, peak) = mlx_memory::end();
+        self.peak.set(peak);
+        let row = json!({
+            "before": before.to_json(),
+            "parts": parts,
+            "after": null,
+            "admission_told_bytes": told,
+            "error": reply.as_ref().err().map(ToString::to_string),
+        });
+        self.requests.borrow_mut().push(row);
+        reply
+    }
 }
 
 #[cfg(target_os = "macos")]

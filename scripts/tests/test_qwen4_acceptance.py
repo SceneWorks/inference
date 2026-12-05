@@ -155,6 +155,28 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(f"{3 * float(acceptance.PRICE):.2f}", acceptance.TOTAL)
 
 
+ESTIMATE = {"required_bytes": 22 * GIB, "without_mtp_head_bytes": 21 * GIB, "working_room_bytes": 4 * GIB}
+
+
+def mac_record(active=22 * GIB):
+    """`describe` alone on a Mac, whose second request failed."""
+    def held(footprint, arrays, freed):
+        return {"footprint_bytes": int(footprint * GIB), "mlx_active_bytes": int(arrays * GIB),
+                "mlx_cache_bytes": int(freed * GIB)}
+
+    def peak(part):
+        return {"part": part, "footprint_peak_bytes": 25 * GIB, "mlx_active_peak_bytes": active,
+                "mlx_cache_peak_bytes": 4 * GIB, "highest_sample": held(24, 20, 3)}
+    loaded = held(21, 20, 0.5)
+    request = {"before": loaded, "parts": [peak("image"), peak("decode")], "after": loaded, "error": None,
+               "admission_told_bytes": 19 * GIB}
+    record = good_record()
+    del record["conversations"][1]
+    return record | {
+        "load_estimate": ESTIMATE, "memory_before_load": held(0.1, 0, 0), "memory_load": [peak("load")],
+        "memory_after_load": loaded, "memory_requests": [request, request | {"error": "no"}]}
+
+
 class CheckTests(unittest.TestCase):
     def failed(self, record):
         return [c["check"] for c in acceptance.check(record, RUN)["checks"] if not c["passed"]]
@@ -302,7 +324,7 @@ class MlxTests(unittest.TestCase):
             acceptance.write_json(output / "plan.json", {**document, "snapshot": folder})
             commands = []
 
-            def guarded(command, stdout, stderr):
+            def guarded(command, stdout, stderr, env):
                 commands.append(command)
                 stdout.write((summary + "\n").encode())
                 acceptance.write_json(output / "record.json", good_record())
@@ -347,6 +369,105 @@ class MlxTests(unittest.TestCase):
         self.assertFalse(passed)
 
 
+    def test_the_summary_says_what_the_process_held_part_by_part(self):
+        summary = acceptance.check(mac_record(), RUN)
+        self.assertTrue(summary["passed"], summary["checks"])
+        self.assertEqual([row["when"] for row in summary["memory_parts"]], [
+            "before the load", "load", "after the load",
+            "describe 0.0: before", "describe 0.0: image", "describe 0.0: decode", "describe 0.0: after",
+            "a failed request: before", "a failed request: image", "a failed request: decode",
+            "a failed request: after"])
+        text = acceptance.markdown({"model": "m", "load_seconds": 1, "load_estimate": ESTIMATE, **summary})
+        # The sample has 24 GiB, of them 20 in MLX's arrays and 3 in its freed buffers.
+        self.assertIn("| describe 0.0: image | 25.00 | 22.00 | 4.00 | 3.00 | 1.00 |\n", text)
+        self.assertIn("| after the load | 21.00 | 20.00 | 0.50 | 0.50 | 0.50 |\n", text)
+        self.assertIn("admitted at 22.00 GiB, or without the MTP head at 21.00. With the head it has to leave 4.00", text)
+        # A CUDA record has none of it.
+        self.assertNotIn("What the process held", acceptance.markdown(
+            {"model": "m", "load_seconds": 1, **acceptance.check(good_record(), RUN)}))
+
+    def small(self, sizes, use, footprint=24 * GIB):
+        """`run-mlx` as Macs of `sizes` GiB. `use` writes the record of each run, or its refusal, and returns its
+        exit code."""
+        document, scenario = plan({"model": "/tiers/q4", "conversations": ["describe"], "mac_memory_gib": sizes})
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            acceptance.write_json(output / "plan.json", document)
+            acceptance.write_json(output / "scenario.json", scenario)
+            told = []
+
+            def guarded(command, stdout, stderr, env):
+                told.append(tuple(int(env[key]) for key in (acceptance.ADMISSION_ENV, acceptance.MLX_LIMIT_ENV)))
+                returncode = use(Path(command[9]).parent, stdout) or 0
+                stdout.write(f"GUARD_SUMMARY exit={returncode} max_process_lifetime_max_bytes={footprint}\n".encode())
+                return mock.Mock(returncode=returncode)
+            with mock.patch.object(acceptance.subprocess, "run", guarded), \
+                    mock.patch.object(acceptance, "snapshot_bytes", side_effect=lambda _: dict(RUN)), \
+                    mock.patch.dict("os.environ", clear=True), mock.patch("sys.stdout"):
+                passed = acceptance.run_mlx(output, output, Path("binary"), 90)
+                self.assertEqual(dict(acceptance.os.environ), {})
+            folders = [output / f"mac-{gib}-gib" for gib in document["mac_memory_gib"]]
+            return passed, told, [(acceptance.read_json(f / "summary.json"), (f / "summary.md").read_text(
+                encoding="utf-8")) if (f / "summary.json").is_file() else None for f in folders]
+
+    def test_a_smaller_mac_is_one_run_per_size_with_less_memory(self):
+        def use(folder, log):
+            record = mac_record()
+            del record["memory_requests"][1]
+            if folder.name == "mac-32-gib":
+                log.write(("Error: " + json.dumps(SmallCardTests.LOAD) + "\n").encode())
+                return 1
+            record["proposers"] = [] if folder.name == "mac-36-gib" else record["proposers"]
+            acceptance.write_json(folder / "record.json", record)
+        passed, told, runs = self.small([32, 36, 48], use)
+        self.assertFalse(passed)
+        self.assertEqual([available for available, _ in told], [24 * GIB, 28 * GIB, 40 * GIB])
+        self.assertEqual([limit for _, limit in told], [25_769_800_000, 30_150_670_000, 40_200_900_000])
+        (refused, text), (plain, plain_text), (full, _) = runs
+        self.assertIn("## Qwen4 acceptance: FAIL as a Mac with 32 GiB: REFUSED", text)
+        self.assertIn("| the model loads | no |", text)
+        self.assertIn("loading this model requires an estimated 9 bytes", refused["mac"]["refused"]["load"])
+        # The head may be left out on a small Mac, and the run still passes.
+        self.assertTrue(plain["passed"], plain["checks"])
+        self.assertIn("| the MTP head is loaded | no |", plain_text)
+        self.assertIn("| highest active memory of MLX, GiB | 22.00 |", plain_text)
+        self.assertTrue(full["mac"]["mtp_head_loaded"] and full["mac"]["description_correct"])
+        self.assertEqual(full["mac"]["admission_told_bytes"], [40 * GIB, 19 * GIB])
+
+    def test_a_run_that_took_more_than_such_a_mac_has_fails(self):
+        def use(folder, _):
+            record = mac_record(active=29 * GIB)
+            del record["memory_requests"][1]
+            acceptance.write_json(folder / "record.json", record)
+        passed, _, [(summary, _)] = self.small(36, use, footprint=28 * GIB + 1)
+        self.assertFalse(passed)
+        self.assertEqual([c["check"] for c in summary["checks"] if not c["passed"]], [
+            "mac: the process stayed within the memory such a Mac has for it",
+            "mac: MLX's arrays stayed within the GPU's working set on such a Mac, so the run was never held back"])
+
+    def test_arrays_over_the_working_set_fail(self):
+        """Past it the GPU of such a Mac is slow, and MLX here waits for running work."""
+        limit = 25_769_800_000
+        for active in (limit, limit + 1):
+            def use(folder, _):
+                record = mac_record(active)
+                del record["memory_requests"][1]
+                acceptance.write_json(folder / "record.json", record)
+            passed, told, [(_, text)] = self.small(32, use)
+            self.assertEqual((passed, told[0][1]), (active == limit, limit))
+            # A speed is named as the runner's, and the table of the smaller Mac has none.
+            table, speeds = text.split("The speeds are those of the Mac that ran this")
+            self.assertNotIn("tok/s", table)
+            self.assertIn("| decode tok/s |", speeds)
+
+    def test_a_crash_of_a_smaller_mac_is_not_an_answer(self):
+        passed, _, runs = self.small(36, lambda folder, log: 1)
+        self.assertEqual((passed, runs), (False, [None]))
+
+    def test_the_variable_is_the_one_the_example_reads(self):
+        source = (REPOSITORY / "crates/llm/mlx-llm/examples/run_conversations.rs").read_text(encoding="utf-8")
+        self.assertIn(f'MLX_LIMIT: &str = "{acceptance.MLX_LIMIT_ENV}"', source)
+
     def test_a_small_table_is_not_judged_by_the_process_footprint(self):
         """A q4 table is smaller than the buffers MLX keeps, so only what MLX holds can show it."""
         record = good_record()
@@ -371,12 +492,18 @@ others, log = Path({others!r}), Path({log!r})
 held = 2 << 28  # its context
 
 
+def amount():
+    while not (text := others.read_text()):  # the test is writing it
+        pass
+    return text
+
+
 class Cuda:
     def __getattr__(self, name):
         def call(*args):
             global held
             if name == "cuMemGetInfo_v2":
-                args[0]._obj.value = (96 << 30) - held - int(others.read_text())
+                args[0]._obj.value = (96 << 30) - held - int(amount())
                 args[1]._obj.value = 96 << 30
             elif name == "cuMemAlloc_v2":
                 held += args[1].value
@@ -662,13 +789,16 @@ class SmallCardTests(unittest.TestCase):
         self.assertTrue(acceptance.REFUSAL.search(self.LOAD) and acceptance.REFUSAL.search(self.REQUEST))
 
     def test_the_request_is_one_number_or_several(self):
-        self.assertEqual(plan({"card_free_gib": 22.5})[0]["card_free_gib"], [22.5])
-        for value in ([], "22", True, 2, 95, [22, 22], [22, None], [[22]], {}):
-            with self.subTest(value=value), self.assertRaisesRegex(acceptance.RequestError, "card_free_gib"):
-                plan({"card_free_gib": value})
-        for other in ({"profile": True}, {"reference_run": 1}):
-            with self.assertRaisesRegex(acceptance.RequestError, "card_free_gib plays"):
-                plan({"card_free_gib": 22, **other})
+        for key in ("card_free_gib", "mac_memory_gib"):
+            self.assertEqual(plan({key: 22.5})[0][key], [22.5])
+            for value in ([], "22", True, 2, 130, [22, 22], [22, None], [[22]], {}):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(acceptance.RequestError, key):
+                    plan({key: value})
+            for other in ({"profile": True}, {"reference_run": 1}):
+                with self.assertRaisesRegex(acceptance.RequestError, f"{key} plays"):
+                    plan({key: 22, **other})
+        with self.assertRaisesRegex(acceptance.RequestError, "a request has one"):
+            plan({"card_free_gib": 22, "mac_memory_gib": 32})
 
 
 class PreparedTierTests(unittest.TestCase):

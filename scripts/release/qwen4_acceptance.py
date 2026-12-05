@@ -29,6 +29,7 @@ whose keys are all optional::
      "profile": true to time the parts of a decode step instead of playing conversations,
      "memory_cap_gib": the process footprint at which the MLX run is stopped,
      "card_free_gib": 22.5 or [23.5, 22.5], to play the scenario with only so much of the CUDA card free,
+     "mac_memory_gib": 32 or [32, 36, 48], to play the scenario as Macs with so much memory would,
      "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation"}
 
 ``run`` (Windows/CUDA) picks a card with room for the load, plays the scenario with the
@@ -41,7 +42,14 @@ the memory the holder has is free, because it would move that away, so the run s
 each request by what it holds by then. What the summary says is what a user of such a card gets, which may
 be that the model or a request is refused. Such a run fails like any other. It also fails when Windows kept
 part of the model in system memory, and, as one to repeat, when another amount was free on the card.
-``run-mlx`` does the same on a Mac, under ``mlx_tree_guard.py`` at the stated cap.
+``run-mlx`` does the same on a Mac, under ``mlx_tree_guard.py`` at the stated cap. Its summary has what the
+process held part by part: the load, and the image, prompt and decode of each request.
+With ``mac_memory_gib`` it does so once per value, in ``<output>/mac-<value>-gib``. The run is told that only
+the memory is available which a Mac of that size has beside macOS and other programs (``MAC_SYSTEM_BYTES``),
+less what the run holds by then, and MLX releases freed buffers at the GPU's working set of such a Mac, at
+most 5% later than it would there. It fails where MLX's arrays pass that working set, where such a Mac is slow
+and where this run's MLX waits for running work, which such a Mac does only later. Nothing holds the
+rest of the memory, so a run could take more than it was told of. One that does fails.
 ``reference`` (Windows/CUDA) runs ``qwen4_reference.py`` on a card with room into the same directory.
 ``check`` reads a finished record again.
 The conversation format is documented in ``core-llm-testkit/src/conversations.rs``.
@@ -107,6 +115,23 @@ DRIVER_NOTE = (
 #: How long the driver may take to free the memory of a run that ended.
 RELEASE_SECONDS = 30
 HOLDER = REPOSITORY / "scripts/release/cuda_card_holder.py"
+#: What macOS and the programs beside this one hold of a Mac's memory. A guess, on the low side for a Mac in
+#: use: the idle runner of run 47456115677, with 128 GiB, had 120.3 free.
+MAC_SYSTEM_BYTES = 8 * GIB
+#: The GPU's working set that Metal recommends for a Mac of so many GiB, in bytes, on macOS 26 and later, as
+#: llama.cpp logs it in MB of a million bytes: 25769.80 of 32 GiB (ggml-org/llama.cpp#24413), 30150.67 of 36
+#: (ollama/ollama#19905), 40200.90 of 48 (ggml-org/llama.cpp#20141) and 55662.79 of 64 (ggml-org/llama.cpp#21104).
+#:
+#: It is where MLX 0.32 releases the freed buffers it keeps, at 95% of it (`gc_limit_` in
+#: mlx/backend/metal/allocator.cpp). Past it the GPU is slow: mlx-lm warns of a model near it that "This can be
+#: slow" and has macOS wire more memory, which SceneWorks does not. MLX does not stop there: it waits for running
+#: work only once its arrays pass its memory limit, which is 95% of the Mac's memory there (`block_limit_`, and
+#: `eval_impl` in mlx/transforms.cpp).
+MAC_WORKING_SETS = {32: 25_769_800_000, 36: 30_150_670_000, 48: 40_200_900_000, 64: 55_662_790_000}
+#: The part of a Mac's memory taken as its working set where it is not known: less than any of those.
+MAC_WORKING_SET = 0.75
+#: `MLX_LIMIT` of the MLX `run_conversations` example.
+MLX_LIMIT_ENV = "RUN_CONVERSATIONS_MLX_LIMIT_BYTES"
 #: A load or a request the model refused because it does not fit, as `core_llm` words it.
 REFUSAL = re.compile("loading this model requires an estimated|request requires an estimated")
 #: What a reply's decode record says when the MTP head is loaded and the request had no room for it.
@@ -250,7 +275,7 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     request = read_request(environ, {
         "local_copy",
         "model", "prepare", "conversations", "scenario_file", "speculative", "reference_run", "profile",
-        "memory_cap_gib", "card_free_gib"})
+        "memory_cap_gib", "card_free_gib", "mac_memory_gib"})
     model = request.get("model", OFFICIAL)
     if not isinstance(model, str) or any(ord(c) < 32 for c in model):
         raise RequestError("model must be a one-line string")
@@ -300,18 +325,22 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     if cap is not None and (type(cap) not in (int, float) or not 8 <= cap <= 110):
         raise RequestError("memory_cap_gib must be a number from 8 to 110")
 
-    free = request.get("card_free_gib", [])
-    free = free if isinstance(free, list) else [free]
-    if ("card_free_gib" in request and not free or len(set(map(str, free))) != len(free)
-            or any(type(gib) not in (int, float) or not 4 <= gib <= 90 for gib in free)):
-        raise RequestError("card_free_gib must be a number from 4 to 90, or a list of different ones")
-    if free and set(request) & {"reference_run", "profile"}:
-        raise RequestError("card_free_gib plays conversations only, without a reference or a profile")
+    sizes = {}
+    for key, least, most in (("card_free_gib", 4, 90), ("mac_memory_gib", 16, 128)):
+        values = request.get(key, [])
+        values = values if isinstance(values, list) else [values]
+        if (key in request and not values or len(set(map(str, values))) != len(values)
+                or any(type(gib) not in (int, float) or not least <= gib <= most for gib in values)):
+            raise RequestError(f"{key} must be a number from {least} to {most}, or a list of different ones")
+        if values and set(request) & {"reference_run", "profile"}:
+            raise RequestError(f"{key} plays conversations only, without a reference or a profile")
+        if values:
+            sizes[key] = values
+    if len(sizes) > 1:
+        raise RequestError("card_free_gib is of the CUDA run and mac_memory_gib of the MLX run, so a request has one")
 
     snapshot, source = pin or (model, None)
-    document = {"model": model, "snapshot": snapshot}
-    if free:
-        document["card_free_gib"] = free
+    document = {"model": model, "snapshot": snapshot, **sizes}
     if profile:
         document["profile"] = True
     if cap is not None:
@@ -377,7 +406,7 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
             check_describe(replies, expect)
         if conversation["error"] is None and name == "chat":
             check_chat(replies, expect)
-    if "card" not in run:  # one with room
+    if not {"card", "mac"} & set(run):  # one with room
         check_auto(record, expect)
     memory = check_memory(record, run, expect)
     compared = None
@@ -391,8 +420,9 @@ def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = 
                 read_json(reference / "reference.json"), read_json(trace / "sequence.json"),
                 replies[0]["token_ids"], (reference, trace), expect)
     card = check_card(record, run, {}, checks, expect) if "card" in run else None
+    mac = check_mac(record, run, {}, checks, expect) if "mac" in run else None
     return {"passed": all(c["passed"] for c in checks), "checks": checks, "memory": memory,
-            "speed": speed, "reference": compared, "card": card}
+            "memory_parts": memory_parts(record), "speed": speed, "reference": compared, "card": card, "mac": mac}
 
 
 def check_refused_load(reason: str, run: dict[str, Any]) -> dict[str, Any]:
@@ -401,8 +431,82 @@ def check_refused_load(reason: str, run: dict[str, Any]) -> dict[str, Any]:
 
     def expect(name: str, passed: bool, observed: Any) -> None:
         checks.append({"check": name, "passed": bool(passed), "observed": observed})
-    card = check_card(None, run, {"load": reason}, checks, expect)
-    return {"passed": False, "checks": checks, "memory": None, "speed": [], "reference": None, "card": card}
+    refused = {"load": reason}
+    card = check_card(None, run, refused, checks, expect) if "card" in run else None
+    mac = check_mac(None, run, refused, checks, expect) if "mac" in run else None
+    return {"passed": False, "checks": checks, "memory": None, "memory_parts": [], "speed": [], "reference": None,
+            "card": card, "mac": mac}
+
+
+def answered(record: dict[str, Any] | None, refused: dict[str, str], checks: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the model did on a machine of a stated size. `record` is `None` and `refused` has the reason when it
+    was not loaded."""
+    described = [c["passed"] for c in checks if c["check"].startswith("describe:")]
+    conversations = record["conversations"] if record else []
+    replies = [(f"{c['id']} {r['turn']}.{r['round']}", r["decode"] or {}) for c in conversations for r in c["replies"]]
+    return {
+        "loaded": record is not None,
+        "refused": refused | {
+            c["id"]: c["error"] for c in conversations if c["error"] and REFUSAL.search(c["error"])},
+        "description_correct": all(described) if described else None,
+        "mtp_head_loaded": record and "mtp" in record["proposers"],
+        "replies_drafted_with_the_mtp_head": [name for name, decode in replies if decode.get("proposer") == "mtp"],
+        "replies_without_the_loaded_mtp_head": [
+            name for name, decode in replies if any(HEAD_LEFT_OUT in text for text in decode.get("fallbacks", []))],
+    }
+
+
+def working_set_bytes(memory_bytes: int) -> int:
+    gib, rest = divmod(memory_bytes, GIB)
+    return MAC_WORKING_SETS[gib] if not rest and gib in MAC_WORKING_SETS else int(memory_bytes * MAC_WORKING_SET)
+
+
+def check_mac(record: dict[str, Any] | None, run: dict[str, Any], refused: dict[str, str],
+              checks: list[dict[str, Any]], expect) -> dict[str, Any]:
+    """What a user of a Mac of the size in `run`'s `mac` gets, and whether the run took no more than it has."""
+    mac, footprint, active = run["mac"], (run["guard"] or {}).get("max_process_lifetime_max_bytes"), None
+    if record:
+        active = max(row["mlx_active_bytes"] for row in memory_parts(record))
+        expect("mac: the process stayed within the memory such a Mac has for it",
+               footprint is not None and footprint <= mac["available_bytes"], footprint)
+        expect("mac: MLX's arrays stayed within the GPU's working set on such a Mac, so the run was never held back",
+               active <= mac["working_set_bytes"], active)
+    told = [request["admission_told_bytes"] for request in (record or {}).get("memory_requests", [])]
+    return {
+        **answered(record, refused, checks), **mac,
+        "process_footprint_peak_bytes": footprint,
+        "mlx_active_peak_bytes": active,
+        "admission_told_bytes": [mac["available_bytes"], *told],
+    }
+
+
+def memory_parts(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """What the process held, moment by moment, on a Mac. The footprint and the active memory of a part are its
+    highest. `cache` and `rest` are of the highest sample, and of it the footprint is `active` + `cache` + `rest`,
+    but `active` there may be below the part's highest."""
+    if "memory_load" not in record:
+        return []
+    rows = []
+
+    def moment(when: str, reading: dict[str, int]) -> None:
+        rows.append({"when": when, **reading, "sampled": reading})
+
+    def parts(of: str, peaks: list[dict[str, Any]]) -> None:
+        rows.extend({
+            "when": f"{of}{peak['part']}", "footprint_bytes": peak["footprint_peak_bytes"],
+            "mlx_active_bytes": peak["mlx_active_peak_bytes"], "mlx_cache_bytes": peak["mlx_cache_peak_bytes"],
+            "sampled": peak["highest_sample"]} for peak in peaks)
+
+    moment("before the load", record["memory_before_load"])
+    parts("", record["memory_load"])
+    moment("after the load", record["memory_after_load"])
+    replies = (f"{c['id']} {r['turn']}.{r['round']}" for c in record["conversations"] for r in c["replies"])
+    for request in record.get("memory_requests", []):  # which a run that died did not write
+        name = "a failed request" if request["error"] else next(replies)
+        moment(f"{name}: before", request["before"])
+        parts(f"{name}: ", request["parts"])
+        moment(f"{name}: after", request["after"])
+    return rows
 
 
 def check_card(record: dict[str, Any] | None, run: dict[str, Any], refused: dict[str, str],
@@ -410,7 +514,6 @@ def check_card(record: dict[str, Any] | None, run: dict[str, Any], refused: dict
     """What a user of a card with the free memory of `run`'s `card` gets, and whether the run was one of such
     a card. `record` is `None` and `refused` has the reason when the model was not loaded."""
     card, windows = run["card"], run["windows_memory"]
-    described = [c["passed"] for c in checks if c["check"].startswith("describe:")]
     asked, before, during, after = (card[key] for key in ("asked_bytes", "right_before", "during", "right_after"))
     free = {
         "asked for": asked,
@@ -442,25 +545,15 @@ def check_card(record: dict[str, Any] | None, run: dict[str, Any], refused: dict
     expect("card: the memory the run had is the one asked for; if not, run this again", not wrong, "; ".join(wrong))
 
     conversations = record["conversations"] if record else []
-    refused = refused | {c["id"]: c["error"] for c in conversations if c["error"] and REFUSAL.search(c["error"])}
-    replies = [(f"{c['id']} {r['turn']}.{r['round']}", r) for c in conversations for r in c["replies"]]
-    fallbacks = {name: (reply["decode"] or {}).get("fallbacks", []) for name, reply in replies}
     encoder = record and record.get("vision_encoder_loaded_at_the_end")
     return {
+        **answered(record, refused, checks),
         "free_bytes": free,
         # To the load, and to each request after it, which a run that died did not write.
         "admission_told_bytes": (record or {}).get("admission_told_bytes") or [card["told_bytes"]],
         "dedicated_peak_bytes": windows.get("dedicated_peak_bytes"),
         "shared_peak_bytes": shared,
         "run_again": bool(wrong),
-        "description_correct": all(described) if described else None,
-        "replies_drafted_with_the_mtp_head": [
-            name for name, reply in replies if (reply["decode"] or {}).get("proposer") == "mtp"],
-        "loaded": record is not None,
-        "refused": refused,
-        "mtp_head_loaded": record and "mtp" in record["proposers"],
-        "replies_without_the_loaded_mtp_head": [
-            name for name, texts in fallbacks.items() if any(HEAD_LEFT_OUT in text for text in texts)],
         "token_embedding_in_system_ram": record and record.get("token_embedding_on_host"),
         # Only a reply to an image has had the encoder loaded.
         "vision_encoder_freed": None if encoder is None or "describe" not in {c["id"] for c in conversations if c["replies"]}
@@ -676,11 +769,13 @@ def markdown(summary: dict[str, Any]) -> str:
     def rate(value: float | None) -> str:
         return "-" if value is None else f"{value:.1f}"
 
-    card, seconds = summary["card"], summary["load_seconds"]
+    card, mac, seconds = summary["card"], summary["mac"], summary["load_seconds"]
     result = "PASS" if summary["passed"] else "FAIL"
     if card:
         result += f" with {card['free_bytes']['asked for'] / GIB:g} GiB of the card free"
         result += ": RUN THIS AGAIN" if card["run_again"] else ": REFUSED" if card["refused"] else ""
+    if mac:
+        result += f" as a Mac with {mac['memory_bytes'] / GIB:g} GiB" + (": REFUSED" if mac["refused"] else "")
     lines = [f"## Qwen4 acceptance: {result}", "",
              f"Model `{summary['model']}`, " + ("not loaded." if seconds is None else f"loaded in {seconds:.0f} s.")
              + f" Its storage: {local_snapshot.described(summary.get('storage'))}.", ""]
@@ -692,6 +787,8 @@ def markdown(summary: dict[str, Any]) -> str:
             lines.append(f"  - observed: {' '.join(text.split())[:1000]}")
     if card:
         lines += card_markdown(card, summary["speed"])
+    if mac:
+        lines += mac_markdown(mac)
     if summary["reference"]:
         lines += reference_markdown(summary["reference"])
     if summary["memory"]:
@@ -699,6 +796,9 @@ def markdown(summary: dict[str, Any]) -> str:
         lines += [f"| {key.removesuffix('_bytes').replace('_', ' ')} | "
                   f"{'not measured: too few requests ran' if value is None else f'{value / GIB:.2f}'} |"
                   for key, value in summary["memory"].items()]
+    lines += parts_markdown(summary["memory_parts"], summary.get("load_estimate"))
+    if mac:
+        lines += ["", "The speeds are those of the Mac that ran this, not of one of this size."]
     lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | asked for | proposer | "
               "accepted of drafted | paused at token |", "|---|---|---|---|---|---|---|---|---|---|"]
     for row in summary["speed"]:
@@ -717,32 +817,75 @@ def option_text(option: Any) -> str:
     return "-" if option is None else speculative_bench_campaign.option_key(option)
 
 
+def answer(value: bool | None) -> str:
+    return {True: "yes", False: "no", None: "not known"}[value]
+
+
+def in_gib(value: int | None) -> str:
+    return "not measured" if value is None else f"{value / GIB:.2f}"
+
+
+def answered_markdown(size: dict[str, Any]) -> list[str]:
+    """The rows on what the model did on a machine of a stated size, from `answered`."""
+    without, drafted = size["replies_without_the_loaded_mtp_head"], size["replies_drafted_with_the_mtp_head"]
+    return [
+        f"| the MTP head is loaded | {answer(size['mtp_head_loaded'])} |",
+        f"| replies that drafted with it | {', '.join(drafted) or 'none'} |",
+        f"| replies that had no room to draft with it | {', '.join(without) or 'none'} |",
+        f"| the description is correct | {answer(size['description_correct'])} |"]
+
+
+def told_markdown(size: dict[str, Any], speed: list[dict[str, Any]]) -> list[str]:
+    return [
+        *(f"| {row['reply']}: decode tok/s | {row['decode_tok_s'] or 0:.1f} |" for row in speed),
+        "| free memory the model was told of, at the load and at each request, GiB | "
+        f"{', '.join(map(in_gib, size['admission_told_bytes']))} |",
+        *(f"| refused: {name} | {' '.join(reason.split())} |" for name, reason in size["refused"].items())]
+
+
 def card_markdown(card: dict[str, Any], speed: list[dict[str, Any]]) -> list[str]:
-    def answer(value: bool | None) -> str:
-        return {True: "yes", False: "no", None: "not known"}[value]
-
-    def gib(value: int | None) -> str:
-        return "not measured" if value is None else f"{value / GIB:.2f}"
-
-    without, drafted = card["replies_without_the_loaded_mtp_head"], card["replies_drafted_with_the_mtp_head"]
     lines = ["", "| on a card of this size | |", "|---|---|", f"| the model loads | {answer(card['loaded'])} |"]
     if card["loaded"]:
         lines += [
-            f"| the MTP head is loaded | {answer(card['mtp_head_loaded'])} |",
-            f"| replies that drafted with it | {', '.join(drafted) or 'none'} |",
-            f"| replies that had no room to draft with it | {', '.join(without) or 'none'} |",
+            *answered_markdown(card),
             f"| the token embedding is in system RAM | {answer(card['token_embedding_in_system_ram'])} |",
             f"| the vision encoder was freed after the image | {answer(card['vision_encoder_freed'])} |",
-            f"| the description is correct | {answer(card['description_correct'])} |",
-            f"| peak on the card, GiB | {gib(card['dedicated_peak_bytes'])} |",
-            f"| peak in system memory for the card, GiB | {gib(card['shared_peak_bytes'])} |"]
-    lines += [f"| {row['reply']}: decode tok/s | {row['decode_tok_s'] or 0:.1f} |" for row in speed]
-    lines.append("| free memory the model was told of, at the load and at each request, GiB | "
-                 f"{', '.join(map(gib, card['admission_told_bytes']))} |")
-    lines += [f"| refused: {name} | {' '.join(reason.split())} |" for name, reason in card["refused"].items()]
-    lines += ["", "| free memory of the card | GiB |", "|---|---|"]
-    lines += [f"| {key} | {gib(value)} |" for key, value in card["free_bytes"].items()]
+            f"| peak on the card, GiB | {in_gib(card['dedicated_peak_bytes'])} |",
+            f"| peak in system memory for the card, GiB | {in_gib(card['shared_peak_bytes'])} |"]
+    lines += [*told_markdown(card, speed), "", "| free memory of the card | GiB |", "|---|---|"]
+    lines += [f"| {key} | {in_gib(value)} |" for key, value in card["free_bytes"].items()]
     return lines + ["", DRIVER_NOTE]
+
+
+def mac_markdown(mac: dict[str, Any]) -> list[str]:
+    lines = ["", "| on a Mac of this size | |", "|---|---|",
+             f"| memory beside macOS and other programs, GiB | {in_gib(mac['available_bytes'])} |",
+             f"| the GPU's working set, and MLX's limit here, GiB | {in_gib(mac['working_set_bytes'])} |",
+             f"| the model loads | {answer(mac['loaded'])} |"]
+    if mac["loaded"]:
+        lines += [
+            *answered_markdown(mac),
+            f"| highest footprint of the process, GiB | {in_gib(mac['process_footprint_peak_bytes'])} |",
+            f"| highest active memory of MLX, GiB | {in_gib(mac['mlx_active_peak_bytes'])} |"]
+    return lines + told_markdown(mac, [])
+
+
+def parts_markdown(rows: list[dict[str, Any]], estimate: dict[str, Any] | None) -> list[str]:
+    if not rows:
+        return []
+    lines = ["", "What the process held on the Mac, in GiB. The first three are the highest of each part. The last "
+             "two are of the moment when its footprint was highest, of samples every 5 ms: freed buffers MLX kept, "
+             "and everything that MLX does not count, such as buffers it gave back and the driver had not released.",
+             "", "| | footprint | MLX's arrays | MLX's freed buffers | freed buffers then | the rest then |",
+             "|---|---|---|---|---|---|"]
+    for row in rows:
+        then = row["sampled"]
+        rest = then["footprint_bytes"] - then["mlx_active_bytes"] - then["mlx_cache_bytes"]
+        values = (row["footprint_bytes"], row["mlx_active_bytes"], row["mlx_cache_bytes"], then["mlx_cache_bytes"], rest)
+        lines.append(f"| {row['when']} | " + " | ".join(map(in_gib, values)) + " |")
+    return lines + ["", f"The load is admitted at {in_gib(estimate['required_bytes'])} GiB, or without the MTP head at "
+                    f"{in_gib(estimate['without_mtp_head_bytes'])}. With the head it has to leave "
+                    f"{in_gib(estimate['working_room_bytes'])} GiB for a request."]
 
 
 def reference_markdown(reference: dict[str, Any]) -> list[str]:
@@ -788,7 +931,8 @@ def summarize(output: Path) -> bool:
         checked = check(record, run, reference if reference.is_dir() else None)
     checked["storage"] = run.get("storage")
     summary = {"model": model, "shard_bytes": run["shard_bytes"],
-               "load_seconds": record["load_seconds"], "load": record["load"], **checked}
+               "load_seconds": record["load_seconds"], "load": record["load"],
+               "load_estimate": record.get("load_estimate"), **checked}
     write_json(output / "summary.json", summary)
     text = markdown(summary)
     (output / "summary.md").write_text(text, encoding="utf-8", newline="\n")
@@ -800,10 +944,12 @@ def summarize(output: Path) -> bool:
 
 
 def load_refusal(output: Path) -> str | None:
-    """Why the model was not loaded in a run with `card_free_gib`, if it did not fit."""
-    if (output / "record.json").is_file() or "card" not in read_json(output / "run.json"):
+    """Why the model was not loaded in a run of a machine of a stated size, if it did not fit."""
+    logs = {"card": "run.stderr.log", "mac": "run.log"}
+    log = next((name for key, name in logs.items() if key in read_json(output / "run.json")), None)
+    if log is None or (output / "record.json").is_file():
         return None
-    text = (output / "run.stderr.log").read_text(encoding="utf-8", errors="replace")
+    text = (output / log).read_text(encoding="utf-8", errors="replace")
     return next((line for line in text.splitlines() if REFUSAL.search(line)), None)
 
 
@@ -974,10 +1120,7 @@ def run(output: Path, snapshot: Path, binary: Path, wait_minutes: float, run_min
     receipt = {"estimate": estimate, **snapshot_bytes(snapshot)}
     passed = []
     for gib in read_json(output / "plan.json").get("card_free_gib", []):
-        folder, free = output / f"card-{gib}-gib", int(gib * GIB)
-        folder.mkdir()
-        for name in ("plan.json", "scenario.json"):
-            shutil.copyfile(output / name, folder / name)
+        folder, free = folder_of_size(output, f"card-{gib}-gib"), int(gib * GIB)
         result = run_on_card("run", run_command(folder, binary, snapshot), folder, free + HOLDER_BYTES,
                              wait_minutes, run_minutes, free, **receipt)
         passed.append(finish(folder, result["returncode"]))
@@ -989,6 +1132,15 @@ def run(output: Path, snapshot: Path, binary: Path, wait_minutes: float, run_min
     if read_json(output / "plan.json").get("profile"):
         print((output / "run.stdout.log").read_text(encoding="utf-8", errors="replace"), flush=True)
     return finish(output, result["returncode"])
+
+
+def folder_of_size(output: Path, name: str) -> Path:
+    """The new folder of one of a request's runs, with what it plays."""
+    folder = output / name
+    folder.mkdir()
+    for file in ("plan.json", "scenario.json"):
+        shutil.copyfile(output / file, folder / file)
+    return folder
 
 
 def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
@@ -1010,19 +1162,33 @@ def finish(output: Path, returncode: int) -> bool:
 
 
 def run_mlx(output: Path, snapshot: Path, binary: Path, run_minutes: float) -> bool:
-    """Run on this Mac's GPU under the external footprint guard, which ends the process at the cap."""
-    sizes = snapshot_bytes(snapshot)
-    cap = read_json(output / "plan.json").get("memory_cap_gib") or -(-sizes["weight_bytes"] // GIB) + MLX_MARGIN_GIB
+    sizes = read_json(output / "plan.json").get("mac_memory_gib", [])
+    passed = [run_on_mac(folder_of_size(output, f"mac-{gib}-gib"), snapshot, binary, run_minutes, int(gib * GIB))
+              for gib in sizes]
+    return all(passed) if passed else run_on_mac(output, snapshot, binary, run_minutes)
+
+
+def run_on_mac(output: Path, snapshot: Path, binary: Path, run_minutes: float,
+               memory_bytes: int | None = None) -> bool:
+    """Run on this Mac's GPU under the external footprint guard, which ends the process at the cap. With
+    `memory_bytes`, as a Mac with so much memory would."""
+    receipt = snapshot_bytes(snapshot)
+    cap = read_json(output / "plan.json").get("memory_cap_gib") or -(-receipt["weight_bytes"] // GIB) + MLX_MARGIN_GIB
     print(f"the run is stopped at a process footprint of {cap} GiB", flush=True)
     command = [sys.executable, "-I", str(REPOSITORY / "scripts/ci/mlx_tree_guard.py"), str(cap),
                str(run_minutes * 60), "--", *run_command(output, binary, snapshot)]
+    environ = dict(os.environ)
+    if memory_bytes:
+        mac = receipt["mac"] = {"memory_bytes": memory_bytes, "available_bytes": memory_bytes - MAC_SYSTEM_BYTES,
+                                "working_set_bytes": working_set_bytes(memory_bytes)}
+        environ |= {ADMISSION_ENV: str(mac["available_bytes"]), MLX_LIMIT_ENV: str(mac["working_set_bytes"])}
     log = output / "run.log"
     with log.open("wb") as handle:
-        returncode = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT).returncode
+        returncode = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=environ).returncode
     print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
     write_json(output / "run.json", {
         "commit": os.environ.get("GITHUB_SHA"), "argv": command, "returncode": returncode,
-        "memory_cap_gib": cap, "guard": speculative_bench_campaign.guard_summary(log), **sizes})
+        "memory_cap_gib": cap, "guard": speculative_bench_campaign.guard_summary(log), **receipt})
     return finish(output, returncode)
 
 
@@ -1098,8 +1264,11 @@ def main() -> int:
             print(json.dumps(document, indent=2))
             step_output("reference_run", document.get("reference_run", ""))
             return 0
-        if args.command in ("run-mlx", "reference") and "card_free_gib" in read_json(args.output / "plan.json"):
-            raise RequestError("card_free_gib is of the qwen4-cuda run; a Mac has memory_cap_gib")
+        document = {} if args.command == "check" else read_json(args.output / "plan.json")
+        if args.command in ("run-mlx", "reference") and "card_free_gib" in document:
+            raise RequestError("card_free_gib is of the qwen4-cuda run; a Mac has mac_memory_gib")
+        if args.command in ("run", "reference") and "mac_memory_gib" in document:
+            raise RequestError("mac_memory_gib is of the qwen4-mlx run; a card has card_free_gib")
         if args.command in ("run", "run-mlx"):
             binary = args.binary.resolve()
             with snapshot_to_run(args.output, args.preparer.resolve(), args.scratch) as snapshot:

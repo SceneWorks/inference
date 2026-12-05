@@ -35,7 +35,7 @@ impl LlamaProvider {
         };
         let (_, mut prompt) = self.render_prompt(req, &req.messages)?;
         prompt.extend(continuation.iter().map(|&id| id as i32));
-        let prepared = self.prepare_multimodal(&prompt, &req.messages)?;
+        let prepared = self.prepare_multimodal(&prompt, &req.messages, None)?;
         if !prepared.deepstack.is_empty() {
             return Err(CoreError::Unsupported(
                 "sequence_logits does not run DeepStack features".into(),
