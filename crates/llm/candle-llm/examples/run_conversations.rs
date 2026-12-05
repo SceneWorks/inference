@@ -35,7 +35,8 @@ mod cuda_memory;
 /// `live` is what this process's tensors hold as CUDA's allocators count them, `used` what the driver
 /// reports for the card, which also counts the memory of freed tensors that the process keeps for reuse.
 /// Under Windows the driver's figure is of the memory this process could get and has had, not of what is
-/// on the card: it leaves out what Windows would move away for it, and has been twice what tensors hold.
+/// on the card: next to a process that fills the card it leaves that process out, and is twice what
+/// tensors hold.
 #[cfg(feature = "cuda")]
 mod high_water {
     use super::cuda_memory::{cuda_used_and_live_bytes, tensor_bytes};

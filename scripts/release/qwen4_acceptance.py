@@ -95,6 +95,11 @@ ADMISSION_ENV = "SCENEWORKS_LLM_AVAILABLE_MEMORY_BYTES"
 SHARED_BYTES = 1 * GIB
 #: How long the holder may take for a reading; the first comes after it has taken the memory.
 HOLDER_SECONDS = 300
+#: Runs 47446059370 and 47448870764 were of the same commit, tier and driver, with a filled card and without.
+DRIVER_NOTE = (
+    "The sizes `reported by the driver` below are not memory of the model. Next to a process that fills the card, "
+    "Windows makes the driver's figure about twice what the model has there, also while that process keeps all "
+    "of its own memory on the card. No check uses them.")
 #: How long the driver may take to free the memory of a run that ended.
 RELEASE_SECONDS = 30
 HOLDER = REPOSITORY / "scripts/release/cuda_card_holder.py"
@@ -673,7 +678,8 @@ def card_markdown(card: dict[str, Any], speed: list[dict[str, Any]]) -> list[str
     lines += [f"| fallback: {name} | {' '.join(text.split())} |" for name, texts in card["fallbacks"].items()
               for text in texts]
     lines += ["", "| free memory of the card | GiB |", "|---|---|"]
-    return lines + [f"| {key} | {gib(value)} |" for key, value in card["free_bytes"].items()]
+    lines += [f"| {key} | {gib(value)} |" for key, value in card["free_bytes"].items()]
+    return lines + ["", DRIVER_NOTE]
 
 
 def reference_markdown(reference: dict[str, Any]) -> list[str]:
