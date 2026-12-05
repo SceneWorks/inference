@@ -510,7 +510,11 @@ pub fn reject_unsupported_adapters(
 /// train-timestep count); these sit ABOVE any real model bound so they only reject a pathological
 /// value (`u32::MAX` steps/frames) that would otherwise launch an effectively-unbounded, cancel-only
 /// run — never preempting a model's own check.
-pub(super) const MAX_STEPS: u32 = 100_000;
+///
+/// `MAX_STEPS` is aligned with [`crate::WholeJobWorkLimits::v1`]'s `max_executed_outer_steps`
+/// (`16_384`), preserving every shipping native model (highest shipping max is Kolors at `1100`)
+/// while keeping the single-sample step sanity cap consistent with whole-job work admission.
+pub(super) const MAX_STEPS: u32 = crate::WholeJobWorkLimits::v1().max_executed_outer_steps as u32;
 pub(super) const MAX_FRAMES: u32 = 1_000_000;
 pub(super) const MAX_FPS: u32 = 100_000;
 pub(super) const MAX_DURATION_SECS: f32 = 1_000_000.0;
@@ -555,16 +559,19 @@ impl Capabilities {
         self.conditioning.contains(&kind)
     }
 
-    /// Validate whole-job expanded work and retained output bytes for `req` against `limits`
-    /// (`§6.15`, `SW-7046`). Callable for any native or chained [`GenerationRequest`] before
-    /// allocating schedule/pass/slice vectors or loading weights.
-    pub fn validate_whole_job_work(
-        &self,
-        id: &str,
-        req: &GenerationRequest,
-        limits: &crate::WholeJobWorkLimits,
-    ) -> Result<crate::WholeJobWorkAccounting> {
-        let modality = if req.audio.is_some()
+    /// Infer the effective [`Modality`] for whole-job work accounting when the caller did not
+    /// enter through an explicit modality floor ([`Self::validate_request_audio`] or
+    /// [`Self::validate_request_vector`]).
+    fn infer_work_modality(&self, req: &GenerationRequest) -> Modality {
+        if self.supports_family_extension(FamilyExtensionKind::Vector)
+            || req
+                .extensions
+                .vector
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+        {
+            Modality::Vector
+        } else if req.audio.is_some()
             || (self.max_size == 0
                 && (!self.audio_sample_rates.is_empty() || self.max_audio_duration_secs.is_some()))
         {
@@ -573,7 +580,16 @@ impl Capabilities {
             Modality::Video
         } else {
             Modality::Image
-        };
+        }
+    }
+
+    fn validate_whole_job_work_for_modality(
+        &self,
+        id: &str,
+        req: &GenerationRequest,
+        modality: Modality,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<crate::WholeJobWorkAccounting> {
         let default_sampler = self.samplers.first().copied().unwrap_or("euler");
         crate::work_limits::validate_request_whole_job_work(
             id,
@@ -585,6 +601,19 @@ impl Capabilities {
             &[],
             limits,
         )
+    }
+
+    /// Validate whole-job expanded work and retained output bytes for `req` against `limits`
+    /// (`§6.15`, `SW-7046`). Callable for any native or chained [`GenerationRequest`] before
+    /// allocating schedule/pass/slice vectors or loading weights.
+    pub fn validate_whole_job_work(
+        &self,
+        id: &str,
+        req: &GenerationRequest,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<crate::WholeJobWorkAccounting> {
+        let modality = self.infer_work_modality(req);
+        self.validate_whole_job_work_for_modality(id, req, modality, limits)
     }
 
     /// Reject a request that violates the **advertised** capability surface — the model-agnostic
@@ -654,33 +683,7 @@ impl Capabilities {
                 !is_sentinel
             }
         };
-        self.validate_request_inner(id, req, check_size)?;
-
-        if !is_sentinel {
-            if let Some(multiple) = self.size_floor.explicit_size_multiple() {
-                if multiple == 0 {
-                    return Err(Error::Msg(format!(
-                        "{id}: descriptor advertises an invalid explicit-size multiple of 0"
-                    )));
-                }
-                if !req.width.is_multiple_of(multiple) || !req.height.is_multiple_of(multiple) {
-                    return Err(Error::Msg(format!(
-                        "{id}: width/height must be multiples of {multiple} (got {}×{})",
-                        req.width, req.height
-                    )));
-                }
-                if let SizeFloor::RangeCheckedOnGridArea { max_cells, .. } = self.size_floor {
-                    let cells = (req.width / multiple).checked_mul(req.height / multiple);
-                    if cells.is_none_or(|cells| cells > max_cells) {
-                        return Err(Error::Msg(format!(
-                            "{id}: packed image grid exceeds {max_cells} cells (got {}×{})",
-                            req.width, req.height
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.validate_request_inner(id, req, check_size, None)
     }
 
     /// The shared floor **minus the advertised spatial checks** (range and any explicit-size grid) —
@@ -694,7 +697,7 @@ impl Capabilities {
     /// validation. A provider that calls this lower-level escape hatch must range-check its resolved
     /// size itself (F-158).
     pub fn validate_request_skip_size(&self, id: &str, req: &GenerationRequest) -> Result<()> {
-        self.validate_request_inner(id, req, false)
+        self.validate_request_inner(id, req, false, None)
     }
 
     /// The audio-aware floor (sc-12834): the shared floor **minus the width/height range check**,
@@ -707,14 +710,14 @@ impl Capabilities {
     /// (voice / language / sample-rate membership, `target_duration` vs
     /// [`max_audio_duration_secs`](Self::max_audio_duration_secs)).
     pub fn validate_request_audio(&self, id: &str, req: &GenerationRequest) -> Result<()> {
-        self.validate_request_inner(id, req, false)
+        self.validate_request_inner(id, req, false, Some(Modality::Audio))
     }
 
     /// The vector-aware floor (`PIPE-12`): the shared floor **minus the width/height range check**,
     /// for vector models (`Modality::Vector`, e.g. StarVector) whose output geometry comes from the
     /// sanitized SVG `viewBox` rather than a pixel canvas floor.
     pub fn validate_request_vector(&self, id: &str, req: &GenerationRequest) -> Result<()> {
-        self.validate_request_inner(id, req, false)
+        self.validate_request_inner(id, req, false, Some(Modality::Vector))
     }
 
     /// The **approximate-capability plan** for one request — what a provider's denoise will actually
@@ -795,6 +798,7 @@ impl Capabilities {
         id: &str,
         req: &GenerationRequest,
         check_size: bool,
+        modality_override: Option<Modality>,
     ) -> Result<()> {
         if let Some(flux3) = &req.extensions.flux3 {
             if (flux3.layout.is_some() || !flux3.layout_bindings.is_empty())
@@ -1346,6 +1350,31 @@ impl Capabilities {
                 req.width, req.height, self.min_size, self.max_size
             )));
         }
+        let is_sentinel = req.width == 0 && req.height == 0;
+        if check_size && !is_sentinel {
+            if let Some(multiple) = self.size_floor.explicit_size_multiple() {
+                if multiple == 0 {
+                    return Err(Error::Msg(format!(
+                        "{id}: descriptor advertises an invalid explicit-size multiple of 0"
+                    )));
+                }
+                if !req.width.is_multiple_of(multiple) || !req.height.is_multiple_of(multiple) {
+                    return Err(Error::Msg(format!(
+                        "{id}: width/height must be multiples of {multiple} (got {}×{})",
+                        req.width, req.height
+                    )));
+                }
+                if let SizeFloor::RangeCheckedOnGridArea { max_cells, .. } = self.size_floor {
+                    let cells = (req.width / multiple).checked_mul(req.height / multiple);
+                    if cells.is_none_or(|cells| cells > max_cells) {
+                        return Err(Error::Msg(format!(
+                            "{id}: packed image grid exceeds {max_cells} cells (got {}×{})",
+                            req.width, req.height
+                        )));
+                    }
+                }
+            }
+        }
         if req.negative_prompt.is_some() && !self.supports_negative_prompt {
             return Err(Error::Unsupported(format!(
                 "{id}: negative prompts are not supported"
@@ -1701,6 +1730,7 @@ impl Capabilities {
                 req,
             )?;
         }
+        let work_modality = modality_override.unwrap_or_else(|| self.infer_work_modality(req));
         if let Some(spec) = &req.features.chained_denoise_passes {
             if req.features.phases.is_some() {
                 return Err(Error::Unsupported(format!(
@@ -1721,7 +1751,12 @@ impl Capabilities {
             }
             // Enforce checked whole-job expanded work & retained-output limits BEFORE allocating
             // BTreeSets or inspecting unbounded pass lists (`§6.15`, `SW-7046`).
-            self.validate_whole_job_work(id, req, &crate::WholeJobWorkLimits::v1())?;
+            self.validate_whole_job_work_for_modality(
+                id,
+                req,
+                work_modality,
+                &crate::WholeJobWorkLimits::v1(),
+            )?;
             spec.validate_structure(id)?;
             for (index, pass) in spec.passes.iter().enumerate() {
                 if !self.supports_guidance && pass.guidance.is_some() {
@@ -1813,6 +1848,16 @@ impl Capabilities {
                     }
                 }
             }
+        } else {
+            // Enforce checked whole-job expanded work & retained-output limits on ALL non-chained
+            // requests as well (single-pass, multi-phase `phases`, `low_res_start`, image, video,
+            // audio, and vector) (`§6.15`, `SW-7046`).
+            self.validate_whole_job_work_for_modality(
+                id,
+                req,
+                work_modality,
+                &crate::WholeJobWorkLimits::v1(),
+            )?;
         }
         if let Some(source) = &req.source_image {
             if !self.supports_low_res_start {
@@ -2050,5 +2095,129 @@ mod chained_pass_capability_tests {
             err.whole_job_work_refusal().unwrap().code,
             crate::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded
         );
+    }
+
+    #[test]
+    fn sw7046_validate_request_enforces_whole_job_limits_on_non_chained_requests() {
+        let mut caps = base_caps();
+        caps.supports_phases = true;
+        caps.supports_hdr = true;
+        caps.supports_alpha_output = true;
+        caps.max_count = 64;
+        caps.max_size = 4096;
+        caps.samplers = vec!["euler", "heun", "dpmpp_2m"];
+
+        // Normal native job passes.
+        let normal_req = GenerationRequest {
+            width: 1024,
+            height: 1024,
+            count: 4,
+            steps: Some(30),
+            guidance: Some(5.0),
+            sampler: Some("euler".into()),
+            ..GenerationRequest::default()
+        };
+        caps.validate_request("test", &normal_req)
+            .expect("normal native request must pass");
+
+        // (i) Non-chained `phases` with `steps: u32::MAX` refused.
+        let mut huge_phases_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            ..GenerationRequest::default()
+        };
+        huge_phases_req.features.phases = Some(vec![GenerationPhase {
+            steps: u32::MAX,
+            guidance: Some(1.0),
+            adapters: Vec::new(),
+        }]);
+        let err = caps.validate_request("test", &huge_phases_req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded
+        );
+
+        // (ii) Oversized `count * steps * Heun (2) * PAG (3)` refused on solver evaluations:
+        //      8 * 2000 = 16_000 steps (<= 16_384), 16_000 * 2 * 3 = 96_000 evals (> 65_536).
+        let mut huge_evals_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 8,
+            steps: Some(2_000),
+            guidance: Some(5.0),
+            sampler: Some("heun".into()),
+            ..GenerationRequest::default()
+        };
+        huge_evals_req.features.pag = Some(crate::PagConfig {
+            scale: 3.0,
+            ..Default::default()
+        });
+        let err = caps.validate_request("test", &huge_evals_req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobSolverEvaluationsExceeded
+        );
+
+        // (iii) Oversized `count: 64, 4096x4096, Rgba, hdr` (16 GiB > 4 GiB) refused on retained bytes.
+        let huge_hdr_req = GenerationRequest {
+            width: 4096,
+            height: 4096,
+            count: 64,
+            steps: Some(4),
+            guidance: Some(1.0),
+            output_channels: OutputChannels::Rgba,
+            hdr: Some(HdrRequest::new(
+                crate::HdrColorSpace::SrgbLinear,
+                crate::HdrFrameSink::default(),
+            )),
+            ..GenerationRequest::default()
+        };
+        let err = caps.validate_request("test", &huge_hdr_req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobRetainedOutputBytesExceeded
+        );
+
+        // (iv) Oversized `frames: 50_000` video (50_000 * 512 * 512 * 3 = ~39.3 GiB > 4 GiB) refused.
+        let huge_video_req = GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            steps: Some(4),
+            guidance: Some(1.0),
+            frames: Some(50_000),
+            ..GenerationRequest::default()
+        };
+        let err = caps.validate_request("test", &huge_video_req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobRetainedOutputBytesExceeded
+        );
+
+        // Vector modality detection: `FamilyExtensionKind::Vector` and `validate_request_vector`
+        // classify as `Modality::Vector` (0 pixel retained bytes) rather than `Modality::Image`.
+        let vector_caps = Capabilities {
+            max_count: 1,
+            supported_family_extensions: vec![FamilyExtensionKind::Vector],
+            ..Default::default()
+        };
+        let vector_req = GenerationRequest {
+            width: 65_536,
+            height: 65_536,
+            count: 1,
+            ..Default::default()
+        };
+        let acc = vector_caps
+            .validate_whole_job_work(
+                "starvector_1b",
+                &vector_req,
+                &crate::WholeJobWorkLimits::v1(),
+            )
+            .expect("vector route must not misclassify as Modality::Image");
+        assert_eq!(acc.retained_output_bytes, 0);
+        vector_caps
+            .validate_request_vector("starvector_1b", &vector_req)
+            .expect("validate_request_vector must treat vector route as Modality::Vector");
     }
 }

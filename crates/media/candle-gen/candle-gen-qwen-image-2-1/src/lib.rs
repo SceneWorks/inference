@@ -234,6 +234,10 @@ pub(crate) fn labelled(id: &str, error: gen_core::Error) -> gen_core::Error {
             requested_height,
             alternative,
         },
+        gen_core::Error::WholeJobWorkRefused(mut refusal) => {
+            refusal.detail = label_message(id, refusal.detail);
+            gen_core::Error::WholeJobWorkRefused(refusal)
+        }
         other => other,
     }
 }
@@ -2280,5 +2284,47 @@ mod execution_policy_tests {
             registry.compile_render_plan(TURBO_MODEL_ID, &base_snapshot_spec, &default_turbo_req),
             Err(gen_core::Error::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn labelled_rewrites_whole_job_work_refused_detail_for_turbo() {
+        let limits = gen_core::WholeJobWorkLimits::v1();
+        let refusal = gen_core::WholeJobWorkRefusal::exceeded(
+            &limits,
+            gen_core::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded,
+            "executed_outer_steps",
+            20_000,
+            limits.max_executed_outer_steps,
+            format!("{MODEL_ID}: executed outer steps 20000 exceeds cap"),
+        );
+
+        let turbo_err = labelled(
+            TURBO_MODEL_ID,
+            gen_core::Error::WholeJobWorkRefused(refusal.clone()),
+        );
+        let turbo_refusal = turbo_err
+            .whole_job_work_refusal()
+            .expect("must preserve WholeJobWorkRefused variant");
+        assert!(
+            turbo_refusal
+                .detail
+                .starts_with(&format!("{TURBO_MODEL_ID}: ")),
+            "expected turbo label prefix, got: {}",
+            turbo_refusal.detail
+        );
+        assert_eq!(
+            turbo_refusal.code,
+            gen_core::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded
+        );
+
+        let base_passthrough = labelled(MODEL_ID, gen_core::Error::WholeJobWorkRefused(refusal));
+        let base_refusal = base_passthrough
+            .whole_job_work_refusal()
+            .expect("must preserve WholeJobWorkRefused variant");
+        assert!(
+            base_refusal.detail.starts_with(&format!("{MODEL_ID}: ")),
+            "base id must pass through unchanged: {}",
+            base_refusal.detail
+        );
     }
 }

@@ -1467,16 +1467,17 @@ pub fn resolve_chained_denoise_plan_with_limits(
     }
 
     // Pre-allocation whole-job work validation BEFORE allocating BTreeSets or schedule vectors!
+    let max_authored_usize = usize::try_from(limits.max_authored_passes).unwrap_or(usize::MAX);
     let supports_guidance = request_guidance.is_some()
         || defaults.guidance.is_some()
         || spec
             .passes
             .iter()
-            .take(limits.max_authored_passes as usize)
+            .take(max_authored_usize)
             .any(|p| p.guidance.is_some() || p.guidance_operator.is_some());
     crate::work_limits::validate_chained_denoise_spec_work(
         spec,
-        sample_count,
+        u64::from(sample_count.max(1)),
         request_steps,
         request_sampler,
         request_guidance,
