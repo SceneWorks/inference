@@ -51,15 +51,15 @@ pub use chained_passes::{
     apply_chained_pass_boundary_transition, apply_guarded_stream_transition,
     chained_pass_renoise_seed, chained_pass_seed, denoise_pass_renoise_seed,
     denoise_pass_schedule_steps, denoise_pass_seed, execute_chained_pass_plan,
-    resolve_chained_denoise_plan, resolve_fresh_pass_schedule, sc20414_disposition_by_symbol,
-    terminal_pass_segment, validate_chained_pass_stream_boundary,
-    validate_pass_history_compatibility, ChainedDenoiseExecutionReport,
-    ChainedDenoiseHistoryPolicy, ChainedDenoisePassDefaults, ChainedDenoisePassEntry,
-    ChainedDenoisePassReport, ChainedDenoisePassesSpec, ChainedDenoiseSeedPolicy,
-    ChainedDenoiseTransitionMode, ChainedPassRunnerHooks, ChainedPassRunnerPlan,
-    CompiledChainedPass, FreshPassScheduleResolution, PassSamplingConvention,
-    ResolvedChainedDenoisePass, ResolvedChainedDenoisePlan, Sc20414DispositionEntry,
-    Sc20414DispositionKind, CHAINED_DENOISE_PASSES_FEATURE_ID,
+    resolve_chained_denoise_plan, resolve_chained_denoise_plan_with_limits,
+    resolve_fresh_pass_schedule, sc20414_disposition_by_symbol, terminal_pass_segment,
+    validate_chained_pass_stream_boundary, validate_pass_history_compatibility,
+    ChainedDenoiseExecutionReport, ChainedDenoiseHistoryPolicy, ChainedDenoisePassDefaults,
+    ChainedDenoisePassEntry, ChainedDenoisePassReport, ChainedDenoisePassesSpec,
+    ChainedDenoiseSeedPolicy, ChainedDenoiseTransitionMode, ChainedPassRunnerHooks,
+    ChainedPassRunnerPlan, CompiledChainedPass, FreshPassScheduleResolution,
+    PassSamplingConvention, ResolvedChainedDenoisePass, ResolvedChainedDenoisePlan,
+    Sc20414DispositionEntry, Sc20414DispositionKind, CHAINED_DENOISE_PASSES_FEATURE_ID,
     CHAINED_DENOISE_PASSES_SCHEMA_VERSION, DEFAULT_PASS_DENOISE, DENOISE_PASS_RENOISE_SALT,
     DENOISE_PASS_SAMPLE_SALT, DENOISE_PASS_SEED_SALT, SC20414_COMPATIBILITY_DISPOSITION,
     SC20414_DISPOSITION_VERSION,
@@ -194,6 +194,16 @@ pub mod voice_embed;
 pub mod w4a8_int8;
 pub mod weight_plan;
 pub mod weightsmeta;
+pub mod work_limits;
+pub use work_limits::{
+    checked_audio_output_bytes, checked_denoise_pass_schedule_steps, checked_evals_per_step,
+    checked_image_output_bytes, checked_video_output_bytes, guidance_eval_multiplier,
+    guidance_method_eval_multiplier, guidance_operator_eval_multiplier, solver_stages_per_step,
+    validate_chained_denoise_spec_work, validate_composed_render_plan_work,
+    validate_request_whole_job_work, validate_resolved_chained_plan_work, validate_whole_job_work,
+    PassWorkSpec, WholeJobWorkAccounting, WholeJobWorkInput, WholeJobWorkIssueCode,
+    WholeJobWorkLimits, WholeJobWorkRefusal, MAX_FRESH_SCHEDULE_STEPS, WHOLE_JOB_LIMITS_VERSION,
+};
 
 pub use adapter_routing::{
     classify_adapter_weight_kind, classify_adapter_weight_kinds, keys_contain_bora,

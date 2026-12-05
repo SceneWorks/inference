@@ -131,6 +131,10 @@ pub struct CapabilitiesExportV2 {
     pub checkpoint_adapters: BTreeMap<String, ExportedCheckpointAdapterEntry>,
     /// Platform-owned bespoke utility crates and descriptor-less memory route waivers.
     pub bespoke_waivers: ExportedBespokeSurfaceV2,
+    /// Versioned whole-job work and retained-output limits (`§6.15`, `SW-7046`).
+    /// Defaults to [`crate::WholeJobWorkLimits::v1`] when reading exports generated before `SW-7046`.
+    #[serde(default = "crate::WholeJobWorkLimits::v1")]
+    pub whole_job_work_limits: crate::WholeJobWorkLimits,
 }
 
 impl CapabilitiesExportV2 {
@@ -274,6 +278,7 @@ pub enum ExportDisagreementKind {
     ImportedModelsMismatch,
     CheckpointAdaptersMismatch,
     BespokeWaiversMismatch,
+    WholeJobWorkLimitsMismatch,
 }
 
 /// One concrete typed disagreement between the authoritative runtime catalog and a build export.
@@ -510,6 +515,16 @@ pub fn verify_runtime_against_export(
             kind: ExportDisagreementKind::BespokeWaiversMismatch,
             subject: "bespoke_waivers".into(),
             detail: "bespoke utility crates or waivers differ".into(),
+        });
+    }
+    if runtime.whole_job_work_limits != expected.whole_job_work_limits {
+        disagreements.push(ExportDisagreement {
+            kind: ExportDisagreementKind::WholeJobWorkLimitsMismatch,
+            subject: "whole_job_work_limits".into(),
+            detail: format!(
+                "runtime {:?} != export {:?}",
+                runtime.whole_job_work_limits, expected.whole_job_work_limits
+            ),
         });
     }
 
@@ -3258,6 +3273,7 @@ mod tests {
             imported_models: Vec::new(),
             checkpoint_adapters: BTreeMap::new(),
             bespoke_waivers: ExportedBespokeSurfaceV2::default(),
+            whole_job_work_limits: crate::WholeJobWorkLimits::v1(),
         }
     }
 
@@ -3993,6 +4009,43 @@ mod tests {
             .find(|f| f.feature_id == "chained_denoise_passes")
             .expect("chained_denoise_passes preserved after round-trip");
         assert!(reparsed_feat.applicable);
+    }
+
+    /// SW-7046 (`§6.15`): `CapabilitiesExportV2` exports `WholeJobWorkLimits::v1()` both at the
+    /// top level (`whole_job_work_limits`) and inside `chained_denoise_passes`'s
+    /// `parameter_schema["passes"]["whole_job_limits"]`, round-trips cleanly, and refuses drift
+    /// in `verify_runtime_against_export`.
+    #[test]
+    fn sw7046_capabilities_export_carries_whole_job_work_limits_and_detects_drift() {
+        let route = ExportedRouteV2::from_route_record(&sample_low_res_route(), None, false);
+        let route_id = route.route_id.clone();
+        let export = sample_export(route);
+        let v1 = crate::WholeJobWorkLimits::v1();
+
+        assert_eq!(export.whole_job_work_limits, v1);
+
+        let bytes = export.to_canonical_json_bytes().unwrap();
+        let reparsed = CapabilitiesExportV2::from_json_bytes(&bytes).unwrap();
+        assert_eq!(reparsed.whole_job_work_limits, v1);
+
+        let feat = reparsed.routes[&route_id]
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes feature exported");
+        let schema_limits: crate::WholeJobWorkLimits =
+            serde_json::from_value(feat.parameter_schema["passes"]["whole_job_limits"].clone())
+                .expect("parameter_schema.passes.whole_job_limits must deserialize");
+        assert_eq!(schema_limits, v1);
+
+        // Runtime-vs-export disagreement catches drifted whole_job_work_limits.
+        let mut drifted = reparsed.clone();
+        drifted.whole_job_work_limits.max_solver_evaluations = 36;
+        let err = verify_runtime_against_export(&reparsed, &drifted).unwrap_err();
+        assert!(err
+            .disagreements
+            .iter()
+            .any(|d| d.kind == ExportDisagreementKind::WholeJobWorkLimitsMismatch));
     }
 }
 

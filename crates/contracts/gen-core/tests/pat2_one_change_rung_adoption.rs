@@ -83,6 +83,7 @@ fn base_plan(route: &FeatureRouteStructure) -> ComposedRenderPlan {
     ComposedRenderPlan {
         route_id: route.route_id.clone(),
         backend: route.backend.clone(),
+        sample_count: 1,
         request_has_phases: false,
         pass0_has_conditioning: false,
         resolved_feature_order: Vec::new(),

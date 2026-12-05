@@ -2352,6 +2352,7 @@ pub enum FeatureParameterDomain {
         min_steps_per_pass: u32,
         denoise_min_exclusive: f32,
         denoise_max_inclusive: f32,
+        whole_job_limits: crate::WholeJobWorkLimits,
     },
 }
 
@@ -2443,6 +2444,7 @@ impl FeatureParameterSchema {
                     min_steps_per_pass,
                     denoise_min_exclusive,
                     denoise_max_inclusive,
+                    whole_job_limits,
                 } => {
                     let clean = |v: f32| ((f64::from(v)) * 1_000_000.0).round() / 1_000_000.0;
                     serde_json::json!({
@@ -2452,6 +2454,7 @@ impl FeatureParameterSchema {
                         "min_steps_per_pass": min_steps_per_pass,
                         "denoise_min_exclusive": clean(*denoise_min_exclusive),
                         "denoise_max_inclusive": clean(*denoise_max_inclusive),
+                        "whole_job_limits": whole_job_limits,
                     })
                 }
             };
@@ -3512,6 +3515,7 @@ impl ComposedPassPlan {
 pub struct ComposedRenderPlan {
     pub route_id: String,
     pub backend: String,
+    pub sample_count: u32,
     pub request_has_phases: bool,
     pub pass0_has_conditioning: bool,
     pub resolved_feature_order: Vec<String>,
@@ -3551,10 +3555,30 @@ impl ComposedRenderPlan {
         Ok(Self {
             route_id: route.route_id.clone(),
             backend: route.backend.clone(),
+            sample_count: req.count.max(1),
             request_has_phases: req.features.phases.is_some(),
             pass0_has_conditioning: !req.conditioning.is_empty() || plan.has_conditioning(),
             resolved_feature_order: Vec::new(),
             passes: vec![pass],
+        })
+    }
+
+    /// Validate whole-job expanded work and retained output bytes for this composed plan
+    /// (including nested native passes such as `hires_fix` and `low_res_start` endpoint
+    /// evaluations) against `limits` (`§6.15`).
+    pub fn validate_whole_job_work(
+        &self,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<crate::WholeJobWorkAccounting> {
+        limits.validate_version()?;
+        crate::work_limits::validate_composed_render_plan_work(
+            self,
+            self.sample_count.max(1),
+            limits,
+        )
+        .map_err(|mut refusal| {
+            refusal.detail = format!("{}: {}", self.route_id, refusal.detail);
+            Error::WholeJobWorkRefused(refusal)
         })
     }
 }
@@ -3738,6 +3762,7 @@ impl FeatureSpec for ChainedDenoisePassesFeature {
                     min_steps_per_pass: 1,
                     denoise_min_exclusive: 0.0,
                     denoise_max_inclusive: 1.0,
+                    whole_job_limits: crate::WholeJobWorkLimits::v1(),
                 },
                 description: "Ordered user-authored denoise passes, each resolving a fresh ComfyUI-semantics schedule with explicit transition, seed, and solver-history policies",
             }],
@@ -3851,13 +3876,18 @@ impl FeatureSpec for ChainedDenoisePassesFeature {
                 "chained_denoise_passes requires FeatureParameters::ChainedDenoisePasses".into(),
             ));
         };
-        spec.validate_structure(&route.route_id)?;
-        if !pass_schedules.is_empty() && pass_schedules.len() != spec.passes.len() {
+        if spec.version != crate::ChainedDenoisePassesSpec::VERSION {
             return Err(Error::Unsupported(format!(
-                "{}: chained_denoise_passes pass_schedules len {} != passes len {}",
+                "{}: chained_denoise_passes version {} is unsupported (expected {})",
                 route.route_id,
-                pass_schedules.len(),
-                spec.passes.len()
+                spec.version,
+                crate::ChainedDenoisePassesSpec::VERSION
+            )));
+        }
+        if spec.passes.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: chained_denoise_passes must contain at least one pass (omit the feature for a standard single-pass run)",
+                route.route_id
             )));
         }
 
@@ -3868,6 +3898,52 @@ impl FeatureSpec for ChainedDenoisePassesFeature {
             .ok_or_else(|| Error::Unsupported("composed plan has no base pass 0".into()))?;
         let is_audio = route.modality == Modality::Audio || base_pass.pixel_stride == 0;
         let default_steps = u32::try_from(base_pass.executed_steps).unwrap_or(1).max(1);
+
+        // Pre-allocation whole-job work validation BEFORE allocating BTreeSets, schedules, or
+        // compiled pass vectors (`§6.15`).
+        let limits = crate::WholeJobWorkLimits::v1();
+        let supports_guidance = base_pass.base_guidance > 1.0
+            || base_pass.guidance_operator.is_some()
+            || base_pass.pag_active
+            || spec
+                .passes
+                .iter()
+                .take(limits.max_authored_passes as usize)
+                .any(|p| p.guidance.is_some() || p.guidance_operator.is_some());
+        let initial_geom = (!is_audio && base_pass.target_width > 0 && base_pass.target_height > 0)
+            .then_some((base_pass.target_width, base_pass.target_height));
+        crate::work_limits::validate_chained_denoise_spec_work(
+            spec,
+            plan.sample_count.max(1),
+            None,
+            None,
+            None,
+            default_steps,
+            &base_pass.sampler,
+            Some(base_pass.base_guidance),
+            supports_guidance,
+            base_pass.pag_active,
+            initial_geom,
+            crate::generator::OutputChannels::Rgb,
+            false,
+            1,
+            &[],
+            &limits,
+        )
+        .map_err(|mut refusal| {
+            refusal.detail = format!("{}: {}", route.route_id, refusal.detail);
+            Error::WholeJobWorkRefused(refusal)
+        })?;
+
+        spec.validate_structure(&route.route_id)?;
+        if !pass_schedules.is_empty() && pass_schedules.len() != spec.passes.len() {
+            return Err(Error::Unsupported(format!(
+                "{}: chained_denoise_passes pass_schedules len {} != passes len {}",
+                route.route_id,
+                pass_schedules.len(),
+                spec.passes.len()
+            )));
+        }
 
         let mut compiled_passes: Vec<ComposedPassPlan> = Vec::with_capacity(spec.passes.len());
 
@@ -5942,9 +6018,28 @@ impl FeatureRegistry {
     pub fn compose(
         &self,
         route: &FeatureRouteStructure,
-        mut base_plan: ComposedRenderPlan,
+        base_plan: ComposedRenderPlan,
         invocations: &[FeatureInvocation],
     ) -> Result<ComposedRenderPlan> {
+        self.compose_with_limits(
+            route,
+            base_plan,
+            invocations,
+            &crate::WholeJobWorkLimits::v1(),
+        )
+    }
+
+    /// Compose `invocations` into `base_plan` in deterministic topological order and enforce
+    /// `limits` across the full composed job (including nested native passes such as `hires_fix`
+    /// and intra-pass `low_res_start` endpoint evaluations, `§6.15`).
+    pub fn compose_with_limits(
+        &self,
+        route: &FeatureRouteStructure,
+        mut base_plan: ComposedRenderPlan,
+        invocations: &[FeatureInvocation],
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<ComposedRenderPlan> {
+        limits.validate_version()?;
         // 1. Resolve all invoked specs and reject unknown or duplicate feature IDs.
         let mut active_by_id: BTreeMap<&'static str, (&dyn FeatureSpec, &FeatureInvocation)> =
             BTreeMap::new();
@@ -6114,6 +6209,10 @@ impl FeatureRegistry {
             base_plan.resolved_feature_order.push(id.to_string());
         }
 
+        // Whole-job expanded work enforcement over the complete composed plan (authored passes +
+        // nested native passes such as `hires_fix` + `low_res_start` endpoints + `sample_count`).
+        base_plan.validate_whole_job_work(limits)?;
+
         Ok(base_plan)
     }
 }
@@ -6263,6 +6362,7 @@ pub fn validate_low_res_start_request(
     let base_plan = ComposedRenderPlan {
         route_id: route.route_id.clone(),
         backend: route.backend.clone(),
+        sample_count: req.count.max(1),
         request_has_phases: req.features.phases.is_some(),
         pass0_has_conditioning: !req.conditioning.is_empty() && !is_plain_single_reference_img2img,
         resolved_feature_order: Vec::new(),
@@ -6332,6 +6432,7 @@ mod tests {
         ComposedRenderPlan {
             route_id: route.route_id.clone(),
             backend: route.backend.clone(),
+            sample_count: 1,
             request_has_phases: false,
             pass0_has_conditioning: false,
             resolved_feature_order: Vec::new(),
@@ -9341,6 +9442,7 @@ mod tests {
         let audio_base = ComposedRenderPlan {
             route_id: audio_diff.route_id.clone(),
             backend: audio_diff.backend.clone(),
+            sample_count: 1,
             request_has_phases: false,
             pass0_has_conditioning: false,
             resolved_feature_order: Vec::new(),
@@ -9458,6 +9560,7 @@ mod tests {
         let make_audio_base = || ComposedRenderPlan {
             route_id: audio_diff.route_id.clone(),
             backend: audio_diff.backend.clone(),
+            sample_count: 1,
             request_has_phases: false,
             pass0_has_conditioning: false,
             resolved_feature_order: Vec::new(),
@@ -9652,7 +9755,7 @@ mod tests {
             Some(EstimateSource::EndpointEvaluation)
         );
 
-        // Overflow on LatentResample refuses with Error::Unsupported in rewrite_plan.
+        // Overflow on LatentResample refuses pre-allocation with typed WholeJobWorkOverflow.
         let mut overflow_pass1 = crate::ChainedDenoisePassEntry::new(2, 0.5);
         overflow_pass1.transition = Some(crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
             width: u32::MAX - 15, // multiple of 16
@@ -9680,7 +9783,106 @@ mod tests {
                 }],
             )
             .unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)));
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobWorkOverflow
+        );
         assert!(err.to_string().contains("overflow"), "{err}");
+    }
+
+    #[test]
+    fn sw7046_compose_accounts_for_nested_hires_low_res_start_endpoints_and_sample_count() {
+        let registry = FeatureRegistry::standard();
+        let route = synthetic_full_route();
+        let mut base = synthetic_base_plan(&route, 4);
+        base.sample_count = 3;
+
+        // 3 samples × (2 authored passes of 2 steps @ CFG 2x + 1 nested hires_fix pass of 2 steps
+        // @ CFG 2x) + 3 endpoint evals per sample (low_res_start on pass 0, Renoise boundary pass
+        // 0->1, PixelRoundTrip boundary pass 1->hires_fix):
+        //   expanded passes: 3 * 3 = 9
+        //   outer steps: 3 * (2 + 2 + 2) = 18
+        //   endpoint evals: 3 * 3 = 9
+        //   solver evals: 3 * ((2*2 + 2) + (2*2 + 1) + (2*2)) = 3 * 15 = 45
+        let spec = crate::ChainedDenoisePassesSpec::new(vec![
+            crate::ChainedDenoisePassEntry::new(2, 1.0),
+            crate::ChainedDenoisePassEntry::new(2, 0.5),
+        ]);
+        let invocations = vec![
+            FeatureInvocation {
+                feature_id: ChainedDenoisePassesFeature::ID.into(),
+                parameters: FeatureParameters::ChainedDenoisePasses {
+                    spec,
+                    pass_schedules: Vec::new(),
+                },
+            },
+            FeatureInvocation {
+                feature_id: LowResStartFeature::ID.into(),
+                parameters: FeatureParameters::LowResStart {
+                    k: 1,
+                    scale: Some(0.5),
+                },
+            },
+            FeatureInvocation {
+                feature_id: HiresFixFeature::ID.into(),
+                parameters: FeatureParameters::HiresFix {
+                    width: 1536,
+                    height: 1536,
+                    steps: 2,
+                    strength: Some(0.3),
+                    sigmas: vec![0.4, 0.2, 0.0],
+                },
+            },
+        ];
+
+        // Exact cap 45 passes
+        let exact_limits = crate::WholeJobWorkLimits {
+            max_solver_evaluations: 45,
+            max_endpoint_evaluations: 9,
+            ..crate::WholeJobWorkLimits::v1()
+        };
+        let composed = registry
+            .compose_with_limits(&route, base.clone(), &invocations, &exact_limits)
+            .expect("exact composed work cap must pass");
+        let acc = composed.validate_whole_job_work(&exact_limits).unwrap();
+        assert_eq!(acc.sample_count, 3);
+        assert_eq!(acc.authored_passes, 2);
+        assert_eq!(acc.nested_native_passes, 1);
+        assert_eq!(acc.expanded_passes, 9);
+        assert_eq!(acc.executed_outer_steps, 18);
+        assert_eq!(acc.endpoint_evaluations, 9);
+        assert_eq!(acc.solver_evaluations, 45);
+
+        // Cap 44 refuses on solver evaluations
+        let tight_solver = crate::WholeJobWorkLimits {
+            max_solver_evaluations: 44,
+            ..exact_limits
+        };
+        let err = registry
+            .compose_with_limits(&route, base.clone(), &invocations, &tight_solver)
+            .unwrap_err();
+        let refusal = err.whole_job_work_refusal().unwrap();
+        assert_eq!(
+            refusal.code,
+            crate::WholeJobWorkIssueCode::WholeJobSolverEvaluationsExceeded
+        );
+        assert_eq!(refusal.actual, Some(45));
+        assert_eq!(refusal.limit, 44);
+
+        // Endpoint cap 8 refuses on endpoint evaluations
+        let tight_endpoint = crate::WholeJobWorkLimits {
+            max_endpoint_evaluations: 8,
+            ..exact_limits
+        };
+        let err = registry
+            .compose_with_limits(&route, base, &invocations, &tight_endpoint)
+            .unwrap_err();
+        let refusal = err.whole_job_work_refusal().unwrap();
+        assert_eq!(
+            refusal.code,
+            crate::WholeJobWorkIssueCode::WholeJobEndpointEvaluationsExceeded
+        );
+        assert_eq!(refusal.actual, Some(9));
+        assert_eq!(refusal.limit, 8);
     }
 }

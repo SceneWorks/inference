@@ -149,6 +149,10 @@ pub enum CandleError {
         requested_height: u32,
         alternative: Option<(u32, u32)>,
     },
+
+    /// Pre-allocation whole-job work or retained-output refusal (`§6.15`, `SW-7046`).
+    #[error("whole-job work refused: {0}")]
+    WholeJobWorkRefused(gen_core::WholeJobWorkRefusal),
 }
 
 impl From<CandleError> for gen_core::Error {
@@ -174,6 +178,9 @@ impl From<CandleError> for gen_core::Error {
                 requested_height,
                 alternative,
             },
+            CandleError::WholeJobWorkRefused(refusal) => {
+                gen_core::Error::WholeJobWorkRefused(refusal)
+            }
         }
     }
 }
@@ -204,6 +211,9 @@ impl From<gen_core::Error> for CandleError {
                 requested_height,
                 alternative,
             },
+            gen_core::Error::WholeJobWorkRefused(refusal) => {
+                CandleError::WholeJobWorkRefused(refusal)
+            }
             gen_core::Error::Io(io) => CandleError::Msg(io.to_string()),
             gen_core::Error::Backend(b) => CandleError::Msg(b.to_string()),
             gen_core::Error::Msg(s) => CandleError::Msg(s),

@@ -95,6 +95,7 @@ fn build_synthetic_export_with_audio(
         imported_models: Vec::new(),
         checkpoint_adapters: Default::default(),
         bespoke_waivers: ExportedBespokeSurfaceV2::default(),
+        whole_job_work_limits: gen_core::WholeJobWorkLimits::v1(),
     }
 }
 

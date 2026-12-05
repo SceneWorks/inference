@@ -555,6 +555,38 @@ impl Capabilities {
         self.conditioning.contains(&kind)
     }
 
+    /// Validate whole-job expanded work and retained output bytes for `req` against `limits`
+    /// (`§6.15`, `SW-7046`). Callable for any native or chained [`GenerationRequest`] before
+    /// allocating schedule/pass/slice vectors or loading weights.
+    pub fn validate_whole_job_work(
+        &self,
+        id: &str,
+        req: &GenerationRequest,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<crate::WholeJobWorkAccounting> {
+        let modality = if req.audio.is_some()
+            || (self.max_size == 0
+                && (!self.audio_sample_rates.is_empty() || self.max_audio_duration_secs.is_some()))
+        {
+            Modality::Audio
+        } else if req.frames.is_some() || req.video_mode.is_some() {
+            Modality::Video
+        } else {
+            Modality::Image
+        };
+        let default_sampler = self.samplers.first().copied().unwrap_or("euler");
+        crate::work_limits::validate_request_whole_job_work(
+            id,
+            self,
+            req,
+            modality,
+            1,
+            default_sampler,
+            &[],
+            limits,
+        )
+    }
+
     /// Reject a request that violates the **advertised** capability surface — the model-agnostic
     /// checks every `Generator::validate` shares, so a descriptor cannot promise something
     /// `validate` then silently ignores at runtime:
@@ -1675,6 +1707,21 @@ impl Capabilities {
                     "{id}: chained_denoise_passes conflicts with multi-phase denoise (phases)"
                 )));
             }
+            if spec.version != crate::ChainedDenoisePassesSpec::VERSION {
+                return Err(Error::Unsupported(format!(
+                    "{id}: chained_denoise_passes version {} is unsupported (expected {})",
+                    spec.version,
+                    crate::ChainedDenoisePassesSpec::VERSION
+                )));
+            }
+            if spec.passes.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "{id}: chained_denoise_passes must contain at least one pass (omit the feature for a standard single-pass run)"
+                )));
+            }
+            // Enforce checked whole-job expanded work & retained-output limits BEFORE allocating
+            // BTreeSets or inspecting unbounded pass lists (`§6.15`, `SW-7046`).
+            self.validate_whole_job_work(id, req, &crate::WholeJobWorkLimits::v1())?;
             spec.validate_structure(id)?;
             for (index, pass) in spec.passes.iter().enumerate() {
                 if !self.supports_guidance && pass.guidance.is_some() {
@@ -1973,5 +2020,35 @@ mod chained_pass_capability_tests {
                 .validate_request("test", &req_with_pass(pass))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn sw7046_validate_request_refuses_above_cap_chained_passes_with_typed_refusal() {
+        let caps = base_caps();
+        let limits = crate::WholeJobWorkLimits::v1();
+
+        // > max_authored_passes refused with WholeJobAuthoredPassesExceeded
+        let mut req = GenerationRequest::default();
+        req.features.chained_denoise_passes = Some(ChainedDenoisePassesSpec::new(
+            (0..=limits.max_authored_passes)
+                .map(|_| ChainedDenoisePassEntry::new(2, 1.0))
+                .collect(),
+        ));
+        let err = caps.validate_request("test", &req).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobAuthoredPassesExceeded
+        );
+
+        // Huge per-pass steps refused with WholeJobExecutedStepsExceeded
+        let mut req_steps = GenerationRequest::default();
+        req_steps.features.chained_denoise_passes = Some(ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(u32::MAX, 1.0),
+        ]));
+        let err = caps.validate_request("test", &req_steps).unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobExecutedStepsExceeded
+        );
     }
 }
