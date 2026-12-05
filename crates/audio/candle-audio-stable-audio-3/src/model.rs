@@ -2147,6 +2147,14 @@ fn validate_reference_audio(model_id: &str, request: &GenerationRequest) -> gen_
             REFERENCE_STRENGTH_RANGE.0, REFERENCE_STRENGTH_RANGE.1
         )));
     }
+    if request.features.chained_denoise_passes.is_some()
+        && reference_noise_level(Some(strength)) == 0.0
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{model_id}: chained_denoise_passes does not support reference audio strength 1.0 \
+             (zero init noise / skip_model short-circuit)"
+        )));
+    }
     Ok(())
 }
 
@@ -3297,5 +3305,33 @@ mod tests {
         std::fs::write(&path, b"short").unwrap();
         let wrong_size = SnapshotFilePin { bytes: 4, ..exact };
         assert!(verify_file_pin(MODEL_ID, HUB_REPO, HUB_REVISION, &path, &wrong_size).is_err());
+    }
+
+    #[test]
+    fn chained_denoise_passes_refuses_zero_noise_reference_skip_model() {
+        let mut req = request();
+        req.conditioning.push(Conditioning::ReferenceAudio {
+            audio: AudioTrack {
+                samples: vec![0.0; 128],
+                sample_rate: SAMPLE_RATE,
+                channels: 2,
+                stems: Vec::new(),
+            },
+            strength: Some(1.0),
+        });
+        req.features.chained_denoise_passes = Some(gen_core::ChainedDenoisePassesSpec::new(vec![
+            gen_core::ChainedDenoisePassEntry::new(2, 1.0),
+            gen_core::ChainedDenoisePassEntry::new(2, 0.5),
+        ]));
+        for variant in VARIANTS {
+            let desc = descriptor_for(variant);
+            let err = validate_request(variant, &desc, &req)
+                .expect_err("strength 1.0 + chained_denoise_passes must fail closed");
+            assert!(
+                matches!(err, gen_core::Error::Unsupported(_)),
+                "{}: expected Unsupported, got {err:?}",
+                variant.model_id()
+            );
+        }
     }
 }

@@ -1078,7 +1078,7 @@ fn uses_curated_path(req: &GenerationRequest) -> bool {
         .as_deref()
         .map(|s| Solver::from_name(s).is_some() && s != SAMPLER)
         .unwrap_or(false);
-    scheduler_curated || sampler_curated
+    scheduler_curated || sampler_curated || req.features.chained_denoise_passes.is_some()
 }
 
 /// The request-level Kolors plan resolved before the residency lifecycle (sc-27336).

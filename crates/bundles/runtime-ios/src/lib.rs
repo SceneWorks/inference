@@ -1228,6 +1228,47 @@ mod tests {
         catalog
             .verify_against_export(&export, &super::export_assembly_options())
             .expect("ios catalog verifies against its own export");
+
+        #[cfg(feature = "media")]
+        {
+            use super::gen_core::{ChainedDenoisePassesFeature, FeatureInapplicabilityCode};
+            let chain_id = ChainedDenoisePassesFeature::ID;
+            let allowed_codes = [
+                FeatureInapplicabilityCode::UnsupportedModality.as_str(),
+                FeatureInapplicabilityCode::NonDiffusionRoute.as_str(),
+                FeatureInapplicabilityCode::MissingRenderPlan.as_str(),
+            ];
+            let mut eligible = 0usize;
+            let mut ineligible = 0usize;
+            for (route_id, route) in &export.routes {
+                let feat = route
+                    .features
+                    .iter()
+                    .find(|f| f.feature_id == chain_id)
+                    .unwrap_or_else(|| panic!("ios {route_id} missing {chain_id}"));
+                if feat.applicable {
+                    eligible += 1;
+                    assert!(
+                        feat.reasons.is_empty(),
+                        "ios {route_id}: {:?}",
+                        feat.reasons
+                    );
+                } else {
+                    ineligible += 1;
+                    assert!(
+                        !feat.reasons.is_empty()
+                            && feat
+                                .reasons
+                                .iter()
+                                .all(|r| allowed_codes.contains(&r.code.as_str())),
+                        "ios {route_id}: unexpected refusal reasons {:?}",
+                        feat.reasons
+                    );
+                }
+            }
+            assert_eq!(eligible, 5, "ios-media eligible route count");
+            assert_eq!(ineligible, 2, "ios-media ineligible route count");
+        }
     }
 
     /// Tiny weights-free (header-only) fixtures for every admitted facade's surface.

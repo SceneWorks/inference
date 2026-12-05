@@ -45,6 +45,11 @@ impl Generator for ZImageControlGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if req.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = self.compile_control_plan(req)? {
+                return self.generate_planned_with_execution(req, &plan, None, None, on_progress);
+            }
+        }
         candle_gen::execution::capture_with(self, req, on_progress, || {
             candle_gen::execution::policy("z_image/control_route", self.descriptor.id.into());
         })
@@ -104,6 +109,41 @@ impl Generator for ZImageControlGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
+        if request.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = self.compile_control_plan(request)? {
+                return self
+                    .generate_planned_inner(request, &plan, None, None, on_progress)?
+                    .output
+                    .ok_or_else(|| {
+                        gen_core::Error::Msg(format!(
+                            "{}: planned generator returned no output",
+                            self.descriptor.id
+                        ))
+                    });
+            }
+        }
+        self.generate_with_optional_run(request, None, on_progress)
+    }
+}
+
+impl ZImageControlGenerator {
+    fn compile_control_plan(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<gen_core::RenderPlan>> {
+        if self.base {
+            crate::compile_base_control(&self.loaded_spec, req)
+        } else {
+            crate::compile_turbo_control(&self.loaded_spec, req)
+        }
+    }
+
+    fn generate_with_optional_run(
+        &self,
+        request: &GenerationRequest,
+        run: Option<&gen_core::RenderRun<'_, '_>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
         self.validate(request)?;
         let (skeleton, cond_scale) = extract_control(request, self.descriptor.id)?;
         let default_steps = if self.base {
@@ -115,9 +155,17 @@ impl Generator for ZImageControlGenerator {
         let control_scale = cond_scale
             .or(request.control_scale)
             .unwrap_or(DEFAULT_CONTROL_SCALE);
-        let base_seed = request.seed.unwrap_or(0);
+        let base_seed = run.map_or_else(|| request.seed.unwrap_or(0), |r| r.plan().base_seed());
+        if let Some(run) = run {
+            run.begin_conditioning()?;
+            run.end_conditioning()?;
+            run.begin_rendering()?;
+        }
         let mut images = Vec::with_capacity(request.count as usize);
         for idx in 0..request.count {
+            if let Some(run) = run {
+                run.reset_image_denoise_phases();
+            }
             let control_req = ZImageControlRequest {
                 prompt: request.prompt.clone(),
                 width: request.width,
@@ -137,15 +185,19 @@ impl Generator for ZImageControlGenerator {
             };
             images.push(
                 self.model
-                    .generate(&control_req, skeleton, on_progress)
+                    .generate_with_run(&control_req, skeleton, run, on_progress)
                     .map_err(gen_core::Error::from)?,
             );
+            if let Some(run) = run {
+                run.finish_image_denoise_phases()?;
+            }
+        }
+        if let Some(run) = run {
+            run.finish_rendering();
         }
         Ok(GenerationOutput::Images(images))
     }
-}
 
-impl ZImageControlGenerator {
     fn generate_planned_inner(
         &self,
         req: &GenerationRequest,
@@ -167,7 +219,7 @@ impl ZImageControlGenerator {
                 .as_mut()
                 .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
         };
-        let _run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let effective_memory = execution
             .and_then(|exec| exec.effective_memory_for(req))
             .or(req.memory);
@@ -182,7 +234,7 @@ impl ZImageControlGenerator {
         } else {
             req
         };
-        self.generate(effective_req, on_progress)
+        self.generate_with_optional_run(effective_req, Some(&run), on_progress)
             .map(gen_core::GenerationReport::from_output)
     }
 }

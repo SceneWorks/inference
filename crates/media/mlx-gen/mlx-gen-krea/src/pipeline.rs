@@ -38,8 +38,9 @@ use mlx_gen::media::Image;
 use mlx_gen::runtime::AdapterSpec;
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{
-    resolve_flow_schedule, run_flow_sampler, CancelFlag, Error, LatentDecoder, PreviewSink,
-    Progress, Result, SamplerRun, TimestepConvention, WeightsSource,
+    resolve_flow_schedule, run_flow_sampler, run_flow_sampler_with_phase_transition_spans,
+    CancelFlag, Error, LatentDecoder, PreviewSink, Progress, Result, SamplerRun,
+    TimestepConvention, WeightsSource,
 };
 
 use std::collections::{btree_map::Entry, BTreeMap};
@@ -95,6 +96,7 @@ fn run_krea_sampler<F>(
     sigmas: &[f32],
     latents: Array,
     seed: u64,
+    phase_scope: Option<&RenderRun<'_, '_>>,
     cancel: &CancelFlag,
     preview: &KreaPreview<'_>,
     on_progress: &mut dyn FnMut(Progress),
@@ -103,6 +105,25 @@ fn run_krea_sampler<F>(
 where
     F: FnMut(&Array, f32) -> Result<Array>,
 {
+    if let Some(run) = phase_scope {
+        let spans = run.plan().denoise_spans();
+        return run_flow_sampler_with_phase_transition_spans(
+            SamplerRun {
+                sampler_name: sampler,
+                sigmas,
+                seed,
+                cancel,
+                on_progress,
+            },
+            TimestepConvention::Sigma,
+            latents,
+            &spans,
+            Some(run),
+            |x, sigma| preview.emit(sigma, x),
+            predict,
+            None,
+        );
+    }
     run_flow_sampler(
         SamplerRun {
             sampler_name: sampler,
@@ -851,6 +872,7 @@ impl KreaHeavy {
             noise,
             opts,
             opts.seed,
+            None,
             cancel,
             preview,
             on_progress,
@@ -867,6 +889,7 @@ impl KreaHeavy {
         latent: Array,
         opts: &TurboOptions,
         seed: u64,
+        phase_scope: Option<&RenderRun<'_, '_>>,
         cancel: &CancelFlag,
         preview: &PreviewSink,
         on_progress: &mut dyn FnMut(Progress),
@@ -886,6 +909,7 @@ impl KreaHeavy {
             sigmas,
             latent,
             seed,
+            phase_scope,
             cancel,
             &previews,
             on_progress,
@@ -967,6 +991,18 @@ impl KreaHeavy {
 
         let sigmas = run.plan().denoise_sigmas();
         let output_index = Cell::new(0usize);
+        if denoise && run.plan().chained_denoise_passes().is_some() {
+            return self.render_turbo_planned_chained(
+                run,
+                &prep,
+                clean.as_ref(),
+                sigmas,
+                opts,
+                decoder,
+                req,
+                on_progress,
+            );
+        }
         run.images(
             on_progress,
             |seed| {
@@ -987,6 +1023,71 @@ impl KreaHeavy {
                         initial,
                         opts,
                         seed,
+                        None,
+                        &req.cancel,
+                        &req.preview,
+                        progress,
+                    )?;
+                    run.with_active_observer(|_| {
+                        mlx_gen::exec_policy::materialize(&latent)?;
+                        Ok(())
+                    })?;
+                    denoise_exit_fault(&latent, opts)?;
+                    Ok(latent)
+                })
+            },
+            |_, latent, progress| {
+                let index = output_index.get();
+                output_index.set(index + 1);
+                mlx_gen::image_execution::with_output_index(index, || {
+                    progress(Progress::Decoding);
+                    let image = self.decode_latents_with_tiling(
+                        &latent,
+                        decoder,
+                        opts.decode_tiling(
+                            req.use_pid() || decoder.is_some_and(LatentDecoder::is_pid_override),
+                        )?
+                        .as_ref(),
+                        &req.cancel,
+                    )?;
+                    decode_exit_fault(opts)?;
+                    Ok(image)
+                })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_turbo_planned_chained(
+        &self,
+        run: &RenderRun<'_, '_>,
+        prep: &T2iPlan,
+        clean: Option<&Array>,
+        sigmas: &[f32],
+        opts: &TurboOptions,
+        decoder: Option<&dyn LatentDecoder>,
+        req: &mlx_gen::GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<Vec<Image>> {
+        let output_index = Cell::new(0usize);
+        run.images_with_denoise_phases(
+            on_progress,
+            |seed| {
+                let noise = init_noise(opts.height, opts.width, seed)?;
+                match clean {
+                    Some(clean) => add_noise_by_interpolation(clean, &noise, sigmas[0]),
+                    None => Ok(noise),
+                }
+            },
+            |seed, initial, progress| {
+                mlx_gen::image_execution::with_output_index(output_index.get(), || {
+                    let latent = self.denoise_turbo_from(
+                        prep,
+                        sigmas,
+                        initial,
+                        opts,
+                        seed,
+                        Some(run),
                         &req.cancel,
                         &req.preview,
                         progress,
@@ -1178,6 +1279,7 @@ impl KreaHeavy {
             &sigmas,
             noise,
             opts.seed,
+            None,
             cancel,
             &previews,
             on_progress,
@@ -1326,6 +1428,7 @@ impl KreaHeavy {
             x_start,
             opts,
             opts.seed,
+            None,
             cancel,
             preview,
             on_progress,
@@ -1410,6 +1513,7 @@ impl KreaHeavy {
             sigmas,
             noise,
             opts.seed,
+            None,
             cancel,
             &previews,
             on_progress,
@@ -1480,6 +1584,7 @@ impl KreaHeavy {
             sub_sigmas,
             latent,
             seed,
+            None,
             cancel,
             previews,
             on_progress,
@@ -1865,6 +1970,7 @@ impl KreaHeavy {
             sigmas,
             x_start,
             opts.seed,
+            None,
             cancel,
             &previews,
             on_progress,
@@ -2038,6 +2144,7 @@ impl KreaHeavy {
             sigmas,
             noise,
             opts.seed,
+            None,
             cancel,
             &previews,
             on_progress,
@@ -3734,6 +3841,7 @@ mod tests {
             &sigmas,
             latent,
             7,
+            None,
             &CancelFlag::new(),
             &previews,
             &mut |_| {},
@@ -3768,6 +3876,7 @@ mod tests {
             &sigmas,
             Array::zeros::<f32>(&[1, 16, 2, 2]).unwrap(),
             7,
+            None,
             &CancelFlag::new(),
             &previews,
             &mut |_| {},
@@ -3795,6 +3904,7 @@ mod tests {
             &full[..=2],
             latent,
             7,
+            None,
             &cancel,
             &previews,
             &mut |_| {},
@@ -3806,6 +3916,7 @@ mod tests {
             &full[2..],
             latent,
             7,
+            None,
             &cancel,
             &previews,
             &mut |_| {},
@@ -3847,6 +3958,7 @@ mod tests {
             &sigmas,
             init_noise(16, 16, seed).unwrap(),
             seed,
+            None,
             &CancelFlag::new(),
             &previews,
             &mut |_| {},

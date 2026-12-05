@@ -20,6 +20,9 @@ const _: fn() = || {
 
 // --- generated modules (do not edit) ---
 
+#[path = "chained_denoise_proof.rs"]
+mod chained_denoise_proof;
+
 #[path = "comfyui_real_weights.rs"]
 mod comfyui_real_weights;
 
