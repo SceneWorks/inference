@@ -1107,11 +1107,11 @@ mod tests {
 
     #[test]
     fn sw7049_candle_cpu_and_cuda_chained_denoise_cohort_qualification() {
-        use gen_core::feature::{
+        use crate::gen_core::feature::{
             ComposedPassPlan, ComposedRenderPlan, FeatureInvocation, FeatureParameters,
             FeatureRegistry,
         };
-        use gen_core::{
+        use crate::gen_core::{
             ChainedDenoiseHistoryPolicy, ChainedDenoisePassEntry, ChainedDenoisePassesFeature,
             ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode, FeatureInapplicabilityCode,
             Modality, RenderStage,
