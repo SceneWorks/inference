@@ -395,8 +395,18 @@ fn the_advertisement_is_bounded_by_the_verify_depth_and_the_trained_block() {
     assert_eq!(qwen4_mac(Format::DFlash2, R::Dense), (7, 2));
     assert_eq!(qwen4_mac(Format::DFlash2, R::Bits(4)), (7, 4));
     assert_eq!(qwen4_mac(Format::DSpine, R::Dense), (7, 7));
+    let cuda = measured(
+        12,
+        7,
+        &depths,
+        Backend::CandleCuda,
+        Family::Qwen4,
+        Format::DFlash2,
+        R::Dense,
+    );
+    assert_eq!((cuda.max_depth, cuda.recommended_depth), (7, 6));
     for (backend, family) in [
-        (Backend::CandleCuda, Family::Qwen4),
+        (Backend::CandleCpu, Family::Qwen4),
         (Backend::Mlx, Family::Qwen35),
         (Backend::CandleCuda, Family::Qwen35),
     ] {

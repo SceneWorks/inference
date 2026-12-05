@@ -1699,7 +1699,7 @@ fn auto_block_draft_decisions_record_the_qwen4_runs() {
     let measured = [
         (DecodeBackend::CandleCuda, "q4", "47462730851", true),
         (DecodeBackend::CandleCuda, "q8", "47467907196", true),
-        (DecodeBackend::CandleCuda, "bf16", "47467825592", true),
+        (DecodeBackend::CandleCuda, "bf16", "47490745908", true),
         (DecodeBackend::Mlx, "q4", "47466085731", true),
         (DecodeBackend::Mlx, "q8", "47466167747", true),
         (DecodeBackend::Mlx, "bf16", "47486103979", true),

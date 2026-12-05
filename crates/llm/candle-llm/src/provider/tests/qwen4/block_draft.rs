@@ -413,6 +413,21 @@ fn a_block_draft_runs_on_every_tier() {
     for dir in tiers {
         let mut provider = load(&dir);
         attach(&mut provider, &testdata("tiny_dflash2"));
+        // A dense tier on CUDA drafts at the depth measured fastest for Qwen4 there; on the CPU
+        // at the bf16 default, clamped to the draft's block.
+        if provider.load_record.target_quantization() == core_llm::ResidentQuantization::Dense {
+            let block = provider
+                .descriptor
+                .capabilities
+                .proposer(SpeculativeProposer::BlockDraft)
+                .unwrap();
+            let depth = if provider.model.device().is_cuda() {
+                6
+            } else {
+                7
+            };
+            assert_eq!(block.recommended_depth, depth, "{}", dir.display());
+        }
         let mut request = request(vec![Content::text("Hello there.")]);
         let expected = run(&provider, &request).1;
         request.speculative = Some(block_draft(7));

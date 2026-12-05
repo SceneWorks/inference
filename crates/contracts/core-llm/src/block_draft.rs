@@ -1370,6 +1370,11 @@ pub fn measured_block_draft_depth(
         // default (run 47469334148); MTP 54.4 / 55.5, plain 52.8 / 51.3. Depth 2 is as fast as 3 on
         // the scene and 4% faster on the portrait. Each verify row routes to 8 more of 256 experts.
         (Backend::Mlx, BlockDraftFamily::Qwen4, Format::DFlash2, R::Dense) => Some(2),
+        // Qwen4-35B-A3B bf16 on CUDA, run 47490745908, tok/s scene / portrait: depth 2 128.1 /
+        // 123.9, 3 142.2 / 129.6, 4 134.8 / 132.9, 6 135.1 / 140.5, and 120.9 / 129.5 at the bf16
+        // default (clamped to 7); MTP 83.6 / 82.8, plain 93.7 / 94.2. Depth 6 has the best mean
+        // (137.8) and the best slower case (135.1).
+        (Backend::CandleCuda, BlockDraftFamily::Qwen4, Format::DFlash2, R::Dense) => Some(6),
         _ => None,
     }
 }

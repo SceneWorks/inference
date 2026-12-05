@@ -396,7 +396,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         tier: "bf16",
         prefer: true,
         reason: "run 47467825592: DFlash2 121.0/130.6 tok/s, MTP 86.3/82.9, plain 95.3/95.4 — \
-                 against MTP 1.40/1.58 decode",
+                 against MTP 1.40/1.58 decode; run 47490745908 at depth 6: DFlash2 135.1/140.5, \
+                 MTP 83.6/82.8, plain 93.7/94.2",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
