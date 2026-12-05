@@ -2536,12 +2536,13 @@ impl LlamaProvider {
 
 impl LlamaProvider {
     /// Whether `auto` runs this provider's resident block draft ahead of MTP (SW-7200): the
-    /// decision recorded for this device's backend, the draft's format and the target's resident
-    /// tier.
+    /// decision recorded for this device's backend, the target's family and resident tier and the
+    /// draft's format.
     pub(crate) fn auto_prefers_block_draft(&self) -> bool {
         self.auto_block_draft_key()
             .is_some_and(|(backend, format, resident)| {
-                core_llm::auto_prefers_block_draft(backend, Some(format), resident)
+                let family = self.model.block_draft_family();
+                core_llm::auto_prefers_block_draft(backend, family, Some(format), resident)
             })
     }
 

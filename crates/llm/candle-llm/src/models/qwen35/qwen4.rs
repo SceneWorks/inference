@@ -18,7 +18,7 @@ use crate::primitives::nn::{sigmoid_round_once, silu_round_once};
 
 mod fixed;
 
-pub(super) use fixed::{Fixed, Size};
+pub(super) use fixed::{Fixed, Size, Visible};
 
 /// Positions a prompt is run through the decoder in at a time. The streams are `count` times as
 /// wide as the hidden state, so a long prompt run in one pass would hold them for all of it.
@@ -656,8 +656,9 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    /// Grouped-query attention of `q` `[1, H, S, D]` over the whole cache, masked to the selected
-    /// tokens. No more than [`EAGER_ATTN_QUERY_CHUNK_SIZE`] queries hold a mask or scores at once.
+    /// Grouped-query attention of `q` `[1, H, S, D]` over the selected tokens of the cache. A step
+    /// takes them out of it. Many queries would hold too many copies, so a prompt multiplies by the
+    /// whole cache and masks the rest, no more than [`EAGER_ATTN_QUERY_CHUNK_SIZE`] queries at once.
     pub(super) fn attend(
         &self,
         q: &Tensor,
@@ -667,6 +668,10 @@ impl Selection {
         ordinals: &mut Ordinals,
     ) -> Result<Tensor> {
         let s = q.dim(2)?;
+        if let Some(reads) = self.reads(ordinals)? {
+            let (k, v) = (reads.of(k)?, reads.of(v)?);
+            return reads.attend(q, &k, &v, scale);
+        }
         let mut tiles = Vec::with_capacity(s.div_ceil(EAGER_ATTN_QUERY_CHUNK_SIZE));
         for at in (0..s).step_by(EAGER_ATTN_QUERY_CHUNK_SIZE) {
             let n = EAGER_ATTN_QUERY_CHUNK_SIZE.min(s - at);
@@ -683,12 +688,62 @@ impl Selection {
         Ok(Tensor::cat(&tiles, 2)?)
     }
 
+    /// What the queries read, if they are few enough to be a step.
+    pub(super) fn reads(&self, ordinals: &mut Ordinals) -> Result<Option<Reads>> {
+        let (n, device) = (self.queries.dim(0)?, self.queries.device());
+        if n > MAX_DEVICE_STEP_TOKENS {
+            return Ok(None);
+        }
+        let _timed = part("attention group selection", device);
+        let bound = |of: &dyn Fn(usize) -> usize| {
+            let bounds = (0..n).map(|row| of(row) as f32).collect();
+            Tensor::from_vec(bounds, (n, 1), device)
+        };
+        let own = Own::new(
+            &Tensor::arange(0f32, self.group as f32, device)?,
+            &bound(&|row| self.complete(row) * self.group)?,
+            &bound(&|row| self.first + row + 1)?,
+        )?;
+        let scores = self.scores(0, n)?;
+        let order = ordinals.descending(scores.dim(1)?, device)?;
+        Reads::new(&scores, self.budget, &order, &own, self.dtype).map(Some)
+    }
+
+    /// How many groups are complete at the `row`th query.
+    fn complete(&self, row: usize) -> usize {
+        (self.first + row + 1) / self.group
+    }
+
+    /// How well queries `at..at + n` match each group that is complete at the last of them, `-1`
+    /// where it is not complete at the query itself.
+    fn scores(&self, at: usize, n: usize) -> Result<Tensor> {
+        let (shared, groups) = (self.complete(at), self.complete(at + n - 1));
+        let scores = group_scores(
+            &self.queries.narrow(0, at, n)?,
+            &self.keys.narrow(0, 0, groups)?,
+        )?;
+        let late = groups - shared;
+        if late == 0 {
+            return Ok(scores);
+        }
+        let complete = (at..at + n)
+            .flat_map(|row| (shared..groups).map(move |g| u8::from(g < self.complete(row))))
+            .collect::<Vec<_>>();
+        let tail = scores.narrow(1, shared, late)?;
+        let tail = Tensor::from_vec(complete, (n, late), scores.device())?
+            .where_cond(&tail, &tail.ones_like()?.neg()?)?;
+        Ok(match shared {
+            0 => tail,
+            _ => Tensor::cat(&[&scores.narrow(1, 0, shared)?, &tail], 1)?,
+        })
+    }
+
     /// The additive mask `[1, 1, n, tokens]` of queries `at..at + n`.
     fn mask(&self, at: usize, n: usize, ordinals: &mut Ordinals) -> Result<Tensor> {
         let device = self.queries.device();
         let _timed = part("attention group selection", device);
         let position = |row: usize| self.first + at + row;
-        let complete = |row: usize| (position(row) + 1) / self.group;
+        let complete = |row: usize| self.complete(at + row);
         let (shared, groups) = (complete(0), complete(n - 1));
         let tokens = position(n - 1) + 1;
 
@@ -698,24 +753,8 @@ impl Selection {
         let selected = if groups == 0 {
             None
         } else {
-            let mut scores = group_scores(
-                &self.queries.narrow(0, at, n)?,
-                &self.keys.narrow(0, 0, groups)?,
-            )?;
-            if late > 0 {
-                let complete = (0..n)
-                    .flat_map(|row| (shared..groups).map(move |g| u8::from(g < complete(row))))
-                    .collect::<Vec<_>>();
-                let tail = scores.narrow(1, shared, late)?;
-                let tail = Tensor::from_vec(complete, (n, late), device)?
-                    .where_cond(&tail, &tail.ones_like()?.neg()?)?;
-                scores = match shared {
-                    0 => tail,
-                    _ => Tensor::cat(&[&scores.narrow(1, 0, shared)?, &tail], 1)?,
-                };
-            }
             let order = ordinals.descending(groups, device)?;
-            Some(select_groups(&scores, self.budget, &order)?)
+            Some(select_groups(&self.scores(at, n)?, self.budget, &order)?)
         };
 
         // `1` where a query reads a token: first the tokens of the groups every query may select,
@@ -740,6 +779,115 @@ impl Selection {
             reads.push(block);
         }
         additive_mask(&Tensor::cat(&reads, 1)?, self.dtype)
+    }
+}
+
+/// The tokens after the last complete group that each query of a step reads, up to its own.
+pub(super) struct Own {
+    /// `[group]`: `0, 1, 2, …`
+    offsets: Tensor,
+    /// `[n, group]`: the tokens from the first one on, and `1` for those that are read.
+    tokens: Tensor,
+    read: Tensor,
+}
+
+impl Own {
+    /// The tokens `from..to`, both `[n, 1]`.
+    fn new(offsets: &Tensor, from: &Tensor, to: &Tensor) -> Result<Self> {
+        let tokens = from.broadcast_add(offsets)?;
+        Ok(Self {
+            offsets: offsets.clone(),
+            read: tokens.broadcast_lt(to)?.to_dtype(DType::F32)?,
+            tokens,
+        })
+    }
+}
+
+/// The tokens each query of a step reads, as many for every query wherever it is: those of `budget`
+/// groups and its own.
+pub(super) struct Reads {
+    /// `[n · tokens]`: their positions, `0` in the places a query has no token for.
+    positions: Tensor,
+    /// `[n, tokens]`: additive, against those places.
+    mask: Tensor,
+}
+
+impl Reads {
+    /// The tokens of the `budget` best of more groups by `scores` ([`select_groups`] picks the same),
+    /// and the queries' own.
+    fn new(
+        scores: &Tensor,
+        budget: usize,
+        order: &Tensor,
+        own: &Own,
+        dtype: DType,
+    ) -> Result<Self> {
+        let (n, groups) = scores.dims2()?;
+        let (group, top) = (own.offsets.dim(0)?, groups as f64);
+        let ranks = largest(&ranks(scores, budget, order)?, budget)?;
+        // A rank is `groups` less the group's number, and `groups` more above the last score
+        // selected.
+        let zero = ranks.zeros_like()?;
+        let read = ranks.gt(&zero)?.to_dtype(DType::F32)?;
+        let above = (&ranks - top)?.gt(&zero)?.to_dtype(DType::F32)?;
+        let first = ((above.affine(top, top)? - ranks)? * group as f64)?;
+        let tokens = first
+            .unsqueeze(2)?
+            .broadcast_add(&own.offsets)?
+            .reshape((n, budget * group))?;
+        let tokens = Tensor::cat(&[&tokens, &own.tokens], 1)?;
+        let read = Tensor::cat(&[&spread(&read, group)?, &own.read], 1)?;
+        Ok(Self {
+            positions: (tokens * &read)?.to_dtype(DType::U32)?.flatten_all()?,
+            mask: additive_mask(&read, dtype)?.reshape(read.dims())?,
+        })
+    }
+
+    /// The tokens' rows `[kv_heads, n · tokens, D]` of K or V `[1, kv_heads, len, D]`.
+    pub(super) fn of(&self, kv: &Tensor) -> Result<Tensor> {
+        let kv = kv.squeeze(0)?;
+        if kv.is_contiguous() {
+            return Ok(kv.index_select(&self.positions, 1)?);
+        }
+        // A static cache's view of what it holds is contiguous per head.
+        let heads = (0..kv.dim(0)?)
+            .map(|head| Ok(kv.narrow(0, head, 1)?.index_select(&self.positions, 1)?))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Tensor::cat(&heads, 0)?)
+    }
+
+    /// The same of a batch's pool, in whose `layer` the sequence's tokens are at `slots`.
+    pub(super) fn of_pool(
+        &self,
+        pool: &BlockPool,
+        layer: usize,
+        slots: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let (k, v) = pool.gather(layer, &slots.index_select(&self.positions, 0)?)?;
+        let by_head = |t: Tensor| t.transpose(0, 1)?.contiguous();
+        Ok((by_head(k)?, by_head(v)?))
+    }
+
+    /// Grouped-query attention of `q` `[1, H, n, D]` over those rows. Every query and KV head is a
+    /// batch of its own.
+    pub(super) fn attend(&self, q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Tensor> {
+        let (_, heads, n, d) = q.dims4()?;
+        let (kv_heads, tokens) = (k.dim(0)?, self.mask.dim(1)?);
+        let (batch, shared) = (kv_heads * n, heads / kv_heads);
+        let q = q
+            .reshape((kv_heads, shared, n, d))?
+            .transpose(1, 2)?
+            .reshape((batch, shared, 1, d))?;
+        let rows = |kv: &Tensor| kv.reshape((batch, 1, tokens, d));
+        let mask = self
+            .mask
+            .broadcast_as((kv_heads, n, tokens))?
+            .reshape((batch, 1, 1, tokens))?;
+        let out = sdpa_gqa(&q, &rows(k)?, &rows(v)?, scale, AttnMask::Additive(&mask))?;
+        Ok(out
+            .reshape((kv_heads, n, shared, d))?
+            .transpose(1, 2)?
+            .reshape((1, heads, n, d))?)
     }
 }
 
@@ -806,34 +954,35 @@ fn largest(values: &Tensor, k: usize) -> Result<Tensor> {
 
 /// `1` for the `k` best groups of each row of `scores` `[rows, groups]` and `0` elsewhere. A score
 /// below zero marks a group that the row may not select.
+fn select_groups(scores: &Tensor, k: usize, order: &Tensor) -> Result<Tensor> {
+    if scores.dim(1)? <= k {
+        return Ok(scores.ge(0f32)?.to_dtype(DType::F32)?);
+    }
+    let ranks = ranks(scores, k, order)?;
+    let last = largest(&ranks, k)?.narrow(1, k - 1, 1)?.maximum(1f32)?;
+    Ok(ranks.broadcast_ge(&last)?.to_dtype(DType::F32)?)
+}
+
+/// A number per group of `scores` `[rows, groups]`, whose `k` largest in a row are the row's `k` best
+/// groups, for `k < groups`. It is zero for groups below the `k`th best score and for those the row may
+/// not select, and no two others in a row are equal. `order` counts the groups down to one.
 ///
 /// Scores tie often: a group whose key matches no query head scores exactly zero. The earliest
 /// group wins a tie, which is what the reference's deterministic sort does. (Its default `topk`
-/// leaves ties to the kernel.) Device sorts are not stable, so the last tied places are given out
-/// by group number instead of by sort order, for which `order` `[groups]` counts them down.
-fn select_groups(scores: &Tensor, k: usize, order: &Tensor) -> Result<Tensor> {
-    let (_, groups) = scores.dims2()?;
-    let zero = scores.zeros_like()?;
-    let allowed = scores.ge(&zero)?.to_dtype(DType::F32)?;
-    if groups <= k {
-        return Ok(allowed);
-    }
+/// leaves ties to the kernel.) Device sorts are not stable, so groups are ranked by number, those
+/// above the `k`th best score before those that tie with it.
+fn ranks(scores: &Tensor, k: usize, order: &Tensor) -> Result<Tensor> {
+    let groups = scores.dim(1)? as f64;
+    // Below zero in a row with fewer than `k` selectable groups.
     let floor = largest(scores, k)?.narrow(1, k - 1, 1)?;
     let above = scores.broadcast_gt(&floor)?.to_dtype(DType::F32)?;
-    // At least the floor itself is not above it, so at least one place is left.
-    let place = (above.sum_keepdim(1)?.neg()? + (k - 1) as f64)?.to_dtype(DType::U32)?;
-    let order = scores
-        .broadcast_eq(&floor)?
-        .to_dtype(DType::F32)?
-        .broadcast_mul(order)?;
-    let last = largest(&order, k)?.gather(&place, 1)?;
-    let tied = order.broadcast_ge(&last)?.to_dtype(DType::F32)?;
-    // A row with fewer than `k` selectable groups has its floor at `-1`.
-    Ok(((above + tied)? * allowed)?)
+    let reached = scores.broadcast_ge(&floor)?.to_dtype(DType::F32)?;
+    let allowed = scores.ge(&scores.zeros_like()?)?.to_dtype(DType::F32)?;
+    Ok(((reached.broadcast_mul(order)? + (above * groups)?)? * allowed)?)
 }
 
-/// Group numbers counted down, so that an earlier group has a larger one. Kept between steps and
-/// rebuilt when the context outgrows them.
+/// Group numbers counted down to one, so that an earlier group has a larger one. Kept between steps
+/// and rebuilt when the context outgrows them.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Ordinals(Option<Tensor>);
 
@@ -842,21 +991,25 @@ impl Ordinals {
         self.0.as_ref().map_or(0, tensor_bytes)
     }
 
-    /// `[groups]` positive, strictly decreasing values.
+    /// `groups, …, 2, 1`.
     fn descending(&mut self, groups: usize, device: &Device) -> Result<Tensor> {
-        match &self.0 {
-            Some(t) if t.dim(0)? >= groups => Ok(t.narrow(0, 0, groups)?),
-            _ => {
-                let n = groups.next_power_of_two();
-                let t = Tensor::from_vec(
-                    (0..n).map(|g| (n - g) as f32).collect::<Vec<_>>(),
-                    n,
-                    device,
-                )?;
-                Ok(self.0.insert(t).narrow(0, 0, groups)?)
-            }
-        }
+        let t = match self.0.take() {
+            Some(t) if t.dim(0)? >= groups => t,
+            _ => countdown(groups.next_power_of_two(), device)?,
+        };
+        last(self.0.insert(t), groups)
     }
+}
+
+/// `n, …, 2, 1`.
+fn countdown(n: usize, device: &Device) -> Result<Tensor> {
+    let values = (0..n).map(|i| (n - i) as f32).collect();
+    Ok(Tensor::from_vec(values, n, device)?)
+}
+
+/// The last `n` values of a vector.
+fn last(values: &Tensor, n: usize) -> Result<Tensor> {
+    Ok(values.narrow(0, values.dim(0)? - n, n)?)
 }
 
 /// The newest rows `[1, n, width]` of a per-token tensor.
@@ -1043,6 +1196,19 @@ pub(super) fn index_bytes(
     let elements = groups * index.head_dim as u64 + recent * (index.head_dim as u64 + 2 * rotary);
     let ordinals = groups.next_power_of_two() * DType::F32.size_in_bytes() as u64;
     elements * dtype.size_in_bytes() as u64 + ordinals
+}
+
+/// What one query of a step holds of the tokens it takes out of an attention layer's cache
+/// ([`Reads`]): their K and V, and eight numbers per token they are found and masked by. `0` when a
+/// sequence of `tokens` tokens has no more groups than a query reads.
+pub(super) fn read_bytes(cfg: &Qwen35Config, qwen4: &Qwen4Moe, dtype: DType, tokens: usize) -> u64 {
+    let index = qwen4.sparse_attention;
+    let (group, budget) = (index.group_size, index.budget_groups());
+    if tokens / group <= budget {
+        return 0;
+    }
+    let kv = 2 * (cfg.num_kv_heads.max(0) * cfg.head_dim.max(0)) as usize;
+    ((budget + 1) * group * (kv * dtype.size_in_bytes() + 8 * 4)) as u64
 }
 
 /// [`State::bytes`] after `tokens` tokens at most, when a rollback may return `keep` of them.

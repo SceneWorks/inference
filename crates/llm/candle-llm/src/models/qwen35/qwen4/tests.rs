@@ -8,12 +8,15 @@ use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Prop
 use crate::decode::graph::GraphRunner;
 use crate::decode::step::{generate_step, StepTokens};
 use crate::decode::{
-    generate_speculative, CancelFlag, GenerationConfig, MtpProposer, SpeculativePrompt, StepModel,
-    StepRequest,
+    generate_speculative, CancelFlag, GenerationConfig, MtpProposer, SpeculativePrompt,
+    SpeculativeRun, StepModel, StepRequest,
 };
 use crate::models::block_draft::tests::proof_device;
 use crate::primitives::input_ids;
 use crate::primitives::sampler::{shaped_candidates, SamplingParams};
+
+#[path = "tests/dflash2.rs"]
+mod dflash2;
 
 fn fixtures() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/qwen4"))
@@ -504,6 +507,119 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
         let selected = select_groups(&scores, k, &order).unwrap();
         let selected: Vec<f32> = selected.flatten_all().unwrap().to_vec1().unwrap();
         assert!(selected == expected, "{k} of {groups} groups");
+        if groups == k {
+            continue;
+        }
+        // The same groups as a step's tokens, of which it has none of its own here.
+        let offsets = Tensor::arange(0f32, 4f32, &device).unwrap();
+        let none = Tensor::zeros((rows, 1), DType::F32, &device).unwrap();
+        let own = Own::new(&offsets, &none, &none).unwrap();
+        let reads = Reads::new(&scores, k, &order, &own, DType::F32).unwrap();
+        for (tokens, selected) in read_by(&reads).iter().zip(expected.chunks(groups)) {
+            let expected = (0..4 * groups as u32).filter(|&t| selected[t as usize / 4] == 1.0);
+            assert!(tokens.iter().copied().eq(expected), "{k} of {groups}");
+        }
+    }
+}
+
+/// The tokens each query reads, in order.
+fn read_by(reads: &Reads) -> Vec<Vec<u32>> {
+    let mask: Vec<Vec<f32>> = reads.mask.to_vec2().unwrap();
+    let positions: Vec<u32> = reads.positions.to_vec1().unwrap();
+    let rows = positions.chunks(mask[0].len()).zip(&mask);
+    rows.map(|(positions, mask)| {
+        let open = positions.iter().zip(mask).filter(|(_, &m)| m == 0.0);
+        let mut tokens: Vec<u32> = open.map(|(&p, _)| p).collect();
+        tokens.sort_unstable();
+        tokens
+    })
+    .collect()
+}
+
+/// A step's queries take the tokens they read out of the cache, the same number of them wherever the
+/// step is, and attend to them as a prompt's queries do through a mask over the whole cache. Every
+/// other token of the cache is NaN here, and one read would be in the result.
+#[test]
+fn a_step_attends_to_the_tokens_it_reads_and_to_no_others() {
+    let (_guard, device) = proof_device();
+    let (heads, kv_heads, d, group, budget) = (4, 2, 8, 4, 3);
+    let mut seed = 99u64;
+    let mut noise = |dims: &[usize]| {
+        let values: Vec<f32> = (0..dims.iter().product::<usize>())
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+            })
+            .collect();
+        Tensor::from_vec(values, dims, &device).unwrap()
+    };
+    // The first queries at every place in a group, the shortest cache that has a group too many
+    // only at its last query, and a long one.
+    for n in [1, 4, 16] {
+        for first in (group * (budget + 1) - n.min(4)..24).chain(1000..1004) {
+            let (len, groups) = (first + n, (first + n) / group);
+            let selection = Selection {
+                queries: noise(&[n, 2, d]),
+                keys: noise(&[groups, d]),
+                first,
+                group,
+                budget,
+                dtype: DType::F32,
+            };
+            let q = noise(&[1, heads, n, d]);
+            let (k, v) = (
+                noise(&[1, kv_heads, len + 8, d]),
+                noise(&[1, kv_heads, len + 8, d]),
+            );
+            let mut ordinals = Ordinals::default();
+            let mask = selection.mask(0, n, &mut ordinals).unwrap();
+            let held = |t: &Tensor| t.narrow(2, 0, len).unwrap();
+            let masked = AttnMask::Additive(&mask);
+            let expected = sdpa_gqa(&q, &held(&k), &held(&v), 0.5, masked).unwrap();
+
+            let reads = selection.reads(&mut ordinals).unwrap().unwrap();
+            assert_eq!(reads.mask.dims(), [n, (budget + 1) * group]);
+            let tokens = read_by(&reads);
+            let mask: Vec<Vec<f32>> = mask
+                .squeeze(0)
+                .unwrap()
+                .squeeze(0)
+                .unwrap()
+                .to_vec2()
+                .unwrap();
+            for (tokens, mask) in tokens.iter().zip(&mask) {
+                let expected = (0..len as u32).filter(|&t| mask[t as usize] == 0.0);
+                assert!(tokens.iter().copied().eq(expected), "{n} at {first}");
+            }
+            // Token 0 is what stands in the places without one.
+            let read = |t| t == 0 || tokens.iter().any(|tokens| tokens.contains(&t));
+            let other = (0..len as u32 + 8)
+                .map(|t| if read(t) { 0.0 } else { f32::NAN })
+                .collect::<Vec<_>>();
+            let other = Tensor::from_vec(other, (1, 1, len + 8, 1), &device).unwrap();
+            let k = k.broadcast_add(&other).unwrap();
+            let v = v.broadcast_add(&other).unwrap();
+            // A growing cache is as long as what it holds, a static one is not.
+            for copy in [false, true] {
+                let held = |t: &Tensor| match copy {
+                    true => held(t).force_contiguous().unwrap(),
+                    false => held(t),
+                };
+                let out = selection
+                    .attend(&q, &held(&k), &held(&v), 0.5, &mut ordinals)
+                    .unwrap();
+                let gap = (out - &expected)
+                    .unwrap()
+                    .abs()
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap();
+                let gap: Vec<f32> = gap.to_vec1().unwrap();
+                assert!(gap.iter().all(|&g| g < 1e-5), "{n} at {first}: {gap:?}");
+            }
+        }
     }
 }
 
@@ -1102,17 +1218,14 @@ fn a_step_works_over_its_position_and_not_over_the_capacity() {
     assert_eq!([2_062, 2_158, 37_005].map(span), [3_072, 3_072, 40_960]);
     assert_eq!(size(2_158).up_to(2_062).tokens(), 2_158);
 
-    // The tokens and groups its attention layers choose from.
+    // The groups its attention layers choose from.
     let mut model = model_of(4 * context);
     model.set_device_positions(true);
     for capacity in [2_000, 400_000] {
         let cache = model.new_static_cache(capacity, 0).unwrap();
         let fixed = cache.qwen4.as_ref().unwrap().fixed.as_ref().unwrap();
-        let [groups, tokens] = fixed.visible(4).unwrap().unwrap();
-        assert_eq!(
-            (groups.dims(), tokens.dims()),
-            (&[4, 256][..], &[4, 1024][..])
-        );
+        let groups = fixed.visible(4).unwrap().unwrap().complete;
+        assert_eq!(groups.dims(), [4, 256]);
     }
 }
 
@@ -1236,11 +1349,11 @@ fn config(max_new_tokens: usize, sampling: SamplingParams, seed: u64) -> Generat
     }
 }
 
-/// The head, whose drafts are exchanged for ones that are right for a known number of tokens: for
+/// A proposer whose drafts are exchanged for ones that are right for a known number of tokens: for
 /// none, for one, and so on in turn, and from token `right_from` of `truth` on for all of them. What
-/// the head itself proposed is kept.
-struct Corrected<'a> {
-    head: MtpProposer<'a>,
+/// it proposed itself is kept.
+struct Corrected<'a, P> {
+    proposer: P,
     /// The prompt and the reply.
     truth: &'a [i32],
     wrong: i32,
@@ -1248,24 +1361,29 @@ struct Corrected<'a> {
     proposed: Vec<(usize, Vec<i32>)>,
 }
 
-impl Proposer for Corrected<'_> {
+impl<P: Proposer> Proposer for Corrected<'_, P> {
     fn kind(&self) -> core_llm::ProposerKind {
-        self.head.kind()
+        self.proposer.kind()
     }
     fn wants_hidden(&self) -> bool {
         true
     }
     fn warm(&mut self, prompt: &[i32], hidden: Option<&Tensor>) -> Result<()> {
-        self.head.warm(prompt, hidden)
+        self.proposer.warm(prompt, hidden)
     }
     fn propose(
         &mut self,
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
-        let Some(Drafts::Device(ids)) = self.head.propose(ctx, sampler)?.drafts else {
+        let reads = crate::primitives::host_sync_count();
+        let Some(Drafts::Device(ids)) = self.proposer.propose(ctx, sampler)?.drafts else {
             panic!("greedy drafts stay on the device");
         };
+        if self.kind() == core_llm::ProposerKind::BlockDraft {
+            let reads = crate::primitives::host_sync_count() - reads;
+            assert_eq!(reads, 0, "a block draft does not wait for the device");
+        }
         let ids: Vec<u32> = ids.flatten_all()?.to_vec1()?;
         let at = ctx.history.len();
         let kept = match at {
@@ -1287,10 +1405,10 @@ impl Proposer for Corrected<'_> {
         })
     }
     fn commit(&mut self, cur: i32, accepted: &[i32], kept: Option<&Tensor>, at: i32) -> Result<()> {
-        self.head.commit(cur, accepted, kept, at)
+        self.proposer.commit(cur, accepted, kept, at)
     }
     fn catch_up(&mut self, tokens: &[i32], rows: Option<&Tensor>, at: i32) -> Result<()> {
-        self.head.catch_up(tokens, rows, at)
+        self.proposer.catch_up(tokens, rows, at)
     }
 }
 
@@ -1386,7 +1504,7 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
             assert_eq!(run.output.tokens, plain.tokens, "{budget}, {length} tokens");
             let truth = [prompt, &plain.tokens].concat();
             let mut proposer = Corrected {
-                head: MtpProposer::new(&head),
+                proposer: MtpProposer::new(&head),
                 truth: &truth,
                 wrong: end_of_text,
                 right_from: usize::MAX,
@@ -1445,7 +1563,7 @@ fn a_pause_loses_none_of_the_rows_its_head_needs() {
             generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
         let truth = [prompt, &plain.tokens].concat();
         let mut proposer = Corrected {
-            head: MtpProposer::new(&head),
+            proposer: MtpProposer::new(&head),
             truth: &truth,
             wrong: tokens[37],
             right_from: prompt.len() + 60,
@@ -1484,13 +1602,12 @@ fn a_pause_loses_none_of_the_rows_its_head_needs() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_pause_loses_none_of_the_rows_its_head_needs");
 }
 
-/// Sampled tokens follow the model's own distribution when the head drafts them: the first three
-/// tokens of many replies against the product of their probabilities.
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn sampled_mtp_drafts_keep_the_target_distribution() {
-    let (_guard, device) = proof_device();
-    let (model, head) = with_head(&device, DType::F32, 12);
+/// The first three tokens of many replies follow the product of the model's own probabilities when
+/// `speculate` drafts them for a prompt, a request and the most drafts per step.
+fn sampled_drafts_keep_the_distribution(
+    model: &Qwen35Model,
+    speculate: impl Fn(&[i32], &GenerationConfig, usize) -> Result<SpeculativeRun>,
+) {
     // Above the budget, with an end of text four tokens back.
     let prompt: Vec<i32> = ids_of(&reference(), "long")[..42]
         .iter()
@@ -1503,7 +1620,7 @@ fn sampled_mtp_drafts_keep_the_target_distribution() {
         ..SamplingParams::default()
     };
     let distribution = |history: &[i32]| {
-        let mut cache = StepModel::new_cache(&model);
+        let mut cache = StepModel::new_cache(model);
         let step = model.forward_step(&mut cache, StepRequest::last(history));
         let some = shaped_candidates(&step.unwrap().logits, history, &sampling, None).unwrap();
         let p = dense(&some, 256);
@@ -1524,17 +1641,7 @@ fn sampled_mtp_drafts_keep_the_target_distribution() {
     let mut counts = vec![0u64; p.len()];
     let (mut proposed, mut accepted) = (0, 0);
     for seed in 0..3000 {
-        let run = generate_speculative(
-            &model,
-            &mut MtpProposer::new(&head),
-            SpeculativePrompt::Tokens(&prompt),
-            &config(4, sampling, seed),
-            2,
-            &CancelFlag::new(),
-            &mut |_| {},
-            None,
-        )
-        .unwrap();
+        let run = speculate(&prompt, &config(4, sampling, seed), 2).unwrap();
         counts[cells[&run.output.tokens[..3]]] += 1;
         proposed += run.record.proposed_tokens;
         accepted += run.record.accepted_tokens;
@@ -1542,6 +1649,26 @@ fn sampled_mtp_drafts_keep_the_target_distribution() {
     let (chi2, critical) = chi_square(&counts, &p);
     println!("{accepted} of {proposed} accepted, chi-square {chi2:.1} (critical {critical:.1})");
     assert!(accepted > 0 && chi2 < critical, "{chi2:.1}");
+}
+
+/// Sampled tokens follow the model's own distribution when the head drafts them.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sampled_mtp_drafts_keep_the_target_distribution() {
+    let (_guard, device) = proof_device();
+    let (model, head) = with_head(&device, DType::F32, 12);
+    sampled_drafts_keep_the_distribution(&model, |prompt, config, depth| {
+        generate_speculative(
+            &model,
+            &mut MtpProposer::new(&head),
+            SpeculativePrompt::Tokens(prompt),
+            config,
+            depth,
+            &CancelFlag::new(),
+            &mut |_| {},
+            None,
+        )
+    });
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::sampled_mtp_drafts_keep_the_target_distribution");
@@ -1671,6 +1798,11 @@ fn a_published_request_is_priced_by_what_the_decoder_allocates() {
         qwen4::request_bytes(&cfg, qwen4, DType::BF16, shape, recurrent, head, experts).unwrap()
     };
     let price = |prompt: usize, new: usize| parts(prompt, new, false).into_iter().sum::<u64>();
+    // A step of 16 tokens, the longest, copies less out of a layer's cache than the price has for a
+    // tile of the prompt, which is never in memory at the same time.
+    let copied = 16 * qwen4::read_bytes(&cfg, qwen4, DType::BF16, 2_052);
+    assert_eq!(copied, 16 * 2_052 * (2 * 2 * 256 * 2 + 32));
+    assert!(parts(1, 2_051, false)[1] > copied);
     // K and V of the 10 attention layers: 2 heads of 256 values in bf16.
     let kv = |positions: u64| positions * 10 * 2 * 2 * 256 * 2;
 

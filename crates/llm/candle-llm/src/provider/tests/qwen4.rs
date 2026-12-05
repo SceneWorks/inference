@@ -15,6 +15,8 @@ use crate::decode::ConstraintMask;
 use core_llm_testkit::qwen4::{tensor_bytes, write_headers};
 use core_llm_testkit::qwen4::{tensor_shapes, TensorShapes};
 
+mod block_draft;
+
 fn testdata(name: &str) -> std::path::PathBuf {
     std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/qwen4")).join(name)
 }
@@ -255,21 +257,13 @@ fn the_published_config_is_claimed_and_a_changed_one_is_not() {
 #[test]
 fn what_qwen4_does_not_support_yet_is_refused_by_name() {
     let dir = snapshot();
-    let source = dir.path().display().to_string();
-    // A companion predictor and a block draft leave the model loaded without them.
+    // A companion predictor leaves the model loaded without it.
     let headless = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
     let mut provider = load(headless.path());
     provider.attach_mtp_head(Some(dir.path()));
-    provider.attach_block_draft(
-        &LoadSpec::dense(source.clone()),
-        core_llm::BlockDraftFormat::DFlash2,
-    );
     let fallbacks = provider.load_report().unwrap().fallbacks;
-    assert_eq!(fallbacks.len(), 3, "{fallbacks:?}");
-    assert!(
-        fallbacks[1..].iter().all(|why| why.contains("Qwen4")),
-        "{fallbacks:?}"
-    );
+    assert_eq!(fallbacks.len(), 2, "{fallbacks:?}");
+    assert!(fallbacks[1].contains("Qwen4"), "{fallbacks:?}");
 
     // A ModelOpt conversion would be written without the lookup table.
     let out = dir.path().join("out");
@@ -1371,6 +1365,31 @@ fn a_batch_of_one_is_priced_as_its_request() {
         // The batch counts the index by the token, so it misses its rounding.
         let difference = (batch - pool + kv).abs_diff(single);
         assert!(difference < index / 4, "{difference} of {single}, {index}");
+    }
+}
+
+/// A captured step holds the K and V its queries copy out of the cache, in every token row of every
+/// graph, where a sequence grows past what a query reads.
+#[test]
+fn the_graphs_of_a_request_are_priced_with_the_tokens_their_steps_copy() {
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    let element = model.compute_dtype().size_in_bytes() as u64;
+    let drafts = 3;
+    let geometry = provider.model.step_memory_geometry(drafts as usize);
+    // Three groups of four tokens and the query's own; 2 heads of 32 values each in K and V.
+    let row = 16 * (2 * 2 * 32 * element + 8 * 4);
+    for (positions, copied) in [(12, 0), (13, (4 + 3 + 2 + 1) * 2 * row)] {
+        let reach = positions + u64::from(drafts);
+        let others =
+            crate::decode::graph_workspace_admission_bytes(&geometry, reach, drafts + 1).unwrap();
+        let priced = engine_graph_workspace(&provider.model, drafts, positions, true, None);
+        assert_eq!(priced, Some(others + copied), "{positions}");
+        let off = engine_graph_workspace(&provider.model, drafts, positions, false, None);
+        assert_eq!(off, Some(0));
     }
 }
 

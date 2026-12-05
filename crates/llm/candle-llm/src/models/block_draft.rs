@@ -2150,8 +2150,8 @@ impl BlockDraft {
     }
 
     /// Whether a block row sees only the block rows before it: DSpine always, DFlash2 when its
-    /// checkpoint says `is_causal` (the published ones are non-causal — every row sees the whole
-    /// block, so a shorter block changes every row's output).
+    /// checkpoint says `is_causal` (the one for Qwen4 does. In those for Qwen3.8 every row sees the
+    /// whole block, so a shorter block changes every row's output).
     pub fn causal(&self) -> bool {
         !matches!(
             self.config().head,

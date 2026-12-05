@@ -78,6 +78,7 @@ fn block_drafts_are_accepted_and_refused_by_the_shared_typed_rule() {
             &core_llm::BlockDraftConfig::from_json(&wrong)
                 .unwrap()
                 .mismatches(&core_llm::BlockDraftTarget {
+                    family: core_llm::BlockDraftFamily::Qwen35,
                     hidden_size: 32,
                     num_layers: target.num_layers(),
                     vocab_size: 50,

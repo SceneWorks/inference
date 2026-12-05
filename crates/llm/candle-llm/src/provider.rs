@@ -408,7 +408,8 @@ fn tree_request_bytes(
 /// `0` when the runner is off (`cuda_graphs`). A route whose steps ask for hidden rows
 /// (`hidden_row`: the staged row's width — `hidden_size` for MTP, the tapped layers'
 /// `layers × hidden` for a block draft, SW-7197) stages that row per token, on the plain steps of a
-/// paused request too. `None` on overflow (the caller fails closed).
+/// paused request too. Each token row of a Qwen4 step also holds the K and V it copies out of the
+/// cache. `None` on overflow (the caller fails closed).
 fn engine_graph_workspace(
     model: &Decoder,
     drafts: u32,
@@ -421,12 +422,19 @@ fn engine_graph_workspace(
     }
     let geometry = model.step_memory_geometry(drafts as usize);
     let reach = positions.checked_add(u64::from(drafts))?;
-    graph_workspace_admission_bytes_with_hidden_row(
+    let graphs = graph_workspace_admission_bytes_with_hidden_row(
         &geometry,
         reach,
         drafts.checked_add(1)?,
         hidden_row.unwrap_or(geometry.hidden_size),
-    )
+    )?;
+    let copied = match model {
+        Decoder::Qwen35(m) => m.qwen4_read_bytes(usize::try_from(reach).ok()?),
+        Decoder::Causal(_) => 0,
+    };
+    // The same token rows: every length up to `drafts + 1`, in two logits scopes.
+    let rows = (u64::from(drafts) + 1).checked_mul(u64::from(drafts) + 2)?;
+    graphs.checked_add(copied.checked_mul(rows)?)
 }
 
 /// What the Gemma 4 soft-token splice re-admits once the expanded prompt (`capacity` = expanded
@@ -464,6 +472,14 @@ impl Decoder {
         match self {
             Decoder::Qwen35(m) => m.config().qwen4.as_ref(),
             Decoder::Causal(_) => None,
+        }
+    }
+
+    /// How a block draft reads this decoder.
+    fn block_draft_family(&self) -> core_llm::BlockDraftFamily {
+        match self.qwen4() {
+            Some(_) => core_llm::BlockDraftFamily::Qwen4,
+            None => core_llm::BlockDraftFamily::Qwen35,
         }
     }
 
@@ -1210,8 +1226,8 @@ pub struct LlamaProvider {
     /// [`DraftModelProposer`] with its own static cache per request.
     draft: Option<ResidentDraft>,
     /// The resident block draft for `block_draft` speculation (SW-F360, SW-7197), present iff the
-    /// load's named draft is a block draft (its `architectures`) that fits this Qwen3.5/3.8
-    /// target; `block_draft` is advertised exactly then.
+    /// load's named draft is a block draft (its `architectures`) that fits this Qwen3.5/3.8 or
+    /// Qwen4 target; `block_draft` is advertised exactly then.
     block_draft: Option<ResidentBlockDraft>,
     /// What became of the load's named draft (resident, or refused with the reason), reported in
     /// [`TextLlm::load_report`]. `None` when no draft was named.
@@ -1268,7 +1284,7 @@ struct ResidentDraft {
     context: usize,
 }
 
-/// A block draft resident beside its Qwen3.5/3.8 target (SW-F360, SW-7197).
+/// A block draft resident beside its Qwen3.5/3.8 or Qwen4 target (SW-F360, SW-7197).
 struct ResidentBlockDraft {
     model: crate::models::BlockDraft,
     /// Optional draft-only quantized shadow copy of a dense BF16 target's `lm_head` (SW-7353 AC2).
@@ -2335,16 +2351,10 @@ impl LlamaProvider {
             let refused = |e: core_llm::BlockDraftRefusal| e.to_string();
             let Decoder::Qwen35(target) = &self.model else {
                 return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) targets only".into(),
+                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) and Qwen4 targets only".into(),
                 )
                 .to_string());
             };
-            if target.config().qwen4.is_some() {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts are not supported on a Qwen4 target yet".into(),
-                )
-                .to_string());
-            }
             // The MLX rule (`is_prism`), kept so both backends accept the same drafts: DSpine's
             // refinement scores candidates against the LM head's dense rows, and MLX refuses any
             // Prism load — a Prism snapshot with a dense or tied head included.
@@ -2363,6 +2373,7 @@ impl LlamaProvider {
             .map_err(refused)?;
             let tcfg = target.config();
             let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
+                family: self.model.block_draft_family(),
                 hidden_size: tcfg.hidden_size as usize,
                 num_layers: target.num_layers(),
                 vocab_size: tcfg.vocab_size as usize,
@@ -2582,14 +2593,14 @@ impl LlamaProvider {
                 } else {
                     None
                 };
-                block_draft_request_bytes(
-                    draft,
-                    head,
-                    target.compute_dtype().size_in_bytes() as u64,
-                    prompt,
-                    max_new_tokens,
-                    drafts,
-                )
+                let act = target.compute_dtype().size_in_bytes() as u64;
+                // Qwen4 joins the rows of a long prompt's pieces, which copies them.
+                let joined = match self.model.qwen4() {
+                    Some(_) => draft.config().prompt_rows_bytes(prompt, act)?,
+                    None => 0,
+                };
+                block_draft_request_bytes(draft, head, act, prompt, max_new_tokens, drafts)?
+                    .checked_add(joined)
             }
             _ => Some(0),
         }

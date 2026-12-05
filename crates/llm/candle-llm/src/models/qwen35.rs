@@ -1659,10 +1659,13 @@ enum KvSlot<'a> {
     GrowingTree(&'a mut AttnKv, &'a Tensor),
     /// A tree verify forward on the static slot, written at its host offset.
     StaticTree(&'a mut StaticKvCache, &'a Tensor),
-    /// A capture-safe forward on the static slot under a mask, of a bucketed tree verify (`SW-F391`)
-    /// or of a Qwen4 step: writes rows at device index `start` (`[1]` `U32`) and attends across full
-    /// static buffers using the additive mask `[1, 1, P, kv_cap]`.
+    /// A capture-safe bucketed tree verify forward on the static slot (`SW-F391`): writes rows at
+    /// device index `start` (`[1]` `U32`) and attends across full static buffers using the
+    /// staged additive mask `[1, 1, P, kv_cap]`.
     IndexedTree(&'a mut StaticKvCache, &'a Tensor, &'a Tensor),
+    /// A Qwen4 step whose queries read a part of what is before them: written the same way, and
+    /// attended over copies of the tokens they read.
+    IndexedReads(&'a mut StaticKvCache, &'a Tensor, &'a qwen4::Reads),
     /// A pooled continuous-batching full-attention slot (`attn_idx` in `0..full_attention_layers`).
     Paged(&'a mut PagedKvCache, usize),
 }
@@ -1750,10 +1753,11 @@ impl Qwen35Attention {
             }
             (KvSlot::IndexedTree(fixed, start, mask), _) => {
                 let (k_all, v_all) = fixed.update_at(0, &k, &v, start)?;
-                // The mask may cover a part of the buffers that the step does not read past.
-                let span = mask.dim(3)?;
-                let (k_all, v_all) = (k_all.narrow(2, 0, span)?, v_all.narrow(2, 0, span)?);
                 sdpa_gqa(&q, &k_all, &v_all, self.scale, AttnMask::Additive(mask))?
+            }
+            (KvSlot::IndexedReads(fixed, start, reads), _) => {
+                let (k_all, v_all) = fixed.update_at(0, &k, &v, start)?;
+                reads.attend(&q, &reads.of(&k_all)?, &reads.of(&v_all)?, self.scale)?
             }
             // A short cached step of a model with device positions (sc-24441): the static
             // path's length-aware attention, over the growing concat — one arithmetic still.
@@ -1877,14 +1881,29 @@ impl Qwen35Attention {
             .borrow()
             .scatter_write(attn_idx, &gather.write_index, &k_tm, &v_tm)?;
 
-        let (k_rag, v_rag) = caches[0].pool().borrow().gather(attn_idx, &gather.index)?;
+        let pool = caches[0].pool().borrow();
+        // A sequence that reads a part of what is before it takes only that out of the pool.
+        let reads = selected
+            .iter_mut()
+            .map(|(selection, ordinals)| match selection {
+                Some(selection) => selection.reads(ordinals),
+                None => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let all = match reads.iter().any(Option::is_some) {
+            true => None,
+            false => Some(pool.gather(attn_idx, &gather.index)?),
+        };
 
         #[cfg(feature = "flash-attn")]
-        if selected.iter().all(|(selection, _)| selection.is_none()) {
+        if let (Some((k_rag, v_rag)), true) = (
+            &all,
+            selected.iter().all(|(selection, _)| selection.is_none()),
+        ) {
             if let Some(out) = crate::primitives::attention::try_flash_attn_varlen(
                 &q,
-                &k_rag,
-                &v_rag,
+                k_rag,
+                v_rag,
                 &gather.cu_k,
                 gather.max_k,
                 self.scale,
@@ -1898,15 +1917,21 @@ impl Qwen35Attention {
         for i in 0..b {
             let start = gather.cu_k[i] as usize;
             let li = gather.cu_k[i + 1] as usize - start;
-            let to_hm = |t: &Tensor| -> Result<Tensor> {
-                Ok(t.narrow(0, start, li)?
-                    .reshape((1, li, kvh, hd))?
-                    .transpose(1, 2)?
-                    .contiguous()?)
-            };
-            let k_all = to_hm(&k_rag)?;
-            let v_all = to_hm(&v_rag)?;
             let qi = q.narrow(0, i, 1)?;
+            if let Some(Some(reads)) = reads.get(i) {
+                let slots = gather.index.narrow(0, start, li)?;
+                let (k, v) = reads.of_pool(&pool, attn_idx, &slots)?;
+                outs.push(reads.attend(&qi, &k, &v, self.scale)?);
+                continue;
+            }
+            let (k_i, v_i) = match &all {
+                Some((k, v)) => (k.narrow(0, start, li)?, v.narrow(0, start, li)?),
+                None => pool.gather(attn_idx, &gather.index.narrow(0, start, li)?)?,
+            };
+            let to_hm = |t: &Tensor| -> Result<Tensor> {
+                Ok(t.reshape((1, li, kvh, hd))?.transpose(1, 2)?.contiguous()?)
+            };
+            let (k_all, v_all) = (to_hm(&k_i)?, to_hm(&v_i)?);
             outs.push(match selected.get_mut(i) {
                 Some((Some(selection), ordinals)) => {
                     selection.attend(&qi, &k_all, &v_all, self.scale, ordinals)?
@@ -2190,7 +2215,7 @@ impl DecoderLayer {
     }
 
     /// A Qwen4 layer of the step staged in `fixed` ([`qwen4::Fixed`]). `at` counts the lookup and
-    /// the attention layers passed so far.
+    /// the attention layers passed so far. `tap` gets what the layer's DeltaNet or attention reads.
     #[allow(clippy::too_many_arguments)]
     fn forward_streams_at(
         &self,
@@ -2200,8 +2225,9 @@ impl DecoderLayer {
         cache: &mut Qwen35LayerCache,
         positions: &DevicePositions,
         fixed: &qwen4::Fixed,
-        visible: Option<&[Tensor; 2]>,
+        visible: Option<&qwen4::Visible>,
         [lookups, attentions]: &mut [usize; 2],
+        tap: &mut dyn FnMut(&Tensor) -> Result<()>,
     ) -> Result<Tensor> {
         let Residual::Streams(streams) = &self.residual else {
             return Err(Self::mismatch());
@@ -2212,27 +2238,32 @@ impl DecoderLayer {
                 *lookups += 1;
                 fixed.lookup(lookup, *lookups - 1, x)
             },
-            |x| match (&self.mixer, &streams.index, cache) {
-                (Mixer::Delta(d), _, Qwen35LayerCache::Delta(c)) => {
-                    d.forward_at(x, c, Some(positions))
+            |x| {
+                tap(x)?;
+                match (&self.mixer, &streams.index, cache) {
+                    (Mixer::Delta(d), _, Qwen35LayerCache::Delta(c)) => {
+                        d.forward_at(x, c, Some(positions))
+                    }
+                    (Mixer::Attn(a), Some(index), Qwen35LayerCache::StaticAttn(c)) => {
+                        *attentions += 1;
+                        let reads = fixed.select(index, *attentions - 1, x, cos, sin, visible)?;
+                        let start = positions.start()?;
+                        let slot = match &reads {
+                            Some(reads) => KvSlot::IndexedReads(c, &start, reads),
+                            None => KvSlot::Indexed(c, positions),
+                        };
+                        a.forward(x, cos, sin, slot, AttnFormulation::Gqa)
+                    }
+                    _ => Err(Self::mismatch()),
                 }
-                (Mixer::Attn(a), Some(index), Qwen35LayerCache::StaticAttn(c)) => {
-                    *attentions += 1;
-                    let mask = fixed.select(index, *attentions - 1, x, cos, sin, visible)?;
-                    let start = positions.start()?;
-                    let slot = match &mask {
-                        Some(mask) => KvSlot::IndexedTree(c, &start, mask),
-                        None => KvSlot::Indexed(c, positions),
-                    };
-                    a.forward(x, cos, sin, slot, AttnFormulation::Gqa)
-                }
-                _ => Err(Self::mismatch()),
             },
             |x| self.ffn.forward(x),
         )
     }
 
-    /// [`forward_streams`](Self::forward_streams) of one sequence.
+    /// [`forward_streams`](Self::forward_streams) of one sequence. `tap` gets what the layer's
+    /// DeltaNet or attention reads.
+    #[allow(clippy::too_many_arguments)]
     fn forward_streams_one(
         &self,
         x: &Tensor,
@@ -2241,8 +2272,10 @@ impl DecoderLayer {
         cache: &mut Qwen35LayerCache,
         paged: Option<(&mut PagedKvCache, usize)>,
         step: &mut qwen4::Step<'_>,
+        tap: &mut dyn FnMut(&Tensor) -> Result<()>,
     ) -> Result<Tensor> {
         self.forward_streams(x, cos, sin, step, |x, selected| {
+            tap(x)?;
             let (a, slot) = match (&self.mixer, cache, paged) {
                 (Mixer::Delta(d), Qwen35LayerCache::Delta(c), _) => {
                     return d.forward_at(x, c, None)
@@ -4701,6 +4734,7 @@ impl Qwen35Mtp {
                     &mut slot,
                     None,
                     &mut state.step(),
+                    &mut |_| Ok(()),
                 )?;
                 (head.mixer.mix(&streams)?, streams)
             }
@@ -5402,6 +5436,14 @@ impl Qwen35Model {
         })
     }
 
+    /// What a token row of a Qwen4 step copies out of the KV cache of a sequence of up to `tokens`
+    /// positions ([`qwen4::read_bytes`]); `0` for the others.
+    pub(crate) fn qwen4_read_bytes(&self, tokens: usize) -> u64 {
+        self.cfg.qwen4.as_ref().map_or(0, |qwen4| {
+            qwen4::read_bytes(&self.cfg, qwen4, self.dtype, tokens)
+        })
+    }
+
     /// The size of the buffers a Qwen4 static cache for `capacity` positions steps in, when static
     /// caches stage device positions.
     fn qwen4_size(&self, capacity: usize, max_checkpoints: usize) -> Option<qwen4::Size> {
@@ -5716,7 +5758,7 @@ impl Qwen35Model {
         check(input_ids)?;
         if let Some(qwen4) = &self.qwen4 {
             return Ok(self
-                .streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, false)?
+                .streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, KeptRows::None)?
                 .0);
         }
         let h = self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?;
@@ -5758,8 +5800,7 @@ impl Qwen35Model {
     /// The decoder pass of a Qwen4 model over the tokens `ids`, whose embeddings and RoPE tables
     /// `input` makes for `(at, n)` of them. Returns the final mix `[1, S, hidden]`, which the LM
     /// head reads where the other decoders' passes return hidden states still to be normalized,
-    /// and with `want_streams` the residual streams `[1, S, count · hidden]` it was made from,
-    /// which the MTP head continues.
+    /// and the rows `kept` asks for.
     ///
     /// A long prompt runs in pieces of [`qwen4::PREFILL_CHUNK`] tokens, so the attention masks and
     /// every layer's streams are never held for all of it. Between them a canceled request stops
@@ -5771,7 +5812,7 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         check: &mut dyn FnMut(&Tensor) -> Result<()>,
         input: &dyn Fn(usize, usize) -> Result<(Tensor, Tensor, Tensor)>,
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
         cache.begin_forward(ids.len())?;
@@ -5784,8 +5825,8 @@ impl Qwen35Model {
         } = cache;
         let state = state.as_mut().ok_or_else(DecoderLayer::mismatch)?;
         state.settle()?;
-        let (mut mixed, mut streams) = (Vec::new(), Vec::new());
-        let mut at = 0;
+        let (mut mixed, mut rows) = (Vec::new(), Vec::new());
+        let (total, mut at) = (ids.len(), 0);
         for ids in ids.chunks(qwen4::PREFILL_CHUNK) {
             if at > 0 {
                 check_canceled()?;
@@ -5795,26 +5836,39 @@ impl Qwen35Model {
             drop(timed);
             let mut step = qwen4.step(vec![&mut *state], &[ids], keep, self.dtype, &self.device)?;
             let mut h = qwen4::widen(&embeds, qwen4.streams)?;
+            let mut taps = match kept {
+                KeptRows::Taps(layers, keep) => {
+                    let from = total - keep.map_or(total, |k| k.min(total));
+                    let n = (at + ids.len()).saturating_sub(from).min(ids.len());
+                    (n > 0).then(|| Taps::new(layers, Some(n)))
+                }
+                _ => None,
+            };
             let mut attn_idx = 0;
-            for (&physical, slot) in self.visits.iter().zip(layers.iter_mut()) {
+            for (i, (&physical, slot)) in self.visits.iter().zip(layers.iter_mut()).enumerate() {
                 let mut paged = None;
                 if !self.cfg.is_linear(physical) {
                     paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
                     attn_idx += 1;
                 }
+                let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
                 check(&h)?;
                 h = self.layers[physical]
-                    .forward_streams_one(&h, &cos, &sin, slot, paged, &mut step)?;
+                    .forward_streams_one(&h, &cos, &sin, slot, paged, &mut step, &mut tap)?;
                 check(&h)?;
             }
             mixed.push(qwen4.mixer.mix(&h)?);
-            if want_streams {
-                streams.push(h);
+            match (kept, taps) {
+                (KeptRows::Streams, _) => rows.push(h),
+                (_, Some(taps)) => rows.push(taps.finish(self.layers.len())?),
+                _ => {}
             }
             at += ids.len();
         }
-        let streams = want_streams.then(|| Tensor::cat(&streams, 1)).transpose()?;
-        Ok((Tensor::cat(&mixed, 1)?, streams))
+        let rows = (!rows.is_empty())
+            .then(|| Tensor::cat(&rows, 1))
+            .transpose()?;
+        Ok((Tensor::cat(&mixed, 1)?, rows))
     }
 
     /// Prepare `cache` for a step of the tokens `ids` after its own ([`qwen4::Decoder::stage`]).
@@ -5841,7 +5895,7 @@ impl Qwen35Model {
         input_ids: &Tensor,
         cache: &mut Qwen35Cache,
         check: &mut dyn FnMut(&Tensor) -> Result<()>,
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let s = input_ids.dim(1)?;
         cache.begin_forward(s)?;
@@ -5863,7 +5917,12 @@ impl Qwen35Model {
         drop(timed);
         let visible = fixed.visible(s)?;
         let mut at = [0, 0];
-        for (&physical, slot) in self.visits.iter().zip(layers.iter_mut()) {
+        let mut taps = match kept {
+            KeptRows::Taps(layers, keep) => Some(Taps::new(layers, keep)),
+            _ => None,
+        };
+        for (i, (&physical, slot)) in self.visits.iter().zip(layers.iter_mut()).enumerate() {
+            let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
             check(&h)?;
             h = self.layers[physical].forward_streams_at(
                 &h,
@@ -5874,12 +5933,17 @@ impl Qwen35Model {
                 fixed,
                 visible.as_ref(),
                 &mut at,
+                &mut tap,
             )?;
             check(&h)?;
         }
         let mixed = qwen4.mixer.mix(&h)?;
         state.advance(s)?;
-        Ok((mixed, want_streams.then_some(h)))
+        let rows = match (kept, taps) {
+            (KeptRows::Streams, _) => Some(h),
+            (_, taps) => taps.map(|t| t.finish(self.layers.len())).transpose()?,
+        };
+        Ok((mixed, rows))
     }
 
     /// The decoder pass over token ids `[1, S]`. The lookup table is read on the host: a caller that
@@ -5893,7 +5957,7 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         offset: i32,
         check: &mut dyn FnMut(&Tensor) -> Result<()>,
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let (b, s) = input_ids.dims2()?;
         if b != 1 {
@@ -5905,7 +5969,7 @@ impl Qwen35Model {
         let on_device = cache.steps_on_device(s, offset);
         let prepared = cache.qwen4.as_ref().is_some_and(|q| q.staged(s).is_some());
         if on_device && staged.is_none() && prepared {
-            return self.streams_hidden_staged(qwen4, input_ids, cache, check, want_streams);
+            return self.streams_hidden_staged(qwen4, input_ids, cache, check, kept);
         }
         let ids = match staged {
             Some(ids) => ids,
@@ -5916,7 +5980,7 @@ impl Qwen35Model {
         };
         if on_device {
             self.stage_streams(qwen4, cache, &ids)?;
-            return self.streams_hidden_staged(qwen4, input_ids, cache, check, want_streams);
+            return self.streams_hidden_staged(qwen4, input_ids, cache, check, kept);
         }
         let input = |at: usize, n: usize| {
             let (cos, sin) =
@@ -5924,7 +5988,7 @@ impl Qwen35Model {
                     .cos_sin(n as i32, offset + at as i32, self.dtype, &self.device)?;
             Ok((self.embed_host_ids(&ids[at..at + n], 1)?, cos, sin))
         };
-        self.streams_hidden(qwen4, &ids, cache, check, &input, want_streams)
+        self.streams_hidden(qwen4, &ids, cache, check, &input, kept)
     }
 
     /// [`streams_hidden`](Self::streams_hidden) over a multimodal prompt's embeddings, whose token
@@ -5935,7 +5999,7 @@ impl Qwen35Model {
         embeds: &Tensor,
         positions: [&[i32]; 3],
         cache: &mut Qwen35Cache,
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
         let n = embeds.dim(1)?;
@@ -5962,7 +6026,7 @@ impl Qwen35Model {
             )?;
             Ok((embeds.narrow(1, at, n)?, cos, sin))
         };
-        self.streams_hidden(qwen4, &ids, cache, &mut |_| Ok(()), &input, want_streams)
+        self.streams_hidden(qwen4, &ids, cache, &mut |_| Ok(()), &input, kept)
     }
 
     /// The step start a short cached step attends from with the length-aware decode attention
@@ -6153,8 +6217,8 @@ impl Qwen35Model {
         let out = match &self.qwen4 {
             Some(qwen4) => {
                 self.validate_cache(cache)?;
-                let check = &mut |_: &Tensor| Ok(());
-                self.streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, true)?
+                let (check, kept) = (&mut |_: &Tensor| Ok(()), KeptRows::Streams);
+                self.streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, kept)?
             }
             None => (
                 self.normalize(&self.hidden(input_ids, cache, offset)?)?,
@@ -6335,8 +6399,9 @@ impl Qwen35Model {
         self.project_last(&h)
     }
 
-    /// A block draft's target forward (SW-F360): the logits of `scope` and the outputs of decoder
-    /// `layers` (0-based, in that order) concatenated `[B, n, layers × hidden]`, at most the last
+    /// A block draft's target forward (SW-F360): the logits of `scope` and the rows of decoder
+    /// `layers` (0-based, in that order) that the draft reads ([`core_llm::BlockDraftFamily`]),
+    /// concatenated `[B, n, layers × hidden]`, at most the last
     /// `keep` rows of them (the draft's context window — a long prefill never holds every prompt
     /// row's taps). The cache advances exactly as [`Self::forward`]'s.
     pub fn forward_tapped(
@@ -6348,16 +6413,22 @@ impl Qwen35Model {
         keep: Option<usize>,
         scope: LogitsScope,
     ) -> Result<(Tensor, Tensor)> {
-        if self.qwen4.is_some() {
-            return Err(qwen4::unsupported(
-                "tapping layer outputs for a block draft",
-            ));
-        }
-        let mut taps = Taps::new(layers, keep);
-        let h = self.hidden_checked(input_ids, cache, offset, &mut |_| Ok(()), &mut |i, h| {
-            taps.take(i, h)
-        })?;
-        let taps = taps.finish(self.layers.len())?;
+        let check = &mut |_: &Tensor| Ok(());
+        let (h, taps) = match &self.qwen4 {
+            Some(qwen4) => {
+                self.validate_cache(cache)?;
+                let kept = KeptRows::Taps(layers, keep);
+                let (h, taps) =
+                    self.streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, kept)?;
+                (h, taps.ok_or_else(DecoderLayer::mismatch)?)
+            }
+            None => {
+                let mut taps = Taps::new(layers, keep);
+                let h = self
+                    .hidden_checked(input_ids, cache, offset, check, &mut |i, h| taps.take(i, h))?;
+                (h, taps.finish(self.layers.len())?)
+            }
+        };
         let logits = match scope {
             LogitsScope::Last => self.project_last(&h)?,
             LogitsScope::All => self.project(&h)?,
@@ -6384,6 +6455,19 @@ impl Qwen35Model {
         layers: &[usize],
         keep: Option<usize>,
     ) -> Result<(Tensor, Tensor)> {
+        if self.qwen4.is_some() {
+            let kept = KeptRows::Taps(layers, keep);
+            let (h, taps) = self.hidden_from_embeds_deepstack(
+                embeds,
+                positions,
+                cache,
+                visual_pos_mask,
+                deepstack,
+                kept,
+            )?;
+            let taps = taps.ok_or_else(DecoderLayer::mismatch)?;
+            return Ok((self.project_last(&h)?, taps));
+        }
         self.validate_cache(cache)?;
         // A prompt prefill (sc-24446): the linear layers ring only its final state.
         let _prefill = crate::primitives::prefill_scope(true);
@@ -6864,6 +6948,25 @@ impl Qwen35Model {
         Ok(self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?)
     }
 
+    /// [`embed_input_ids`](Self::embed_input_ids) of one row of ids that are known on the host and
+    /// which `on_device` gives on the device. Where the table is in system memory
+    /// ([`Qwen35Config::embedding_device`]), its rows are read by the host's, without a wait.
+    pub(crate) fn embed_known_ids(
+        &self,
+        ids: &[i32],
+        on_device: impl FnOnce() -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        if self
+            .embed_tokens
+            .device(&self.device)
+            .same_device(&self.device)
+        {
+            return self.embed_input_ids(&on_device()?);
+        }
+        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        self.embed_host_ids(&ids, 1)
+    }
+
     /// [`embed_input_ids`](Self::embed_input_ids) of `batch` equally long rows of ids that are on the
     /// host.
     fn embed_host_ids(&self, ids: &[u32], batch: usize) -> Result<Tensor> {
@@ -6999,7 +7102,8 @@ impl Qwen35Model {
         // A prompt prefill (sc-24446): the linear layers ring only its final state.
         let _prefill = crate::primitives::prefill_scope(true);
         if let Some(qwen4) = &self.qwen4 {
-            let (h, _) = self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, false)?;
+            let (h, _) =
+                self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, KeptRows::None)?;
             return self.project_last(&h);
         }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
@@ -7030,14 +7134,14 @@ impl Qwen35Model {
             cache,
             visual_pos_mask,
             deepstack,
-            false,
+            KeptRows::None,
         )?;
         self.project_last(&h)
     }
 
     /// The decoder's output over a fused multimodal prompt, before the final norm: the prefill the
-    /// `*_from_embeds_deepstack*` entry points share. With `want_streams` a Qwen4 decoder also
-    /// returns the residual streams its output was mixed from.
+    /// `*_from_embeds_deepstack*` entry points share. A Qwen4 decoder also returns the rows `kept`
+    /// asks for.
     fn hidden_from_embeds_deepstack(
         &self,
         embeds: &Tensor,
@@ -7045,7 +7149,7 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         visual_pos_mask: &[bool],
         deepstack: &[Tensor],
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
         // A prompt prefill (sc-24446): the linear layers ring only its final state.
@@ -7054,7 +7158,7 @@ impl Qwen35Model {
             if !deepstack.is_empty() {
                 return Err(qwen4::unsupported("DeepStack fusion"));
             }
-            return self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, want_streams);
+            return self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, kept);
         }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
@@ -7112,7 +7216,7 @@ impl Qwen35Model {
             cache,
             visual_pos_mask,
             deepstack,
-            true,
+            KeptRows::Streams,
         )?;
         Ok(Self::with_mtp_rows((self.normalize(&h)?, streams)))
     }
@@ -7873,6 +7977,17 @@ impl StepModel for Qwen35Model {
     }
 }
 
+/// The rows a Qwen4 forward returns for a proposer beside the ones its LM head reads.
+#[derive(Clone, Copy)]
+enum KeptRows<'a> {
+    None,
+    /// The residual streams after the last layer `[1, S, count · hidden]`, which the MTP head
+    /// continues.
+    Streams,
+    /// What a block draft reads of these layers, at most the last rows of that many ([`Taps`]).
+    Taps(&'a [usize], Option<usize>),
+}
+
 /// A block draft's target taps over one forward (SW-F360): each tapped layer's last `keep` rows
 /// copied straight into their column band of one `[B, n, layers × hidden]` buffer, so the taps are
 /// held once (as the request pricing counts them), never as per-layer copies plus their
@@ -7932,6 +8047,14 @@ impl<'a> Taps<'a> {
                 self.layers
             ))),
         }
+    }
+}
+
+/// A block draft's rows of a Qwen4 layer are what the next layer `i` reads of its streams, `x`.
+fn take_input(taps: &mut Option<Taps<'_>>, i: usize, x: &Tensor) -> Result<()> {
+    match (taps, i.checked_sub(1)) {
+        (Some(taps), Some(layer)) => taps.take(layer, x),
+        _ => Ok(()),
     }
 }
 

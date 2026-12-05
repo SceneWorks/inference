@@ -17,9 +17,9 @@ use crate::primitives::storage_address;
 /// Longest step.
 const MAX: usize = MAX_DEVICE_STEP_TOKENS;
 
-/// What the positions a step works over are rounded up to, at least. In a published model every
-/// position costs a step 0.5 us, and a CUDA graph per length of step is recorded anew each time the
-/// number changes, in about the time of ten steps.
+/// What the positions a step works over are rounded up to, at least. In a published model scoring the
+/// groups of 1,000 positions costs a step 0.03 ms, and a CUDA graph per length of step is recorded
+/// anew each time the number changes, in about the time of ten steps.
 const SPAN: usize = 1024;
 
 /// The buffers of one sequence.
@@ -43,7 +43,7 @@ pub(in super::super) struct Fixed {
     /// One per attention layer: [`IndexState::keys`], the rows after the last complete group
     /// undefined.
     keys: Vec<Tensor>,
-    /// `[tokens]`: `0, 1, 2, …`. The same numbers count groups.
+    /// `0, 1, 2, …`, as many as there are groups, or tokens in one.
     numbers: Tensor,
     /// `[Size::groups]`: see [`Ordinals`].
     descending: Tensor,
@@ -63,6 +63,13 @@ struct Held {
     recent_from: usize,
     /// The position after the last one ever written.
     written: usize,
+}
+
+/// What the queries of a step may read, for every attention layer.
+pub(in super::super) struct Visible {
+    /// `[n, groups]`: `1` for the groups that are complete at the query.
+    pub(super) complete: Tensor,
+    own: Own,
 }
 
 /// What the buffers are sized by.
@@ -189,7 +196,7 @@ impl Size {
     }
 
     fn numbers(&self) -> usize {
-        self.tokens.max(self.groups())
+        self.group.max(self.groups())
     }
 }
 
@@ -200,7 +207,6 @@ impl Fixed {
                 .map(|_| Ok(Tensor::zeros((1, rows, width), size.dtype, device)?))
                 .collect()
         };
-        let groups = size.groups();
         Ok(Self {
             index: Tensor::zeros(size.index()[5], DType::U32, device)?,
             bounds: Tensor::zeros((3, MAX), DType::F32, device)?,
@@ -210,11 +216,7 @@ impl Fixed {
             recent: rows(size.attentions, size.recent_rows(), size.recent)?,
             keys: rows(size.attentions, size.key_rows(), size.key)?,
             numbers: Tensor::arange(0f32, size.numbers() as f32, device)?,
-            descending: Tensor::from_vec(
-                (0..groups).map(|g| (groups - g) as f32).collect::<Vec<_>>(),
-                groups,
-                device,
-            )?,
+            descending: countdown(size.groups(), device)?,
             size,
             staged: None,
             fresh: false,
@@ -468,10 +470,8 @@ impl Fixed {
             .up_to(self.staged.as_ref().map_or(0, |(at, _)| *at))
     }
 
-    /// Which tokens the step's queries may read, for every attention layer: the groups that are
-    /// complete `[n, groups]` and the tokens after them up to the query's own `[n, tokens]`, each
-    /// `1` or `0`. `None` when no query can have more groups than it reads.
-    pub(in super::super) fn visible(&self, n: usize) -> Result<Option<[Tensor; 2]>> {
+    /// What the step's queries may read. `None` when no query can have more groups than it reads.
+    pub(in super::super) fn visible(&self, n: usize) -> Result<Option<Visible>> {
         let span = self.span();
         if !span.selects() {
             return Ok(None);
@@ -483,15 +483,18 @@ impl Fixed {
                 .reshape((n, 1))
         };
         let groups = self.numbers.narrow(0, 0, span.groups())?.unsqueeze(0)?;
-        let tokens = self.numbers.narrow(0, 0, span.tokens)?.unsqueeze(0)?;
-        let complete = groups.broadcast_lt(&bound(0)?)?.to_dtype(DType::F32)?;
-        let own = (tokens.broadcast_ge(&bound(1)?)?.to_dtype(DType::F32)?
-            * tokens.broadcast_lt(&bound(2)?)?.to_dtype(DType::F32)?)?;
-        Ok(Some([complete, own]))
+        Ok(Some(Visible {
+            complete: groups.broadcast_lt(&bound(0)?)?.to_dtype(DType::F32)?,
+            own: Own::new(
+                &self.numbers.narrow(0, 0, span.group)?,
+                &bound(1)?,
+                &bound(2)?,
+            )?,
+        }))
     }
 
-    /// Add the step's tokens `x` to `index`, the `layer`th of its kind, and return the additive mask
-    /// `[1, 1, n, tokens]` of its queries, made from what is [`visible`](Self::visible).
+    /// Add the step's tokens `x` to `index`, the `layer`th of its kind, and return what its queries
+    /// read of what is [`visible`](Self::visible).
     pub(in super::super) fn select(
         &self,
         index: &GroupIndex,
@@ -499,8 +502,8 @@ impl Fixed {
         x: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
-        visible: Option<&[Tensor; 2]>,
-    ) -> Result<Option<Tensor>> {
+        visible: Option<&Visible>,
+    ) -> Result<Option<Reads>> {
         let timed = part("attention group index", x.device());
         let (n, size) = (x.dim(1)?, self.span());
         let [_, _, recent, members, first, _] = size.index();
@@ -523,7 +526,7 @@ impl Fixed {
         candle_quant_kernels::write_rows_at(keys, &index.key(&rows)?.contiguous()?, &first, 1)?;
         drop(timed);
 
-        let Some([complete, own]) = visible else {
+        let Some(Visible { complete, own }) = visible else {
             return Ok(None);
         };
         let _timed = part("attention group selection", x.device());
@@ -533,14 +536,8 @@ impl Fixed {
         let scores = group_scores(&queries, &keys.to_dtype(DType::F32)?)?;
         // `-1` marks a group the query may not select.
         let scores = ((scores * complete)? + (complete - 1.0)?)?;
-        let selected = select_groups(&scores, size.budget, &self.descending.narrow(0, 0, groups)?)?;
-        let covered = size.tokens / size.group * size.group;
-        let selected = spread(&selected, size.group)?.narrow(1, 0, covered)?;
-        let selected = match size.tokens - covered {
-            0 => selected,
-            rest => selected.pad_with_zeros(1, 0, rest)?,
-        };
-        Ok(Some(additive_mask(&(selected + own)?, size.dtype)?))
+        let order = last(&self.descending, groups)?;
+        Reads::new(&scores, size.budget, &order, own, size.dtype).map(Some)
     }
 }
 

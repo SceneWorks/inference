@@ -11,6 +11,8 @@ use core_llm_testkit::qwen4::{tensor_bytes, tensor_shapes, TensorShapes};
 use serde_json::json;
 use std::collections::HashMap;
 
+pub(crate) mod block_draft;
+
 /// The tiny checkpoint laid out as the official repository is: the tokenizer in a directory of its
 /// own, no chat template.
 fn snapshot() -> tempfile::TempDir {
@@ -1134,17 +1136,6 @@ fn what_qwen4_does_not_run_is_named_and_decodes_plainly() {
         let mut req = text_request("a question of several words");
         let (_, plain) = run(&provider, &asking(&req, Speculative::Off));
 
-        let block = Speculative::proposer(SpeculativeProposer::BlockDraft, 4);
-        provider.attach_block_draft(&spec, core_llm::BlockDraftFormat::DFlash2);
-        let refusal = provider.load_report().unwrap().draft.unwrap().refusal;
-        assert!(refusal.unwrap().contains("Qwen4"));
-        let (out, ids) = run(&provider, &asking(&req, block));
-        assert_eq!(ids, plain);
-        let why = out.decode.unwrap().fallbacks;
-        assert!(
-            why.iter().any(|why| why.starts_with("speculative: ")),
-            "{why:?}"
-        );
         // Its head is a Qwen3.5 head's neither giver nor taker.
         let headless = headless();
         let mut without = load(headless.path());

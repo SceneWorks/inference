@@ -13,7 +13,7 @@ use crate::decode::engine::tests::{timed_run_as, TimedHead};
 use crate::decode::engine::tree_tests::{chi_square, dense};
 use crate::decode::engine::{
     generate_speculative, DraftSampler, Drafts, EngineOptions, Pipelining, Proposal,
-    ProposeContext, Proposer, SpeculativePrompt, SpeculativeRun,
+    ProposeContext, Proposer, SpeculativePrompt, SpeculativeRun, SpeculativeTarget,
 };
 use crate::decode::{
     generate, BatchRequest, CancelFlag, ContinuousConfig, GenerationConfig, MtpProposer,
@@ -27,6 +27,9 @@ use crate::primitives::projection::QuantSpec;
 use crate::primitives::sampler::{shaped_candidates, SamplingParams};
 use crate::provider::qwen4_tests::snapshot_with_budget;
 use core_llm::qwen4::OutputGate;
+
+#[path = "tests/dflash2.rs"]
+mod dflash2;
 
 /// Largest logit difference allowed. The reference's own logits move by up to 1.3e-4 when its
 /// embeddings change by one unit in the last place.
@@ -1170,10 +1173,10 @@ fn config(max_new_tokens: usize, sampling: SamplingParams, seed: u64) -> Generat
     }
 }
 
-fn speculate<'a>(
-    model: &'a Qwen35Model,
-    proposer: &mut dyn Proposer<Qwen35Model>,
-    prompt: &'a [i32],
+fn speculate<T: SpeculativeTarget>(
+    model: &T,
+    proposer: &mut dyn Proposer<T>,
+    prompt: &[i32],
     config: &GenerationConfig,
     drafts: usize,
 ) -> SpeculativeRun {
@@ -1190,11 +1193,11 @@ fn speculate<'a>(
     .unwrap()
 }
 
-/// The head, whose drafts are exchanged for ones that are right for a known number of tokens: for
+/// A proposer whose drafts are exchanged for ones that are right for a known number of tokens: for
 /// none, for one, and so on in turn, and from token `right_from` of `truth` on for all of them. What
-/// the head itself proposed is kept.
-struct Corrected<'a> {
-    head: MtpProposer<'a>,
+/// it proposed itself is kept.
+struct Corrected<'a, P> {
+    proposer: P,
     /// The prompt and the reply.
     truth: &'a [i32],
     wrong: i32,
@@ -1202,29 +1205,29 @@ struct Corrected<'a> {
     proposed: Vec<(usize, Vec<i32>)>,
 }
 
-impl Proposer<Qwen35Model> for Corrected<'_> {
+impl<T: SpeculativeTarget, P: Proposer<T>> Proposer<T> for Corrected<'_, P> {
     fn kind(&self) -> core_llm::ProposerKind {
-        Proposer::kind(&self.head)
+        self.proposer.kind()
     }
     fn wants_hidden(&self) -> bool {
         true
     }
-    fn warm(
-        &mut self,
-        model: &Qwen35Model,
-        prompt: &[i32],
-        hidden: Option<&Array>,
-    ) -> Result<Option<Array>> {
-        self.head.warm(model, prompt, hidden)
+    fn warm(&mut self, model: &T, prompt: &[i32], hidden: Option<&Array>) -> Result<Option<Array>> {
+        self.proposer.warm(model, prompt, hidden)
     }
     fn propose(
         &mut self,
-        model: &Qwen35Model,
+        model: &T,
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
-        let Drafts::Host(ids) = self.head.propose(model, ctx, sampler)?.drafts else {
-            panic!("the head's drafts are on the host");
+        let ids = match self.proposer.propose(model, ctx, sampler)?.drafts {
+            Drafts::Host(ids) => ids,
+            Drafts::Device(ids) => {
+                let ids = crate::primitives::nn::contiguous(&ids)?;
+                ids.eval()?;
+                ids.as_slice().to_vec()
+            }
         };
         let at = ctx.history.len();
         let kept = match at {
@@ -1247,22 +1250,16 @@ impl Proposer<Qwen35Model> for Corrected<'_> {
     }
     fn commit(
         &mut self,
-        model: &Qwen35Model,
+        model: &T,
         cur: i32,
         accepted: &[i32],
         kept: Option<&Array>,
         at: i32,
     ) -> Result<()> {
-        self.head.commit(model, cur, accepted, kept, at)
+        self.proposer.commit(model, cur, accepted, kept, at)
     }
-    fn catch_up(
-        &mut self,
-        model: &Qwen35Model,
-        tokens: &[i32],
-        rows: Option<&Array>,
-        at: i32,
-    ) -> Result<()> {
-        self.head.catch_up(model, tokens, rows, at)
+    fn catch_up(&mut self, model: &T, tokens: &[i32], rows: Option<&Array>, at: i32) -> Result<()> {
+        self.proposer.catch_up(model, tokens, rows, at)
     }
 }
 
@@ -1323,7 +1320,7 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
 
                     let truth = [prompt, &plain].concat();
                     let mut proposer = Corrected {
-                        head: MtpProposer::new(),
+                        proposer: MtpProposer::new(),
                         truth: &truth,
                         wrong: end_of_text,
                         right_from: usize::MAX,
@@ -1368,7 +1365,7 @@ fn a_pause_loses_none_of_the_rows_its_head_needs() {
                 for pipelining in [Pipelining::Auto, Pipelining::Off] {
                     let what = format!("budget {budget}, {pipelining:?}");
                     let mut proposer = TimedHead(Corrected {
-                        head: MtpProposer::new(),
+                        proposer: MtpProposer::new(),
                         truth: &truth,
                         wrong: ids[37],
                         right_from: prompt.len() + 60,
@@ -1407,8 +1404,52 @@ fn a_pause_loses_none_of_the_rows_its_head_needs() {
     });
 }
 
-/// Sampled tokens follow the model's own distribution when the head drafts them: the first three
-/// tokens of many replies against the product of their probabilities.
+/// The first three tokens of many replies follow the product of the model's own probabilities when
+/// `speculate` drafts them for a prompt, a request and the most drafts per step.
+fn sampled_drafts_keep_the_distribution(
+    model: &Qwen35Model,
+    speculate: impl Fn(&[i32], &GenerationConfig, usize) -> SpeculativeRun,
+) {
+    // Above the budget, with an end of text four tokens back.
+    let prompt = &Reference::open().ids("long.input_ids")[..42];
+    let sampling = SamplingParams {
+        temperature: 1.0,
+        top_k: 3,
+        top_p: 1.0,
+        ..SamplingParams::default()
+    };
+    let distribution = |history: &[i32]| {
+        let logits = model.decode_logits(&input_ids(history), &mut model.new_cache(), 0);
+        let some = shaped_candidates(&logits.unwrap(), history, &sampling, None).unwrap();
+        let p = dense(&some, 256);
+        p.into_iter().enumerate().filter(|&(_, p)| p > 0.0)
+    };
+    let mut cells = HashMap::new();
+    let mut p = Vec::new();
+    for (a, pa) in distribution(prompt) {
+        let one = [prompt, &[a as i32]].concat();
+        for (b, pb) in distribution(&one) {
+            let two = [&one[..], &[b as i32]].concat();
+            for (c, pc) in distribution(&two) {
+                cells.insert([a as i32, b as i32, c as i32], p.len());
+                p.push(pa * pb * pc);
+            }
+        }
+    }
+    let mut counts = vec![0u64; p.len()];
+    let (mut proposed, mut accepted) = (0, 0);
+    for seed in 0..500 {
+        let run = speculate(prompt, &config(4, sampling, seed), 2);
+        counts[cells[&run.output.tokens[..3]]] += 1;
+        proposed += run.stats.proposed;
+        accepted += run.stats.accepted;
+    }
+    let (chi2, critical) = chi_square(&counts, &p);
+    println!("{accepted} of {proposed} accepted, chi-square {chi2:.1} < {critical:.1}");
+    assert!(accepted > 0 && chi2 < critical, "{chi2:.1}");
+}
+
+/// Sampled tokens follow the model's own distribution when the head drafts them.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn sampled_mtp_drafts_keep_the_target_distribution() {
@@ -1416,51 +1457,14 @@ fn sampled_mtp_drafts_keep_the_target_distribution() {
         with_compute_dtype(Dtype::Float32, || {
             // The random head's drafts are nearly all rejected, and the other's often accepted.
             let agreeing = snapshot_with_budget(12, true);
-            // Above the budget, with an end of text four tokens back.
-            let prompt = &Reference::open().ids("long.input_ids")[..42];
-            let sampling = SamplingParams {
-                temperature: 1.0,
-                top_k: 3,
-                top_p: 1.0,
-                ..SamplingParams::default()
-            };
             for weights in [
                 tiny_weights(),
                 Weights::from_lookup_dir(agreeing.path()).unwrap(),
             ] {
                 let model = build(&weights, None);
-                let distribution = |history: &[i32]| {
-                    let logits =
-                        model.decode_logits(&input_ids(history), &mut model.new_cache(), 0);
-                    let some =
-                        shaped_candidates(&logits.unwrap(), history, &sampling, None).unwrap();
-                    let p = dense(&some, 256);
-                    p.into_iter().enumerate().filter(|&(_, p)| p > 0.0)
-                };
-                let mut cells = HashMap::new();
-                let mut p = Vec::new();
-                for (a, pa) in distribution(prompt) {
-                    let one = [prompt, &[a as i32]].concat();
-                    for (b, pb) in distribution(&one) {
-                        let two = [&one[..], &[b as i32]].concat();
-                        for (c, pc) in distribution(&two) {
-                            cells.insert([a as i32, b as i32, c as i32], p.len());
-                            p.push(pa * pb * pc);
-                        }
-                    }
-                }
-                let mut counts = vec![0u64; p.len()];
-                let (mut proposed, mut accepted) = (0, 0);
-                for seed in 0..500 {
-                    let config = config(4, sampling, seed);
-                    let run = speculate(&model, &mut MtpProposer::new(), prompt, &config, 2);
-                    counts[cells[&run.output.tokens[..3]]] += 1;
-                    proposed += run.stats.proposed;
-                    accepted += run.stats.accepted;
-                }
-                let (chi2, critical) = chi_square(&counts, &p);
-                println!("{accepted} of {proposed} accepted, chi-square {chi2:.1} < {critical:.1}");
-                assert!(accepted > 0 && chi2 < critical, "{chi2:.1}");
+                sampled_drafts_keep_the_distribution(&model, |prompt, config, drafts| {
+                    speculate(&model, &mut MtpProposer::new(), prompt, config, drafts)
+                });
             }
         });
         crate::model_inference_device::record_model_inference_device();
