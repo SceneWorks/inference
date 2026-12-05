@@ -100,6 +100,10 @@ and is not part of the plan)
                       Hugging Face cache snapshot ``snapshot`` names — every ``mtp.*`` tensor
                       dropped, ``mtp_num_hidden_layers`` 0 — kept at :func:`without_mtp_path`
                       and prepared by ``run`` when absent (both runs measure the same copy)
+  local_copy          boolean (default false): ``run`` copies the snapshot to ``--scratch`` before the
+                      row's first process and removes it after the last, so that a model which reads
+                      its files while it decodes is not measured with the network. The budget does not
+                      count the copy. A row's ``snapshot.storage`` says where its model was, copied or not
   model               the model (family) label recorded verbatim
   switches            ``{VARIABLE: value}`` for the lane's recorded runtime switches
                       (``CANDLE_LLM_CUDA_GRAPHS``, ``MLX_LLM_PIPELINING``, …); set for every
@@ -121,12 +125,14 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
 from typing import Any, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from scripts.ci import local_snapshot  # noqa: E402
 from scripts.ci.stage_pinned_hub_snapshots import resolve_hub_root  # noqa: E402
 from scripts.release import veda_cuda_guard  # noqa: E402
 
@@ -209,6 +215,7 @@ ROW_KEYS = {
     "model",
     "switches",
     "without_mtp",
+    "local_copy",
     "memory_cap_gib",
     "prompt_set",
     "constraint",
@@ -431,6 +438,8 @@ def plan_row(
         raise MatrixError(f"{tag}: snapshot must be an alias or an absolute path, got {snapshot!r}")
     if check_snapshot:
         _require_local(snapshot, tag, "snapshot")
+    if not isinstance(row.get("local_copy", False), bool):
+        raise MatrixError(f"{tag}: local_copy must be a boolean, got {row['local_copy']!r}")
     prepare = None
     without_mtp = row.get("without_mtp", False)
     if not isinstance(without_mtp, bool):
@@ -580,6 +589,8 @@ def plan_row(
         if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not 0 < cap <= 1024:
             raise MatrixError(f"{tag}: memory_cap_gib must be a positive number of GiB, got {cap!r}")
         planned["memory_cap_gib"] = cap
+    if row.get("local_copy"):
+        planned["local_copy"] = True
     if prepare:
         planned["prepare"] = prepare
     if pins:
@@ -1222,6 +1233,7 @@ def run_plan(
     sha_override: bool,
     stop_starting_after: float | None = None,
     claim_card_minutes: float | None = None,
+    scratch: Path | None = None,
     clock=None,
 ) -> int:
     """Check both checkouts, build them stamped, run every row (processes alternating between the
@@ -1234,13 +1246,18 @@ def run_plan(
 
     ``claim_card_minutes`` runs every process on one CUDA card, whichever has the room for the
     largest row once the builds are done, waiting that long for one, and holds the host-global lock
-    on it until the last process has exited."""
+    on it until the last process has exited.
+
+    ``scratch`` is the folder for the copy of a ``local_copy`` row's snapshot."""
     clock = clock or time.monotonic
     if plan.get("schema") != CAMPAIGN_SCHEMA or plan.get("document_schema") != SCHEMA:
         print(f"::error::the plan is not a {CAMPAIGN_SCHEMA} plan over {SCHEMA}", file=sys.stderr)
         return 1
     if (output / "summary.json").exists():
         print(f"::error::{output} already holds a campaign summary", file=sys.stderr)
+        return 1
+    if scratch is None and any(row.get("local_copy") for row in plan["rows"]):
+        print("::error::a row sets local_copy: pass --scratch", file=sys.stderr)
         return 1
     lane = LANES[plan["lane"]]
     expected = {"epic": epic_sha, "baseline": PRE_EPIC_SHA}
@@ -1304,7 +1321,8 @@ def run_plan(
         for environ in environs.values():
             environ["CUDA_VISIBLE_DEVICES"] = device["uuid"]
 
-    # The budget counts benchmark processes only: it starts once both builds are done.
+    # The budget counts benchmark processes only: it starts once both builds are done, and a local
+    # copy moves it on.
     started = clock()
     failed = []
     for row in plan["rows"]:
@@ -1326,68 +1344,79 @@ def run_plan(
             entry["snapshot"]["prepared_from"] = row["prepare"]["without_mtp"]
         summary["rows"].append(entry)
         write_summary(output, summary)
-        try:
-            if row.get("prepare"):
-                prepare_without_mtp(row["prepare"]["without_mtp"], snapshot)
-            identity = snapshot_identity(snapshot)["sha256"]
-        except (CampaignError, OSError) as error:
-            failed.append(f"{row['id']}: {error}")
-            print(f"::error::{row['id']}: {error}")
-            entry["complete"] = True
-            write_summary(output, summary)
-            continue
-        entry["snapshot"]["identity"] = identity
-        for index in range(1, row["process_repeats"] + 1):
-            for run in row["runs"]:
-                name = f"{run}-{index}"
-                if stop_starting_after is not None and clock() - started > stop_starting_after:
-                    reason = (
-                        f"the time budget ({stop_starting_after / 60:.0f} min) passed before "
-                        f"{row['id']} {name} started; no further process ran"
-                    )
-                    summary["stopped"] = reason
-                    write_summary(output, summary)
-                    print(f"::error::{reason}", file=sys.stderr)
-                    for line in failed:
-                        print(line, file=sys.stderr)
-                    return 1
-                print(f"::group::{row['id']} {name}")
-                try:
-                    run_process(
-                        cargo=cargo,
-                        lane=lane,
-                        run=run,
-                        name=name,
-                        knobs=row["env"],
-                        environ=environs[run],
-                        cwd=roots[run],
-                        expected_sha=expected[run],
-                        directory=directory,
-                        guard=guard,
-                        sha_override=sha_override,
-                        cap_gib=row.get("memory_cap_gib"),
-                    )
-                    if snapshot_identity(snapshot)["sha256"] != identity:
-                        raise CampaignError("the snapshot's content changed during the process")
-                    status, error = "ok", None
-                except (CampaignError, OSError, ValueError) as failure:
-                    status, error = "failed", str(failure)
-                    failed.append(f"{row['id']} {name}: {error}")
-                    print(f"::error::{row['id']} {name}: {error}")
-                print("::endgroup::")
-                entry["processes"].append(
-                    {
-                        "run": run,
-                        "process": index,
-                        "document": f"{row['id']}/{name}.json",
-                        "status": status,
-                        "error": error,
-                        "snapshot_identity": identity,
-                        "switches": row["switches"],
-                        "guard": guard_summary(directory / f"{name}.log"),
+        with ExitStack() as row_copy:
+            try:
+                if row.get("prepare"):
+                    prepare_without_mtp(row["prepare"]["without_mtp"], snapshot)
+                entry["snapshot"]["storage"] = local_snapshot.storage(Path(snapshot))
+                if row.get("local_copy"):
+                    copying = clock()
+                    # The entry keeps the hub path, which names the model and its tier.
+                    snapshot = str(row_copy.enter_context(local_snapshot.local_copy(Path(snapshot), scratch)))
+                    started += clock() - copying
+                    entry["snapshot"]["storage"] = {
+                        **local_snapshot.storage(Path(snapshot)),
+                        "copied_from": entry["snapshot"]["storage"],
                     }
-                )
+                identity = snapshot_identity(snapshot)["sha256"]
+            except (CampaignError, OSError) as error:
+                failed.append(f"{row['id']}: {error}")
+                print(f"::error::{row['id']}: {error}")
+                entry["complete"] = True
                 write_summary(output, summary)
+                continue
+            entry["snapshot"]["identity"] = identity
+            for index in range(1, row["process_repeats"] + 1):
+                for run in row["runs"]:
+                    name = f"{run}-{index}"
+                    if stop_starting_after is not None and clock() - started > stop_starting_after:
+                        reason = (
+                            f"the time budget ({stop_starting_after / 60:.0f} min) passed before "
+                            f"{row['id']} {name} started; no further process ran"
+                        )
+                        summary["stopped"] = reason
+                        write_summary(output, summary)
+                        print(f"::error::{reason}", file=sys.stderr)
+                        for line in failed:
+                            print(line, file=sys.stderr)
+                        return 1
+                    print(f"::group::{row['id']} {name}")
+                    try:
+                        run_process(
+                            cargo=cargo,
+                            lane=lane,
+                            run=run,
+                            name=name,
+                            knobs={**row["env"], "SPECULATIVE_BENCH_SNAPSHOT": snapshot},
+                            environ=environs[run],
+                            cwd=roots[run],
+                            expected_sha=expected[run],
+                            directory=directory,
+                            guard=guard,
+                            sha_override=sha_override,
+                            cap_gib=row.get("memory_cap_gib"),
+                        )
+                        if snapshot_identity(snapshot)["sha256"] != identity:
+                            raise CampaignError("the snapshot's content changed during the process")
+                        status, error = "ok", None
+                    except (CampaignError, OSError, ValueError) as failure:
+                        status, error = "failed", str(failure)
+                        failed.append(f"{row['id']} {name}: {error}")
+                        print(f"::error::{row['id']} {name}: {error}")
+                    print("::endgroup::")
+                    entry["processes"].append(
+                        {
+                            "run": run,
+                            "process": index,
+                            "document": f"{row['id']}/{name}.json",
+                            "status": status,
+                            "error": error,
+                            "snapshot_identity": identity,
+                            "switches": row["switches"],
+                            "guard": guard_summary(directory / f"{name}.log"),
+                        }
+                    )
+                    write_summary(output, summary)
         entry["complete"] = True
         write_summary(output, summary)
     summary["complete"] = True
@@ -1440,6 +1469,7 @@ def command_run(args: argparse.Namespace) -> int:
             else args.stop_starting_after_minutes * 60
         ),
         claim_card_minutes=args.claim_card_minutes,
+        scratch=None if args.scratch is None else Path(args.scratch),
     )
 
 
@@ -3324,6 +3354,7 @@ def paths_report(directories: list[Path]) -> dict[str, Any]:
                             "row": process.row,
                             "process": process.index,
                             "group": group,
+                            "storage": (process.row_entry.get("snapshot") or {}).get("storage"),
                             "context": context,
                             "draft_source": (load.get("draft") or {}).get("source"),
                             "draft_refusal": (load.get("draft") or {}).get("refusal"),
@@ -3737,6 +3768,7 @@ def main(argv: list[str] | None = None) -> int:
         help="run on one CUDA card of this Windows host, whichever has the room, held for the whole "
         "campaign; wait this long for one",
     )
+    run.add_argument("--scratch", help="folder on a local disk for the copy of a local_copy row's snapshot")
     run_options(run)
 
     local = commands.add_parser("local", help="the whole lane on this host, worktrees included")
