@@ -15,6 +15,7 @@
 //! | `system` | optional system prompt |
 //! | `thinking` | optional [`BenchThinking`] spelling (default `default`) |
 //! | `sampling` | optional [`parse_bench_sampling`](crate::parse_bench_sampling) spec (default `"greedy"`); the seed is 0 |
+//! | `speculative` | optional [`BenchOption`] its requests draft under (default: none asked for, so plain decoding) |
 //! | `tools` | optional `[{"name", "description", "parameters"}]` |
 //! | `tool_results` | tool name → the result text returned for every call to it |
 //! | `schema` | optional JSON Schema every reply is constrained to |
@@ -23,9 +24,10 @@
 //! [`MAX_TOOL_ROUNDS`] times per user turn.
 
 use crate::speculative::{bench_sample, load_report_json, observe_with, Observed};
-use crate::{parse_bench_sampling, BenchMemory, BenchThinking};
+use crate::{parse_bench_sampling, BenchMemory, BenchOption, BenchThinking};
 use core_llm::{
-    Constraint, Content, ImageRef, JsonSchema, Message, Role, TextLlm, TextLlmRequest, ToolSpec,
+    AdaptiveSpeculativeReport, Constraint, Content, ImageRef, JsonSchema, Message, Role,
+    SpeculativeProposer, TextLlm, TextLlmRequest, ToolSpec,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -34,8 +36,9 @@ use std::path::Path;
 pub const MAX_TOOL_ROUNDS: usize = 4;
 
 /// Play every conversation of the scenario file `scenario` and write the record to `output`:
-/// `header`'s keys, `load` (the load report), `memory` (the reader) and `conversations` — per
-/// conversation its `id`, `replies` and `error` (`null` when it finished). The file is rewritten
+/// `header`'s keys, `load` (the load report), `proposers` (those the loaded model can draft with),
+/// `memory` (the reader) and `conversations` — per conversation its `id`, the `speculative` it asked
+/// for, `replies` and `error` (`null` when it finished). The file is rewritten
 /// after each conversation, and one that fails does not stop the next, so a long run that dies
 /// keeps what it had.
 pub fn run_conversations(
@@ -56,6 +59,11 @@ pub fn run_conversations(
             .as_ref()
             .map_or(Value::Null, load_report_json),
     );
+    let capabilities = &provider.descriptor().capabilities;
+    let proposers = SpeculativeProposer::ALL
+        .into_iter()
+        .filter(|&p| capabilities.proposer(p).is_some());
+    header.insert("proposers".into(), json!(proposers.collect::<Vec<_>>()));
     header.insert(
         "memory".into(),
         memory.map_or(Value::Null, BenchMemory::to_json),
@@ -72,7 +80,12 @@ pub fn run_conversations(
         };
         let mut replies = Vec::new();
         let error = run_conversation(provider, conversation, memory, &mut replies).err();
-        done.push(json!({"id": conversation["id"], "replies": replies, "error": error}));
+        done.push(json!({
+            "id": conversation["id"],
+            "speculative": conversation["speculative"],
+            "replies": replies,
+            "error": error,
+        }));
     }
 }
 
@@ -171,6 +184,12 @@ fn run_conversation(
     replies: &mut Vec<Value>,
 ) -> Result<(), String> {
     let mut request = request(spec)?;
+    if let Some(option) = spec.get("speculative") {
+        let (speculative, verify) =
+            BenchOption::from_wire(option)?.request(&provider.descriptor().capabilities);
+        request.speculative = Some(speculative);
+        request.speculative_verify = verify;
+    }
     let turns = spec["turns"]
         .as_array()
         .ok_or("a conversation needs a `turns` array")?;
@@ -283,6 +302,9 @@ fn reply_json(turn: usize, round: usize, reply: &Observed) -> Value {
             "target_forwards": r.target_forwards,
             "proposed_tokens": r.proposed_tokens,
             "accepted_tokens": r.accepted_tokens,
+            "speculative_demoted_at": r.speculative_demoted_at,
+            "adaptive_speculative": r.adaptive_speculative.as_ref()
+                .map(AdaptiveSpeculativeReport::to_wire_json),
             "fallbacks": r.fallbacks,
         })),
     })
@@ -292,7 +314,8 @@ fn reply_json(turn: usize, round: usize, reply: &Observed) -> Value {
 mod tests {
     use super::*;
     use core_llm::{
-        FinishReason, StreamEvent, TextLlmDescriptor, TextLlmOutput, ThinkingMode, ToolCall, Usage,
+        DecodeReport, FinishReason, MtpCapabilities, ProposerKind, Speculative, StreamEvent,
+        TextLlmCapabilities, TextLlmDescriptor, TextLlmOutput, ThinkingMode, ToolCall, Usage,
     };
     use std::cell::RefCell;
 
@@ -340,6 +363,14 @@ mod tests {
                     generated_tokens: 1,
                 },
                 finish_reason: Some(FinishReason::Stop),
+                decode: Some(DecodeReport {
+                    proposer: ProposerKind::Mtp,
+                    proposed_tokens: 5,
+                    accepted_tokens: 4,
+                    speculative_demoted_at: Some(6),
+                    adaptive_speculative: Some(Default::default()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
         }
@@ -361,12 +392,16 @@ mod tests {
                 "thinking": "on",
                 "sampling": {"temperature": 1.0, "top_k": 20},
                 "max_new_tokens": 9,
+                "speculative": "auto",
                 "tools": [{"name": "lookup", "description": "d", "parameters": {"type": "object"}}],
                 "tool_results": {"lookup": "83.15"},
                 "turns": [{"text": "price?", "images": [picture]}, {"text": "thanks"}],
             },
             {"id": "broken", "max_new_tokens": 9, "turns": [{"text": "x", "images": ["absent.png"]}]},
             {"id": "plain", "max_new_tokens": 1, "thinking": "off", "turns": [{"text": "hi"}]},
+            {"id": "head", "max_new_tokens": 1, "speculative": {"proposer": "mtp", "depth": "recommended"},
+             "turns": [{"text": "hi"}]},
+            {"id": "typo", "max_new_tokens": 1, "speculative": "dflash", "turns": [{"text": "hi"}]},
         ]});
         std::fs::write(&scenario, spec.to_string()).unwrap();
         let provider = Scripted {
@@ -374,7 +409,13 @@ mod tests {
                 id: "scripted".into(),
                 family: "stub".into(),
                 backend: "test".into(),
-                capabilities: Default::default(),
+                capabilities: TextLlmCapabilities {
+                    mtp: Some(MtpCapabilities {
+                        max_draft_tokens: 3,
+                        recommended_draft_tokens: 2,
+                    }),
+                    ..Default::default()
+                },
             },
             seen: RefCell::new(Vec::new()),
         };
@@ -407,6 +448,18 @@ mod tests {
         let broken = record["conversations"][1]["error"].as_str().unwrap();
         assert!(broken.contains("absent.png"), "{broken}");
         assert_eq!(record["conversations"][2]["replies"][0]["text"], "hi");
+        // What was asked for, and what was used.
+        assert_eq!(record["proposers"], json!(["mtp"]));
+        assert_eq!(chat["speculative"], "auto");
+        assert_eq!(record["conversations"][2]["speculative"], Value::Null);
+        let decode = &chat["replies"][0]["decode"];
+        assert_eq!(
+            (&decode["proposer"], &decode["speculative_demoted_at"]),
+            (&json!("mtp"), &json!(6))
+        );
+        assert_eq!(decode["adaptive_speculative"]["events"], json!([]));
+        let typo = record["conversations"][4]["error"].as_str().unwrap();
+        assert!(typo.contains("unknown speculative mode `dflash`"), "{typo}");
 
         let seen = provider.seen.borrow();
         assert_eq!(seen[0].thinking, ThinkingMode::Enabled);
@@ -425,6 +478,15 @@ mod tests {
         assert_eq!(seen[2].messages[2].thinking.as_deref(), Some("hm"));
         assert_eq!(seen[2].messages[2].tool_calls.len(), 1);
         assert_eq!(seen[3].thinking, ThinkingMode::Disabled);
+        let asked: Vec<_> = seen.iter().map(|request| request.speculative).collect();
+        let (auto, head) = (
+            Speculative::Auto,
+            Speculative::proposer(SpeculativeProposer::Mtp, 2),
+        );
+        assert_eq!(
+            asked,
+            [Some(auto), Some(auto), Some(auto), None, Some(head)]
+        );
     }
 
     #[test]
