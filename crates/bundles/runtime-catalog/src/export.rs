@@ -749,6 +749,7 @@ mod tests {
         for feat in &sub.features {
             if feat.feature_id != gen_core::TrajectoryObserverFeature::ID
                 && feat.feature_id != gen_core::ChainedDenoisePassesFeature::ID
+                && feat.feature_id != gen_core::CfgZeroStarFeature::ID
             {
                 assert!(
                     !feat.reasons.iter().any(|r| r.code == "missing_render_plan"),

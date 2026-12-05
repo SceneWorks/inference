@@ -196,6 +196,7 @@ impl RouteRecord {
             supports_produced_reference_multipass,
             supports_expert_switching,
             supports_pag,
+            supports_guidance: s.sampling.supports_guidance,
             default_executed_steps,
             pixel_stride,
             token_width,

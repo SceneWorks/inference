@@ -448,7 +448,8 @@ pub const fn guidance_operator_eval_multiplier(op: GuidanceOperator) -> u64 {
         | GuidanceOperator::QwenChannelL2NormRescale
         | GuidanceOperator::BooguResidualCfgNegated
         | GuidanceOperator::Apg
-        | GuidanceOperator::CfgPp => 2,
+        | GuidanceOperator::CfgPp
+        | GuidanceOperator::CfgZeroStar => 2,
     }
 }
 
@@ -503,6 +504,7 @@ pub fn guidance_method_eval_multiplier(
         "apg" => Some(GuidanceOperator::Apg),
         "cfg_pp" => Some(GuidanceOperator::CfgPp),
         "pag" => Some(GuidanceOperator::Pag),
+        "cfg_zero_star" => Some(GuidanceOperator::CfgZeroStar),
         _ => None,
     });
     let base = guidance_eval_multiplier(supports_guidance, guidance_scale, op, pag_active);

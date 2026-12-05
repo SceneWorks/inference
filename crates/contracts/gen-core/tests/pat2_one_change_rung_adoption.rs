@@ -56,6 +56,7 @@ fn attention_backed_route(route_id: &str, modality: Modality) -> FeatureRouteStr
         supports_produced_reference_multipass: false,
         supports_expert_switching: false,
         supports_pag: true,
+        supports_guidance: true,
         default_executed_steps: Some(20),
         pixel_stride: Some(16),
         token_width: Some(64),
@@ -144,8 +145,8 @@ fn head_chunked_attention_registers_as_equivalent_and_flips_structurally_hook4()
     let registry = FeatureRegistry::standard();
     assert_eq!(
         registry.specs().len(),
-        12,
-        "standard FeatureRegistry must contain 12 specs after HeadChunkedAttentionFeature and ChainedDenoisePassesFeature adoption"
+        13,
+        "standard FeatureRegistry must contain 13 specs after HeadChunkedAttentionFeature, ChainedDenoisePassesFeature, and CfgZeroStarFeature adoption"
     );
 
     let spec = registry

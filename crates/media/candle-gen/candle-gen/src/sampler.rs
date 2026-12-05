@@ -3870,6 +3870,7 @@ mod guidance_ops_tests {
             supports_produced_reference_multipass: true,
             supports_expert_switching: false,
             supports_pag: true,
+            supports_guidance: true,
             default_executed_steps: Some(4),
             pixel_stride: Some(16),
             token_width: Some(64),

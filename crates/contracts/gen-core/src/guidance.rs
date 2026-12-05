@@ -30,6 +30,8 @@ const NORMALIZE_EPS: f32 = 1e-12;
 const APG_DELTA_EPS: f32 = 1e-8;
 /// `cfg_rescale` denominator floor (Lin et al. / Lens `max(‖comb‖, 1e-12)`).
 const RESCALE_EPS: f32 = 1e-12;
+/// `cfg_zero_star` denominator floor for `‖uncond‖₂²` (Fan et al., 2025; `PAT-1`).
+pub const CFG_ZERO_STAR_EPS: f32 = 1e-8;
 
 // =================================================================================================
 // GuidanceMethod — the curated policy vocabulary (sc-7436).
@@ -100,6 +102,10 @@ pub enum GuidanceOperator {
     CfgPp,
     /// Perturbed-Attention Guidance (`pag_apply`).
     Pag,
+    /// CFG-Zero* optimal-projection classifier-free guidance (`cfg_zero_star`, Fan et al. 2025):
+    /// scales `uncond` by `s* = <cond, uncond> / max(‖uncond‖₂², 1e-8)` before combining
+    /// `s*·uncond + scale · (cond − s*·uncond)`.
+    CfgZeroStar,
 }
 
 impl GuidanceOperator {
@@ -113,6 +119,7 @@ impl GuidanceOperator {
             Self::Apg => "apg",
             Self::CfgPp => "cfg_pp",
             Self::Pag => "pag",
+            Self::CfgZeroStar => "cfg_zero_star",
         }
     }
 
@@ -139,6 +146,8 @@ pub enum CombineVariant {
     TrueCfgL2NormRescale,
     /// Boogu residual CFG combine (`cond + (scale − 1) · (cond − uncond)`) with negated velocity (`-pred`).
     BooguResidualCfgNegated,
+    /// CFG-Zero* optimal-projection classifier-free guidance (`cfg_zero_star`).
+    CfgZeroStar,
 }
 
 impl CombineVariant {
@@ -149,6 +158,7 @@ impl CombineVariant {
             Self::CfgRescale => "cfg_rescale",
             Self::TrueCfgL2NormRescale => "true_cfg_l2_norm_rescale",
             Self::BooguResidualCfgNegated => "boogu_residual_cfg_negated",
+            Self::CfgZeroStar => "cfg_zero_star",
         }
     }
 
@@ -159,6 +169,7 @@ impl CombineVariant {
             Self::CfgRescale => GuidanceOperator::CfgRescale,
             Self::TrueCfgL2NormRescale => GuidanceOperator::QwenChannelL2NormRescale,
             Self::BooguResidualCfgNegated => GuidanceOperator::BooguResidualCfgNegated,
+            Self::CfgZeroStar => GuidanceOperator::CfgZeroStar,
         }
     }
 }
@@ -336,6 +347,43 @@ pub fn cfg_rescale<G: GuidanceOps>(
     // scale = where(‖comb‖ > 0, ‖cond‖/max(‖comb‖, eps), 1).
     let rescale = g.select_positive(&comb_norm, &ratio, &ones)?;
     g.mul(&comb, &rescale)
+}
+
+// =================================================================================================
+// cfg_zero_star — Fan et al. (2025) optimal-projection CFG-Zero* (`PIPE-8`, `PAT-1`).
+// =================================================================================================
+
+/// CFG-Zero* optimal-projection classifier-free guidance (Fan et al., 2025; `PIPE-8`, `PAT-1`):
+///
+/// Computes the optimal projection scalar
+/// `s* = <cond, uncond> / max(‖uncond‖₂², 1e-8)` over `axes` (guarded to `0` where
+/// `‖uncond‖₂² == 0`), scales `u_opt = s* · uncond`, and combines
+/// `u_opt + scale · (cond − u_opt)`.
+///
+/// Built purely over existing [`GuidanceOps`] primitives (`dot_over`, `clamp_min`, `div`,
+/// `select_positive`, `mul`, `sub`, `axpy`) so every backend adopts it with zero backend or
+/// family-crate edits.
+pub fn cfg_zero_star<G: GuidanceOps>(
+    g: &G,
+    cond: &G::Latent,
+    uncond: &G::Latent,
+    scale: f32,
+    shape: &[usize],
+    axes: &[i32],
+) -> Result<G::Latent> {
+    if !scale.is_finite() {
+        return Err(crate::Error::Unsupported(format!(
+            "cfg_zero_star: guidance scale must be finite, got {scale}"
+        )));
+    }
+    let dot_cu = g.dot_over(cond, uncond, shape, axes)?;
+    let uncond_norm_sq = g.dot_over(uncond, uncond, shape, axes)?;
+    let denom = g.clamp_min(&uncond_norm_sq, CFG_ZERO_STAR_EPS)?;
+    let raw_alpha = g.div(&dot_cu, &denom)?;
+    let zeros = const_like(g, &uncond_norm_sq, 0.0)?;
+    let alpha = g.select_positive(&uncond_norm_sq, &raw_alpha, &zeros)?;
+    let scaled_uncond = g.mul(uncond, &alpha)?;
+    cfg(g, cond, &scaled_uncond, scale)
 }
 
 // =================================================================================================
@@ -792,6 +840,10 @@ pub fn apply_guidance_operator<G: GuidanceOps>(
             let pag_scale = params.pag_scale.unwrap_or(params.scale);
             pag_apply(g, &base, cond, perturbed, pag_scale)
         }
+        GuidanceOperator::CfgZeroStar => match uncond {
+            Some(u) => cfg_zero_star(g, cond, u, params.scale, params.shape, params.axes),
+            None => Ok(cond.clone()),
+        },
     }
 }
 

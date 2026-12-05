@@ -1845,6 +1845,11 @@ impl Capabilities {
                                 )));
                             }
                         }
+                        crate::guidance::GuidanceOperator::CfgZeroStar => {
+                            // Shared per-step CFG-Zero* guidance operator (`PAT-1`): applies
+                            // automatically on every route exposing a guidance axis
+                            // (`self.supports_guidance`, checked above).
+                        }
                     }
                 }
             }
