@@ -4071,14 +4071,18 @@ impl Qwen35Model {
                 let refs: Vec<&Array> = taps.iter().collect();
                 tapped.push(concatenate_axis(&refs, 2)?);
             }
+            drop(taps);
             if piece.end < s {
                 cache.materialize(tapped.last().into_iter().chain(all.then_some(&h)))?;
-                crate::decode::cancel::check_prefill()?;
             }
-            if !all {
-                out.clear();
+            if all || piece.end == s {
+                out.push(h);
+            } else {
+                drop(h);
             }
-            out.push(h);
+            if piece.end < s {
+                qwen4::between_pieces()?;
+            }
         }
         Ok((qwen4::join(tapped, 1)?, qwen4::join(out, 1)?))
     }

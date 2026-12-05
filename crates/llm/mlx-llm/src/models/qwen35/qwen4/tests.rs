@@ -1528,8 +1528,8 @@ fn requests_join_and_leave_a_batch_unchanged() {
     });
 }
 
-/// What a piece of a prompt freed is back with the system before the next one runs, in the decoder
-/// and in the head.
+/// What a piece of a prompt freed is back with the system before the next one runs, in the decoder,
+/// in the decoder whose rows a block draft reads, and in the head.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_piece_of_a_prompt_leaves_no_freed_buffers() {
@@ -1558,14 +1558,21 @@ fn a_piece_of_a_prompt_leaves_no_freed_buffers() {
             };
             let mut cache = model.new_cache();
             let decoder = freed(&mut || model.decode_logits(&ids, &mut cache, 0));
+            let mut cache = model.new_cache();
+            let tapped = freed(&mut || {
+                let (rows, _) =
+                    model.forward_tapped(&ids, &mut cache, 0, &[0, 1], Some(64), false)?;
+                Ok(rows)
+            });
             let mut head = model.new_mtp_cache().unwrap();
             let warmed = freed(&mut || {
                 model.mtp_warm_from_embeds(&embeds, &rows, &mut head, [positions.as_slice(); 3])
             });
             // The whole prompt's own embeddings and rotary tables, which the call drops.
             let inputs = embeds.nbytes() + 2 * length as usize * 8 * 4;
-            println!("decoder {decoder}, head {warmed}, inputs {inputs}");
+            println!("decoder {decoder}, tapped {tapped}, head {warmed}, inputs {inputs}");
             assert!(decoder <= 2 * inputs, "{decoder} bytes held");
+            assert!(tapped <= 2 * inputs, "{tapped} bytes held");
             assert!(warmed <= 2 * inputs, "{warmed} bytes held");
         });
         crate::model_inference_device::record_model_inference_device();
