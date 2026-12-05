@@ -572,7 +572,7 @@ pub enum AdaptiveEventKind {
     TreeDecreased,
     /// Tree verification disabled mid-request back to linear verification (SW-7354).
     TreeDisabled,
-    /// The proposer lost to plain decoding: drafting is paused, until a
+    /// The proposer lost to plain decoding, or the request starts plain: drafting is paused, until a
     /// [`ProposerSwitched`](Self::ProposerSwitched) from `none` if one follows.
     FallbackToPlain,
 }
@@ -625,7 +625,8 @@ pub struct AdaptiveSpeculativeReport {
     pub adaptive: bool,
     /// Eligible candidate proposers considered for this request (in preference order).
     pub candidates: Vec<ProposerKind>,
-    /// Effective proposer at decode start.
+    /// Effective proposer at decode start. One that
+    /// [starts plain](AdaptiveSpeculativeController::starting_plain) has not run yet.
     pub initial_proposer: ProposerKind,
     /// Effective depth at decode start (`0` for plain).
     pub initial_depth: u32,
@@ -858,7 +859,8 @@ struct DepthTrial {
 /// proposed is compared with the tokens that arrive. A proposer that runs a model has to try.
 #[derive(Clone, Debug)]
 struct Pause {
-    /// Generated tokens when it began.
+    /// Generated tokens when it began: `0` where the request starts with one
+    /// ([`starting_plain`](AdaptiveSpeculativeController::starting_plain)).
     at: u64,
     /// The model's proposer to try again, where the request has one.
     retry: Option<ProposerKind>,
@@ -1329,6 +1331,18 @@ impl AdaptiveSpeculativeController {
         self
     }
 
+    /// Start as in a pause: the request decodes plain, and drafts once `tokens` tokens have passed
+    /// where a short try of its proposer gains, or before where prompt lookup would have gained. This
+    /// is for a backend whose first steps of each width cost many plain ones, which a short reply
+    /// does not win back. `0` changes nothing. A tree budget is set before this.
+    pub fn starting_plain(mut self, tokens: u32) -> Self {
+        if tokens > 0 && self.adaptive && !self.is_plain() {
+            let reason = format!("decoding the first {tokens} tokens plain");
+            self.begin_pause(0, tokens, reason);
+        }
+        self
+    }
+
     /// Notify the controller how many physical tree rows (`1 + candidates`, or `0` for linear) the
     /// upcoming [`observe_step`](Self::observe_step) verified.
     pub fn note_step_tree_rows(&mut self, verified_rows: usize) {
@@ -1437,10 +1451,13 @@ impl AdaptiveSpeculativeController {
         self.demoted || self.pause.is_some()
     }
 
-    /// The generated tokens at which drafting was paused, where it did not resume since
+    /// The generated tokens at which a losing proposer was paused, where it did not resume since
     /// ([`DecodeReport::speculative_demoted_at`](crate::DecodeReport::speculative_demoted_at)).
     pub fn paused_at(&self) -> Option<u64> {
-        self.pause.as_ref().map(|pause| pause.at)
+        self.pause
+            .as_ref()
+            .map(|pause| pause.at)
+            .filter(|&at| at > 0)
     }
 
     /// Build the final [`AdaptiveSpeculativeReport`] for [`DecodeReport`](crate::DecodeReport).
@@ -2672,7 +2689,6 @@ impl AdaptiveSpeculativeController {
         reason: String,
         generated_tokens: u64,
     ) -> AdaptiveAction {
-        let (from_proposer, from_depth) = (self.active_proposer, self.active_depth);
         // Lookup was right too rarely to have been worth resuming: ask for more of it next time.
         if let Some((tokens, cost)) = self.resumed_lookup.take() {
             self.lookup_watch = if (tokens as f64) < cost {
@@ -2682,6 +2698,16 @@ impl AdaptiveSpeculativeController {
             };
         }
         self.last_monitor = Some(decision);
+        self.ruled_out.clear();
+        self.reduced_from = None;
+        self.proposer_switches += 1;
+        self.begin_pause(generated_tokens, FIRST_ATTEMPT_WAIT_TOKENS, reason);
+        AdaptiveAction::DemoteToPlain
+    }
+
+    /// Decode plain from here on, and try the model's proposer after `wait` tokens.
+    fn begin_pause(&mut self, generated_tokens: u64, wait: u32, reason: String) {
+        let (from_proposer, from_depth) = (self.active_proposer, self.active_depth);
         self.pause = Some(Pause {
             at: generated_tokens,
             retry: self
@@ -2689,16 +2715,13 @@ impl AdaptiveSpeculativeController {
                 .iter()
                 .copied()
                 .find(|&k| is_gpu_proposer(k)),
-            wait: FIRST_ATTEMPT_WAIT_TOKENS,
+            wait,
             attempt: None,
             failed: 0,
             guess: None,
             guessed: Vec::new(),
         });
-        self.ruled_out.clear();
-        self.reduced_from = None;
         self.become_active(ProposerKind::None, 0);
-        self.proposer_switches += 1;
         self.plain_reason = Some(reason.clone());
         self.events.push(AdaptiveSpeculativeEvent {
             token_offset: generated_tokens,
@@ -2710,7 +2733,6 @@ impl AdaptiveSpeculativeController {
             to_depth: 0,
             reason,
         });
-        AdaptiveAction::DemoteToPlain
     }
 
     fn become_active(&mut self, proposer: ProposerKind, depth: u32) {
@@ -2819,7 +2841,7 @@ impl AdaptiveSpeculativeController {
             from_depth: 0,
             to_proposer: proposer,
             to_depth: depth,
-            reason: format!("trying paused `{}` again", proposer.label()),
+            reason: format!("trying paused `{}`", proposer.label()),
         });
         AdaptiveAction::SwitchProposer {
             from: ProposerKind::None,
@@ -2855,7 +2877,7 @@ impl AdaptiveSpeculativeController {
         );
         if speed.is_some_and(|s| s >= RESUME_GAIN && self.beats_plain(&attempt.steps, depth, s)) {
             return self.resume_drafting(
-                format!("tried `{}` again: {seen}", proposer.label()),
+                format!("tried `{}`: {seen}", proposer.label()),
                 input.generated_tokens,
             );
         }
@@ -4045,12 +4067,19 @@ mod tests {
 
         /// `proposers` at three drafts, the first one active.
         fn with(plain: PlainDecode, proposers: &[ProposerKind]) -> Self {
+            let mut run = Self::starting(plain, proposers, 0);
+            run_plain_probe(&mut run.ctrl, 10_000_000, &mut run.tokens);
+            run
+        }
+
+        /// The same at the first token, the first `wait` of them plain.
+        fn starting(plain: PlainDecode, proposers: &[ProposerKind], wait: u32) -> Self {
             let candidate = |&proposer| AutoCandidate {
                 proposer,
                 recommended_depth: 3,
                 max_depth: 3,
             };
-            let mut ctrl = AdaptiveSpeculativeController::for_request(
+            let ctrl = AdaptiveSpeculativeController::for_request(
                 Speculative::Auto,
                 AutoSpeculativePlan {
                     candidates: proposers
@@ -4068,11 +4097,9 @@ mod tests {
                 3,
                 None,
             );
-            let mut tokens = 1;
-            run_plain_probe(&mut ctrl, 10_000_000, &mut tokens);
             Self {
-                ctrl,
-                tokens,
+                ctrl: ctrl.starting_plain(wait),
+                tokens: 1,
                 steps: 0,
             }
         }
@@ -4215,6 +4242,65 @@ mod tests {
             run.until_change(&[3], costs),
             (200, AdaptiveAction::Continue)
         );
+    }
+
+    /// A request that starts plain drafts after its first tokens, where a try of its head gains. It
+    /// has lost nothing before, and says so.
+    #[test]
+    fn a_request_can_start_plain() {
+        let costs = [10, 13, 15, 17];
+        for (accepts, proposer) in [(3, ProposerKind::Mtp), (0, ProposerKind::None)] {
+            let mut run = Depths::starting(PlainDecode::Candle, &[ProposerKind::Mtp], 100);
+            for _ in 0..100 {
+                assert!(run.ctrl.next_step().paused && !run.ctrl.probing_plain());
+                run.advance(accepts, costs);
+                assert_eq!(run.ctrl.paused_at(), None);
+            }
+            let plan = run.ctrl.next_step();
+            assert_eq!((plan.proposer, plan.depth), (ProposerKind::Mtp, 3));
+            for _ in 0..ATTEMPT_STEPS {
+                run.advance(accepts, costs);
+            }
+            let report = run.ctrl.report();
+            assert_eq!(report.initial_proposer, ProposerKind::Mtp);
+            assert_eq!(report.final_proposer, proposer);
+            assert_eq!(
+                report.plain_reason.is_none(),
+                proposer == ProposerKind::Mtp,
+                "{report:?}"
+            );
+            assert_eq!(report.events[1].kind, AdaptiveEventKind::FallbackToPlain);
+            assert_eq!(report.events[1].token_offset, 0);
+        }
+
+        // Lookup starts where it would have gained, long before the head is tried.
+        let (mtp, lookup) = (ProposerKind::Mtp, ProposerKind::PromptLookup);
+        let mut run = Depths::starting(PlainDecode::Candle, &[mtp, lookup], 100);
+        let mut history = vec![0];
+        while run.ctrl.next_step().paused {
+            run.step(&[0], costs);
+            history.push(run.tokens as i32 % 8);
+            run.ctrl.observe_plain(&history, run.tokens);
+        }
+        assert_eq!(run.ctrl.next_step().proposer, lookup);
+        assert!(run.tokens < 50, "{}", run.tokens);
+
+        // A proposer the request named itself is not held back.
+        let named = AdaptiveSpeculativeController::for_request(
+            Speculative::Proposer {
+                proposer: SpeculativeProposer::Mtp,
+                depth: 3,
+            },
+            AutoSpeculativePlan::single(mtp, 3, 3),
+            vec![mtp],
+            PlainDecode::Candle,
+            true,
+            3,
+            mtp,
+            3,
+            None,
+        );
+        assert_eq!(named.starting_plain(100).next_step().proposer, mtp);
     }
 
     /// Paused prompt lookup drafts again where what it would have proposed comes true, without
