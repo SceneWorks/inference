@@ -1695,12 +1695,14 @@ fn auto_block_draft_decisions_record_the_mlx_campaign() {
 #[test]
 fn auto_block_draft_decisions_record_the_qwen4_runs() {
     use crate::{BlockDraftFormat, DecodeBackend, ResidentQuantization as R};
+    // (backend, tier, run, whether the draft beat MTP)
     let measured = [
-        (DecodeBackend::CandleCuda, "q4", "47462730851"),
-        (DecodeBackend::CandleCuda, "q8", "47467907196"),
-        (DecodeBackend::CandleCuda, "bf16", "47467825592"),
-        (DecodeBackend::Mlx, "q4", "47466085731"),
-        (DecodeBackend::Mlx, "q8", "47466167747"),
+        (DecodeBackend::CandleCuda, "q4", "47462730851", true),
+        (DecodeBackend::CandleCuda, "q8", "47467907196", true),
+        (DecodeBackend::CandleCuda, "bf16", "47467825592", true),
+        (DecodeBackend::Mlx, "q4", "47466085731", true),
+        (DecodeBackend::Mlx, "q8", "47466167747", true),
+        (DecodeBackend::Mlx, "bf16", "47469334148", false),
     ];
     let qwen4 = BlockDraftFamily::Qwen4;
     for backend in DecodeBackend::ALL {
@@ -1709,16 +1711,16 @@ fn auto_block_draft_decisions_record_the_qwen4_runs() {
                 let run = measured
                     .iter()
                     .find(|row| (row.0, row.1) == (backend, tier))
-                    .filter(|_| format == BlockDraftFormat::DFlash2)
-                    .map(|row| row.2);
+                    .filter(|_| format == BlockDraftFormat::DFlash2);
                 let recorded = auto_block_draft_decision(backend, qwen4, format, tier);
                 assert_eq!(recorded.is_some(), run.is_some(), "{backend:?} {tier}");
                 if let (Some(recorded), Some(run)) = (recorded, run) {
-                    assert!(recorded.reason.contains(run), "{}", recorded.reason);
+                    assert!(recorded.reason.contains(run.2), "{}", recorded.reason);
+                    assert_eq!(recorded.prefer, run.3, "{}", recorded.reason);
                 }
                 assert_eq!(
                     auto_prefers_block_draft(backend, qwen4, Some(format), resident),
-                    run.is_some(),
+                    run.is_some_and(|run| run.3),
                     "{backend:?} {format:?} {tier}"
                 );
             }

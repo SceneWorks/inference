@@ -407,6 +407,15 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         reason: "run 47466167747: DFlash2 90.8/82.4 tok/s, MTP 70.4/67.0, plain 70.4/70.0 — \
                  against MTP 1.29/1.23 decode",
     },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: false,
+        reason: "run 47469334148: DFlash2 41.6/39.3 tok/s, MTP 53.9/55.8, plain 52.6/50.9 — \
+                 against MTP 0.77/0.70 decode, slower than plain too; auto keeps MTP",
+    },
 ];
 
 /// The recorded decision for `backend`, `family`, `format` and `tier`, or `None` (not measured — `auto` keeps
