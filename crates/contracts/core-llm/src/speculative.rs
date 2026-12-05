@@ -412,9 +412,10 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         family: crate::BlockDraftFamily::Qwen4,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
-        prefer: false,
-        reason: "run 47469334148: DFlash2 41.6/39.3 tok/s, MTP 53.9/55.8, plain 52.6/50.9 — \
-                 against MTP 0.77/0.70 decode, slower than plain too; auto keeps MTP",
+        prefer: true,
+        reason: "run 47486103979: DFlash2 at depth 2 66.8/65.9 tok/s, MTP 54.4/55.5, plain \
+                 52.8/51.3 — against MTP 1.23/1.19 decode (at the bf16 default depth it lost: \
+                 41.6/39.3, run 47469334148)",
     },
 ];
 
