@@ -1528,6 +1528,59 @@ fn requests_join_and_leave_a_batch_unchanged() {
     });
 }
 
+/// What a piece of a prompt freed is back with the system before the next one runs, in the decoder,
+/// in the decoder whose rows a block draft reads, and in the head.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_piece_of_a_prompt_leaves_no_freed_buffers() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let model = tiny();
+            let length = 2 * PREFILL_TOKENS + 1;
+            let ids = input_ids(&(0..length).map(|i| i % 249).collect::<Vec<_>>());
+            let (rows, _) = model
+                .prefill_hidden_and_last_logits(&ids, &mut model.new_cache(), 0)
+                .unwrap();
+            let embeds = model.embed_input_ids(&ids).unwrap();
+            rows.eval().unwrap();
+            embeds.eval().unwrap();
+            let positions: Vec<i32> = (0..length).collect();
+
+            // Cancelled, each stops between its first two pieces.
+            let cancel = CancelFlag::new();
+            cancel.cancel();
+            let _cancel = watch_prefill(&cancel);
+            let freed = |prefill: &mut dyn FnMut() -> Result<Array>| {
+                mlx_rs::memory::clear_cache();
+                let result = prefill();
+                assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
+                mlx_rs::memory::get_cache_memory()
+            };
+            let mut cache = model.new_cache();
+            let decoder = freed(&mut || model.decode_logits(&ids, &mut cache, 0));
+            let mut cache = model.new_cache();
+            let tapped = freed(&mut || {
+                let (rows, _) =
+                    model.forward_tapped(&ids, &mut cache, 0, &[0, 1], Some(64), false)?;
+                Ok(rows)
+            });
+            let mut head = model.new_mtp_cache().unwrap();
+            let warmed = freed(&mut || {
+                model.mtp_warm_from_embeds(&embeds, &rows, &mut head, [positions.as_slice(); 3])
+            });
+            // The whole prompt's own embeddings and rotary tables, which the call drops.
+            let inputs = embeds.nbytes() + 2 * length as usize * 8 * 4;
+            println!("decoder {decoder}, tapped {tapped}, head {warmed}, inputs {inputs}");
+            assert!(decoder <= 2 * inputs, "{decoder} bytes held");
+            assert!(tapped <= 2 * inputs, "{tapped} bytes held");
+            assert!(warmed <= 2 * inputs, "{warmed} bytes held");
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_piece_of_a_prompt_leaves_no_freed_buffers");
+    });
+}
+
 /// A cancelled request stops between two pieces of its prompt, in the decoder and in the head.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]

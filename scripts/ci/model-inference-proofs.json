@@ -311285,6 +311285,39 @@
       "model-inference-proof"
     ],
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::qwen4::tests::a_piece_of_a_prompt_leaves_no_freed_buffers",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::a_piece_of_a_prompt_leaves_no_freed_buffers; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::a_piece_of_a_prompt_leaves_no_freed_buffers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::a_piece_of_a_prompt_leaves_no_freed_buffers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "fqn": "models::qwen35::qwen4::tests::one_tensor_per_expert_loads_as_the_fused_bank_does",
     "source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests.rs",
     "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::one_tensor_per_expert_loads_as_the_fused_bank_does; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
@@ -311759,6 +311792,72 @@
     },
     "expected_devices": [
       "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::qwen4_tests::every_turn_of_a_long_conversation_prefills_what_is_new",
+    "source": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::every_turn_of_a_long_conversation_prefills_what_is_new; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::every_turn_of_a_long_conversation_prefills_what_is_new",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::every_turn_of_a_long_conversation_prefills_what_is_new",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::qwen4_tests::metal_prefills_what_is_new_in_a_long_conversation",
+    "source": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::metal_prefills_what_is_new_in_a_long_conversation; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::metal_prefills_what_is_new_in_a_long_conversation",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::metal_prefills_what_is_new_in_a_long_conversation",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
     ]
   },
   {

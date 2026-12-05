@@ -668,6 +668,56 @@ fn a_conversation_prefix_aligns_when_messages_spell_control_tokens() {
     );
 }
 
+/// The end of a tool round begins the next user turn's prompt too, unless past reasoning is dropped.
+/// Reasoning since the last user message is not, so a tool call's end begins the prompt with its
+/// result either way.
+#[test]
+fn a_conversation_lasts_while_its_reasoning_is_kept() {
+    let tokenizer = tokenizer();
+    let template = Qwen4ChatTemplate::new(2);
+    let call = ToolCall::new("find", serde_json::Map::new());
+    let messages = [
+        Message::user("Find it."),
+        Message::assistant("")
+            .with_thinking("Look it up.")
+            .with_tool_calls(vec![call]),
+        Message::text(Role::Tool, "found"),
+    ];
+    for (count, preserve_thinking, lasts) in [
+        (3, None, true),
+        (3, Some(true), true),
+        (3, Some(false), false),
+        (2, Some(false), true),
+    ] {
+        let mut request = crate::TextLlmRequest::new(messages[..count].to_vec(), 8);
+        request.preserve_thinking = preserve_thinking;
+        let options = RenderOptions::generation().with_preserve_thinking(preserve_thinking);
+        let segments = template
+            .render_segments(&request.messages, &options)
+            .unwrap();
+        let prompt: Vec<i32> = tokenizer
+            .encode_segments(&segments)
+            .unwrap()
+            .into_iter()
+            .map(|id| id as i32)
+            .collect();
+        let (candidates, _) = crate::resolve_boundary_candidates(
+            &template,
+            &tokenizer,
+            &request.messages,
+            &request,
+            &prompt,
+            crate::PrefixCheckpointPolicy::default(),
+            None,
+        );
+        assert!(candidates.conversation_end.is_some());
+        assert_eq!(
+            candidates.conversation_lasts, lasts,
+            "{count} messages, {preserve_thinking:?}"
+        );
+    }
+}
+
 // ---- replies -----------------------------------------------------------------------------------
 
 #[test]
