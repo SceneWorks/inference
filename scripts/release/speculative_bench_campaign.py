@@ -63,7 +63,7 @@ Subcommands:
 
 The matrix is JSON: ``{"rows": [ROW, ...]}``, each ``ROW`` an object with
 (the one optional top-level key besides ``rows`` is ``"runner"``, ``"rw-starvector"`` (default, the
-owner's Mac) or ``"rw-llm"`` (nax-macos-2); it only selects the MLX job's runner in the workflow
+owner's Mac), ``"rw-llm"`` (either Mac) or ``"cv-validation"`` (nax-macos-2); it only selects the MLX job's runner in the workflow
 and is not part of the plan)
 
   id                  ``[a-z0-9][a-z0-9._-]{0,63}``, unique; the row's output directory
@@ -296,7 +296,7 @@ LANES = {
 
 
 # The MLX job's runner labels a matrix may select (`runs-on` reads the same key in the workflow).
-MATRIX_RUNNERS = ("rw-starvector", "rw-llm")
+MATRIX_RUNNERS = ("rw-starvector", "rw-llm", "cv-validation")
 
 
 class MatrixError(ValueError):

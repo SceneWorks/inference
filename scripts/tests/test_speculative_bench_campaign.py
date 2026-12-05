@@ -257,7 +257,7 @@ class PlanTests(unittest.TestCase):
     def test_the_optional_matrix_runner_is_accepted_for_both_macs_and_not_planned(self) -> None:
         good = {"id": "r", "snapshot": "qwen38"}
         base = campaign.plan_matrix(json.dumps({"rows": [good]}), SNAPSHOTS)
-        for runner in ("rw-starvector", "rw-llm"):
+        for runner in ("rw-starvector", "rw-llm", "cv-validation"):
             with self.subTest(runner):
                 plan = campaign.plan_matrix(json.dumps({"rows": [good], "runner": runner}), SNAPSHOTS)
                 self.assertEqual(plan, base)

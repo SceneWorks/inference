@@ -67,7 +67,7 @@ def matrix(lane: str, tier: str, qwen4: str, draft: str, process_repeats: int) -
 
     qwen38 = QWEN38_BF16 if tier == "bf16" else f"{QWEN38[lane]}/{tier}-full"
     return {
-        **({"runner": "rw-llm"} if lane == "mlx" else {}),
+        **({"runner": "cv-validation"} if lane == "mlx" else {}),
         "rows": [
             row("qwen4", "qwen4", qwen4, draft, ["off", "auto", *MTP, *BLOCK]),
             row("qwen38", "qwen38", qwen38, QWEN38_DFLASH2, ["off", "auto", *MTP, *BLOCK]),
