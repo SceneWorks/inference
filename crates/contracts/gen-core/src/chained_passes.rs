@@ -382,7 +382,7 @@ pub fn chained_pass_renoise_seed(pass_seed: u64, stream: Option<&StreamId>) -> u
 // =================================================================================================
 
 /// Explicit transition entering a chained denoise pass (`PIPE-4`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChainedDenoiseTransitionMode {
     /// Initial entry at pass 0 consuming the request's initial latent verbatim.
@@ -405,6 +405,53 @@ pub enum ChainedDenoiseTransitionMode {
     PixelRoundTrip { width: u32, height: u32 },
     /// Explicit route-owned boundary transition (`BoundaryState::RouteSpecific`).
     RouteSupplied { route_key: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ChainedDenoiseTransitionModeWire {
+    Start {},
+    Continue {},
+    Renoise {},
+    LatentResample {
+        spatial_factor: (u16, u16),
+        temporal_factor: u16,
+    },
+    PixelRoundTrip {
+        width: u32,
+        height: u32,
+    },
+    RouteSupplied {
+        route_key: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for ChainedDenoiseTransitionMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(
+            match ChainedDenoiseTransitionModeWire::deserialize(deserializer)? {
+                ChainedDenoiseTransitionModeWire::Start {} => Self::Start,
+                ChainedDenoiseTransitionModeWire::Continue {} => Self::Continue,
+                ChainedDenoiseTransitionModeWire::Renoise {} => Self::Renoise,
+                ChainedDenoiseTransitionModeWire::LatentResample {
+                    spatial_factor,
+                    temporal_factor,
+                } => Self::LatentResample {
+                    spatial_factor,
+                    temporal_factor,
+                },
+                ChainedDenoiseTransitionModeWire::PixelRoundTrip { width, height } => {
+                    Self::PixelRoundTrip { width, height }
+                }
+                ChainedDenoiseTransitionModeWire::RouteSupplied { route_key } => {
+                    Self::RouteSupplied { route_key }
+                }
+            },
+        )
+    }
 }
 
 impl ChainedDenoiseTransitionMode {
@@ -527,7 +574,7 @@ impl ChainedDenoiseTransitionMode {
 }
 
 /// Explicit pass-boundary seed derivation policy (`PIPE-3`, `PIPE-11`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChainedDenoiseSeedPolicy {
     /// Absolute domain-separated `(base_seed, sample_index, pass_index)` derivation preserving
@@ -536,13 +583,45 @@ pub enum ChainedDenoiseSeedPolicy {
     AbsoluteDomainSeparated,
     /// Direct `sc-20414` `denoise_pass_seed(base_seed.wrapping_add(sample_index), pass_index)`.
     LegacyPassSeed,
-    /// Explicit pinned seed for deterministic replay or recipe override.
-    Explicit { seed: u64 },
+    /// Explicit pinned seed for deterministic replay or recipe override (serialized as a decimal
+    /// string for JS-safe `> 2^53` precision).
+    Explicit {
+        #[serde(with = "u64_decimal_string")]
+        seed: u64,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ChainedDenoiseSeedPolicyWire {
+    AbsoluteDomainSeparated {},
+    LegacyPassSeed {},
+    Explicit {
+        #[serde(with = "u64_decimal_string")]
+        seed: u64,
+    },
+}
+
+impl<'de> Deserialize<'de> for ChainedDenoiseSeedPolicy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(
+            match ChainedDenoiseSeedPolicyWire::deserialize(deserializer)? {
+                ChainedDenoiseSeedPolicyWire::AbsoluteDomainSeparated {} => {
+                    Self::AbsoluteDomainSeparated
+                }
+                ChainedDenoiseSeedPolicyWire::LegacyPassSeed {} => Self::LegacyPassSeed,
+                ChainedDenoiseSeedPolicyWire::Explicit { seed } => Self::Explicit { seed },
+            },
+        )
+    }
 }
 
 /// Explicit solver-history rule entering a chained denoise pass (`PIPE-3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChainedDenoiseHistoryPolicy {
     /// Clear multistep solver history before executing this pass (never implicitly resets RNG).
     #[default]
@@ -564,6 +643,7 @@ impl ChainedDenoiseHistoryPolicy {
 
 /// One authored pass inside a versioned [`ChainedDenoisePassesSpec`] (`FEAT-2`, `OPT-6`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChainedDenoisePassEntry {
     /// Optional stable pass role identifier (defaults to `"user_pass_{index}"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -664,6 +744,7 @@ impl ChainedDenoisePassEntry {
 /// Versioned request specification for user-configurable chained denoise passes
 /// (`SW-7045`, `FEAT-2`, `OPT-6`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChainedDenoisePassesSpec {
     /// Contract schema version (`CHAINED_DENOISE_PASSES_SCHEMA_VERSION == 1`).
     pub version: u32,
@@ -1016,6 +1097,7 @@ mod u64_decimal_string {
 /// Full-range `u64` seeds (`pass_seed`, `renoise_seed`) serialize as decimal strings to prevent
 /// silent `> 2^53` rounding in JavaScript readers (`sc-20414` disposition).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolvedChainedDenoisePass {
     pub pass_index: usize,
     pub pass_role: String,
@@ -1056,6 +1138,7 @@ pub struct ResolvedChainedDenoisePass {
 /// Versioned, self-describing resolved plan for a user-authored chained denoise recipe
 /// (`SW-7045`, `FEAT-2`, `OPT-6`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolvedChainedDenoisePlan {
     pub version: u32,
     pub sc20414_disposition_version: u32,
@@ -1085,23 +1168,202 @@ impl ResolvedChainedDenoisePlan {
         Ok(total)
     }
 
-    /// Deserialize a persisted [`ResolvedChainedDenoisePlan`] JSON payload, refusing unknown
-    /// schema versions and bare-number seeds (`OPT-6`).
-    pub fn from_json_str(json: &str) -> Result<Self> {
-        let parsed: Self = serde_json::from_str(json).map_err(|err| {
-            Error::Unsupported(format!("invalid ResolvedChainedDenoisePlan JSON: {err}"))
-        })?;
-        if parsed.version != CHAINED_DENOISE_PASSES_SCHEMA_VERSION {
+    /// Validate all structural, schedule, offset, finiteness, and transition/history invariants of
+    /// a [`ResolvedChainedDenoisePlan`] (used when loading persisted plans from JSON).
+    pub fn validate(&self) -> Result<()> {
+        if self.version != CHAINED_DENOISE_PASSES_SCHEMA_VERSION {
             return Err(Error::Unsupported(format!(
                 "unsupported ResolvedChainedDenoisePlan version {} (expected {})",
-                parsed.version, CHAINED_DENOISE_PASSES_SCHEMA_VERSION
+                self.version, CHAINED_DENOISE_PASSES_SCHEMA_VERSION
             )));
         }
-        if parsed.passes.is_empty() {
+        if self.sc20414_disposition_version != SC20414_DISPOSITION_VERSION {
+            return Err(Error::Unsupported(format!(
+                "unsupported ResolvedChainedDenoisePlan sc20414_disposition_version {} (expected {})",
+                self.sc20414_disposition_version, SC20414_DISPOSITION_VERSION
+            )));
+        }
+        if self.passes.is_empty() {
             return Err(Error::Unsupported(
                 "ResolvedChainedDenoisePlan must contain at least one pass".into(),
             ));
         }
+
+        let mut seen_roles = BTreeSet::new();
+        let mut expected_offset = 0usize;
+        for (idx, pass) in self.passes.iter().enumerate() {
+            if pass.pass_index != idx {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} has non-contiguous pass_index {}",
+                    pass.pass_index
+                )));
+            }
+            if pass.pass_role.trim().is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} pass_role must not be empty"
+                )));
+            }
+            if !seen_roles.insert(pass.pass_role.as_str()) {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan duplicate pass_role '{}' at pass {idx}",
+                    pass.pass_role
+                )));
+            }
+            if pass.steps == 0 {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} steps must be >= 1"
+                )));
+            }
+            if pass.schedule_steps == 0 {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} schedule_steps must be >= 1"
+                )));
+            }
+            if pass.full_schedule_len < 2 {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} full_schedule_len must be >= 2"
+                )));
+            }
+            if !pass.denoise.is_finite() || pass.denoise <= 0.0 || pass.denoise > 1.0 {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} denoise {} must be finite and in (0.0, 1.0]",
+                    pass.denoise
+                )));
+            }
+            if pass.sampler.trim().is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} sampler must not be empty"
+                )));
+            }
+            if pass.scheduler.trim().is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} scheduler must not be empty"
+                )));
+            }
+            if let Some(g) = pass.guidance {
+                if !g.is_finite() {
+                    return Err(Error::Unsupported(format!(
+                        "ResolvedChainedDenoisePlan pass {idx} guidance {g} must be finite"
+                    )));
+                }
+            }
+            let mut seen_adapters = BTreeSet::new();
+            for entry in &pass.adapters {
+                if !seen_adapters.insert(entry.adapter) {
+                    return Err(Error::Unsupported(format!(
+                        "ResolvedChainedDenoisePlan pass {idx} overrides adapter index {} more than once",
+                        entry.adapter
+                    )));
+                }
+                if let Some(w) = entry.weight {
+                    if !w.is_finite() {
+                        return Err(Error::Unsupported(format!(
+                            "ResolvedChainedDenoisePlan pass {idx} adapter {} weight {w} must be finite",
+                            entry.adapter
+                        )));
+                    }
+                }
+            }
+            if let Some((w, h)) = pass.geometry {
+                if w == 0 || h == 0 {
+                    return Err(Error::Unsupported(format!(
+                        "ResolvedChainedDenoisePlan pass {idx} geometry {w}x{h} must be non-zero"
+                    )));
+                }
+            }
+            let mut seen_streams = BTreeSet::new();
+            for stream in &pass.target_streams {
+                if !seen_streams.insert(stream) {
+                    return Err(Error::Unsupported(format!(
+                        "ResolvedChainedDenoisePlan pass {idx} lists duplicate target stream '{stream}'"
+                    )));
+                }
+            }
+
+            // Re-validate the persisted sigma schedule BEFORE calling entry_sigma/terminal_sigma
+            // so empty, short, NaN, negative, zero-active, or non-monotone sigmas fail closed.
+            let validated_schedule = ResolvedSchedule::new(
+                pass.schedule.table_id.clone(),
+                pass.schedule.source_kind,
+                pass.schedule.sigmas().to_vec(),
+            )?;
+            let schedule_steps_actual = validated_schedule.num_steps();
+            if pass.executed_steps == 0 || pass.executed_steps != schedule_steps_actual {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} executed_steps {} does not match schedule step count {}",
+                    pass.executed_steps, schedule_steps_actual
+                )));
+            }
+            if pass.outer_step_offset != expected_offset {
+                return Err(Error::Unsupported(format!(
+                    "ResolvedChainedDenoisePlan pass {idx} outer_step_offset {} does not match expected {}",
+                    pass.outer_step_offset, expected_offset
+                )));
+            }
+            expected_offset = expected_offset
+                .checked_add(pass.executed_steps)
+                .ok_or_else(|| {
+                    Error::Unsupported("ResolvedChainedDenoisePlan outer steps overflow".into())
+                })?;
+
+            pass.transition_in
+                .validate("ResolvedChainedDenoisePlan", idx)?;
+            let requested_history = match pass.history_policy {
+                DriverHistoryPolicy::Reset => ChainedDenoiseHistoryPolicy::Reset,
+                DriverHistoryPolicy::Carry => ChainedDenoiseHistoryPolicy::Carry,
+            };
+            if idx == 0 {
+                validate_pass_history_compatibility(
+                    "ResolvedChainedDenoisePlan",
+                    0,
+                    &pass.transition_in,
+                    requested_history,
+                    None,
+                    pass.geometry,
+                    &pass.sampler,
+                    &pass.sampler,
+                    pass.sampling_convention,
+                    pass.sampling_convention,
+                    0.0,
+                    validated_schedule.entry_sigma(),
+                )?;
+            } else {
+                let prev = &self.passes[idx - 1];
+                validate_pass_history_compatibility(
+                    "ResolvedChainedDenoisePlan",
+                    idx,
+                    &pass.transition_in,
+                    requested_history,
+                    prev.geometry,
+                    pass.geometry,
+                    &prev.sampler,
+                    &pass.sampler,
+                    prev.sampling_convention,
+                    pass.sampling_convention,
+                    prev.schedule.terminal_sigma(),
+                    validated_schedule.entry_sigma(),
+                )?;
+            }
+        }
+
+        if self.total_executed_outer_steps != expected_offset {
+            return Err(Error::Unsupported(format!(
+                "ResolvedChainedDenoisePlan total_executed_outer_steps {} does not match sum of pass steps {}",
+                self.total_executed_outer_steps, expected_offset
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Deserialize a persisted [`ResolvedChainedDenoisePlan`] JSON payload, refusing unknown
+    /// schema versions, unknown fields, bare-number seeds, and malformed schedules/offsets/history
+    /// invariants (`OPT-6`).
+    pub fn from_json_str(json: &str) -> Result<Self> {
+        let parsed: Self = serde_json::from_str(json).map_err(|err| {
+            Error::Unsupported(format!("invalid ResolvedChainedDenoisePlan JSON: {err}"))
+        })?;
+        parsed.validate()?;
         Ok(parsed)
     }
 
@@ -1177,19 +1439,34 @@ pub fn resolve_chained_denoise_plan(
         } else {
             entry.estimate_source
         };
+        let prev_geometry = passes.last().and_then(|p| p.geometry).or(defaults.geometry);
         let geometry = match &transition_in {
             ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
                 Some((*width, *height))
             }
             ChainedDenoiseTransitionMode::LatentResample { spatial_factor, .. } => {
-                defaults.geometry.map(|(w, h)| {
-                    (
-                        w * u32::from(spatial_factor.0),
-                        h * u32::from(spatial_factor.1),
-                    )
-                })
+                match prev_geometry {
+                    Some((w, h)) => {
+                        let next_w =
+                            w.checked_mul(u32::from(spatial_factor.0)).ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "{context}: pass {index} LatentResample width overflow ({w} * {})",
+                                    spatial_factor.0
+                                ))
+                            })?;
+                        let next_h =
+                            h.checked_mul(u32::from(spatial_factor.1)).ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "{context}: pass {index} LatentResample height overflow ({h} * {})",
+                                    spatial_factor.1
+                                ))
+                            })?;
+                        Some((next_w, next_h))
+                    }
+                    None => None,
+                }
             }
-            _ => passes.last().and_then(|p| p.geometry).or(defaults.geometry),
+            _ => prev_geometry,
         };
 
         let fresh = resolve_fresh_pass_schedule(
@@ -1386,7 +1663,7 @@ pub fn validate_chained_pass_stream_boundary<L>(
     };
     let kind = pass
         .transition_in
-        .to_stream_transition_kind(pass.schedule.entry_sigma().min(1.0), 1)?;
+        .to_stream_transition_kind(pass.schedule.entry_sigma(), 1)?;
     let transition = StreamTransition::new(
         format!("chained_pass_{}_entry", pass.pass_index),
         targets,
@@ -1567,7 +1844,7 @@ impl ChainedPassRunnerPlan {
             let pass_seed =
                 chained_pass_seed(base_seed, sample_index, pass.pass_index, seed_policy);
             let renoise_seed = denoise_pass_renoise_seed(pass_seed);
-            let slices = compile_composed_pass_slices(pass, next_needs_clean);
+            let slices = compile_composed_pass_slices(pass, idx, &transition_in, next_needs_clean);
 
             compiled.push(CompiledChainedPass {
                 pass_index: pass.pass_index,
@@ -1597,7 +1874,7 @@ impl ChainedPassRunnerPlan {
                     })
                     .unwrap_or_default(),
                 transition_in,
-                estimate_source: None,
+                estimate_source: pass.estimate_source,
                 history_policy: pass.history_policy,
                 seed_policy,
                 pass_seed,
@@ -1621,7 +1898,12 @@ impl ChainedPassRunnerPlan {
     }
 }
 
-fn compile_composed_pass_slices(pass: &ComposedPassPlan, next_needs_clean: bool) -> Vec<SliceSpec> {
+fn compile_composed_pass_slices(
+    pass: &ComposedPassPlan,
+    pass_ordinal: usize,
+    transition_in: &ChainedDenoiseTransitionMode,
+    next_needs_clean: bool,
+) -> Vec<SliceSpec> {
     let last_phase = pass.phases.len().saturating_sub(1);
     pass.phases
         .iter()
@@ -1634,7 +1916,11 @@ fn compile_composed_pass_slices(pass: &ComposedPassPlan, next_needs_clean: bool)
                 && (pass.phases[phase_idx + 1].width != phase.width
                     || pass.phases[phase_idx + 1].height != phase.height);
             let transition = if phase_idx == 0 {
-                SliceTransition::Start
+                if pass_ordinal > 0 && *transition_in == ChainedDenoiseTransitionMode::Continue {
+                    SliceTransition::Continue
+                } else {
+                    SliceTransition::Start
+                }
             } else if has_geom_change {
                 SliceTransition::Resample
             } else {
@@ -1664,6 +1950,7 @@ fn compile_composed_pass_slices(pass: &ComposedPassPlan, next_needs_clean: bool)
 
 /// Persisted execution receipt for one executed pass in a chain (`OPT-6`, `DEC-19`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChainedDenoisePassReport {
     pub pass_index: usize,
     pub pass_role: String,
@@ -1687,6 +1974,7 @@ pub struct ChainedDenoisePassReport {
 
 /// Complete persisted execution receipt returned by [`execute_chained_pass_plan`] (`OPT-6`, `DEC-19`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChainedDenoiseExecutionReport {
     pub recipe_id: String,
     pub version: u32,
@@ -1759,7 +2047,7 @@ pub fn execute_chained_pass_plan<L, H: ChainedPassRunnerHooks<L>>(
     initial_state: BoundaryState<L>,
     hooks: &mut H,
     cancel: &CancelFlag,
-    run: Option<&RenderRun<'_, '_>>,
+    runs: &[&RenderRun<'_, '_>],
     run_state: &mut DriverRunState,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<(BoundaryState<L>, ChainedDenoiseExecutionReport)> {
@@ -1768,6 +2056,13 @@ pub fn execute_chained_pass_plan<L, H: ChainedPassRunnerHooks<L>>(
         return Err(Error::Unsupported(
             "execute_chained_pass_plan requires at least one compiled pass".into(),
         ));
+    }
+    if !runs.is_empty() && runs.len() != plan.passes.len() {
+        return Err(Error::Unsupported(format!(
+            "execute_chained_pass_plan expected 0 or {} RenderRun(s) matching compiled passes, got {}",
+            plan.passes.len(),
+            runs.len()
+        )));
     }
 
     let job_total_steps = plan.total_executed_outer_steps.max(1);
@@ -1784,11 +2079,29 @@ pub fn execute_chained_pass_plan<L, H: ChainedPassRunnerHooks<L>>(
             // Enforce explicit inter-pass boundary transition (`PIPE-4`).
             current_state = hooks.transition_between_passes(prev_pass, pass, current_state)?;
 
+            // Each pass starts at pass-local outer step 0; clear previous pass's span end while
+            // preserving `run_state.history` for `Carry` and `last_geometry` for geometry checks.
+            run_state.last_span_end = None;
+
             // Enforce explicit solver-history rule without resetting RNG coordinates (`PIPE-3`).
             match pass.history_policy {
                 DriverHistoryPolicy::Reset => {
-                    run_state.reset_history();
-                    run_state.last_span_end = None;
+                    // When slice 0 enters via `Continue` / `Renoise` / `Resample`,
+                    // `DriverRunState::enter_slice` unconditionally performs the single reset
+                    // (and `DriverSupport::validate_slice` checks `reset_history` first). For
+                    // `SliceTransition::Start`, reset once here so `enter_slice` sees `None`
+                    // and never double-counts `history_resets`.
+                    let slice0_owns_reset = pass.slices.first().is_some_and(|s| {
+                        matches!(
+                            s.transition,
+                            SliceTransition::Continue
+                                | SliceTransition::Renoise
+                                | SliceTransition::Resample
+                        )
+                    });
+                    if !slice0_owns_reset {
+                        run_state.reset_history();
+                    }
                 }
                 DriverHistoryPolicy::Carry => {
                     if pass.transition_in != ChainedDenoiseTransitionMode::Continue {
@@ -1809,6 +2122,7 @@ pub fn execute_chained_pass_plan<L, H: ChainedPassRunnerHooks<L>>(
         let evals_before = run_state.internal_evaluations;
         let boundary_evals_before = run_state.boundary_evaluations;
         let offset = pass.outer_step_offset;
+        let pass_run = runs.get(idx).copied();
 
         // Lift pass-local outer steps into monotone job-wide outer-step progress (`DEC-19`).
         let mut remapped_progress = |p: Progress| match p {
@@ -1824,19 +2138,32 @@ pub fn execute_chained_pass_plan<L, H: ChainedPassRunnerHooks<L>>(
         let mut step_hooks = StepHooks::new(&mut remapped_progress);
 
         let pass_result = (|| -> Result<BoundaryState<L>> {
-            let driver = hooks.driver_for_pass(pass)?;
-            run_driver_slices(
-                driver,
-                pass.slices.clone(),
-                current_state,
-                pass.executed_steps,
-                pass.pass_seed,
-                cancel,
-                run,
-                run_state,
-                &mut step_hooks,
-                |_slice_idx, out, _st| Ok(out),
-            )
+            let last_slice_idx = pass.slices.len().saturating_sub(1);
+            let mut state = current_state;
+            for (slice_idx, slice) in pass.slices.iter().enumerate() {
+                let driver = hooks.driver_for_pass(pass)?;
+                let out = run_driver_slices(
+                    driver,
+                    std::iter::once(slice.clone()),
+                    state,
+                    pass.executed_steps,
+                    pass.pass_seed,
+                    cancel,
+                    pass_run,
+                    run_state,
+                    &mut step_hooks,
+                    |_slice_idx, out, _st| Ok(out),
+                )?;
+                state = if slice_idx < last_slice_idx {
+                    if cancel.is_cancelled() {
+                        return Err(Error::Canceled);
+                    }
+                    hooks.transition_within_pass(pass, slice_idx, out, run_state)?
+                } else {
+                    out
+                };
+            }
+            Ok(state)
         })();
 
         // Request-local cleanup ALWAYS runs; primary error takes precedence (`PIPE-15`).
@@ -2467,7 +2794,7 @@ mod tests {
             BoundaryState::XSigma(vec![0.5, -0.25, 1.0, 0.1]),
             &mut hooks,
             &cancel,
-            None,
+            &[],
             &mut run_state,
             &mut |p| progress.push(p),
         )
@@ -2488,7 +2815,8 @@ mod tests {
                                                           // PIPE-3: resetting solver history between pass 0 and pass 1 did NOT reset stochastic_draw_index!
         assert_eq!(report.passes[0].stochastic_draw_index_after_pass, 4);
         assert_eq!(report.passes[1].stochastic_draw_index_after_pass, 7);
-        assert!(report.passes[1].history_resets_after_pass >= 1);
+        assert_eq!(report.passes[0].history_resets_after_pass, 0);
+        assert_eq!(report.passes[1].history_resets_after_pass, 1);
         assert_eq!(
             hooks.log,
             vec!["begin[0]", "end[0]", "transition[1]", "begin[1]", "end[1]"]
@@ -2512,7 +2840,7 @@ mod tests {
             BoundaryState::XSigma(vec![0.5, -0.25, 1.0, 0.1]),
             &mut bad_hooks,
             &cancel,
-            None,
+            &[],
             &mut st,
             &mut |_| {},
         )
@@ -2537,7 +2865,7 @@ mod tests {
             BoundaryState::XSigma(vec![0.5, -0.25, 1.0, 0.1]),
             &mut fail_begin_hooks,
             &cancel,
-            None,
+            &[],
             &mut st2,
             &mut |_| {},
         )
@@ -2567,7 +2895,7 @@ mod tests {
             BoundaryState::XSigma(vec![0.5, -0.25, 1.0, 0.1]),
             &mut cancel_hooks,
             &mid_cancel,
-            None,
+            &[],
             &mut st3,
             &mut |p| {
                 if let Progress::Step { current: 5, .. } = p {
@@ -2667,5 +2995,775 @@ mod tests {
             &[(StreamId::Video, &vid_clean), (StreamId::Audio, &aud_noisy)],
         )
         .is_err());
+    }
+
+    #[test]
+    fn continue_carry_and_continue_reset_execute_accurately_for_resolved_and_composed_plans() {
+        // Two contiguous half-schedules: pass 0 runs 1.0 -> 0.5 (2 steps), pass 1 continues 0.5 -> 0.0 (2 steps).
+        let split_schedules =
+            |pass_index: usize, _sched: &str, _steps: usize| -> Result<Vec<f32>> {
+                Ok(match pass_index {
+                    0 => vec![1.0, 0.75, 0.5],
+                    _ => vec![0.5, 0.25, 0.0],
+                })
+            };
+
+        let make_spec = |history: ChainedDenoiseHistoryPolicy| {
+            let mut pass1 = ChainedDenoisePassEntry::new(2, 1.0);
+            pass1.transition = Some(ChainedDenoiseTransitionMode::Continue);
+            pass1.history = Some(history);
+            ChainedDenoisePassesSpec::new(vec![ChainedDenoisePassEntry::new(2, 1.0), pass1])
+        };
+
+        let defaults =
+            ChainedDenoisePassDefaults::new(2, "dpmpp_2m", "normal").with_geometry(512, 512);
+
+        // 1. Continue + Carry via compile_from_resolved: succeeds when carry_history=true,
+        //    preserves solver history across passes, and fails when carry_history=false.
+        let carry_resolved = resolve_chained_denoise_plan(
+            "test_route",
+            &make_spec(ChainedDenoiseHistoryPolicy::Carry),
+            101,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &defaults,
+            split_schedules,
+        )
+        .unwrap();
+        let carry_runner = ChainedPassRunnerPlan::compile_from_resolved(&carry_resolved).unwrap();
+        assert_eq!(
+            carry_runner.passes[1].slices[0].transition,
+            SliceTransition::Continue
+        );
+
+        let run_with = |plan: &ChainedPassRunnerPlan, carry_history: bool| {
+            let mut hooks = MockChainHooks {
+                drivers: plan
+                    .passes
+                    .iter()
+                    .map(|p| MockChainDriver::new(p.schedule.sigmas().to_vec(), carry_history))
+                    .collect(),
+                ms: FlowModelSampling::new(TimestepConvention::Sigma),
+                log: Vec::new(),
+                fail_begin_pass: None,
+                force_noisy_into_renoise: false,
+            };
+            let cancel = CancelFlag::new();
+            let mut state = DriverRunState::new();
+            execute_chained_pass_plan(
+                plan,
+                BoundaryState::XSigma(vec![1.0, 2.0]),
+                &mut hooks,
+                &cancel,
+                &[],
+                &mut state,
+                &mut |_| {},
+            )
+        };
+
+        let (carry_out, carry_report) = run_with(&carry_runner, true).unwrap();
+        assert_eq!(carry_report.passes[0].history_resets_after_pass, 0);
+        assert_eq!(carry_report.passes[1].history_resets_after_pass, 0);
+        assert_eq!(carry_report.passes[0].stochastic_draw_index_after_pass, 2);
+        assert_eq!(carry_report.passes[1].stochastic_draw_index_after_pass, 4);
+
+        let err = run_with(&carry_runner, false).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(
+            err.to_string().contains("carrying numerical history"),
+            "{err}"
+        );
+
+        // 2. Continue + Reset via compile_from_resolved: exact history_resets == 1 (no double-count!),
+        //    RNG draws remain continuous (4), and output differs from Carry because carried_sum resets.
+        let reset_resolved = resolve_chained_denoise_plan(
+            "test_route",
+            &make_spec(ChainedDenoiseHistoryPolicy::Reset),
+            101,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &defaults,
+            split_schedules,
+        )
+        .unwrap();
+        let reset_runner = ChainedPassRunnerPlan::compile_from_resolved(&reset_resolved).unwrap();
+        let (reset_out, reset_report) = run_with(&reset_runner, true).unwrap();
+        assert_eq!(reset_report.passes[0].history_resets_after_pass, 0);
+        assert_eq!(
+            reset_report.passes[1].history_resets_after_pass, 1,
+            "Continue + Reset must count exactly 1 history reset, never double-counted"
+        );
+        assert_eq!(reset_report.passes[1].stochastic_draw_index_after_pass, 4);
+        assert_ne!(
+            carry_out, reset_out,
+            "Carry must propagate pass 0 history into pass 1 while Reset clears it"
+        );
+
+        // 3. Continue + Carry via compile_from_composed MUST emit SliceTransition::Continue on
+        //    pass 1 phase 0 and enforce DriverSupport::carry_history identically.
+        let mut p0 = ComposedPassPlan::single_phase(
+            0,
+            512,
+            512,
+            16,
+            64,
+            "dpmpp_2m",
+            3.5,
+            vec![1.0, 0.75, 0.5],
+            None,
+        )
+        .unwrap();
+        p0.transition_in = Some(ChainedDenoiseTransitionMode::Start);
+        let mut p1 = ComposedPassPlan::single_phase(
+            1,
+            512,
+            512,
+            16,
+            64,
+            "dpmpp_2m",
+            3.5,
+            vec![0.5, 0.25, 0.0],
+            None,
+        )
+        .unwrap();
+        p1.transition_in = Some(ChainedDenoiseTransitionMode::Continue);
+        p1.history_policy = DriverHistoryPolicy::Carry;
+        let composed = ComposedRenderPlan {
+            route_id: "test_route".into(),
+            backend: "mock".into(),
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: vec![CHAINED_DENOISE_PASSES_FEATURE_ID.into()],
+            passes: vec![p0, p1],
+        };
+        let composed_runner =
+            ChainedPassRunnerPlan::compile_from_composed(&composed, 101, 0).unwrap();
+        assert_eq!(
+            composed_runner.passes[1].slices[0].transition,
+            SliceTransition::Continue
+        );
+        let (composed_out, composed_report) = run_with(&composed_runner, true).unwrap();
+        assert_eq!(composed_out, carry_out);
+        assert_eq!(composed_report.passes[1].history_resets_after_pass, 0);
+
+        let err = run_with(&composed_runner, false).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(
+            err.to_string().contains("carrying numerical history"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn transition_within_pass_executes_between_low_res_start_slices_and_transforms_state() {
+        // Pass 0 has 2 slices via low_res_start: 512x512 steps 0..2 -> 1024x1024 steps 2..4.
+        // Pass 1 is a user Renoise pass at 1024x1024 steps 0..2.
+        let mut pass0 = ComposedPassPlan::single_phase(
+            0,
+            1024,
+            1024,
+            16,
+            64,
+            "euler",
+            3.5,
+            vec![1.0, 0.75, 0.5, 0.25, 0.0],
+            None,
+        )
+        .unwrap();
+        pass0
+            .insert_boundary_action(
+                2,
+                crate::PhaseTransitionAction::CleanEstimateSpatialResizeRenoise {
+                    scale_bits: 0.5_f32.to_bits(),
+                    from_width: 512,
+                    from_height: 512,
+                    to_width: 1024,
+                    to_height: 1024,
+                },
+            )
+            .unwrap();
+        pass0.transition_in = Some(ChainedDenoiseTransitionMode::Start);
+
+        let mut pass1 = ComposedPassPlan::single_phase(
+            1,
+            1024,
+            1024,
+            16,
+            64,
+            "euler",
+            3.5,
+            vec![0.5, 0.25, 0.0],
+            None,
+        )
+        .unwrap();
+        pass1.transition_in = Some(ChainedDenoiseTransitionMode::Renoise);
+
+        let composed = ComposedRenderPlan {
+            route_id: "low_res_chain".into(),
+            backend: "mock".into(),
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: vec![
+                CHAINED_DENOISE_PASSES_FEATURE_ID.into(),
+                "low_res_start".into(),
+            ],
+            passes: vec![pass0, pass1],
+        };
+        let runner_plan = ChainedPassRunnerPlan::compile_from_composed(&composed, 55, 0).unwrap();
+        assert_eq!(runner_plan.passes[0].slices.len(), 2);
+        assert_eq!(runner_plan.passes[0].slices[0].geometry, Some((512, 512)));
+        assert!(runner_plan.passes[0].slices[0].request_boundary_estimate);
+        assert_eq!(runner_plan.passes[0].slices[1].geometry, Some((1024, 1024)));
+        assert_eq!(
+            runner_plan.passes[0].slices[1].transition,
+            SliceTransition::Resample
+        );
+
+        struct IntraPassHooks {
+            drivers: Vec<MockChainDriver>,
+            ms: FlowModelSampling,
+            intra_calls: Vec<(usize, usize, usize)>,
+        }
+
+        impl ChainedPassRunnerHooks<Vec<f32>> for IntraPassHooks {
+            fn driver_for_pass<'a>(
+                &'a mut self,
+                pass: &CompiledChainedPass,
+            ) -> Result<&'a dyn FamilyDriver<Vec<f32>>> {
+                Ok(&self.drivers[pass.pass_index])
+            }
+
+            fn transition_between_passes(
+                &mut self,
+                _prev_pass: &CompiledChainedPass,
+                next_pass: &CompiledChainedPass,
+                state: BoundaryState<Vec<f32>>,
+            ) -> Result<BoundaryState<Vec<f32>>> {
+                apply_chained_pass_boundary_transition(
+                    &CpuLatentOps,
+                    &self.ms,
+                    &next_pass.transition_in,
+                    state,
+                    next_pass.schedule.entry_sigma(),
+                    next_pass.pass_seed,
+                    None,
+                )
+            }
+
+            fn transition_within_pass(
+                &mut self,
+                pass: &CompiledChainedPass,
+                slice_idx: usize,
+                state: BoundaryState<Vec<f32>>,
+                _run_state: &mut DriverRunState,
+            ) -> Result<BoundaryState<Vec<f32>>> {
+                let (latent, source) = state.into_clean_estimate().map_err(|_| {
+                    Error::Unsupported("expected CleanEstimate at low_res_start boundary".into())
+                })?;
+                self.intra_calls
+                    .push((pass.pass_index, slice_idx, latent.len()));
+                // Simulate 512x512 -> 1024x1024 upsample by doubling latent length & tagging values.
+                let mut upsampled = Vec::with_capacity(latent.len() * 2);
+                for v in latent {
+                    upsampled.push(v + 10.0);
+                    upsampled.push(v + 10.0);
+                }
+                Ok(BoundaryState::CleanEstimate {
+                    latent: upsampled,
+                    source,
+                })
+            }
+        }
+
+        let mut hooks = IntraPassHooks {
+            drivers: runner_plan
+                .passes
+                .iter()
+                .map(|p| MockChainDriver::new(p.schedule.sigmas().to_vec(), true))
+                .collect(),
+            ms: FlowModelSampling::new(TimestepConvention::Sigma),
+            intra_calls: Vec::new(),
+        };
+        let cancel = CancelFlag::new();
+        let mut run_state = DriverRunState::new();
+        let (final_state, report) = execute_chained_pass_plan(
+            &runner_plan,
+            BoundaryState::XSigma(vec![1.0, 2.0]),
+            &mut hooks,
+            &cancel,
+            &[],
+            &mut run_state,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            hooks.intra_calls,
+            vec![(0, 0, 2)],
+            "transition_within_pass must run once between pass 0 slice 0 and slice 1"
+        );
+        let BoundaryState::XSigma(out_vec) = final_state else {
+            panic!("expected final XSigma state");
+        };
+        assert_eq!(
+            out_vec.len(),
+            4,
+            "transformed upsampled latent from transition_within_pass must flow into slice 1 and pass 1"
+        );
+        assert_eq!(report.total_executed_outer_steps, 6);
+        assert_eq!(report.total_boundary_evaluations, 2); // slice 0->1 and pass 0->1
+    }
+
+    #[test]
+    fn execute_chained_pass_plan_instruments_per_pass_render_runs_and_refuses_mismatch() {
+        struct RecordingObserver {
+            events: Vec<(bool, crate::MemoryPhase, usize, usize)>,
+        }
+        impl crate::PhaseObserver for RecordingObserver {
+            fn on_enter_phase(
+                &mut self,
+                phase: crate::MemoryPhase,
+                identity: &crate::render::RenderPhaseIdentity,
+            ) -> Result<()> {
+                self.events
+                    .push((true, phase, identity.pass, identity.phase));
+                Ok(())
+            }
+            fn on_leave_phase(&mut self, phase: crate::MemoryPhase) -> Result<()> {
+                self.events.push((false, phase, 0, 0));
+                Ok(())
+            }
+        }
+
+        let spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(2, 1.0),
+            ChainedDenoisePassEntry::new(2, 0.5),
+        ]);
+        let defaults =
+            ChainedDenoisePassDefaults::new(2, "euler", "normal").with_geometry(512, 512);
+        let resolved = resolve_chained_denoise_plan(
+            "test_route",
+            &spec,
+            19,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &defaults,
+            flow_schedule,
+        )
+        .unwrap();
+        let runner_plan = ChainedPassRunnerPlan::compile_from_resolved(&resolved).unwrap();
+
+        let desc = crate::ModelDescriptor {
+            id: "chain_render_run_fixture",
+            backend: "mock",
+            family: "test",
+            modality: crate::Modality::Image,
+            capabilities: crate::Capabilities::default(),
+            encoder_contract: None,
+            denoiser_output_latent_space: None,
+            control_kinds: None,
+            required_components: &[],
+        };
+        let req = crate::GenerationRequest {
+            width: 512,
+            height: 512,
+            count: 1,
+            ..Default::default()
+        };
+        let plan0 = crate::RenderPlan::base_image(
+            &desc,
+            &req,
+            crate::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 64,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: runner_plan.passes[0].schedule.sigmas().to_vec(),
+                executed_steps: 2,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let plan1 = crate::RenderPlan::base_image(
+            &desc,
+            &req,
+            crate::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 64,
+                sampler: "euler",
+                guidance: 3.5,
+                sigmas: runner_plan.passes[1].schedule.sigmas().to_vec(),
+                executed_steps: 2,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+
+        let mut obs0 = RecordingObserver { events: Vec::new() };
+        let mut obs1 = RecordingObserver { events: Vec::new() };
+        let run0 = RenderRun::with_phase_observer(&plan0, &req.cancel, Some(&mut obs0));
+        let run1 = RenderRun::with_phase_observer(&plan1, &req.cancel, Some(&mut obs1));
+        run0.encode(|| Ok::<_, Error>(())).unwrap();
+        run0.begin_rendering().unwrap();
+        run1.encode(|| Ok::<_, Error>(())).unwrap();
+        run1.begin_rendering().unwrap();
+
+        // Mismatched runs slice length (1 run for 2 passes) refuses cleanly before mutating state.
+        let mut hooks_mismatch = MockChainHooks {
+            drivers: runner_plan
+                .passes
+                .iter()
+                .map(|p| MockChainDriver::new(p.schedule.sigmas().to_vec(), true))
+                .collect(),
+            ms: FlowModelSampling::new(TimestepConvention::Sigma),
+            log: Vec::new(),
+            fail_begin_pass: None,
+            force_noisy_into_renoise: false,
+        };
+        let mut st_bad = DriverRunState::new();
+        let err = execute_chained_pass_plan(
+            &runner_plan,
+            BoundaryState::XSigma(vec![0.5, 0.5]),
+            &mut hooks_mismatch,
+            &req.cancel,
+            &[&run0],
+            &mut st_bad,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(
+            err.to_string().contains("expected 0 or 2 RenderRun"),
+            "{err}"
+        );
+
+        // Providing one RenderRun per pass instruments both passes cleanly without phase mismatch.
+        let mut hooks = MockChainHooks {
+            drivers: runner_plan
+                .passes
+                .iter()
+                .map(|p| MockChainDriver::new(p.schedule.sigmas().to_vec(), true))
+                .collect(),
+            ms: FlowModelSampling::new(TimestepConvention::Sigma),
+            log: Vec::new(),
+            fail_begin_pass: None,
+            force_noisy_into_renoise: false,
+        };
+        let mut st = DriverRunState::new();
+        let (_out, report) = execute_chained_pass_plan(
+            &runner_plan,
+            BoundaryState::XSigma(vec![0.5, 0.5]),
+            &mut hooks,
+            &req.cancel,
+            &[&run0, &run1],
+            &mut st,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.total_executed_outer_steps, 4);
+        drop((run0, run1));
+        assert!(
+            obs0.events.iter().any(|&(enter, phase, _, phase_idx)| enter
+                && phase == crate::MemoryPhase::Denoise
+                && phase_idx == 0),
+            "pass 0 RenderRun observer must see Denoise phase 0 entry"
+        );
+        assert!(
+            obs1.events.iter().any(|&(enter, phase, _, phase_idx)| enter
+                && phase == crate::MemoryPhase::Denoise
+                && phase_idx == 0),
+            "pass 1 RenderRun observer must see Denoise phase 0 entry"
+        );
+    }
+
+    #[test]
+    fn explicit_seed_policy_serializes_as_decimal_string_and_refuses_bare_number() {
+        let big_seed: u64 = (1u64 << 55) + 7;
+        let policy = ChainedDenoiseSeedPolicy::Explicit { seed: big_seed };
+        let val = serde_json::to_value(policy).unwrap();
+        assert_eq!(val["kind"], "explicit");
+        assert!(val["seed"].is_string());
+        assert_eq!(val["seed"], big_seed.to_string());
+
+        let roundtripped: ChainedDenoiseSeedPolicy = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtripped, policy);
+
+        // Bare JSON number must be refused so > 2^53 seeds cannot silently round in JS.
+        let bare = serde_json::json!({ "kind": "explicit", "seed": big_seed });
+        assert!(serde_json::from_value::<ChainedDenoiseSeedPolicy>(bare).is_err());
+    }
+
+    #[test]
+    fn versioned_wire_types_deny_unknown_fields_and_from_json_validates_persisted_plan() {
+        // Unknown fields fail closed across wire structs & enums + PhaseAdapter.
+        assert!(serde_json::from_str::<ChainedDenoisePassesSpec>(
+            r#"{"version":1,"passes":[{"steps":4}],"extra":true}"#
+        )
+        .is_err());
+        assert!(
+            serde_json::from_str::<ChainedDenoisePassEntry>(r#"{"steps":4,"unknown_knob":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<ChainedDenoiseTransitionMode>(
+            r#"{"kind":"renoise","extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ChainedDenoiseTransitionMode>(
+            r#"{"kind":"pixel_round_trip","width":512,"height":512,"extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ChainedDenoiseSeedPolicy>(
+            r#"{"kind":"absolute_domain_separated","extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ChainedDenoiseSeedPolicy>(
+            r#"{"kind":"explicit","seed":"42","extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<PhaseAdapter>(
+            r#"{"adapter":0,"weight":0.5,"unexpected":"x"}"#
+        )
+        .is_err());
+
+        // Build a valid persisted plan and mutate each invariant to prove from_json_str fails closed.
+        let spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(3, 1.0),
+            ChainedDenoisePassEntry::new(2, 0.5),
+        ]);
+        let defaults =
+            ChainedDenoisePassDefaults::new(4, "euler", "normal").with_geometry(512, 512);
+        let plan = resolve_chained_denoise_plan(
+            "test_route",
+            &spec,
+            123,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &defaults,
+            flow_schedule,
+        )
+        .unwrap();
+        let valid_val = serde_json::to_value(&plan).unwrap();
+
+        // Unknown top-level / pass-level field.
+        let mut extra_top = valid_val.clone();
+        extra_top["extra_field"] = serde_json::json!(1);
+        assert!(ResolvedChainedDenoisePlan::from_json_str(&extra_top.to_string()).is_err());
+
+        let mut extra_pass = valid_val.clone();
+        extra_pass["passes"][0]["extra_field"] = serde_json::json!(1);
+        assert!(ResolvedChainedDenoisePlan::from_json_str(&extra_pass.to_string()).is_err());
+
+        // Empty sigmas (would panic in entry_sigma() if unvalidated).
+        let mut empty_sigmas = valid_val.clone();
+        empty_sigmas["passes"][0]["schedule"]["sigmas"] = serde_json::json!([]);
+        assert!(ResolvedChainedDenoisePlan::from_json_str(&empty_sigmas.to_string()).is_err());
+
+        // Non-monotone sigmas.
+        let mut bad_mono = valid_val.clone();
+        bad_mono["passes"][0]["schedule"]["sigmas"] = serde_json::json!([0.5, 0.9, 0.2, 0.0]);
+        assert!(ResolvedChainedDenoisePlan::from_json_str(&bad_mono.to_string()).is_err());
+
+        // Bad sc20414_disposition_version.
+        let mut bad_disp = valid_val.clone();
+        bad_disp["sc20414_disposition_version"] = serde_json::json!(99);
+        assert!(ResolvedChainedDenoisePlan::from_json_str(&bad_disp.to_string()).is_err());
+
+        // Bad outer_step_offset.
+        let mut bad_offset = valid_val.clone();
+        bad_offset["passes"][1]["outer_step_offset"] = serde_json::json!(999);
+        assert!(ResolvedChainedDenoisePlan::from_json_str(&bad_offset.to_string()).is_err());
+
+        // Bad total_executed_outer_steps.
+        let mut bad_total = valid_val.clone();
+        bad_total["total_executed_outer_steps"] = serde_json::json!(999);
+        assert!(ResolvedChainedDenoisePlan::from_json_str(&bad_total.to_string()).is_err());
+
+        // Carry-after-Renoise in persisted JSON.
+        let mut carry_after_renoise = valid_val.clone();
+        carry_after_renoise["passes"][1]["history_policy"] = serde_json::json!("carry");
+        assert!(
+            ResolvedChainedDenoisePlan::from_json_str(&carry_after_renoise.to_string()).is_err()
+        );
+
+        // NaN in persisted JSON / in-memory plan.
+        let mut nan_plan = plan.clone();
+        nan_plan.passes[0].guidance = Some(f32::NAN);
+        assert!(nan_plan.validate().is_err());
+        assert!(ResolvedChainedDenoisePlan::from_json_str(
+            &valid_val
+                .to_string()
+                .replace("\"denoise\":1.0", "\"denoise\":NaN")
+        )
+        .is_err());
+
+        // Report structs also deny unknown fields.
+        let report = ChainedDenoiseExecutionReport {
+            recipe_id: CHAINED_DENOISE_PASSES_FEATURE_ID.into(),
+            version: CHAINED_DENOISE_PASSES_SCHEMA_VERSION,
+            sc20414_disposition_version: SC20414_DISPOSITION_VERSION,
+            base_seed: 1,
+            sample_index: 0,
+            total_executed_outer_steps: 1,
+            total_internal_evaluations: 1,
+            total_boundary_evaluations: 0,
+            passes: vec![ChainedDenoisePassReport {
+                pass_index: 0,
+                pass_role: "user_pass_0".into(),
+                schedule_source: ScheduleSourceKind::FreshPerPass,
+                executed_steps: 1,
+                outer_step_offset: 0,
+                internal_evaluations: 1,
+                boundary_evaluations: 0,
+                sampler: "euler".into(),
+                scheduler: "normal".into(),
+                denoise: 1.0,
+                transition_in: ChainedDenoiseTransitionMode::Start,
+                history_policy: DriverHistoryPolicy::Reset,
+                history_resets_after_pass: 0,
+                stochastic_draw_index_after_pass: 1,
+                pass_seed: 1,
+                renoise_seed: 2,
+            }],
+        };
+        let mut rep_val = serde_json::to_value(&report).unwrap();
+        rep_val["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ChainedDenoiseExecutionReport>(rep_val).is_err());
+        let mut pass_rep_val = serde_json::to_value(&report.passes[0]).unwrap();
+        pass_rep_val["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ChainedDenoisePassReport>(pass_rep_val).is_err());
+    }
+
+    #[test]
+    fn chained_latent_resample_uses_previous_pass_geometry_and_checks_overflow() {
+        let mut pass1 = ChainedDenoisePassEntry::new(2, 0.5);
+        pass1.transition = Some(ChainedDenoiseTransitionMode::PixelRoundTrip {
+            width: 1024,
+            height: 1024,
+        });
+        let mut pass2 = ChainedDenoisePassEntry::new(2, 0.5);
+        pass2.transition = Some(ChainedDenoiseTransitionMode::LatentResample {
+            spatial_factor: (2, 2),
+            temporal_factor: 1,
+        });
+        let spec =
+            ChainedDenoisePassesSpec::new(vec![ChainedDenoisePassEntry::new(2, 1.0), pass1, pass2]);
+        let defaults =
+            ChainedDenoisePassDefaults::new(2, "euler", "normal").with_geometry(512, 512);
+        let resolved = resolve_chained_denoise_plan(
+            "test_route",
+            &spec,
+            42,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &defaults,
+            flow_schedule,
+        )
+        .unwrap();
+        assert_eq!(resolved.passes[0].geometry, Some((512, 512)));
+        assert_eq!(resolved.passes[1].geometry, Some((1024, 1024)));
+        assert_eq!(
+            resolved.passes[2].geometry,
+            Some((2048, 2048)),
+            "LatentResample must multiply prior pass geometry (1024x1024 -> 2048x2048)"
+        );
+
+        // Overflow refuses with Error::Unsupported instead of wrapping/panicking.
+        let mut overflow_pass = ChainedDenoisePassEntry::new(2, 0.5);
+        overflow_pass.transition = Some(ChainedDenoiseTransitionMode::LatentResample {
+            spatial_factor: (2, 1),
+            temporal_factor: 1,
+        });
+        let overflow_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(2, 1.0),
+            overflow_pass,
+        ]);
+        let huge_defaults =
+            ChainedDenoisePassDefaults::new(2, "euler", "normal").with_geometry(u32::MAX, 512);
+        let err = resolve_chained_denoise_plan(
+            "test_route",
+            &overflow_spec,
+            42,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &huge_defaults,
+            flow_schedule,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
+
+    #[test]
+    fn validate_chained_pass_stream_boundary_preserves_unclamped_ve_edm_sigma() {
+        let video_spec = StreamSpec {
+            id: StreamId::Video,
+            latent_space: StreamLatentDescriptor {
+                channels: 4,
+                spatial_compression: (8, 8),
+                temporal_scale: 1,
+                patch_layout: "unpacked".into(),
+                normalization: "identity".into(),
+            },
+            geometry: StreamGeometry::VideoGrid {
+                width: 512,
+                height: 512,
+                latent_frames: 1,
+                latent_height: 64,
+                latent_width: 64,
+                channels: 4,
+            },
+            token_time_policy: crate::multistream::PerTokenTimePolicy::Uniform,
+        };
+        let bundle = StreamBundleSpec::new("sdxl_ve", vec![video_spec]).unwrap();
+
+        let spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry::new(2, 1.0),
+            ChainedDenoisePassEntry::new(2, 1.0),
+        ]);
+        let defaults = ChainedDenoisePassDefaults::new(2, "euler", "karras")
+            .with_prediction(PredictionType::Eps);
+        let resolved = resolve_chained_denoise_plan(
+            "sdxl_ve_route",
+            &spec,
+            7,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &defaults,
+            |_pass, _sched, _steps| Ok(vec![14.6, 5.0, 0.0]),
+        )
+        .unwrap();
+
+        let clean = BoundaryState::CleanEstimate {
+            latent: vec![1.0_f32],
+            source: EstimateSource::EndpointEvaluation,
+        };
+        let tr = validate_chained_pass_stream_boundary(
+            &resolved.passes[1],
+            &bundle,
+            &[(StreamId::Video, &clean)],
+        )
+        .unwrap();
+        assert_eq!(tr.kind, StreamTransitionKind::Renoise { sigma: 14.6 });
     }
 }

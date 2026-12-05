@@ -406,6 +406,7 @@ pub struct GenerationPhase {
 /// [`crate::LoadSpec::adapters`]); a phase selects which of them are active and at what weight — so a
 /// two-phase job can run base-only, then base+adapter, without reloading the model.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhaseAdapter {
     /// Index into the load-time adapter stack ([`crate::LoadSpec::adapters`], in the order the loader
     /// received them) this phase activates. Referencing by index keeps the request contract

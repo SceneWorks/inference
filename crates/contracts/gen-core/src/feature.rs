@@ -3208,6 +3208,8 @@ pub struct ComposedPassPlan {
     pub produced_reference: Option<ProducedReference>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub transition_in: Option<crate::ChainedDenoiseTransitionMode>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub estimate_source: Option<EstimateSource>,
     pub history_policy: crate::DriverHistoryPolicy,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub seed_policy: Option<crate::ChainedDenoiseSeedPolicy>,
@@ -3284,6 +3286,7 @@ impl ComposedPassPlan {
             guidance_operator: None,
             produced_reference,
             transition_in: None,
+            estimate_source: None,
             history_policy: crate::DriverHistoryPolicy::Reset,
             seed_policy: None,
             phases: vec![ComposedDenoisePhase {
@@ -3343,6 +3346,7 @@ impl ComposedPassPlan {
             guidance_operator: None,
             produced_reference: None,
             transition_in: None,
+            estimate_source: None,
             history_policy: crate::DriverHistoryPolicy::Reset,
             seed_policy: None,
             phases: vec![ComposedDenoisePhase {
@@ -3380,6 +3384,16 @@ impl ComposedPassPlan {
                 "phase transition step {step} must lie in 1..{}",
                 self.executed_steps
             )));
+        }
+        if self.pixel_stride == 0
+            && matches!(
+                action,
+                PhaseTransitionAction::CleanEstimateSpatialResizeRenoise { .. }
+            )
+        {
+            return Err(Error::Unsupported(
+                "composed pass with pixel_stride == 0 (audio/non-spatial) cannot apply CleanEstimateSpatialResizeRenoise transition".into(),
+            ));
         }
         let boundary_sigma = self.sigmas[step];
         match self.transitions.binary_search_by_key(&step, |t| t.step) {
@@ -3422,6 +3436,11 @@ impl ComposedPassPlan {
                 _ => None,
             })
         });
+        if self.pixel_stride == 0 && low_res_transition.is_some() {
+            return Err(Error::Unsupported(
+                "composed pass with pixel_stride == 0 (audio/non-spatial) cannot apply CleanEstimateSpatialResizeRenoise transition".into(),
+            ));
+        }
         let expert_transition = self.transitions.iter().find_map(|t| {
             t.actions.iter().find_map(|action| match action {
                 PhaseTransitionAction::ExpertSwitch {
@@ -3444,9 +3463,15 @@ impl ComposedPassPlan {
                 Some((split_step, low_w, low_h)) if end_step <= split_step => (low_w, low_h),
                 _ => (self.target_width, self.target_height),
             };
-            let packed_tokens = (width / self.pixel_stride)
-                .checked_mul(height / self.pixel_stride)
-                .ok_or_else(|| Error::Unsupported("packed token count overflow".into()))?;
+            let packed_tokens = match (
+                width.checked_div(self.pixel_stride),
+                height.checked_div(self.pixel_stride),
+            ) {
+                (Some(w_tokens), Some(h_tokens)) => w_tokens
+                    .checked_mul(h_tokens)
+                    .ok_or_else(|| Error::Unsupported("packed token count overflow".into()))?,
+                _ => 0,
+            };
             let active_expert = match &expert_transition {
                 Some((split_step, from_expert, to_expert)) => {
                     if end_step <= *split_step {
@@ -3841,7 +3866,7 @@ impl FeatureSpec for ChainedDenoisePassesFeature {
             .first()
             .cloned()
             .ok_or_else(|| Error::Unsupported("composed plan has no base pass 0".into()))?;
-        let is_audio = base_pass.pixel_stride == 0;
+        let is_audio = route.modality == Modality::Audio || base_pass.pixel_stride == 0;
         let default_steps = u32::try_from(base_pass.executed_steps).unwrap_or(1).max(1);
 
         let mut compiled_passes: Vec<ComposedPassPlan> = Vec::with_capacity(spec.passes.len());
@@ -3879,6 +3904,26 @@ impl FeatureSpec for ChainedDenoisePassesFeature {
                 },
             )?;
 
+            if is_audio {
+                match &transition_in {
+                    crate::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
+                        return Err(Error::Unsupported(format!(
+                            "{}: chained_denoise_passes pass {index} cannot use PixelRoundTrip({width}x{height}) on audio/non-spatial route",
+                            route.route_id
+                        )));
+                    }
+                    crate::ChainedDenoiseTransitionMode::LatentResample {
+                        spatial_factor, ..
+                    } if *spatial_factor != (1, 1) => {
+                        return Err(Error::Unsupported(format!(
+                            "{}: chained_denoise_passes pass {index} cannot use spatial LatentResample(spatial_factor={spatial_factor:?}) on audio/non-spatial route",
+                            route.route_id
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
             let (pass_width, pass_height) = match &transition_in {
                 crate::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
                     (*width, *height)
@@ -3887,12 +3932,25 @@ impl FeatureSpec for ChainedDenoisePassesFeature {
                     if !is_audio =>
                 {
                     let prev = compiled_passes.last().unwrap_or(&base_pass);
-                    (
-                        prev.target_width
-                            .saturating_mul(u32::from(spatial_factor.0)),
-                        prev.target_height
-                            .saturating_mul(u32::from(spatial_factor.1)),
-                    )
+                    let next_w = prev
+                        .target_width
+                        .checked_mul(u32::from(spatial_factor.0))
+                        .ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "{}: chained_denoise_passes pass {index} LatentResample width overflow ({} * {})",
+                                route.route_id, prev.target_width, spatial_factor.0
+                            ))
+                        })?;
+                    let next_h = prev
+                        .target_height
+                        .checked_mul(u32::from(spatial_factor.1))
+                        .ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "{}: chained_denoise_passes pass {index} LatentResample height overflow ({} * {})",
+                                route.route_id, prev.target_height, spatial_factor.1
+                            ))
+                        })?;
+                    (next_w, next_h)
                 }
                 _ => {
                     let prev = compiled_passes.last().unwrap_or(&base_pass);
@@ -3969,6 +4027,7 @@ impl FeatureSpec for ChainedDenoisePassesFeature {
             compiled.scheduler = Some(scheduler);
             compiled.denoise = denoise;
             compiled.transition_in = Some(transition_in);
+            compiled.estimate_source = entry.estimate_source;
             compiled.history_policy = history_policy;
             compiled.seed_policy = Some(seed_policy);
             compiled.guidance_operator = entry.guidance_operator;
@@ -9344,5 +9403,284 @@ mod tests {
                 FeatureInapplicabilityCode::MissingRenderPlan,
             ]
         );
+
+        // Finding 5: audio ComposedPassPlan (pixel_stride == 0) must NOT divide-by-zero on
+        // insert_boundary_action, and must refuse CleanEstimateSpatialResizeRenoise.
+        let mut audio_pass = ComposedPassPlan::single_phase_audio(
+            0,
+            64,
+            "euler",
+            7.0,
+            (0..=8).map(|i| 1.0 - (i as f32) / 8.0).collect(),
+            [
+                RenderStage::Schedule,
+                RenderStage::PromptPrep,
+                RenderStage::Encode,
+                RenderStage::Init,
+                RenderStage::Enter,
+                RenderStage::Denoise,
+                RenderStage::Exit,
+                RenderStage::PostLatent,
+                RenderStage::Decode,
+                RenderStage::Output,
+            ],
+        )
+        .unwrap();
+        audio_pass
+            .insert_boundary_action(4, PhaseTransitionAction::InertSplit)
+            .expect(
+                "non-spatial boundary action on audio pass must succeed without divide-by-zero",
+            );
+        assert_eq!(audio_pass.phases.len(), 2);
+        assert_eq!(audio_pass.phases[0].packed_tokens, 0);
+        assert_eq!(audio_pass.phases[1].packed_tokens, 0);
+
+        let spatial_err = audio_pass
+            .insert_boundary_action(
+                2,
+                PhaseTransitionAction::CleanEstimateSpatialResizeRenoise {
+                    scale_bits: 0.5_f32.to_bits(),
+                    from_width: 512,
+                    from_height: 512,
+                    to_width: 1024,
+                    to_height: 1024,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(spatial_err, Error::Unsupported(_)));
+        assert!(
+            spatial_err.to_string().contains("pixel_stride == 0"),
+            "{spatial_err}"
+        );
+
+        // Finding 5: audio routes must refuse PixelRoundTrip and spatial LatentResample,
+        // while still allowing temporal-only LatentResample (spatial_factor == (1, 1)).
+        let make_audio_base = || ComposedRenderPlan {
+            route_id: audio_diff.route_id.clone(),
+            backend: audio_diff.backend.clone(),
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: Vec::new(),
+            passes: vec![ComposedPassPlan::single_phase_audio(
+                0,
+                64,
+                "euler",
+                7.0,
+                (0..=8).map(|i| 1.0 - (i as f32) / 8.0).collect(),
+                [
+                    RenderStage::Schedule,
+                    RenderStage::PromptPrep,
+                    RenderStage::Encode,
+                    RenderStage::Init,
+                    RenderStage::Enter,
+                    RenderStage::Denoise,
+                    RenderStage::Exit,
+                    RenderStage::PostLatent,
+                    RenderStage::Decode,
+                    RenderStage::Output,
+                ],
+            )
+            .unwrap()],
+        };
+
+        let mut audio_pixel_pass = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        audio_pixel_pass.transition = Some(crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
+            width: 512,
+            height: 512,
+        });
+        let err = registry
+            .compose(
+                &audio_diff,
+                make_audio_base(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(8, 1.0),
+                            audio_pixel_pass,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("PixelRoundTrip"), "{err}");
+
+        let mut audio_spatial_resample = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        audio_spatial_resample.transition =
+            Some(crate::ChainedDenoiseTransitionMode::LatentResample {
+                spatial_factor: (2, 1),
+                temporal_factor: 1,
+            });
+        let err = registry
+            .compose(
+                &audio_diff,
+                make_audio_base(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(8, 1.0),
+                            audio_spatial_resample,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("spatial LatentResample"), "{err}");
+
+        let mut audio_temporal_resample = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        audio_temporal_resample.transition =
+            Some(crate::ChainedDenoiseTransitionMode::LatentResample {
+                spatial_factor: (1, 1),
+                temporal_factor: 2,
+            });
+        let ok = registry
+            .compose(
+                &audio_diff,
+                make_audio_base(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(8, 1.0),
+                            audio_temporal_resample,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap();
+        assert_eq!(ok.passes.len(), 2);
+    }
+
+    #[test]
+    fn sw7045_rewrite_plan_chains_latent_resample_geometry_checks_overflow_and_preserves_estimate_source(
+    ) {
+        let route = synthetic_full_route();
+        let registry = FeatureRegistry::standard();
+
+        // Finding 8 + Finding 10: [Start(512x512), PixelRoundTrip(1024x1024), LatentResample(2, 2)]
+        // -> 2048x2048, and estimate_source survives rewrite_plan -> compile_from_composed.
+        let mut base_512 = synthetic_base_plan(&route, 10);
+        base_512.passes[0] = ComposedPassPlan::single_phase(
+            0,
+            512,
+            512,
+            16,
+            64,
+            "euler",
+            3.5,
+            (0..=10).map(|i| 1.0 - (i as f32) / 10.0).collect(),
+            None,
+        )
+        .unwrap();
+
+        let mut pass1 = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        pass1.transition = Some(crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
+            width: 1024,
+            height: 1024,
+        });
+        pass1.estimate_source = Some(EstimateSource::PreviousEvaluation);
+
+        let mut pass2 = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        pass2.transition = Some(crate::ChainedDenoiseTransitionMode::LatentResample {
+            spatial_factor: (2, 2),
+            temporal_factor: 1,
+        });
+        pass2.estimate_source = Some(EstimateSource::EndpointEvaluation);
+
+        let composed = registry
+            .compose(
+                &route,
+                base_512,
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(4, 1.0),
+                            pass1,
+                            pass2,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap();
+
+        assert_eq!(
+            (
+                composed.passes[0].target_width,
+                composed.passes[0].target_height
+            ),
+            (512, 512)
+        );
+        assert_eq!(
+            (
+                composed.passes[1].target_width,
+                composed.passes[1].target_height
+            ),
+            (1024, 1024)
+        );
+        assert_eq!(
+            (
+                composed.passes[2].target_width,
+                composed.passes[2].target_height
+            ),
+            (2048, 2048)
+        );
+        assert_eq!(
+            composed.passes[1].estimate_source,
+            Some(EstimateSource::PreviousEvaluation)
+        );
+        assert_eq!(
+            composed.passes[2].estimate_source,
+            Some(EstimateSource::EndpointEvaluation)
+        );
+
+        let runner = crate::ChainedPassRunnerPlan::compile_from_composed(&composed, 99, 0).unwrap();
+        assert_eq!(runner.passes[2].geometry, Some((2048, 2048)));
+        assert_eq!(
+            runner.passes[1].estimate_source,
+            Some(EstimateSource::PreviousEvaluation)
+        );
+        assert_eq!(
+            runner.passes[2].estimate_source,
+            Some(EstimateSource::EndpointEvaluation)
+        );
+
+        // Overflow on LatentResample refuses with Error::Unsupported in rewrite_plan.
+        let mut overflow_pass1 = crate::ChainedDenoisePassEntry::new(2, 0.5);
+        overflow_pass1.transition = Some(crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
+            width: u32::MAX - 15, // multiple of 16
+            height: 512,
+        });
+        let mut overflow_pass2 = crate::ChainedDenoisePassEntry::new(2, 0.5);
+        overflow_pass2.transition = Some(crate::ChainedDenoiseTransitionMode::LatentResample {
+            spatial_factor: (2, 1),
+            temporal_factor: 1,
+        });
+        let err = registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 10),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(2, 1.0),
+                            overflow_pass1,
+                            overflow_pass2,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("overflow"), "{err}");
     }
 }
