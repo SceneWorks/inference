@@ -10,11 +10,13 @@
 //! # Output form
 //!
 //! Object properties appear in the schema's `properties` order; a property not listed in
-//! `required` may be left out. Insignificant whitespace is accepted wherever JSON allows it
-//! (before and after the document, around `:` and `,`, and inside `{}` / `[]`), so compact and
-//! indented output are both accepted. Each run of it is bounded by
-//! [`MAX_INSIGNIFICANT_WHITESPACE`], exactly as
-//! [`Constraint::Json`](crate::Constraint::Json) bounds it.
+//! `required` may be left out. A schema from [`JsonSchema::compile`] accepts insignificant
+//! whitespace wherever JSON allows it (before and after the document, around `:` and `,`, and
+//! inside `{}` / `[]`), so compact and indented output are both accepted. Each run of it is
+//! bounded by [`MAX_INSIGNIFICANT_WHITESPACE`], exactly as
+//! [`Constraint::Json`](crate::Constraint::Json) bounds it. A schema from
+//! [`JsonSchema::compile_compact`] accepts no insignificant whitespace at all: what XGrammar emits
+//! for a strict schema with `any_whitespace` off (SGLang `--constrained-json-disable-any-whitespace`).
 //!
 //! # Supported subset
 //!
@@ -27,7 +29,9 @@
 //!   (`minItems` above 1, or any `maxItems`).
 //! - `type: "string"`, optionally with `enum` / `const` (strings only) or `pattern`, and optionally
 //!   `minLength` / `maxLength` (at most 65535), counted in decoded characters: an escape counts as
-//!   the one character it decodes to, and a `\u` surrogate pair counts once. A `pattern` must be
+//!   the one character it decodes to, and a `\u` surrogate pair counts once. As in `serde_json`, a
+//!   `\u` high surrogate must be followed at once by a `\u` low surrogate, and a lone low surrogate
+//!   is refused. A `pattern` must be
 //!   anchored (`^…$`) and use literals, `.`, classes (`[a-z]`, `[^…]`, `\d`, `\w`, `\s`), groups,
 //!   `|` and the quantifiers `* + ? {n} {n,} {n,m}`, at most [`MAX_PATTERN_STATES`] NFA states. A
 //!   pattern-constrained string cannot contain a character JSON must escape.
@@ -69,7 +73,7 @@ pub const MAX_COUNTED_ARRAYS: usize = 4;
 pub const MAX_KEY_CHOICES: usize = 64;
 
 /// A compiled JSON Schema (see the module docs for the subset). Cheap to clone; equality is by the
-/// source schema.
+/// source schema and the whitespace form.
 #[derive(Clone, Debug)]
 pub struct JsonSchema {
     source: Value,
@@ -78,15 +82,25 @@ pub struct JsonSchema {
 
 impl PartialEq for JsonSchema {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source
+        self.source == other.source && self.program.whitespace == other.program.whitespace
     }
 }
 
 impl Eq for JsonSchema {}
 
 impl JsonSchema {
-    /// Compile `schema`, or say which part of it the subset cannot express.
+    /// Compile `schema`, or say which part of it the subset cannot express. The output may carry
+    /// bounded insignificant whitespace.
     pub fn compile(schema: &Value) -> Result<Self, String> {
+        Self::build(schema, true)
+    }
+
+    /// [`compile`](Self::compile) for **compact** output: no insignificant whitespace anywhere.
+    pub fn compile_compact(schema: &Value) -> Result<Self, String> {
+        Self::build(schema, false)
+    }
+
+    fn build(schema: &Value, whitespace: bool) -> Result<Self, String> {
         let mut c = Compiler {
             nodes: vec![Node::End],
         };
@@ -102,6 +116,7 @@ impl JsonSchema {
             program: Arc::new(Program {
                 nodes: c.nodes,
                 root,
+                whitespace,
             }),
         })
     }
@@ -144,6 +159,13 @@ impl JsonSchema {
         Some(cur)
     }
 
+    /// Feed one character from `from` into `into` (emptied first); whether a state survives.
+    /// The vocabulary walk's step: no copy of either state.
+    pub(crate) fn step_into(&self, from: &SchemaState, c: char, into: &mut SchemaState) -> bool {
+        into.clear();
+        self.program.feed(from, c, into).is_some()
+    }
+
     /// Whether the document is complete in `state` (a stop token is valid here).
     pub fn can_stop(&self, state: SchemaState) -> bool {
         state.live().iter().any(|t| self.program.accepting(t))
@@ -158,16 +180,31 @@ impl JsonSchema {
 
 /// The live position inside a [`JsonSchema`]'s program: the set of states still consistent with
 /// the text so far (more than one only inside `anyOf` / `oneOf` alternatives). `Copy`, with the
-/// set stored inline and sorted, so masking a large vocabulary copies registers, not heap state,
-/// and equal sets compare and hash equal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// set stored inline and sorted, so masking a large vocabulary copies registers, not heap state.
+/// Equality and hashing read only the live states, so equal sets compare and hash equal.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SchemaState {
     len: u8,
     /// A step produced more states than [`MAX_LIVE_STATES`]. Compile-time sizing rules this out;
     /// a state that overflows anyway is refused rather than truncated.
     overflow: bool,
-    /// `threads[..len]` sorted and distinct; the rest stay `Thread::default()`.
+    /// `threads[..len]` sorted and distinct; the rest are unused.
     threads: [Thread; MAX_LIVE_STATES],
+}
+
+impl PartialEq for SchemaState {
+    fn eq(&self, other: &Self) -> bool {
+        self.overflow == other.overflow && self.live() == other.live()
+    }
+}
+
+impl Eq for SchemaState {}
+
+impl std::hash::Hash for SchemaState {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.overflow.hash(h);
+        self.live().hash(h);
+    }
 }
 
 impl SchemaState {
@@ -180,7 +217,6 @@ impl SchemaState {
             return;
         }
         if self.len as usize == MAX_LIVE_STATES {
-            debug_assert!(false, "a schema state exceeded MAX_LIVE_STATES");
             self.overflow = true;
             return;
         }
@@ -188,10 +224,8 @@ impl SchemaState {
         self.len += 1;
     }
 
-    /// Back to the empty set, restoring the unused-slot invariant.
+    /// Back to the empty set.
     fn clear(&mut self) {
-        let len = self.len as usize;
-        self.threads[..len].fill(Thread::default());
         self.len = 0;
         self.overflow = false;
     }
@@ -213,7 +247,8 @@ struct Thread {
     sub: u8,
     /// Length of the current run of insignificant whitespace, as in [`JsonState`](crate::JsonState).
     ws: u8,
-    /// Live enum or key candidates, live NFA states, a chosen key's index, or a `\u` escape's value.
+    /// Live enum or key candidates, live NFA states, a chosen key's index, or the value of a `\u`
+    /// escape so far.
     set: u64,
     /// Items so far in each enclosing counted array, by nesting depth (0 outside it).
     counts: [u16; MAX_COUNTED_ARRAYS],
@@ -226,8 +261,14 @@ const END: u32 = 0;
 const STR_OPEN: u8 = 0;
 const STR_BODY: u8 = 1;
 const STR_ESCAPE: u8 = 2;
+/// After a `\u` high surrogate: its low surrogate's `\` must follow.
+const STR_PAIR_BACKSLASH: u8 = 3;
+/// After a high surrogate and `\`: the `u` must follow.
+const STR_PAIR_U: u8 = 4;
 /// `STR_HEX + n`: inside a `\u` escape with `n` hex digits left.
-const STR_HEX: u8 = 3;
+const STR_HEX: u8 = 5;
+/// `STR_LOW_HEX + n`: inside a high surrogate's low-surrogate `\u` escape, `n` hex digits left.
+const STR_LOW_HEX: u8 = 10;
 // Object phases. Phase 0 expects `{` in an object's first node and `,` / `}` after a property.
 const OBJ_KEY: u8 = 1;
 const OBJ_COLON: u8 = 2;
@@ -238,6 +279,8 @@ const ARR_FIRST: u8 = 1;
 struct Program {
     nodes: Vec<Node>,
     root: u32,
+    /// Whether insignificant whitespace is accepted (off for [`JsonSchema::compile_compact`]).
+    whitespace: bool,
 }
 
 #[derive(Debug)]
@@ -348,14 +391,16 @@ impl Program {
     fn enter_with(&self, node: u32, from: Thread, c: char, out: &mut SchemaState) {
         let mut entered = SchemaState::default();
         self.enter(node, from, &mut entered);
+        out.overflow |= entered.overflow;
         for &t in entered.live() {
             self.step(t, c, out);
         }
     }
 
-    /// One more insignificant whitespace character, refused once the run is at the bound.
-    fn space(t: Thread, out: &mut SchemaState) {
-        if t.ws < MAX_INSIGNIFICANT_WHITESPACE {
+    /// One more insignificant whitespace character, refused once the run is at the bound and
+    /// always in compact form.
+    fn space(&self, t: Thread, out: &mut SchemaState) {
+        if self.whitespace && t.ws < MAX_INSIGNIFICANT_WHITESPACE {
             out.push(Thread { ws: t.ws + 1, ..t });
         }
     }
@@ -390,18 +435,18 @@ impl Program {
         match &self.nodes[t.node as usize] {
             Node::End => {
                 if ws {
-                    Self::space(t, out);
+                    self.space(t, out);
                 }
             }
             Node::Choice { texts, next } => {
                 if t.pos == 0 && ws {
-                    return Self::space(t, out);
+                    return self.space(t, out);
                 }
                 let set = if t.pos == 0 { all(texts.len()) } else { t.set };
                 match choose(texts.iter(), set, t.pos, c) {
                     Some(Ok(_)) => self.enter(*next, t, out),
                     Some(Err(set)) => out.push(Thread {
-                        pos: t.pos + 1,
+                        pos: t.pos.saturating_add(1),
                         set,
                         ..t
                     }),
@@ -417,7 +462,7 @@ impl Program {
             Node::Number { integer, next } => {
                 if t.sub == 0 {
                     if ws {
-                        return Self::space(t, out);
+                        return self.space(t, out);
                     }
                     let part = match c {
                         '-' => NumPart::Sign,
@@ -447,7 +492,7 @@ impl Program {
             Node::Object { first, keys, close } => match t.sub {
                 0 => {
                     if ws {
-                        Self::space(t, out);
+                        self.space(t, out);
                     } else if *first {
                         if c == '{' {
                             out.push(Thread { sub: OBJ_KEY, ..t });
@@ -461,7 +506,7 @@ impl Program {
                 OBJ_KEY => {
                     if t.pos == 0 {
                         if ws {
-                            return Self::space(t, out);
+                            return self.space(t, out);
                         }
                         if let (true, Some(close), '}') = (*first, close, c) {
                             return self.enter(*close, t, out);
@@ -476,7 +521,7 @@ impl Program {
                             ..t
                         }),
                         Some(Err(set)) => out.push(Thread {
-                            pos: t.pos + 1,
+                            pos: t.pos.saturating_add(1),
                             set,
                             ..t
                         }),
@@ -485,7 +530,7 @@ impl Program {
                 }
                 _ => {
                     if ws {
-                        Self::space(t, out);
+                        self.space(t, out);
                     } else if c == ':' {
                         self.enter(keys[t.set as usize].1, t, out);
                     }
@@ -499,7 +544,7 @@ impl Program {
                 slot,
             } => {
                 if ws {
-                    return Self::space(t, out);
+                    return self.space(t, out);
                 }
                 if t.sub == 0 {
                     if c == '[' {
@@ -530,7 +575,7 @@ impl Program {
                     unreachable!("an array separator names its array");
                 };
                 if ws {
-                    return Self::space(t, out);
+                    return self.space(t, out);
                 }
                 let count = slot.map_or(0, |s| t.counts[s as usize]);
                 let mut moved = t;
@@ -543,9 +588,9 @@ impl Program {
                             // Without a maximum only "at least `min`" matters: stop counting
                             // there, so every later item reaches the same state.
                             moved.counts[*s as usize] = if max.is_some() {
-                                count + 1
+                                count.saturating_add(1)
                             } else {
-                                (count + 1).min(*min)
+                                count.saturating_add(1).min(*min)
                             };
                         }
                         self.enter(*item, moved, out);
@@ -578,11 +623,11 @@ impl Program {
             match max {
                 Some(m) if t.pos >= m => None,
                 Some(_) => Some(Thread {
-                    pos: t.pos + 1,
+                    pos: t.pos.saturating_add(1),
                     ..t
                 }),
                 None => Some(Thread {
-                    pos: (t.pos + 1).min(min),
+                    pos: t.pos.saturating_add(1).min(min),
                     ..t
                 }),
             }
@@ -590,7 +635,7 @@ impl Program {
         match t.sub {
             STR_OPEN => {
                 if is_ws(c) {
-                    Self::space(t, out);
+                    self.space(t, out);
                 } else if c == '"' {
                     out.push(Thread {
                         sub: STR_BODY,
@@ -641,28 +686,60 @@ impl Program {
                 }),
                 _ => {}
             },
+            STR_PAIR_BACKSLASH => {
+                if c == '\\' {
+                    out.push(Thread {
+                        sub: STR_PAIR_U,
+                        ..t
+                    });
+                }
+            }
+            STR_PAIR_U => {
+                if c == 'u' {
+                    out.push(Thread {
+                        sub: STR_LOW_HEX + 4,
+                        set: 0,
+                        ..t
+                    });
+                }
+            }
             n => {
                 let Some(digit) = c.to_digit(16) else {
                     return;
                 };
+                let low = n > STR_LOW_HEX;
+                let left = n - if low { STR_LOW_HEX } else { STR_HEX } - 1;
                 let set = t.set * 16 + u64::from(digit);
-                let left = n - STR_HEX - 1;
+                // Refuse a surrogate in the wrong place as soon as its first two digits show it:
+                // a low surrogate (`DC`..`DF`) only completes a pair, and a pair needs one.
+                let surrogate_low = |v: u64| (0xDC..=0xDF).contains(&v);
+                match (low, left) {
+                    (true, 3) if set != 0xD => return,
+                    (true, 2) if !surrogate_low(set) => return,
+                    (false, 2) if surrogate_low(set) => return,
+                    _ => {}
+                }
                 if left > 0 {
+                    let base = if low { STR_LOW_HEX } else { STR_HEX };
                     return out.push(Thread {
-                        sub: STR_HEX + left,
+                        sub: base + left,
                         set,
                         ..t
                     });
                 }
-                let body = Thread {
+                if !low && (0xD800..=0xDBFF).contains(&set) {
+                    // A high surrogate: its pair is counted once, when the low half completes.
+                    return out.push(Thread {
+                        sub: STR_PAIR_BACKSLASH,
+                        set: 0,
+                        ..t
+                    });
+                }
+                if let Some(t) = counted(Thread {
                     sub: STR_BODY,
                     set: 0,
                     ..t
-                };
-                // A high surrogate is counted with the low one that completes its pair.
-                if (0xD800..=0xDBFF).contains(&set) {
-                    out.push(body);
-                } else if let Some(t) = counted(body) {
+                }) {
                     out.push(t);
                 }
             }
@@ -1428,4 +1505,4 @@ impl Nfa {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

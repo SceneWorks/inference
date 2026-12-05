@@ -2380,14 +2380,14 @@ fn a_paused_proposer_drafts_again_with_the_plain_output() {
         }))
         .unwrap(),
     );
-    let table = core_llm::ConstraintDecodeTable {
-        pieces: ('a'..='i')
+    let table = core_llm::ConstraintDecodeTable::new(
+        ('a'..='i')
             .map(|letter| letter.to_string())
             .chain(["\",", "{", "\"}", ""].map(str::to_string))
             .chain(keys.iter().map(|key| format!("\"{key}\":\"")))
             .collect(),
-        special: std::collections::HashSet::from([12u32]),
-    };
+        std::collections::HashSet::from([12u32]),
+    );
     for kind in [
         ProposerKind::Mtp,
         ProposerKind::BlockDraft,

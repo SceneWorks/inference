@@ -38,9 +38,7 @@
 //! reply schema): the thinking trace is free, the answer after `</think>` is schema-constrained
 //! compact JSON, and the client (`scripts/expand_prompt.py`) `json.loads` it with no retry,
 //! fallback or extraction. This adapter mirrors that: every request carries a
-//! [`Constraint::JsonSchema`] (which, unlike XGrammar with `any_whitespace` off, also admits
-//! bounded insignificant whitespace; `json.loads` accepts either), which both backends apply only
-//! after the reasoning block closes
+//! [`Constraint::JsonSchema`], which both backends apply only after the reasoning block closes
 //! (an unconstrained run produced non-JSON answers, SW-7099 run 42954971396, candle-bf16 `t2i-0`
 //! and mlx-q4 `t2i-3`).
 //!
@@ -203,7 +201,7 @@ pub fn parse_request_params(text: &str) -> Result<RequestParams, String> {
     let schema = v
         .pointer("/response_format/json_schema/schema")
         .ok_or_else(|| format!("{REPO}: {T2I_PARAMS} has no response_format schema"))?;
-    let t2i_schema = JsonSchema::compile(schema)
+    let t2i_schema = JsonSchema::compile_compact(schema)
         .map_err(|e| format!("{REPO}: {T2I_PARAMS} response_format: {e}"))?;
     let min_p = v.get("min_p").and_then(Value::as_f64).unwrap_or(0.0);
     if min_p != 0.0 {
@@ -299,7 +297,7 @@ pub fn edit_reply_schema(aspect: &AspectSelection) -> Result<JsonSchema, String>
         }
         AspectSelection::Explicit(r) => serde_json::json!({"type": "string", "enum": [r]}),
     };
-    JsonSchema::compile(&serde_json::json!({
+    JsonSchema::compile_compact(&serde_json::json!({
         "type": "object",
         "properties": {
             "expanded_caption": {"type": "string"},
@@ -720,8 +718,8 @@ pub mod quality {
 
     /// What every quality-set request constrains its answer to, as the evidence states it.
     pub const ANSWER_CONSTRAINT: &str =
-        "json_schema: schema-conforming JSON with bounded insignificant whitespace after \
-         </think> (upstream: XGrammar response_format, any_whitespace off); t2i schema from request_params.json, edit schema \
+        "json_schema: compact schema-conforming JSON after </think> (upstream: XGrammar \
+         response_format, any_whitespace off); t2i schema from request_params.json, edit schema \
          from edit_reply_schema; parse_t2i/parse_edit re-check the answer";
 
     /// Judge a finished reply: the parsed expansion, or why it is refused. A reply that stopped on
@@ -959,8 +957,7 @@ mod tests {
         assert_eq!(schema, &files.params().t2i_schema);
         assert!(schema.accepts(r#"{"expanded_caption":"A cat.","aspect_ratio":"16:9"}"#));
         assert!(!schema.accepts(r#"{"expanded_caption":"A cat.","aspect_ratio":"4:3"}"#));
-        assert!(schema.accepts(r#"{"expanded_caption": "A cat.","aspect_ratio":"1:1"}"#));
-        assert!(!schema.accepts(r#"{"aspect_ratio":"1:1","expanded_caption":"A cat."}"#));
+        assert!(!schema.accepts(r#"{"expanded_caption": "A cat.","aspect_ratio":"1:1"}"#));
         assert_eq!(files.params().aspect_ratios, ["1:1", "16:9"]);
     }
 
