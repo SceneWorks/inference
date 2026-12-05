@@ -3512,7 +3512,7 @@ impl DecodeCache for Qwen35Cache {
     /// or a fresh cache moved into this one's place (a restored prefix) holds different buffers,
     /// so the identity changes and the runner drops its graphs instead of replaying into freed
     /// memory (sc-24441). It changes as well when a Qwen4 sequence outgrows the positions its steps
-    /// choose from ([`qwen4::Size::up_to`]).
+    /// choose from (`qwen4::Size::up_to`).
     fn graph_identity(&self) -> usize {
         use crate::primitives::decode_cache::fold_graph_identity;
         let mut id = self as *const Self as usize;
@@ -4500,7 +4500,7 @@ impl Qwen35Mtp {
     /// [`step`](Self::step) over a `[1, 1]` id tensor already on the device — how the greedy
     /// proposer feeds each draft's device argmax straight into the next draft step (sc-24130). That
     /// needs no host transfer, unless the embedding is in system memory
-    /// ([`Qwen35Config::embedding_device`]): the step then waits for the id, one host sync.
+    /// (`Qwen35Config::embedding_device`): the step then waits for the id, one host sync.
     pub fn step_ids(
         &self,
         ids: &Tensor,

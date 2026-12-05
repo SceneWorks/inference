@@ -214,7 +214,7 @@ impl Weights {
     /// stay in their files until they are asked for, and are then read onto the **host**: the loader
     /// rebuilds each as a `QTensor` on `device` straight from those bytes, so a copy of them on
     /// `device` would only be a second, transient device residency of every quantized projection.
-    /// [`Self::release_blocks`] frees what has been read. Load admission prices them accordingly.
+    /// `Self::release_blocks` frees what has been read. Load admission prices them accordingly.
     pub fn from_dir(dir: impl AsRef<Path>, device: &Device) -> Result<Self> {
         Self::from_dir_without(dir, device, |_| false)
     }
