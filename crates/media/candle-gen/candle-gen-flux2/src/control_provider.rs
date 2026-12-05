@@ -175,6 +175,9 @@ impl candle_gen::gen_core::Generator for Flux2ControlGenerator {
         req: &candle_gen::gen_core::GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(plan) = compile_control_feature_route(&self.spec, req)? {
+            return self.generate_planned_with_execution(req, &plan, None, None, on_progress);
+        }
         candle_gen::execution::capture_with(self, req, on_progress, || {
             candle_gen::execution::policy("flux2/control_route", self.descriptor.id.into());
         })
@@ -228,7 +231,30 @@ impl candle_gen::gen_core::Generator for Flux2ControlGenerator {
         request: &candle_gen::gen_core::GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationOutput> {
-        self.validate(request)?;
+        if request.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = compile_control_feature_route(&self.spec, request)? {
+                return self
+                    .generate_planned_inner(request, &plan, None, None, on_progress)?
+                    .output
+                    .ok_or_else(|| {
+                        candle_gen::gen_core::Error::Msg(
+                            "flux2_dev_control: planned generator returned no output".into(),
+                        )
+                    });
+            }
+        }
+        self.generate_with_optional_run(request, None, on_progress)
+    }
+}
+
+impl Flux2ControlGenerator {
+    fn generate_with_optional_run(
+        &self,
+        request: &candle_gen::gen_core::GenerationRequest,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationOutput> {
+        <Self as candle_gen::gen_core::Generator>::validate(self, request)?;
         let (control_image, scale) = match request.conditioning.as_slice() {
             [candle_gen::gen_core::Conditioning::Control { image, scale, .. }] => (image, *scale),
             _ => {
@@ -245,9 +271,17 @@ impl candle_gen::gen_core::Generator for Flux2ControlGenerator {
         let control_scale = scale
             .or(request.control_scale)
             .unwrap_or(DEFAULT_CONTROL_SCALE);
-        let base_seed = request.seed.unwrap_or(0);
+        let base_seed = run.map_or_else(|| request.seed.unwrap_or(0), |r| r.plan().base_seed());
+        if let Some(run) = run {
+            run.begin_conditioning()?;
+            run.end_conditioning()?;
+            run.begin_rendering()?;
+        }
         let mut images = Vec::with_capacity(request.count as usize);
         for idx in 0..request.count {
+            if let Some(run) = run {
+                run.reset_image_denoise_phases();
+            }
             let control_req = Flux2ControlRequest {
                 prompt: request.prompt.clone(),
                 width: request.width,
@@ -266,15 +300,19 @@ impl candle_gen::gen_core::Generator for Flux2ControlGenerator {
             };
             images.push(
                 self.model
-                    .generate(&control_req, control_image, on_progress)
+                    .generate_with_run(&control_req, control_image, run, on_progress)
                     .map_err(candle_gen::gen_core::Error::from)?,
             );
+            if let Some(run) = run {
+                run.finish_image_denoise_phases()?;
+            }
+        }
+        if let Some(run) = run {
+            run.finish_rendering();
         }
         Ok(candle_gen::gen_core::GenerationOutput::Images(images))
     }
-}
 
-impl Flux2ControlGenerator {
     fn generate_planned_inner(
         &self,
         req: &candle_gen::gen_core::GenerationRequest,
@@ -288,9 +326,8 @@ impl Flux2ControlGenerator {
         plan.check_load(&candle_gen::gen_core::RenderLoadBinding::from_spec(
             &self.spec,
         ))?;
-        let _run =
-            candle_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, observer);
-        <Self as candle_gen::gen_core::Generator>::generate(self, req, on_progress)
+        let run = candle_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, observer);
+        self.generate_with_optional_run(req, Some(&run), on_progress)
             .map(candle_gen::gen_core::GenerationReport::from_output)
     }
 }
@@ -647,6 +684,16 @@ impl Flux2Control {
         control_image: &Image,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
+        self.generate_with_run(req, control_image, None, on_progress)
+    }
+
+    pub(crate) fn generate_with_run(
+        &self,
+        req: &Flux2ControlRequest,
+        control_image: &Image,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<Image> {
         crate::run_bespoke_request(
             &self.lifecycle,
             || {
@@ -660,7 +707,7 @@ impl Flux2Control {
                         self.admitted_context.as_ref(),
                         "flux2 control",
                     )?;
-                    self.generate_inner(req, control_image, on_progress)
+                    self.generate_inner(req, control_image, run, on_progress)
                 })
             },
             || crate::sync_device(&self.pipe.device),
@@ -722,7 +769,7 @@ impl Flux2Control {
                     validate_memory_request(context, req)?;
                     crate::memory_strategy::validate_context(contract, context, self.quant)
                         .map_err(|error| CandleError::Msg(error.to_string()))?;
-                    self.generate_inner(req, control_image, on_progress)
+                    self.generate_inner(req, control_image, None, on_progress)
                 })
             },
             || crate::sync_device(&self.pipe.device),
@@ -733,6 +780,7 @@ impl Flux2Control {
         &self,
         req: &Flux2ControlRequest,
         control_image: &Image,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
         if req.cancel.is_cancelled() {
@@ -862,7 +910,10 @@ impl Flux2Control {
             candle_gen::gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
         let total_steps = sigmas.len().saturating_sub(1);
         let mut eval_idx = 0usize;
-        let span = 0..total_steps;
+        let spans = run.map_or_else(
+            || std::iter::once(0..total_steps).collect(),
+            |run| run.plan().denoise_spans(),
+        );
         // The driver does cancel + progress + the integrator step. The control forward lives inside the
         // predict closure so a multi-eval solver re-runs it. dev is guidance-distilled: a single forward
         // feeding the embedded guidance scalar (no negative pass). FLUX.2 embeds σ×1000.
@@ -870,8 +921,8 @@ impl Flux2Control {
             req.sampler.as_deref(),
             TimestepConvention::Sigma,
             &sigmas,
-            std::slice::from_ref(&span),
-            None,
+            &spans,
+            run,
             false,
             latents,
             req.seed,

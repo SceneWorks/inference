@@ -944,8 +944,12 @@ impl ZImageControl {
         req: &ZImageControlRequest,
         cap: &Tensor,
         control_context: &Tensor,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Tensor> {
+        if let Some(run) = run {
+            run.begin_denoise_phase(0).map_err(CandleError::from)?;
+        }
         let steps = req.steps.max(1);
         let total = steps as u32;
         let lat_h = (req.height / SPATIAL_SCALE) as usize;
@@ -1012,9 +1016,13 @@ impl ZImageControl {
                 total,
             });
         }
+        if let Some(run) = run {
+            run.end_denoise_phase(0).map_err(CandleError::from)?;
+        }
         Ok(latents)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn denoise_base_with(
         &self,
         transformer: &ZImageControlTransformer,
@@ -1022,6 +1030,7 @@ impl ZImageControl {
         cap: &Tensor,
         neg_cap: Option<&Tensor>,
         control_context: &Tensor,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Tensor> {
         let steps = if req.steps == 0 {
@@ -1080,10 +1089,17 @@ impl ZImageControl {
         // context both live inside the predict closure below, so the hook only ever sees the single
         // conditional target trajectory.
         let preview = crate::preview::hook(&req.preview);
-        candle_gen::run_flow_sampler(
+        let spans = run.map_or_else(
+            || std::iter::once(0..sigmas.len().saturating_sub(1)).collect(),
+            |run| run.plan().denoise_spans(),
+        );
+        candle_gen::run_flow_sampler_spans(
             req.sampler.as_deref(),
             TimestepConvention::OneMinusSigma,
             &sigmas,
+            &spans,
+            run,
+            false,
             prepared.latents,
             req.seed,
             &req.cancel,
@@ -1135,6 +1151,7 @@ impl ZImageControl {
         &self,
         req: &ZImageControlRequest,
         skeleton: &Image,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
         candle_gen::check_cancel(&req.cancel)?;
@@ -1177,10 +1194,21 @@ impl ZImageControl {
         candle_gen::check_cancel(&req.cancel)?;
         on_progress(Progress::Loading(LoadPhase::Renderer));
         let transformer = self.load_control_transformer(req.memory.stream_transformer_blocks)?;
-        let latents = if self.base || req.guidance.is_some() {
-            self.denoise_base_with(&transformer, req, &cap, neg.as_ref(), &control, on_progress)
+        let latents = if self.base
+            || req.guidance.is_some()
+            || run.is_some_and(|r| r.plan().chained_denoise_passes().is_some())
+        {
+            self.denoise_base_with(
+                &transformer,
+                req,
+                &cap,
+                neg.as_ref(),
+                &control,
+                run,
+                on_progress,
+            )
         } else {
-            self.denoise_turbo_with(&transformer, req, &cap, &control, on_progress)
+            self.denoise_turbo_with(&transformer, req, &cap, &control, run, on_progress)
         };
         let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
             &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
@@ -1262,12 +1290,23 @@ impl ZImageControl {
         skeleton: &Image,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
+        self.generate_with_run(req, skeleton, None, on_progress)
+    }
+
+    pub(crate) fn generate_with_run(
+        &self,
+        req: &ZImageControlRequest,
+        skeleton: &Image,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<Image> {
         let mut effective = req.clone();
         let experimental = !self.base
             && (req.guidance.unwrap_or(0.0) != 0.0
                 || req.scheduler_shift.is_some()
                 || req.sampler.is_some()
-                || req.scheduler.is_some());
+                || req.scheduler.is_some()
+                || run.is_some_and(|r| r.plan().chained_denoise_passes().is_some()));
         if experimental {
             effective.guidance = Some(1.0 + req.guidance.unwrap_or(0.0));
             // Turbo's original native schedule is unshifted on this backend.
@@ -1287,12 +1326,12 @@ impl ZImageControl {
                             .into(),
                     ));
                 }
-                return self.generate_staged(req, skeleton, on_progress);
+                return self.generate_staged(req, skeleton, run, on_progress);
             }
             if self.base || experimental {
-                self.generate_base(req, skeleton, on_progress)
+                self.generate_base(req, skeleton, run, on_progress)
             } else {
-                self.generate_turbo(req, skeleton, on_progress)
+                self.generate_turbo(req, skeleton, run, on_progress)
             }
         })
     }
@@ -1306,6 +1345,7 @@ impl ZImageControl {
         &self,
         req: &ZImageControlRequest,
         skeleton: &Image,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
         // Turbo (distilled) semantics: honor `req.steps` verbatim, only clamping the degenerate 0 up to
@@ -1367,6 +1407,9 @@ impl ZImageControl {
             "flow-velocity",
         );
         candle_gen::execution::runtime(latents.device(), latents.dtype());
+        if let Some(run) = run {
+            run.begin_denoise_phase(0).map_err(CandleError::from)?;
+        }
         for step_i in 0..steps {
             if req.cancel.is_cancelled() {
                 return Err(CandleError::Canceled);
@@ -1392,6 +1435,9 @@ impl ZImageControl {
                 current: step_i as u32 + 1,
                 total,
             });
+        }
+        if let Some(run) = run {
+            run.end_denoise_phase(0).map_err(CandleError::from)?;
         }
 
         on_progress(Progress::Decoding);
@@ -1419,6 +1465,7 @@ impl ZImageControl {
         &self,
         req: &ZImageControlRequest,
         skeleton: &Image,
+        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
         // Base (undistilled) semantics: `steps == 0` means "unset" → the 50-step default. This differs
@@ -1509,10 +1556,17 @@ impl ZImageControl {
         // control context both live inside the predict closure below, so the hook only ever sees the
         // single conditional target trajectory.
         let preview = crate::preview::hook(&req.preview);
-        let latents = candle_gen::run_flow_sampler(
+        let spans = run.map_or_else(
+            || std::iter::once(0..sigmas.len().saturating_sub(1)).collect(),
+            |run| run.plan().denoise_spans(),
+        );
+        let latents = candle_gen::run_flow_sampler_spans(
             req.sampler.as_deref(),
             TimestepConvention::OneMinusSigma,
             &sigmas,
+            &spans,
+            run,
+            false,
             prepared.latents,
             req.seed,
             &req.cancel,

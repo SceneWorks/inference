@@ -131,6 +131,10 @@ pub struct CapabilitiesExportV2 {
     pub checkpoint_adapters: BTreeMap<String, ExportedCheckpointAdapterEntry>,
     /// Platform-owned bespoke utility crates and descriptor-less memory route waivers.
     pub bespoke_waivers: ExportedBespokeSurfaceV2,
+    /// Versioned whole-job work and retained-output limits (`§6.15`, `SW-7046`).
+    /// Defaults to [`crate::WholeJobWorkLimits::v1`] when reading exports generated before `SW-7046`.
+    #[serde(default = "crate::WholeJobWorkLimits::v1")]
+    pub whole_job_work_limits: crate::WholeJobWorkLimits,
 }
 
 impl CapabilitiesExportV2 {
@@ -274,6 +278,7 @@ pub enum ExportDisagreementKind {
     ImportedModelsMismatch,
     CheckpointAdaptersMismatch,
     BespokeWaiversMismatch,
+    WholeJobWorkLimitsMismatch,
 }
 
 /// One concrete typed disagreement between the authoritative runtime catalog and a build export.
@@ -510,6 +515,16 @@ pub fn verify_runtime_against_export(
             kind: ExportDisagreementKind::BespokeWaiversMismatch,
             subject: "bespoke_waivers".into(),
             detail: "bespoke utility crates or waivers differ".into(),
+        });
+    }
+    if runtime.whole_job_work_limits != expected.whole_job_work_limits {
+        disagreements.push(ExportDisagreement {
+            kind: ExportDisagreementKind::WholeJobWorkLimitsMismatch,
+            subject: "whole_job_work_limits".into(),
+            detail: format!(
+                "runtime {:?} != export {:?}",
+                runtime.whole_job_work_limits, expected.whole_job_work_limits
+            ),
         });
     }
 
@@ -1567,6 +1582,7 @@ impl ExportedFeatureMemoryEffectV2 {
             TransitionResidency::InDeviceLatentUnpackResizeRepack => {
                 "in_device_latent_unpack_resize_repack"
             }
+            TransitionResidency::InDeviceLatentRenoise => "in_device_latent_renoise",
             TransitionResidency::PixelRoundTripProducedReference => {
                 "pixel_round_trip_produced_reference"
             }
@@ -3257,6 +3273,7 @@ mod tests {
             imported_models: Vec::new(),
             checkpoint_adapters: BTreeMap::new(),
             bespoke_waivers: ExportedBespokeSurfaceV2::default(),
+            whole_job_work_limits: crate::WholeJobWorkLimits::v1(),
         }
     }
 
@@ -3928,6 +3945,107 @@ mod tests {
             reparsed.non_diffusion_audio_route_ids(),
             vec!["sample_kokoro"]
         );
+    }
+
+    /// HOOK-4 (`SW-7045`): removing the structural preconditions (`render_plan` or diffusion
+    /// `ModelBinding`) from a `RouteRecord` flips `chained_denoise_passes` availability in
+    /// `CapabilitiesExportV2` with zero table edits.
+    #[test]
+    fn sw7045_chained_denoise_passes_export_flips_on_structural_preconditions() {
+        let supported = sample_low_res_route();
+        let exported_ok = ExportedRouteV2::from_route_record(&supported, None, false);
+        let feat_ok = exported_ok
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes must appear in CapabilitiesExportV2");
+        assert!(
+            feat_ok.applicable,
+            "diffusion route with render_plan must export chained_denoise_passes applicable=true"
+        );
+        assert_eq!(feat_ok.class, "recipe");
+        assert_eq!(feat_ok.version, 1);
+        assert_eq!(feat_ok.parameter_schema["version"], 1);
+        assert_eq!(feat_ok.parameter_schema["passes"]["type"], "pass_chain");
+
+        // Remove `render_plan` precondition -> flips to false with `missing_render_plan`, no table edit.
+        let mut no_plan = sample_low_res_route();
+        no_plan.bindings.render_plan = None;
+        let exported_no_plan = ExportedRouteV2::from_route_record(&no_plan, None, false);
+        let feat_no_plan = exported_no_plan
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes present");
+        assert!(!feat_no_plan.applicable);
+        assert!(feat_no_plan
+            .reasons
+            .iter()
+            .any(|r| r.code == "missing_render_plan"));
+
+        // Switch denoiser to NonDiffusion -> flips to false with `non_diffusion_route`, no table edit.
+        let mut non_diff = sample_low_res_route();
+        non_diff.structure.denoiser = ModelBinding::non_diffusion("custom_ar_model");
+        let exported_non_diff = ExportedRouteV2::from_route_record(&non_diff, None, false);
+        let feat_non_diff = exported_non_diff
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes present");
+        assert!(!feat_non_diff.applicable);
+        assert!(feat_non_diff
+            .reasons
+            .iter()
+            .any(|r| r.code == "non_diffusion_route"));
+
+        // Round-trip through canonical CapabilitiesExportV2 JSON preserves applicability truth.
+        let route_id = exported_ok.route_id.clone();
+        let export = sample_export(exported_ok);
+        let bytes = export.to_canonical_json_bytes().unwrap();
+        let reparsed = CapabilitiesExportV2::from_json_bytes(&bytes).unwrap();
+        let reparsed_feat = reparsed.routes[&route_id]
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes preserved after round-trip");
+        assert!(reparsed_feat.applicable);
+    }
+
+    /// SW-7046 (`§6.15`): `CapabilitiesExportV2` exports `WholeJobWorkLimits::v1()` both at the
+    /// top level (`whole_job_work_limits`) and inside `chained_denoise_passes`'s
+    /// `parameter_schema["passes"]["whole_job_limits"]`, round-trips cleanly, and refuses drift
+    /// in `verify_runtime_against_export`.
+    #[test]
+    fn sw7046_capabilities_export_carries_whole_job_work_limits_and_detects_drift() {
+        let route = ExportedRouteV2::from_route_record(&sample_low_res_route(), None, false);
+        let route_id = route.route_id.clone();
+        let export = sample_export(route);
+        let v1 = crate::WholeJobWorkLimits::v1();
+
+        assert_eq!(export.whole_job_work_limits, v1);
+
+        let bytes = export.to_canonical_json_bytes().unwrap();
+        let reparsed = CapabilitiesExportV2::from_json_bytes(&bytes).unwrap();
+        assert_eq!(reparsed.whole_job_work_limits, v1);
+
+        let feat = reparsed.routes[&route_id]
+            .features
+            .iter()
+            .find(|f| f.feature_id == "chained_denoise_passes")
+            .expect("chained_denoise_passes feature exported");
+        let schema_limits: crate::WholeJobWorkLimits =
+            serde_json::from_value(feat.parameter_schema["passes"]["whole_job_limits"].clone())
+                .expect("parameter_schema.passes.whole_job_limits must deserialize");
+        assert_eq!(schema_limits, v1);
+
+        // Runtime-vs-export disagreement catches drifted whole_job_work_limits.
+        let mut drifted = reparsed.clone();
+        drifted.whole_job_work_limits.max_solver_evaluations = 36;
+        let err = verify_runtime_against_export(&reparsed, &drifted).unwrap_err();
+        assert!(err
+            .disagreements
+            .iter()
+            .any(|d| d.kind == ExportDisagreementKind::WholeJobWorkLimitsMismatch));
     }
 }
 

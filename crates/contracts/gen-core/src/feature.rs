@@ -2346,6 +2346,14 @@ pub enum FeatureParameterDomain {
         min_phases: usize,
         min_steps_per_phase: u32,
     },
+    /// Ordered list of user-authored chained denoise passes with fresh per-pass schedules (`FEAT-2`).
+    PassChain {
+        min_passes: usize,
+        min_steps_per_pass: u32,
+        denoise_min_exclusive: f32,
+        denoise_max_inclusive: f32,
+        whole_job_limits: crate::WholeJobWorkLimits,
+    },
 }
 
 /// One typed parameter specification inside [`FeatureParameterSchema`].
@@ -2431,6 +2439,24 @@ impl FeatureParameterSchema {
                     "min_phases": min_phases,
                     "min_steps_per_phase": min_steps_per_phase,
                 }),
+                FeatureParameterDomain::PassChain {
+                    min_passes,
+                    min_steps_per_pass,
+                    denoise_min_exclusive,
+                    denoise_max_inclusive,
+                    whole_job_limits,
+                } => {
+                    let clean = |v: f32| ((f64::from(v)) * 1_000_000.0).round() / 1_000_000.0;
+                    serde_json::json!({
+                        "type": "pass_chain",
+                        "required": param.required,
+                        "min_passes": min_passes,
+                        "min_steps_per_pass": min_steps_per_pass,
+                        "denoise_min_exclusive": clean(*denoise_min_exclusive),
+                        "denoise_max_inclusive": clean(*denoise_max_inclusive),
+                        "whole_job_limits": whole_job_limits,
+                    })
+                }
             };
             map.insert(param.name.to_string(), value);
         }
@@ -2476,6 +2502,8 @@ pub enum TransitionResidency {
     None,
     /// In-device latent spatial unpack -> clean-estimate resize -> repack -> re-noise at boundary sigma; zero extra model weights.
     InDeviceLatentUnpackResizeRepack,
+    /// In-device latent re-noise at a pass boundary from a clean estimate; allocates one transient noise tensor, zero extra model weights.
+    InDeviceLatentRenoise,
     /// Pass-0 VAE decode to RGB pixels -> host/device resize -> pass-1 `ProducedReference` conditioning.
     PixelRoundTripProducedReference,
     /// MoE expert weight handoff at a boundary step (shedding the inactive expert under staged residency).
@@ -2551,6 +2579,9 @@ pub struct FeatureRouteStructure {
     pub family: String,
     pub backend: String,
     pub modality: Modality,
+    /// Whether the route's primary denoiser binding is a diffusion/flow denoiser
+    /// (`!matches!(denoiser, ModelBinding::NonDiffusion { .. })`).
+    pub is_diffusion_route: bool,
     pub has_render_plan: bool,
     pub has_packed_image_trajectory: bool,
     pub supports_spatial_unpack_repack: bool,
@@ -2563,6 +2594,8 @@ pub struct FeatureRouteStructure {
     pub supports_produced_reference_multipass: bool,
     pub supports_expert_switching: bool,
     pub supports_pag: bool,
+    /// Whether this route exposes a guidance axis (`Capabilities::supports_guidance`; `HOOK-4`, `PAT-1`).
+    pub supports_guidance: bool,
     pub default_executed_steps: Option<u32>,
     pub pixel_stride: Option<u32>,
     pub token_width: Option<u32>,
@@ -2837,11 +2870,18 @@ impl FeatureRouteStructure {
                 .request_memory_strategies
                 .contains(&crate::MemoryStrategy::BoundedAttention);
 
+        let is_diffusion_route = descriptor.modality != Modality::Vector
+            && (!is_audio_route || has_render_plan)
+            && (has_render_plan
+                || !descriptor.capabilities.samplers.is_empty()
+                || descriptor.denoiser_output_latent_space.is_some());
+
         Self {
             route_id: descriptor.id.to_string(),
             family: descriptor.family.to_string(),
             backend: descriptor.backend.to_string(),
             modality: descriptor.modality,
+            is_diffusion_route,
             has_render_plan,
             has_packed_image_trajectory,
             supports_spatial_unpack_repack,
@@ -2852,6 +2892,7 @@ impl FeatureRouteStructure {
             supports_produced_reference_multipass,
             supports_expert_switching: false,
             supports_pag,
+            supports_guidance: descriptor.capabilities.supports_guidance,
             default_executed_steps,
             pixel_stride,
             token_width,
@@ -2916,6 +2957,7 @@ fn non_visual_modality_refusal(
 #[serde(rename_all = "snake_case")]
 pub enum FeatureInapplicabilityCode {
     MissingRenderPlan,
+    NonDiffusionRoute,
     UnsupportedModality,
     MissingPackedImageTrajectory,
     MissingSpatialUnpackRepack,
@@ -2931,6 +2973,7 @@ pub enum FeatureInapplicabilityCode {
     MissingProducedReferenceSupport,
     MissingExpertSwitchingSupport,
     MissingPagCapability,
+    MissingGuidanceSupport,
     MissingTilingLaw,
     SinglePassDecodeOnly,
     MissingBoundedAttentionSupport,
@@ -2941,6 +2984,7 @@ impl FeatureInapplicabilityCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MissingRenderPlan => "missing_render_plan",
+            Self::NonDiffusionRoute => "non_diffusion_route",
             Self::UnsupportedModality => "unsupported_modality",
             Self::MissingPackedImageTrajectory => "missing_packed_image_trajectory",
             Self::MissingSpatialUnpackRepack => "missing_spatial_unpack_repack",
@@ -2964,6 +3008,7 @@ impl FeatureInapplicabilityCode {
             Self::MissingProducedReferenceSupport => "missing_produced_reference_support",
             Self::MissingExpertSwitchingSupport => "missing_expert_switching_support",
             Self::MissingPagCapability => "missing_pag_capability",
+            Self::MissingGuidanceSupport => "missing_guidance_support",
             Self::MissingTilingLaw => "missing_tiling_law",
             Self::SinglePassDecodeOnly => "single_pass_decode_only",
             Self::MissingBoundedAttentionSupport => "missing_bounded_attention_support",
@@ -3152,16 +3197,30 @@ pub struct ComposedBlockResidencyConfig {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ComposedPassPlan {
     pub pass_index: usize,
+    pub pass_role: String,
+    pub schedule_source: crate::ScheduleSourceKind,
     pub stages: [RenderStage; 10],
     pub sigmas: Vec<f32>,
     pub executed_steps: usize,
     pub sampler: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scheduler: Option<String>,
+    pub denoise: f32,
     pub target_width: u32,
     pub target_height: u32,
     pub pixel_stride: u32,
     pub token_width: u32,
     pub base_guidance: f32,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub guidance_operator: Option<crate::guidance::GuidanceOperator>,
     pub produced_reference: Option<ProducedReference>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub transition_in: Option<crate::ChainedDenoiseTransitionMode>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub estimate_source: Option<EstimateSource>,
+    pub history_policy: crate::DriverHistoryPolicy,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub seed_policy: Option<crate::ChainedDenoiseSeedPolicy>,
     pub phases: Vec<ComposedDenoisePhase>,
     pub transitions: Vec<ComposedPhaseTransition>,
     pub pag_active: bool,
@@ -3208,6 +3267,8 @@ impl ComposedPassPlan {
             .ok_or_else(|| Error::Unsupported("packed token count overflow".into()))?;
         Ok(Self {
             pass_index,
+            pass_role: format!("pass_{pass_index}"),
+            schedule_source: crate::ScheduleSourceKind::GlobalSliced,
             stages: [
                 RenderStage::Schedule,
                 RenderStage::PromptPrep,
@@ -3223,12 +3284,19 @@ impl ComposedPassPlan {
             sigmas,
             executed_steps,
             sampler: sampler.into(),
+            scheduler: None,
+            denoise: crate::DEFAULT_PASS_DENOISE,
             target_width: width,
             target_height: height,
             pixel_stride,
             token_width,
             base_guidance: guidance,
+            guidance_operator: None,
             produced_reference,
+            transition_in: None,
+            estimate_source: None,
+            history_policy: crate::DriverHistoryPolicy::Reset,
+            seed_policy: None,
             phases: vec![ComposedDenoisePhase {
                 phase_index: 0,
                 first_step: 0,
@@ -3237,6 +3305,66 @@ impl ComposedPassPlan {
                 height,
                 pixel_stride,
                 packed_tokens,
+                guidance,
+                active_adapters: Vec::new(),
+                active_expert: None,
+            }],
+            transitions: Vec::new(),
+            pag_active: false,
+            pag: None,
+            bounded_decode: None,
+            bounded_attention: None,
+            head_chunked_attention: None,
+            block_residency: None,
+            diagnostic_observers: Vec::new(),
+        })
+    }
+
+    /// Construct a single-phase audio pass plan (`pixel_stride == 0`, 1D temporal latent stream).
+    #[allow(clippy::too_many_arguments)]
+    pub fn single_phase_audio(
+        pass_index: usize,
+        token_width: u32,
+        sampler: impl Into<String>,
+        guidance: f32,
+        sigmas: Vec<f32>,
+        stages: [RenderStage; 10],
+    ) -> Result<Self> {
+        if sigmas.len() < 2 {
+            return Err(Error::Unsupported(
+                "composed audio pass plan requires at least 2 schedule nodes".into(),
+            ));
+        }
+        let executed_steps = sigmas.len() - 1;
+        Ok(Self {
+            pass_index,
+            pass_role: format!("pass_{pass_index}"),
+            schedule_source: crate::ScheduleSourceKind::GlobalSliced,
+            stages,
+            sigmas,
+            executed_steps,
+            sampler: sampler.into(),
+            scheduler: None,
+            denoise: crate::DEFAULT_PASS_DENOISE,
+            target_width: 0,
+            target_height: 0,
+            pixel_stride: 0,
+            token_width,
+            base_guidance: guidance,
+            guidance_operator: None,
+            produced_reference: None,
+            transition_in: None,
+            estimate_source: None,
+            history_policy: crate::DriverHistoryPolicy::Reset,
+            seed_policy: None,
+            phases: vec![ComposedDenoisePhase {
+                phase_index: 0,
+                first_step: 0,
+                end_step: executed_steps,
+                width: 0,
+                height: 0,
+                pixel_stride: 0,
+                packed_tokens: 0,
                 guidance,
                 active_adapters: Vec::new(),
                 active_expert: None,
@@ -3264,6 +3392,16 @@ impl ComposedPassPlan {
                 "phase transition step {step} must lie in 1..{}",
                 self.executed_steps
             )));
+        }
+        if self.pixel_stride == 0
+            && matches!(
+                action,
+                PhaseTransitionAction::CleanEstimateSpatialResizeRenoise { .. }
+            )
+        {
+            return Err(Error::Unsupported(
+                "composed pass with pixel_stride == 0 (audio/non-spatial) cannot apply CleanEstimateSpatialResizeRenoise transition".into(),
+            ));
         }
         let boundary_sigma = self.sigmas[step];
         match self.transitions.binary_search_by_key(&step, |t| t.step) {
@@ -3306,6 +3444,11 @@ impl ComposedPassPlan {
                 _ => None,
             })
         });
+        if self.pixel_stride == 0 && low_res_transition.is_some() {
+            return Err(Error::Unsupported(
+                "composed pass with pixel_stride == 0 (audio/non-spatial) cannot apply CleanEstimateSpatialResizeRenoise transition".into(),
+            ));
+        }
         let expert_transition = self.transitions.iter().find_map(|t| {
             t.actions.iter().find_map(|action| match action {
                 PhaseTransitionAction::ExpertSwitch {
@@ -3328,9 +3471,15 @@ impl ComposedPassPlan {
                 Some((split_step, low_w, low_h)) if end_step <= split_step => (low_w, low_h),
                 _ => (self.target_width, self.target_height),
             };
-            let packed_tokens = (width / self.pixel_stride)
-                .checked_mul(height / self.pixel_stride)
-                .ok_or_else(|| Error::Unsupported("packed token count overflow".into()))?;
+            let packed_tokens = match (
+                width.checked_div(self.pixel_stride),
+                height.checked_div(self.pixel_stride),
+            ) {
+                (Some(w_tokens), Some(h_tokens)) => w_tokens
+                    .checked_mul(h_tokens)
+                    .ok_or_else(|| Error::Unsupported("packed token count overflow".into()))?,
+                _ => 0,
+            };
             let active_expert = match &expert_transition {
                 Some((split_step, from_expert, to_expert)) => {
                     if end_step <= *split_step {
@@ -3371,6 +3520,7 @@ impl ComposedPassPlan {
 pub struct ComposedRenderPlan {
     pub route_id: String,
     pub backend: String,
+    pub sample_count: u32,
     pub request_has_phases: bool,
     pub pass0_has_conditioning: bool,
     pub resolved_feature_order: Vec<String>,
@@ -3384,25 +3534,155 @@ impl ComposedRenderPlan {
         plan: &RenderPlan,
         req: &GenerationRequest,
     ) -> Result<Self> {
-        let (width, height) = plan.output_size();
-        let pass = ComposedPassPlan::single_phase(
-            plan.pass_index(),
-            width,
-            height,
-            plan.pixel_stride(),
-            plan.token_width(),
-            plan.sampler(),
-            plan.guidance(),
-            plan.denoise_sigmas().to_vec(),
-            plan.produced_reference(),
-        )?;
+        let pass = if plan.is_audio() {
+            ComposedPassPlan::single_phase_audio(
+                plan.pass_index(),
+                plan.token_width(),
+                plan.sampler(),
+                plan.guidance(),
+                plan.denoise_sigmas().to_vec(),
+                *plan.stages(),
+            )?
+        } else {
+            let (width, height) = plan.output_size();
+            ComposedPassPlan::single_phase(
+                plan.pass_index(),
+                width,
+                height,
+                plan.pixel_stride(),
+                plan.token_width(),
+                plan.sampler(),
+                plan.guidance(),
+                plan.denoise_sigmas().to_vec(),
+                plan.produced_reference(),
+            )?
+        };
         Ok(Self {
             route_id: route.route_id.clone(),
             backend: route.backend.clone(),
+            sample_count: req.count.max(1),
             request_has_phases: req.features.phases.is_some(),
             pass0_has_conditioning: !req.conditioning.is_empty() || plan.has_conditioning(),
             resolved_feature_order: Vec::new(),
             passes: vec![pass],
+        })
+    }
+
+    /// Collect user-authored recipe [`FeatureInvocation`]s (`chained_denoise_passes`,
+    /// `low_res_start`) active on `(plan, req)` for deterministic composition and whole-chain
+    /// pricing/admission (`SW-7047`, `ADM-3`).
+    pub fn user_feature_invocations_from_plan(
+        plan: &RenderPlan,
+        req: &GenerationRequest,
+    ) -> Vec<FeatureInvocation> {
+        let mut invocations = Vec::new();
+        if let Some(spec) = plan
+            .chained_denoise_passes()
+            .or(req.features.chained_denoise_passes.as_ref())
+        {
+            invocations.push(FeatureInvocation {
+                feature_id: ChainedDenoisePassesFeature::ID.to_owned(),
+                parameters: FeatureParameters::ChainedDenoisePasses {
+                    spec: spec.clone(),
+                    pass_schedules: Vec::new(),
+                },
+            });
+        }
+        if let Some(low_res) = plan.low_res_start() {
+            invocations.push(FeatureInvocation {
+                feature_id: LowResStartFeature::ID.to_owned(),
+                parameters: FeatureParameters::LowResStart {
+                    k: low_res.k,
+                    scale: Some(low_res.scale),
+                },
+            });
+        } else if let Some(low_res) = req.features.low_res_start {
+            invocations.push(FeatureInvocation {
+                feature_id: LowResStartFeature::ID.to_owned(),
+                parameters: FeatureParameters::LowResStart {
+                    k: low_res.k,
+                    scale: low_res.scale,
+                },
+            });
+        }
+        invocations
+    }
+
+    /// Lift a [`RenderPlan`] and compose any active request/plan features (including
+    /// `chained_denoise_passes` and `low_res_start`) through [`FeatureRegistry::standard`] under
+    /// `limits`, validating whole-job expanded work (`SW-7047`, `ADM-3`, `§6.15`).
+    pub fn compile_from_render_plan_with_limits(
+        route: &FeatureRouteStructure,
+        plan: &RenderPlan,
+        req: &GenerationRequest,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<Self> {
+        let base = Self::from_render_plan(route, plan, req)?;
+        let invocations = Self::user_feature_invocations_from_plan(plan, req);
+        let composed = if invocations.is_empty() {
+            base
+        } else {
+            FeatureRegistry::standard().compose_with_limits(route, base, &invocations, limits)?
+        };
+        let _ = composed.validate_whole_job_work(limits)?;
+        Ok(composed)
+    }
+
+    /// Price this composed plan (single-pass or multi-pass chained) into a
+    /// [`crate::RequestLiveSetPlan`] via [`crate::price_composed_chained_plan`] (`SW-7047`, `ADM-3`).
+    pub fn price_live_set(
+        &self,
+        profile: &crate::ChainedPlanPricingProfile,
+    ) -> Result<crate::ChainedPlanLiveSetPricing> {
+        crate::price_composed_chained_plan(self, profile)
+    }
+
+    /// Admit this composed plan against `budget` using whole-chain pricing and equivalent-only
+    /// rung selection via [`crate::admit_composed_chained_plan`] (`SW-7047`, `ADM-3`, `DEC-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_with_equivalent_rungs<F>(
+        &self,
+        registry: &FeatureRegistry,
+        route: &FeatureRouteStructure,
+        user_invocations: &[FeatureInvocation],
+        profile: &crate::ChainedPlanPricingProfile,
+        budget: crate::MemoryBudget,
+        contract: Option<&crate::MemoryProviderContract>,
+        limits: &crate::WholeJobWorkLimits,
+        build_equivalent_invocation: F,
+    ) -> Result<crate::ChainedPlanAdmissionReceipt>
+    where
+        F: FnMut(&crate::DiscoveredEquivalentMeasure) -> Option<(FeatureInvocation, String)>,
+    {
+        crate::admit_composed_chained_plan(
+            registry,
+            route,
+            self,
+            user_invocations,
+            profile,
+            budget,
+            contract,
+            limits,
+            build_equivalent_invocation,
+        )
+    }
+
+    /// Validate whole-job expanded work and retained output bytes for this composed plan
+    /// (including nested native passes such as `hires_fix` and `low_res_start` endpoint
+    /// evaluations) against `limits` (`§6.15`).
+    pub fn validate_whole_job_work(
+        &self,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<crate::WholeJobWorkAccounting> {
+        limits.validate_version()?;
+        crate::work_limits::validate_composed_render_plan_work(
+            self,
+            self.sample_count.max(1),
+            limits,
+        )
+        .map_err(|mut refusal| {
+            refusal.detail = format!("{}: {}", self.route_id, refusal.detail);
+            Error::WholeJobWorkRefused(refusal)
         })
     }
 }
@@ -3410,6 +3690,14 @@ impl ComposedRenderPlan {
 /// Typed parameters supplied to a [`FeatureSpec`] invocation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FeatureParameters {
+    ChainedDenoisePasses {
+        spec: crate::ChainedDenoisePassesSpec,
+        /// Optional pre-expanded per-pass schedules (one full schedule per pass, built for
+        /// `denoise_pass_schedule_steps(steps, denoise)`). When empty, default descending linear
+        /// schedules are synthesized for plan compilation and resolved via
+        /// [`crate::ScheduleSource::FreshPerPass`].
+        pass_schedules: Vec<Vec<f32>>,
+    },
     LowResStart {
         k: usize,
         scale: Option<f32>,
@@ -3434,6 +3722,7 @@ pub enum FeatureParameters {
         scale: f32,
         layers: Vec<u32>,
     },
+    CfgZeroStar,
     InertPhaseSplit {
         step: usize,
     },
@@ -3529,6 +3818,22 @@ pub trait FeatureSpec: Send + Sync {
         plan: &mut ComposedRenderPlan,
         parameters: &FeatureParameters,
     ) -> Result<()>;
+
+    /// Validate parameters and rewrite `plan` in place under explicit [`crate::WholeJobWorkLimits`]
+    /// (`§6.15`, `SW-7046`).
+    ///
+    /// Default implementation delegates to [`Self::rewrite_plan`]; pass-producing features such as
+    /// [`ChainedDenoisePassesFeature`] override this so pre-allocation work checks honor caller-
+    /// supplied limits (both stricter and looser than [`crate::WholeJobWorkLimits::v1`]).
+    fn rewrite_plan_with_limits(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+        _limits: &crate::WholeJobWorkLimits,
+    ) -> Result<()> {
+        self.rewrite_plan(route, plan, parameters)
+    }
 }
 
 // Compile-time proof that `FeatureSpec` is object-safe (HOOK-2).
@@ -3537,6 +3842,454 @@ const _: Option<&dyn FeatureSpec> = None;
 // -------------------------------------------------------------------------------------------------
 // Registered FeatureSpec implementations
 // -------------------------------------------------------------------------------------------------
+
+/// `"chained_denoise_passes"` (`FeatureClass::Recipe`, version 1 — `SW-7045` / `ENG-16` / `FEAT-2`):
+/// Pass-producer feature that compiles an ordered list of user-authored denoise passes into fresh
+/// per-pass [`crate::ScheduleSourceKind::FreshPerPass`] schedule domains with explicit transition,
+/// seed-stream, and solver-history contracts.
+///
+/// Always executes BEFORE targeted phase contributions (`low_res_start`, `wan_expert_switch`,
+/// `pag`, `inert_phase_split`, `hires_fix`, memory rungs, and `trajectory_observer`), preserving
+/// first-pass-only `low_res_start` targeting and clean composition with native multipass (`hires_fix`).
+pub struct ChainedDenoisePassesFeature;
+
+impl ChainedDenoisePassesFeature {
+    pub const ID: &'static str = crate::CHAINED_DENOISE_PASSES_FEATURE_ID;
+    pub const VERSION: u32 = 1;
+    pub const SCHEMA_VERSION: u32 = crate::CHAINED_DENOISE_PASSES_SCHEMA_VERSION;
+}
+
+impl FeatureSpec for ChainedDenoisePassesFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Recipe
+    }
+
+    fn parameter_schema(&self, _route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        FeatureParameterSchema {
+            version: Self::SCHEMA_VERSION,
+            parameters: vec![FeatureParameterSpec {
+                name: "passes",
+                required: true,
+                domain: FeatureParameterDomain::PassChain {
+                    min_passes: 1,
+                    min_steps_per_pass: 1,
+                    denoise_min_exclusive: 0.0,
+                    denoise_max_inclusive: 1.0,
+                    whole_job_limits: crate::WholeJobWorkLimits::v1(),
+                },
+                description: "Ordered user-authored denoise passes, each resolving a fresh ComfyUI-semantics schedule with explicit transition, seed, and solver-history policies",
+            }],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: vec![KreaMultiphaseFeature::ID],
+            conflicts_with_axes: vec!["phases"],
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["render_plan", "diffusion_or_flow_denoiser"],
+            before: vec![
+                LowResStartFeature::ID,
+                WanExpertSwitchFeature::ID,
+                PagFeature::ID,
+                InertPhaseSplitFeature::ID,
+                HiresFixFeature::ID,
+                BoundedDecodeFeature::ID,
+                BoundedAttentionFeature::ID,
+                HeadChunkedAttentionFeature::ID,
+                BlockResidencyFeature::ID,
+                TrajectoryObserverFeature::ID,
+            ],
+            after: Vec::new(),
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![
+            FeatureHookBinding {
+                hook_point: HookPoint::ScheduleTransform,
+                stage: RenderStage::Schedule,
+                timing: HookTiming::Replace,
+                pass_scope: None,
+                result_changing: true,
+            },
+            FeatureHookBinding {
+                hook_point: HookPoint::PhaseTransition,
+                stage: RenderStage::Denoise,
+                timing: HookTiming::Before,
+                pass_scope: None,
+                result_changing: true,
+            },
+        ]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::InDeviceLatentRenoise,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: true,
+            retains_single_pass_schedule: false,
+        }
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        if route.modality == Modality::Vector {
+            return vec![FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::UnsupportedModality,
+                message: format!(
+                    "route '{}' has modality {:?}; chained_denoise_passes applies only to diffusion/flow denoising routes",
+                    route.route_id, route.modality
+                ),
+            }];
+        }
+        let mut reasons = Vec::new();
+        if !route.is_diffusion_route {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::NonDiffusionRoute,
+                message: format!(
+                    "route '{}' uses a non-diffusion/autoregressive model binding; chained_denoise_passes requires a diffusion/flow denoiser",
+                    route.route_id
+                ),
+            });
+        }
+        if !route.has_render_plan {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingRenderPlan,
+                message: format!(
+                    "route '{}' does not register a pre-load RenderPlan",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        self.rewrite_plan_with_limits(route, plan, parameters, &crate::WholeJobWorkLimits::v1())
+    }
+
+    fn rewrite_plan_with_limits(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<()> {
+        limits.validate_version()?;
+        if plan.request_has_phases {
+            return Err(Error::Unsupported(format!(
+                "{}: chained_denoise_passes conflicts with multi-phase denoise (phases)",
+                route.route_id
+            )));
+        }
+        let FeatureParameters::ChainedDenoisePasses {
+            spec,
+            pass_schedules,
+        } = parameters
+        else {
+            return Err(Error::Unsupported(
+                "chained_denoise_passes requires FeatureParameters::ChainedDenoisePasses".into(),
+            ));
+        };
+        if spec.version != crate::ChainedDenoisePassesSpec::VERSION {
+            return Err(Error::Unsupported(format!(
+                "{}: chained_denoise_passes version {} is unsupported (expected {})",
+                route.route_id,
+                spec.version,
+                crate::ChainedDenoisePassesSpec::VERSION
+            )));
+        }
+        if spec.passes.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: chained_denoise_passes must contain at least one pass (omit the feature for a standard single-pass run)",
+                route.route_id
+            )));
+        }
+
+        let base_pass = plan
+            .passes
+            .first()
+            .cloned()
+            .ok_or_else(|| Error::Unsupported("composed plan has no base pass 0".into()))?;
+        let is_audio = route.modality == Modality::Audio || base_pass.pixel_stride == 0;
+        let default_steps = u32::try_from(base_pass.executed_steps).unwrap_or(1).max(1);
+
+        // Pre-allocation whole-job work validation BEFORE allocating BTreeSets, schedules, or
+        // compiled pass vectors (`§6.15`), honoring caller-supplied `limits`.
+        let max_authored_usize = usize::try_from(limits.max_authored_passes).unwrap_or(usize::MAX);
+        let supports_guidance = base_pass.base_guidance > 1.0
+            || base_pass.guidance_operator.is_some()
+            || base_pass.pag_active
+            || spec
+                .passes
+                .iter()
+                .take(max_authored_usize)
+                .any(|p| p.guidance.is_some() || p.guidance_operator.is_some());
+        let initial_geom = (!is_audio && base_pass.target_width > 0 && base_pass.target_height > 0)
+            .then_some((base_pass.target_width, base_pass.target_height));
+        crate::work_limits::validate_chained_denoise_spec_work(
+            spec,
+            u64::from(plan.sample_count.max(1)),
+            None,
+            None,
+            None,
+            default_steps,
+            &base_pass.sampler,
+            Some(base_pass.base_guidance),
+            supports_guidance,
+            base_pass.pag_active,
+            initial_geom,
+            crate::generator::OutputChannels::Rgb,
+            false,
+            1,
+            &[],
+            limits,
+        )
+        .map_err(|mut refusal| {
+            refusal.detail = format!("{}: {}", route.route_id, refusal.detail);
+            Error::WholeJobWorkRefused(refusal)
+        })?;
+
+        spec.validate_structure(&route.route_id)?;
+        if !pass_schedules.is_empty() && pass_schedules.len() != spec.passes.len() {
+            return Err(Error::Unsupported(format!(
+                "{}: chained_denoise_passes pass_schedules len {} != passes len {}",
+                route.route_id,
+                pass_schedules.len(),
+                spec.passes.len()
+            )));
+        }
+        // Bound caller-supplied `pass_schedules` entry lengths BEFORE cloning or compiling passes.
+        let max_schedule_nodes = usize::try_from(crate::MAX_FRESH_SCHEDULE_STEPS.saturating_add(1))
+            .unwrap_or(usize::MAX);
+        for (idx, provided) in pass_schedules.iter().enumerate() {
+            if provided.len() > max_schedule_nodes {
+                return Err(Error::WholeJobWorkRefused(
+                    crate::WholeJobWorkRefusal::overflow(
+                        limits,
+                        "schedule_steps",
+                        crate::MAX_FRESH_SCHEDULE_STEPS,
+                        format!(
+                            "{}: chained_denoise_passes pass_schedules[{idx}] length {} exceeds schedule node cap {max_schedule_nodes}",
+                            route.route_id,
+                            provided.len()
+                        ),
+                    ),
+                ));
+            }
+        }
+
+        let mut compiled_passes: Vec<ComposedPassPlan> = Vec::with_capacity(spec.passes.len());
+
+        for (index, entry) in spec.passes.iter().enumerate() {
+            let steps = entry.steps.unwrap_or(default_steps);
+            let denoise = entry.denoise.unwrap_or(crate::DEFAULT_PASS_DENOISE);
+            let sampler = entry
+                .sampler
+                .clone()
+                .unwrap_or_else(|| base_pass.sampler.clone());
+            let scheduler = entry
+                .scheduler
+                .clone()
+                .or_else(|| base_pass.scheduler.clone())
+                .unwrap_or_else(|| "normal".to_owned());
+            let guidance = entry.guidance.unwrap_or(base_pass.base_guidance);
+            let transition_in = entry.resolved_transition(index);
+            let seed_policy = entry.seed_policy.unwrap_or_default();
+            let pass_role = entry.resolved_role(index);
+
+            let fresh = crate::resolve_fresh_pass_schedule(
+                index,
+                steps,
+                denoise,
+                &scheduler,
+                |pass_idx, _sched, schedule_steps| {
+                    if let Some(provided) = pass_schedules.get(pass_idx) {
+                        if provided.len() > max_schedule_nodes {
+                            return Err(Error::WholeJobWorkRefused(
+                                crate::WholeJobWorkRefusal::overflow(
+                                    limits,
+                                    "schedule_steps",
+                                    crate::MAX_FRESH_SCHEDULE_STEPS,
+                                    format!(
+                                        "{}: chained_denoise_passes pass_schedules[{pass_idx}] length {} exceeds schedule node cap {max_schedule_nodes}",
+                                        route.route_id,
+                                        provided.len()
+                                    ),
+                                ),
+                            ));
+                        }
+                        // Slice only the terminal segment needed for this pass instead of cloning
+                        // the full caller-supplied schedule vector.
+                        Ok(crate::terminal_pass_segment(provided, steps).to_vec())
+                    } else {
+                        Ok((0..=schedule_steps)
+                            .map(|i| 1.0 - (i as f32) / (schedule_steps as f32))
+                            .collect())
+                    }
+                },
+            )?;
+
+            if is_audio {
+                match &transition_in {
+                    crate::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
+                        return Err(Error::Unsupported(format!(
+                            "{}: chained_denoise_passes pass {index} cannot use PixelRoundTrip({width}x{height}) on audio/non-spatial route",
+                            route.route_id
+                        )));
+                    }
+                    crate::ChainedDenoiseTransitionMode::LatentResample {
+                        spatial_factor, ..
+                    } if *spatial_factor != (1, 1) => {
+                        return Err(Error::Unsupported(format!(
+                            "{}: chained_denoise_passes pass {index} cannot use spatial LatentResample(spatial_factor={spatial_factor:?}) on audio/non-spatial route",
+                            route.route_id
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            let (pass_width, pass_height) = match &transition_in {
+                crate::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
+                    (*width, *height)
+                }
+                crate::ChainedDenoiseTransitionMode::LatentResample { spatial_factor, .. }
+                    if !is_audio =>
+                {
+                    let prev = compiled_passes.last().unwrap_or(&base_pass);
+                    let next_w = prev
+                        .target_width
+                        .checked_mul(u32::from(spatial_factor.0))
+                        .ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "{}: chained_denoise_passes pass {index} LatentResample width overflow ({} * {})",
+                                route.route_id, prev.target_width, spatial_factor.0
+                            ))
+                        })?;
+                    let next_h = prev
+                        .target_height
+                        .checked_mul(u32::from(spatial_factor.1))
+                        .ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "{}: chained_denoise_passes pass {index} LatentResample height overflow ({} * {})",
+                                route.route_id, prev.target_height, spatial_factor.1
+                            ))
+                        })?;
+                    (next_w, next_h)
+                }
+                _ => {
+                    let prev = compiled_passes.last().unwrap_or(&base_pass);
+                    (prev.target_width, prev.target_height)
+                }
+            };
+
+            let requested_history = entry
+                .history
+                .unwrap_or(crate::ChainedDenoiseHistoryPolicy::Reset);
+            let history_policy = if let Some(prev) = compiled_passes.last() {
+                let prev_geom = (!is_audio).then_some((prev.target_width, prev.target_height));
+                let next_geom = (!is_audio).then_some((pass_width, pass_height));
+                let prev_terminal = prev.sigmas.last().copied().unwrap_or(0.0);
+                crate::validate_pass_history_compatibility(
+                    &route.route_id,
+                    index,
+                    &transition_in,
+                    requested_history,
+                    prev_geom,
+                    next_geom,
+                    &prev.sampler,
+                    &sampler,
+                    crate::PassSamplingConvention::Flow,
+                    crate::PassSamplingConvention::Flow,
+                    prev_terminal,
+                    fresh.schedule.entry_sigma(),
+                )?
+            } else {
+                crate::validate_pass_history_compatibility(
+                    &route.route_id,
+                    0,
+                    &transition_in,
+                    requested_history,
+                    None,
+                    (!is_audio).then_some((pass_width, pass_height)),
+                    &sampler,
+                    &sampler,
+                    crate::PassSamplingConvention::Flow,
+                    crate::PassSamplingConvention::Flow,
+                    0.0,
+                    fresh.schedule.entry_sigma(),
+                )?
+            };
+
+            let mut compiled = if is_audio {
+                ComposedPassPlan::single_phase_audio(
+                    index,
+                    base_pass.token_width,
+                    sampler,
+                    guidance,
+                    fresh.schedule.sigmas().to_vec(),
+                    base_pass.stages,
+                )?
+            } else {
+                ComposedPassPlan::single_phase(
+                    index,
+                    pass_width,
+                    pass_height,
+                    base_pass.pixel_stride,
+                    base_pass.token_width,
+                    sampler,
+                    guidance,
+                    fresh.schedule.sigmas().to_vec(),
+                    if index == 0 {
+                        base_pass.produced_reference
+                    } else {
+                        None
+                    },
+                )?
+            };
+            compiled.pass_role = pass_role;
+            compiled.schedule_source = crate::ScheduleSourceKind::FreshPerPass;
+            compiled.scheduler = Some(scheduler);
+            compiled.denoise = denoise;
+            compiled.transition_in = Some(transition_in);
+            compiled.estimate_source = entry.estimate_source;
+            compiled.history_policy = history_policy;
+            compiled.seed_policy = Some(seed_policy);
+            compiled.guidance_operator = entry.guidance_operator;
+            if !entry.adapters.is_empty() {
+                if let Some(phase0) = compiled.phases.first_mut() {
+                    phase0.active_adapters = entry
+                        .adapters
+                        .iter()
+                        .map(|a| (a.adapter, a.weight.map(f32::to_bits)))
+                        .collect();
+                }
+            }
+            compiled_passes.push(compiled);
+        }
+
+        plan.passes = compiled_passes;
+        Ok(())
+    }
+}
 
 /// `"low_res_start"` (`FeatureClass::Recipe`, version 1):
 /// Runs steps `0..k` of pass 0 at `scale` (in `0.25..=0.9`, default `0.5`) of target width/height,
@@ -3997,14 +4750,21 @@ impl FeatureSpec for HiresFixFeature {
             .passes
             .first()
             .ok_or_else(|| Error::Unsupported("composed plan has no pass 0".into()))?;
+        if plan.passes.iter().any(|p| p.pass_role == "hires_fix") {
+            return Err(Error::Unsupported(format!(
+                "{}: hires_fix pass role 'hires_fix' is already claimed in this composed plan",
+                route.route_id
+            )));
+        }
         let pass_index = plan.passes.len();
+        let from_pass = pass_index - 1;
         let produced = ProducedReference {
-            from_pass: 0,
+            from_pass,
             width: *width,
             height: *height,
             strength: *strength,
         };
-        let pass1 = ComposedPassPlan::single_phase(
+        let mut pass1 = ComposedPassPlan::single_phase(
             pass_index,
             *width,
             *height,
@@ -4015,6 +4775,11 @@ impl FeatureSpec for HiresFixFeature {
             sigmas.clone(),
             Some(produced),
         )?;
+        pass1.pass_role = "hires_fix".to_owned();
+        pass1.transition_in = Some(crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
+            width: *width,
+            height: *height,
+        });
         plan.passes.push(pass1);
         Ok(())
     }
@@ -4500,6 +5265,154 @@ impl FeatureSpec for PagFeature {
             scale: *scale,
             layers: layers.clone(),
         });
+        Ok(())
+    }
+}
+
+/// `"cfg_zero_star"` (`FeatureClass::Recipe`, version 1):
+/// CFG-Zero* optimal-projection classifier-free guidance (`Fan et al., 2025`, `PAT-1`, `PIPE-8`).
+///
+/// Applies structurally on every diffusion/flow route with a pre-load `RenderPlan` and an active
+/// guidance axis (`is_diffusion_route && has_render_plan && supports_guidance`, `HOOK-4`) across
+/// image, video, and audio modalities with zero family-crate edits.
+pub struct CfgZeroStarFeature;
+
+impl CfgZeroStarFeature {
+    pub const ID: &'static str = "cfg_zero_star";
+    pub const VERSION: u32 = 1;
+}
+
+impl FeatureSpec for CfgZeroStarFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Recipe
+    }
+
+    fn parameter_schema(&self, _route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        FeatureParameterSchema {
+            version: Self::VERSION,
+            parameters: Vec::new(),
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["render_plan", "diffusion_or_flow_denoiser", "guidance"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![
+                ChainedDenoisePassesFeature::ID,
+                HiresFixFeature::ID,
+                LowResStartFeature::ID,
+            ],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::GuidancePredictor,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Replace,
+            pass_scope: None,
+            result_changing: true,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        if route.modality == Modality::Vector {
+            return vec![FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::UnsupportedModality,
+                message: format!(
+                    "route '{}' has modality {:?}; cfg_zero_star applies only to diffusion/flow denoising routes",
+                    route.route_id, route.modality
+                ),
+            }];
+        }
+        let mut reasons = Vec::new();
+        if !route.is_diffusion_route {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::NonDiffusionRoute,
+                message: format!(
+                    "route '{}' uses a non-diffusion/autoregressive model binding; cfg_zero_star requires a diffusion/flow denoiser",
+                    route.route_id
+                ),
+            });
+        }
+        if !route.has_render_plan {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingRenderPlan,
+                message: format!(
+                    "route '{}' does not register a pre-load RenderPlan for cfg_zero_star",
+                    route.route_id
+                ),
+            });
+        }
+        if !route.supports_guidance {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingGuidanceSupport,
+                message: format!(
+                    "route '{}' does not expose a guidance axis (supports_guidance == false)",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::CfgZeroStar = parameters else {
+            return Err(Error::Unsupported(
+                "cfg_zero_star requires FeatureParameters::CfgZeroStar".into(),
+            ));
+        };
+        if plan.passes.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: composed plan has no passes for cfg_zero_star",
+                route.route_id
+            )));
+        }
+        for pass in &plan.passes {
+            if let Some(existing) = pass.guidance_operator {
+                if existing != crate::guidance::GuidanceOperator::CfgZeroStar {
+                    return Err(Error::Unsupported(format!(
+                        "{}: cfg_zero_star conflicts with explicit pass {} guidance_operator '{}'",
+                        route.route_id,
+                        pass.pass_index,
+                        existing.name()
+                    )));
+                }
+            }
+        }
+        for pass in &mut plan.passes {
+            pass.guidance_operator = Some(crate::guidance::GuidanceOperator::CfgZeroStar);
+        }
         Ok(())
     }
 }
@@ -5243,6 +6156,7 @@ impl FeatureSpec for TrajectoryObserverFeature {
             requires_capabilities: vec!["render_plan"],
             before: Vec::new(),
             after: vec![
+                ChainedDenoisePassesFeature::ID,
                 LowResStartFeature::ID,
                 WanExpertSwitchFeature::ID,
                 KreaMultiphaseFeature::ID,
@@ -5343,11 +6257,13 @@ impl FeatureRegistry {
     pub fn standard() -> Self {
         Self {
             specs: vec![
+                Box::new(ChainedDenoisePassesFeature),
                 Box::new(LowResStartFeature),
                 Box::new(HiresFixFeature),
                 Box::new(KreaMultiphaseFeature),
                 Box::new(WanExpertSwitchFeature),
                 Box::new(PagFeature),
+                Box::new(CfgZeroStarFeature),
                 Box::new(InertPhaseSplitFeature),
                 Box::new(BoundedDecodeFeature),
                 Box::new(BoundedAttentionFeature),
@@ -5418,9 +6334,28 @@ impl FeatureRegistry {
     pub fn compose(
         &self,
         route: &FeatureRouteStructure,
-        mut base_plan: ComposedRenderPlan,
+        base_plan: ComposedRenderPlan,
         invocations: &[FeatureInvocation],
     ) -> Result<ComposedRenderPlan> {
+        self.compose_with_limits(
+            route,
+            base_plan,
+            invocations,
+            &crate::WholeJobWorkLimits::v1(),
+        )
+    }
+
+    /// Compose `invocations` into `base_plan` in deterministic topological order and enforce
+    /// `limits` across the full composed job (including nested native passes such as `hires_fix`
+    /// and intra-pass `low_res_start` endpoint evaluations, `§6.15`).
+    pub fn compose_with_limits(
+        &self,
+        route: &FeatureRouteStructure,
+        mut base_plan: ComposedRenderPlan,
+        invocations: &[FeatureInvocation],
+        limits: &crate::WholeJobWorkLimits,
+    ) -> Result<ComposedRenderPlan> {
+        limits.validate_version()?;
         // 1. Resolve all invoked specs and reject unknown or duplicate feature IDs.
         let mut active_by_id: BTreeMap<&'static str, (&dyn FeatureSpec, &FeatureInvocation)> =
             BTreeMap::new();
@@ -5583,12 +6518,16 @@ impl FeatureRegistry {
             )));
         }
 
-        // 6. Rewrite plan in canonical topological order.
+        // 6. Rewrite plan in canonical topological order, propagating caller-supplied limits.
         for id in ordered_ids {
             let (spec, invocation) = active_by_id[id];
-            spec.rewrite_plan(route, &mut base_plan, &invocation.parameters)?;
+            spec.rewrite_plan_with_limits(route, &mut base_plan, &invocation.parameters, limits)?;
             base_plan.resolved_feature_order.push(id.to_string());
         }
+
+        // Whole-job expanded work enforcement over the complete composed plan (authored passes +
+        // nested native passes such as `hires_fix` + `low_res_start` endpoints + `sample_count`).
+        base_plan.validate_whole_job_work(limits)?;
 
         Ok(base_plan)
     }
@@ -5739,6 +6678,7 @@ pub fn validate_low_res_start_request(
     let base_plan = ComposedRenderPlan {
         route_id: route.route_id.clone(),
         backend: route.backend.clone(),
+        sample_count: req.count.max(1),
         request_has_phases: req.features.phases.is_some(),
         pass0_has_conditioning: !req.conditioning.is_empty() && !is_plain_single_reference_img2img,
         resolved_feature_order: Vec::new(),
@@ -5768,6 +6708,7 @@ mod tests {
             family: "synthetic".into(),
             backend: "mlx".into(),
             modality: Modality::Image,
+            is_diffusion_route: true,
             has_render_plan: true,
             has_packed_image_trajectory: true,
             supports_spatial_unpack_repack: true,
@@ -5778,6 +6719,7 @@ mod tests {
             supports_produced_reference_multipass: true,
             supports_expert_switching: true,
             supports_pag: true,
+            supports_guidance: true,
             default_executed_steps: Some(20),
             pixel_stride: Some(16),
             token_width: Some(64),
@@ -5807,6 +6749,7 @@ mod tests {
         ComposedRenderPlan {
             route_id: route.route_id.clone(),
             backend: route.backend.clone(),
+            sample_count: 1,
             request_has_phases: false,
             pass0_has_conditioning: false,
             resolved_feature_order: Vec::new(),
@@ -5816,6 +6759,13 @@ mod tests {
 
     fn sample_invocation(feature_id: &str) -> FeatureInvocation {
         let parameters = match feature_id {
+            ChainedDenoisePassesFeature::ID => FeatureParameters::ChainedDenoisePasses {
+                spec: crate::ChainedDenoisePassesSpec::new(vec![
+                    crate::ChainedDenoisePassEntry::new(20, 1.0),
+                    crate::ChainedDenoisePassEntry::new(6, 0.35),
+                ]),
+                pass_schedules: Vec::new(),
+            },
             LowResStartFeature::ID => FeatureParameters::LowResStart {
                 k: 6,
                 scale: Some(0.5),
@@ -5854,6 +6804,7 @@ mod tests {
                 scale: 1.5,
                 layers: vec![28],
             },
+            CfgZeroStarFeature::ID => FeatureParameters::CfgZeroStar,
             InertPhaseSplitFeature::ID => FeatureParameters::InertPhaseSplit { step: 10 },
             BoundedDecodeFeature::ID => FeatureParameters::BoundedDecode {
                 tile_edge: 512,
@@ -8636,5 +9587,729 @@ mod tests {
         assert!(!vsync_none_struct.has_render_plan);
         assert_eq!(vsync_none_struct.pixel_stride, None);
         assert_eq!(vsync_none_struct.token_width, None);
+    }
+
+    #[test]
+    fn sw7045_chained_denoise_passes_composes_with_low_res_start_hires_fix_and_runner_plan() {
+        let route = synthetic_full_route();
+        let standard = FeatureRegistry::standard();
+
+        let invocations = vec![
+            sample_invocation(HiresFixFeature::ID),
+            sample_invocation(LowResStartFeature::ID),
+            sample_invocation(ChainedDenoisePassesFeature::ID),
+            sample_invocation(TrajectoryObserverFeature::ID),
+        ];
+        let mut reversed = invocations.clone();
+        reversed.reverse();
+
+        let plan_fwd = standard
+            .compose(&route, synthetic_base_plan(&route, 20), &invocations)
+            .expect("forward composition succeeds");
+        let plan_rev = standard
+            .compose(&route, synthetic_base_plan(&route, 20), &reversed)
+            .expect("reverse invocation order succeeds");
+        assert_eq!(plan_fwd, plan_rev);
+
+        // Permute FeatureRegistry registration order (reversed) — resolved plan must be identical (HOOK-3).
+        let reversed_registry = FeatureRegistry::with_specs(vec![
+            Box::new(TrajectoryObserverFeature),
+            Box::new(HiresFixFeature),
+            Box::new(LowResStartFeature),
+            Box::new(ChainedDenoisePassesFeature),
+        ])
+        .unwrap();
+        let plan_reg_rev = reversed_registry
+            .compose(&route, synthetic_base_plan(&route, 20), &reversed)
+            .expect("reversed registry order succeeds");
+        assert_eq!(plan_fwd, plan_reg_rev);
+
+        // Pass producer runs BEFORE phase contributions (HOOK-3).
+        assert_eq!(
+            plan_fwd.resolved_feature_order,
+            vec![
+                "chained_denoise_passes",
+                "low_res_start",
+                "hires_fix",
+                "trajectory_observer",
+            ]
+        );
+        assert_eq!(plan_fwd.passes.len(), 3);
+
+        // Pass 0: user pass 0 with low_res_start applied ONLY to pass 0.
+        assert_eq!(plan_fwd.passes[0].pass_role, "user_pass_0");
+        assert_eq!(
+            plan_fwd.passes[0].schedule_source,
+            crate::ScheduleSourceKind::FreshPerPass
+        );
+        assert_eq!(plan_fwd.passes[0].executed_steps, 20);
+        assert_eq!(plan_fwd.passes[0].phases.len(), 2);
+        assert_eq!(
+            (
+                plan_fwd.passes[0].phases[0].first_step,
+                plan_fwd.passes[0].phases[0].end_step,
+                plan_fwd.passes[0].phases[0].width,
+                plan_fwd.passes[0].phases[0].height,
+            ),
+            (0, 6, 512, 512)
+        );
+        assert_eq!(
+            (
+                plan_fwd.passes[0].phases[1].first_step,
+                plan_fwd.passes[0].phases[1].end_step,
+                plan_fwd.passes[0].phases[1].width,
+                plan_fwd.passes[0].phases[1].height,
+            ),
+            (6, 20, 1024, 1024)
+        );
+
+        // Pass 1: user pass 1 runs at full target resolution with FreshPerPass schedule and Renoise.
+        assert_eq!(plan_fwd.passes[1].pass_role, "user_pass_1");
+        assert_eq!(
+            plan_fwd.passes[1].schedule_source,
+            crate::ScheduleSourceKind::FreshPerPass
+        );
+        assert_eq!(plan_fwd.passes[1].executed_steps, 6);
+        assert_eq!(plan_fwd.passes[1].phases.len(), 1);
+        assert_eq!(
+            (
+                plan_fwd.passes[1].phases[0].width,
+                plan_fwd.passes[1].phases[0].height,
+            ),
+            (1024, 1024)
+        );
+        assert_eq!(
+            plan_fwd.passes[1].transition_in,
+            Some(crate::ChainedDenoiseTransitionMode::Renoise)
+        );
+        assert_eq!(
+            plan_fwd.passes[1].history_policy,
+            crate::DriverHistoryPolicy::Reset
+        );
+
+        // Pass 2: HiresFix consumes output of final user pass (from_pass = 1).
+        assert_eq!(plan_fwd.passes[2].pass_role, "hires_fix");
+        assert_eq!(
+            plan_fwd.passes[2].produced_reference,
+            Some(ProducedReference {
+                from_pass: 1,
+                width: 2048,
+                height: 2048,
+                strength: Some(0.3),
+            })
+        );
+
+        // Compile composed plan into ChainedPassRunnerPlan consumable by run_driver_slices.
+        let runner_plan =
+            crate::ChainedPassRunnerPlan::compile_from_composed(&plan_fwd, 9001, 0).unwrap();
+        assert_eq!(runner_plan.total_executed_outer_steps, 20 + 6 + 4);
+        assert_eq!(runner_plan.passes.len(), 3);
+        assert_eq!(runner_plan.passes[0].slices.len(), 2);
+        assert!(runner_plan.passes[0].slices[0].request_boundary_estimate);
+        assert!(runner_plan.passes[0].slices[1].request_boundary_estimate);
+        assert_eq!(runner_plan.passes[0].outer_step_offset, 0);
+        assert_eq!(runner_plan.passes[1].outer_step_offset, 20);
+        assert_eq!(runner_plan.passes[2].outer_step_offset, 26);
+        assert!(runner_plan.passes[1].slices[0].request_boundary_estimate);
+        assert!(!runner_plan.passes[2].slices[0].request_boundary_estimate);
+
+        // Absent feature (empty invocations) performs zero plan rewrite (HOOK-5).
+        let base = synthetic_base_plan(&route, 20);
+        let untouched = standard.compose(&route, base.clone(), &[]).unwrap();
+        assert_eq!(untouched, base);
+
+        // Ambiguous pass_role ownership with HiresFix is refused.
+        let mut colliding_entry = crate::ChainedDenoisePassEntry::new(10, 1.0);
+        colliding_entry.pass_role = Some("hires_fix".into());
+        let collision_err = standard
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 20),
+                &[
+                    FeatureInvocation {
+                        feature_id: ChainedDenoisePassesFeature::ID.into(),
+                        parameters: FeatureParameters::ChainedDenoisePasses {
+                            spec: crate::ChainedDenoisePassesSpec::new(vec![colliding_entry]),
+                            pass_schedules: Vec::new(),
+                        },
+                    },
+                    sample_invocation(HiresFixFeature::ID),
+                ],
+            )
+            .unwrap_err();
+        assert!(collision_err.to_string().contains("hires_fix"));
+    }
+
+    #[test]
+    fn sw7045_chained_denoise_passes_audio_diffusion_applicable_and_non_diffusion_refused() {
+        let registry = FeatureRegistry::standard();
+        let mut audio_diff = synthetic_full_route();
+        audio_diff.route_id = "sample_audio_diffusion".into();
+        audio_diff.modality = Modality::Audio;
+        audio_diff.is_diffusion_route = true;
+        audio_diff.has_render_plan = true;
+        audio_diff.has_packed_image_trajectory = false;
+        audio_diff.supports_spatial_unpack_repack = false;
+        audio_diff.supports_clean_estimate_renoise_transition = false;
+        audio_diff.pixel_stride = None;
+        audio_diff.token_width = None;
+
+        let diff_apps = registry.evaluate_route(&audio_diff);
+        assert!(diff_apps[ChainedDenoisePassesFeature::ID].applicable);
+
+        let audio_base = ComposedRenderPlan {
+            route_id: audio_diff.route_id.clone(),
+            backend: audio_diff.backend.clone(),
+            sample_count: 1,
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: Vec::new(),
+            passes: vec![ComposedPassPlan::single_phase_audio(
+                0,
+                64,
+                "euler",
+                7.0,
+                (0..=8).map(|i| 1.0 - (i as f32) / 8.0).collect(),
+                [
+                    RenderStage::Schedule,
+                    RenderStage::PromptPrep,
+                    RenderStage::Encode,
+                    RenderStage::Init,
+                    RenderStage::Enter,
+                    RenderStage::Denoise,
+                    RenderStage::Exit,
+                    RenderStage::PostLatent,
+                    RenderStage::Decode,
+                    RenderStage::Output,
+                ],
+            )
+            .unwrap()],
+        };
+        let audio_composed = registry
+            .compose(
+                &audio_diff,
+                audio_base,
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(8, 1.0),
+                            crate::ChainedDenoisePassEntry::new(4, 0.5),
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap();
+        assert_eq!(audio_composed.passes.len(), 2);
+        assert_eq!(audio_composed.passes[1].executed_steps, 4);
+
+        // Non-diffusion audio route is refused with NonDiffusionRoute + MissingRenderPlan.
+        let mut audio_ar = audio_diff.clone();
+        audio_ar.route_id = "sample_audio_ar".into();
+        audio_ar.is_diffusion_route = false;
+        audio_ar.has_render_plan = false;
+        let ar_apps = registry.evaluate_route(&audio_ar);
+        assert!(!ar_apps[ChainedDenoisePassesFeature::ID].applicable);
+        let codes: Vec<FeatureInapplicabilityCode> = ar_apps[ChainedDenoisePassesFeature::ID]
+            .reasons
+            .iter()
+            .map(|r| r.code)
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                FeatureInapplicabilityCode::NonDiffusionRoute,
+                FeatureInapplicabilityCode::MissingRenderPlan,
+            ]
+        );
+
+        // Finding 5: audio ComposedPassPlan (pixel_stride == 0) must NOT divide-by-zero on
+        // insert_boundary_action, and must refuse CleanEstimateSpatialResizeRenoise.
+        let mut audio_pass = ComposedPassPlan::single_phase_audio(
+            0,
+            64,
+            "euler",
+            7.0,
+            (0..=8).map(|i| 1.0 - (i as f32) / 8.0).collect(),
+            [
+                RenderStage::Schedule,
+                RenderStage::PromptPrep,
+                RenderStage::Encode,
+                RenderStage::Init,
+                RenderStage::Enter,
+                RenderStage::Denoise,
+                RenderStage::Exit,
+                RenderStage::PostLatent,
+                RenderStage::Decode,
+                RenderStage::Output,
+            ],
+        )
+        .unwrap();
+        audio_pass
+            .insert_boundary_action(4, PhaseTransitionAction::InertSplit)
+            .expect(
+                "non-spatial boundary action on audio pass must succeed without divide-by-zero",
+            );
+        assert_eq!(audio_pass.phases.len(), 2);
+        assert_eq!(audio_pass.phases[0].packed_tokens, 0);
+        assert_eq!(audio_pass.phases[1].packed_tokens, 0);
+
+        let spatial_err = audio_pass
+            .insert_boundary_action(
+                2,
+                PhaseTransitionAction::CleanEstimateSpatialResizeRenoise {
+                    scale_bits: 0.5_f32.to_bits(),
+                    from_width: 512,
+                    from_height: 512,
+                    to_width: 1024,
+                    to_height: 1024,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(spatial_err, Error::Unsupported(_)));
+        assert!(
+            spatial_err.to_string().contains("pixel_stride == 0"),
+            "{spatial_err}"
+        );
+
+        // Finding 5: audio routes must refuse PixelRoundTrip and spatial LatentResample,
+        // while still allowing temporal-only LatentResample (spatial_factor == (1, 1)).
+        let make_audio_base = || ComposedRenderPlan {
+            route_id: audio_diff.route_id.clone(),
+            backend: audio_diff.backend.clone(),
+            sample_count: 1,
+            request_has_phases: false,
+            pass0_has_conditioning: false,
+            resolved_feature_order: Vec::new(),
+            passes: vec![ComposedPassPlan::single_phase_audio(
+                0,
+                64,
+                "euler",
+                7.0,
+                (0..=8).map(|i| 1.0 - (i as f32) / 8.0).collect(),
+                [
+                    RenderStage::Schedule,
+                    RenderStage::PromptPrep,
+                    RenderStage::Encode,
+                    RenderStage::Init,
+                    RenderStage::Enter,
+                    RenderStage::Denoise,
+                    RenderStage::Exit,
+                    RenderStage::PostLatent,
+                    RenderStage::Decode,
+                    RenderStage::Output,
+                ],
+            )
+            .unwrap()],
+        };
+
+        let mut audio_pixel_pass = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        audio_pixel_pass.transition = Some(crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
+            width: 512,
+            height: 512,
+        });
+        let err = registry
+            .compose(
+                &audio_diff,
+                make_audio_base(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(8, 1.0),
+                            audio_pixel_pass,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("PixelRoundTrip"), "{err}");
+
+        let mut audio_spatial_resample = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        audio_spatial_resample.transition =
+            Some(crate::ChainedDenoiseTransitionMode::LatentResample {
+                spatial_factor: (2, 1),
+                temporal_factor: 1,
+            });
+        let err = registry
+            .compose(
+                &audio_diff,
+                make_audio_base(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(8, 1.0),
+                            audio_spatial_resample,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("spatial LatentResample"), "{err}");
+
+        let mut audio_temporal_resample = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        audio_temporal_resample.transition =
+            Some(crate::ChainedDenoiseTransitionMode::LatentResample {
+                spatial_factor: (1, 1),
+                temporal_factor: 2,
+            });
+        let ok = registry
+            .compose(
+                &audio_diff,
+                make_audio_base(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(8, 1.0),
+                            audio_temporal_resample,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap();
+        assert_eq!(ok.passes.len(), 2);
+    }
+
+    #[test]
+    fn sw7045_rewrite_plan_chains_latent_resample_geometry_checks_overflow_and_preserves_estimate_source(
+    ) {
+        let route = synthetic_full_route();
+        let registry = FeatureRegistry::standard();
+
+        // Finding 8 + Finding 10: [Start(512x512), PixelRoundTrip(1024x1024), LatentResample(2, 2)]
+        // -> 2048x2048, and estimate_source survives rewrite_plan -> compile_from_composed.
+        let mut base_512 = synthetic_base_plan(&route, 10);
+        base_512.passes[0] = ComposedPassPlan::single_phase(
+            0,
+            512,
+            512,
+            16,
+            64,
+            "euler",
+            3.5,
+            (0..=10).map(|i| 1.0 - (i as f32) / 10.0).collect(),
+            None,
+        )
+        .unwrap();
+
+        let mut pass1 = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        pass1.transition = Some(crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
+            width: 1024,
+            height: 1024,
+        });
+        pass1.estimate_source = Some(EstimateSource::PreviousEvaluation);
+
+        let mut pass2 = crate::ChainedDenoisePassEntry::new(4, 0.5);
+        pass2.transition = Some(crate::ChainedDenoiseTransitionMode::LatentResample {
+            spatial_factor: (2, 2),
+            temporal_factor: 1,
+        });
+        pass2.estimate_source = Some(EstimateSource::EndpointEvaluation);
+
+        let composed = registry
+            .compose(
+                &route,
+                base_512,
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(4, 1.0),
+                            pass1,
+                            pass2,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap();
+
+        assert_eq!(
+            (
+                composed.passes[0].target_width,
+                composed.passes[0].target_height
+            ),
+            (512, 512)
+        );
+        assert_eq!(
+            (
+                composed.passes[1].target_width,
+                composed.passes[1].target_height
+            ),
+            (1024, 1024)
+        );
+        assert_eq!(
+            (
+                composed.passes[2].target_width,
+                composed.passes[2].target_height
+            ),
+            (2048, 2048)
+        );
+        assert_eq!(
+            composed.passes[1].estimate_source,
+            Some(EstimateSource::PreviousEvaluation)
+        );
+        assert_eq!(
+            composed.passes[2].estimate_source,
+            Some(EstimateSource::EndpointEvaluation)
+        );
+
+        let runner = crate::ChainedPassRunnerPlan::compile_from_composed(&composed, 99, 0).unwrap();
+        assert_eq!(runner.passes[2].geometry, Some((2048, 2048)));
+        assert_eq!(
+            runner.passes[1].estimate_source,
+            Some(EstimateSource::PreviousEvaluation)
+        );
+        assert_eq!(
+            runner.passes[2].estimate_source,
+            Some(EstimateSource::EndpointEvaluation)
+        );
+
+        // Overflow on LatentResample refuses pre-allocation with typed WholeJobWorkOverflow.
+        let mut overflow_pass1 = crate::ChainedDenoisePassEntry::new(2, 0.5);
+        overflow_pass1.transition = Some(crate::ChainedDenoiseTransitionMode::PixelRoundTrip {
+            width: u32::MAX - 15, // multiple of 16
+            height: 512,
+        });
+        let mut overflow_pass2 = crate::ChainedDenoisePassEntry::new(2, 0.5);
+        overflow_pass2.transition = Some(crate::ChainedDenoiseTransitionMode::LatentResample {
+            spatial_factor: (2, 1),
+            temporal_factor: 1,
+        });
+        let err = registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 10),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(2, 1.0),
+                            overflow_pass1,
+                            overflow_pass2,
+                        ]),
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.whole_job_work_refusal().unwrap().code,
+            crate::WholeJobWorkIssueCode::WholeJobWorkOverflow
+        );
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
+
+    #[test]
+    fn sw7046_compose_accounts_for_nested_hires_low_res_start_endpoints_and_sample_count() {
+        let registry = FeatureRegistry::standard();
+        let route = synthetic_full_route();
+        let mut base = synthetic_base_plan(&route, 4);
+        base.sample_count = 3;
+
+        // 3 samples × (2 authored passes of 2 steps @ CFG 2x + 1 nested hires_fix pass of 2 steps
+        // @ CFG 2x) + 3 endpoint evals per sample (low_res_start on pass 0, Renoise boundary pass
+        // 0->1, PixelRoundTrip boundary pass 1->hires_fix):
+        //   expanded passes: 3 * 3 = 9
+        //   outer steps: 3 * (2 + 2 + 2) = 18
+        //   endpoint evals: 3 * 3 = 9
+        //   solver evals: 3 * ((2*2 + 2) + (2*2 + 1) + (2*2)) = 3 * 15 = 45
+        let spec = crate::ChainedDenoisePassesSpec::new(vec![
+            crate::ChainedDenoisePassEntry::new(2, 1.0),
+            crate::ChainedDenoisePassEntry::new(2, 0.5),
+        ]);
+        let invocations = vec![
+            FeatureInvocation {
+                feature_id: ChainedDenoisePassesFeature::ID.into(),
+                parameters: FeatureParameters::ChainedDenoisePasses {
+                    spec,
+                    pass_schedules: Vec::new(),
+                },
+            },
+            FeatureInvocation {
+                feature_id: LowResStartFeature::ID.into(),
+                parameters: FeatureParameters::LowResStart {
+                    k: 1,
+                    scale: Some(0.5),
+                },
+            },
+            FeatureInvocation {
+                feature_id: HiresFixFeature::ID.into(),
+                parameters: FeatureParameters::HiresFix {
+                    width: 1536,
+                    height: 1536,
+                    steps: 2,
+                    strength: Some(0.3),
+                    sigmas: vec![0.4, 0.2, 0.0],
+                },
+            },
+        ];
+
+        // Exact cap 45 passes
+        let exact_limits = crate::WholeJobWorkLimits {
+            max_solver_evaluations: 45,
+            max_endpoint_evaluations: 9,
+            ..crate::WholeJobWorkLimits::v1()
+        };
+        let composed = registry
+            .compose_with_limits(&route, base.clone(), &invocations, &exact_limits)
+            .expect("exact composed work cap must pass");
+        let acc = composed.validate_whole_job_work(&exact_limits).unwrap();
+        assert_eq!(acc.sample_count, 3);
+        assert_eq!(acc.authored_passes, 2);
+        assert_eq!(acc.nested_native_passes, 1);
+        assert_eq!(acc.expanded_passes, 9);
+        assert_eq!(acc.executed_outer_steps, 18);
+        assert_eq!(acc.endpoint_evaluations, 9);
+        assert_eq!(acc.solver_evaluations, 45);
+
+        // Cap 44 refuses on solver evaluations
+        let tight_solver = crate::WholeJobWorkLimits {
+            max_solver_evaluations: 44,
+            ..exact_limits
+        };
+        let err = registry
+            .compose_with_limits(&route, base.clone(), &invocations, &tight_solver)
+            .unwrap_err();
+        let refusal = err.whole_job_work_refusal().unwrap();
+        assert_eq!(
+            refusal.code,
+            crate::WholeJobWorkIssueCode::WholeJobSolverEvaluationsExceeded
+        );
+        assert_eq!(refusal.actual, Some(45));
+        assert_eq!(refusal.limit, 44);
+
+        // Endpoint cap 8 refuses on endpoint evaluations
+        let tight_endpoint = crate::WholeJobWorkLimits {
+            max_endpoint_evaluations: 8,
+            ..exact_limits
+        };
+        let err = registry
+            .compose_with_limits(&route, base, &invocations, &tight_endpoint)
+            .unwrap_err();
+        let refusal = err.whole_job_work_refusal().unwrap();
+        assert_eq!(
+            refusal.code,
+            crate::WholeJobWorkIssueCode::WholeJobEndpointEvaluationsExceeded
+        );
+        assert_eq!(refusal.actual, Some(9));
+        assert_eq!(refusal.limit, 8);
+    }
+
+    #[test]
+    fn sw7046_compose_with_limits_propagates_stricter_and_looser_custom_limits_and_bounds_schedules(
+    ) {
+        let registry = FeatureRegistry::standard();
+        let route = synthetic_full_route();
+        let base = synthetic_base_plan(&route, 4);
+
+        // 1. Stricter custom limits (`max_authored_passes: 2`) refuse a 3-pass chain BEFORE
+        //    `spec.validate_structure` / allocation — verified by giving pass 2 a duplicate role
+        //    that `validate_structure` would reject as `Error::Unsupported`, yet the O(1)
+        //    pre-allocation whole-job guard fires first with `WholeJobAuthoredPassesExceeded`.
+        let mut dup_pass = crate::ChainedDenoisePassEntry::new(2, 0.5);
+        dup_pass.pass_role = Some("pass_0".into());
+        let three_pass_spec = crate::ChainedDenoisePassesSpec::new(vec![
+            crate::ChainedDenoisePassEntry::new(2, 1.0),
+            crate::ChainedDenoisePassEntry::new(2, 0.5),
+            dup_pass,
+        ]);
+        let strict_limits = crate::WholeJobWorkLimits {
+            max_authored_passes: 2,
+            ..crate::WholeJobWorkLimits::v1()
+        };
+        let err = registry
+            .compose_with_limits(
+                &route,
+                base.clone(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: three_pass_spec,
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+                &strict_limits,
+            )
+            .unwrap_err();
+        let refusal = err
+            .whole_job_work_refusal()
+            .expect("stricter custom limits must refuse BEFORE validate_structure");
+        assert_eq!(
+            refusal.code,
+            crate::WholeJobWorkIssueCode::WholeJobAuthoredPassesExceeded
+        );
+        assert_eq!(refusal.actual, Some(3));
+        assert_eq!(refusal.limit, 2);
+
+        // 2. Looser custom limits (`max_authored_passes: 20`) allow a 20-pass chain that v1 (16)
+        //    would refuse.
+        let twenty_passes = crate::ChainedDenoisePassesSpec::new(
+            (0..20)
+                .map(|idx| {
+                    let mut entry = crate::ChainedDenoisePassEntry::new(1, 1.0);
+                    if idx > 0 {
+                        entry.transition = Some(crate::ChainedDenoiseTransitionMode::Renoise);
+                    }
+                    entry
+                })
+                .collect(),
+        );
+        let loose_limits = crate::WholeJobWorkLimits {
+            max_authored_passes: 20,
+            max_total_passes_per_sample: 32,
+            ..crate::WholeJobWorkLimits::v1()
+        };
+        let composed = registry
+            .compose_with_limits(
+                &route,
+                base.clone(),
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: twenty_passes,
+                        pass_schedules: Vec::new(),
+                    },
+                }],
+                &loose_limits,
+            )
+            .expect("looser custom limits must admit 20 authored passes");
+        assert_eq!(composed.passes.len(), 20);
+
+        // 3. Oversized caller-supplied `pass_schedules` entry (> MAX_FRESH_SCHEDULE_STEPS + 1)
+        //    refuses BEFORE cloning with `WholeJobWorkOverflow`.
+        let oversized_len = (crate::MAX_FRESH_SCHEDULE_STEPS as usize) + 2;
+        let err = registry
+            .compose_with_limits(
+                &route,
+                base,
+                &[FeatureInvocation {
+                    feature_id: ChainedDenoisePassesFeature::ID.into(),
+                    parameters: FeatureParameters::ChainedDenoisePasses {
+                        spec: crate::ChainedDenoisePassesSpec::new(vec![
+                            crate::ChainedDenoisePassEntry::new(2, 1.0),
+                        ]),
+                        pass_schedules: vec![vec![0.5_f32; oversized_len]],
+                    },
+                }],
+                &crate::WholeJobWorkLimits::v1(),
+            )
+            .unwrap_err();
+        let refusal = err
+            .whole_job_work_refusal()
+            .expect("oversized pass_schedules must emit WholeJobWorkRefused");
+        assert_eq!(
+            refusal.code,
+            crate::WholeJobWorkIssueCode::WholeJobWorkOverflow
+        );
+        assert_eq!(refusal.dimension, "schedule_steps");
     }
 }

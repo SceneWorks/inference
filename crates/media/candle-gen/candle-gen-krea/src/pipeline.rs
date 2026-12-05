@@ -367,6 +367,7 @@ pub(crate) fn render_residency(
             &context,
             negative.as_ref(),
             guidance,
+            run,
             on_progress,
         ),
         (
@@ -383,6 +384,7 @@ pub(crate) fn render_residency(
             &context,
             negative.as_ref(),
             guidance,
+            run,
             on_progress,
         ),
     }
@@ -1480,14 +1482,32 @@ pub(crate) fn render_three_stage_with_native(
     let total_steps = plan.executed_steps();
     let sampler = Some(plan.sampler());
     let canonical_solver = gen_core::sampling::canonical_solver_or_euler(sampler);
+    let chained_active = plan.chained_denoise_passes().is_some();
+    let spans = plan.denoise_spans();
+    let mut image_idx = 0usize;
     let latents = candle_gen::for_each_image_seed(plan.base_seed(), plan.image_count(), |seed| {
+        let current_image = image_idx;
+        image_idx += 1;
+        let first_phase_active = if chained_active {
+            if current_image > 0 {
+                run.reset_image_denoise_phases();
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         let noise = init_noise(req.height, req.width, seed, device)?;
         let preview = crate::preview::hook(&req.preview);
         let mut eval_idx = 0usize;
-        candle_gen::run_flow_sampler(
+        candle_gen::run_flow_sampler_spans(
             sampler,
             TimestepConvention::Sigma,
             sigmas,
+            &spans,
+            chained_active.then_some(run),
+            first_phase_active,
             noise,
             seed,
             &req.cancel,
@@ -1495,13 +1515,8 @@ pub(crate) fn render_three_stage_with_native(
             Some(&preview),
             |x, timestep| -> Result<Tensor> {
                 let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                let current_eval = eval_idx;
-                eval_idx += 1;
-                let step_idx = gen_core::sampling::step_index_for_eval(
-                    canonical_solver,
-                    current_eval,
-                    total_steps,
-                );
+                let pag_step =
+                    PagStep::for_eval(pag.as_ref(), &mut eval_idx, canonical_solver, total_steps);
                 if let Some(prepared) = nag_prepared.as_ref() {
                     let velocity = dit.forward_prepared_with_memory(
                         x,
@@ -1513,7 +1528,6 @@ pub(crate) fn render_three_stage_with_native(
                     )?;
                     return Ok(velocity.to_dtype(DType::F32)?);
                 }
-                let pag_step = PagStep::for_step(pag.as_ref(), step_idx, total_steps);
                 let cond = dit.forward_with_memory(
                     x,
                     &t,
@@ -1559,7 +1573,9 @@ pub(crate) fn render_three_stage_with_native(
     )?;
     drop(dit);
     drop(context);
-    run.end_denoise_phase(0)?;
+    if !chained_active {
+        run.end_denoise_phase(0)?;
+    }
     run.finish_image_denoise_phases()?;
 
     candle_gen::check_cancel(&req.cancel)?;
@@ -1849,14 +1865,27 @@ fn render_turbo_from_context(
     let total_steps = sigmas.len().saturating_sub(1);
     let canonical_solver = gen_core::sampling::canonical_solver_or_euler(sampler);
 
+    let chained_active = run.is_some_and(|r| r.plan().chained_denoise_passes().is_some());
     let init = |seed| {
         let noise = init_noise(req.height, req.width, seed, device)?;
         if let Some(clean) = &clean {
-            add_noise_by_interpolation(clean, &noise, sigmas[0])
+            let init_sigma = if chained_active {
+                let flow_ms = gen_core::sampling::FlowModelSampling::new(TimestepConvention::Sigma);
+                run.expect("chained_active implies Some(run)")
+                    .effective_chained_start_sigma(&flow_ms, sigmas)
+                    .map_err(CandleError::from)?
+            } else {
+                sigmas[0]
+            };
+            add_noise_by_interpolation(clean, &noise, init_sigma)
         } else {
             Ok(noise)
         }
     };
+    let spans = run.map_or_else(
+        || std::iter::once(0..total_steps).collect(),
+        |r| r.plan().denoise_spans(),
+    );
     let denoise = |seed, initial, progress: &mut dyn FnMut(Progress)| {
         // A single terminal sigma still encodes, blends at zero and decodes the reference.
         if total_steps == 0 {
@@ -1864,10 +1893,13 @@ fn render_turbo_from_context(
         }
         let preview = crate::preview::hook(&req.preview);
         let mut eval_idx = 0usize;
-        candle_gen::run_flow_sampler(
+        candle_gen::run_flow_sampler_spans(
             sampler,
             TimestepConvention::Sigma,
             sigmas,
+            &spans,
+            chained_active.then_some(run).flatten(),
+            false,
             initial,
             seed,
             &req.cancel,
@@ -1875,14 +1907,8 @@ fn render_turbo_from_context(
             Some(&preview),
             |x, timestep| -> Result<Tensor> {
                 let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                let current_eval = eval_idx;
-                eval_idx += 1;
-                let step_idx = gen_core::sampling::step_index_for_eval(
-                    canonical_solver,
-                    current_eval,
-                    total_steps,
-                );
-                let pag_step = PagStep::for_step(pag.as_ref(), step_idx, total_steps);
+                let pag_step =
+                    PagStep::for_eval(pag.as_ref(), &mut eval_idx, canonical_solver, total_steps);
                 let cond = comps.dit.forward_prepared_with_memory(
                     x,
                     &t,
@@ -1939,21 +1965,39 @@ fn render_turbo_from_context(
         to_image(&decoded)
     };
     if let Some(run) = run {
-        run.images(
-            on_progress,
-            |seed| {
-                candle_gen::execution::draw(
-                    "image_initial_noise",
-                    seed,
-                    seed.wrapping_sub(base_seed) as usize,
-                );
-                init(seed)
-            },
-            |seed, initial, progress| {
-                candle_gen::synchronize_result(device, denoise(seed, initial, progress))
-            },
-            |_, lat, progress| candle_gen::synchronize_result(device, decode(lat, progress)),
-        )
+        if total_steps > 0 && chained_active {
+            run.images_with_denoise_phases(
+                on_progress,
+                |seed| {
+                    candle_gen::execution::draw(
+                        "image_initial_noise",
+                        seed,
+                        seed.wrapping_sub(base_seed) as usize,
+                    );
+                    init(seed)
+                },
+                |seed, initial, progress| {
+                    candle_gen::synchronize_result(device, denoise(seed, initial, progress))
+                },
+                |_, lat, progress| candle_gen::synchronize_result(device, decode(lat, progress)),
+            )
+        } else {
+            run.images(
+                on_progress,
+                |seed| {
+                    candle_gen::execution::draw(
+                        "image_initial_noise",
+                        seed,
+                        seed.wrapping_sub(base_seed) as usize,
+                    );
+                    init(seed)
+                },
+                |seed, initial, progress| {
+                    candle_gen::synchronize_result(device, denoise(seed, initial, progress))
+                },
+                |_, lat, progress| candle_gen::synchronize_result(device, decode(lat, progress)),
+            )
+        }
     } else {
         candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
             let latent = denoise(seed, init(seed)?, on_progress)?;
@@ -2019,6 +2063,16 @@ pub fn render_base(
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
+    render_base_with_run(comps, req, device, None, on_progress)
+}
+
+pub(crate) fn render_base_with_run(
+    comps: &Components,
+    req: &GenerationRequest,
+    device: &Device,
+    run: Option<&gen_core::RenderRun<'_, '_>>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Vec<Image>> {
     validate_render_nag(req, crate::raw_descriptor)?;
     let guidance = req.guidance.unwrap_or(RAW_GUIDANCE);
     candle_gen::execution::policy("krea/pipeline/guidance", format!("{guidance:?}").into());
@@ -2036,6 +2090,7 @@ pub fn render_base(
         &context,
         neg_context.as_ref(),
         guidance,
+        run,
         on_progress,
     )
 }
@@ -2098,11 +2153,15 @@ fn render_base_from_contexts(
     context: &Tensor,
     neg_context: Option<&Tensor>,
     guidance: f32,
+    run: Option<&gen_core::RenderRun<'_, '_>>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
     candle_gen::check_cancel(&req.cancel)?;
     let steps = req.steps.map(|s| s as usize).unwrap_or(RAW_STEPS);
-    let base_seed = req.seed.unwrap_or_else(gen_core::default_seed);
+    let base_seed = run.map_or_else(
+        || req.seed.unwrap_or_else(gen_core::default_seed),
+        |r| r.plan().base_seed(),
+    );
     let prepared = comps
         .dit
         .prepare_conditioning(context, req.width, req.height)?;
@@ -2114,6 +2173,10 @@ fn render_base_from_contexts(
         })
         .transpose()?;
     let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
+    if let Some(run) = run {
+        run.end_conditioning()?;
+        run.begin_rendering()?;
+    }
 
     // Resolution-dynamic Raw sigma schedule (mu from the image-token count); a curated scheduler
     // reshapes over the same dynamic mu. Raw sigma → DiT timestep, raw velocity → Euler
@@ -2141,16 +2204,26 @@ fn render_base_from_contexts(
     let total_steps = sigmas.len().saturating_sub(1);
     let canonical_solver = gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
 
-    candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
+    let spans = run.map_or_else(
+        || std::iter::once(0..total_steps).collect(),
+        |r| r.plan().denoise_spans(),
+    );
+    let images = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
+        if let Some(run) = run {
+            run.reset_image_denoise_phases();
+        }
         let noise = init_noise(req.height, req.width, seed, device)?;
         // The hook sees the running latent `x`, never the CFG pair: both forwards happen inside this
         // closure and only the combined velocity leaves it, so no unconditional half can be projected.
         let preview = crate::preview::hook(&req.preview);
         let mut eval_idx = 0usize;
-        let lat = candle_gen::run_flow_sampler(
+        let lat = candle_gen::run_flow_sampler_spans(
             req.sampler.as_deref(),
             TimestepConvention::Sigma,
             &sigmas,
+            &spans,
+            run,
+            false,
             noise,
             seed,
             &req.cancel,
@@ -2158,14 +2231,8 @@ fn render_base_from_contexts(
             Some(&preview),
             |x, timestep| -> Result<Tensor> {
                 let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                let current_eval = eval_idx;
-                eval_idx += 1;
-                let step_idx = gen_core::sampling::step_index_for_eval(
-                    canonical_solver,
-                    current_eval,
-                    total_steps,
-                );
-                let pag_step = PagStep::for_step(pag.as_ref(), step_idx, total_steps);
+                let pag_step =
+                    PagStep::for_eval(pag.as_ref(), &mut eval_idx, canonical_solver, total_steps);
                 let cond = comps.dit.forward_prepared_with_memory(
                     x,
                     &t,
@@ -2208,6 +2275,9 @@ fn render_base_from_contexts(
                 Ok(v.to_dtype(DType::F32)?)
             },
         )?;
+        if let Some(run) = run {
+            run.finish_image_denoise_phases()?;
+        }
         on_progress(Progress::Decoding);
         let decoded = decode_via_seam(
             comps.vae.as_ref(),
@@ -2217,7 +2287,11 @@ fn render_base_from_contexts(
             Some(&req.cancel),
         )?;
         to_image(&decoded)
-    })
+    })?;
+    if let Some(run) = run {
+        run.finish_rendering();
+    }
+    Ok(images)
 }
 
 // ---- Multi-phase Raw denoise (epic 13879, sc-13887) ----------------------------------------------
@@ -2341,10 +2415,14 @@ fn render_multiphase_driver<T>(
                 let phase_steps = sub.len().saturating_sub(1);
                 let guidance = args.guidance();
                 candle_gen::execution::policy("krea/pipeline/guidance", format!("{guidance:?}").into());
-                let output = candle_gen::run_flow_sampler(
+                let span = 0..phase_steps;
+                let output = candle_gen::run_flow_sampler_spans(
                     req.sampler.as_deref(),
                     TimestepConvention::Sigma,
                     sub,
+                    std::slice::from_ref(&span),
+                    None,
+                    false,
                     latent,
                     seed,
                     &req.cancel,
@@ -2447,6 +2525,29 @@ pub fn render_base_img2img(
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
+    render_base_img2img_with_run(
+        comps,
+        vae_encoder,
+        req,
+        reference,
+        strength,
+        device,
+        None,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_base_img2img_with_run(
+    comps: &Components,
+    vae_encoder: &QwenVaeEncoder,
+    req: &GenerationRequest,
+    reference: &Image,
+    strength: Option<f32>,
+    device: &Device,
+    run: Option<&gen_core::RenderRun<'_, '_>>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Vec<Image>> {
     validate_render_nag(req, crate::raw_descriptor)?;
     let guidance = req.guidance.unwrap_or(RAW_GUIDANCE);
     candle_gen::execution::policy("krea/pipeline/guidance", format!("{guidance:?}").into());
@@ -2471,6 +2572,7 @@ pub fn render_base_img2img(
         &context,
         neg_context.as_ref(),
         guidance,
+        run,
         on_progress,
     )
 }
@@ -2489,11 +2591,15 @@ fn render_base_img2img_from_contexts(
     context: &Tensor,
     neg_context: Option<&Tensor>,
     guidance: f32,
+    run: Option<&gen_core::RenderRun<'_, '_>>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
     candle_gen::check_cancel(&req.cancel)?;
     let steps = req.steps.map(|s| s as usize).unwrap_or(RAW_STEPS);
-    let base_seed = req.seed.unwrap_or_else(gen_core::default_seed);
+    let base_seed = run.map_or_else(
+        || req.seed.unwrap_or_else(gen_core::default_seed),
+        |r| r.plan().base_seed(),
+    );
     let prepared = comps
         .dit
         .prepare_conditioning(context, req.width, req.height)?;
@@ -2537,14 +2643,25 @@ fn render_base_img2img_from_contexts(
         crate::KREA_2_RAW_ID,
     )?;
     let pag = resolve_pag_for_id(crate::KREA_2_RAW_ID, req)?;
+    if let Some(run) = run {
+        run.end_conditioning()?;
+        run.begin_rendering()?;
+    }
 
-    candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
+    let images = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
+        if let Some(run) = run {
+            run.reset_image_denoise_phases();
+        }
         let noise = init_noise(req.height, req.width, seed, device)?;
         let x_start = add_noise_by_interpolation(&clean, &noise, sigma_start)?;
         // `sigmas[start..]` seeds the sampler at `sigma_start` (= its first element, the state x_start is
         // at). A single-element tail (strength == 1.0) has no Euler step — decode x_start (= clean) as-is.
         let sub = &sigmas[start..];
         let lat = if sub.len() < 2 {
+            if let Some(run) = run {
+                run.begin_denoise_phase(0)?;
+                run.end_denoise_phase(0)?;
+            }
             x_start
         } else {
             // Numbered against the executed window `sub` (as the Turbo img2img route is), and blind to
@@ -2554,10 +2671,17 @@ fn render_base_img2img_from_contexts(
                 gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
             let total_steps = sub.len().saturating_sub(1);
             let mut eval_idx = 0usize;
-            candle_gen::run_flow_sampler(
+            let spans = run.map_or_else(
+                || std::iter::once(0..total_steps).collect(),
+                |r| r.plan().denoise_spans(),
+            );
+            candle_gen::run_flow_sampler_spans(
                 req.sampler.as_deref(),
                 TimestepConvention::Sigma,
                 sub,
+                &spans,
+                run,
+                false,
                 x_start,
                 seed,
                 &req.cancel,
@@ -2565,14 +2689,12 @@ fn render_base_img2img_from_contexts(
                 Some(&preview),
                 |x, timestep| -> Result<Tensor> {
                     let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                    let current_eval = eval_idx;
-                    eval_idx += 1;
-                    let step_idx = gen_core::sampling::step_index_for_eval(
+                    let pag_step = PagStep::for_eval(
+                        pag.as_ref(),
+                        &mut eval_idx,
                         canonical_solver,
-                        current_eval,
                         total_steps,
                     );
-                    let pag_step = PagStep::for_step(pag.as_ref(), step_idx, total_steps);
                     let cond = comps.dit.forward_prepared_with_memory(
                         x,
                         &t,
@@ -2617,6 +2739,9 @@ fn render_base_img2img_from_contexts(
                 },
             )?
         };
+        if let Some(run) = run {
+            run.finish_image_denoise_phases()?;
+        }
         on_progress(Progress::Decoding);
         let decoded = decode_via_seam(
             comps.vae.as_ref(),
@@ -2626,7 +2751,11 @@ fn render_base_img2img_from_contexts(
             Some(&req.cancel),
         )?;
         to_image(&decoded)
-    })
+    })?;
+    if let Some(run) = run {
+        run.finish_rendering();
+    }
+    Ok(images)
 }
 
 /// The resident image-edit-only component (epic 10871), loaded lazily on the first edit so the txt2img
@@ -2865,10 +2994,14 @@ fn render_edit_from_context(
         // inside the closure. A preview here can therefore only ever be the image being generated.
         let preview = crate::preview::hook(&req.preview);
         let mut eval_idx = 0usize;
-        let lat = candle_gen::run_flow_sampler(
+        let span = 0..total_steps;
+        let lat = candle_gen::run_flow_sampler_spans(
             req.sampler.as_deref(),
             TimestepConvention::Sigma,
             &sigmas,
+            std::slice::from_ref(&span),
+            None,
+            false,
             noise,
             seed,
             &req.cancel,
@@ -2876,14 +3009,8 @@ fn render_edit_from_context(
             Some(&preview),
             |x, timestep| -> Result<Tensor> {
                 let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                let current_eval = eval_idx;
-                eval_idx += 1;
-                let step_idx = gen_core::sampling::step_index_for_eval(
-                    canonical_solver,
-                    current_eval,
-                    total_steps,
-                );
-                let pag_step = PagStep::for_step(pag.as_ref(), step_idx, total_steps);
+                let pag_step =
+                    PagStep::for_eval(pag.as_ref(), &mut eval_idx, canonical_solver, total_steps);
                 // Thread the request's cancel flag into the block loop (sc-16003): an edit step at
                 // 2048² is ~45 s (a ~37k-token joint sequence), far too long for the sampler's
                 // between-steps poll to be the only checkpoint. Both CFG legs honor it.
@@ -3136,6 +3263,32 @@ impl<'a> PagStep<'a> {
         }
         Some(Self { scale, layers })
     }
+
+    /// Resolve PAG for the current predictor evaluation, preferring the active chained-pass
+    /// `(outer_step, total_outer_steps)` coordinates when running inside the shared chained
+    /// driver so pass-local solver overrides (e.g. Euler request -> Heun pass) and multi-pass
+    /// boundaries never skew PAG step windows (`SW-7051`).
+    pub(crate) fn for_eval(
+        pag: Option<&'a gen_core::PagResolved>,
+        eval_idx: &mut usize,
+        canonical_solver: gen_core::sampling::Solver,
+        total_steps: usize,
+    ) -> Option<Self> {
+        let (step_idx, pag_total_steps) = candle_gen::active_chained_pass_step_coords()
+            .unwrap_or_else(|| {
+                let current_eval = *eval_idx;
+                *eval_idx += 1;
+                (
+                    gen_core::sampling::step_index_for_eval(
+                        canonical_solver,
+                        current_eval,
+                        total_steps,
+                    ),
+                    total_steps,
+                )
+            });
+        Self::for_step(pag, step_idx, pag_total_steps)
+    }
 }
 
 pub(crate) fn resolve_pag_for_id(
@@ -3206,6 +3359,45 @@ pub(crate) fn compile_turbo_plan(
     }
 }
 
+pub(crate) fn compile_raw_single_phase_plan(
+    descriptor: &gen_core::ModelDescriptor,
+    req: &GenerationRequest,
+    admitted_load: Option<&gen_core::LoadSpec>,
+) -> gen_core::Result<gen_core::RenderPlan> {
+    let steps = req.steps.map(|s| s as usize).unwrap_or(RAW_STEPS);
+    let native = base_schedule(steps, req.width, req.height, req.scheduler.as_deref());
+    let sigmas = candle_gen::resolve_flow_schedule_with_shift(
+        req.scheduler.as_deref(),
+        req.scheduler_shift,
+        dynamic_mu((req.width / 16 * (req.height / 16)) as f64) as f32,
+        steps,
+        &native,
+    )
+    .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
+    let start = match crate::img2img_reference(req) {
+        Some((_, strength)) => init_time_step(steps, strength).min(sigmas.len().saturating_sub(1)),
+        None => 0,
+    };
+    let sigmas = sigmas[start..].to_vec();
+    let executed_steps = sigmas.len().saturating_sub(1);
+    let solver = gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
+    let pass = gen_core::render::PackedImagePass {
+        pixel_stride: 16,
+        token_width: 64,
+        sampler: solver.name(),
+        guidance: req.guidance.unwrap_or(RAW_GUIDANCE),
+        sigmas,
+        executed_steps,
+        capture_sigma: 0.0,
+    };
+    match admitted_load {
+        Some(spec) => gen_core::RenderPlan::packed_image_trajectory_with_exact_load(
+            descriptor, spec, req, pass,
+        ),
+        None => gen_core::RenderPlan::packed_image_trajectory(descriptor, req, pass),
+    }
+}
+
 /// Executed step count for an ordinary Krea image request. Planned renders already carry
 /// their global schedule and derive the PAG report without a second scheduler invocation.
 pub(crate) fn executed_steps_for_request(
@@ -3250,6 +3442,7 @@ pub(crate) fn krea_cfg_combine(
     v_uncond: &Tensor,
     guidance: f32,
 ) -> Result<Tensor> {
+    let guidance = candle_gen::resolve_active_chained_pass_guidance(guidance);
     let guided = ((v_cond - v_uncond)? * guidance as f64)?;
     Ok((v_cond + guided)?)
 }
@@ -4924,6 +5117,133 @@ mod tests {
         assert_eq!(p0_active, vec![4, 5, 6, 7]);
         assert_eq!(p1_active, vec![0, 1, 2, 3]);
         assert_eq!(mp_pag.execution_report(8).active_steps, 4);
+    }
+
+    #[test]
+    fn chained_pass_heun_override_uses_active_pass_step_coords_for_pag_window() {
+        use candle_gen::candle_core::{DType, Device};
+        use gen_core::sampling::canonical_solver_or_euler;
+        use gen_core::{
+            ChainedDenoiseHistoryPolicy, ChainedDenoisePassEntry, ChainedDenoisePassesSpec,
+            ChainedDenoiseTransitionMode, FeatureParams, PagConfig, RenderPlan, RenderRun,
+        };
+
+        let raw_cap = crate::raw_pag_capability();
+        let pag = raw_cap
+            .resolve(Some(&PagConfig {
+                scale: 2.0,
+                start: Some(0.0),
+                stop: Some(0.5),
+                ..Default::default()
+            }))
+            .unwrap();
+        let req = GenerationRequest {
+            prompt: "test".into(),
+            width: 64,
+            height: 64,
+            steps: Some(4),
+            seed: Some(7),
+            sampler: Some("euler".into()),
+            guidance: Some(1.0),
+            features: FeatureParams {
+                chained_denoise_passes: Some(ChainedDenoisePassesSpec::new(vec![
+                    ChainedDenoisePassEntry {
+                        steps: Some(4),
+                        denoise: Some(1.0),
+                        sampler: Some("heun".into()),
+                        transition: Some(ChainedDenoiseTransitionMode::Start),
+                        history: Some(ChainedDenoiseHistoryPolicy::Reset),
+                        ..Default::default()
+                    },
+                    ChainedDenoisePassEntry {
+                        steps: Some(4),
+                        denoise: Some(0.5),
+                        sampler: Some("heun".into()),
+                        transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                        history: Some(ChainedDenoiseHistoryPolicy::Reset),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let desc = crate::raw_descriptor();
+        let sigmas = vec![1.0f32, 0.75, 0.5, 0.25, 0.0];
+        let plan = RenderPlan::base_image(
+            &desc,
+            &req,
+            gen_core::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 16,
+                sampler: "euler",
+                guidance: 1.0,
+                sigmas: sigmas.clone(),
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap();
+        let run = RenderRun::with_phase_observer(&plan, &req.cancel, None);
+        run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+        run.begin_rendering().unwrap();
+        let spans = plan.denoise_spans();
+        let canonical_solver = canonical_solver_or_euler(req.sampler.as_deref());
+        let total_steps = 4usize;
+        let mut eval_idx = 0usize;
+        let mut observed: Vec<(Option<(usize, usize)>, bool)> = Vec::new();
+        let lat = Tensor::zeros((1, 4, 4, 4), DType::F32, &Device::Cpu).unwrap();
+
+        let _ = candle_gen::run_flow_sampler_spans(
+            req.sampler.as_deref(),
+            candle_gen::gen_core::sampling::TimestepConvention::Sigma,
+            &sigmas,
+            &spans,
+            Some(&run),
+            false,
+            lat,
+            7,
+            &req.cancel,
+            &mut |_| {},
+            None,
+            |x, _timestep| {
+                let coords = candle_gen::active_chained_pass_step_coords();
+                let pag_active =
+                    PagStep::for_eval(Some(&pag), &mut eval_idx, canonical_solver, total_steps)
+                        .is_some();
+                observed.push((coords, pag_active));
+                Ok(x.clone())
+            },
+        )
+        .expect("chained pass-local Heun override must execute through shared sampler");
+
+        // Heun performs 2 evaluations on steps 0, 1, 2 (next_sigma > 0) and 1 on final step 3
+        // (next_sigma == 0) -> 7 evaluations per 4-step pass, 14 total.
+        // With window [0.0, 0.5) over 4 steps, active outer steps are 0 and 1 (both evals of step 0
+        // and both evals of step 1 -> 4 active evals per pass, NOT 2 from request-level Euler!).
+        assert_eq!(
+            observed.len(),
+            14,
+            "expected 7 Heun evals per pass x 2 passes"
+        );
+        let pass0 = &observed[..7];
+        let pass1 = &observed[7..];
+        let expected_pass = vec![
+            (Some((0, 4)), true),
+            (Some((0, 4)), true),
+            (Some((1, 4)), true),
+            (Some((1, 4)), true),
+            (Some((2, 4)), false),
+            (Some((2, 4)), false),
+            (Some((3, 4)), false),
+        ];
+        assert_eq!(pass0, expected_pass.as_slice(), "pass 0 PAG coordinates");
+        assert_eq!(pass1, expected_pass.as_slice(), "pass 1 PAG coordinates");
+        assert_eq!(
+            eval_idx, 0,
+            "chained execution must not rely on persistent eval_idx"
+        );
+        assert_eq!(candle_gen::active_chained_pass_step_coords(), None);
     }
 }
 

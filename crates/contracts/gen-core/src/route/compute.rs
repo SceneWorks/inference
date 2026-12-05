@@ -177,11 +177,15 @@ impl RouteRecord {
                 .max()
         });
 
+        let is_diffusion_route =
+            !matches!(s.denoiser, super::types::ModelBinding::NonDiffusion { .. });
+
         FeatureRouteStructure {
             route_id: self.route_id.to_string(),
             family: self.family.to_string(),
             backend: self.backend.to_string(),
             modality: self.modality,
+            is_diffusion_route,
             has_render_plan,
             has_packed_image_trajectory,
             supports_spatial_unpack_repack,
@@ -192,6 +196,7 @@ impl RouteRecord {
             supports_produced_reference_multipass,
             supports_expert_switching,
             supports_pag,
+            supports_guidance: s.sampling.supports_guidance,
             default_executed_steps,
             pixel_stride,
             token_width,

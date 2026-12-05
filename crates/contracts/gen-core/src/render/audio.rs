@@ -310,7 +310,7 @@ fn pcm_digest(samples: &[f32]) -> [u8; 32] {
 }
 
 /// Output-affecting inputs bound by an audio [`super::RenderPlan`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioInputs {
     pub prompt_sha256: [u8; 32],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -349,6 +349,8 @@ pub struct AudioInputs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guidance_norm_threshold_bits: Option<u32>,
     pub conditioning: AudioConditioningBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chained_denoise_passes: Option<crate::ChainedDenoisePassesSpec>,
 }
 
 impl TryFrom<&GenerationRequest> for AudioInputs {
@@ -363,6 +365,27 @@ impl TryFrom<&GenerationRequest> for AudioInputs {
             return Err(Error::Unsupported(
                 "audio render plan does not accept image-only pass controls".into(),
             ));
+        }
+        if let Some(chained) = &req.features.chained_denoise_passes {
+            chained.validate_structure("audio_render_plan")?;
+            for (index, entry) in chained.passes.iter().enumerate() {
+                match entry.resolved_transition(index) {
+                    crate::ChainedDenoiseTransitionMode::PixelRoundTrip { width, height } => {
+                        return Err(Error::Unsupported(format!(
+                            "audio_render_plan: chained_denoise_passes pass {index} cannot use PixelRoundTrip({width}x{height}) on audio route"
+                        )));
+                    }
+                    crate::ChainedDenoiseTransitionMode::LatentResample {
+                        spatial_factor,
+                        temporal_factor,
+                    } => {
+                        return Err(Error::Unsupported(format!(
+                            "audio_render_plan: chained_denoise_passes pass {index} cannot use LatentResample(spatial={spatial_factor:?}, temporal={temporal_factor}) on audio route"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
         }
 
         let conditioning = match req.conditioning.as_slice() {
@@ -470,6 +493,7 @@ impl TryFrom<&GenerationRequest> for AudioInputs {
             guidance_eta_bits: req.guidance_eta.map(f32::to_bits),
             guidance_norm_threshold_bits: req.guidance_norm_threshold.map(f32::to_bits),
             conditioning,
+            chained_denoise_passes: req.features.chained_denoise_passes.clone(),
         })
     }
 }

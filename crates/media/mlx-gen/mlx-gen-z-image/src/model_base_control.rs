@@ -26,16 +26,15 @@
 use mlx_gen::gen_core;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
-    default_seed, AcceptedControlKinds, ConditioningKind, ControlBranch, ControlKind,
-    FlowMatchEuler, GenerationOutput, GenerationRequest, Generator, LoadSpec, ModelDescriptor,
-    Progress, Residency, Result,
+    AcceptedControlKinds, ConditioningKind, ControlBranch, ControlKind, GenerationOutput,
+    GenerationRequest, Generator, LoadSpec, ModelDescriptor, Progress, Residency, Result,
 };
 
 use crate::model::validate_request;
-use crate::model_base::{DEFAULT_GUIDANCE, DEFAULT_STEPS, SCHEDULE_SHIFT};
+use crate::model_base::DEFAULT_STEPS;
 use crate::model_control::{load_control_residency, ZImageControlHeavyOwned};
 use crate::pipeline::{
-    self, denoise_control_cfg_with_progress_preview_and_pag, encode_control_context,
+    self, denoise_control_cfg_planned_with_preview_and_pag, encode_control_context,
     encode_init_latents, init_time_step,
 };
 use crate::text_encoder::TextEncoder;
@@ -87,6 +86,7 @@ pub fn descriptor() -> ModelDescriptor {
 /// [`crate::model_control::ZImageTurboControl`]; only the generate-time schedule + CFG differ.
 pub struct ZImageControl {
     descriptor: ModelDescriptor,
+    loaded_spec: LoadSpec,
     tokenizer: TextTokenizer,
     /// The provider's half of the shared memory-strategy handshake (SC-15449 / SC-15615), built from the
     /// `LoadSpec` at load so its asset facts describe the snapshot this generator actually loaded.
@@ -121,6 +121,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         loaded_tier,
         adapters: spec.adapters.clone(),
         descriptor: descriptor(),
+        loaded_spec: spec.clone(),
         tokenizer,
         residency,
     }))
@@ -157,34 +158,41 @@ impl ControlBranch for ZImageControl {
 }
 
 impl ZImageControl {
-    /// The rich-`Result` body behind [`Generator::generate`]. Kept on the crate's own
-    /// [`mlx_gen::Error`] so the `?` operator lifts both `mlx_rs` device exceptions and the family
-    /// helpers transparently; the trait wrapper bridges the tail into [`gen_core::Error`] (epic 3720).
-    fn generate_report_impl(
+    /// The rich-`Result` body behind [`Generator::generate`] and
+    /// [`Generator::generate_planned_with_memory_execution`].
+    fn render_planned(
         &self,
         req: &GenerationRequest,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<gen_core::GenerationReport> {
-        self.generate_report_impl_with_execution(req, None, on_progress)
-    }
-
-    fn generate_report_impl_with_execution(
-        &self,
-        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
         execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<gen_core::GenerationReport> {
         self.validate(req)?;
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
         }
+        plan.check_request(&self.descriptor, req)?;
+        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
 
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+
         let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
-        let base_seed = req.seed.unwrap_or_else(default_seed);
         // Real CFG: the request's `guidance` is the classifier-free guidance scale; default 4.0 (the
         // base card). 1.0 collapses CFG to a single cond forward (Turbo-control-equivalent cost).
-        let guidance = req.guidance.unwrap_or(DEFAULT_GUIDANCE);
+        let guidance = run.plan().guidance();
         let cfg_on = guidance != 1.0;
 
         // Required structural control + optional img2img init.
@@ -196,11 +204,6 @@ impl ZImageControl {
         };
         let is_img2img = start_step > 0;
 
-        // The staged residency lifecycle (encode cond+uncond → drop the text encoder under `Sequential`
-        // → load the control DiT/VAE → denoise/decode → free the heavy bundle) is driven by the shared
-        // [`Residency::run`] seam (sc-11124). Base-control delta vs the Turbo control variant: real CFG
-        // (a negative-prompt uncond branch) and no bf16 cap cast.
-        // sc-13571 / GitHub #1658: DiT-dropping staged decode (see `crate::model` for the turbo path).
         let pipeline::RequestRungs {
             stage_residency,
             streamable,
@@ -229,48 +232,38 @@ impl ZImageControl {
         }
         let images = driver.run_three_phase_with_prepare(
             &req.cancel,
-            // No PiD overlay on the control path (sc-7846 is base-turbo-only); the heavy loader ignores
-            // this flag.
             false,
             on_progress,
             None::<fn() -> Result<()>>,
             |_| Ok(()),
-            // ── Phase A: prompt → (cap, neg_cap). The base is undistilled and runs real CFG; like the
-            // base `z_image` (and unlike the Turbo bf16 seed-parity golden), keep the conditioning at
-            // the text encoder's native precision and let the DiT promote per-op against the bf16
-            // weights. The control branch's f32 mixed-precision flow (sc-2720) is preserved inside the
-            // denoise closure regardless.
             |text_encoder: &TextEncoder, ()| {
-                // Calibration-only fault injection at a physical phase boundary (SC-15449);
-                // `None` for every production request, so this is a `None` comparison.
-                pipeline::calibration_fault(
-                    req,
-                    mlx_gen::gen_core::MemoryPhase::Conditioning,
-                    MODEL_ID,
-                )?;
-                let cap = pipeline::encode_prompt(
-                    &self.tokenizer,
-                    text_encoder,
-                    &req.prompt,
-                    MODEL_ID,
-                    encoder_window,
-                )?;
-                // Uncond conditioning = the negative prompt (empty string when unset), encoded only
-                // when CFG is active. Empty prompt is valid for the negative branch.
-                let neg_cap = if cfg_on {
-                    let neg = req.negative_prompt.as_deref().unwrap_or("");
-                    Some(pipeline::encode_uncond(
+                run.encode(|| {
+                    pipeline::calibration_fault(
+                        req,
+                        mlx_gen::gen_core::MemoryPhase::Conditioning,
+                        MODEL_ID,
+                    )?;
+                    let cap = pipeline::encode_prompt(
                         &self.tokenizer,
                         text_encoder,
-                        neg,
+                        &req.prompt,
+                        MODEL_ID,
                         encoder_window,
-                    )?)
-                } else {
-                    None
-                };
-                Ok((cap, neg_cap))
+                    )?;
+                    let neg_cap = if cfg_on {
+                        let neg = req.negative_prompt.as_deref().unwrap_or("");
+                        Some(pipeline::encode_uncond(
+                            &self.tokenizer,
+                            text_encoder,
+                            neg,
+                            encoder_window,
+                        )?)
+                    } else {
+                        None
+                    };
+                    Ok((cap, neg_cap))
+                })
             },
-            // Materialize cap (+neg_cap) while the encoder is still alive (Sequential only).
             |encoded| {
                 let Some((cap, neg_cap)) = encoded else {
                     return Ok(());
@@ -283,63 +276,40 @@ impl ZImageControl {
                 }
                 Ok(())
             },
-            // ── Phase B (denoise): heavy bundle + (cap, neg_cap) → evaluated latents.
             |heavy: &ZImageControlHeavyOwned, (cap, neg_cap), on_progress| {
+                run.begin_rendering()?;
                 pipeline::calibration_fault(
                     req,
                     mlx_gen::gen_core::MemoryPhase::Denoise,
                     MODEL_ID,
                 )?;
-                // Static shift=6.0 schedule (the base model's scheduler_config.json) — build once. An
-                // unset `req.scheduler` keeps it byte-exact (epic 7114 N1); a curated name re-shapes σ
-                // over shift=6.0.
-                let native = FlowMatchEuler::for_static_shift(steps, SCHEDULE_SHIFT);
-                let scheduler =
-                    FlowMatchEuler::from_sigmas(mlx_gen::resolve_flow_schedule_with_shift(
-                        req.scheduler.as_deref(),
-                        req.scheduler_shift,
-                        SCHEDULE_SHIFT.ln(),
-                        steps,
-                        &native.sigmas,
-                    )?)?;
-
-                // The 33ch control context is constant across steps + the batch + both CFG branches —
-                // build once. It stays **f32** (the fork feeds it f32, promoting the control branch to
-                // f32).
+                let (init_w, init_h) = run.plan().phase_output_size(0);
                 let control_context =
-                    encode_control_context(&heavy.vae, control_image, req.width, req.height)?;
-
-                // VAE-encode the init image once too (constant across the batch — only the noise
-                // varies, F-034).
+                    encode_control_context(&heavy.vae, control_image, init_w, init_h)?;
                 let clean = if is_img2img {
                     let (image, _) = reference.expect("is_img2img implies a reference");
-                    Some(encode_init_latents(
-                        &heavy.vae, image, req.width, req.height,
-                    )?)
+                    Some(encode_init_latents(&heavy.vae, image, init_w, init_h)?)
                 } else {
                     None
                 };
 
                 let sampler_name = req.sampler.as_deref();
+                let sigmas = run.plan().denoise_sigmas();
+                let spans = run.plan().denoise_spans();
                 let neg_cap_ref = neg_cap.as_ref();
                 let resolved_pag_ref = resolved_pag.as_ref();
-                let start = start_step.min(scheduler.sigmas.len().saturating_sub(1));
-                let actual_steps = scheduler
-                    .sigmas
-                    .len()
-                    .saturating_sub(1)
-                    .saturating_sub(start) as u32;
-                let latents = pipeline::denoise_batch(
-                    &scheduler,
+                let actual_steps = run.plan().executed_steps() as u32;
+                let latents = pipeline::denoise_batch_planned(
+                    &run,
+                    req.count,
                     clean.as_ref(),
-                    start_step,
-                    base_seed,
-                    req,
                     on_progress,
                     |latents, seed, op| {
-                        denoise_control_cfg_with_progress_preview_and_pag(
+                        denoise_control_cfg_planned_with_preview_and_pag(
                             &heavy.transformer,
-                            &scheduler,
+                            sigmas,
+                            &spans,
+                            Some(&run),
                             sampler_name,
                             seed,
                             latents,
@@ -348,7 +318,6 @@ impl ZImageControl {
                             guidance,
                             &control_context,
                             control_scale,
-                            start_step,
                             attention_budget,
                             block_window,
                             &req.cancel,
@@ -360,7 +329,6 @@ impl ZImageControl {
                 )?;
                 Ok((latents, actual_steps))
             },
-            // Materialize the latents so the control DiT is no longer held via the lazy graph, then shed.
             |mid: Option<&(Vec<mlx_rs::Array>, u32)>| {
                 let Some((latents, _steps)) = mid else {
                     return Ok(());
@@ -368,22 +336,28 @@ impl ZImageControl {
                 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
                 mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(latents.iter())
             },
-            // ── Phase C (decode): light (VAE) view + latents → images (no PiD on control). Tiled under
-            // `Sequential`.
             |view, (latents, actual_steps), on_progress| {
-                pipeline::calibration_fault(req, mlx_gen::gen_core::MemoryPhase::Decode, MODEL_ID)?;
-                let images = pipeline::decode_batch(
-                    view.vae,
-                    tiling.as_ref(),
-                    latents,
-                    &req.cancel,
-                    on_progress,
-                )?;
-                let mut report =
-                    gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
-                report.pag = resolved_pag
-                    .as_ref()
-                    .map(|resolved| resolved.execution_report(actual_steps));
+                let report = run.decode_phase(|| -> Result<_> {
+                    pipeline::calibration_fault(
+                        req,
+                        mlx_gen::gen_core::MemoryPhase::Decode,
+                        MODEL_ID,
+                    )?;
+                    let images = pipeline::decode_batch(
+                        view.vae,
+                        tiling.as_ref(),
+                        latents,
+                        &req.cancel,
+                        on_progress,
+                    )?;
+                    let mut report =
+                        gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+                    report.pag = resolved_pag
+                        .as_ref()
+                        .map(|resolved| resolved.execution_report(actual_steps));
+                    Ok(report)
+                })?;
+                run.finish_rendering();
                 Ok(report)
             },
         )?;
@@ -397,8 +371,6 @@ impl Generator for ZImageControl {
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        // Shared capability checks (size/count/guidance/negative/accepted conditioning), then the
-        // shared control-present check (sc-8241's `ControlBranch::require_control_present`).
         validate_request(self.descriptor.id, &self.descriptor.capabilities, req)?;
         self.require_control_present(req)?;
         Ok(())
@@ -409,14 +381,12 @@ impl Generator for ZImageControl {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
+        let plan = crate::model::compile_base_control_trajectory(req)?;
         mlx_gen::image_execution::without_capture(|| {
-            self.generate_report_impl(req, on_progress)
-                .map_err(Into::<gen_core::Error>::into)?
-                .output
-                .ok_or_else(|| {
-                    gen_core::Error::Msg(format!("{MODEL_ID}: generator returned no output"))
-                })
-        })
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })?
+        .output
+        .ok_or_else(|| gen_core::Error::Msg(format!("{MODEL_ID}: generator returned no output")))
     }
 
     fn generate_with_report(
@@ -424,9 +394,9 @@ impl Generator for ZImageControl {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
+        let plan = crate::model::compile_base_control_trajectory(req)?;
         mlx_gen::image_execution::without_capture(|| {
-            self.generate_report_impl(req, on_progress)
-                .map_err(Into::into)
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
         })
     }
 
@@ -442,24 +412,48 @@ impl Generator for ZImageControl {
         &self,
         req: &GenerationRequest,
         execution: Option<&gen_core::PreparedMemoryExecution>,
-        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
         }
-        mlx_gen::image_execution::complete_image_report_attempt(
-            &self.descriptor,
-            &req.cancel,
+        let plan = crate::model::compile_base_control_trajectory(req)?;
+        self.generate_planned_with_execution(req, &plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.render_planned(req, plan, execution, observer, on_progress)
+            .map_err(Into::into)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
             || {
                 mlx_gen::image_execution::applied_adapter_controls(
                     "ZImageControl.applied_adapter_controls",
                     &self.adapters,
                 );
-                let mut progress =
-                    |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_report_impl_with_execution(req, execution, &mut progress)
-                    .map_err(Into::into)
             },
         )
     }

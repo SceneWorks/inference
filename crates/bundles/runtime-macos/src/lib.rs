@@ -854,4 +854,154 @@ mod tests {
             );
         }
     }
+
+    #[cfg(all(feature = "media", feature = "audio"))]
+    #[test]
+    fn sw7049_macos_mlx_chained_denoise_cohort_qualification() {
+        use crate::gen_core::feature::{
+            ComposedPassPlan, ComposedRenderPlan, FeatureInvocation, FeatureParameters,
+            FeatureRegistry,
+        };
+        use crate::gen_core::{
+            ChainedDenoiseHistoryPolicy, ChainedDenoisePassEntry, ChainedDenoisePassesFeature,
+            ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode, FeatureInapplicabilityCode,
+            Modality, RenderStage,
+        };
+
+        let catalog = super::catalog().expect("macos catalog");
+        let export = super::capabilities_export().expect("macos-mlx export");
+        let feature_registry = FeatureRegistry::standard();
+        let chain_id = ChainedDenoisePassesFeature::ID;
+        let allowed_codes = [
+            FeatureInapplicabilityCode::UnsupportedModality.as_str(),
+            FeatureInapplicabilityCode::NonDiffusionRoute.as_str(),
+            FeatureInapplicabilityCode::MissingRenderPlan.as_str(),
+        ];
+        let valid_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry {
+                pass_role: Some("coarse".into()),
+                steps: Some(3),
+                denoise: Some(1.0),
+                transition: Some(ChainedDenoiseTransitionMode::Start),
+                history: Some(ChainedDenoiseHistoryPolicy::Reset),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                pass_role: Some("refine".into()),
+                steps: Some(2),
+                denoise: Some(0.5),
+                transition: Some(ChainedDenoiseTransitionMode::Renoise),
+                history: Some(ChainedDenoiseHistoryPolicy::Reset),
+                ..Default::default()
+            },
+        ]);
+
+        let mut media_eligible = 0usize;
+        let mut media_ineligible = 0usize;
+        for (route_id, route) in &export.routes {
+            let feat = route
+                .features
+                .iter()
+                .find(|f| f.feature_id == chain_id)
+                .unwrap_or_else(|| panic!("macos-mlx route {route_id} missing {chain_id}"));
+            if feat.applicable {
+                media_eligible += 1;
+                assert!(feat.reasons.is_empty(), "{route_id}: {:?}", feat.reasons);
+                let structure = catalog
+                    .media()
+                    .feature_route_structure(route_id)
+                    .unwrap_or_else(|| panic!("{route_id} missing FeatureRouteStructure"));
+                let pass = if structure.modality == Modality::Audio {
+                    ComposedPassPlan::single_phase_audio(
+                        0,
+                        64,
+                        "euler",
+                        1.0,
+                        vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                        [
+                            RenderStage::Schedule,
+                            RenderStage::PromptPrep,
+                            RenderStage::Encode,
+                            RenderStage::Init,
+                            RenderStage::Enter,
+                            RenderStage::Denoise,
+                            RenderStage::Exit,
+                            RenderStage::PostLatent,
+                            RenderStage::Decode,
+                            RenderStage::Output,
+                        ],
+                    )
+                    .expect("audio pass plan")
+                } else {
+                    ComposedPassPlan::single_phase(
+                        0,
+                        512,
+                        512,
+                        16,
+                        64,
+                        "euler",
+                        1.0,
+                        vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                        None,
+                    )
+                    .expect("media pass plan")
+                };
+                let base = ComposedRenderPlan {
+                    route_id: route_id.clone(),
+                    backend: structure.backend.clone(),
+                    sample_count: 1,
+                    request_has_phases: false,
+                    pass0_has_conditioning: false,
+                    resolved_feature_order: Vec::new(),
+                    passes: vec![pass],
+                };
+                let composed = feature_registry
+                    .compose(
+                        &structure,
+                        base,
+                        &[FeatureInvocation {
+                            feature_id: chain_id.to_owned(),
+                            parameters: FeatureParameters::ChainedDenoisePasses {
+                                spec: valid_spec.clone(),
+                                pass_schedules: Vec::new(),
+                            },
+                        }],
+                    )
+                    .unwrap_or_else(|e| panic!("macos-mlx {route_id} failed 2-pass compile: {e}"));
+                assert_eq!(composed.passes.len(), 2, "{route_id}");
+            } else {
+                media_ineligible += 1;
+                assert!(
+                    !feat.reasons.is_empty()
+                        && feat
+                            .reasons
+                            .iter()
+                            .all(|r| allowed_codes.contains(&r.code.as_str())),
+                    "macos-mlx {route_id}: unexpected refusal reasons {:?}",
+                    feat.reasons
+                );
+            }
+        }
+        assert_eq!(media_eligible, 33, "macos-mlx eligible media route count");
+        assert_eq!(
+            media_ineligible, 35,
+            "macos-mlx ineligible media route count"
+        );
+
+        let audio_eligible = export
+            .audio_routes
+            .values()
+            .filter(|r| {
+                r.features
+                    .iter()
+                    .any(|f| f.feature_id == chain_id && f.applicable)
+            })
+            .count();
+        let audio_ineligible = export.audio_routes.len() - audio_eligible;
+        assert_eq!(audio_eligible, 10, "macos-mlx eligible audio route count");
+        assert_eq!(
+            audio_ineligible, 11,
+            "macos-mlx ineligible audio route count"
+        );
+    }
 }

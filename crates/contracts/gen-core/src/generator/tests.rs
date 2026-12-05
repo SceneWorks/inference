@@ -921,16 +921,33 @@ fn advertised_grid_area_matches_packed_image_token_arithmetic() {
         },
         ..caps()
     };
-    // A scalar square bound would unnecessarily reject this long, thin image.
+    // A scalar square bound (1_048_560) would unnecessarily reject this long, thin image
+    // (67_108_864×16 RGB = 3.0 GiB, within both the grid-area cap and the 4 GiB retained-output cap).
     c.validate_request(
         "m",
         &GenerationRequest {
-            width: u32::MAX - 15,
+            width: 67_108_864,
             height: 16,
             ..base_req()
         },
     )
     .unwrap();
+    // An extreme (u32::MAX - 15)×16 RGB image (~192 GiB) passes grid-area arithmetic but is
+    // refused by the whole-job 4 GiB retained-output cap (`SW-7046`).
+    let retained_err = c
+        .validate_request(
+            "m",
+            &GenerationRequest {
+                width: u32::MAX - 15,
+                height: 16,
+                ..base_req()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        retained_err.whole_job_work_refusal().unwrap().code,
+        crate::WholeJobWorkIssueCode::WholeJobRetainedOutputBytesExceeded
+    );
     let error = c
         .validate_request(
             "m",

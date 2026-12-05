@@ -355,7 +355,8 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                 proof_dispatch = event == "workflow_dispatch" and profile in {"model-inference-proofs", "ios-selected-captures", "ios-prequant", "ios-simulator-sana",
                     "synthetic-w4a8-mlx", "synthetic-w4a8-cuda", "synthetic-w4a8-both",
                     "moss-edit-cuda", "moss-edit-metal", "moss-cpu-fixture",
-                    "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit"}
+                    "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit",
+                    "eng16-chained-denoise-mlx", "eng16-chained-denoise-cuda"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
                 # SW-7202: the full-tier conversions serialize per backend, outside the shared group.
                 if event == "workflow_dispatch" and profile in QWEN38_FULL_TIERS_PROFILES:
@@ -923,7 +924,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # SW-7301 removes the retired Mage materialization lane.
         # 54 since SW-6062 added the dispatch-only `mlx-minimax-h3-refmod` job.
         # 55 since SW-7366 added the dispatch-only `mlx-minimax-h3-image-refmod` job.
-        MACOS_HUB_LOCK: 55,
+        # 56 since SW-7049 added the dispatch-only `eng16-chained-denoise-mlx` job.
+        MACOS_HUB_LOCK: 56,
         # 21 since SW-7089 added the dispatch-only `candle-minimax-h3-image` job;
         # 22 since SW-7099 added the dispatch-only `candle-minimax-h3-image-pe` job;
         # 20 since sc-24214 added the dispatch-only `candle-supra2` job;
@@ -948,7 +950,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # 32 since `candle-decode-speedups-bench` moved to its own workflow, whose pinned-Hub stager
         # downloads without a separate lock install.
         # 34 since SW-7366 added the dispatch-only `candle-minimax-h3-image-refmod` job.
-        WINDOWS_HUB_LOCK: 34,
+        # 35 since SW-7049 added the dispatch-only `eng16-chained-denoise-cuda` job.
+        WINDOWS_HUB_LOCK: 35,
         # +1 since SW-6062 added the dispatch-only `candle-minimax-h3-refmod` job.
         LINUX_REFMOD_EXCHANGE_LOCK: 1,
         # `candle-scail2-shared` is the only lane on the py314 Windows lock.
@@ -1716,8 +1719,9 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         # 54 / 33 after SW-6062 added the dispatch-only RefMod pair; its CPU exchange job installs
         # the hosted-Linux exchange lock once.
         # 55 / 34 after SW-7366 added the dispatch-only H3-Image RefMod probe pair.
-        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 55)
-        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 34)
+        # 56 / 35 after SW-7049 added the dispatch-only ENG-16 chained-denoise proof pair.
+        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 56)
+        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 35)
         self.assertEqual(workflow.count(LINUX_REFMOD_EXCHANGE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SCAIL_HUB_LOCK), 1)
         self.assertEqual(workflow.count(MACOS_H3_IMAGE_REFERENCE_LOCK), 1)

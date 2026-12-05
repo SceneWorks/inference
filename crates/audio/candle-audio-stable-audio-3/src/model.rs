@@ -1795,6 +1795,24 @@ pub(crate) fn validate_request(
     reject_reference_and_edit_combination(model_id, request)?;
     validate_reference_audio(model_id, request)?;
     validate_audio_edit(variant, model_id, request)?;
+    if let Some(spec) = &request.features.chained_denoise_passes {
+        let params = synthesis_parameters(variant, request);
+        if params.sampler != SamplerKind::Euler {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{model_id}: chained_denoise_passes supports only the \"euler\" sampler on Stable Audio 3 (request resolved sampler {:?})",
+                sampler_name(params.sampler)
+            )));
+        }
+        for (idx, pass) in spec.passes.iter().enumerate() {
+            if let Some(pass_sampler) = pass.sampler.as_deref() {
+                if !candle_audio::runner::is_flow_euler_audio_sampler(pass_sampler) {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{model_id}: chained_denoise_passes pass {idx} requests sampler {pass_sampler:?}, which is unsupported on Stable Audio 3 chained execution (only \"euler\" is supported)"
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2145,6 +2163,14 @@ fn validate_reference_audio(model_id: &str, request: &GenerationRequest) -> gen_
         return Err(gen_core::Error::Msg(format!(
             "{model_id}: reference audio strength {strength} outside {}..={}",
             REFERENCE_STRENGTH_RANGE.0, REFERENCE_STRENGTH_RANGE.1
+        )));
+    }
+    if request.features.chained_denoise_passes.is_some()
+        && reference_noise_level(Some(strength)) == 0.0
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{model_id}: chained_denoise_passes does not support reference audio strength 1.0 \
+             (zero init noise / skip_model short-circuit)"
         )));
     }
     Ok(())
@@ -3297,5 +3323,116 @@ mod tests {
         std::fs::write(&path, b"short").unwrap();
         let wrong_size = SnapshotFilePin { bytes: 4, ..exact };
         assert!(verify_file_pin(MODEL_ID, HUB_REPO, HUB_REVISION, &path, &wrong_size).is_err());
+    }
+
+    #[test]
+    fn chained_denoise_passes_refuses_zero_noise_reference_skip_model() {
+        let mut req = request();
+        req.sampler = Some("euler".into());
+        req.conditioning.push(Conditioning::ReferenceAudio {
+            audio: AudioTrack {
+                samples: vec![0.0; 128],
+                sample_rate: SAMPLE_RATE,
+                channels: 2,
+                stems: Vec::new(),
+            },
+            strength: Some(1.0),
+        });
+        req.features.chained_denoise_passes = Some(gen_core::ChainedDenoisePassesSpec::new(vec![
+            gen_core::ChainedDenoisePassEntry::new(2, 1.0),
+            gen_core::ChainedDenoisePassEntry::new(2, 0.5),
+        ]));
+        for variant in VARIANTS {
+            let desc = descriptor_for(variant);
+            let err = validate_request(variant, &desc, &req)
+                .expect_err("strength 1.0 + chained_denoise_passes must fail closed");
+            assert!(
+                matches!(err, gen_core::Error::Unsupported(_))
+                    && err.to_string().contains("strength 1.0"),
+                "{}: expected Unsupported(strength 1.0), got {err:?}",
+                variant.model_id()
+            );
+        }
+    }
+
+    #[test]
+    fn chained_denoise_passes_refuses_non_euler_samplers_and_accepts_euler() {
+        let one_pass =
+            gen_core::ChainedDenoisePassesSpec::new(vec![gen_core::ChainedDenoisePassEntry::new(
+                4, 1.0,
+            )]);
+        let load_spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/nonexistent-sa3")));
+
+        for variant in VARIANTS {
+            let desc = descriptor_for(variant);
+
+            // Non-Euler request samplers must fail closed with Error::Unsupported (never silently
+            // substituting Euler).
+            for unsupported in ["pingpong", "rk4", "dpmpp"] {
+                let mut req = request();
+                req.sampler = Some(unsupported.into());
+                req.features.chained_denoise_passes = Some(one_pass.clone());
+                let err = validate_request(variant, &desc, &req).expect_err(
+                    "non-Euler SA3 sampler with chained_denoise_passes must fail closed",
+                );
+                assert!(
+                    matches!(err, gen_core::Error::Unsupported(_)),
+                    "{} ({unsupported}): expected Unsupported, got {err:?}",
+                    variant.model_id()
+                );
+            }
+
+            // Omitted request sampler inherits variant default: post-trained variants default to
+            // pingpong (must fail closed), while -base variants default to euler (must succeed).
+            let mut default_req = request();
+            default_req.features.chained_denoise_passes = Some(one_pass.clone());
+            if variant.is_base() {
+                validate_request(variant, &desc, &default_req)
+                    .expect("base variant default euler + chained_denoise_passes must succeed");
+            } else {
+                let err = validate_request(variant, &desc, &default_req).expect_err(
+                    "post-trained default pingpong + chained_denoise_passes must fail closed",
+                );
+                assert!(
+                    matches!(err, gen_core::Error::Unsupported(_)),
+                    "{}: expected Unsupported on default pingpong, got {err:?}",
+                    variant.model_id()
+                );
+            }
+
+            // Explicit `euler` request sampler succeeds through validation and render-plan compile.
+            let mut euler_req = request();
+            euler_req.sampler = Some("euler".into());
+            euler_req.features.chained_denoise_passes = Some(one_pass.clone());
+            validate_request(variant, &desc, &euler_req)
+                .expect("explicit euler + chained_denoise_passes must validate");
+            let plan = compile_render_plan_for(variant, &load_spec, &euler_req)
+                .expect("explicit euler + chained_denoise_passes must compile render plan")
+                .expect("render plan must be Some");
+            assert_eq!(plan.audio_pass().unwrap().sampler, "euler");
+
+            // Explicit per-pass non-Euler override under request `euler` must also fail closed.
+            for unsupported in ["pingpong", "rk4", "dpmpp"] {
+                let mut req = request();
+                req.sampler = Some("euler".into());
+                req.features.chained_denoise_passes =
+                    Some(gen_core::ChainedDenoisePassesSpec::new(vec![
+                        gen_core::ChainedDenoisePassEntry::new(2, 1.0),
+                        gen_core::ChainedDenoisePassEntry {
+                            steps: Some(2),
+                            denoise: Some(0.5),
+                            sampler: Some(unsupported.into()),
+                            ..Default::default()
+                        },
+                    ]));
+                let err = validate_request(variant, &desc, &req)
+                    .expect_err("per-pass non-Euler sampler must fail closed");
+                assert!(
+                    matches!(err, gen_core::Error::Unsupported(_)),
+                    "{} (pass 1 {unsupported}): expected Unsupported, got {err:?}",
+                    variant.model_id()
+                );
+            }
+        }
     }
 }

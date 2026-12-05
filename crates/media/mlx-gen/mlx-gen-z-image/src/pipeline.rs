@@ -881,6 +881,53 @@ pub fn denoise_control_cfg_with_progress_preview_and_pag(
     pag: Option<&mlx_gen::gen_core::PagResolved>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
+    let start = start_step.min(scheduler.sigmas.len().saturating_sub(1));
+    let sigmas = &scheduler.sigmas[start..];
+    let total_steps = sigmas.len().saturating_sub(1);
+    let span = 0..total_steps;
+    denoise_control_cfg_planned_with_preview_and_pag(
+        transformer,
+        sigmas,
+        std::slice::from_ref(&span),
+        None,
+        sampler_name,
+        seed,
+        latents,
+        cap_feats,
+        neg_cap_feats,
+        guidance,
+        control_context,
+        control_context_scale,
+        budget,
+        block_window,
+        cancel,
+        preview,
+        pag,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denoise_control_cfg_planned_with_preview_and_pag(
+    transformer: &ZImageControlTransformer,
+    sigmas: &[f32],
+    spans: &[std::ops::Range<usize>],
+    phase_scope: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
+    sampler_name: Option<&str>,
+    seed: u64,
+    latents: Array,
+    cap_feats: &Array,
+    neg_cap_feats: Option<&Array>,
+    guidance: f32,
+    control_context: &Array,
+    control_context_scale: f32,
+    budget: AttentionBudget,
+    block_window: Option<usize>,
+    cancel: &CancelFlag,
+    preview: &PreviewSink,
+    pag: Option<&mlx_gen::gen_core::PagResolved>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Array> {
     mlx_gen::image_execution::scalar("control_scale", control_context_scale);
     mlx_gen::image_execution::scalar("guidance", guidance);
     // Cond (and, when CFG is active, uncond) control prep — patchify metadata + RoPE freqs + the
@@ -899,8 +946,6 @@ pub fn denoise_control_cfg_with_progress_preview_and_pag(
     let g = Array::from_slice(&[guidance], &[1]);
     let plan = AttentionPlan::budgeted(budget).with_cancel(cancel);
     let window = transformer.control_block_window(block_window, cancel)?;
-    let start = start_step.min(scheduler.sigmas.len().saturating_sub(1));
-    let sigmas = &scheduler.sigmas[start..];
     let total_steps = sigmas.len().saturating_sub(1);
     let canonical_solver = mlx_gen::gen_core::sampling::canonical_solver_or_euler(sampler_name);
     let mut eval_idx = 0usize;
@@ -963,7 +1008,7 @@ pub fn denoise_control_cfg_with_progress_preview_and_pag(
             },
         )
     };
-    run_flow_sampler_with_latent_hook(
+    mlx_gen::run_flow_sampler_with_latent_hook_spans(
         SamplerRun {
             sampler_name,
             sigmas,
@@ -973,6 +1018,8 @@ pub fn denoise_control_cfg_with_progress_preview_and_pag(
         },
         TimestepConvention::OneMinusSigma,
         latents,
+        spans,
+        phase_scope,
         |latents, sigma| crate::preview::emit_preview(preview, &previews, sigmas, sigma, latents),
         predict,
     )
@@ -1501,6 +1548,7 @@ pub(crate) fn attention_budget_for(memory: Option<GenerationMemory>) -> Attentio
 /// cut — letting the caller shed the DiT before decode via [`mlx_gen::StagedHeavy`] — and (b) the batch
 /// working set stays one image, not all `count`. The seeded bf16 noise + img2img `clean`-blend are
 /// unchanged from the old single-pass loop (PARITY-BF16 sc-2609; F-032 defensive `sigma` get).
+#[cfg(test)]
 pub(crate) fn denoise_batch(
     scheduler: &FlowMatchEuler,
     clean: Option<&Array>,

@@ -348,6 +348,7 @@ mod tests {
             imported_models: Vec::new(),
             checkpoint_adapters: BTreeMap::new(),
             bespoke_waivers: ExportedBespokeSurfaceV2::default(),
+            whole_job_work_limits: gen_core::WholeJobWorkLimits::v1(),
         }
     }
 

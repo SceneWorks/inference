@@ -58,6 +58,10 @@ pub enum Error {
         alternative: Option<(u32, u32)>,
     },
 
+    /// Pre-allocation whole-job work or retained-output refusal (`§6.15`, `SW-7046`).
+    #[error("whole-job work refused: {0}")]
+    WholeJobWorkRefused(gen_core::WholeJobWorkRefusal),
+
     /// A freshly loaded weight buffer whose GPU view never converged on the bytes the CPU holds
     /// (sc-22414). Typed so a consumer can tell "the host's Metal mapping is lagging" from a
     /// generic failure; see `crate::coherence`. Bridges to [`gen_core::Error::Msg`] with its full
@@ -124,6 +128,7 @@ impl From<Error> for gen_core::Error {
                 requested_height,
                 alternative,
             },
+            Error::WholeJobWorkRefused(refusal) => gen_core::Error::WholeJobWorkRefused(refusal),
             incoherent @ Error::IncoherentLoad { .. } => {
                 gen_core::Error::Msg(incoherent.to_string())
             }
@@ -157,6 +162,7 @@ impl From<gen_core::Error> for Error {
                 requested_height,
                 alternative,
             },
+            gen_core::Error::WholeJobWorkRefused(refusal) => Error::WholeJobWorkRefused(refusal),
             gen_core::Error::Canceled => Error::Canceled,
             gen_core::Error::ProviderPoisoned(s) => Error::ProviderPoisoned(s),
             gen_core::Error::ProcessPoisoned(s) => Error::ProcessPoisoned(s),

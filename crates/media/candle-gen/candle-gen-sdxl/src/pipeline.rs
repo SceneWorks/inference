@@ -1446,18 +1446,36 @@ impl Pipeline {
             let init = Tensor::from_vec(noise, (1, 4, lat_h, lat_w), &Device::Cpu)?
                 .to_device(&self.device)?;
 
+            let chained_active = run.is_some_and(|r| r.plan().chained_denoise_passes().is_some());
             let latents = if let Some((policy, cond)) = &lightning_ctx {
-                self.denoise_lightning(
-                    &init,
-                    policy,
-                    cond,
-                    unet,
-                    run,
-                    &req.cancel,
-                    on_progress,
-                    total,
-                    &req.preview,
-                )?
+                if chained_active {
+                    self.denoise_curated(
+                        req,
+                        curated.unwrap_or("euler"),
+                        &init,
+                        init_clean.as_ref(),
+                        &text_embeddings,
+                        unet,
+                        steps,
+                        use_guide,
+                        guidance,
+                        seed,
+                        run,
+                        on_progress,
+                    )?
+                } else {
+                    self.denoise_lightning(
+                        &init,
+                        policy,
+                        cond,
+                        unet,
+                        run,
+                        &req.cancel,
+                        on_progress,
+                        total,
+                        &req.preview,
+                    )?
+                }
             } else if let Some(name) = curated {
                 // The default path (sc-10826): `curated` is `Some` for every non-lightning render, so
                 // the omitted-sampler default (→ the curated `ddim`) and every explicit curated name
@@ -1596,6 +1614,12 @@ impl Pipeline {
             };
             &unplanned_sigmas[start..]
         };
+        let init_sigma = match run {
+            Some(run) => run
+                .effective_chained_start_sigma(&ms, sigmas)
+                .map_err(CandleError::from)?,
+            None => sigmas[0],
+        };
         let latents = if let Some(clean) = init_clean {
             if sigmas.len() <= 1 {
                 if let Some(run) = run {
@@ -1604,10 +1628,10 @@ impl Pipeline {
                 }
                 return Ok(clean.to_dtype(self.dtype)?);
             }
-            (clean + (init * sigmas[0] as f64)?)?
+            (clean + (init * init_sigma as f64)?)?
         } else {
-            // VE prior: unit noise · σ_max (sigmas[0]); kept f32 through the sampler.
-            (init * sigmas[0] as f64)?
+            // VE prior: unit noise · σ_max (or pass 0 entry sigma when chained); kept f32 through the sampler.
+            (init * init_sigma as f64)?
         };
         // Per-step latent preview (epic 16948, sc-16954). Opting in is the sc-16949 projector hook, so
         // the loop is not restructured and the driver owns frame numbering + the multi-eval dedup.
@@ -1655,6 +1679,8 @@ impl Pipeline {
             // `x_in` is already `1/√(σ²+1)`-scaled by `denoise()`; `t` is the nearest training-step
             // index the UNet embeds. CFG batches/combines exactly like the native DDIM path.
             let eps = if use_guide && crate::sequential_cfg_enabled() {
+                let step_guidance =
+                    candle_gen::resolve_active_chained_pass_guidance(guidance as f32);
                 let model_in = x_in.to_dtype(self.dtype)?;
                 let uncond = unet.forward(&model_in, t as f64, &ehs.row(0)?)?;
                 candle_gen::residency::check_cancel(&req.cancel)?;
@@ -1663,7 +1689,7 @@ impl Pipeline {
                     &candle_gen::CandleLatentOps,
                     &cond,
                     &uncond,
-                    guidance as f32,
+                    step_guidance,
                 )?
             } else {
                 let model_in = if use_guide {
@@ -1673,12 +1699,14 @@ impl Pipeline {
                 };
                 let noise_pred = unet.forward(&model_in.to_dtype(self.dtype)?, t as f64, &ehs)?;
                 if use_guide {
+                    let step_guidance =
+                        candle_gen::resolve_active_chained_pass_guidance(guidance as f32);
                     let chunks = noise_pred.chunk(2, 0)?;
                     gen_core::guidance::cfg(
                         &candle_gen::CandleLatentOps,
                         &chunks[1],
                         &chunks[0],
-                        guidance as f32,
+                        step_guidance,
                     )?
                 } else {
                     noise_pred

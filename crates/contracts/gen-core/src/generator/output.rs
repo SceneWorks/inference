@@ -248,6 +248,10 @@ pub struct GenerationReport {
     /// `estimator`, `estimate_provenance`, `transition_arithmetic_id`, `transition_seed_derivation_id`,
     /// and evaluation accounting) when active (`SW-6940`: `FEAT-1`, `PIPE-3`, `PIPE-4`, `PERF-3`, `E3`).
     pub low_res_start: Option<crate::LowResStartExecutionReport>,
+    /// Persisted execution receipt for user-authored chained denoise passes (`SW-7047`, `OPT-6`,
+    /// `DEC-19`): resolved passes, decimal-string seeds, transitions, history resets, executed
+    /// outer steps, and evaluation accounting. `None` when `chained_denoise_passes` is absent.
+    pub chained_denoise: Option<crate::ChainedDenoiseExecutionReport>,
     /// Actual per-adapter install outcomes observed during this run (`PIPE-12`), replacing the
     /// former `&self` `Generator::adapter_apply_reports` side-channel getter.
     pub adapter_apply_reports: Vec<crate::AdapterApplyReport>,
@@ -268,6 +272,7 @@ impl GenerationReport {
             pag: None,
             nag: None,
             low_res_start: None,
+            chained_denoise: None,
             adapter_apply_reports: Vec::new(),
             family_report: None,
         }
