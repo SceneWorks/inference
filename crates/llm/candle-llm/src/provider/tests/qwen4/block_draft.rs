@@ -469,7 +469,10 @@ fn auto_gives_up_a_block_draft_for_the_head() {
             SpeculativeProposer::PromptLookup,
         ),
     ];
-    if !provider.auto_prefers_block_draft() {
+    // The draft is measured faster on CUDA only.
+    let preferred = provider.auto_prefers_block_draft();
+    assert_eq!(preferred, provider.model.device().is_cuda());
+    if !preferred {
         order.swap(0, 1);
     }
     let mut choices = Vec::new();
@@ -488,16 +491,26 @@ fn auto_gives_up_a_block_draft_for_the_head() {
             .position(|o| o.0 == kind)
             .unwrap_or(order.len())
     };
+    let plain = TextLlmRequest {
+        speculative: Some(Speculative::Off),
+        ..request.clone()
+    };
+    let expected = run(&provider, &plain).1;
+    let f32 = matches!(&provider.model, Decoder::Qwen35(m) if m.compute_dtype() == DType::F32);
     let mut taken = Vec::new();
     let memories = choices
         .iter()
         .flat_map(|choice| [price(choice), price(choice) - 1]);
     for memory in memories.filter(|&memory| memory >= price(&(ProposerKind::None, 0))) {
         provider.clear_prefix_cache();
-        let report = {
+        let (reply, ids) = {
             let _memory = super::super::prefix_cache::MemoryOverride::set(memory);
-            run(&provider, &request).0.decode.unwrap()
+            run(&provider, &request)
         };
+        if f32 {
+            assert_eq!(ids, expected, "{memory}");
+        }
+        let report = reply.decode.unwrap();
         let adaptive = report.adaptive_speculative.unwrap();
         let started = (adaptive.initial_proposer, adaptive.initial_depth);
         let fits = choices.iter().find(|&choice| price(choice) <= memory);
