@@ -335,6 +335,16 @@ impl Generator for QwenEditGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if req.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = crate::compile_edit_render_plan_for(
+                self.descriptor.clone(),
+                self.lightning,
+                &self.loaded_spec,
+                req,
+            )? {
+                return self.generate_planned_with_execution(req, &plan, None, None, on_progress);
+            }
+        }
         candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
@@ -398,7 +408,20 @@ impl Generator for QwenEditGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        let report = self.generate_report_inner(request, None, None, on_progress)?;
+        let report = if request.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = crate::compile_edit_render_plan_for(
+                self.descriptor.clone(),
+                self.lightning,
+                &self.loaded_spec,
+                request,
+            )? {
+                self.generate_planned_checked(request, &plan, None, None, on_progress)?
+            } else {
+                self.generate_report_inner(request, None, None, on_progress)?
+            }
+        } else {
+            self.generate_report_inner(request, None, None, on_progress)?
+        };
         report.output.ok_or_else(|| {
             gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
         })
@@ -663,6 +686,11 @@ impl Generator for QwenFunControlGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if req.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = crate::compile_control_render_plan(&self.loaded_spec, req)? {
+                return self.generate_planned_with_execution(req, &plan, None, None, on_progress);
+            }
+        }
         candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
@@ -726,6 +754,19 @@ impl Generator for QwenFunControlGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
+        if request.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = crate::compile_control_render_plan(&self.loaded_spec, request)? {
+                return self
+                    .generate_planned_inner(request, &plan, None, None, on_progress)?
+                    .output
+                    .ok_or_else(|| {
+                        gen_core::Error::Msg(format!(
+                            "{}: planned generator returned no output",
+                            self.descriptor.id
+                        ))
+                    });
+            }
+        }
         self.generate_with_optional_run(request, None, on_progress)
     }
 }

@@ -762,8 +762,12 @@ fn sw7049_zero_runtime_bypass_regression_guard() {
 
     let mlx_sdxl = read_ws("crates/media/mlx-gen/mlx-gen-sdxl/src/model.rs");
     assert!(
-        mlx_sdxl.contains("run.plan().chained_denoise_passes().is_some()"),
-        "mlx-gen-sdxl must route default euler_a through curated chained runner when chained_denoise_passes is set"
+        mlx_sdxl.contains("run.plan().chained_denoise_passes().is_some()")
+            && mlx_sdxl
+                .matches("req.features.chained_denoise_passes.is_some()")
+                .count()
+                >= 2,
+        "mlx-gen-sdxl must route default euler_a through curated chained runner and fail closed on inpaint Mask when chained_denoise_passes is set"
     );
 
     let mlx_kolors = read_ws("crates/media/mlx-gen/mlx-gen-kolors/src/registry.rs");
@@ -773,6 +777,12 @@ fn sw7049_zero_runtime_bypass_regression_guard() {
     );
 
     // 2. Candle CUDA/CPU Image routes (14 gaps).
+    let candle_krea_lib = read_ws("crates/media/candle-gen/candle-gen-krea/src/lib.rs");
+    assert!(
+        candle_krea_lib.contains("self.descriptor.id == KREA_2_RAW_ID")
+            && candle_krea_lib.contains("pipeline::compile_raw_single_phase_plan("),
+        "candle-gen-krea krea_2_raw direct generate_with_report must compile raw single-phase plan for chained_denoise_passes"
+    );
     let candle_krea_pipe = read_ws("crates/media/candle-gen/candle-gen-krea/src/pipeline.rs");
     assert!(
         !candle_krea_pipe.contains("candle_gen::run_flow_sampler("),
@@ -798,6 +808,38 @@ fn sw7049_zero_runtime_bypass_regression_guard() {
             "{rel} must NOT discard RenderRun via `let _run =`"
         );
     }
+
+    let candle_qwen_wrappers =
+        read_ws("crates/media/candle-gen/candle-gen-qwen-image/src/route_wrappers.rs");
+    assert!(
+        candle_qwen_wrappers
+            .matches("compile_edit_render_plan_for(")
+            .count()
+            >= 5
+            && candle_qwen_wrappers
+                .matches("compile_control_render_plan(")
+                .count()
+                >= 2
+            && candle_qwen_wrappers
+                .matches("features.chained_denoise_passes.is_some()")
+                .count()
+                >= 4,
+        "candle-gen-qwen-image route_wrappers must compile RenderPlans in direct generate() and generate_with_execution_report() when chained_denoise_passes is set"
+    );
+
+    let candle_z_control_reg =
+        read_ws("crates/media/candle-gen/candle-gen-z-image/src/control_registry.rs");
+    assert!(
+        candle_z_control_reg
+            .matches("self.compile_control_plan(")
+            .count()
+            >= 2
+            && candle_z_control_reg
+                .matches("features.chained_denoise_passes.is_some()")
+                .count()
+                >= 2,
+        "candle-gen-z-image control_registry must compile RenderPlans in direct generate() and generate_with_execution_report() when chained_denoise_passes is set"
+    );
 
     for rel in [
         "crates/media/candle-gen/candle-gen-qwen-image/src/edit.rs",
@@ -832,7 +874,9 @@ fn sw7049_zero_runtime_bypass_regression_guard() {
     let sa3_pipe = read_ws("crates/audio/candle-audio-stable-audio-3/src/pipeline.rs");
     assert!(
         sa3_pipe.contains("candle_audio::runner::has_active_chained_audio_context()")
-            && sa3_pipe.contains("candle_audio::runner::run_tensor_flow_euler("),
-        "candle-audio-stable-audio-3 must route active chained audio context through candle_audio::runner::run_tensor_flow_euler"
+            && sa3_pipe.contains("candle_audio::runner::run_tensor_flow_euler(")
+            && sa3_pipe.contains("crate::sampler::validate_guidance(parameters.guidance)?")
+            && sa3_pipe.contains("if started.skip_model"),
+        "candle-audio-stable-audio-3 must route active chained audio context through candle_audio::runner::run_tensor_flow_euler with validate_guidance and skip_model fail-closed guard"
     );
 }

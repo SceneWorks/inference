@@ -1090,7 +1090,7 @@ impl ZImageControl {
         // conditional target trajectory.
         let preview = crate::preview::hook(&req.preview);
         let spans = run.map_or_else(
-            || vec![0..sigmas.len().saturating_sub(1)],
+            || std::iter::once(0..sigmas.len().saturating_sub(1)).collect(),
             |run| run.plan().denoise_spans(),
         );
         candle_gen::run_flow_sampler_spans(
@@ -1557,7 +1557,7 @@ impl ZImageControl {
         // single conditional target trajectory.
         let preview = crate::preview::hook(&req.preview);
         let spans = run.map_or_else(
-            || vec![0..sigmas.len().saturating_sub(1)],
+            || std::iter::once(0..sigmas.len().saturating_sub(1)).collect(),
             |run| run.plan().denoise_spans(),
         );
         let latents = candle_gen::run_flow_sampler_spans(

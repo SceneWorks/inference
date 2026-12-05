@@ -1670,7 +1670,8 @@ impl Sdxl {
         let sampling = crate::sampling::ResolvedSampling::resolve(req)?;
         let sampler_name = sampling.sampler_name();
         let is_accel = sampling.route().is_acceleration();
-        let use_curated = sampling.route().is_curated();
+        let use_curated =
+            sampling.route().is_curated() || req.features.chained_denoise_passes.is_some();
         let cfg_on = sampling.guidance() > 1.0;
         let negative = req.negative_prompt.as_deref().unwrap_or("");
         let base_seed = req.seed.unwrap_or_else(default_seed);
@@ -2786,7 +2787,8 @@ fn compile_sdxl_for_mode(
     let mask = mask_input(req)?;
     let sampling = crate::sampling::ResolvedSampling::resolve(req)?;
     let is_accel = sampling.route().is_acceleration();
-    let use_curated = sampling.route().is_curated();
+    let use_curated =
+        sampling.route().is_curated() || req.features.chained_denoise_passes.is_some();
     let is_ip = uses_ip_reference(
         spec.ip_adapter.is_some(),
         reference.is_some(),
@@ -3225,6 +3227,65 @@ mod tests {
         // A Mask needs its Reference, and never combines with Control.
         assert!(validate_image_roles("euler_ancestral", false, false, false, true).is_err());
         assert!(validate_control_roles("euler_ancestral", None, 1, 1, true).is_err());
+    }
+
+    #[test]
+    fn inpaint_with_chained_denoise_passes_fails_closed() {
+        let img = Image {
+            width: 64,
+            height: 64,
+            pixels: vec![128; 64 * 64 * 3],
+        };
+        let mask = Image {
+            width: 64,
+            height: 64,
+            pixels: vec![255; 64 * 64 * 3],
+        };
+        let chain = mlx_gen::gen_core::ChainedDenoisePassesSpec::new(vec![
+            mlx_gen::gen_core::ChainedDenoisePassEntry::new(3, 1.0),
+            mlx_gen::gen_core::ChainedDenoisePassEntry::new(2, 0.5),
+        ]);
+        let spec = LoadSpec::new(WeightsSource::Dir(std::path::PathBuf::from(
+            "/tmp/sdxl-chained-inpaint-test",
+        )));
+
+        let mut inpaint_req = GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 1024,
+            height: 1024,
+            conditioning: vec![
+                Conditioning::Reference {
+                    image: img.clone(),
+                    strength: Some(0.75),
+                },
+                Conditioning::Mask { image: mask },
+            ],
+            ..Default::default()
+        };
+        inpaint_req.features.chained_denoise_passes = Some(chain.clone());
+
+        let err = compile_sdxl(&spec, &inpaint_req)
+            .expect_err("SDXL inpaint + chained_denoise_passes must fail closed");
+        assert!(
+            err.to_string().contains("inpaint Mask"),
+            "unexpected error for SDXL inpaint + chained_denoise_passes: {err}"
+        );
+
+        let mut img2img_req = GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 1024,
+            height: 1024,
+            conditioning: vec![Conditioning::Reference {
+                image: img,
+                strength: Some(0.75),
+            }],
+            ..Default::default()
+        };
+        img2img_req.features.chained_denoise_passes = Some(chain);
+        let plan = compile_sdxl(&spec, &img2img_req)
+            .expect("SDXL img2img without Mask + chained_denoise_passes compiles")
+            .expect("returns RenderPlan");
+        assert!(plan.chained_denoise_passes().is_some());
     }
 
     /// Feature-end review (SC-22667, E1): the snapshot footprint must price the exact file each

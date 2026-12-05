@@ -45,6 +45,11 @@ impl Generator for ZImageControlGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if req.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = self.compile_control_plan(req)? {
+                return self.generate_planned_with_execution(req, &plan, None, None, on_progress);
+            }
+        }
         candle_gen::execution::capture_with(self, req, on_progress, || {
             candle_gen::execution::policy("z_image/control_route", self.descriptor.id.into());
         })
@@ -104,11 +109,35 @@ impl Generator for ZImageControlGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
+        if request.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = self.compile_control_plan(request)? {
+                return self
+                    .generate_planned_inner(request, &plan, None, None, on_progress)?
+                    .output
+                    .ok_or_else(|| {
+                        gen_core::Error::Msg(format!(
+                            "{}: planned generator returned no output",
+                            self.descriptor.id
+                        ))
+                    });
+            }
+        }
         self.generate_with_optional_run(request, None, on_progress)
     }
 }
 
 impl ZImageControlGenerator {
+    fn compile_control_plan(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<gen_core::RenderPlan>> {
+        if self.base {
+            crate::compile_base_control(&self.loaded_spec, req)
+        } else {
+            crate::compile_turbo_control(&self.loaded_spec, req)
+        }
+    }
+
     fn generate_with_optional_run(
         &self,
         request: &GenerationRequest,

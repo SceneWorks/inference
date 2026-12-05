@@ -930,6 +930,14 @@ impl Generator for KreaGenerator {
             )?)
         } else if self.descriptor.id == KREA_2_TURBO_ID {
             Some(pipeline::compile_turbo_plan(&self.descriptor, req, None)?)
+        } else if self.descriptor.id == KREA_2_RAW_ID
+            && req.features.chained_denoise_passes.is_some()
+        {
+            Some(pipeline::compile_raw_single_phase_plan(
+                &self.descriptor,
+                req,
+                None,
+            )?)
         } else {
             None
         };

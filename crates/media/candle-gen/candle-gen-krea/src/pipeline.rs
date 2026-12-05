@@ -1880,7 +1880,10 @@ fn render_turbo_from_context(
         }
     };
     let chained_active = run.is_some_and(|r| r.plan().chained_denoise_passes().is_some());
-    let spans = run.map_or_else(|| vec![0..total_steps], |r| r.plan().denoise_spans());
+    let spans = run.map_or_else(
+        || std::iter::once(0..total_steps).collect(),
+        |r| r.plan().denoise_spans(),
+    );
     let denoise = |seed, initial, progress: &mut dyn FnMut(Progress)| {
         // A single terminal sigma still encodes, blends at zero and decodes the reference.
         if total_steps == 0 {
@@ -2205,7 +2208,10 @@ fn render_base_from_contexts(
     let total_steps = sigmas.len().saturating_sub(1);
     let canonical_solver = gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
 
-    let spans = run.map_or_else(|| vec![0..total_steps], |r| r.plan().denoise_spans());
+    let spans = run.map_or_else(
+        || std::iter::once(0..total_steps).collect(),
+        |r| r.plan().denoise_spans(),
+    );
     let images = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
         if let Some(run) = run {
             run.reset_image_denoise_phases();
@@ -2675,7 +2681,10 @@ fn render_base_img2img_from_contexts(
                 gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
             let total_steps = sub.len().saturating_sub(1);
             let mut eval_idx = 0usize;
-            let spans = run.map_or_else(|| vec![0..total_steps], |r| r.plan().denoise_spans());
+            let spans = run.map_or_else(
+                || std::iter::once(0..total_steps).collect(),
+                |r| r.plan().denoise_spans(),
+            );
             candle_gen::run_flow_sampler_spans(
                 req.sampler.as_deref(),
                 TimestepConvention::Sigma,

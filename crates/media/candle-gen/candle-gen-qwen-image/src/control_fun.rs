@@ -428,7 +428,10 @@ impl QwenFunControl {
         // lives inside the closure. The projector unpacks to `[1, 16, H/8, W/8]` before applying the
         // QwenVae fit.
         let preview = crate::preview::hook(&req.preview, req.width, req.height);
-        let spans = run.map_or_else(|| vec![0..total_steps], |run| run.plan().denoise_spans());
+        let spans = run.map_or_else(
+            || std::iter::once(0..total_steps).collect(),
+            |run| run.plan().denoise_spans(),
+        );
 
         let latents = candle_gen::run_flow_sampler_spans(
             req.sampler.as_deref(),

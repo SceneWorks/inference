@@ -1797,12 +1797,22 @@ impl StableAudio3Pipeline {
                         .into(),
                 ));
             }
+            crate::sampler::validate_guidance(parameters.guidance)?;
             let started = crate::sampler::initialized_start(
                 &prepared.initial,
                 prepared.init_latents.as_ref(),
                 sampler_strength_for(prepared.reference.as_ref()),
                 &schedule,
             )?;
+            if started.skip_model {
+                return Err(AudioError::from(
+                    candle_audio::gen_core::Error::Unsupported(
+                        "Stable Audio 3 chained_denoise_passes does not support zero-noise \
+                         reference short-circuit (skip_model)"
+                            .into(),
+                    ),
+                ));
+            }
             let sigmas: &[f32] = match &schedule {
                 crate::sampler::Schedule::Shared(values) => values.as_slice(),
                 crate::sampler::Schedule::PerExample(rows) => {
