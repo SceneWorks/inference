@@ -510,6 +510,9 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
         if groups == k {
             continue;
         }
+        // No rank is negative: positions are cast from them to unsigned numbers.
+        let ranks = ranks(&scores, k, &order).unwrap().flatten_all().unwrap();
+        assert!(ranks.min(0).unwrap().to_scalar::<f32>().unwrap() >= 0.0);
         // The same groups as a step's tokens, of which it has none of its own here.
         let offsets = Tensor::arange(0f32, 4f32, &device).unwrap();
         let none = Tensor::zeros((rows, 1), DType::F32, &device).unwrap();
