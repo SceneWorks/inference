@@ -20,7 +20,7 @@
 //! | `tools` | optional `[{"name", "description", "parameters"}]` |
 //! | `tool_results` | tool name → the result text returned for every call to it |
 //! | `schema` | optional JSON Schema every reply is constrained to |
-//! | `constraint` | optional `"json"`: every reply is any JSON value (not with `schema`) |
+//! | `constraint` | optional `"json"` (every reply is any JSON value) or `{"json_schema": <schema>}` (every reply fits the schema); not with `schema` |
 //!
 //! When a reply calls tools, their results are appended and the model replies again, at most
 //! [`MAX_TOOL_ROUNDS`] times per user turn.
@@ -254,7 +254,19 @@ fn request(spec: &Value) -> Result<TextLlmRequest, String> {
         (Some(constraint), None) if constraint == "json" => {
             request.constraint = Some(Constraint::Json);
         }
-        _ => return Err("`constraint` must be \"json\", without `schema`".into()),
+        (Some(Value::Object(object)), None)
+            if object.len() == 1 && object.contains_key("json_schema") =>
+        {
+            let schema = JsonSchema::compile(&object["json_schema"])
+                .map_err(|e| format!("constraint.json_schema: {e}"))?;
+            request.constraint = Some(Constraint::JsonSchema(schema));
+        }
+        _ => {
+            return Err(
+                "`constraint` must be \"json\" or {\"json_schema\": <schema>}, without `schema`"
+                    .into(),
+            )
+        }
     }
     for tool in spec["tools"].as_array().into_iter().flatten() {
         request.tools.push(ToolSpec::new(
@@ -552,8 +564,20 @@ mod tests {
         let plain = request(&json!({"max_new_tokens": 8})).unwrap();
         assert!(plain.constraint.is_none());
         assert_eq!(plain.seed, Some(0));
-        let schema = json!({"type": "object"});
+        let schema = json!({"type": "object", "properties": {}, "additionalProperties": false});
+        let with_schema = request(&json!({
+            "max_new_tokens": 8,
+            "constraint": {"json_schema": schema}
+        }))
+        .unwrap();
+        assert!(matches!(
+            with_schema.constraint,
+            Some(Constraint::JsonSchema(_))
+        ));
         for wrong in [
+            json!({"max_new_tokens": 8, "constraint": {"json_schema": schema, "x": 1}}),
+            json!({"max_new_tokens": 8, "constraint": {"other": schema}}),
+            json!({"max_new_tokens": 8, "constraint": {"json_schema": schema}, "schema": schema}),
             json!({"max_new_tokens": 8, "constraint": "regex"}),
             json!({"max_new_tokens": 8, "constraint": "json", "schema": schema}),
             json!({"max_new_tokens": 8, "seed": -1}),
