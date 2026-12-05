@@ -32,20 +32,21 @@ mod cuda_memory;
 /// The card's high-water marks, read by a thread every 20 ms: a prefill allocates and frees its
 /// largest tensors between two streamed tokens, where a per-token reading cannot see them.
 ///
-/// `live` is what tensors (and other processes) hold, `used` what the driver reports, which also
-/// counts the memory of freed tensors that the process keeps for reuse.
+/// `live` is what this process's tensors hold as CUDA's allocators count them, `used` what the driver
+/// reports for the card, which also counts the memory of freed tensors that the process keeps for reuse.
+/// Under Windows the driver's figure is of the memory this process could get and has had, not of what is
+/// on the card: it leaves out what Windows would move away for it, and has been twice what tensors hold.
 #[cfg(feature = "cuda")]
 mod high_water {
-    use super::cuda_memory::cuda_used_and_live_bytes;
+    use super::cuda_memory::{cuda_used_and_live_bytes, tensor_bytes};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     static PEAK: AtomicU64 = AtomicU64::new(0);
     static USED_PEAK: AtomicU64 = AtomicU64::new(0);
 
     pub fn live() -> Option<u64> {
-        let (used, live) = cuda_used_and_live_bytes()?;
-        USED_PEAK.fetch_max(used, Relaxed);
-        Some(live)
+        USED_PEAK.fetch_max(cuda_used_and_live_bytes()?.0, Relaxed);
+        tensor_bytes()
     }
 
     /// The highest the driver reported since the process started.
@@ -68,6 +69,34 @@ mod high_water {
 
     pub fn read() -> Option<u64> {
         live().map(|now| PEAK.fetch_max(now, Relaxed).max(now))
+    }
+}
+
+/// What admission is told is free, in a process started with [`core_llm::AVAILABLE_MEMORY_OVERRIDE`]: the
+/// free memory of the card the run is to be one of, for a process that holds nothing yet. Every admission
+/// reads the override anew and takes it as it is, so before a request it is lowered by what the process
+/// holds by then. Prefixes that a refused attempt of a request gives up are not added back for its next.
+#[cfg(feature = "cuda")]
+struct SmallCard {
+    free: u64,
+    told: std::cell::RefCell<Vec<u64>>,
+}
+
+#[cfg(feature = "cuda")]
+impl SmallCard {
+    fn from_environment() -> Result<Option<Self>, String> {
+        let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
+        Ok(free.map(|free| Self {
+            free,
+            told: vec![free].into(),
+        }))
+    }
+
+    fn before_request(&self) {
+        let held = cuda_memory::settled_tensor_bytes().unwrap_or(u64::MAX);
+        let free = self.free.saturating_sub(held);
+        std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, free.to_string());
+        self.told.borrow_mut().push(free);
     }
 }
 
@@ -122,12 +151,22 @@ fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
 
 fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider, String> {
     #[cfg(feature = "cuda")]
+    let small_card = SmallCard::from_environment()?;
+    // Called right before each request.
+    #[cfg(feature = "cuda")]
+    let reset = || {
+        if let Some(card) = &small_card {
+            card.before_request();
+        }
+        high_water::reset();
+    };
+    #[cfg(feature = "cuda")]
     let memory = {
         high_water::start();
         Some(core_llm_testkit::BenchMemory {
-            source: "cuda_device_used_without_idle_pool",
+            source: "cuda_allocators_in_use",
             used: &high_water::live,
-            peak: Some((&high_water::reset, &high_water::read)),
+            peak: Some((&reset, &high_water::read)),
         })
     };
     #[cfg(not(feature = "cuda"))]
@@ -139,6 +178,11 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     header.insert("backend".into(), json!("candle"));
     header.insert("load_estimate".into(), estimate(spec)?);
     header.insert("device_bytes_before_load".into(), json!(used()));
+    #[cfg(feature = "cuda")]
+    header.insert(
+        "driver_used_bytes_before_load".into(),
+        json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
+    );
     let started = Instant::now();
     let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
     header.insert(
@@ -163,6 +207,8 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     #[cfg(feature = "cuda")]
     {
         document["driver_used_bytes_peak"] = json!(high_water::used_peak());
+        document["admission_told_bytes"] =
+            json!(small_card.as_ref().map(|card| card.told.borrow().clone()));
     }
     std::fs::write(record, document.to_string())
         .map_err(|e| format!("write {}: {e}", record.display()))?;

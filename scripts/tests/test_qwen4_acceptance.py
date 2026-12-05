@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -228,6 +230,9 @@ class CheckTests(unittest.TestCase):
                     self.assertIn(key, failed[0]["observed"][0])
         failed = [c for c in acceptance.check(good_record(), {**RUN, "guard": None})["checks"] if not c["passed"]]
         self.assertEqual([c["observed"] for c in failed], [["guard"]])
+        unread = {**RUN, "device": {"index": 0}, "windows_memory": {"samples": 1, "dedicated_peak_bytes": 9}}
+        failed = [c for c in acceptance.check(good_record(), unread)["checks"] if not c["passed"]]
+        self.assertEqual([c["observed"] for c in failed], [["shared_peak_bytes"]])
 
 
 class MlxTests(unittest.TestCase):
@@ -338,6 +343,11 @@ log.write_text("ended")
 """
 
 
+class FakeJob:
+    def assign_and_resume(self, child):
+        pass
+
+
 class SmallCardTests(unittest.TestCase):
     """`run` with `card_free_gib`, with the real holder on a stand-in for the CUDA driver."""
 
@@ -347,9 +357,9 @@ class SmallCardTests(unittest.TestCase):
     REQUEST = ("turn 0 round 0: generate failed: invalid request: request requires an estimated 9 bytes of native "
                "workspace but only 8 bytes are available")
 
-    def play(self, free, use, others=5 * GIB, returncode=0, moved_out=0, fails=""):
+    def play(self, free, use, others=5 * GIB, moved_out=0, fails="", dedicated=22 * GIB, shared=GIB // 4):
         """`use` is called for each run with its folder and the file of what others than the holder use. Returns
-        whether it passed, and each folder's summary and text."""
+        whether it passed, and each folder's summary and text. Windows says the run had `dedicated` and `shared`."""
         document, scenario = plan({"model": "/tiers/q4", "conversations": ["describe"], "card_free_gib": free})
         with tempfile.TemporaryDirectory() as root:
             root = Path(root).resolve()
@@ -361,7 +371,21 @@ class SmallCardTests(unittest.TestCase):
             acceptance.write_json(output / "plan.json", document)
             acceptance.write_json(output / "scenario.json", scenario)
             used.write_text(str(others), encoding="utf-8")
-            self.claims, self.holders = [], []
+            self.claims, self.holders, self.told = [], [], []
+            looked = threading.Event()
+
+            @contextlib.contextmanager
+            def counter(adapter, pid, usage="Dedicated Usage"):
+                self.assertEqual((adapter, pid), (self.ESTIMATE, 17))
+                values = iter([shared if usage == "Shared Usage" else dedicated, 5])
+
+                def read():
+                    value = next(values, None)
+                    if value is None:
+                        looked.set()
+                        raise OSError("it ended")
+                    return [1, value]
+                yield read
 
             def claim(folder, required, wait):
                 self.claims.append(required)
@@ -370,6 +394,10 @@ class SmallCardTests(unittest.TestCase):
             def execute(name, command, folder, deadline, job):
                 self.assertEqual(command[1:3], ["run", str(output / "tier")])
                 (folder / "run.stderr.log").write_text("", encoding="utf-8")
+                self.told.append(int(acceptance.os.environ[acceptance.ADMISSION_ENV]))
+                looked.clear()
+                job().assign_and_resume(mock.Mock(pid=17))
+                self.assertTrue(looked.wait(30))
                 return {"returncode": use(folder, used) or 0}
 
             popen = acceptance.subprocess.Popen
@@ -383,28 +411,26 @@ class SmallCardTests(unittest.TestCase):
                     mock.patch.object(acceptance.subprocess, "run", return_value=estimate), \
                     mock.patch.object(acceptance.subprocess, "Popen", start), \
                     mock.patch.object(acceptance, "HOLDER", script), \
+                    mock.patch.object(acceptance.wddm, "_query", counter), \
+                    mock.patch("scripts.media_campaign_windows.WindowsJob", FakeJob), \
                     mock.patch.object(acceptance, "RELEASE_SECONDS", 0), \
                     mock.patch.object(acceptance, "snapshot_bytes", return_value=RUN), \
                     mock.patch.dict("os.environ"), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
                 acceptance.os.environ.pop("GITHUB_STEP_SUMMARY", None)
                 passed = acceptance.run(output, output / "tier", Path("binary"), 1, 1)
+                self.assertNotIn(acceptance.ADMISSION_ENV, acceptance.os.environ)
             folders = [output / f"card-{gib}-gib" for gib in document["card_free_gib"]]
             return passed, [(acceptance.read_json(f / "summary.json"), (f / "summary.md").read_text(encoding="utf-8"))
                             for f in folders if (f / "summary.json").is_file()]
 
-    @staticmethod
-    def record(free=22.5 * GIB):
-        """The record of a run that found the card as the holder left it, with a CUDA context of 0.5 GiB."""
+    def record(self):
+        """The record of a run whose driver told it of twice what it held."""
         record = good_record()
         del record["conversations"][1]
-        shift = int(96 * GIB - free + GIB // 2) - record["device_bytes_before_load"]
-        sample = record["conversations"][0]["replies"][0]["sample"]
-        for where, keys in ((record, ("device_bytes_before_load", "device_bytes_after_load", "device_bytes_load_peak")),
-                            (sample, ("memory_before_bytes", "peak_memory_bytes"))):
-            for key in keys:
-                where[key] += shift
         return record | {"load": {"fallbacks": ["cuda_graphs: no"]}, "token_embedding_on_host": True,
-                         "vision_encoder_loaded_at_the_end": False}
+                         "vision_encoder_loaded_at_the_end": False,
+                         "driver_used_bytes_before_load": 2 * GIB, "driver_used_bytes_peak": 2 * GIB + 2 * WEIGHTS,
+                         "admission_told_bytes": [self.told[-1], self.told[-1] - 19 * GIB]}
 
     def test_a_list_is_played_on_one_tier_and_says_what_each_card_does(self):
         def use(folder, used):
@@ -412,7 +438,7 @@ class SmallCardTests(unittest.TestCase):
             if gib == 21.5:
                 (folder / "run.stderr.log").write_text(f'Error: "{self.LOAD}"\n', encoding="utf-8")
                 return 1
-            record = self.record(gib * GIB)
+            record = self.record()
             if gib == 22.5:
                 record["load"]["fallbacks"].append("mtp: no room for the head (x)")
                 record["conversations"][0].update(error=self.REQUEST, replies=[])
@@ -436,11 +462,23 @@ class SmallCardTests(unittest.TestCase):
         self.assertEqual(free["asked for"], 23.5 * GIB)
         self.assertEqual(free["before the holder took its part"], 91 * GIB)
         self.assertEqual(free["left by the holder"], 23.5 * GIB)
-        self.assertEqual(free["for the run, with its CUDA context"], 23 * GIB)
         self.assertEqual(free["at the lowest during the run"], 8.5 * GIB)  # 15 GiB more in use
         self.assertEqual(free["after the run"], 23.5 * GIB)
         self.assertEqual((card["loaded"], card["refused"], card["mtp_head_loaded"]), (True, {}, True))
         self.assertEqual(card["replies_without_the_loaded_mtp_head"], ["describe 0.0"])
+        self.assertEqual(card["replies_drafted_with_the_mtp_head"], [])
+        self.assertIs(card["description_correct"], True)
+        # The holder's CUDA context of 0.5 GiB is what the run's takes.
+        self.assertEqual(self.told, [int((gib - 0.5) * GIB) for gib in (23.5, 22.5, 21.5)])
+        self.assertEqual(card["admission_told_bytes"], [23 * GIB, 4 * GIB])
+        self.assertEqual(load["card"]["admission_told_bytes"], [21 * GIB])
+        self.assertEqual((card["dedicated_peak_bytes"], card["shared_peak_bytes"]), (22 * GIB, GIB // 4))
+        self.assertEqual(plays["memory"]["reported_by_windows_dedicated_peak_bytes"], 22 * GIB)
+        self.assertEqual(plays["memory"]["reported_by_the_driver_peak_bytes"], 2 * WEIGHTS)
+        for line in ("| the description is correct | yes |", "| peak on the card, GiB | 22.00 |",
+                     "| peak in system memory for the card, GiB | 0.25 |", "| describe 0.0: decode tok/s | 50.0 |",
+                     "at the load and at each request, GiB | 23.00, 4.00 |"):
+            self.assertIn(line, text)
         self.assertIs(card["token_embedding_in_system_ram"], True)
         self.assertIs(card["vision_encoder_freed"], True)
         self.assertEqual(plays["memory"]["peak_bytes"], WEIGHTS + 5 * GIB)
@@ -458,9 +496,9 @@ class SmallCardTests(unittest.TestCase):
         self.assertEqual((load["passed"], load["card"]["loaded"], load["card"]["run_again"]), (False, False, False))
 
     def test_a_run_of_a_card_whose_free_memory_changed_is_one_to_repeat(self):
-        def uses(change, **found):
+        def uses(change):
             def use(folder, used):
-                acceptance.write_json(folder / "record.json", self.record(**found))
+                acceptance.write_json(folder / "record.json", self.record())
                 used.write_text(str(int(5 * GIB + change * GIB)), encoding="utf-8")
             return use
         for use, options, expected in (
@@ -468,7 +506,6 @@ class SmallCardTests(unittest.TestCase):
             (uses(-0.4), {}, None),
             (uses(-1), {}, "23.50 GiB were free after the run"),
             (uses(1), {}, None),  # it worked in less
-            (uses(0, free=40 * GIB), {}, "39.50 GiB were free for the run, with its CUDA context"),
             (uses(0), {"moved_out": 2 * GIB}, "Windows had only 66.50 of the holder's 68.00 GiB on the card"),
         ):
             with self.subTest(expected=expected, options=options):
@@ -488,6 +525,18 @@ class SmallCardTests(unittest.TestCase):
         _, [(summary, text)] = self.play(22.5, refused_beside_another_job)
         self.assertIn("only 21.50 GiB were free after the run", summary["checks"][-1]["observed"])
         self.assertIn(": RUN THIS AGAIN", text)
+
+    def test_a_model_that_is_partly_in_system_memory_does_not_fit(self):
+        def use(folder, used):
+            record = self.record()
+            record["conversations"][0]["replies"][0]["decode"]["proposer"] = "mtp"
+            acceptance.write_json(folder / "record.json", record)
+        passed, [(summary, text)] = self.play(22.5, use, shared=3 * GIB)
+        self.assertFalse(passed)
+        self.assertEqual([(c["check"], c["observed"]) for c in summary["checks"] if not c["passed"]],
+                         [("card: Windows kept the model on the card", 3 * GIB)])
+        self.assertTrue(text.startswith("## Qwen4 acceptance: FAIL with 22.5 GiB of the card free\n"))
+        self.assertEqual(summary["card"]["replies_drafted_with_the_mtp_head"], ["describe 0.0"])
 
     def test_a_crash_is_not_an_answer(self):
         def crash(folder, used):
@@ -522,6 +571,7 @@ class SmallCardTests(unittest.TestCase):
         source = REPOSITORY / "crates/contracts/core-llm/src"
         for path, pattern in (("resource.rs", "loading this model requires an estimated"),
                               ("error.rs", "request requires an estimated"),
+                              ("resource.rs", f'AVAILABLE_MEMORY_OVERRIDE: &str = "{acceptance.ADMISSION_ENV}"'),
                               ("speculative/adaptive.rs", acceptance.HEAD_LEFT_OUT),
                               ("mtp_head.rs", '"mtp: no room for the head')):
             self.assertIn(pattern, (source / path).read_text(encoding="utf-8"))

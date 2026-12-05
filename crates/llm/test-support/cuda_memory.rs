@@ -21,10 +21,36 @@ pub fn cuda_used_and_live_bytes() -> Option<(u64, u64)> {
 /// The bytes this process's allocation pool holds without using them: freed tensors, above all the
 /// temporaries of a load, whose memory the driver keeps for the next allocation and reports as used.
 fn idle_pool_bytes() -> Option<u64> {
-    let context = context()?;
-    if !context.has_async_alloc() {
+    if !context()?.has_async_alloc() {
         return Some(0);
     }
+    let (reserved, used) = pool_bytes()?;
+    Some(reserved.saturating_sub(used))
+}
+
+/// The bytes this process's tensors and captured graphs hold, as CUDA's allocators count them. Other
+/// processes have no part in it, nor has where Windows keeps the memory.
+#[allow(dead_code)] // one of the files that include this module
+pub fn tensor_bytes() -> Option<u64> {
+    let context = context()?;
+    if !context.has_async_alloc() {
+        return None;
+    }
+    let (_, used) = pool_bytes()?;
+    let graphs = graph_bytes(sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT)?;
+    Some(used + graphs)
+}
+
+/// [`tensor_bytes`] after the device has finished what it was given.
+#[allow(dead_code)] // one of the files that include this module
+pub fn settled_tensor_bytes() -> Option<u64> {
+    context()?.synchronize().ok()?;
+    tensor_bytes()
+}
+
+/// What this process's allocation pool has reserved, and how much of that is in use.
+fn pool_bytes() -> Option<(u64, u64)> {
+    let context = context()?;
     context.bind_to_thread().ok()?;
     let read = |attribute| {
         let mut value = 0_u64;
@@ -40,20 +66,24 @@ fn idle_pool_bytes() -> Option<u64> {
     // In this order an allocation between the two reads can only make the idle part look smaller.
     let reserved = read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?;
     let used = read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
-    Some(reserved.saturating_sub(used))
+    Some((reserved, used))
 }
 
 /// The most the driver ever reserved for this process's captured graphs, which is beside the
 /// allocation pool.
 #[allow(dead_code)] // one of the files that include this module
 pub fn graph_high_water_bytes() -> Option<u64> {
+    graph_bytes(sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_HIGH)
+}
+
+fn graph_bytes(attribute: sys::CUgraphMem_attribute) -> Option<u64> {
     let context = context()?;
     let mut value = 0_u64;
-    // SAFETY: the device is the live context's, and the attribute is a u64.
+    // SAFETY: the device is the live context's, and the attributes are a u64.
     let status = unsafe {
         sys::cuDeviceGetGraphMemAttribute(
             context.cu_device(),
-            sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_HIGH,
+            attribute,
             (&mut value as *mut u64).cast(),
         )
     };
