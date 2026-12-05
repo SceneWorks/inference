@@ -270,7 +270,14 @@ impl ToolCallSegmenter {
     /// argument may hold `</tool_call>`.
     pub fn push_token(&mut self, delta: &str, structural: bool) -> Vec<String> {
         if structural {
-            return self.scan(delta, self.body.len());
+            // A tokenizer without dedicated marker tokens marks every token structural, so its
+            // `</tool_call>` can span several deltas: search from far enough back to see a marker
+            // the delta completes. The `<tool_call>` search already covers all held-back text.
+            let mut searched = self.body.len().saturating_sub(CLOSE.len() - 1);
+            while !self.body.is_char_boundary(searched) {
+                searched -= 1;
+            }
+            return self.scan(delta, searched);
         }
         if self.in_call {
             self.body.push_str(delta);
@@ -764,5 +771,97 @@ mod tests {
         );
         assert_eq!(content, "I'll look that up for you. ");
         assert_eq!(calls[0].arguments.get("location"), Some(&json!("Tokyo")));
+    }
+
+    /// Drive a segmenter as a provider does for a tokenizer without dedicated marker tokens: every
+    /// delta goes through [`push_token`](ToolCallSegmenter::push_token) as structural.
+    fn run_legacy_tokens(tools: &[ToolSpec], deltas: &[&str]) -> (String, Vec<ToolCall>) {
+        let mut seg = ToolCallSegmenter::new(tools);
+        let mut content = String::new();
+        for d in deltas {
+            content.extend(seg.push_token(d, true));
+        }
+        content.extend(seg.flush());
+        (content, seg.take_calls())
+    }
+
+    #[test]
+    fn legacy_tokens_find_a_close_marker_split_across_deltas_before_answer_text() {
+        let (content, calls) = run_legacy_tokens(
+            &[weather_tool()],
+            &[
+                "<tool_call>",
+                "\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n",
+                "</",
+                "tool",
+                "_call",
+                ">",
+                " It is sunny.",
+            ],
+        );
+        assert_eq!(content, " It is sunny.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments.get("location"), Some(&json!("Paris")));
+    }
+
+    #[test]
+    fn legacy_tokens_find_a_split_close_marker_before_a_second_call() {
+        let (content, calls) = run_legacy_tokens(
+            &[weather_tool()],
+            &[
+                "<tool_call>",
+                "\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n",
+                "</tool",
+                "_call>\n<tool",
+                "_call>\n<function=get_weather>\n<parameter=location>\nRome\n</parameter>\n</function>\n",
+                "</tool_",
+                "call>",
+            ],
+        );
+        assert_eq!(content, "\n");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments.get("location"), Some(&json!("Paris")));
+        assert_eq!(calls[1].arguments.get("location"), Some(&json!("Rome")));
+    }
+
+    #[test]
+    fn legacy_tokens_parse_a_json_call_whose_close_marker_is_split() {
+        // The last delta ends the stream inside nothing: flush must not see leftover close markup.
+        let (content, calls) = run_legacy_tokens(
+            &[weather_tool()],
+            &[
+                "<tool_call>",
+                r#"{"name": "get_weather", "arguments": {"location": "Paris", "days": 2}}"#,
+                "</",
+                "tool_call",
+                ">",
+            ],
+        );
+        assert_eq!(content, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments.get("days"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn a_dedicated_close_token_does_not_complete_a_marker_begun_as_argument_text() {
+        // Qwen4: a value may spell part of `</tool_call>` as ordinary text; the dedicated close
+        // token that follows still closes the block at its own position.
+        let mut seg = ToolCallSegmenter::qwen4(&[weather_tool()]);
+        let mut content: Vec<String> = Vec::new();
+        content.extend(seg.push_token("<tool_call>", true));
+        content.extend(seg.push_token(
+            "\n<function=get_weather>\n<parameter=location>\na</tool_call",
+            false,
+        ));
+        content.extend(seg.push_token("\n</parameter>\n</function>\n", false));
+        content.extend(seg.push_token("</tool_call>", true));
+        content.extend(seg.flush());
+        assert!(content.is_empty(), "{content:?}");
+        let calls = seg.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments.get("location"),
+            Some(&json!("a</tool_call"))
+        );
     }
 }

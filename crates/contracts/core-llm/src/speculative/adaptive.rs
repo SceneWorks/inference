@@ -1356,7 +1356,7 @@ impl AdaptiveSpeculativeController {
     /// Say that the upcoming [`observe_step`](Self::observe_step) did one-time work, so its time is
     /// not what a step of its shape costs: a CUDA-graph runner records a shape's graph when it
     /// decides to, not at the shape's first steps only
-    /// ([`SHAPE_WARMUP_STEPS`](super::SHAPE_WARMUP_STEPS)).
+    /// ([`SHAPE_WARMUP_STEPS`]).
     pub fn note_step_untimed(&mut self) {
         self.pending_untimed = true;
     }
