@@ -11,9 +11,11 @@
 //! `estimate` prints what a load would have to find free, read from the headers alone. With a
 //! reference directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
-//! a decode step ([`candle_llm::decode::step_profile`]), then what short replies spend their time on.
+//! a decode step ([`candle_llm::decode::step_profile`]), what short replies spend their time on, and how
+//! long a conversation's next turns take to their first token.
 
 use candle_llm::decode::step_profile::{self, Event, StepTiming};
+use candle_llm::primitives::moe::with_grouped_dispatch;
 use candle_llm::primitives::MAX_DEVICE_STEP_TOKENS;
 use candle_llm::LlamaProvider;
 use core_llm::{
@@ -377,6 +379,7 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
         "small_kernel_us": small_kernel().map_err(|e| e.to_string())?,
         "passes": passes,
         "short_replies": short_replies(&provider, [log(150), log(1750)])?,
+        "next_turns": next_turns(&provider, [log(150), log(1750)])?,
     });
     let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
     std::fs::write(output, text + "\n").map_err(|e| format!("write {}: {e}", output.display()))?;
@@ -496,6 +499,76 @@ fn short_replies(
         }
     }
     Ok(replies)
+}
+
+/// How long a conversation's next turns take to their first token, by how much they add to each of the
+/// `logs`: with the experts run by the indexed kernels, which take up to a token per expert, and one by
+/// one. Every turn should read only what it adds.
+fn next_turns(
+    provider: &LlamaProvider,
+    logs: [String; 2],
+) -> Result<Vec<serde_json::Value>, String> {
+    let ms = |time: Duration| time.as_secs_f64() * 1e3;
+    let mut turns = Vec::new();
+    for text in logs {
+        let mut messages = vec![Message::text(Role::User, text)];
+        // The first turn reads the log, and the next two compile what the others use.
+        for (turn, (days, grouped)) in [(0, false), (7, false), (7, true)]
+            .into_iter()
+            .chain(
+                [2, 7, 16]
+                    .into_iter()
+                    .flat_map(|days| [false, true, false, true].map(|grouped| (days, grouped))),
+            )
+            .enumerate()
+        {
+            if turn > 0 {
+                messages.push(Message::text(Role::User, log(days)));
+            }
+            let request = TextLlmRequest {
+                sampling: Sampling::greedy(),
+                thinking: ThinkingMode::Disabled,
+                speculative: Some(Speculative::Off),
+                ..TextLlmRequest::new(messages.clone(), 1)
+            };
+            let started = Instant::now();
+            step_profile::start_events();
+            let mut first = None;
+            let mut generate = || {
+                provider.generate(&request, &mut |event| {
+                    if matches!(event, StreamEvent::Token { .. }) {
+                        first.get_or_insert_with(|| started.elapsed());
+                    }
+                })
+            };
+            let output = match grouped {
+                true => with_grouped_dispatch(generate),
+                false => generate(),
+            };
+            let events = step_profile::finish_events();
+            let output = output.map_err(|e| format!("turn {turn}: {e}"))?;
+            let cached = output.decode.as_ref().map_or(0, |d| d.prefix_hit_tokens);
+            let prompt = u64::from(output.usage.prompt_tokens);
+            let first = ms(first.unwrap_or_default());
+            let encoded = events.iter().find(|e| e.what == "allocate the sequence");
+            let encoded = encoded.map(|e| ms(e.at));
+            let experts = if grouped { "one by one" } else { "indexed" };
+            println!(
+                "turn {turn}, experts {experts}: {prompt} prompt tokens, {} read, first token after {first:.0} ms, {encoded:.0?} of them before the model ran",
+                prompt - cached
+            );
+            turns.push(json!({
+                "turn": turn,
+                "experts": experts,
+                "prompt_tokens": prompt,
+                "read_tokens": prompt - cached,
+                "first_token_ms": first,
+                "before_the_model_ran_ms": encoded,
+            }));
+            messages.push(Message::text(Role::Assistant, output.text));
+        }
+    }
+    Ok(turns)
 }
 
 /// What one operation on a single value costs: the host's time to issue it, and the time until the
