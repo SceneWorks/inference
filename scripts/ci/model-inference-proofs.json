@@ -308091,9 +308091,10 @@
         ],
         "backend": "candle-cuda",
         "expected_devices": [
+          "candle-cpu",
           "candle-cuda"
         ],
-        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting. Its first part batches text_model(), whose synthetic weights the source builds on the CPU, against single greedy decoding there; the provider parts run on CUDA.",
         "required_work": [
           "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
         ]
