@@ -6480,7 +6480,6 @@ jobs:
     timeout-minutes: 60
     env:
       ZIMAGE_SNAPSHOT: ${{ vars.ZIMAGE_SNAPSHOT }}
-      SW7049_PROOF_OUT_DIR: ${{ runner.temp }}/sw7049-eng16-mlx
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Resolve runner-local snapshot paths
@@ -6501,6 +6500,8 @@ jobs:
       - name: Materialize and verify immutable snapshot
         run: source scripts/ci/real-weights/eng16-chained-denoise-mlx/materialize-and-verify-immutable-snapshot.sh
       - name: Run MLX z_image_turbo chained denoise proof
+        env:
+          SW7049_PROOF_OUT_DIR: ${{ runner.temp }}/sw7049-eng16-mlx
         run: source scripts/ci/real-weights/eng16-chained-denoise-mlx/run-mlx-z-image-turbo-chained-denoise-proof.sh
       - name: Upload MLX chained denoise proof receipt
         if: always()
@@ -6522,7 +6523,6 @@ jobs:
       MMAUDIO_MMAUDIO_SNAPSHOT: ${{ vars.MMAUDIO_MMAUDIO_SNAPSHOT }}
       MMAUDIO_CLIP_SNAPSHOT: ${{ vars.MMAUDIO_CLIP_SNAPSHOT }}
       DFN_CLIP_SNAPSHOT: ${{ vars.MMAUDIO_CLIP_SNAPSHOT }}
-      SW7049_PROOF_OUT_DIR: ${{ runner.temp }}\sw7049-eng16-cuda
       CUDA_COMPUTE_CAP: "80"
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
@@ -6552,9 +6552,13 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\eng16-chained-denoise-cuda\materialize-and-verify-immutable-snapshots.cmd
       - name: Run CUDA z_image_turbo chained denoise proof
+        env:
+          SW7049_PROOF_OUT_DIR: ${{ runner.temp }}\sw7049-eng16-cuda
         shell: cmd
         run: call scripts\ci\real-weights\eng16-chained-denoise-cuda\run-cuda-z-image-turbo-chained-denoise-proof.cmd
       - name: Run CUDA mmaudio_small_16k chained denoise proof
+        env:
+          SW7049_PROOF_OUT_DIR: ${{ runner.temp }}\sw7049-eng16-cuda
         shell: cmd
         run: call scripts\ci\real-weights\eng16-chained-denoise-cuda\run-cuda-mmaudio-small-16k-chained-denoise-proof.cmd
       - name: Upload CUDA chained denoise proof receipts
