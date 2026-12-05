@@ -33,7 +33,10 @@ impl LlamaProvider {
                 "sequence_logits needs a Qwen3.5-family decoder with a vision tower".into(),
             ));
         };
-        let (_, mut prompt) = self.render_prompt(req, &req.messages)?;
+        let videos = collect_videos(&req.messages);
+        let multimodal = !videos.is_empty() || !collect_images(&req.messages).is_empty();
+        let messages = self.vision_messages(&req.messages, &videos, multimodal)?;
+        let (_, mut prompt) = self.render_prompt(req, &messages)?;
         prompt.extend(continuation.iter().map(|&id| id as i32));
         let prepared = self.prepare_multimodal(&prompt, &req.messages, None)?;
         if !prepared.deepstack.is_empty() {

@@ -552,13 +552,6 @@ impl GroupIndex {
     ) -> Result<Self> {
         let norm =
             |name: &str| norm_weight(w, format!("{prefix}.{name}.weight"), &[sparse.head_dim]);
-        // Every round of `largest` must leave fewer values than it got.
-        if sparse.budget_groups() > SORT_WIDTH / 2 {
-            return Err(unsupported(&format!(
-                "an attention budget of {} groups",
-                sparse.budget_groups()
-            )));
-        }
         Ok(Self {
             qk: w.linear(&format!("{prefix}.index_qk_proj.weight"), dtype, None)?,
             q_norm: norm("q_layernorm")?,
@@ -968,8 +961,12 @@ fn additive_mask(reads: &Tensor, dtype: DType) -> Result<Tensor> {
 const SORT_WIDTH: usize = 4096;
 
 /// The `k` largest values of every row of `values` `[rows, n]`, descending (`k <= n`). Wider rows
-/// than [`SORT_WIDTH`] are sorted in pieces and their winners again. No value may be below `-1`.
+/// than [`SORT_WIDTH`] are sorted in pieces and their winners again, or merged where a piece would
+/// keep more than half of its values ([`merge_largest`]). No value may be below `-1`.
 fn largest(values: &Tensor, k: usize) -> Result<Tensor> {
+    if 2 * k > SORT_WIDTH && values.dim(1)? > SORT_WIDTH {
+        return merge_largest(values, k);
+    }
     let mut values = values.clone();
     loop {
         let (rows, n) = values.dims2()?;
@@ -992,6 +989,88 @@ fn largest(values: &Tensor, k: usize) -> Result<Tensor> {
             .contiguous()?
             .reshape((rows, pieces * k.min(SORT_WIDTH)))?;
     }
+}
+
+/// [`largest`] for a `k` above half of [`SORT_WIDTH`], where sorting pieces again would leave no
+/// fewer values than it got. The pieces are sorted once and then merged in pairs, which halves their
+/// number every round. A run at an even place is descending and one at an odd place ascending, so
+/// each pair is a bitonic sequence that compare-and-swap steps sort without an index tensor.
+fn merge_largest(values: &Tensor, k: usize) -> Result<Tensor> {
+    let rows = values.dim(0)?;
+    let keep = k.next_power_of_two();
+    let mut runs = pad_runs(values.unsqueeze(1)?, rows, SORT_WIDTH)?;
+    let half = runs.dim(1)? / 2;
+    let pairs = runs.reshape((rows, half, 2, SORT_WIDTH))?;
+    let sorted = |place: usize, ascending: bool| -> Result<Tensor> {
+        let (sorted, _) = pairs
+            .narrow(2, place, 1)?
+            .reshape((rows * half, SORT_WIDTH))?
+            .sort_last_dim(ascending)?;
+        Ok(sorted.reshape((rows, half, 1, SORT_WIDTH))?)
+    };
+    runs = Tensor::cat(&[sorted(0, false)?, sorted(1, true)?], 2)?.reshape((
+        rows,
+        2 * half,
+        SORT_WIDTH,
+    ))?;
+    loop {
+        let len = runs.dim(2)?;
+        runs = pad_runs(runs, rows, len)?;
+        let pairs = runs.dim(1)? / 2;
+        let merged = (2 * len).min(keep);
+        if pairs == 1 {
+            let run = bitonic_merge(&runs.reshape((rows, 2 * len))?, true)?;
+            return Ok(run.narrow(1, 0, k)?.contiguous()?);
+        }
+        // Pair `2j` comes out descending and pair `2j + 1` ascending, each keeping its largest.
+        let quads = runs.reshape((rows, pairs / 2, 2, 2 * len))?;
+        let descending = bitonic_merge(&quads.narrow(2, 0, 1)?, true)?.narrow(3, 0, merged)?;
+        let ascending =
+            bitonic_merge(&quads.narrow(2, 1, 1)?, false)?.narrow(3, 2 * len - merged, merged)?;
+        runs = Tensor::cat(&[descending, ascending], 2)?.reshape((rows, pairs, merged))?;
+    }
+}
+
+/// `runs` `[rows, count, len]` with runs of `-1` appended to an even count, a multiple of four
+/// above two, so that the pairs of every round of [`merge_largest`] pair up again. A run of `n`
+/// values is first cut into runs of `len`.
+fn pad_runs(runs: Tensor, rows: usize, len: usize) -> Result<Tensor> {
+    let count = runs.elem_count() / rows;
+    let pieces = count.div_ceil(len);
+    let padded = if pieces <= 2 {
+        2
+    } else {
+        pieces.next_multiple_of(4)
+    };
+    let runs = runs.reshape((rows, count))?;
+    // CUDA cannot fill an empty tensor.
+    let runs = match padded * len - count {
+        0 => runs,
+        padding => {
+            let padding = Tensor::full(-1f32, (rows, padding), runs.device())?;
+            Tensor::cat(&[&runs, &padding], 1)?
+        }
+    };
+    Ok(runs.reshape((rows, padded, len))?)
+}
+
+/// Sort every bitonic last-dimension row of `rows`, whose length is a power of two: each step puts
+/// the larger (`descending`) or the smaller of two values half a block apart in the block's first half.
+fn bitonic_merge(rows: &Tensor, descending: bool) -> Result<Tensor> {
+    let shape = rows.shape().clone();
+    let width = rows.dim(D::Minus1)?;
+    let lead = rows.elem_count() / width;
+    let mut x = rows.reshape((lead, width))?;
+    let mut half = width / 2;
+    while half > 0 {
+        let blocks = x.reshape((lead * width / (2 * half), 2, half))?;
+        let (a, b) = (blocks.narrow(1, 0, 1)?, blocks.narrow(1, 1, 1)?);
+        let (high, low) = (a.maximum(&b)?, a.minimum(&b)?);
+        let halves = if descending { [high, low] } else { [low, high] };
+        x = Tensor::cat(&halves, 1)?.reshape((lead, width))?;
+        half /= 2;
+    }
+    Ok(x.reshape(shape)?)
 }
 
 /// `1` for the `k` best groups of each row of `scores` `[rows, groups]` and `0` elsewhere. A score

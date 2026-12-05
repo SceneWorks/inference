@@ -249,6 +249,31 @@ impl<'a> TextPipeline<'a> {
 }
 
 impl LlamaProvider {
+    /// What the chat template renders for a request: a Qwen-VL request's image and video blocks
+    /// replaced by their placeholder text ([`substitute_vision_placeholders`]), which the
+    /// (vision-free) template renders verbatim and the visuals are spliced into after tokenizing.
+    /// Qwen4's own template renders image and video blocks itself, because it encodes message text
+    /// apart. Text-only requests are unchanged.
+    pub(super) fn vision_messages<'m>(
+        &self,
+        messages: &'m [Message],
+        videos: &[&VideoRef],
+        multimodal: bool,
+    ) -> CoreResult<std::borrow::Cow<'m, [Message]>> {
+        if self.model.qwen4().is_some() {
+            for video in videos {
+                video.validate().map_err(CoreError::InvalidRequest)?;
+            }
+        } else if multimodal {
+            let temporal_patch = self
+                .vision
+                .as_ref()
+                .map_or(2, |v| v.processor.temporal_patch_size);
+            return Ok(substitute_vision_placeholders(messages, temporal_patch)?.into());
+        }
+        Ok(messages.into())
+    }
+
     pub(super) fn render_request(
         &self,
         req: &TextLlmRequest,
@@ -590,11 +615,6 @@ impl LlamaProvider {
         // (`<|vision_start|><|image_pad|><|vision_end|>` per image; the per-frame Text–Timestamp-
         // Alignment string per video). The visuals are encoded + spliced after tokenizing. Text-only
         // requests are unchanged.
-        let temporal_patch = self
-            .vision
-            .as_ref()
-            .map(|v| v.processor.temporal_patch_size)
-            .unwrap_or(2);
         let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) = match &self.vision {
             Some(_) => (collect_images(&req.messages), collect_videos(&req.messages)),
             None => (Vec::new(), Vec::new()),
@@ -606,22 +626,14 @@ impl LlamaProvider {
         let gemma4_mm_request = self.gemma4.is_some()
             && (!collect_images(&req.messages).is_empty()
                 || !collect_audio(&req.messages).is_empty());
-        let substituted;
         let qwen4 = self.model.qwen4().is_some();
+        let (substituted, vision_messages);
         let messages: &[Message] = if gemma4_mm_request {
             substituted = substitute_gemma4_placeholders(&req.messages)?;
             &substituted
-        } else if qwen4 {
-            // Its template writes the placeholders itself: in message text they would be text.
-            for video in &videos {
-                video.validate().map_err(CoreError::InvalidRequest)?;
-            }
-            &req.messages
-        } else if multimodal {
-            substituted = substitute_vision_placeholders(&req.messages, temporal_patch)?;
-            &substituted
         } else {
-            &req.messages
+            vision_messages = self.vision_messages(&req.messages, &videos, multimodal)?;
+            &vision_messages
         };
 
         // Render the conversation and tokenize. The template already includes BOS, so encode without
@@ -3400,11 +3412,6 @@ impl LlamaProvider {
         let mut prepared = Vec::new();
         let mut batch_geom = self.qwen35_batch_geometry(model)?;
         let max_context = self.descriptor.capabilities.max_context_tokens;
-        let temporal_patch = self
-            .vision
-            .as_ref()
-            .map(|v| v.processor.temporal_patch_size)
-            .unwrap_or(2);
 
         for &i in indices {
             let req = &reqs[i];
@@ -3419,22 +3426,8 @@ impl LlamaProvider {
                     None => (Vec::new(), Vec::new()),
                 };
                 let multimodal = !images.is_empty() || !videos.is_empty();
-                let substituted = if model.config().qwen4.is_some() {
-                    // Its template writes the placeholders itself.
-                    for video in &videos {
-                        video.validate().map_err(CoreError::InvalidRequest)?;
-                    }
-                    None
-                } else if multimodal {
-                    Some(substitute_vision_placeholders(
-                        &req.messages,
-                        temporal_patch,
-                    )?)
-                } else {
-                    None
-                };
-                let msgs: &[Message] = substituted.as_deref().unwrap_or(&req.messages);
-                let (prompt, prompt_ids) = self.render_request(req, msgs)?;
+                let msgs = self.vision_messages(&req.messages, &videos, multimodal)?;
+                let (prompt, prompt_ids) = self.render_request(req, &msgs)?;
                 let (visual_tokens, vision_ws) = match &self.vision {
                     Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
                     _ => (0, 0),
