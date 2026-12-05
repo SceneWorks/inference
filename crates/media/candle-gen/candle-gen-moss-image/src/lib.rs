@@ -52,6 +52,8 @@ fn needs_prompt_encoding(
 struct State {
     text: Option<Qwen35Model>,
     renderer: Option<pipeline::Renderer>,
+    /// A bare base held only between a mode switch and the next renderer; never with `renderer`.
+    backbone: Option<pipeline::Backbone>,
     vae: Option<Flux2Vae>,
     report: Option<MossImageExecutionReport>,
     edit_report: Option<MossImageEditExecutionReport>,
@@ -59,37 +61,66 @@ struct State {
     prepared_sources: Vec<(MossImageAcceleration, std::sync::Arc<Sources>)>,
 }
 impl State {
+    /// Before conditioning, free every renderer tensor the request will not run. Of another mode's
+    /// renderer only a base equal to `base` survives, without its LoRA, so the old and the new LoRA
+    /// never coexist and the request's structural peak still bounds the switch.
     fn release_for_request(
         &mut self,
         mode: MossImageAcceleration,
         edit: bool,
+        base: Option<&pipeline::BackboneKey>,
         synchronize: impl FnOnce() -> candle_gen::Result<()>,
     ) -> candle_gen::Result<bool> {
-        let release = self
+        let renderer = self
             .renderer
             .as_ref()
             .is_some_and(|renderer| edit || renderer.mode != mode);
-        if release {
-            release_then_sync(self.renderer.take(), synchronize)?;
+        let backbone = self
+            .backbone
+            .as_ref()
+            .is_some_and(|backbone| edit || Some(&backbone.key) != base);
+        if renderer || backbone {
+            self.keep_backbone(|key| !edit && Some(key) == base);
+            synchronize()?;
         }
-        Ok(release)
+        Ok(renderer || backbone)
+    }
+    /// Reduce the renderer to its bare base when `keep` accepts it, and drop it otherwise. The caller
+    /// must synchronize before observing the freed memory.
+    fn keep_backbone(&mut self, keep: impl FnOnce(&pipeline::BackboneKey) -> bool) {
+        let held = self
+            .renderer
+            .take()
+            .and_then(pipeline::Renderer::into_backbone)
+            .or_else(|| self.backbone.take());
+        self.backbone = held.filter(|backbone| keep(&backbone.key));
     }
     fn select_renderer(
         &mut self,
         mode: MossImageAcceleration,
         synchronize: impl FnOnce() -> candle_gen::Result<()>,
-        load: impl FnOnce() -> candle_gen::Result<pipeline::Renderer>,
+        load: impl FnOnce(Option<pipeline::Backbone>) -> candle_gen::Result<pipeline::Renderer>,
     ) -> candle_gen::Result<()> {
         if self.renderer.as_ref().is_none_or(|r| r.mode != mode) {
             release_then_sync(self.renderer.take(), synchronize)?;
-            self.renderer = Some(load()?);
+            self.renderer = Some(load(self.backbone.take())?);
         }
         Ok(())
     }
+    /// Every loaded component, for a release that keeps nothing.
+    fn take_weights(&mut self) -> impl Sized {
+        (
+            self.text.take(),
+            self.renderer.take(),
+            self.backbone.take(),
+            self.vae.take(),
+        )
+    }
 }
 
-/// A serialized generator retaining immutable mode-specific components. Switching precision drops
-/// the previous renderer before constructing the next; the ordinary backbone is never modified.
+/// A serialized generator retaining immutable mode-specific components. Switching mode keeps the
+/// transformer only when the next mode runs the same base at the same dtype; otherwise the previous
+/// renderer is dropped before the next is constructed. A base is never modified.
 pub struct MossImageGenerator {
     descriptor: ModelDescriptor,
     sources: Sources,
@@ -123,6 +154,59 @@ impl MossImageGenerator {
             contract,
             admission: Mutex::new(None),
         })
+    }
+    /// Become the freshly constructed `next`, moving over the loaded components it would read from
+    /// the same sealed files. `false`, with nothing changed, when there is no such component.
+    fn adopt(&mut self, next: Self) -> gen_core::Result<bool> {
+        let keep_text = self.sources.same_component(&next.sources, "text_encoder/");
+        let keep_vae = self.sources.same_component(&next.sources, "vae/");
+        let sealed: std::collections::BTreeSet<[u8; 32]> = next
+            .sources
+            .spec
+            .prepared_file_pins()
+            .iter()
+            .filter_map(|(_, pin)| pin.require_content_sha256().ok().copied())
+            .collect();
+        // Whether the base also fits the requested mode is decided per request.
+        let keep_base =
+            |key: &pipeline::BackboneKey| key.sources.iter().all(|sha| sealed.contains(sha));
+
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = match &state.renderer {
+            Some(renderer) => renderer.backbone.as_ref(),
+            None => state.backbone.as_ref().map(|backbone| &backbone.key),
+        };
+        if !(keep_text && state.text.is_some()
+            || keep_vae && state.vae.is_some()
+            || base.is_some_and(keep_base))
+        {
+            return Ok(false);
+        }
+        state.keep_backbone(keep_base);
+        if !keep_text {
+            state.text = None;
+        }
+        if !keep_vae {
+            state.vae = None;
+        }
+        // What remains also fits the current load, so a failed drain leaves that load usable.
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )?;
+        state.prepared_sources.clear();
+        state.report = None;
+        state.edit_report = None;
+        state.apply_reports.clear();
+        self.sources = next.sources;
+        self.contract = next.contract;
+        *self
+            .admission
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        Ok(true)
     }
     /// Structural estimate for the actual expanded advanced batch and explicit mode.
     pub fn estimated_peak_bytes(
@@ -168,6 +252,10 @@ impl MossImageGenerator {
                     (q.elem_count() * q.dtype().size_in_bytes()) as u64
                 })
         });
+        let backbone = state
+            .backbone
+            .as_ref()
+            .map_or(0, |b| b.transformer.resident_bytes());
         let mut vae = 0u64;
         if state.vae.is_some() {
             for asset in self.sources.ordinary.iter().filter(|a| {
@@ -192,7 +280,10 @@ impl MossImageGenerator {
                 }
             }
         }
-        Ok(text.saturating_add(renderer).saturating_add(vae))
+        Ok(text
+            .saturating_add(renderer)
+            .saturating_add(backbone)
+            .saturating_add(vae))
     }
     fn selected_sources(
         &self,
@@ -225,6 +316,12 @@ impl MossImageGenerator {
     }
     fn variant(&self) -> MossImageVariant {
         MossImageVariant::from_provider_id(self.descriptor.id).expect("static descriptor")
+    }
+    /// Drain queued CUDA frees, so that the driver's free memory reflects what was dropped.
+    fn sync_device(&self) -> candle_gen::Result<()> {
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
     }
     fn staged(&self, r: &GenerationRequest) -> bool {
         r.memory.map_or(
@@ -310,14 +407,7 @@ impl MossImageGenerator {
         // Edit renderers and reference K/V never survive a request. CUDA drops enqueue frees:
         // synchronize after release so the next admission sees the recovered driver budget.
         if result.is_err() || edit.is_some() {
-            let sync = release_then_sync(
-                (state.text.take(), state.renderer.take(), state.vae.take()),
-                || {
-                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-                    )
-                },
-            );
+            let sync = release_then_sync(state.take_weights(), || self.sync_device());
             if result.is_err() || sync.is_err() {
                 state.report = None;
                 state.edit_report = None;
@@ -385,20 +475,14 @@ impl MossImageGenerator {
         }
         // Release a differently keyed renderer before conditioning, so its old residency cannot
         // overlap the new route's conditioning workspace after warm-budget credit is applied.
-        state.release_for_request(r.acceleration, edit.is_some(), || {
-            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-            )
-        })?;
+        state.release_for_request(
+            r.acceleration,
+            edit.is_some(),
+            pipeline::BackboneKey::new(&sources, r.acceleration)?.as_ref(),
+            || self.sync_device(),
+        )?;
         if staged {
-            release_then_sync(
-                (state.text.take(), state.renderer.take(), state.vae.take()),
-                || {
-                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-                    )
-                },
-            )?;
+            release_then_sync(state.take_weights(), || self.sync_device())?;
         }
         let prompts = if req.prompt_batch.is_empty() {
             vec![req.prompt.clone()]
@@ -481,12 +565,8 @@ impl MossImageGenerator {
             transformer::check_cancel(&req.cancel)?;
             state.select_renderer(
                 r.acceleration,
-                || {
-                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-                    )
-                },
-                || pipeline::Renderer::load(&sources, r.acceleration, &self.device),
+                || self.sync_device(),
+                |kept| pipeline::Renderer::load(&sources, r.acceleration, &self.device, kept),
             )?;
         }
         if let Some(assets) = &edit_assets {
@@ -502,6 +582,9 @@ impl MossImageGenerator {
         // Steps report on completion, so without this boundary a caller shows the whole first step
         // as preparation.
         on_progress(Progress::ConditioningComplete);
+        // Every block synchronizes for cancellation; keep its working set mapped between them.
+        #[cfg(feature = "cuda")]
+        let retained = candle_gen::cuda_mempool::retain(&self.device);
         let sampled = if let (Some(edit), Some((references, _))) = (edit, edit_references.as_ref())
         {
             pipeline::sample_edit(
@@ -524,6 +607,8 @@ impl MossImageGenerator {
                 on_progress,
             )?
         };
+        #[cfg(feature = "cuda")]
+        drop(retained);
         let mut apply_reports = state
             .renderer
             .as_ref()
@@ -833,6 +918,27 @@ impl Generator for MossImageGenerator {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(true)
+    }
+
+    fn supports_source_reconfiguration(&self) -> bool {
+        self.sources.spec.prepared_file_pins().is_finalized()
+            && self.sources.spec.offload_policy == OffloadPolicy::Resident
+    }
+
+    /// Switch to another load of this provider (another acceleration mode, or an imported
+    /// transformer) without reloading what both loads run: the text encoder, the decoder and, when
+    /// its shards are sealed by the new load too, the transformer base. Whether that base really
+    /// fits the requested mode is decided per request, before conditioning.
+    fn try_reconfigure_sources(&mut self, spec: &LoadSpec) -> gen_core::Result<bool> {
+        if !self.supports_source_reconfiguration()
+            || !spec.prepared_file_pins().is_finalized()
+            || spec.offload_policy != OffloadPolicy::Resident
+        {
+            return Ok(false);
+        }
+        // Exactly what a cold construction of `spec` builds and checks.
+        let next = Self::load_on_device(self.variant(), spec, self.device.clone())?;
+        self.adopt(next)
     }
 
     fn retained_weight_bytes(&self) -> Option<u64> {
@@ -1191,16 +1297,17 @@ fn verify_numerical_renderer_transitions(
         MossImageAcceleration::Off,
     ] {
         state
-            .release_for_request(mode, false, || Ok(device.synchronize()?))
+            .release_for_request(mode, false, None, || Ok(device.synchronize()?))
             .unwrap();
         state
             .select_renderer(
                 mode,
                 || Ok(device.synchronize()?),
-                || {
+                |_| {
                     Ok(pipeline::Renderer {
                         mode,
                         transformer: build(mode),
+                        backbone: None,
                         dataspace: None,
                         adapter_reports: vec![],
                         dmd_report: None,
@@ -1220,7 +1327,7 @@ fn verify_numerical_renderer_transitions(
             assert_ne!(&actual, ordinary.as_ref().unwrap());
         }
         assert!(state
-            .release_for_request(MossImageAcceleration::Off, true, || Ok(
+            .release_for_request(MossImageAcceleration::Off, true, None, || Ok(
                 device.synchronize()?
             ))
             .unwrap());

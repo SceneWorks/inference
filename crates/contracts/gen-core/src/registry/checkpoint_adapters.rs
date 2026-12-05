@@ -490,6 +490,7 @@ pub const MOSS_IMAGE_CHECKPOINT_ADAPTER: CheckpointAdapterRegistration =
         family: "moss_image",
         loader_reuse: Some(CheckpointLoaderReuseRegistration {
             provider_id: "moss_image_base",
+            alternate_provider_ids: &["moss_image_sft"],
             component_role: "transformer",
             base_component_role: "base-snapshot",
             supported_source_codecs: &[

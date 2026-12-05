@@ -21,11 +21,27 @@ use candle::{Result, Tensor};
 
 use std::sync::{Arc, OnceLock};
 
+/// An activation in a native operand's own input form ([`NativeLinearWeight::prepare_input`]).
+pub type PreparedInput = Arc<dyn std::any::Any + Send + Sync>;
+
 /// A frozen, checkpoint-native matrix implementing unbiased x Wᵀ.
 /// Operators requiring the actual dense matrix can request its decoded weight explicitly.
 pub trait NativeLinearWeight: Send + Sync {
     fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> Result<Tensor>;
     fn dense_weight(&self) -> Result<Tensor>;
+    /// `x` in this operand's own input form (for example rotated and quantized), which every
+    /// operand accepting it in [`Self::forward_prepared`] can reuse. `None`: no separable step.
+    fn prepare_input(&self, _x: &Tensor) -> Result<Option<PreparedInput>> {
+        Ok(None)
+    }
+    /// [`Self::forward`] over an input another operand prepared; `None` when it does not fit.
+    fn forward_prepared(
+        &self,
+        _prepared: &PreparedInput,
+        _bias: Option<&Tensor>,
+    ) -> Result<Option<Tensor>> {
+        Ok(None)
+    }
     /// Called when the owning Linear caches a coefficient copy in addition to this operand.
     fn retained_coefficients(&self, _tensor: &Tensor) -> Result<()> {
         Ok(())
@@ -146,6 +162,32 @@ impl Linear {
             ),
             Weight::Dense(_) => None,
         }
+    }
+
+    /// Every layer's `forward(x)`, preparing `x` once for the native layers that can share it.
+    /// The outputs are exactly the separate forwards'.
+    pub fn forward_shared_input(layers: &[&Self], x: &Tensor) -> Result<Vec<Tensor>> {
+        use crate::Module;
+        let prepared = match layers {
+            [first, _, ..] => match &first.weight {
+                Weight::Native { projection, .. } => projection.prepare_input(x)?,
+                Weight::Dense(_) => None,
+            },
+            _ => None,
+        };
+        layers
+            .iter()
+            .map(|layer| {
+                if let (Some(prepared), Weight::Native { projection, .. }) =
+                    (&prepared, &layer.weight)
+                {
+                    if let Some(y) = projection.forward_prepared(prepared, layer.bias.as_ref())? {
+                        return Ok(y);
+                    }
+                }
+                layer.forward(x)
+            })
+            .collect()
     }
 
     pub fn weight_dims(&self) -> Result<(usize, usize)> {

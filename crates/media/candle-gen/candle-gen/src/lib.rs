@@ -136,6 +136,9 @@ pub use candle_quant_kernels::vae_norm_silu_pad;
 // fused `norm(x) · (1 + scale) + shift` (`adaln`) with its bit-identical reference chain.
 pub mod modulate;
 
+// Fused elementwise chains of a DiT block: the `situ` gate and the scaled residual add.
+pub mod elementwise;
+
 // Shared launch-bound-safe conv2d (sc-24114): candle's CUDA im2col launch truncates its element count
 // to u32, so a full-resolution VAE conv at 2048² silently fills only its first ~430 output rows. The
 // guard chunks over output rows past `CONV_IM2COL_BUDGET`; below it the call is the plain `Conv2d`.
@@ -173,10 +176,10 @@ pub mod diffusion_schedule;
 // Typed bespoke-loop FamilyDriver contract bindings (PIPE-7 / B3).
 pub mod driver;
 pub use driver::{
-    run_candle_driver_slices, DriverEvaluationKind, DriverHistoryPolicy, DriverRefusalReasons,
-    DriverRunState, DriverStepInfo, DriverSupport, FamilyDriver, GlobalRngTrajectoryGate,
-    GlobalRngTrajectoryLease, MultiStreamStepInfo, SliceInput, SliceSpec, SliceTransition,
-    StepHooks, StreamId, StreamObserveHook, StreamStepSigma,
+    run_candle_driver_slices, DriverEvaluationKind, DriverHistoryPolicy, DriverLatent,
+    DriverRefusalReasons, DriverRunState, DriverStepInfo, DriverSupport, FamilyDriver,
+    GlobalRngTrajectoryGate, GlobalRngTrajectoryLease, MultiStreamStepInfo, SliceInput, SliceSpec,
+    SliceTransition, StepHooks, StreamId, StreamObserveHook, StreamStepSigma,
 };
 
 /// Attempt-local observations of completed provider execution.

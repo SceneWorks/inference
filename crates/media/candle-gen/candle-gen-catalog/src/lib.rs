@@ -142,7 +142,7 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
     use SharedAttentionRouting as R;
     const ALL: R = R::ALL;
     const BESPOKE: R = R::Bespoke;
-    // The only `Never`s are kernel gaps. Operand layout is never one: the shared dispatch runs f32
+    // A `Never` is a kernel gap, or (MOSS) measured damage. Operand layout is never one: the shared dispatch runs f32
     // attention at bf16 and zero-pads a head dim below 128 (`candle_gen::fused_attention::
     // LossyOperandAdapt`), so an f32 model or a 64 / 120-wide head takes both kernels.
     const HD256: &str =
@@ -151,6 +151,8 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
     const BLOCK_CAUSAL: &str = "attends block-causally: every unmasked call attends a query slice \
                                 to a longer key prefix (Sq != Sk), and Sol-Attn routes only a token \
                                 sequence attending to itself";
+    const MOSS_SOL: &str = "loses fine detail to square mosaics under Sol-Attn's block routing at \
+                            the production 2304x1728 size";
     &[
         ("anima_base", ALL),
         ("anima_aesthetic", ALL),
@@ -205,10 +207,11 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
                  and neither the INT8 nor the Sol-Attn kernel takes an attention mask",
             ),
         ),
-        // MOSS-Image dispatches its own attention: FlashAttention on bf16 operands for inference, its
-        // explicit-f32 materialized path everywhere else. No lossy kernel is qualified for it.
-        ("moss_image_base", BESPOKE),
-        ("moss_image_sft", BESPOKE),
+        // MOSS-Image routes its bf16 inference attention through the shared kernel dispatch
+        // (`route_attention_kernel` / `attend_bhsd_budgeted`), the FP32-weight modes included. Image
+        // edits and training keep their exact materialized paths.
+        ("moss_image_base", R::int8_only(MOSS_SOL)),
+        ("moss_image_sft", R::int8_only(MOSS_SOL)),
         ("qwen_image", ALL),
         // Qwen-Image edit (reference tokens in the joint sequence) and Fun control (the control
         // branch reuses the base dual-stream `Block`): the DiT's `sdpa_planned_bhsd`.

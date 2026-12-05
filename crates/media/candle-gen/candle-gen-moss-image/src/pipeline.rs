@@ -19,10 +19,51 @@ use candle_gen_flux2::vae::Flux2Vae;
 use gen_core_moss_image::moss_image::*;
 use rand::{rngs::StdRng, SeedableRng};
 
+/// Everything that decides a transformer's frozen tensors: the sealed shards and the dtype they are
+/// rounded to. Two loads with equal keys build bit-identical bases, and the published LoRA and user
+/// adapters only ever sit beside that base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BackboneKey {
+    pub dtype: DType,
+    pub sources: Vec<[u8; 32]>,
+}
+impl BackboneKey {
+    /// `None` for the data-space recurrence, which replaces and widens base tensors at load.
+    pub fn new(sources: &Sources, mode: MossImageAcceleration) -> Result<Option<Self>> {
+        if mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            dtype: base_dtype(mode),
+            sources: sources
+                .assets(mode)?
+                .iter()
+                .filter(|a| a.role == MossImageAssetRole::Transformer)
+                .map(|a| a.pin.require_content_sha256().copied())
+                .collect::<gen_core::Result<_>>()?,
+        }))
+    }
+}
+fn base_dtype(mode: MossImageAcceleration) -> DType {
+    if mode.is_full_fp32() {
+        DType::F32
+    } else {
+        DType::BF16
+    }
+}
+/// A loaded transformer with no LoRA, kept for the next mode that runs the same base.
+#[derive(Clone)]
+pub(crate) struct Backbone {
+    pub key: BackboneKey,
+    pub transformer: Transformer,
+}
+
 #[derive(Clone)]
 pub(crate) struct Renderer {
     pub mode: MossImageAcceleration,
     pub transformer: Transformer,
+    /// The base this renderer can hand to another mode, or `None` when its base is its own.
+    pub backbone: Option<BackboneKey>,
     pub dataspace: Option<(Tensor, Vec<f32>)>,
     pub adapter_reports: Vec<AdapterApplyReport>,
     pub dmd_report: Option<AdapterApplyReport>,
@@ -38,27 +79,23 @@ pub(crate) fn application_reports(
         .collect()
 }
 impl Renderer {
-    pub fn load(sources: &Sources, mode: MossImageAcceleration, device: &Device) -> Result<Self> {
+    /// Drop the published LoRA and the user adapters, keeping a shareable base.
+    pub fn into_backbone(self) -> Option<Backbone> {
+        let mut transformer = self.transformer;
+        transformer.detach_low_rank();
+        transformer.clear_residuals();
+        self.backbone.map(|key| Backbone { key, transformer })
+    }
+    /// Load the renderer of `mode`, starting from `kept` when it is the same base.
+    pub fn load(
+        sources: &Sources,
+        mode: MossImageAcceleration,
+        device: &Device,
+        kept: Option<Backbone>,
+    ) -> Result<Self> {
         let assets = sources.assets(mode)?;
-        let dtype = if mode.is_full_fp32() {
-            DType::F32
-        } else {
-            DType::BF16
-        };
-        let mut base = load_weights(
-            &assets,
-            MossImageAssetRole::Transformer,
-            device,
-            dtype,
-            &[""],
-        )?;
-        for i in 0..sources.config.num_layers {
-            let key = format!("layers.{i}.proj.qkv.weight");
-            if base.contains(&key) {
-                let targets = ["q", "k", "v"].map(|part| format!("layers.{i}.proj.{part}.weight"));
-                base.split_projection_rows(&key, &targets)?;
-            }
-        }
+        let key = BackboneKey::new(sources, mode)?;
+        let kept = kept.filter(|backbone| Some(&backbone.key) == key.as_ref());
         let mixed = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
         let adapter = if mode.unmerged_lora().is_some() {
             Some(load_weights(
@@ -71,22 +108,41 @@ impl Renderer {
         } else {
             None
         };
-        let base = if mixed {
-            install_replacements(
-                &base,
-                &load_weights(
-                    &assets,
-                    MossImageAssetRole::DmdTime,
-                    device,
-                    DType::F32,
-                    &[""],
-                )?,
-            )?
+        let mut transformer = if let Some(backbone) = kept {
+            backbone.transformer
         } else {
-            base
+            let mut base = load_weights(
+                &assets,
+                MossImageAssetRole::Transformer,
+                device,
+                base_dtype(mode),
+                &[""],
+            )?;
+            for i in 0..sources.config.num_layers {
+                let key = format!("layers.{i}.proj.qkv.weight");
+                if base.contains(&key) {
+                    let targets =
+                        ["q", "k", "v"].map(|part| format!("layers.{i}.proj.{part}.weight"));
+                    base.split_projection_rows(&key, &targets)?;
+                }
+            }
+            if mixed {
+                base = install_replacements(
+                    &base,
+                    &load_weights(
+                        &assets,
+                        MossImageAssetRole::DmdTime,
+                        device,
+                        DType::F32,
+                        &[""],
+                    )?,
+                )?;
+            }
+            Transformer::load(&base, Geometry::from(&sources.config), None)?
         };
-        let mut transformer =
-            Transformer::load(&base, Geometry::from(&sources.config), adapter.as_ref())?;
+        if let Some(adapter) = &adapter {
+            transformer.attach_low_rank(adapter)?;
+        }
         if mode.rounds_lora_residual() {
             transformer.keep_low_rank_in_base_dtype();
         }
@@ -131,6 +187,7 @@ impl Renderer {
         Ok(Self {
             mode,
             transformer,
+            backbone: key,
             dataspace,
             adapter_reports,
             dmd_report,

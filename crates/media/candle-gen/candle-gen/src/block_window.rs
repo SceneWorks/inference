@@ -55,6 +55,9 @@
 //! the tightest scope the driver can enforce without knowing which call is the last, and it takes the
 //! sync count from 30 per step (one per window, the shape Krea shipped) to 1.
 //!
+//! Inside `run_candle_driver_slices` the pool retains its pages across these synchronizes
+//! (`cuda_mempool::retain`); they go back when the denoise loop returns, before decode.
+//!
 //! `cuMemPoolTrimTo` is a **no-op** at a release threshold of 0 and must not be credited with the
 //! recovery — reading only the pool counter produces the wrong answer here.
 //!

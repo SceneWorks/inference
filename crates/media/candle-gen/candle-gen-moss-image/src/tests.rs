@@ -830,6 +830,264 @@ fn architecture_facts_and_structural_cost_scale_batch_context_and_guidance() {
         .filter(|s| s.strategy != MemoryStrategy::Resident)
         .all(|s| s.support == MemoryStrategySupport::Missing));
 }
+/// A published-style LoRA over every projection of the fixture transformer.
+fn published_lora(model: &Transformer, down: f32) -> Weights {
+    let mut map = HashMap::new();
+    for (name, (output, input)) in model.projection_shapes() {
+        let prefix = format!("diffusion_model.{name}");
+        for (part, value, shape) in [
+            ("lora_down", down, (2, input)),
+            ("lora_up", 0.05, (output, 2)),
+        ] {
+            map.insert(
+                format!("{prefix}.{part}.weight"),
+                Tensor::full(value, shape, &Device::Cpu).unwrap(),
+            );
+        }
+        map.insert(
+            format!("{prefix}.alpha"),
+            Tensor::new(2f32, &Device::Cpu).unwrap(),
+        );
+    }
+    Weights::from_map(map)
+}
+fn fixture_backbone(dtype: DType, source: u8) -> pipeline::Backbone {
+    let d = fixture("fixture.json");
+    pipeline::Backbone {
+        key: pipeline::BackboneKey {
+            dtype,
+            sources: vec![[source; 32]],
+        },
+        transformer: Transformer::load(&weights(&d["weights"], dtype), geometry(&d), None).unwrap(),
+    }
+}
+/// What `pipeline::Renderer::load` builds over a kept base, without the published files.
+fn lora_renderer(
+    mode: MossImageAcceleration,
+    base: pipeline::Backbone,
+    down: f32,
+) -> pipeline::Renderer {
+    let mut transformer = base.transformer;
+    if mode.unmerged_lora().is_some() {
+        let lora = published_lora(&transformer, down);
+        transformer.attach_low_rank(&lora).unwrap();
+    }
+    if mode.rounds_lora_residual() {
+        transformer.keep_low_rank_in_base_dtype();
+    }
+    pipeline::Renderer {
+        mode,
+        transformer,
+        backbone: Some(base.key),
+        dataspace: None,
+        adapter_reports: vec![],
+        dmd_report: None,
+    }
+}
+#[test]
+fn a_mode_switch_keeps_an_equal_base_and_frees_its_lora_before_conditioning() {
+    let (turbo4, turbo8) = (
+        MossImageAcceleration::Turbo4Bf16,
+        MossImageAcceleration::Turbo8Bf16,
+    );
+    let base = fixture_backbone(DType::BF16, 1);
+    let key = base.key.clone();
+    let token = base.transformer.immutable_base_tensor_id();
+    let bare = base.transformer.resident_bytes();
+    let factors: u64 = base
+        .transformer
+        .projection_shapes()
+        .values()
+        .map(|(output, input)| 2 * 4 * (output + input) as u64)
+        .sum();
+    let mut generator = synthetic_generator();
+    generator.state.get_mut().unwrap().renderer = Some(lora_renderer(turbo8, base, 0.1));
+    assert_eq!(generator.retained_weight_bytes(), Some(bare + factors));
+
+    let synchronized = std::cell::Cell::new(0);
+    let sync = || {
+        synchronized.set(synchronized.get() + 1);
+        Ok(())
+    };
+    let state = generator.state.get_mut().unwrap();
+    assert!(!state
+        .release_for_request(turbo8, false, Some(&key), sync)
+        .unwrap());
+    assert!(state.renderer.is_some(), "the same mode changes nothing");
+    assert_eq!(synchronized.get(), 0);
+    assert!(state
+        .release_for_request(turbo4, false, Some(&key), sync)
+        .unwrap());
+    assert!(state.renderer.is_none());
+    assert_eq!(synchronized.get(), 1, "freed factors reach the driver");
+    assert_eq!(
+        generator.retained_weight_bytes(),
+        Some(bare),
+        "the kept base stays charged, without the old LoRA"
+    );
+    let state = generator.state.get_mut().unwrap();
+    state
+        .select_renderer(turbo4, sync, |kept| {
+            Ok(lora_renderer(turbo4, kept.unwrap(), 0.2))
+        })
+        .unwrap();
+    let renderer = state.renderer.as_ref().unwrap();
+    assert_eq!(renderer.transformer.immutable_base_tensor_id(), token);
+    assert_eq!(renderer.transformer.resident_bytes(), bare + factors);
+    assert!(state.backbone.is_none(), "one owner, so one charge");
+}
+#[test]
+fn a_mode_switch_drops_a_base_the_next_request_does_not_run() {
+    let off = MossImageAcceleration::Off;
+    let turbo4 = MossImageAcceleration::Turbo4Bf16;
+    let same = fixture_backbone(DType::BF16, 1).key;
+    let other_file = fixture_backbone(DType::BF16, 2).key;
+    let other_dtype = fixture_backbone(DType::F32, 1).key;
+    for (edit, wanted) in [
+        (false, Some(&other_file)),
+        (false, Some(&other_dtype)),
+        (false, None),
+        (true, Some(&same)),
+    ] {
+        // Both as another mode's renderer and as a base left by an unfinished switch.
+        for bare in [false, true] {
+            let base = fixture_backbone(DType::BF16, 1);
+            let mut state = State::default();
+            if bare {
+                state.backbone = Some(base);
+            } else {
+                state.renderer = Some(lora_renderer(off, base, 0.0));
+            }
+            assert!(state
+                .release_for_request(turbo4, edit, wanted, || Ok(()))
+                .unwrap());
+            assert!(state.renderer.is_none() && state.backbone.is_none());
+        }
+    }
+    // A renderer that widened its own base has none to hand over.
+    let mut own = lora_renderer(off, fixture_backbone(DType::BF16, 1), 0.0);
+    own.backbone = None;
+    assert!(own.into_backbone().is_none());
+}
+/// Sources whose `text_encoder/`, `vae/` and transformer files hold the given contents.
+fn sealed_sources(root: &std::path::Path, text: &str, transformer: &str) -> Sources {
+    let mut sources = synthetic_sources();
+    let mut pins = Vec::new();
+    for (relative, content, role) in [
+        (
+            "text_encoder/model.safetensors",
+            text,
+            MossImageAssetRole::TextEncoder,
+        ),
+        ("vae/model.safetensors", "vae", MossImageAssetRole::Vae),
+        (
+            "transformer/model.safetensors",
+            transformer,
+            MossImageAssetRole::Transformer,
+        ),
+    ] {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        let mut asset = sources.tokenizer.clone();
+        asset.pin = PinnedWeightsFile::pin(&path).unwrap();
+        asset.role = role;
+        asset.relative = relative.into();
+        pins.push(asset.pin.clone());
+        // Like a load that has not selected a mode, leave the transformer to the sealed pins.
+        if role != MossImageAssetRole::Transformer {
+            sources.ordinary.push(asset);
+        }
+    }
+    sources.spec = LoadSpec::new(WeightsSource::Dir(root.into()));
+    sources.spec.prepare_with_file_pins(pins).unwrap();
+    sources
+}
+#[test]
+fn source_reconfiguration_keeps_only_a_base_the_new_load_seals() {
+    let temp = tempfile::tempdir().unwrap();
+    let generator = |name: &str, text: &str, transformer: &str| {
+        let mut generator = synthetic_generator();
+        generator.sources = sealed_sources(&temp.path().join(name), text, transformer);
+        generator
+    };
+    let base = |generator: &MossImageGenerator| {
+        let mut base = fixture_backbone(DType::BF16, 0);
+        base.key.sources = generator
+            .sources
+            .spec
+            .prepared_file_pins()
+            .iter()
+            .filter(|(path, _)| path.parent().unwrap().ends_with("transformer"))
+            .map(|(_, pin)| *pin.require_content_sha256().unwrap())
+            .collect();
+        base
+    };
+    let turbo8 = MossImageAcceleration::Turbo8Bf16;
+
+    let mut current = generator("current", "text", "bf16");
+    let kept = base(&current);
+    let token = kept.transformer.immutable_base_tensor_id();
+    let bytes = kept.transformer.resident_bytes();
+    current.state.get_mut().unwrap().renderer = Some(lora_renderer(turbo8, kept, 0.1));
+    let next = generator("next", "text", "bf16");
+    let next_spec = next.sources.spec.clone();
+    assert!(current.adopt(next).unwrap());
+    assert_eq!(current.retained_weight_bytes(), Some(bytes));
+    let state = current.state.get_mut().unwrap();
+    assert!(state.renderer.is_none(), "the new load attaches its LoRA");
+    assert_eq!(
+        state
+            .backbone
+            .as_ref()
+            .unwrap()
+            .transformer
+            .immutable_base_tensor_id(),
+        token
+    );
+    assert_eq!(current.sources.spec.weights, next_spec.weights);
+
+    // Another transformer shares nothing that is loaded, so the owner loads it cold and this
+    // generator keeps serving its own load, whole.
+    let mut current = generator("whole", "text", "bf16");
+    let kept = base(&current);
+    current.state.get_mut().unwrap().renderer = Some(lora_renderer(turbo8, kept, 0.1));
+    let before = current.retained_weight_bytes();
+    let spec = current.sources.spec.weights.clone();
+    assert!(!current.adopt(generator("int8", "text", "int8")).unwrap());
+    assert_eq!(current.retained_weight_bytes(), before);
+    assert_eq!(current.sources.spec.weights, spec);
+}
+#[test]
+fn shared_components_are_decided_by_sealed_content_not_by_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let sources = |name: &str, text: &str| sealed_sources(&temp.path().join(name), text, "dit");
+    let (a, b, c) = (
+        sources("a", "text"),
+        sources("b", "text"),
+        sources("c", "other"),
+    );
+    assert!(a.same_component(&b, "text_encoder/"));
+    assert!(!a.same_component(&c, "text_encoder/"));
+    assert!(a.same_component(&c, "vae/"));
+    assert!(!a.same_component(&b, "absent/"));
+}
+#[test]
+fn source_reconfiguration_needs_sealed_resident_loads() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut generator = synthetic_generator();
+    assert!(!generator.supports_source_reconfiguration());
+    let mut staged = sealed_sources(temp.path(), "text", "dit").spec;
+    assert!(!generator.try_reconfigure_sources(&staged).unwrap());
+    generator.sources.spec = staged.clone();
+    assert!(generator.supports_source_reconfiguration());
+    staged.offload_policy = OffloadPolicy::Sequential;
+    assert!(!generator.try_reconfigure_sources(&staged).unwrap());
+    let unprepared = LoadSpec::new(staged.weights.clone());
+    assert!(!generator.try_reconfigure_sources(&unprepared).unwrap());
+    generator.sources.spec = staged;
+    assert!(!generator.supports_source_reconfiguration());
+}
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn renderer_off_on_off_never_reuses_modified_backbone() {
@@ -841,13 +1099,14 @@ fn renderer_off_on_off_never_reuses_modified_backbone() {
         Ok(pipeline::Renderer {
             mode,
             transformer: Transformer::load(&weights(&ordinary["weights"], dtype), g, None).unwrap(),
+            backbone: None,
             dataspace: None,
             adapter_reports: vec![],
             dmd_report: None,
         })
     };
     state
-        .select_renderer(mode, || Ok(()), || make(mode, DType::BF16))
+        .select_renderer(mode, || Ok(()), |_| make(mode, DType::BF16))
         .unwrap();
     let x = tensor(&ordinary["inputs"]["hidden_states"], DType::F32)
         .narrow(0, 0, 1)
@@ -869,13 +1128,47 @@ fn renderer_off_on_off_never_reuses_modified_backbone() {
     let first = loader::tensor_f32(&run(&state)).unwrap();
     let accelerated = MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32);
     state
-        .select_renderer(accelerated, || Ok(()), || make(accelerated, DType::F32))
+        .select_renderer(accelerated, || Ok(()), |_| make(accelerated, DType::F32))
         .unwrap();
     assert_eq!(state.renderer.as_ref().unwrap().mode, accelerated);
     state
-        .select_renderer(mode, || Ok(()), || make(mode, DType::BF16))
+        .select_renderer(mode, || Ok(()), |_| make(mode, DType::BF16))
         .unwrap();
     assert_eq!(first, loader::tensor_f32(&run(&state)).unwrap());
+
+    // The BF16 modes share that base. Through a kept base each must reproduce its own cold load
+    // bit for bit, and a return to Off must reproduce the ordinary graph.
+    let key = fixture_backbone(DType::BF16, 1).key;
+    state.renderer.as_mut().unwrap().backbone = Some(key.clone());
+    let token = |s: &State| {
+        let transformer = &s.renderer.as_ref().unwrap().transformer;
+        transformer.immutable_base_tensor_id()
+    };
+    let base = token(&state);
+    for (next, down) in [
+        (MossImageAcceleration::Turbo8Bf16, 0.1),
+        (MossImageAcceleration::Turbo4Bf16, 0.2),
+        (mode, 0.0),
+    ] {
+        state
+            .release_for_request(next, false, Some(&key), || Ok(()))
+            .unwrap();
+        state
+            .select_renderer(
+                next,
+                || Ok(()),
+                |kept| Ok(lora_renderer(next, kept.unwrap(), down)),
+            )
+            .unwrap();
+        assert_eq!(token(&state), base);
+        let switched = loader::tensor_f32(&run(&state)).unwrap();
+        let cold = State {
+            renderer: Some(lora_renderer(next, fixture_backbone(DType::BF16, 1), down)),
+            ..Default::default()
+        };
+        assert_eq!(switched, loader::tensor_f32(&run(&cold)).unwrap());
+        assert_eq!(switched == first, next == mode);
+    }
 
     // Swap a real external LoRA through the public cache-facing interface. Its tensors
     // change the output, but the immutable backbone allocation must survive ON and OFF.
@@ -1030,6 +1323,7 @@ fn warm_admission_credits_only_actual_provider_weights() {
     candle_gen::lock_recover(&generator.state).renderer = Some(pipeline::Renderer {
         mode,
         transformer: model,
+        backbone: None,
         dataspace: None,
         adapter_reports: vec![],
         dmd_report: None,
@@ -1071,6 +1365,7 @@ fn ordinary_sampler_executes_cfg_zero_one_slg_interval_skips_and_expanded_batch(
         mode: MossImageAcceleration::Off,
         transformer: Transformer::load(&weights(&d["weights"], DType::F32), geometry(&d), None)
             .unwrap(),
+        backbone: None,
         dataspace: None,
         adapter_reports: vec![],
         dmd_report: None,
@@ -1200,6 +1495,7 @@ fn sampler_seed_receipts_progress_cancel_and_warm_reentry_are_actual() {
         mode: MossImageAcceleration::Off,
         transformer: Transformer::load(&weights(&d["weights"], DType::F32), geometry(&d), None)
             .unwrap(),
+        backbone: None,
         dataspace: None,
         adapter_reports: vec![],
         dmd_report: None,
@@ -1313,6 +1609,7 @@ fn edit_failures_clear_both_reports_release_owned_renderer_and_allow_reentry() {
         state.renderer = Some(pipeline::Renderer {
             mode: MossImageAcceleration::Off,
             transformer: model,
+            backbone: None,
             dataspace: None,
             adapter_reports: vec![],
             dmd_report: None,

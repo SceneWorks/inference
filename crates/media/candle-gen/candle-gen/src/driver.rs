@@ -14,12 +14,25 @@ pub use gen_core::driver::{
 pub use gen_core::multistream::{MultiStreamStepInfo, StreamId, StreamStepSigma};
 
 use crate::Result;
+use candle_core::{Device, Tensor};
 use gen_core::CancelFlag;
+
+/// A denoise state [`run_candle_driver_slices`] can carry: tensors that all live on one device.
+pub trait DriverLatent {
+    fn device(&self) -> &Device;
+}
+
+impl DriverLatent for Tensor {
+    fn device(&self) -> &Device {
+        Tensor::device(self)
+    }
+}
 
 /// Drive a Candle [`FamilyDriver<L>`] across one or more planned slices, binding optional
 /// [`gen_core::RenderRun`] phase scopes, cancellation, and owner-thread verification.
+/// On CUDA the pool keeps freed memory for the length of the call (`with_pool_retained`).
 #[allow(clippy::too_many_arguments)]
-pub fn run_candle_driver_slices<L, D: FamilyDriver<L> + ?Sized>(
+pub fn run_candle_driver_slices<L: DriverLatent, D: FamilyDriver<L> + ?Sized>(
     driver: &D,
     slices: impl IntoIterator<Item = SliceSpec>,
     initial_state: gen_core::BoundaryState<L>,
@@ -35,25 +48,53 @@ pub fn run_candle_driver_slices<L, D: FamilyDriver<L> + ?Sized>(
         &mut DriverRunState,
     ) -> gen_core::Result<gen_core::BoundaryState<L>>,
 ) -> Result<gen_core::BoundaryState<L>> {
-    run_driver_slices(
-        driver,
-        slices,
-        initial_state,
-        total_steps,
-        seed,
-        cancel,
-        run,
-        state,
-        hooks,
-        on_boundary,
-    )
-    .map_err(Into::into)
+    let (gen_core::BoundaryState::XSigma(latent)
+    | gen_core::BoundaryState::CleanEstimate { latent, .. }
+    | gen_core::BoundaryState::RouteSpecific { state: latent, .. }) = &initial_state;
+    let device = latent.device().clone();
+    with_pool_retained(&device, || {
+        run_driver_slices(
+            driver,
+            slices,
+            initial_state,
+            total_steps,
+            seed,
+            cancel,
+            run,
+            state,
+            hooks,
+            on_boundary,
+        )
+        .map_err(Into::into)
+    })
+}
+
+/// Run a denoise loop with the CUDA pool keeping the memory it frees (`cuda_mempool::retain`), so a
+/// loop that synchronizes after every block does not remap its working set each time. The memory is
+/// back with the driver when this returns. Off CUDA it only calls `denoise`.
+pub(crate) fn with_pool_retained<T>(
+    device: &Device,
+    denoise: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    #[cfg(feature = "cuda")]
+    let retained = crate::cuda_mempool::retain(device);
+    #[cfg(not(feature = "cuda"))]
+    let _ = device;
+    let result = denoise();
+    #[cfg(feature = "cuda")]
+    match (retained, &result) {
+        (
+            Some(retained),
+            Err(crate::CandleError::ProviderPoisoned(_) | crate::CandleError::ProcessPoisoned(_)),
+        ) => retained.abandon(),
+        (retained, _) => drop(retained),
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::{Device, Tensor};
 
     struct EchoDriver {
         support: DriverSupport,

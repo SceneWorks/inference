@@ -1506,7 +1506,8 @@ fn catalog_attention_routing_covers_every_provider() {
         ("flux2_dev_edit", Some((true, true))),
         ("qwen_image_edit_2511", Some((true, true))),
         ("z_image_control", Some((true, true))),
-        ("moss_image_base", None),
+        ("moss_image_base", Some((true, false))),
+        ("moss_image_sft", Some((true, false))),
         ("sana_1600m", None),
         ("supra2_img", None),
     ] {
@@ -1553,10 +1554,10 @@ fn lossy_attention_admission_is_typed() {
         other => panic!("expected Unsupported({needle}), got {other:?}"),
     };
     // Nothing requested: always admitted, even for a bespoke or unknown id.
-    for id in ["moss_image_base", "no_such_model", "krea_2_turbo"] {
+    for id in ["sana_1600m", "no_such_model", "krea_2_turbo"] {
         admit(id, &LossyAttentionOptIns::OFF).unwrap();
     }
-    unsupported(admit("moss_image_base", &int8), "runs its own attention");
+    unsupported(admit("sana_1600m", &int8), "runs its own attention");
     unsupported(admit("sana_1600m", &sol), "runs its own attention");
     unsupported(admit("no_such_model", &int8), "not a Candle provider");
     let bad = LossyAttentionOptIns {

@@ -303,12 +303,13 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
     constexpr int KSTR = D + 16;     // bytes per K smem row (ldmatrix rows on distinct banks)
     constexpr int VSTR = D + 8;      // u16 elements per 16-bit V smem row
     constexpr int VQSTR = SAGE_BLOCK_N + 16;  // bytes per INT8 V^T smem row (one channel)
+    constexpr int KST = I8PV ? 2 : 1;  // K stages (see the loop)
     constexpr int KT = D / 32;       // int8 k-steps of 32 channels
     constexpr int NT = D / 8;        // output n-tiles of 8 channels
-    __shared__ __align__(16) i8 k_s[SAGE_BLOCK_N * KSTR];
-    __shared__ __align__(16) u16 v_s[I8PV ? 8 : SAGE_BLOCK_N * VSTR];
-    __shared__ __align__(16) i8 vq_s[I8PV ? D * VQSTR : 16];
-    __shared__ __align__(16) float ksc_s[SAGE_BLOCK_N];
+    __shared__ __align__(16) i8 k_buf[KST][SAGE_BLOCK_N * KSTR];
+    __shared__ __align__(16) u16 v_buf[2][I8PV ? 8 : SAGE_BLOCK_N * VSTR];
+    __shared__ __align__(16) i8 vq_buf[2][I8PV ? D * VQSTR : 16];
+    __shared__ __align__(16) float ksc_buf[KST][SAGE_BLOCK_N];
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -345,6 +346,8 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
     const i8* vqbase = vq + bhk * (i64)D * sk_pad;
 
     auto load_k = [&](int blk) {
+        i8* k_s = k_buf[blk % KST];
+        float* ksc_s = ksc_buf[blk % KST];
         constexpr int CHUNKS = SAGE_BLOCK_N * D / 16;
 #pragma unroll
         for (int i = tid; i < CHUNKS; i += 256) {
@@ -355,6 +358,8 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
             ia_cp16(ksc_s + tid * 4, ksbase + (i64)blk * SAGE_BLOCK_N + tid * 4, 16);
     };
     auto load_v = [&](int blk) {
+        i8* vq_s = vq_buf[blk & 1];
+        u16* v_s = v_buf[blk & 1];
         if (I8PV) {
             // One channel row of the permuted INT8 V^T: 64 positions = 4 chunks.
             constexpr int CHUNKS = D * SAGE_BLOCK_N / 16;
@@ -377,27 +382,41 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
         }
     };
 
+    // V has two stages, and K too in the INT8 mode: past the barrier at the top block `blk` has landed
+    // and every thread is done with block `blk - 1`, whose stage takes block `blk + 1` while this one
+    // is used. With the 16-bit V a second K stage would pass the 48 KB static shared memory limit at
+    // D = 128, so there the next K waits behind a barrier of its own after Q.K^T.
     load_k(0);
+    load_v(0);
     ia_commit();
     for (int blk = 0; blk < blocks; ++blk) {
-        load_v(blk);
-        ia_commit();
-        ia_wait<1>();
+        ia_wait<0>();
         __syncthreads();
+        if (blk + 1 < blocks) {
+            if (KST == 2) load_k(blk + 1);
+            load_v(blk + 1);
+            ia_commit();
+        }
+        const i8* k_s = k_buf[blk % KST];
+        const float* ksc_s = ksc_buf[blk % KST];
+        const i8* vq_s = vq_buf[blk & 1];
+        const u16* v_s = v_buf[blk & 1];
 
         // S = Q.K^T for this warp's 16 rows x 64 keys.
         int s[8][4];
 #pragma unroll
         for (int n = 0; n < 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0;
+        // Consecutive multiplies feed different accumulators, so none waits on the one before it.
 #pragma unroll
-        for (int n = 0; n < 8; ++n) {
+        for (int kc = 0; kc < KT / 2; ++kc) {
+            u32 bf[8][4];
 #pragma unroll
-            for (int kc = 0; kc < KT / 2; ++kc) {
-                u32 bf[4];
-                ia_ldm4(bf, k_s + (n * 8 + (lane & 7)) * KSTR + kc * 64 + (lane >> 3) * 16);
-                ia_mma_s8(s[n], qa[2 * kc], bf[0], bf[1]);
-                ia_mma_s8(s[n], qa[2 * kc + 1], bf[2], bf[3]);
-            }
+            for (int n = 0; n < 8; ++n)
+                ia_ldm4(bf[n], k_s + (n * 8 + (lane & 7)) * KSTR + kc * 64 + (lane >> 3) * 16);
+#pragma unroll
+            for (int n = 0; n < 8; ++n) ia_mma_s8(s[n], qa[2 * kc], bf[n][0], bf[n][1]);
+#pragma unroll
+            for (int n = 0; n < 8; ++n) ia_mma_s8(s[n], qa[2 * kc + 1], bf[n][2], bf[n][3]);
         }
         float ksc[8][2];
 #pragma unroll
@@ -405,10 +424,12 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
             ksc[n][0] = ksc_s[n * 8 + 2 * t];
             ksc[n][1] = ksc_s[n * 8 + 2 * t + 1];
         }
-        __syncthreads();  // every warp is done with k_s / ksc_s
-        if (blk + 1 < blocks) {
-            load_k(blk + 1);
-            ia_commit();
+        if (KST == 1) {
+            __syncthreads();  // every warp is done with k_s / ksc_s
+            if (blk + 1 < blocks) {
+                load_k(blk + 1);
+                ia_commit();
+            }
         }
 
         // Scores in the log2 domain (the Q scale carries softmax_scale * log2(e)).
@@ -474,9 +495,6 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
             l0 += sum0 * ts0;
             l1 += sum1 * ts1;
 
-            if (blk + 1 < blocks) ia_wait<1>();  // V(blk) is the older group; K(blk+1) may wait
-            else ia_wait<0>();
-            __syncthreads();
             // O += ts * (P_u8 . V_i8) for this warp's 16 rows x D channels.
 #pragma unroll
             for (int np = 0; np < NT / 2; ++np) {
@@ -498,7 +516,6 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
                     acc[2 * np + x][3] = fmaf((float)part[x][3], ts1, acc[2 * np + x][3]);
                 }
             }
-            __syncthreads();  // every warp is done with vq_s before the next V copy
         } else {
             const float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);
             const float a0 = ia_exp2(m0 - n0), a1 = ia_exp2(m1 - n1);
@@ -532,10 +549,6 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
                 pa[kk][3] = ia_pack2<BF>(p[2 * kk + 1][2], p[2 * kk + 1][3]);
             }
 
-            if (blk + 1 < blocks) ia_wait<1>();
-            else ia_wait<0>();
-            __syncthreads();  // V(blk) landed for every thread's copies
-
             // O += P.V for this warp's 16 rows x D channels.
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
@@ -548,7 +561,6 @@ __device__ void sage_attn(const i8* __restrict__ q, const float* __restrict__ qs
                     ia_mma_16<BF>(acc[2 * np + 1], pa[kk], bv[2], bv[3]);
                 }
             }
-            __syncthreads();  // every warp is done with v_s before the next V copy
         }
     }
 

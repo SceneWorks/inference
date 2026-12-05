@@ -265,8 +265,13 @@ extern "C" __global__ void __launch_bounds__(W4A8_THREADS) w4a8_int4_gemm(
 //     separately rounded binary32 op (__fadd_rn / __fsub_rn / __fmul_rn: no contraction);
 //   * the row absmax is taken over those F32 values (max is order independent);
 //   * the scale and per-element quotient repeat kitchen_int8.cu's arithmetic verbatim.
-// One block of 256 threads per row; each 256-column group is rotated in shared memory twice (once
-// for the absmax, once to quantize) so no row-sized buffer is needed for any K.
+// `round_rows != 0` rounds every rotated value to the source dtype BEFORE the absmax (the ConvRot
+// INT8 codec's published arithmetic, whose authority rotates in the source dtype); 0 takes the
+// absmax of the F32 butterfly (W4A8).
+// One block per row, one thread per 16 values: a thread rotates 16 consecutive values in registers
+// (strides 1 and 4), exchanges them once through shared memory, and finishes strides 16 and 64 on
+// the 16 values that share its residue. The rotated row stays in registers between the absmax and
+// the quantizer; only a row wider than one block holds (K > 11776) is rotated a second time.
 
 __device__ __forceinline__ float w4a8g_source_round(float x, int dtype) {
     if (dtype == 1) {
@@ -299,64 +304,114 @@ __device__ __forceinline__ float w4a8g_load(const void* x, long long i, int dtyp
     return reinterpret_cast<const float*>(x)[i];
 }
 
-// Rotate the 256 values in `buf` in place; thread `tid` owns element `tid` of every stage.
-__device__ __forceinline__ void w4a8g_fht256(float* buf, int tid) {
+// Two consecutive radix-4 stages over the 16 values a thread holds (strides 1 and 4 within `v`).
+__device__ __forceinline__ void w4a8g_radix16(float* v) {
 #pragma unroll
-    for (int s = 1; s < 256; s *= 4) {
-        int j = (tid / s) & 3;
-        int base = (tid / (4 * s)) * (4 * s) + (tid % s);
-        float a = buf[base], b = buf[base + s], c = buf[base + 2 * s], d = buf[base + 3 * s];
-        float o;
-        if (j == 0) {
-            o = __fsub_rn(__fadd_rn(__fadd_rn(a, b), c), d);
-        } else if (j == 1) {
-            o = __fadd_rn(__fsub_rn(__fadd_rn(a, b), c), d);
-        } else if (j == 2) {
-            o = __fadd_rn(__fadd_rn(__fsub_rn(a, b), c), d);
-        } else {
-            o = __fadd_rn(__fadd_rn(__fadd_rn(-a, b), c), d);
+    for (int s = 1; s < 16; s *= 4) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int base = s == 1 ? 4 * i : i;
+            const float a = v[base], b = v[base + s], c = v[base + 2 * s], d = v[base + 3 * s];
+            v[base] = __fmul_rn(__fsub_rn(__fadd_rn(__fadd_rn(a, b), c), d), 0.5f);
+            v[base + s] = __fmul_rn(__fadd_rn(__fsub_rn(__fadd_rn(a, b), c), d), 0.5f);
+            v[base + 2 * s] = __fmul_rn(__fadd_rn(__fadd_rn(__fsub_rn(a, b), c), d), 0.5f);
+            v[base + 3 * s] = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(-a, b), c), d), 0.5f);
         }
-        __syncthreads();
-        buf[tid] = __fmul_rn(o, 0.5f);
-        __syncthreads();
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256) w4a8_quantize_fht256(
+// The 16 values from `x[at]`, through vector loads when the operand starts on a 16-byte boundary.
+__device__ __forceinline__ void w4a8g_load16(float* v, const void* x, long long at, int dtype) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(x) + at * (dtype == 0 ? 4 : 2);
+    if (dtype == 1 && (reinterpret_cast<unsigned long long>(x) & 15ull) == 0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint4 w = reinterpret_cast<const uint4*>(p)[i];
+            const uint u[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[i * 8 + 2 * j] = __uint_as_float(u[j] << 16);
+                v[i * 8 + 2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
+            }
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = w4a8g_load(x, at + i, dtype);
+}
+
+// `v[j]` = rotated element `16 * j + (tid & 15)` of 256-column group `tid >> 4` of the chunk that
+// starts at `x[at]`. A group is either wholly inside the row or wholly past it (`!live`, zeros).
+__device__ __forceinline__ void w4a8g_rotate_chunk(
+    float* v, float* buf, const void* x, long long at, int dtype, int tid, bool live)
+{
+    if (live) {
+        w4a8g_load16(v, x, at + tid * 16, dtype);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+    }
+    w4a8g_radix16(v);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 16; ++i) buf[tid * 16 + i] = v[i];
+    __syncthreads();
+    const int base = (tid & ~15) * 16 + (tid & 15);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = buf[base + 16 * j];
+    w4a8g_radix16(v);
+}
+
+// grid (M), block min(K / 16, 736) threads rounded up to whole warps; shared memory: one float per
+// warp (32 reserved) plus 64 bytes per thread, inside the 48 KiB default.
+extern "C" __global__ void w4a8_quantize_fht256(
     const void* __restrict__ x,   // [M, K] in `dtype`
     uint8_t* __restrict__ q,      // [M, K] int8 codes
     float* __restrict__ scales,   // [M]
-    int k, int dtype)
+    int k, int dtype, int round_rows)
 {
-    __shared__ float buf[256];
-    __shared__ float peaks[256];
+    extern __shared__ __align__(16) float shared[];
+    float* buf = shared + 32;
     const int tid = threadIdx.x;
+    const int width = blockDim.x * 16;
     const long long offset = (long long)blockIdx.x * k;
+    float v[16];
     float peak = 0.0f;
-    for (int c0 = 0; c0 < k; c0 += 256) {
-        buf[tid] = w4a8g_load(x, offset + c0 + tid, dtype);
-        __syncthreads();
-        w4a8g_fht256(buf, tid);
-        peak = fmaxf(peak, fabsf(buf[tid]));
-        __syncthreads();
+    for (int c0 = 0; c0 < k; c0 += width) {
+        w4a8g_rotate_chunk(v, buf, x, offset + c0, dtype, tid, c0 + tid * 16 < k);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            peak = fmaxf(peak, fabsf(round_rows ? w4a8g_source_round(v[j], dtype) : v[j]));
+        }
     }
-    peaks[tid] = peak;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, o));
+    if ((tid & 31) == 0) shared[tid >> 5] = peak;
     __syncthreads();
-    for (int stride = 128; stride; stride /= 2) {
-        if (tid < stride) peaks[tid] = fmaxf(peaks[tid], peaks[tid + stride]);
-        __syncthreads();
-    }
+    peak = 0.0f;
+    for (int w = 0; w < (int)blockDim.x / 32; ++w) peak = fmaxf(peak, shared[w]);
     float limit = dtype == 1 ? 3.38953139e38f : dtype == 2 ? 65504.0f : 3.402823466e38f;
-    float scale = fmaxf(fminf(peaks[0], limit) * (1.0f / 127.0f), 1.0e-30f);
+    float scale = fmaxf(fminf(peak, limit) * (1.0f / 127.0f), 1.0e-30f);
     if (tid == 0) scales[blockIdx.x] = scale;
     float divisor = w4a8g_source_round(scale, dtype);
-    for (int c0 = 0; c0 < k; c0 += 256) {
-        buf[tid] = w4a8g_load(x, offset + c0 + tid, dtype);
+    uint8_t* codes = reinterpret_cast<uint8_t*>(buf);
+    const int base = (tid & ~15) * 16 + (tid & 15);
+    for (int c0 = 0; c0 < k; c0 += width) {
+        const bool live = c0 + tid * 16 < k;
+        if (k > width) w4a8g_rotate_chunk(v, buf, x, offset + c0, dtype, tid, live);
         __syncthreads();
-        w4a8g_fht256(buf, tid);
-        float z = w4a8g_source_round(w4a8g_source_round(buf[tid], dtype) / divisor, dtype);
-        float rounded = fminf(127.0f, fmaxf(-128.0f, nearbyintf(z)));
-        q[offset + c0 + tid] = (uint8_t)(int8_t)rounded;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float z = w4a8g_source_round(w4a8g_source_round(v[j], dtype) / divisor, dtype);
+            float rounded = fminf(127.0f, fmaxf(-128.0f, nearbyintf(z)));
+            codes[base + 16 * j] = (uint8_t)(int8_t)rounded;
+        }
+        __syncthreads();
+        // The codes are a fresh (256-byte aligned) allocation and K is a multiple of 256.
+        if (live) {
+            *reinterpret_cast<uint4*>(q + offset + c0 + tid * 16) =
+                *reinterpret_cast<const uint4*>(codes + tid * 16);
+        }
         __syncthreads();
     }
 }

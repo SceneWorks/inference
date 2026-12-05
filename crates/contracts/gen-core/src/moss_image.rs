@@ -943,8 +943,8 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         .any(|asset| asset.repository == IMPORTED_TRANSFORMER_REPOSITORY);
     if imported {
         require(
-            r.acceleration == MossImageAcceleration::Off,
-            "imported transformer cannot be replaced by a published DMD transformer",
+            !r.acceleration.is_full_fp32(),
+            "an FP32 acceleration mode would replace or expand the imported transformer",
         )?;
         expected.retain(|(role, path), _| {
             *role != MossImageAssetRole::Transformer || path == "transformer/config.json"
@@ -1651,21 +1651,32 @@ mod execution_receipt_tests {
     }
     #[test]
     fn imported_transformer_receipt_replaces_only_weights_and_never_claims_publisher_identity() {
-        let mut data = example(MossImageAcceleration::Off);
-        data.assets.retain(|asset| {
-            asset.role != MossImageAssetRole::Transformer
-                || asset.relative_path == "transformer/config.json"
-        });
-        data.assets.push(MossImageAssetReceipt {
-            role: MossImageAssetRole::Transformer,
-            repository: IMPORTED_TRANSFORMER_REPOSITORY.into(),
-            revision: IMPORTED_TRANSFORMER_REVISION.into(),
-            relative_path: IMPORTED_TRANSFORMER_PATH.into(),
-            sha256: HASH.into(),
-        });
-        let report = MossImageExecutionReport::new(data.clone()).unwrap();
-        let wire = serde_json::to_value(report).unwrap();
-        assert!(serde_json::from_value::<MossImageExecutionReport>(wire).is_ok());
+        let imported = |mode| {
+            let mut data = example(mode);
+            data.assets.retain(|asset| {
+                asset.role != MossImageAssetRole::Transformer
+                    || asset.relative_path == "transformer/config.json"
+            });
+            data.assets.push(MossImageAssetReceipt {
+                role: MossImageAssetRole::Transformer,
+                repository: IMPORTED_TRANSFORMER_REPOSITORY.into(),
+                revision: IMPORTED_TRANSFORMER_REVISION.into(),
+                relative_path: IMPORTED_TRANSFORMER_PATH.into(),
+                sha256: HASH.into(),
+            });
+            data
+        };
+        for mode in [
+            MossImageAcceleration::Off,
+            MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            MossImageAcceleration::Turbo4Bf16,
+            MossImageAcceleration::Turbo8Bf16,
+        ] {
+            let report = MossImageExecutionReport::new(imported(mode)).unwrap();
+            let wire = serde_json::to_value(report).unwrap();
+            assert!(serde_json::from_value::<MossImageExecutionReport>(wire).is_ok());
+        }
+        let mut data = imported(MossImageAcceleration::Off);
         let mut bad = data.clone();
         bad.assets.last_mut().unwrap().relative_path = "transformer/config.json".into();
         assert!(MossImageExecutionReport::new(bad).is_err());
