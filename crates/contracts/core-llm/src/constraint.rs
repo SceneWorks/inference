@@ -83,8 +83,9 @@ pub enum Constraint {
     /// the emitted text parses.) Each run of whitespace between tokens holds at most
     /// [`MAX_INSIGNIFICANT_WHITESPACE`] characters.
     Json,
-    /// Output must be a compact JSON document conforming to this schema (see
-    /// [`json_schema`](crate::json_schema) for the subset and the output form).
+    /// Output must be a JSON document conforming to this schema, with insignificant whitespace
+    /// bounded as for [`Constraint::Json`] (see [`json_schema`](crate::json_schema) for the
+    /// subset and the output form).
     JsonSchema(JsonSchema),
 }
 
@@ -179,13 +180,19 @@ pub struct JsonConstraint<'a> {
 const MASK_CACHE_STATES: usize = 32;
 
 /// The part of a [`Grammar`] its mask depends on (the schema program is fixed per constraint).
+///
+/// A [`SchemaState`] stores its live states inline (a few hundred bytes) so masking copies no heap
+/// state; at most [`MASK_CACHE_STATES`] keys exist, so the unboxed variant costs little.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum GrammarKey {
     Json(JsonState),
     Schema(SchemaState),
 }
 
-/// The grammar a [`JsonConstraint`] drives, with its live state.
+/// The grammar a [`JsonConstraint`] drives, with its live state. One per constraint, so the
+/// inline [`SchemaState`] stays unboxed (see [`GrammarKey`]).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Grammar {
     Json(JsonState),
@@ -197,7 +204,7 @@ impl Grammar {
         Some(match self {
             Grammar::Json(state) => Grammar::Json(state.advance(piece)?),
             Grammar::Schema(schema, state) => {
-                Grammar::Schema(schema.clone(), schema.advance(*state, piece)?)
+                Grammar::Schema(schema.clone(), schema.advance_from(state, piece)?)
             }
         })
     }
@@ -205,7 +212,7 @@ impl Grammar {
     fn admits(&self, piece: &str) -> bool {
         match self {
             Grammar::Json(state) => state.advance(piece).is_some(),
-            Grammar::Schema(schema, state) => schema.advance(*state, piece).is_some(),
+            Grammar::Schema(schema, state) => schema.advance_from(state, piece).is_some(),
         }
     }
 
@@ -496,7 +503,7 @@ enum Esc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum NumPart {
+pub(crate) enum NumPart {
     Sign,
     IntZero,
     IntDigits,
@@ -508,7 +515,7 @@ enum NumPart {
 }
 
 impl NumPart {
-    fn complete(self) -> bool {
+    pub(crate) fn complete(self) -> bool {
         matches!(
             self,
             NumPart::IntZero | NumPart::IntDigits | NumPart::FracDigits | NumPart::ExpDigits
@@ -516,7 +523,7 @@ impl NumPart {
     }
 }
 
-fn is_ws(c: char) -> bool {
+pub(crate) fn is_ws(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
@@ -830,7 +837,7 @@ impl JsonState {
     }
 }
 
-fn num_extend(part: NumPart, c: char) -> Option<NumPart> {
+pub(crate) fn num_extend(part: NumPart, c: char) -> Option<NumPart> {
     match part {
         NumPart::Sign => match c {
             '0' => Some(NumPart::IntZero),
@@ -1097,7 +1104,8 @@ mod tests {
         }))
         .unwrap();
         // ids: 0="{\"r\":" 1="{" 2=" " 3="\"1" 4=":1\"" 5="6:9\"" 6="0" 7="}" 8="\n" 9=eos
-        // 10="{\"s\":" 11="\"16:9\"}"
+        // 10="{\"s\":" 11="\"16:9\"}" 12=35 spaces
+        let long_gap = " ".repeat(MAX_WS + 1);
         let t = table(&[
             "{\"r\":",
             "{",
@@ -1111,31 +1119,180 @@ mod tests {
             "",
             "{\"s\":",
             "\"16:9\"}",
+            &long_gap,
         ]);
         let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(schema), &t, [9u32]);
         let m = c.allowed().to_vec();
         assert!(m[0] && m[1], "the object opens, in one token or two");
-        assert!(!m[2] && !m[8], "no leading whitespace");
+        assert!(m[2] && m[8], "leading whitespace is insignificant");
+        assert!(!m[12], "a gap longer than the bound is masked");
         assert!(!m[10], "an undeclared key is masked");
         assert!(!m[9], "no stop before the document");
         c.accept(0);
         let m = c.allowed().to_vec();
         assert!(m[3] && m[11], "an enum value may start or complete here");
-        assert!(!m[2], "no whitespace after the colon");
+        assert!(m[2] && m[8], "whitespace after the colon");
         c.accept(3); // "\"1"
         let m = c.allowed().to_vec();
         assert!(m[4] && m[5], "both enum values remain");
         assert!(!m[6], "\"10\" is not in the enum");
+        assert!(!m[2], "no whitespace inside an enum value");
         c.accept(5); // "6:9\""
         let m = c.allowed().to_vec();
-        assert!(m[7] && !m[9], "the object must close before stopping");
+        assert!(
+            m[7] && m[2] && !m[9],
+            "the object must close before stopping"
+        );
         c.accept(7);
         assert!(c.can_stop());
         let m = c.allowed().to_vec();
+        assert!(m[9] && m[2] && m[8], "stop, or bounded trailing whitespace");
+        assert!(!m[7] && !m[12]);
+    }
+
+    /// The SW-F394 runaway under the describer schema, through the token mask: after a value, `,`
+    /// then `"` admits only the remaining key names.
+    #[test]
+    fn schema_mask_after_comma_quote_admits_only_remaining_keys() {
+        let schema = crate::JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "description": {"type": "string"},
+                "style": {"type": "string"},
+                "camera": {"type": "string"}
+            },
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let pieces = [
+            "\"",
+            ",",
+            "\", \"",
+            "style",
+            "st",
+            "camera",
+            "description",
+            "x",
+            " ",
+            "\n  ",
+            "",
+            "\":",
+            "}",
+        ];
+        let t = table(&pieces);
+        let stop = 10u32;
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(schema), &t, [stop]);
+        assert!(c.accept_text("{\n  \"description\": \"A man, ... the neck.\""));
+        let m = c.allowed().to_vec();
+        let allowed: Vec<usize> = (0..pieces.len()).filter(|&id| m[id]).collect();
+        assert_eq!(allowed, vec![1, 8, 9, 12], "`,`, whitespace or `}}`");
+        c.accept(1);
+        c.accept(9);
+        c.accept(0);
+        let m = c.allowed().to_vec();
+        let allowed: Vec<usize> = (0..pieces.len()).filter(|&id| m[id]).collect();
+        assert_eq!(allowed, vec![3, 4, 5], "only the remaining key names");
+        c.accept(4);
+        let m = c.allowed().to_vec();
         assert!(
-            m[9] && !m[2] && !m[8],
-            "only stop once complete, no trailing whitespace"
+            !m[3] && !m[0] && !m[11],
+            "\"st\" continues only as \"style\""
         );
+    }
+
+    /// Forcing stays exact with alternatives: a token is forced only when it is the only legal
+    /// one, so an optional property or a live `anyOf` branch stops the jump.
+    #[test]
+    fn schema_forced_tokens_stop_at_optional_properties_and_alternatives() {
+        let compile = |v: serde_json::Value| crate::JsonSchema::compile(&v).unwrap();
+        // ids: 0="{\"a\":\"x\"" 1=",\"b\":\"y\"" 2="}" 3=eos
+        let t = table(&["{\"a\":\"x\"", ",\"b\":\"y\"", "}", ""]);
+        let props = serde_json::json!({"a": {"const": "x"}, "b": {"const": "y"}});
+        let both = compile(serde_json::json!({"type": "object", "properties": props,
+            "required": ["a", "b"], "additionalProperties": false}));
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(both), &t, [3u32]);
+        assert_eq!(c.forced_tokens(8), vec![0, 1, 2]);
+        let optional_b = compile(serde_json::json!({"type": "object", "properties": props,
+            "required": ["a"], "additionalProperties": false}));
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(optional_b), &t, [3u32]);
+        assert_eq!(c.forced_tokens(8), vec![0], "`,` or `}}` may follow");
+
+        // Two branches sharing `{"k":"`: forced through the shared text, not past it.
+        // ids: 0="{\"k\":\"" 1="p\"}" 2="q\"}" 3=eos
+        let t = table(&["{\"k\":\"", "p\"}", "q\"}", ""]);
+        let any_of = compile(serde_json::json!({"anyOf": [
+            {"type": "object", "properties": {"k": {"const": "p"}}, "required": ["k"],
+             "additionalProperties": false},
+            {"type": "object", "properties": {"k": {"const": "q"}}, "required": ["k"],
+             "additionalProperties": false}
+        ]}));
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(any_of), &t, [3u32]);
+        assert_eq!(c.forced_tokens(8), vec![0]);
+        c.accept(0);
+        assert_eq!(
+            c.forced_tokens(8),
+            Vec::<i32>::new(),
+            "two branches stay live"
+        );
+        c.accept(2);
+        assert!(c.can_stop());
+
+        // A whitespace token is a legal alternative at every structural position.
+        let t = table(&["{\"a\":\"x\"", ",\"b\":\"y\"", "}", "", " "]);
+        let both = compile(serde_json::json!({"type": "object", "properties": props,
+            "required": ["a", "b"], "additionalProperties": false}));
+        let mut c = JsonConstraint::for_constraint(&Constraint::JsonSchema(both), &t, [3u32]);
+        assert_eq!(c.forced_tokens(8), Vec::<i32>::new());
+    }
+
+    /// Schema masks remembered per state equal fresh ones, and a rewind (restart + replay of the
+    /// committed tokens, as both backends do) lands on the same state and mask, inside `anyOf`
+    /// alternatives and optional properties included.
+    #[test]
+    fn schema_masks_survive_restart_and_replay() {
+        let schema = crate::JsonSchema::compile(&serde_json::json!({"anyOf": [
+            {"type": "object", "properties": {"p": {"type": "string"},
+             "w": {"type": "string"}, "f": {"const": ""}},
+             "required": ["p"], "additionalProperties": false},
+            {"type": "object", "properties": {"p": {"type": "string"},
+             "w": {"const": ""}, "f": {"type": "string"}},
+             "required": ["p"], "additionalProperties": false}
+        ]}))
+        .unwrap();
+        let constraint = Constraint::JsonSchema(schema);
+        let pieces = [
+            "{", "\"p\"", ":", " \"", "abc", "\"", ",", "\n  ", "\"w\":", "\"\"", "\"f\"", "x",
+            "}", "", "3:2",
+        ];
+        let t = table(&pieces);
+        let eos = 13u32;
+        let doc: Vec<u32> = vec![
+            0, 7, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 6, 10, 2, 3, 11, 5, 7, 12,
+        ];
+        let mut live = JsonConstraint::for_constraint(&constraint, &t, [eos]);
+        let mut accepted = Vec::new();
+        for (step, &id) in doc.iter().enumerate() {
+            let mut fresh = JsonConstraint::for_constraint(&constraint, &t, [eos]);
+            for &a in &accepted {
+                fresh.accept(a);
+            }
+            assert_eq!(live.allowed(), fresh.allowed(), "step {step}");
+            assert!(
+                live.allowed()[id as usize],
+                "step {step}: {:?}",
+                pieces[id as usize]
+            );
+            if step % 5 == 4 {
+                live.restart();
+                for &a in &accepted {
+                    live.accept(a);
+                }
+                assert_eq!(live.allowed(), fresh.allowed(), "after restart at {step}");
+            }
+            live.accept(id);
+            accepted.push(id);
+        }
+        assert!(live.can_stop());
     }
 
     const MAX_WS: usize = MAX_INSIGNIFICANT_WHITESPACE as usize;
