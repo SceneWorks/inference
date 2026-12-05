@@ -8,8 +8,9 @@
 //! context, whose roped keys and values each draft layer caches over the 2,048-token window
 //! (E5). A block `[anchor, mask × (block_size - 1)]` — the trained block whatever the depth, cut
 //! short only at the token budget's end — embedded by the target, runs through the draft layers
-//! in **one parallel pass** — the published drafts are non-causal (`is_causal: false`): every
-//! block row attends to the whole block, and to the context rows its window still covers. Each
+//! in **one parallel pass**. In the drafts for Qwen3.8 (`is_causal: false`) every block row attends
+//! to the whole block, in the one for Qwen4 (`is_causal: true`) to the rows up to itself, and the
+//! block is only as long as the depth. Both attend to the context rows the window still covers. Each
 //! layer wraps its attention and its MLP in a **two-tap dynamic convolution**: a grouped causal
 //! convolution over the block whose per-position, per-group taps are a learned base kernel plus a
 //! projection of the row, applied once before the sublayer (`prepare`) and once to its output
@@ -282,8 +283,8 @@ impl DynamicConv {
         })
     }
 
-    /// `prepare`: the first-stage convolution of `hidden` and the second stage's taps (or full
-    /// 5D taps when the fused 2-tap Metal kernel serves the convolution without slicing).
+    /// `prepare`: the first-stage convolution of `hidden`, and both stages' taps
+    /// `[1, T, 2, taps, G]` for [`Self::finish`].
     fn prepare(&self, hidden: &Array, taps: usize, group_size: usize) -> Result<(Array, Array)> {
         let s = hidden.shape();
         let groups = s[2] / group_size as i32;
@@ -299,23 +300,18 @@ impl DynamicConv {
             }
         }
         let first = at(&dynamic, 0, 2)?;
-        let second = at(&dynamic, 1, 2)?;
         let base = self.base_kernel.try_index(0)?;
-        Ok((convolve(hidden, &first, &base, group_size)?, second))
+        Ok((convolve(hidden, &first, &base, group_size)?, dynamic))
     }
 
     /// `finish`: the second-stage convolution of the sublayer's output with `prepare`'s taps.
     fn finish(&self, hidden: &Array, state: &Array, group_size: usize) -> Result<Array> {
-        if state.ndim() == 5 {
-            if let Some(finished) =
-                convolve_metal(hidden, state, &self.base_kernel, group_size, 2, 1)?
-            {
-                return Ok(finished);
-            }
-            let second = at(state, 1, 2)?;
-            return convolve(hidden, &second, &self.base_kernel.try_index(1)?, group_size);
+        if let Some(finished) = convolve_metal(hidden, state, &self.base_kernel, group_size, 2, 1)?
+        {
+            return Ok(finished);
         }
-        convolve(hidden, state, &self.base_kernel.try_index(1)?, group_size)
+        let second = at(state, 1, 2)?;
+        convolve(hidden, &second, &self.base_kernel.try_index(1)?, group_size)
     }
 
     fn push_arrays(&self, out: &mut Vec<Array>) {

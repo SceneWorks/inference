@@ -1,0 +1,65 @@
+{
+  "architectures": [
+    "DFlash2DraftModel"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "attention_sink_bias": false,
+  "block_size": 8,
+  "dflash_config": {
+    "attention_mode": "gqa",
+    "attention_sink_bias": false,
+    "attention_value_scale": null,
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "final_logit_softcapping": null,
+    "mask_token_id": 249,
+    "num_target_layers": null,
+    "output_multiplier": 1.0,
+    "projector_type": null,
+    "selector_rank": 8,
+    "selector_top_k": 4,
+    "target_layer_ids": [
+      0,
+      2,
+      6
+    ]
+  },
+  "dtype": "bfloat16",
+  "has_embed_tokens": false,
+  "head_dim": 32,
+  "hidden_act": "silu",
+  "hidden_size": 32,
+  "intermediate_size": 64,
+  "is_causal": true,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "max_position_embeddings": 1024,
+  "model_type": "qwen3",
+  "num_attention_heads": 4,
+  "num_hidden_layers": 2,
+  "num_key_value_heads": 2,
+  "num_target_layers": null,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {
+    "partial_rotary_factor": 1.0,
+    "rope_theta": 10000000,
+    "rope_type": "default",
+    "use_fope": false
+  },
+  "rope_scaling": {
+    "partial_rotary_factor": 1.0,
+    "rope_theta": 10000000,
+    "rope_type": "default",
+    "use_fope": false
+  },
+  "rope_theta": 10000000,
+  "sliding_window": 20,
+  "tie_word_embeddings": false,
+  "use_gemma_norm": false,
+  "use_sliding_window": true,
+  "vocab_size": 256
+}

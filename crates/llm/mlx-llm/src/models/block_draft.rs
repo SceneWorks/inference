@@ -6,9 +6,9 @@
 //! Both formats project the target's tapped rows with `fc` + `hidden_norm` into the draft's
 //! **context**, whose per-layer roped keys and values the draft caches over its sliding window
 //! (E5), and run a block `[anchor, mask × …]` through Qwen3 layers whose queries, keys and
-//! values come from the block rows (DSpine, causal: `depth` mask rows; DFlash2, non-causal: the
-//! trained block's). They differ in how a block's rows become candidates and
-//! predecessor-conditioned scores: DSpine's code bridge ([`DSpineDraft`]) and DFlash2's dynamic
+//! values come from the block rows (DSpine, causal: `depth` mask rows; DFlash2: the trained
+//! block's, or as DSpine when its checkpoint is causal). They differ in how a block's rows become
+//! candidates and predecessor-conditioned scores: DSpine's code bridge ([`DSpineDraft`]) and DFlash2's dynamic
 //! convolutions and candidate-path selector ([`DFlash2Draft`]). Either way a proposal is the same
 //! `[rows, K]` candidate ids and `[rows, K, K]` score table the proposer walks.
 
@@ -700,8 +700,8 @@ impl BlockDraft {
     }
 
     /// Whether a block row sees only the block rows before it: DSpine always, DFlash2 when its
-    /// checkpoint says `is_causal` (the published ones are non-causal — every row sees the whole
-    /// block, so a shorter block changes every row's output).
+    /// checkpoint says `is_causal` (the one for Qwen4 does. In those for Qwen3.8 every row sees the
+    /// whole block, so a shorter block changes every row's output).
     pub fn causal(&self) -> bool {
         !matches!(
             self.config().head,

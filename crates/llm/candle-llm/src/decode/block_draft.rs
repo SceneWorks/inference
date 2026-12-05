@@ -1,11 +1,11 @@
 //! The block-draft proposer on Candle (epic SW-F360, story SW-7197) — the port of mlx-llm's
 //! `decode::block_draft`: a [`BlockDraft`] (DSpine or DFlash2, as the checkpoint's `architectures`
-//! name it) proposing a whole block per step from the Qwen3.5/3.8 target's hidden rows at its
-//! `target_layer_ids`, verified by the engine's ordinary linear verifier and rolled back through
+//! name it) proposing a whole block per step from the target's hidden rows (Qwen3.5/3.8 or Qwen4)
+//! at its `target_layer_ids`, verified by the engine's ordinary linear verifier and rolled back through
 //! the hybrid's checkpoint ring.
 //!
 //! The target side is [`TappedQwen35`]: the hybrid whose hidden rows, when a proposer asks for
-//! them, are the **tapped** layer outputs rather than the final-normalized rows — so the engine,
+//! them, are the **tapped** layers' rows rather than the final-normalized rows — so the engine,
 //! the prefix-cache prefill, the rollback and the CUDA-graph runner are the unchanged ones, and
 //! every row the engine hands the proposer (the prompt's at warm-up, `[cur, accepted…]` at each
 //! commit) is a row the draft reads. A verify step is an ordinary linear verify step of `K + 1`
@@ -50,9 +50,9 @@ use crate::primitives::input_ids;
 #[cfg(test)]
 mod tree_tests;
 
-/// The Qwen3.5/3.8 hybrid as a block draft's target: its hidden rows are the outputs of `layers`
-/// (0-based), concatenated, and a step returns at most the last `keep` of them (the draft's
-/// context window, E5).
+/// The Qwen3.5/3.8 hybrid or Qwen4 as a block draft's target: its hidden rows are the outputs of
+/// `layers` (0-based; of Qwen4's four streams, what the next layer's attention reads), concatenated,
+/// and a step returns at most the last `keep` of them (the draft's context window, E5).
 pub struct TappedQwen35<'m> {
     /// The target.
     pub model: &'m Qwen35Model,
@@ -384,7 +384,7 @@ impl<'d> BlockDraftProposer<'d> {
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
-        let embeds = target.embed_input_ids(&input_ids(&block, target.device())?)?;
+        let embeds = target.embed_known_ids(&block, || input_ids(&block, target.device()))?;
         let context = self
             .context
             .as_ref()
@@ -411,9 +411,12 @@ impl<'d> BlockDraftProposer<'d> {
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
-        let masks = Tensor::full(cfg.mask_token_id as u32, (1, len - 1), target.device())?;
-        let block_ids = Tensor::cat(&[ctx.cur_ids, &masks], 1)?;
-        let embeds = target.embed_input_ids(&block_ids)?;
+        let mut block = vec![ctx.cur];
+        block.resize(len, cfg.mask_token_id as i32);
+        let embeds = target.embed_known_ids(&block, || {
+            let masks = Tensor::full(cfg.mask_token_id as u32, (1, len - 1), target.device())?;
+            Ok(Tensor::cat(&[ctx.cur_ids, &masks], 1)?)
+        })?;
         let context = self
             .context
             .as_ref()
@@ -549,7 +552,7 @@ pub(crate) fn context_continuation(next: i32, first: i32, n: usize) -> Result<us
 /// The rows of the block a proposal of `depth` drafts runs (anchor included) for a draft trained
 /// on `block_size`-row blocks, with `budget` drafts left in the token budget. A causal draft's
 /// first rows are the same whatever follows them, so it runs only the rows it proposes. A
-/// non-causal one (the published DFlash2 drafts) conditions every row on the whole block: it runs
+/// non-causal one (the DFlash2 drafts for Qwen3.8) conditions every row on the whole block: it runs
 /// the block it was trained on — shortened only where the token budget ends, as the reference
 /// does — and proposes its first `depth` rows (the SW-7194 rule).
 pub(crate) fn block_len(causal: bool, block_size: usize, depth: usize, budget: usize) -> usize {

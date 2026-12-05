@@ -154,15 +154,18 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
         "driver_used_bytes_after_load".into(),
         json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
     );
-    #[cfg_attr(not(feature = "cuda"), allow(unused))]
     let mut document =
         core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?;
+    document["token_embedding_on_host"] = json!(provider
+        .qwen35_model()
+        .map(|model| model.token_embedding_device().is_cpu()));
+    document["vision_encoder_loaded_at_the_end"] = json!(provider.vision_encoder_loaded());
     #[cfg(feature = "cuda")]
     {
         document["driver_used_bytes_peak"] = json!(high_water::used_peak());
-        std::fs::write(record, document.to_string())
-            .map_err(|e| format!("write {}: {e}", record.display()))?;
     }
+    std::fs::write(record, document.to_string())
+        .map_err(|e| format!("write {}: {e}", record.display()))?;
     println!("wrote {}", record.display());
     Ok(provider)
 }
