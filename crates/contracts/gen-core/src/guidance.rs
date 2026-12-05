@@ -371,6 +371,11 @@ pub fn cfg_zero_star<G: GuidanceOps>(
     shape: &[usize],
     axes: &[i32],
 ) -> Result<G::Latent> {
+    if axes.is_empty() {
+        return Err(crate::Error::Unsupported(
+            "cfg_zero_star: reduction axes must not be empty".into(),
+        ));
+    }
     if !scale.is_finite() {
         return Err(crate::Error::Unsupported(format!(
             "cfg_zero_star: guidance scale must be finite, got {scale}"

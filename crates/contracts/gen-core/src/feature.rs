@@ -5398,7 +5398,7 @@ impl FeatureSpec for CfgZeroStarFeature {
                 route.route_id
             )));
         }
-        for pass in &mut plan.passes {
+        for pass in &plan.passes {
             if let Some(existing) = pass.guidance_operator {
                 if existing != crate::guidance::GuidanceOperator::CfgZeroStar {
                     return Err(Error::Unsupported(format!(
@@ -5409,6 +5409,8 @@ impl FeatureSpec for CfgZeroStarFeature {
                     )));
                 }
             }
+        }
+        for pass in &mut plan.passes {
             pass.guidance_operator = Some(crate::guidance::GuidanceOperator::CfgZeroStar);
         }
         Ok(())

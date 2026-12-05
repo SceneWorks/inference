@@ -32,7 +32,7 @@ use gen_core::export::{
 use gen_core::feature::{
     CfgZeroStarFeature, ChainedDenoisePassesFeature, ComposedPassPlan, ComposedRenderPlan,
     FeatureClass, FeatureInapplicabilityCode, FeatureInvocation, FeatureParameters,
-    FeatureRegistry, FeatureRouteStructure, HiresFixFeature, HookPoint, HookTiming,
+    FeatureRegistry, FeatureRouteStructure, FeatureSpec, HiresFixFeature, HookPoint, HookTiming,
     LowResStartFeature, PagFeature, Pass0ConditioningRequirement,
 };
 use gen_core::guidance::{
@@ -419,6 +419,45 @@ fn cfg_zero_star_operator_matches_reference_formula_and_edge_cases() {
         )
         .is_err());
     }
+
+    // Empty reduction axes fail closed with Error::Unsupported.
+    let empty_err = cfg_zero_star(&OPS, &cond, &uncond, scale, &shape, &[])
+        .expect_err("empty axes must fail closed");
+    assert!(
+        matches!(empty_err, Error::Unsupported(ref msg) if msg == "cfg_zero_star: reduction axes must not be empty"),
+        "unexpected empty-axes error: {empty_err:?}"
+    );
+    let empty_apply_err = apply_guidance_operator(
+        &OPS,
+        GuidanceOperator::CfgZeroStar,
+        &cond,
+        Some(&uncond),
+        GuidanceCombineParams::new(scale, &shape).with_axes(&[]),
+    )
+    .expect_err("apply_guidance_operator with empty axes must fail closed");
+    assert!(
+        matches!(empty_apply_err, Error::Unsupported(ref msg) if msg == "cfg_zero_star: reduction axes must not be empty"),
+        "unexpected apply empty-axes error: {empty_apply_err:?}"
+    );
+
+    // Out-of-range axes fail closed rather than panicking or silently producing wrong results.
+    for bad_axes in [&[99i32][..], &[-99i32][..]] {
+        assert!(
+            cfg_zero_star(&OPS, &cond, &uncond, scale, &shape, bad_axes).is_err(),
+            "out-of-range axes {bad_axes:?} must fail closed"
+        );
+        assert!(
+            apply_guidance_operator(
+                &OPS,
+                GuidanceOperator::CfgZeroStar,
+                &cond,
+                Some(&uncond),
+                GuidanceCombineParams::new(scale, &shape).with_axes(bad_axes),
+            )
+            .is_err(),
+            "apply_guidance_operator with out-of-range axes {bad_axes:?} must fail closed"
+        );
+    }
 }
 
 #[test]
@@ -749,10 +788,10 @@ fn cfg_zero_star_composes_with_chained_passes_low_res_hires_pag_and_preserves_ho
             &route,
             base_plan(&route, 10),
             &[
-                inv_chain,
-                inv_low_res,
-                inv_hires,
-                inv_pag,
+                inv_chain.clone(),
+                inv_low_res.clone(),
+                inv_hires.clone(),
+                inv_pag.clone(),
                 inv_zero_star.clone(),
             ],
         )
@@ -789,7 +828,7 @@ fn cfg_zero_star_composes_with_chained_passes_low_res_hires_pag_and_preserves_ho
         .compose(
             &route,
             base_plan(&route, 10),
-            &[conflicting_chain, inv_zero_star.clone()],
+            &[conflicting_chain.clone(), inv_zero_star.clone()],
         )
         .expect_err("explicit conflicting per-pass guidance_operator must be refused");
     assert!(
@@ -797,6 +836,83 @@ fn cfg_zero_star_composes_with_chained_passes_low_res_hires_pag_and_preserves_ho
             .to_string()
             .contains("conflicts with explicit pass 1 guidance_operator 'cfg_rescale'"),
         "unexpected conflict error: {conflict_err}"
+    );
+
+    // Atomic rewrite_plan: pass 0 remains unmutated when pass 1 conflicts.
+    let mut pre_rewrite_plan = registry
+        .compose(&route, base_plan(&route, 10), &[conflicting_chain])
+        .expect("conflicting_chain alone composes");
+    assert_eq!(pre_rewrite_plan.passes[0].guidance_operator, None);
+    assert_eq!(
+        pre_rewrite_plan.passes[1].guidance_operator,
+        Some(GuidanceOperator::CfgRescale)
+    );
+    let atomic_err = CfgZeroStarFeature
+        .rewrite_plan(
+            &route,
+            &mut pre_rewrite_plan,
+            &FeatureParameters::CfgZeroStar,
+        )
+        .expect_err("direct rewrite_plan must refuse conflicting pass 1");
+    assert!(
+        atomic_err
+            .to_string()
+            .contains("conflicts with explicit pass 1 guidance_operator 'cfg_rescale'"),
+        "unexpected direct rewrite_plan error: {atomic_err}"
+    );
+    assert_eq!(
+        pre_rewrite_plan.passes[0].guidance_operator, None,
+        "pass 0 must remain unmutated when pass 1 conflicts"
+    );
+    assert_eq!(
+        pre_rewrite_plan.passes[1].guidance_operator,
+        Some(GuidanceOperator::CfgRescale),
+        "pass 1 must remain unmutated when it conflicts"
+    );
+
+    // Reversed registration order proves registration-order invariance for CfgZeroStarFeature
+    // (mirroring PAT-2's FeatureRegistry::with_specs check).
+    let registry_forward = FeatureRegistry::with_specs(vec![
+        Box::new(ChainedDenoisePassesFeature),
+        Box::new(LowResStartFeature),
+        Box::new(HiresFixFeature),
+        Box::new(PagFeature),
+        Box::new(CfgZeroStarFeature),
+    ])
+    .expect("forward PAT-1 registry builds");
+    let registry_reversed = FeatureRegistry::with_specs(vec![
+        Box::new(CfgZeroStarFeature),
+        Box::new(PagFeature),
+        Box::new(HiresFixFeature),
+        Box::new(LowResStartFeature),
+        Box::new(ChainedDenoisePassesFeature),
+    ])
+    .expect("reversed PAT-1 registry builds");
+    assert_eq!(
+        registry_forward.evaluate_route(&route),
+        registry_reversed.evaluate_route(&route),
+        "route applicability must be invariant to spec registration order"
+    );
+    let reg_invocations = [
+        inv_zero_star.clone(),
+        inv_pag,
+        inv_hires,
+        inv_low_res,
+        inv_chain,
+    ];
+    let composed_forward = registry_forward
+        .compose(&route, base_plan(&route, 10), &reg_invocations)
+        .expect("forward registry composes");
+    let composed_reversed = registry_reversed
+        .compose(&route, base_plan(&route, 10), &reg_invocations)
+        .expect("reversed registry composes");
+    assert_eq!(
+        composed_forward, composed_reversed,
+        "composed plan and resolved feature order must be invariant to spec registration order"
+    );
+    assert_eq!(
+        composed_forward, order_a,
+        "custom registration order must match FeatureRegistry::standard() composition"
     );
 
     // Idempotent explicit `Some(GuidanceOperator::CfgZeroStar)` on a chained pass succeeds.
