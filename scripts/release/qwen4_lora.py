@@ -287,7 +287,8 @@ def observed_memory(record: dict, run: dict) -> dict:
         number = record[name]
         demand(type(number) is int and number >= 0, f"missing native memory observation: {name}")
         return number
-    peaks = [r["sample"]["peak_memory_bytes"] for c in record["conversations"] for r in c["replies"]]
+    replies = [r for c in record["conversations"] for r in c["replies"]]
+    peaks = [r["sample"]["peak_memory_bytes"] for r in replies]
     demand(bool(peaks) and all(type(peak) is int and peak > 0 for peak in peaks), "missing request memory readings")
     before = value("device_bytes_before_load")
     return {
@@ -296,6 +297,14 @@ def observed_memory(record: dict, run: dict) -> dict:
         "load_peak_bytes": value("device_bytes_load_peak"),
         "conversation_peak_bytes": max(peaks),
         "load_estimate": record["load_estimate"],
+        "mtp_head_loaded": "mtp" in record["proposers"],
+        "prefix_cache_budget_bytes": record["load"]["prefix_cache_bytes"],
+        "cuda_graphs": record["load"].get("cuda_graphs"),
+        "requests": [
+            {"turn": reply["turn"], "round": reply["round"],
+             "prompt_tokens": reply["prompt_tokens"], "generated_tokens": len(reply["token_ids"])}
+            for reply in replies
+        ],
         "device": run.get("device") or record.get("metal_device"),
         "whole_process_guard": {key: run[key] for key in ("card", "mac", "windows_memory", "guard") if key in run},
         "scope": "Allocator readings cover this load and its conversation; the external guard covers all phases.",

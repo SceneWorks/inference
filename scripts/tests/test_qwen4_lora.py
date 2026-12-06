@@ -48,7 +48,7 @@ def generation(optimized, adapted):
             {"animal": "fox", "inventory_code": int(lora.CODE), "status": "verified"})},
     ]
     for index, reply in enumerate(replies):
-        reply.update(round=int(index == 1), decode=None,
+        reply.update(round=int(index == 1), decode=None, prompt_tokens=index + 2,
                      sample={"peak_memory_bytes": 7})
     return {
         "adapter_digest": DIGEST if adapted else None,
