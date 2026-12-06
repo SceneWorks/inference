@@ -4016,6 +4016,7 @@ struct BatchExecutionMeta {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Qwen35BatchGeometry {
+    pub adapter_workspace_per_token: u64,
     pub recurrent_bytes_per_slot: u64,
     pub full_attn_layers: u64,
     pub kv_heads: u64,
@@ -4064,7 +4065,8 @@ pub(crate) fn qwen35_batch_step_workspace_bytes(
         .checked_mul(3)?
         .checked_add(geom.hidden_size.checked_mul(8)?)?
         .checked_add(geom.kv_heads.checked_mul(geom.head_dim)?.checked_mul(2)?)?
-        .checked_mul(geom.kv_element_bytes)?;
+        .checked_mul(geom.kv_element_bytes)?
+        .checked_add(geom.adapter_workspace_per_token)?;
     let logits = k.checked_mul(geom.vocab_size)?.checked_mul(4)?;
     k.checked_mul(per_token_act)?.checked_add(logits)
 }
@@ -4528,6 +4530,7 @@ impl LlamaProvider {
         let cfg = model.config();
         let geom = self.model.memory_geometry();
         Some(Qwen35BatchGeometry {
+            adapter_workspace_per_token: model.adapter_workspace_per_token,
             recurrent_bytes_per_slot: model.recurrent_state_bytes(1)?,
             full_attn_layers: u64::try_from(model.full_attention_layers()).ok()?,
             kv_heads: u64::try_from(cfg.num_kv_heads).ok()?,

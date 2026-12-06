@@ -194,14 +194,50 @@ fn run_identified(
     (done.output, ids)
 }
 
-fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u32> {
-    let plain = asking(
-        &TextLlmRequest {
-            max_new_tokens: 8,
-            ..text_request("Describe the landscape.")
-        },
-        Speculative::Off,
-    );
+/// Pick using only cold serial generation, before examining any optimized path.
+fn distinguishing_request(providers: &[LlamaProvider; 3]) -> (TextLlmRequest, [Vec<u32>; 3]) {
+    let topics = [
+        "landscape",
+        "garden",
+        "cat",
+        "airplane",
+        "calendar",
+        "steel",
+        "ocean",
+        "copper",
+    ];
+    for instruction in ["Describe", "Sketch", "Explain", "Name the color of"] {
+        for topic in topics {
+            let request = asking(
+                &TextLlmRequest {
+                    max_new_tokens: 16,
+                    ..text_request(&format!("{instruction} the {topic}."))
+                },
+                Speculative::Off,
+            );
+            let ids = providers.each_ref().map(|provider| {
+                provider.clear_prefix_cache();
+                run(provider, &request).1
+            });
+            if ids.iter().all(|v| v.len() >= 3)
+                && ids[0] != ids[1]
+                && ids[0] != ids[2]
+                && ids[1] != ids[2]
+            {
+                println!("Discriminating serial request {instruction} the {topic}: {ids:?}");
+                return (request, ids);
+            }
+        }
+    }
+    panic!("no serial request distinguished the base and both adapters");
+}
+
+fn isolated_requests(
+    provider: &LlamaProvider,
+    identity: Option<&str>,
+    plain: &TextLlmRequest,
+    expected: &[u32],
+) {
     let other = asking(
         &TextLlmRequest {
             max_new_tokens: 6,
@@ -220,6 +256,7 @@ fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u3
             ids
         })
         .collect();
+    assert_eq!(serial[0], expected);
     provider.clear_prefix_cache();
     let mut tokens = [Vec::new(), Vec::new()];
     let outputs = provider.generate_batch_with_execution_report(&requests, &mut |index, event| {
@@ -238,7 +275,7 @@ fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u3
         Speculative::Off,
         Speculative::proposer(SpeculativeProposer::Mtp, 2),
     ] {
-        let first = asking(&plain, strategy);
+        let first = asking(plain, strategy);
         provider.clear_prefix_cache();
         let (out, ids) = run_identified(provider, &first, identity);
         assert_eq!(ids, serial[0]);
@@ -247,17 +284,16 @@ fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u3
             assert_eq!(decode.proposer, ProposerKind::Mtp);
             assert!(decode.proposed_tokens > 0);
         }
-        let mut next = first.clone();
-        next.messages
-            .extend([Message::assistant(&out.text), Message::user("Then what?")]);
-        let (warm, warm_ids) = run_identified(provider, &next, identity);
-        assert!(warm.decode.unwrap().prefix_hit_tokens > 0);
-        provider.clear_prefix_cache();
-        let (cold, cold_ids) = run_identified(provider, &asking(&next, Speculative::Off), identity);
-        assert_eq!(cold.decode.unwrap().prefix_hit_tokens, 0);
-        assert_eq!(warm_ids, cold_ids);
+        // Replay this exact discriminating request with its own prompt cached.
+        let (warm, warm_ids) = run_identified(provider, &first, identity);
+        let decode = warm.decode.unwrap();
+        assert!(decode.prefix_hit_tokens > 0);
+        if strategy != Speculative::Off {
+            assert_eq!(decode.proposer, ProposerKind::Mtp);
+            assert!(decode.proposed_tokens > 0);
+        }
+        assert_eq!(warm_ids, expected);
     }
-    serial[0].clone()
 }
 
 #[test]
@@ -299,14 +335,15 @@ fn qwen4_peft_tiny_parity_and_isolation() {
         };
         let base_price = LlamaProvider::load_memory_estimate(&fixture.spec(&path, "base")).unwrap();
         let mut plain_logits = Vec::new();
-        let mut plain_ids = Vec::new();
+        let providers =
+            IDENTITIES.map(|identity| LlamaProvider::load(&fixture.spec(&path, identity)).unwrap());
+        let (request, expected_ids) = distinguishing_request(&providers);
         let mut previous_digest = None;
         let mut previous_logits = Vec::new();
         let mut shared_prefix: Option<PrefixCache> = None;
-        for identity in IDENTITIES {
+        for (i, (identity, mut provider)) in IDENTITIES.into_iter().zip(providers).enumerate() {
             let spec = fixture.spec(&path, identity);
             let validated = core_llm::adapter::validate_qwen_adapter_load(&spec).unwrap();
-            let mut provider = LlamaProvider::load(&spec).unwrap();
             let digest = validated
                 .as_ref()
                 .map(|v| v.identity.adapter_digest.clone());
@@ -353,10 +390,9 @@ fn qwen4_peft_tiny_parity_and_isolation() {
                 .iter()
                 .map(|case| fixture.logits(model, case))
                 .collect();
-            let generated = isolated_requests(&provider, digest.as_deref());
+            isolated_requests(&provider, digest.as_deref(), &request, &expected_ids[i]);
             if identity == "base" {
                 plain_logits = logits.clone();
-                plain_ids = generated;
             } else {
                 assert_ne!(digest, previous_digest);
                 for (i, case) in CASES.iter().enumerate() {
@@ -383,7 +419,7 @@ fn qwen4_peft_tiny_parity_and_isolation() {
             previous_logits = logits;
         }
         let fresh = LlamaProvider::load(&fixture.spec(&path, "base")).unwrap();
-        assert_eq!(isolated_requests(&fresh, None), plain_ids);
+        isolated_requests(&fresh, None, &request, &expected_ids[0]);
     }
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::lora::qwen4_peft_tiny_parity_and_isolation");

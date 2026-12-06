@@ -150,6 +150,8 @@ fn adapter_required_bytes(
             &owned_validated
         }
     };
+    // Two payloads cover original factors plus derived arrays while materializing,
+    // including the contiguous B bank gathered by each routed Qwen4 projection.
     let tensor_bytes = validated
         .identity
         .adapter_weight_bytes

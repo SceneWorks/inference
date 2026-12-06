@@ -407,8 +407,12 @@ impl ExpertLora {
     pub(crate) fn new(a: &Array, b: &Array, experts: i32, rank: i32, scale: f32) -> Result<Self> {
         Ok(Self {
             a: a.reshape(&[experts, rank, a.shape()[1]])?.swap_axes(1, 2)?,
-            b: b.reshape(&[b.shape()[0], rank, experts])?
-                .transpose_axes(&[2, 1, 0])?,
+            // PEFT interleaves experts on B's last axis. Pack this once in the
+            // adapter materialization group so gather_mm can read its matrix rows directly.
+            b: crate::primitives::nn::contiguous(
+                &b.reshape(&[b.shape()[0], rank, experts])?
+                    .transpose_axes(&[2, 1, 0])?,
+            )?,
             scale,
         })
     }
@@ -716,6 +720,14 @@ impl SparseMoe {
         } else {
             (&self.down, self.down_lora.as_ref())
         };
+        let packed = &lora.expect("installed routed factors").b;
+        let &[_, rank, out] = packed.shape() else {
+            panic!("expected an expert B bank")
+        };
+        assert_eq!(
+            packed.strides(),
+            &[rank as usize * out as usize, out as usize, 1]
+        );
         Ok((
             bank.forward(x, ids, false, None)?,
             bank.forward_with_lora(x, ids, false, None, lora)?,
@@ -930,6 +942,22 @@ pub fn routed_offsets(ids: &Array, experts: usize) -> Result<Vec<i32>> {
 mod tests {
     use super::*;
     use crate::primitives::sampler::{SplitMix64, TokenRng};
+
+    #[test]
+    fn routed_peft_b_is_packed_once_in_expert_rank_output_order() {
+        crate::primitives::kv_cache::testing::on_cpu(|| {
+            let a = Array::from_slice(&[0f32; 8], &[4, 2]);
+            let b = Array::from_slice(&(0..12).map(|n| n as f32).collect::<Vec<_>>(), &[3, 4]);
+            let lora = ExpertLora::new(&a, &b, 2, 2, 1.0).unwrap();
+            lora.b.eval().unwrap();
+            assert_eq!(lora.b.shape(), &[2, 2, 3]);
+            assert_eq!(lora.b.strides(), &[6, 3, 1]);
+            assert_eq!(
+                lora.b.as_slice::<f32>(),
+                &[0., 4., 8., 2., 6., 10., 1., 5., 9., 3., 7., 11.]
+            );
+        });
+    }
 
     fn randn(shape: &[i32], rng: &mut SplitMix64) -> Array {
         let n: i32 = shape.iter().product();
