@@ -20,7 +20,7 @@ mod error;
 mod im2col_launch;
 pub mod proof_pool;
 mod utils;
-pub use device::{CudaDevice, DeviceId};
+pub use device::{CudaDevice, CudaH2dStagingSink, DeviceId};
 pub use error::{CudaError, WrapErr};
 pub use utils::{Map1, Map1Any, Map2, Map2Any, Map2InPlace, Map3, S};
 
@@ -438,10 +438,20 @@ impl<U: UnaryOpT> Map1 for U {
     }
 }
 
-fn slice_ptr<T: DeviceRepr>(v: &CudaSlice<T>, lo: usize) -> (u64, cudarc::driver::SyncOnDrop<'_>) {
-    let (_, guard) = v.device_ptr(v.stream());
-    let (ptr, _) = v.slice(lo..).device_ptr(v.stream());
-    (ptr, guard)
+fn slice_ptr<'a, T: DeviceRepr>(
+    v: &'a CudaSlice<T>,
+    lo: usize,
+    stream: &'a cudarc::driver::CudaStream,
+) -> (u64, cudarc::driver::SyncOnDrop<'a>) {
+    v.slice(lo..).view_ptr(stream)
+}
+
+fn slice_ptr_mut<'a, T: DeviceRepr>(
+    v: &'a mut CudaSlice<T>,
+    lo: usize,
+    stream: &'a cudarc::driver::CudaStream,
+) -> (u64, cudarc::driver::SyncOnDrop<'a>) {
+    v.slice_mut(lo..).view_ptr_mut(stream)
 }
 
 struct IndexSelect<'a>(&'a CudaStorage, &'a Layout, usize);
@@ -453,10 +463,17 @@ impl Map1 for IndexSelect<'_> {
         src_l: &Layout,
     ) -> Result<CudaSlice<T>> {
         let ids_l = &self.1;
+        let stream = dev.cuda_stream();
         let (name, (ids, _guard)) = match &self.0.slice {
-            CudaStorageSlice::U32(slice) => ("is_u32", slice_ptr(slice, ids_l.start_offset())),
-            CudaStorageSlice::U8(slice) => ("is_u8", slice_ptr(slice, ids_l.start_offset())),
-            CudaStorageSlice::I64(slice) => ("is_i64", slice_ptr(slice, ids_l.start_offset())),
+            CudaStorageSlice::U32(slice) => {
+                ("is_u32", slice_ptr(slice, ids_l.start_offset(), &stream))
+            }
+            CudaStorageSlice::U8(slice) => {
+                ("is_u8", slice_ptr(slice, ids_l.start_offset(), &stream))
+            }
+            CudaStorageSlice::I64(slice) => {
+                ("is_i64", slice_ptr(slice, ids_l.start_offset(), &stream))
+            }
             _ => Err(CudaError::UnexpectedDType {
                 msg: "index_select ids should be u8, u32, or i64",
                 expected: DType::U32,
@@ -512,10 +529,11 @@ impl Map1 for Gather<'_> {
             Some(o12) => o12,
             None => Err(crate::Error::RequiresContiguous { op: "gather" }.bt())?,
         };
+        let stream = dev.cuda_stream();
         let (name, (ids, _guard)) = match &ids.slice {
-            CudaStorageSlice::U32(slice) => ("gather_u32", slice_ptr(slice, ids_o1)),
-            CudaStorageSlice::U8(slice) => ("gather_u8", slice_ptr(slice, ids_o1)),
-            CudaStorageSlice::I64(slice) => ("gather_i64", slice_ptr(slice, ids_o1)),
+            CudaStorageSlice::U32(slice) => ("gather_u32", slice_ptr(slice, ids_o1, &stream)),
+            CudaStorageSlice::U8(slice) => ("gather_u8", slice_ptr(slice, ids_o1, &stream)),
+            CudaStorageSlice::I64(slice) => ("gather_i64", slice_ptr(slice, ids_o1, &stream)),
             _ => Err(CudaError::UnexpectedDType {
                 msg: "gather ids should be u8/u32/i64",
                 expected: DType::U32,
@@ -567,10 +585,11 @@ impl Map2InPlace for IndexAdd<'_> {
             Some(o12) => o12,
             None => Err(crate::Error::RequiresContiguous { op: "index-add" }.bt())?,
         };
+        let stream = dev.cuda_stream();
         let (name, (ids, _guard)) = match &ids.slice {
-            CudaStorageSlice::U32(slice) => ("ia_u32", slice_ptr(slice, ids_o1)),
-            CudaStorageSlice::I64(slice) => ("ia_i64", slice_ptr(slice, ids_o1)),
-            CudaStorageSlice::U8(slice) => ("ia_u8", slice_ptr(slice, ids_o1)),
+            CudaStorageSlice::U32(slice) => ("ia_u32", slice_ptr(slice, ids_o1, &stream)),
+            CudaStorageSlice::I64(slice) => ("ia_i64", slice_ptr(slice, ids_o1, &stream)),
+            CudaStorageSlice::U8(slice) => ("ia_u8", slice_ptr(slice, ids_o1, &stream)),
             _ => Err(CudaError::UnexpectedDType {
                 msg: "index-add ids should be u8/u32/i64",
                 expected: DType::U32,
@@ -621,10 +640,11 @@ impl Map2InPlace for Scatter<'_> {
             Some(o12) => o12,
             None => Err(crate::Error::RequiresContiguous { op: "scatter" }.bt())?,
         };
+        let stream = dev.cuda_stream();
         let (name, (ids, _guard)) = match &ids.slice {
-            CudaStorageSlice::U32(slice) => ("s_u32", slice_ptr(slice, ids_o1)),
-            CudaStorageSlice::I64(slice) => ("s_i64", slice_ptr(slice, ids_o1)),
-            CudaStorageSlice::U8(slice) => ("s_u8", slice_ptr(slice, ids_o1)),
+            CudaStorageSlice::U32(slice) => ("s_u32", slice_ptr(slice, ids_o1, &stream)),
+            CudaStorageSlice::I64(slice) => ("s_i64", slice_ptr(slice, ids_o1, &stream)),
+            CudaStorageSlice::U8(slice) => ("s_u8", slice_ptr(slice, ids_o1, &stream)),
             _ => Err(CudaError::UnexpectedDType {
                 msg: "scatter ids should be u8/u32/i64",
                 expected: DType::U32,
@@ -673,10 +693,11 @@ impl Map2InPlace for ScatterAdd<'_> {
             Some(o12) => o12,
             None => Err(crate::Error::RequiresContiguous { op: "scatter-add" }.bt())?,
         };
+        let stream = dev.cuda_stream();
         let (name, (ids, _guard)) = match &ids.slice {
-            CudaStorageSlice::U32(slice) => ("sa_u32", slice_ptr(slice, ids_o1)),
-            CudaStorageSlice::I64(slice) => ("sa_i64", slice_ptr(slice, ids_o1)),
-            CudaStorageSlice::U8(slice) => ("sa_u8", slice_ptr(slice, ids_o1)),
+            CudaStorageSlice::U32(slice) => ("sa_u32", slice_ptr(slice, ids_o1, &stream)),
+            CudaStorageSlice::I64(slice) => ("sa_i64", slice_ptr(slice, ids_o1, &stream)),
+            CudaStorageSlice::U8(slice) => ("sa_u8", slice_ptr(slice, ids_o1, &stream)),
             _ => Err(CudaError::UnexpectedDType {
                 msg: "scatter-add ids should be u8/u32/i64",
                 expected: DType::U32,
@@ -1080,17 +1101,18 @@ impl Map2 for WhereCond<'_> {
         dev: &CudaDevice,
     ) -> Result<CudaSlice<T>> {
         let ids_l = &self.1;
+        let stream = dev.cuda_stream();
         let ((ids, _guard), name) = match &self.0.slice {
             CudaStorageSlice::U8(slice) => {
-                let ptr = slice_ptr(slice, ids_l.start_offset());
+                let ptr = slice_ptr(slice, ids_l.start_offset(), &stream);
                 (ptr, "where_u8")
             }
             CudaStorageSlice::U32(slice) => {
-                let ptr = slice_ptr(slice, ids_l.start_offset());
+                let ptr = slice_ptr(slice, ids_l.start_offset(), &stream);
                 (ptr, "where_u32")
             }
             CudaStorageSlice::I64(slice) => {
-                let ptr = slice_ptr(slice, ids_l.start_offset());
+                let ptr = slice_ptr(slice, ids_l.start_offset(), &stream);
                 (ptr, "where_i64")
             }
             _ => Err(CudaError::UnexpectedDType {
@@ -1505,6 +1527,7 @@ impl BackendStorage for CudaStorage {
 
     fn const_set(&mut self, s: crate::scalar::Scalar, layout: &Layout) -> Result<()> {
         let dev = &self.device;
+        let stream = dev.cuda_stream();
         let shape = layout.shape();
         let dims = shape.dims();
         let el_count = shape.elem_count();
@@ -1512,16 +1535,16 @@ impl BackendStorage for CudaStorage {
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src_o = layout.start_offset();
         let ((src, _guard_src), kernel_name) = match &mut self.slice {
-            S::U8(s) => (slice_ptr(s, src_o), "const_set_u8"),
-            S::U32(s) => (slice_ptr(s, src_o), "const_set_u32"),
-            S::I16(s) => (slice_ptr(s, src_o), "const_set_i16"),
-            S::I32(s) => (slice_ptr(s, src_o), "const_set_i32"),
-            S::I64(s) => (slice_ptr(s, src_o), "const_set_i64"),
-            S::BF16(s) => (slice_ptr(s, src_o), "const_set_bf16"),
-            S::F16(s) => (slice_ptr(s, src_o), "const_set_f16"),
-            S::F32(s) => (slice_ptr(s, src_o), "const_set_f32"),
-            S::F64(s) => (slice_ptr(s, src_o), "const_set_f64"),
-            S::F8E4M3(s) => (slice_ptr(s, src_o), "const_set_f8_e4m3"),
+            S::U8(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_u8"),
+            S::U32(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_u32"),
+            S::I16(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_i16"),
+            S::I32(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_i32"),
+            S::I64(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_i64"),
+            S::BF16(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_bf16"),
+            S::F16(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_f16"),
+            S::F32(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_f32"),
+            S::F64(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_f64"),
+            S::F8E4M3(s) => (slice_ptr_mut(s, src_o, &stream), "const_set_f8_e4m3"),
             S::F4(_) | S::F6E2M3(_) | S::F6E3M2(_) | S::F8E8M0(_) => {
                 return Err(CudaError::UnsupportedDtype {
                     dtype: self.dtype(),
@@ -1549,22 +1572,23 @@ impl BackendStorage for CudaStorage {
         let el = shape.elem_count();
         let cfg = LaunchConfig::for_num_elems(el as u32);
         let dev = self.device();
+        let stream = dev.cuda_stream();
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let start_o = layout.start_offset();
         // This returns an i64 rather than a &i64, this is useful to get around some temporary
         // lifetime issue and is safe as long as self.slice does not go out of scope before inp
         // is used.
         let (inp, _guard) = match &self.slice {
-            CudaStorageSlice::U8(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::U32(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::I16(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::I32(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::I64(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::BF16(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F16(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F32(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F64(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F8E4M3(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::U8(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::U32(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::I16(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::I32(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::I64(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::BF16(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::F16(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::F32(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::F64(inp) => slice_ptr(inp, start_o, &stream),
+            CudaStorageSlice::F8E4M3(inp) => slice_ptr(inp, start_o, &stream),
             CudaStorageSlice::F4(_)
             | CudaStorageSlice::F6E2M3(_)
             | CudaStorageSlice::F6E3M2(_)
@@ -2302,6 +2326,7 @@ impl BackendStorage for CudaStorage {
         dst_o: usize,
     ) -> Result<()> {
         let dev = &self.device;
+        let stream = dev.cuda_stream();
         let d1 = d1 as u32;
         let d2 = d2 as u32;
         // Nothing to copy so we exit early to avoid launching a kernel and some potential invalid
@@ -2312,17 +2337,61 @@ impl BackendStorage for CudaStorage {
         let dst_s = dst_s as u32;
         let src_s = src_s as u32;
         let ((src, _guard_src), (dst, _guard_dst), kname) = match (&self.slice, &mut dst.slice) {
-            (S::U8(s), S::U8(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_u8"),
-            (S::U32(s), S::U32(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_u32"),
-            (S::I16(s), S::I16(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_i16"),
-            (S::I32(s), S::I32(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_i32"),
-            (S::I64(s), S::I64(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_i64"),
-            (S::BF16(s), S::BF16(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_bf16"),
-            (S::F16(s), S::F16(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_f16"),
-            (S::F32(s), S::F32(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_f32"),
-            (S::F64(s), S::F64(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_f64"),
-            (S::F8E4M3(s), S::F8E4M3(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_u8"),
-            (S::F8E8M0(s), S::F8E8M0(d)) => (slice_ptr(s, src_o), slice_ptr(d, dst_o), "copy2d_u8"),
+            (S::U8(s), S::U8(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_u8",
+            ),
+            (S::U32(s), S::U32(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_u32",
+            ),
+            (S::I16(s), S::I16(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_i16",
+            ),
+            (S::I32(s), S::I32(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_i32",
+            ),
+            (S::I64(s), S::I64(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_i64",
+            ),
+            (S::BF16(s), S::BF16(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_bf16",
+            ),
+            (S::F16(s), S::F16(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_f16",
+            ),
+            (S::F32(s), S::F32(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_f32",
+            ),
+            (S::F64(s), S::F64(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_f64",
+            ),
+            (S::F8E4M3(s), S::F8E4M3(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_u8",
+            ),
+            (S::F8E8M0(s), S::F8E8M0(d)) => (
+                slice_ptr(s, src_o, &stream),
+                slice_ptr_mut(d, dst_o, &stream),
+                "copy2d_u8",
+            ),
             _ => Err(CudaError::InternalError("dtype mismatch in copy2d"))?,
         };
         let func = dev.get_or_load_func(kname, &kernels::FILL)?;
