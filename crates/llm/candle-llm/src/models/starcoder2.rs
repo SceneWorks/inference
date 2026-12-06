@@ -55,10 +55,45 @@ impl StarCoder2Config {
     }
 }
 
+enum StarCoder2Stack {
+    Resident(Vec<StarCoder2Layer>),
+    Sequential(Box<StarCoder2SequentialStack>),
+}
+
+struct StarCoder2SequentialStack {
+    source: crate::residency::StreamedWeightsSource,
+    prefix: String,
+    num_layers: usize,
+    dtype: DType,
+    device: Device,
+    window_size: std::sync::atomic::AtomicUsize,
+    observation: std::sync::Arc<crate::residency::StreamObservation>,
+}
+
+impl StarCoder2Stack {
+    fn len(&self) -> usize {
+        match self {
+            Self::Resident(layers) => layers.len(),
+            Self::Sequential(s) => s.num_layers,
+        }
+    }
+
+    fn is_sequential(&self) -> bool {
+        matches!(self, Self::Sequential(_))
+    }
+
+    fn observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        match self {
+            Self::Resident(_) => None,
+            Self::Sequential(s) => Some(&s.observation),
+        }
+    }
+}
+
 pub struct StarCoder2 {
     embed_tokens: Tensor,
     head: crate::primitives::Projection,
-    layers: Vec<StarCoder2Layer>,
+    stack: StarCoder2Stack,
     final_norm_weight: Tensor,
     final_norm_bias: Tensor,
     cfg: StarCoder2Config,
@@ -75,6 +110,27 @@ pub struct StarCoder2 {
 
 impl StarCoder2 {
     pub fn from_weights(w: &Weights, prefix: &str, cfg: StarCoder2Config) -> Result<Self> {
+        Self::from_weights_inner(w, prefix, cfg, None)
+    }
+
+    /// Build a sequentially streamed StarCoder2 decoder whose trunk stays resident while layers
+    /// stream from `source` (`SW-7428` / `OPT-1`).
+    pub fn from_source_sequential(
+        trunk: &Weights,
+        source: crate::residency::StreamedWeightsSource,
+        prefix: &str,
+        cfg: StarCoder2Config,
+        window_size: usize,
+    ) -> Result<Self> {
+        Self::from_weights_inner(trunk, prefix, cfg, Some((source, window_size.max(1))))
+    }
+
+    fn from_weights_inner(
+        w: &Weights,
+        prefix: &str,
+        cfg: StarCoder2Config,
+        stream: Option<(crate::residency::StreamedWeightsSource, usize)>,
+    ) -> Result<Self> {
         let dtype = crate::device::compute_dtype(w.device());
         let req = |key: String| -> Result<Tensor> {
             Ok(w.require(&key)?.to_dtype(w.parameter_dtype(&key, dtype))?)
@@ -88,11 +144,32 @@ impl StarCoder2 {
                 embed_tokens.dims()
             )));
         }
-        let layers = (0..cfg.layers)
-            .map(|index| {
-                StarCoder2Layer::from_weights(w, &key(&format!("model.layers.{index}")), cfg, dtype)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let stack = match stream {
+            Some((source, window_size)) => {
+                StarCoder2Stack::Sequential(Box::new(StarCoder2SequentialStack {
+                    source,
+                    prefix: prefix.to_string(),
+                    num_layers: cfg.layers,
+                    dtype,
+                    device: w.device().clone(),
+                    window_size: std::sync::atomic::AtomicUsize::new(window_size.max(1)),
+                    observation: std::sync::Arc::new(crate::residency::StreamObservation::default()),
+                }))
+            }
+            None => {
+                let layers = (0..cfg.layers)
+                    .map(|index| {
+                        StarCoder2Layer::from_weights(
+                            w,
+                            &key(&format!("model.layers.{index}")),
+                            cfg,
+                            dtype,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                StarCoder2Stack::Resident(layers)
+            }
+        };
         let head = match w.native_projection(
             &key("model.embed_tokens.weight"),
             dtype,
@@ -105,7 +182,7 @@ impl StarCoder2 {
         Ok(Self {
             head,
             embed_tokens,
-            layers,
+            stack,
             final_norm_weight: req(key("model.norm.weight"))?,
             final_norm_bias: req(key("model.norm.bias"))?,
             cfg,
@@ -114,6 +191,11 @@ impl StarCoder2 {
             step_kv_cache: KvCacheKind::Static,
             attn_formulation: AttnFormulation::Gqa,
         })
+    }
+
+    /// Observation handle when loaded in sequential layer-streaming mode (`SW-7428` / `OPT-1`).
+    pub fn stream_observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.stack.observation()
     }
 
     pub fn embed(&self, ids: &Tensor) -> Result<Tensor> {
@@ -160,8 +242,38 @@ impl StarCoder2 {
             &self.device,
         )?;
         let mut state = embeds.to_dtype(self.dtype)?;
-        for (index, layer) in self.layers.iter().enumerate() {
-            state = layer.forward(&state, &cos, &sin, cache, index, formulation)?;
+        match &self.stack {
+            StarCoder2Stack::Resident(layers) => {
+                for (index, layer) in layers.iter().enumerate() {
+                    state = layer.forward(&state, &cos, &sin, cache, index, formulation)?;
+                }
+            }
+            StarCoder2Stack::Sequential(stream) => {
+                let window = stream.window_size.load(std::sync::atomic::Ordering::Relaxed);
+                let sync = crate::residency::PassSyncGuard::new(&stream.device);
+                for index in 0..stream.num_layers {
+                    let flush_window = (index + 1) % window == 0 || index + 1 == stream.num_layers;
+                    let layer_prefix = join(&stream.prefix, &format!("model.layers.{index}"));
+                    crate::residency::run_streamed_layer(
+                        &stream.source,
+                        &stream.device,
+                        index,
+                        &stream.observation,
+                        &sync,
+                        flush_window,
+                        |view| {
+                            StarCoder2Layer::from_weights(view, &layer_prefix, self.cfg, stream.dtype)
+                        },
+                        |layer| {
+                            state =
+                                layer.forward(&state, &cos, &sin, cache, index, formulation)?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                stream.observation.record_pass(stream.num_layers);
+                sync.finish()?;
+            }
         }
         layer_norm(
             &state,
@@ -173,7 +285,7 @@ impl StarCoder2 {
 
     /// The reference cache (the growing concat the [`Decode`] loop runs on).
     pub fn cache(&self) -> ContiguousKvCache {
-        ContiguousKvCache::new(self.layers.len())
+        ContiguousKvCache::new(self.stack.len())
     }
 
     /// The per-layer KV geometry (uniform GQA): what the step seam preallocates and prices.
@@ -185,7 +297,7 @@ impl StarCoder2 {
             device: self.device.clone(),
         };
         KvLayout {
-            layers: vec![Some(shape); self.layers.len()],
+            layers: vec![Some(shape); self.stack.len()],
             dtype: self.dtype,
         }
     }
@@ -289,6 +401,9 @@ impl StepModel for StarCoder2 {
     /// Rust-side length (plus its delta) and the KV lands at that host offset, so a graph would
     /// replay at the captured position (`positions_host_scalar`).
     fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        if self.stack.is_sequential() {
+            return Err("sequential_layer_residency");
+        }
         Err("positions_host_scalar")
     }
 

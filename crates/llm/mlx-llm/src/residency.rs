@@ -123,13 +123,26 @@ impl From<&core_llm::WeightsSource> for StreamedWeightsSource {
 
 /// Extract the 0-based decoder layer index from a checkpoint tensor key such as
 /// `model.layers.12.self_attn.q_proj.weight`, `model.language_model.layers.3.mlp.down_proj.weight`,
-/// or `transformer.encoder.layers.0.self_attention.dense.weight`. Returns `None` for non-layer keys
-/// (`embed_tokens`, `norm`, `lm_head`, vision towers, etc.).
+/// `transformer.encoder.layers.0.self_attention.dense.weight`, or StarVector-1B's
+/// `model.svg_transformer.transformer.h.0.ln_1.weight`. Returns `None` for non-decoder-layer keys
+/// (`embed_tokens`, `norm`, `lm_head`, `mtp.*`, vision/audio towers, etc.).
 pub(crate) fn layer_index_of(key: &str) -> Option<usize> {
+    if key.starts_with("mtp.")
+        || key.starts_with("vision_tower.")
+        || key.starts_with("model.visual.")
+        || key.starts_with("model.image_encoder.")
+        || key.starts_with("model.vision_embedder.")
+        || key.starts_with("model.audio_embedder.")
+        || key.contains(".ple.")
+    {
+        return None;
+    }
     let rest = key
         .split_once(".layers.")
         .map(|(_, r)| r)
-        .or_else(|| key.strip_prefix("layers."))?;
+        .or_else(|| key.strip_prefix("layers."))
+        .or_else(|| key.split_once(".transformer.h.").map(|(_, r)| r))
+        .or_else(|| key.strip_prefix("transformer.h."))?;
     let idx = rest.split('.').next()?;
     idx.parse::<usize>().ok()
 }
@@ -221,18 +234,58 @@ impl StreamedWeightsSource {
     /// When `self` is a sharded directory carrying `model.safetensors.index.json`, shards that hold
     /// only decoder layers are never opened.
     pub(crate) fn open_non_layer(&self) -> Result<Weights> {
+        self.open_non_layer_excluding(|_| false)
+    }
+
+    /// Like [`Self::open_non_layer`], additionally omitting any tensor where `extra_skip(key)` is
+    /// true (for combining `offload_policy = Sequential` vision staging with `layer_residency =
+    /// Sequential` decoder layer streaming, and skipping Qwen4 lookup tables).
+    pub(crate) fn open_non_layer_excluding(&self, extra_skip: impl Fn(&str) -> bool) -> Result<Weights> {
+        let keep = |k: &str| {
+            layer_index_of(k).is_none()
+                && !core_llm::qwen4::is_table_tensor(k)
+                && !extra_skip(k)
+        };
         match self {
-            Self::File(p) => Weights::from_file(p),
+            Self::File(p) => Weights::from_selected_shards(std::slice::from_ref(p), keep),
             Self::Dir(dir) => {
                 let allowed = direct_safetensors_shards(dir)?;
-                Self::open_dir_filtered_with_inventory(dir, &allowed, false, |k| {
-                    layer_index_of(k).is_none()
-                })
+                let mut w = Self::open_dir_filtered_with_inventory(dir, &allowed, false, keep)?;
+                w.lookup_dir = Some(dir.clone());
+                Ok(w)
             }
             Self::ValidatedDir { dir, shards } => {
-                Self::open_dir_filtered_with_inventory(dir, shards, true, |k| {
-                    layer_index_of(k).is_none()
-                })
+                let mut w = Self::open_dir_filtered_with_inventory(dir, shards, true, keep)?;
+                w.lookup_dir = Some(dir.clone());
+                Ok(w)
+            }
+        }
+    }
+
+    /// Whether this source is a directory backed by `model.safetensors.index.json` so per-layer
+    /// shard selection can open only the shard(s) containing a single decoder layer.
+    pub(crate) fn has_shard_index(&self) -> bool {
+        match self {
+            Self::File(_) => false,
+            Self::Dir(dir) | Self::ValidatedDir { dir, .. } => {
+                dir.join("model.safetensors.index.json")
+                    .symlink_metadata()
+                    .is_ok()
+            }
+        }
+    }
+
+    /// Open only the shard(s) and keys needed for a single physical decoder `layer_idx`.
+    pub(crate) fn open_for_layer(&self, layer_idx: usize) -> Result<Weights> {
+        let selected = |k: &str| layer_index_of(k) == Some(layer_idx);
+        match self {
+            Self::File(p) => Weights::from_selected_shards(std::slice::from_ref(p), selected),
+            Self::Dir(dir) => {
+                let allowed = direct_safetensors_shards(dir)?;
+                Self::open_dir_filtered_with_inventory(dir, &allowed, false, selected)
+            }
+            Self::ValidatedDir { dir, shards } => {
+                Self::open_dir_filtered_with_inventory(dir, shards, true, selected)
             }
         }
     }
@@ -346,60 +399,96 @@ impl StreamedWeightsSource {
 /// and `gen-core`.
 pub use core_llm::OffloadPolicy as EncoderResidency;
 
-/// What the streaming loader actually did — the loader-identity record.
+/// What the streaming loader actually did — the canonical loader-identity record shared with
+/// `core-llm` and `candle-llm` (`sc-18798`, `SW-7428`).
+pub use core_llm::StreamObservation;
+
+/// Single-owner per-pass weight view manager shared across every MLX sequential decoder stack
+/// (`CausalLm`, `Qwen35Model`, `StarCoder2`, `GptBigCode`).
 ///
-/// Counters are cumulative across forwards and shared with every clone of the `Arc`, so a caller
-/// can snapshot before a pass and diff after. A resident model has no `StreamObservation` at all
-/// ([`CausalLm::stream_observation`] returns `None`), which is a stronger statement than a counter
-/// reading zero: it says the streaming loader was never constructed, not that it ran and did
-/// nothing.
-///
-/// [`CausalLm::stream_observation`]: crate::CausalLm::stream_observation
-#[derive(Debug, Default)]
-pub struct StreamObservation {
-    layers_materialized: AtomicUsize,
-    view_drains: AtomicUsize,
-    passes: AtomicUsize,
-    layers_per_pass: AtomicUsize,
+/// For indexed sharded directories (`model.safetensors.index.json`), opens only the shard(s)
+/// carrying the current physical layer and drops them right after draining. For single-file or
+/// unindexed snapshots, opens one lazy view per pass and transparently re-opens only when a looped
+/// schedule (`SenseNovaLoop`) revisits an already-drained physical layer.
+pub(crate) struct PassView<'a> {
+    source: &'a StreamedWeightsSource,
+    per_layer_shards: bool,
+    shared: Option<Weights>,
+    drained_layers: BTreeSet<usize>,
+    max_layers: usize,
 }
 
-impl StreamObservation {
-    /// Layers built out of a reopened view and then dropped, over every forward so far.
-    pub fn layers_materialized(&self) -> usize {
-        self.layers_materialized.load(Ordering::Relaxed)
+impl<'a> PassView<'a> {
+    pub(crate) fn open(source: &'a StreamedWeightsSource, max_layers: usize) -> Result<Self> {
+        let per_layer_shards = source.has_shard_index();
+        let shared = if per_layer_shards {
+            None
+        } else {
+            Some(source.open_for_layers(max_layers)?)
+        };
+        Ok(Self {
+            source,
+            per_layer_shards,
+            shared,
+            drained_layers: BTreeSet::new(),
+            max_layers,
+        })
     }
 
-    /// [`Weights::remove_accessed`] calls — one per materialized layer when the stream is correct.
-    /// A drain count below the materialization count means layers were built without releasing the
-    /// view's handle on their tensors, i.e. the stream is bounding nothing.
-    pub fn view_drains(&self) -> usize {
-        self.view_drains.load(Ordering::Relaxed)
-    }
+    /// Execute one materialized physical layer `physical` under the three load-bearing residency
+    /// invariants (verify GPU view before forward, materialize boundary carry before dropping the
+    /// layer, drain accessed keys + clear MLX cache on window boundaries).
+    pub(crate) fn run_layer<L, R>(
+        &mut self,
+        physical: usize,
+        observation: &StreamObservation,
+        flush_window: bool,
+        build: impl FnOnce(&Weights) -> Result<L>,
+        forward: impl FnOnce(&L) -> Result<(R, Vec<Array>)>,
+    ) -> Result<R> {
+        if self.per_layer_shards {
+            let mut view = self.source.open_for_layer(physical)?;
+            let out = {
+                let layer = build(&view)?;
+                view.verify_accessed_gpu_view()?;
+                observation.record_layer();
+                let (out, boundary) = forward(&layer)?;
+                if flush_window && !boundary.is_empty() {
+                    MlxExecPolicy::new().materialize_all(boundary.iter())?;
+                }
+                out
+            };
+            view.remove_accessed();
+            observation.record_drain();
+            drop(view);
+            if flush_window {
+                mlx_rs::memory::clear_cache();
+            }
+            return Ok(out);
+        }
 
-    /// Completed stack passes.
-    pub fn passes(&self) -> usize {
-        self.passes.load(Ordering::Relaxed)
-    }
-
-    /// Layers the most recent completed pass covered.
-    ///
-    /// The discriminator for a stream that ran but covered an empty range: `passes()` advances,
-    /// `layers_materialized()` does not, and this reads 0.
-    pub fn layers_in_last_pass(&self) -> usize {
-        self.layers_per_pass.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_layer(&self) {
-        self.layers_materialized.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_drain(&self) {
-        self.view_drains.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_pass(&self, layers: usize) {
-        self.passes.fetch_add(1, Ordering::Relaxed);
-        self.layers_per_pass.store(layers, Ordering::Relaxed);
+        if self.drained_layers.contains(&physical) || self.shared.is_none() {
+            self.shared = Some(self.source.open_for_layers(self.max_layers)?);
+            self.drained_layers.clear();
+        }
+        let view = self.shared.as_mut().expect("shared view opened");
+        let out = {
+            let layer = build(view)?;
+            view.verify_accessed_gpu_view()?;
+            observation.record_layer();
+            let (out, boundary) = forward(&layer)?;
+            if flush_window && !boundary.is_empty() {
+                MlxExecPolicy::new().materialize_all(boundary.iter())?;
+            }
+            out
+        };
+        view.remove_accessed();
+        self.drained_layers.insert(physical);
+        observation.record_drain();
+        if flush_window {
+            mlx_rs::memory::clear_cache();
+        }
+        Ok(out)
     }
 }
 
@@ -470,6 +559,64 @@ impl SequentialStack {
 
     pub(crate) fn observation(&self) -> &Arc<StreamObservation> {
         &self.observation
+    }
+
+    /// Open a fresh [`PassView`] for `layers_executed` layers (capped at `max_layers`).
+    pub(crate) fn open_pass(&self, layers_executed: usize) -> Result<PassView<'_>> {
+        PassView::open(&self.source, layers_executed.min(self.max_layers))
+    }
+
+    /// Materialize layer `i` through `pass`, run it over `h`, drop the layer, and drain its tensors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_layer_in_pass(
+        &self,
+        pass: &mut PassView<'_>,
+        cfg: &ModelConfig,
+        i: usize,
+        h: &Array,
+        ropes: &RopeTables,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+        cache: Option<&mut dyn KvCache>,
+        shared: &mut SharedKv,
+        flush_window: bool,
+    ) -> Result<Array> {
+        pass.run_layer(
+            i,
+            &self.observation,
+            flush_window,
+            |view| self.plan.load(view, cfg, self.quant, i),
+            |layer| {
+                let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
+                let carry = vec![out.clone()];
+                Ok((out, carry))
+            },
+        )
+    }
+
+    /// Per-sequence batched counterpart to [`Self::run_layer_in_pass`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_layer_per_seq_in_pass(
+        &self,
+        pass: &mut PassView<'_>,
+        cfg: &ModelConfig,
+        i: usize,
+        h: &Array,
+        ropes: &RopeTables,
+        caches: &mut [&mut dyn KvCache],
+        flush_window: bool,
+    ) -> Result<Array> {
+        pass.run_layer(
+            i,
+            &self.observation,
+            flush_window,
+            |view| self.plan.load(view, cfg, self.quant, i),
+            |layer| {
+                let out = layer.forward_per_seq(h, ropes, caches, i)?;
+                let carry = vec![out.clone()];
+                Ok((out, carry))
+            },
+        )
     }
 
     /// Open a fresh lazy view of the source covering only layers `0..layers_executed` (capped at
@@ -544,6 +691,29 @@ mod tests {
         assert_eq!(
             layer_index_of("encoder.layers.5.mlp.dense_h_to_4h.weight"),
             Some(5)
+        );
+        assert_eq!(
+            layer_index_of("model.svg_transformer.transformer.model.layers.3.self_attn.q_proj.weight"),
+            Some(3)
+        );
+        assert_eq!(
+            layer_index_of("model.svg_transformer.transformer.h.7.ln_1.weight"),
+            Some(7)
+        );
+        assert_eq!(layer_index_of("mtp.layers.0.self_attn.q_proj.weight"), None);
+        assert_eq!(
+            layer_index_of("vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight"),
+            None
+        );
+        assert_eq!(
+            layer_index_of(
+                "model.image_encoder.visual_encoder.encoder.layers.0.self_attn.q_proj.weight"
+            ),
+            None
+        );
+        assert_eq!(
+            layer_index_of("model.visual.blocks.0.attn.qkv.weight"),
+            None
         );
         assert_eq!(layer_index_of("model.embed_tokens.weight"), None);
         assert_eq!(layer_index_of("model.norm.weight"), None);

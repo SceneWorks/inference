@@ -711,6 +711,30 @@ impl CausalLm {
         Self::build_lazy_with_dtypes(w, prefix, cfg, quant, weight_dtype, compute_dtype, options)
     }
 
+    /// Build a lazy sequentially streamed decoder from an already-opened non-layer [`Weights`]
+    /// view `w` (embeddings, norm, LM head) plus `source` for per-pass layer streaming (`SW-7428`).
+    pub fn build_sequential_lazy(
+        w: &Weights,
+        source: WeightsSource,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        window_size: usize,
+    ) -> Result<Self> {
+        let options = EncoderLoadOptions::full();
+        let (weight_dtype, compute_dtype) = resolve_mlx_dtypes(options.compute_precision);
+        Self::build_with_options(
+            w,
+            prefix,
+            cfg,
+            quant,
+            Some((source, window_size)),
+            weight_dtype,
+            compute_dtype,
+            &options,
+        )
+    }
+
     /// Evaluate every parameter group currently resident in this decoder.
     pub fn materialize_weights(&self) -> Result<()> {
         crate::primitives::weights::eval_groups(&self.param_groups())
@@ -1689,7 +1713,6 @@ impl CausalLm {
         let ropes = RopeTables::uniform(cos, sin);
         let h0 = embeds.as_dtype(self.compute_dtype)?;
         let s = h0.shape()[1];
-        let layers = self.resident_layers()?;
         if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_tokens() {
             if s > chunk {
                 use mlx_layers::exec_policy::MlxExecPolicy;
@@ -1718,23 +1741,12 @@ impl CausalLm {
                             .collect::<Result<Vec<_>>>()?
                     };
                     vis_offset += vis_count;
-                    let mut shared = SharedKv::default();
-                    let h = deepstack_fused_decoder_layers(
+                    let h = self.run_deepstack_decoder_stack(
                         &h_in,
+                        &piece_ropes,
+                        cache,
                         mask_piece,
                         &deepstack_piece,
-                        layers.len(),
-                        |i, h| {
-                            layers[i].forward(
-                                h,
-                                &piece_ropes,
-                                AttnMask::Causal,
-                                MaskNarrowing::Causal,
-                                Some(cache),
-                                i,
-                                &mut shared,
-                            )
-                        },
                     )?;
                     if piece.end < s {
                         MlxExecPolicy::new()
@@ -1753,27 +1765,72 @@ impl CausalLm {
                 return Ok(logits.reshape(&[logits.shape()[0], self.cfg.vocab_size])?);
             }
         }
-        let mut shared = SharedKv::default();
-        let h = deepstack_fused_decoder_layers(
-            &h0,
-            visual_pos_mask,
-            deepstack,
-            layers.len(),
-            |i, h| {
-                layers[i].forward(
-                    h,
-                    &ropes,
-                    AttnMask::Causal,
-                    MaskNarrowing::Causal,
-                    Some(cache),
-                    i,
-                    &mut shared,
-                )
-            },
-        )?;
+        let h =
+            self.run_deepstack_decoder_stack(&h0, &ropes, cache, visual_pos_mask, deepstack)?;
         let last_h = take_last(&h, s)?;
         let logits = self.project_logits(&last_h)?;
         Ok(logits.reshape(&[logits.shape()[0], self.cfg.vocab_size])?)
+    }
+
+    fn run_deepstack_decoder_stack(
+        &self,
+        h0: &Array,
+        ropes: &RopeTables,
+        cache: &mut dyn KvCache,
+        visual_pos_mask: &[bool],
+        deepstack: &[Array],
+    ) -> Result<Array> {
+        let mut shared = SharedKv::default();
+        match &self.stack {
+            Stack::Resident(layers) => deepstack_fused_decoder_layers(
+                h0,
+                visual_pos_mask,
+                deepstack,
+                layers.len(),
+                |i, h| {
+                    layers[i].forward(
+                        h,
+                        ropes,
+                        AttnMask::Causal,
+                        MaskNarrowing::Causal,
+                        Some(cache),
+                        i,
+                        &mut shared,
+                    )
+                },
+            ),
+            Stack::Sequential(stream) => {
+                let n_layers = stream.max_layers();
+                let window = stream.window_size();
+                let mut pass = stream.open_pass(n_layers)?;
+                let mut h = h0.clone();
+                for i in 0..n_layers {
+                    crate::layer_gate::before_layer(i)?;
+                    let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
+                    h = stream.run_layer_in_pass(
+                        &mut pass,
+                        &self.cfg,
+                        i,
+                        &h,
+                        ropes,
+                        AttnMask::Causal,
+                        MaskNarrowing::Causal,
+                        Some(cache),
+                        &mut shared,
+                        flush_window,
+                    )?;
+                    if let Some(feature) = deepstack.get(i) {
+                        h = add_visual_features(&h, visual_pos_mask, feature)?;
+                        if flush_window {
+                            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&h)?;
+                        }
+                    }
+                }
+                stream.observation().record_pass(n_layers);
+                Ok(h)
+            }
+        }
     }
 
     /// Run a forward step over token ids and return logits for **every** position,
@@ -1922,8 +1979,30 @@ impl CausalLm {
         }
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
-        for (i, layer) in self.resident_layers()?.iter().enumerate() {
-            h = layer.forward_per_seq(&h, &ropes, caches, i)?;
+        match &self.stack {
+            Stack::Resident(layers) => {
+                for (i, layer) in layers.iter().enumerate() {
+                    h = layer.forward_per_seq(&h, &ropes, caches, i)?;
+                }
+            }
+            Stack::Sequential(stream) => {
+                let n_layers = stream.max_layers();
+                let window = stream.window_size();
+                let mut pass = stream.open_pass(n_layers)?;
+                for i in 0..n_layers {
+                    let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
+                    h = stream.run_layer_per_seq_in_pass(
+                        &mut pass,
+                        &self.cfg,
+                        i,
+                        &h,
+                        &ropes,
+                        caches,
+                        flush_window,
+                    )?;
+                }
+                stream.observation().record_pass(n_layers);
+            }
         }
         let last_h = take_last(&h, s)?; // [b, 1, hidden]
         let logits = self.project_logits(&last_h)?; // [b, 1, vocab]
@@ -2496,17 +2575,17 @@ impl CausalLm {
                 }
             }
             Stack::Sequential(stream) => {
-                // One `Weights` view for the pass; each layer is built out of it, run, dropped,
-                // and drained from the view, flushing the carry + allocator cache every
-                // `window_size` layers. See `SequentialStack::run_layer_in_window`.
+                // One pass view for the stack; indexed sharded dirs open only the shard(s) for
+                // each layer, while single-file sources open one lazy view and drain per layer,
+                // flushing the carry + allocator cache every `window_size` layers.
                 let n_layers = stream.max_layers();
                 let window = stream.window_size();
-                let mut view = stream.open_for(n_layers)?;
+                let mut pass = stream.open_pass(n_layers)?;
                 for i in 0..n_layers {
                     crate::layer_gate::before_layer(i)?;
                     let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
-                    h = stream.run_layer_in_window(
-                        &mut view,
+                    h = stream.run_layer_in_pass(
+                        &mut pass,
                         &self.cfg,
                         i,
                         &h,
@@ -3150,7 +3229,7 @@ impl LlamaLayer {
         self.combine_ffn(x, &attn)
     }
 
-    fn forward_per_seq(
+    pub(crate) fn forward_per_seq(
         &self,
         x: &Array,
         ropes: &RopeTables,
@@ -3273,7 +3352,7 @@ impl Attention {
         }
     }
 
-    fn forward_per_seq(
+    pub(crate) fn forward_per_seq(
         &self,
         x: &Array,
         cos: &Array,
@@ -3600,7 +3679,7 @@ impl LlamaAttention {
         self.output(&out)
     }
 
-    fn forward_per_seq(
+    pub(crate) fn forward_per_seq(
         &self,
         x: &Array,
         cos: &Array,

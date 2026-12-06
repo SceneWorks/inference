@@ -294,6 +294,7 @@ impl LlavaModel {
             core_llm::OffloadPolicy::Resident,
             w,
             None,
+            None,
         )
     }
 
@@ -306,15 +307,53 @@ impl LlavaModel {
         requested: Option<QuantSpec>,
         offload_policy: core_llm::OffloadPolicy,
     ) -> Result<Self> {
-        if !offload_policy.is_sequential() {
+        Self::from_dir_with_residency(
+            dir,
+            device,
+            requested,
+            offload_policy,
+            core_llm::LayerResidency::Resident,
+        )
+    }
+
+    /// Like [`from_dir_with_policy`](Self::from_dir_with_policy), also honoring `layer_residency`
+    /// (`SW-7428` / `OPT-1`) independently of `offload_policy`.
+    pub fn from_dir_with_residency(
+        dir: impl AsRef<Path>,
+        device: &Device,
+        requested: Option<QuantSpec>,
+        offload_policy: core_llm::OffloadPolicy,
+        layer_residency: core_llm::LayerResidency,
+    ) -> Result<Self> {
+        let stage_vision = offload_policy.is_sequential();
+        let sequential_layers = layer_residency.is_sequential();
+        if !stage_vision && !sequential_layers {
             return Self::from_dir_with(dir, device, requested);
         }
         let dir = dir.as_ref();
         let cfg = Self::read_config(dir)?;
-        let staged =
-            StagedSiglipVision::on_demand(dir, device, "vision_tower.vision_model", cfg.vision)?;
-        let w = Weights::from_dir_without(dir, device, |name| name.starts_with("vision_tower."))?;
-        Self::from_dir_loaded(dir, device, requested, offload_policy, w, Some(staged))
+        let staged = stage_vision
+            .then(|| {
+                StagedSiglipVision::on_demand(dir, device, "vision_tower.vision_model", cfg.vision)
+            })
+            .transpose()?;
+        let source = crate::residency::StreamedWeightsSource::from_path(dir);
+        let w = if sequential_layers {
+            source.open_non_layer_excluding(device, |name| {
+                stage_vision && name.starts_with("vision_tower.")
+            })?
+        } else {
+            Weights::from_dir_without(dir, device, |name| name.starts_with("vision_tower."))?
+        };
+        Self::from_dir_loaded(
+            dir,
+            device,
+            requested,
+            offload_policy,
+            w,
+            staged,
+            sequential_layers.then_some(source),
+        )
     }
 
     fn read_config(dir: &Path) -> Result<LlavaConfig> {
@@ -337,10 +376,24 @@ impl LlavaModel {
         offload_policy: core_llm::OffloadPolicy,
         w: Weights,
         staged_vision: Option<StagedSiglipVision>,
+        sequential_source: Option<crate::residency::StreamedWeightsSource>,
     ) -> Result<Self> {
         let cfg = Self::read_config(dir)?;
         let quant = requested.or(cfg.text.quantization);
-        let language = CausalLm::from_weights_with(&w, "language_model", cfg.text.clone(), quant)?;
+        let language = match sequential_source {
+            Some(source) => {
+                let format = quant.map(crate::primitives::projection::ProjectionFormat::from);
+                CausalLm::from_source_sequential(
+                    &w,
+                    source,
+                    "language_model",
+                    cfg.text.clone(),
+                    format.as_ref(),
+                    1,
+                )?
+            }
+            None => CausalLm::from_weights_with(&w, "language_model", cfg.text.clone(), quant)?,
+        };
         let vision = match staged_vision {
             Some(staged) => staged,
             None => StagedSiglipVision::resident(SiglipVisionTower::from_weights(
@@ -370,6 +423,14 @@ impl LlavaModel {
     /// Whether the SigLIP vision tower is currently resident on the device.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.vision.is_loaded()
+    }
+
+    /// Decoder layer-streaming observation handle when loaded with
+    /// `LoadSpec::layer_residency == Sequential` (`SW-7428` / `OPT-1`).
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.language.stream_observation()
     }
 
     /// The LLaVA wiring (text + vision configs, splice parameters).
@@ -547,8 +608,14 @@ impl LlavaProvider {
         let requested = requested_quantization(spec)?;
         let dir = spec.source_path();
         let device = select_eager_device().map_err(to_core)?;
-        let model = LlavaModel::from_dir_with_policy(dir, &device, requested, spec.offload_policy)
-            .map_err(to_core)?;
+        let model = LlavaModel::from_dir_with_residency(
+            dir,
+            &device,
+            requested,
+            spec.offload_policy,
+            spec.layer_residency,
+        )
+        .map_err(to_core)?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
         // `eos_token_ids` always returns a non-empty model-specific set or the Llama-3 fallback.
         let stop_tokens = crate::provider::eos_token_ids(dir);
@@ -571,6 +638,14 @@ impl LlavaProvider {
     /// Whether the SigLIP vision tower is currently resident on the device.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.model.vision_encoder_loaded()
+    }
+
+    /// Decoder layer-streaming observation handle when loaded with
+    /// `LoadSpec::layer_residency == Sequential` (`SW-7428` / `OPT-1`).
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     /// Render the request into a chat prompt and the single image. Exactly one image is supported;

@@ -376,6 +376,40 @@ impl StarVectorAdapter {
     }
 }
 
+enum StarVectorStack {
+    Resident(Vec<BigCodeBlock>),
+    Sequential(Box<StarVectorSequentialStack>),
+}
+
+struct StarVectorSequentialStack {
+    source: crate::residency::StreamedWeightsSource,
+    prefix: String,
+    num_layers: usize,
+    device: Device,
+    window_size: std::sync::atomic::AtomicUsize,
+    observation: std::sync::Arc<crate::residency::StreamObservation>,
+}
+
+impl StarVectorStack {
+    fn len(&self) -> usize {
+        match self {
+            Self::Resident(layers) => layers.len(),
+            Self::Sequential(s) => s.num_layers,
+        }
+    }
+
+    fn is_sequential(&self) -> bool {
+        matches!(self, Self::Sequential(_))
+    }
+
+    fn observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        match self {
+            Self::Resident(_) => None,
+            Self::Sequential(s) => Some(&s.observation),
+        }
+    }
+}
+
 /// GPTBigCode decoder for the checkpoint's `inputs_embeds` StarVector prefill.
 ///
 /// Stateless: the per-layer multi-query K/V are the caller's [`KvCache`] — a [`StepKvCache`]
@@ -383,7 +417,7 @@ impl StarVectorAdapter {
 pub struct StarVectorDecoder {
     wte: Tensor,
     wpe: Tensor,
-    layers: Vec<BigCodeBlock>,
+    stack: StarVectorStack,
     lnw: Tensor,
     lnb: Tensor,
     head: crate::primitives::Projection,
@@ -584,20 +618,53 @@ impl StarVectorDecoder {
         Self::from_weights_with_geometry(w, StarVectorDecoderGeometry::STARVECTOR_1B)
     }
 
+    /// Build a sequentially streamed StarVector-1B GPTBigCode decoder (`SW-7428` / `OPT-1`).
+    pub fn from_source_sequential(
+        trunk: &Weights,
+        source: crate::residency::StreamedWeightsSource,
+        geometry: StarVectorDecoderGeometry,
+        window_size: usize,
+    ) -> Result<Self> {
+        Self::from_weights_inner(trunk, geometry, Some((source, window_size.max(1))))
+    }
+
     /// [`from_weights`](Self::from_weights) at an explicit geometry (the tiny-config parity
     /// fixtures; the provider always loads [`StarVectorDecoderGeometry::STARVECTOR_1B`]).
     pub fn from_weights_with_geometry(
         w: &Weights,
         geometry: StarVectorDecoderGeometry,
     ) -> Result<Self> {
+        Self::from_weights_inner(w, geometry, None)
+    }
+
+    fn from_weights_inner(
+        w: &Weights,
+        geometry: StarVectorDecoderGeometry,
+        stream: Option<(crate::residency::StreamedWeightsSource, usize)>,
+    ) -> Result<Self> {
         let p = "model.svg_transformer.transformer.transformer";
         let (wte, head) = tied_token_embedding(w, p)?;
+        let stack = match stream {
+            Some((source, window_size)) => {
+                StarVectorStack::Sequential(Box::new(StarVectorSequentialStack {
+                    source,
+                    prefix: p.to_string(),
+                    num_layers: geometry.layers,
+                    device: w.device().clone(),
+                    window_size: std::sync::atomic::AtomicUsize::new(window_size.max(1)),
+                    observation: std::sync::Arc::new(crate::residency::StreamObservation::default()),
+                }))
+            }
+            None => StarVectorStack::Resident(
+                (0..geometry.layers)
+                    .map(|i| BigCodeBlock::load(w, &format!("{p}.h.{i}")))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+        };
         Ok(Self {
             wte,
             wpe: tensor(w, p, "wpe.weight")?,
-            layers: (0..geometry.layers)
-                .map(|i| BigCodeBlock::load(w, &format!("{p}.h.{i}")))
-                .collect::<Result<Vec<_>>>()?,
+            stack,
             lnw: tensor(w, p, "ln_f.weight")?,
             lnb: tensor(w, p, "ln_f.bias")?,
             head,
@@ -605,6 +672,12 @@ impl StarVectorDecoder {
             step_kv_cache: KvCacheKind::Static,
         })
     }
+
+    /// Observation handle when loaded in sequential layer-streaming mode (`SW-7428` / `OPT-1`).
+    pub fn stream_observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.stack.observation()
+    }
+
     pub fn embeddings(&self, ids: &Tensor) -> Result<Tensor> {
         __model_proof_output!(crate::primitives::nn::embed(&self.wte, ids))
     }
@@ -651,8 +724,35 @@ impl StarVectorDecoder {
             .reshape((1, s, h))?
             .broadcast_as((b, s, h))?;
         let mut out = input.broadcast_add(&pos)?;
-        for (index, layer) in self.layers.iter().enumerate() {
-            out = layer.forward(&out, past, geometry, cache, index)?;
+        match &self.stack {
+            StarVectorStack::Resident(layers) => {
+                for (index, layer) in layers.iter().enumerate() {
+                    out = layer.forward(&out, past, geometry, cache, index)?;
+                }
+            }
+            StarVectorStack::Sequential(stream) => {
+                let window = stream.window_size.load(std::sync::atomic::Ordering::Relaxed);
+                let sync = crate::residency::PassSyncGuard::new(&stream.device);
+                for index in 0..stream.num_layers {
+                    let flush_window = (index + 1) % window == 0 || index + 1 == stream.num_layers;
+                    let layer_prefix = format!("{}.h.{index}", stream.prefix);
+                    crate::residency::run_streamed_layer(
+                        &stream.source,
+                        &stream.device,
+                        index,
+                        &stream.observation,
+                        &sync,
+                        flush_window,
+                        |view| BigCodeBlock::load(view, &layer_prefix),
+                        |layer| {
+                            out = layer.forward(&out, past, geometry, cache, index)?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                stream.observation.record_pass(stream.num_layers);
+                sync.finish()?;
+            }
         }
         layer_norm(&out, &self.lnw, &self.lnb, 1e-5)
     }
@@ -665,7 +765,7 @@ impl StarVectorDecoder {
             device: self.device().clone(),
         };
         KvLayout {
-            layers: vec![Some(shape); self.layers.len()],
+            layers: vec![Some(shape); self.stack.len()],
             dtype: self.wte.dtype(),
         }
     }
@@ -715,6 +815,9 @@ impl StepModel for StarVectorDecoder {
     /// out of `wpe` at the cache's Rust-side length and the KV lands at that host offset, so a
     /// graph would replay at the captured position (`positions_host_scalar`).
     fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        if self.stack.is_sequential() {
+            return Err("sequential_layer_residency");
+        }
         Err("positions_host_scalar")
     }
 
@@ -784,17 +887,28 @@ impl StarVectorModel {
         })
     }
 
-    pub(crate) fn from_staged(vision: StagedStarVectorClip, weights: &Weights) -> Result<Self> {
+    pub(crate) fn from_staged_with_decoder(
+        vision: StagedStarVectorClip,
+        weights: &Weights,
+        decoder: StarVectorDecoder,
+        offload_policy: core_llm::OffloadPolicy,
+    ) -> Result<Self> {
         Ok(Self {
             vision,
             adapter: StarVectorAdapter::from_weights(weights)?,
-            decoder: StarVectorDecoder::from_weights(weights)?,
-            offload_policy: core_llm::OffloadPolicy::Sequential,
+            decoder,
+            offload_policy,
         })
     }
 
     pub fn vision_encoder_loaded(&self) -> bool {
         self.vision.is_loaded()
+    }
+
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.decoder.stream_observation()
     }
 
     pub fn image_embeddings(&self, pixels: &Tensor) -> Result<Tensor> {

@@ -72,14 +72,24 @@ pub struct StarVector1bModel {
 }
 
 impl StarVector1bModel {
-    fn from_dir_with_policy(dir: &Path, offload_policy: core_llm::OffloadPolicy) -> Result<Self> {
+    fn from_dir_with_residency(
+        dir: &Path,
+        offload_policy: core_llm::OffloadPolicy,
+        layer_residency: core_llm::LayerResidency,
+    ) -> Result<Self> {
         let stage_vision = offload_policy.is_sequential();
+        let stream_layers = layer_residency.is_sequential();
         let staged = if stage_vision {
             Some(StagedStarVectorClip::on_demand(dir, "model.image_encoder")?)
         } else {
             None
         };
-        let weights = if stage_vision {
+        let source = crate::residency::StreamedWeightsSource::Dir(dir.to_path_buf());
+        let weights = if stream_layers {
+            source.open_non_layer_excluding(|name| {
+                stage_vision && StarVectorClipVision::is_vision_tensor(name)
+            })?
+        } else if stage_vision {
             Weights::from_dir_without(dir, StarVectorClipVision::is_vision_tensor)?
         } else {
             Weights::from_dir(dir)?
@@ -91,14 +101,25 @@ impl StarVector1bModel {
                 "model.image_encoder",
             )?),
         };
-        Ok(Self {
-            vision,
-            adapter: StarVectorAdapter::from_weights(&weights, "model.image_projection")?,
-            decoder: GptBigCode::from_weights(
+        let decoder = if stream_layers {
+            GptBigCode::from_source_sequential(
+                &weights,
+                source,
+                "model.svg_transformer.transformer",
+                GptBigCodeConfig::STARVECTOR_1B,
+                1,
+            )?
+        } else {
+            GptBigCode::from_weights(
                 &weights,
                 "model.svg_transformer.transformer",
                 GptBigCodeConfig::STARVECTOR_1B,
-            )?,
+            )?
+        };
+        Ok(Self {
+            vision,
+            adapter: StarVectorAdapter::from_weights(&weights, "model.image_projection")?,
+            decoder,
             load_report: weights.native_load_report(),
             offload_policy,
         })
@@ -107,6 +128,13 @@ impl StarVector1bModel {
     /// Whether the CLIP vision tower weights are currently resident in memory.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.vision.is_loaded()
+    }
+
+    /// The decoder layer streaming observation record, or `None` when layers are resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.decoder.stream_observation()
     }
 
     fn prefill(
@@ -176,8 +204,12 @@ impl StarVector1bProvider {
             &starvector,
             tokenizer.encode(SVG_PROMPT, false)?.len(),
         )?;
-        let model =
-            StarVector1bModel::from_dir_with_policy(dir, spec.offload_policy).map_err(to_core)?;
+        let model = StarVector1bModel::from_dir_with_residency(
+            dir,
+            spec.offload_policy,
+            spec.layer_residency,
+        )
+        .map_err(to_core)?;
         spec.verify_source_pins()?;
         Ok(Self {
             speculative_default: core_llm::defaults::MLX.speculative,
@@ -191,6 +223,13 @@ impl StarVector1bProvider {
     /// Whether the CLIP vision tower weights are currently resident in memory.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.model.vision_encoder_loaded()
+    }
+
+    /// The decoder layer streaming observation record, or `None` when layers are resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     /// Observe MLX allocator state without mutating global allocator/cache policy.

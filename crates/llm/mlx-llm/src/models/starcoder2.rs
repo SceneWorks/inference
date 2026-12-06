@@ -52,10 +52,28 @@ impl StarCoder2Config {
     }
 }
 
+enum StarCoder2Stack {
+    Resident(Vec<StarCoder2Layer>),
+    Sequential(Box<StarCoder2SequentialStack>),
+}
+
+struct StarCoder2SequentialStack {
+    source: crate::residency::StreamedWeightsSource,
+    prefix: String,
+    window_size: std::sync::atomic::AtomicUsize,
+    observation: std::sync::Arc<crate::residency::StreamObservation>,
+}
+
+impl StarCoder2SequentialStack {
+    fn window_size(&self) -> usize {
+        self.window_size.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Native StarCoder2 decoder with tied input/output embeddings.
 pub struct StarCoder2 {
     embed_tokens: Projection,
-    layers: Vec<StarCoder2Layer>,
+    stack: StarCoder2Stack,
     final_norm_weight: Array,
     final_norm_bias: Array,
     /// Standard RoPE over the full head, built once at load (device-resident schedule).
@@ -70,6 +88,27 @@ impl StarCoder2 {
     /// to `model.embed_tokens.weight`, so this loader deliberately uses that same array rather than
     /// accepting an unrelated optional head.
     pub fn from_weights(w: &Weights, prefix: &str, cfg: StarCoder2Config) -> Result<Self> {
+        Self::build(w, prefix, cfg, None)
+    }
+
+    /// Build a StarCoder2 decoder whose trunk stays resident while its layers stream from `source`
+    /// in `window_size`-layer windows (`SW-7428` / `OPT-1`).
+    pub fn from_source_sequential(
+        w: &Weights,
+        source: crate::residency::StreamedWeightsSource,
+        prefix: &str,
+        cfg: StarCoder2Config,
+        window_size: usize,
+    ) -> Result<Self> {
+        Self::build(w, prefix, cfg, Some((source, window_size)))
+    }
+
+    fn build(
+        w: &Weights,
+        prefix: &str,
+        cfg: StarCoder2Config,
+        stream_source: Option<(crate::residency::StreamedWeightsSource, usize)>,
+    ) -> Result<Self> {
         let key = |suffix: &str| format!("{prefix}.{suffix}");
         let embed_tokens =
             Projection::from_named(w, &key("model.embed_tokens.weight"), None, None)?;
@@ -85,17 +124,30 @@ impl StarCoder2 {
                 actual
             )));
         }
-        let mut layers = Vec::with_capacity(cfg.layers);
-        for index in 0..cfg.layers {
-            layers.push(StarCoder2Layer::from_weights(
-                w,
-                &key(&format!("model.layers.{index}")),
-                cfg,
-            )?);
-        }
+        let stack = match stream_source {
+            None => {
+                let mut layers = Vec::with_capacity(cfg.layers);
+                for index in 0..cfg.layers {
+                    layers.push(StarCoder2Layer::from_weights(
+                        w,
+                        &key(&format!("model.layers.{index}")),
+                        cfg,
+                    )?);
+                }
+                StarCoder2Stack::Resident(layers)
+            }
+            Some((source, window_size)) => {
+                StarCoder2Stack::Sequential(Box::new(StarCoder2SequentialStack {
+                    source,
+                    prefix: prefix.to_owned(),
+                    window_size: std::sync::atomic::AtomicUsize::new(window_size.max(1)),
+                    observation: std::sync::Arc::new(crate::residency::StreamObservation::default()),
+                }))
+            }
+        };
         let model = Self {
             embed_tokens,
-            layers,
+            stack,
             final_norm_weight: w.require(&key("model.norm.weight"))?.clone(),
             final_norm_bias: w.require(&key("model.norm.bias"))?.clone(),
             rope: Rope::standard(cfg.head_dim(), cfg.rope_theta),
@@ -103,6 +155,52 @@ impl StarCoder2 {
         };
         w.verify_accessed_gpu_view()?;
         Ok(model)
+    }
+
+    /// The streaming loader's observation record, or `None` when layers are held resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        match &self.stack {
+            StarCoder2Stack::Resident(_) => None,
+            StarCoder2Stack::Sequential(s) => Some(&s.observation),
+        }
+    }
+
+    fn run_layers(
+        &self,
+        mut hidden: Array,
+        cos: &Array,
+        sin: &Array,
+        cache: &mut dyn KvCache,
+    ) -> Result<Array> {
+        match &self.stack {
+            StarCoder2Stack::Resident(layers) => {
+                for (index, layer) in layers.iter().enumerate() {
+                    hidden = layer.forward(&hidden, cos, sin, cache, index)?;
+                }
+            }
+            StarCoder2Stack::Sequential(stream) => {
+                let window = stream.window_size();
+                let mut pass = crate::residency::PassView::open(&stream.source, self.cfg.layers)?;
+                for index in 0..self.cfg.layers {
+                    let flush_window = (index + 1) % window == 0 || index + 1 == self.cfg.layers;
+                    let layer_prefix = format!("{}.model.layers.{index}", stream.prefix);
+                    hidden = pass.run_layer(
+                        index,
+                        &stream.observation,
+                        flush_window,
+                        |view| StarCoder2Layer::from_weights(view, &layer_prefix, self.cfg),
+                        |layer| {
+                            let out = layer.forward(&hidden, cos, sin, cache, index)?;
+                            Ok((out.clone(), vec![out]))
+                        },
+                    )?;
+                }
+                stream.observation.record_pass(self.cfg.layers);
+            }
+        }
+        Ok(hidden)
     }
 
     /// Embed token ids without any positional addition; StarCoder2 positions are RoPE-only.
@@ -125,15 +223,13 @@ impl StarCoder2 {
                 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
                 let mut last_hidden = None;
                 for piece in crate::models::qwen35::qwen4::prefill_pieces(sequence) {
-                    let mut hidden = crate::models::qwen35::qwen4::prefill_piece(embeds, &piece)?;
+                    let hidden = crate::models::qwen35::qwen4::prefill_piece(embeds, &piece)?;
                     let (cos, sin) = self.rope.cos_sin(
                         piece.end - piece.start,
                         offset + piece.start,
                         embeds.dtype(),
                     )?;
-                    for (index, layer) in self.layers.iter().enumerate() {
-                        hidden = layer.forward(&hidden, &cos, &sin, cache, index)?;
-                    }
+                    let hidden = self.run_layers(hidden, &cos, &sin, cache)?;
                     if piece.end < sequence {
                         MlxExecPolicy::new()
                             .materialize(&hidden)
@@ -159,10 +255,7 @@ impl StarCoder2 {
             }
         }
         let (cos, sin) = self.rope.cos_sin(sequence, offset, embeds.dtype())?;
-        let mut hidden = embeds.clone();
-        for (index, layer) in self.layers.iter().enumerate() {
-            hidden = layer.forward(&hidden, &cos, &sin, cache, index)?;
-        }
+        let hidden = self.run_layers(embeds.clone(), &cos, &sin, cache)?;
         let hidden = layer_norm(
             &hidden,
             Some(&self.final_norm_weight),
@@ -176,7 +269,7 @@ impl StarCoder2 {
 
     /// A fresh GQA cache for this decoder.
     pub fn cache(&self) -> ContiguousKvCache {
-        ContiguousKvCache::new(self.layers.len())
+        ContiguousKvCache::new(self.cfg.layers)
     }
 }
 

@@ -53,8 +53,13 @@ pub struct StarVector8bModel {
 }
 
 impl StarVector8bModel {
-    fn from_dir_with_policy(dir: &Path, offload_policy: core_llm::OffloadPolicy) -> Result<Self> {
+    fn from_dir_with_residency(
+        dir: &Path,
+        offload_policy: core_llm::OffloadPolicy,
+        layer_residency: core_llm::LayerResidency,
+    ) -> Result<Self> {
         let stage_vision = offload_policy.is_sequential();
+        let stream_layers = layer_residency.is_sequential();
         let staged = if stage_vision {
             Some(StagedSiglipVision::on_demand(
                 dir,
@@ -64,7 +69,12 @@ impl StarVector8bModel {
         } else {
             None
         };
-        let weights = if stage_vision {
+        let source = crate::residency::StreamedWeightsSource::Dir(dir.to_path_buf());
+        let weights = if stream_layers {
+            source.open_non_layer_excluding(|name| {
+                stage_vision && name.starts_with("model.image_encoder.")
+            })?
+        } else if stage_vision {
             Weights::from_dir_without(dir, |name| name.starts_with("model.image_encoder."))?
         } else {
             Weights::from_dir(dir)?
@@ -77,14 +87,25 @@ impl StarVector8bModel {
                 siglip_config(),
             )?),
         };
-        Ok(Self {
-            vision,
-            adapter: StarVector8bAdapter::from_weights(&weights, "model.image_projection")?,
-            decoder: StarCoder2::from_weights(
+        let decoder = if stream_layers {
+            StarCoder2::from_source_sequential(
+                &weights,
+                source,
+                "model.svg_transformer.transformer",
+                StarCoder2Config::STARVECTOR_8B,
+                1,
+            )?
+        } else {
+            StarCoder2::from_weights(
                 &weights,
                 "model.svg_transformer.transformer",
                 StarCoder2Config::STARVECTOR_8B,
-            )?,
+            )?
+        };
+        Ok(Self {
+            vision,
+            adapter: StarVector8bAdapter::from_weights(&weights, "model.image_projection")?,
+            decoder,
             load_report: weights.native_load_report(),
             offload_policy,
         })
@@ -93,6 +114,13 @@ impl StarVector8bModel {
     /// Whether the SigLIP vision tower weights are currently resident in memory.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.vision.is_loaded()
+    }
+
+    /// The decoder layer streaming observation record, or `None` when layers are resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.decoder.stream_observation()
     }
 
     fn prefill(
@@ -227,8 +255,12 @@ impl StarVector8bProvider {
             &starvector,
             tokenizer.encode(SVG_PROMPT, false)?.len(),
         )?;
-        let model =
-            StarVector8bModel::from_dir_with_policy(dir, spec.offload_policy).map_err(to_core)?;
+        let model = StarVector8bModel::from_dir_with_residency(
+            dir,
+            spec.offload_policy,
+            spec.layer_residency,
+        )
+        .map_err(to_core)?;
         spec.verify_source_pins()?;
         Ok(Self {
             speculative_default: core_llm::defaults::MLX.speculative,
@@ -242,6 +274,13 @@ impl StarVector8bProvider {
     /// Whether the SigLIP vision tower weights are currently resident in memory.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.model.vision_encoder_loaded()
+    }
+
+    /// The decoder layer streaming observation record, or `None` when layers are resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     /// Observe MLX allocator state without changing process-global cache policy.

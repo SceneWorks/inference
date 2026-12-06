@@ -275,7 +275,7 @@ fn moss_delta_output_norm_matches_frozen_hf_cpu_and_preserves_native() {
         )
         .unwrap();
         let delta = model
-            .layers
+            .resident_layers_mut()
             .iter_mut()
             .find_map(|layer| {
                 if let Mixer::Delta(delta) = &mut layer.mixer {
@@ -458,7 +458,7 @@ fn moss_frozen_hf_headless_profile_is_scoped_and_accounts_all_norm_arrays() {
         };
         assert_eq!(norm.dtype(), Dtype::Float32);
         let mut norm_elements = cfg.hidden_size as usize;
-        for layer in &hf.layers {
+        for layer in hf.resident_layers() {
             assert_eq!(layer.precision, PrecisionProfile::MossFrozenHf);
             let Residual::Normed {
                 input_ln, post_ln, ..
