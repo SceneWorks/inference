@@ -264,6 +264,13 @@ test('dev-host setup binds a fresh invocation, preserves Cargo consumers and kee
   await assert.rejects(prepareDevHost(env, { run, nonce: 'other-invocation' }), /already contains work/);
   // dev-host 0.2.0 and later keep job folders in hosts/<host>/t.
   const hostedWork = join(root, 'hosts/HOST/t/3456abcd'), strayWork = join(root, 'other/HOST/t/4567abcd');
+  const managedWork = join(root, 'hosts/HOST/t/8765abcd'), slot = join(root, 'hosts/HOST/build/test/key/slot-0');
+  await mkdir(managedWork, { recursive: true }); await mkdir(slot, { recursive: true });
+  const withSlot = { ...env, 'INPUT_BUILD-SLOT': 'true' };
+  const givingSlot = directory => async (_binary, args) => ({ stdout: args[0] === '--version' ? 'dev-host 0.3.1' : args[0] === 'check' ? 'ok' : `TMPDIR=${managedWork}\nCARGO_TARGET_DIR=${directory}\n` });
+  const managedExports = await prepareDevHost(withSlot, { run: givingSlot(slot) });
+  assert.equal(managedExports.DEV_HOST_BUILD_SLOT, slot);
+  assert.doesNotMatch(await readFile(env.GITHUB_ENV, 'utf8'), /^CARGO_TARGET_DIR=/m);
   await mkdir(hostedWork, { recursive: true }); await mkdir(strayWork, { recursive: true });
   const giving = tmp => async (_binary, args) => ({ stdout: args[0] === '--version' ? 'dev-host 0.3.1' : args[0] === 'check' ? 'ok' : `TMPDIR=${tmp}\n` });
   assert.equal((await prepareDevHost(env, { run: giving(hostedWork), nonce: 'hosted' })).DEV_HOST_JOB_ROOT, hostedWork);

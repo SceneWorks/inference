@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = "qwen4-official-manifest.json"
@@ -20,7 +21,8 @@ ORIGIN = "https://github.com/SceneWorks/inference"
 OFFICIAL = {"repository": "Qwen/Qwen4-35B-A3B", "revision": "849378c8db0d4537b7c6731738147378729d8920"}
 TARGETS = {"mlx": ("runtime-macos", "aarch64-apple-darwin"),
            "candle": ("runtime-cuda", "x86_64-pc-windows-msvc")}
-SLOT = "QWEN4_AT1_SNAPSHOT"
+TIERS = ("q4", "q8", "bf16")
+SLOT = "QWEN4_RELEASE_SNAPSHOT"
 sys.path.insert(0, str(ROOT))
 
 
@@ -36,54 +38,92 @@ def sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def select_build(manifest: dict, backend: str) -> dict:
+def select_build(manifest: dict, backend: str, tier: str) -> dict:
     if manifest["kind"] != "qwen4-official-builds" or manifest["schema_version"] != 1:
         raise ValueError("expected the official Qwen 4 manifest schema")
-    [build] = [row for row in manifest["builds"] if row["backend"] == backend and row["build"] == "q4"]
-    if (build["source"] != OFFICIAL or build["subfolder"] != "q4" or build["license"] != "Apache-2.0"
-            or build["repository"] != f"SceneWorks/qwen4-35b-a3b-{backend}"
-            or not re.fullmatch("[a-f0-9]{40}", build["revision"]) or not build["capabilities"]["supports_tools"]):
-        raise ValueError("expected the official, tool-capable prepared q4 snapshot")
+    [build] = [row for row in manifest["builds"] if row["backend"] == backend and row["build"] == tier]
+    repository = OFFICIAL["repository"] if tier == "bf16" else f"SceneWorks/qwen4-35b-a3b-{backend}"
+    subfolder = "" if tier == "bf16" else tier
+    if (build["source"] != OFFICIAL or build["subfolder"] != subfolder or build["license"] != "Apache-2.0"
+            or build["repository"] != repository or not re.fullmatch("[a-f0-9]{40}", build["revision"])
+            or (tier == "bf16" and build["revision"] != OFFICIAL["revision"])
+            or (tier == "q4" and not build["capabilities"]["supports_tools"])):
+        raise ValueError(f"expected the official Qwen 4 {tier} build")
     paths = {row["path"] for row in build["files"]}
-    if len(paths) != len(build["files"]) or "q4/SOURCE_REVISION.json" not in paths:
-        raise ValueError("invalid q4 file inventory")
+    if len(paths) != len(build["files"]) or (subfolder and f"{subfolder}/SOURCE_REVISION.json" not in paths):
+        raise ValueError(f"invalid {tier} file inventory")
     return build
 
 
-def verify_bundle(output: Path, tag: str, commit: str, repo_manifest: bytes) -> dict:
+def unpack_ci_bundle(output: Path, tag: str, commit: str) -> dict:
+    provenance = json.loads((output / "bundle-provenance.json").read_bytes())
+    run, artifact = provenance["run"], provenance["artifact"]
+    if (run["head_sha"], run["head_branch"], run["path"], run["event"], run["conclusion"]) != (
+            commit, tag, ".github/workflows/ci.yml", "push", "success"):
+        raise ValueError("source bundle must come from the passing tag CI run")
+    if (artifact["name"] != f"{tag}-source" or type(artifact["id"]) is not int or artifact["id"] <= 0
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", artifact["digest"])):
+        raise ValueError("source bundle is missing its immutable artifact identity")
+    downloaded = output / "bundle.zip"
+    with downloaded.open("rb") as handle:
+        actual = hashlib.file_digest(handle, "sha256").hexdigest()
+    if downloaded.stat().st_size != artifact["size_in_bytes"] or f"sha256:{actual}" != artifact["digest"]:
+        raise ValueError("downloaded artifact ZIP does not match the GitHub API digest and size")
+
+    names = {"runtime-manifest.json", "SHA256SUMS", f"{tag}.tar.gz", f"{tag}.spdx.json",
+             f"{tag}.model-licenses.json"}
+    bundle = output / "bundle"
+    bundle.mkdir()
+    with zipfile.ZipFile(downloaded) as zipped:
+        members = zipped.namelist()
+        if len(members) != len(names) or set(members) != names:
+            raise ValueError("tag CI ZIP must contain exactly the canonical release bundle files")
+        for name in sorted(names):
+            with zipped.open(name) as source, (bundle / name).open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+    # Check the exact checksum target set before handing the files to the standard verifier.
+    lines = (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    entries = [re.fullmatch(r"([a-f0-9]{64})  ([^/\\]+)", line) for line in lines]
+    if (not all(entries) or len(entries) != len(names) - 1
+            or {entry[2] for entry in entries} != names - {"SHA256SUMS"}):
+        raise ValueError("release SHA256SUMS must cover all four canonical inputs exactly once")
     from scripts.release.verify_release import verify_checksums
 
-    remote = command("git", "ls-remote", ORIGIN, f"refs/tags/{tag}^{{}}").decode().split()
-    if (remote != [commit, f"refs/tags/{tag}^{{}}"] or os.environ["GITHUB_SHA"] != commit
-            or os.environ["GITHUB_REF"] != f"refs/tags/{tag}"):
-        raise ValueError("dispatch on the same remote annotated runtime tag as the checked-out source")
-    run = json.loads((output / "bundle-run.json").read_bytes())
-    if (run["headSha"], run["headBranch"], run["conclusion"], run["event"], run["workflowName"]) != (
-            commit, tag, "success", "push", "CI"):
-        raise ValueError("source bundle must come from the passing tag CI run")
-    bundle = output / "bundle"
     verify_checksums(bundle)
+    downloaded.unlink()
+    return provenance
+
+
+def verify_bundle(output: Path, tag: str, commit: str, repo_manifest: bytes) -> dict:
+    if os.environ["GITHUB_SHA"] != commit or os.environ["GITHUB_REF"] != f"refs/tags/{tag}":
+        raise ValueError("dispatch on the same final runtime tag as the pinned checkout")
+    provenance = unpack_ci_bundle(output, tag, commit)
+    if provenance["candidate_tag"] != (ROOT / "release/VERSION").read_text(encoding="utf-8").strip():
+        raise ValueError("hosted precheck did not bind the candidate prepared by this release source")
+    bundle = output / "bundle"
     manifest_bytes = (bundle / "runtime-manifest.json").read_bytes()
     checksums = (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-    if f"{sha256(manifest_bytes)}  runtime-manifest.json" not in checksums:
-        raise ValueError("the release manifest is missing from the verified checksums")
     release = json.loads(manifest_bytes)
     if (release["release"]["tag"], release["release"]["revision"], release["release"]["dirty"]) != (tag, commit, False):
         raise ValueError("release bundle does not describe the clean checked-out runtime tag")
-    [archive] = [row for row in release["artifacts"] if row["kind"] == "source-tar-gzip"]
-    archive_path = bundle / f"{tag}.tar.gz"
-    if (archive["name"] != archive_path.name or archive["bytes"] != archive_path.stat().st_size
-            or f"{archive['sha256']}  {archive_path.name}" not in checksums):
-        raise ValueError("the verified archive does not match the runtime manifest")
-    with tarfile.open(archive_path, "r|gz") as tar:
+    assets = {row["name"]: row for row in release["artifacts"]}
+    if len(release["artifacts"]) != 3 or set(assets) != {f"{tag}.tar.gz", f"{tag}.spdx.json", f"{tag}.model-licenses.json"}:
+        raise ValueError("runtime manifest must list exactly the source archive, SBOM and model licenses")
+    for name, asset in assets.items():
+        if asset["bytes"] != (bundle / name).stat().st_size or f"{asset['sha256']}  {name}" not in checksums:
+            raise ValueError(f"verified asset does not match the runtime manifest: {name}")
+    archive = assets[f"{tag}.tar.gz"]
+    if archive["kind"] != "source-tar-gzip":
+        raise ValueError("runtime manifest did not identify a source archive")
+    with tarfile.open(bundle / archive["name"], "r|gz") as tar:
         member = next((item for item in tar if item.name == f"inference-{tag}/release/{MANIFEST}"), None)
         archive_manifest = tar.extractfile(member) if member and member.isfile() else None
         if archive_manifest is None or archive_manifest.read() != repo_manifest:
             raise ValueError("official model manifest does not match the tagged release archive")
     shutil.copyfile(bundle / "runtime-manifest.json", output / "runtime-manifest.json")
+    shutil.copyfile(bundle / "SHA256SUMS", output / "SHA256SUMS")
     (output / MANIFEST).write_bytes(repo_manifest)
-    return {"tag_ci_run_id": run["databaseId"], "archive": archive,
-            "runtime_manifest_sha256": sha256(manifest_bytes)}
+    return {**provenance, "archive": archive, "runtime_manifest_sha256": sha256(manifest_bytes)}
 
 
 def verify_resolution(metadata: dict, bundle: str, backend: str, source: str) -> None:
@@ -101,13 +141,17 @@ def verify_resolution(metadata: dict, bundle: str, backend: str, source: str) ->
 
 
 def prepare(args: argparse.Namespace) -> None:
-    if not re.fullmatch(r"runtime-\d{4}\.\d{2}\.\d+", args.tag):
-        raise ValueError("expected a final runtime tag (runtime-YYYY.MM.patch)")
+    from scripts.release.cut_release import promote_target
+
+    candidate = (ROOT / "release/VERSION").read_text(encoding="utf-8").strip()
+    if args.tag != promote_target(candidate) or not re.fullmatch(r"runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)", args.tag):
+        raise ValueError("expected the final tag promoted from the candidate declared in release/VERSION")
     bundle, target = TARGETS[args.backend]
     repo_manifest = (ROOT / "release" / MANIFEST).read_bytes()
     commit = command("git", "rev-parse", "HEAD").decode().strip()
     release = None if args.preflight else verify_bundle(args.output, args.tag, commit, repo_manifest)
-    build = select_build(json.loads(repo_manifest), args.backend)
+    models = json.loads(repo_manifest)
+    builds = {tier: select_build(models, args.backend, tier) for tier in TIERS}
     project = args.output / "consumer"
     (project / "src").mkdir(parents=True)
     shutil.copyfile(Path(__file__).with_suffix("") / "main.rs", project / "src/main.rs")
@@ -120,6 +164,11 @@ def prepare(args: argparse.Namespace) -> None:
                 'edition = "2021"', "", "[dependencies]",
                 f'runtime = {{ package = "{bundle}", {git_pin}, default-features = false }}',
                 'serde_json = "1"']
+    if args.backend == "mlx":
+        mlx_probe = workspace["workspace"]["dependencies"]["mlx-rs"]
+        # Reuse the linked MLX dependency solely to observe the live stream in the consumer.
+        fields = ", ".join(f"{key} = {json.dumps(mlx_probe[key])}" for key in ("package", "git", "rev"))
+        manifest.append(f"mlx_probe = {{ {fields} }}")
     for source, packages in workspace["patch"].items():
         manifest += ["", f"[patch.{json.dumps(source)}]"]
         for name, patch in packages.items():
@@ -137,45 +186,101 @@ def prepare(args: argparse.Namespace) -> None:
         verify_resolution(metadata, bundle, args.backend, f"git+{ORIGIN}?tag={args.tag}#{commit}")
         write_json(args.output / "cargo-metadata.json", metadata)
     write_json(args.output / "plan.json", {
-        "asset_setup": "hub-snapshots",
-        "hub_snapshots": {SLOT: {key: build[key] for key in ("repository", "revision", "subfolder")}},
         "runtime": {"commit": commit, "tag": args.tag, "bundle": bundle, "target": target,
                     "default_features": False, "source_bundle": release},
-        "snapshot": {"provider": build["evidence"]["provider"], "manifest_sha256": sha256(repo_manifest),
-                     "files": build["files"], "total_bytes": build["total_bytes"], "source": OFFICIAL},
+        "official_manifest_sha256": sha256(repo_manifest),
+        "snapshots": {tier: {"provider": build["evidence"]["provider"],
+                             **{key: build[key] for key in ("repository", "revision", "subfolder", "files", "total_bytes", "source")}}
+                      for tier, build in builds.items()},
         "metadata_only": args.preflight,
     })
     print(f"Generated {project / 'Cargo.toml'} ({'metadata-only' if args.preflight else commit})")
 
 
-def verified_snapshot(plan: dict, output: Path) -> Path:
-    receipt_path = Path(os.environ["MODEL_PROOF_HUB_SNAPSHOT_RECEIPT"])
-    receipt = json.loads(receipt_path.read_bytes())["snapshots"][SLOT]
-    pin = plan["hub_snapshots"][SLOT]
+def verified_snapshot(build: dict, receipt: dict, tier: str) -> Path:
+    pin = {key: build[key] for key in ("repository", "revision", "subfolder")}
     if receipt["status"] != "hub_content_verified" or any(receipt[key] != value for key, value in pin.items()):
         raise ValueError("staged model verification is bound to a different Hub revision")
-    snapshot = Path(os.environ[SLOT])
-    if snapshot != Path(receipt["path"]):
-        raise ValueError("staged model path differs from the verified snapshot")
+    snapshot = Path(receipt["path"])
     rows = {row["path"]: row for row in receipt["files"]}
-    expected = {row["path"]: row for row in plan["snapshot"]["files"]}
+    expected = {row["path"]: row for row in build["files"]}
     if rows.keys() != expected.keys():
         raise ValueError("the verified snapshot does not contain the exact release manifest file set")
+    base = snapshot.parent if build["subfolder"] else snapshot
     for path, row in expected.items():
         actual = rows[path]
         if row["size"] != actual["bytes"]:
             raise ValueError(f"manifest size mismatch: {path}")
-        # The stager already verified LFS SHA-256. Small Git files are listed by SHA-256
-        # in the release manifest rather than by the Git blob hash used by the stager.
-        digest = (actual["digest"] if actual["kind"] == "lfs_sha256" else
-                  sha256((snapshot.parent / path).read_bytes()))
+        # LFS digests were verified by the stager. Its small Git files were checked by
+        # Git blob SHA-1, so verify the release manifest's SHA-256 for those here.
+        digest = actual["digest"] if actual["kind"] == "lfs_sha256" else sha256((base / path).read_bytes())
         if digest != row["sha256"]:
             raise ValueError(f"manifest digest mismatch: {path}")
-    source = json.loads((snapshot / "SOURCE_REVISION.json").read_bytes())
-    if (source["source_repo"], source["source_revision"], source["tier"]) != (OFFICIAL["repository"], OFFICIAL["revision"], "q4"):
-        raise ValueError("snapshot provenance does not identify the official q4 source")
-    shutil.copyfile(receipt_path, output / "hub-snapshots-receipt.json")
+    if build["subfolder"]:
+        source = json.loads((snapshot / "SOURCE_REVISION.json").read_bytes())
+        if (source["source_repo"], source["source_revision"], source["tier"]) != (OFFICIAL["repository"], OFFICIAL["revision"], tier):
+            raise ValueError(f"snapshot provenance does not identify the official {tier} source")
     return snapshot
+
+
+def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path) -> dict:
+    from scripts.ci import stage_pinned_hub_snapshots as staging
+    from scripts.release import qwen4_acceptance as acceptance
+
+    output.mkdir()
+    hub = staging.hub_root(dict(os.environ))
+    pin = {key: build[key] for key in ("repository", "revision", "subfolder")}
+    base = staging.snapshot_dir(hub, pin["repository"], pin["revision"])
+    names = sorted(row["path"] for row in build["files"])
+    # Authenticate after Cargo has built. Capture the identity inside the stager's
+    # own before/after check so it cannot drift between staging and the model run.
+    authenticated = None
+
+    def verify(repository, revision, snapshot, files):
+        nonlocal authenticated
+        result = staging.verify_pinned_hub_files(repository, revision, snapshot, files)
+        authenticated = staging.snapshot_versions(snapshot, files)
+        return result
+
+    receipt = staging.stage({SLOT: pin}, hub, verify=verify)[SLOT]
+    if authenticated is None or staging.snapshot_versions(base, names) != authenticated:
+        raise ValueError(f"the {tier} shared-cache file identity changed after authentication")
+    snapshot = verified_snapshot(build, receipt, tier)
+    write_json(output / "hub-snapshot-receipt.json", receipt)
+    model_path = output / "model.json"
+    invocation = [str(binary), str(snapshot), build["provider"], tier, str(model_path)]
+    try:
+        weight_bytes = acceptance.weight_bytes(snapshot)
+        if backend == "candle":
+            os.environ["CANDLE_LLM_DEVICE"] = "auto"
+            result = acceptance.run_on_card("consumer-run", invocation, output, weight_bytes + 8 * acceptance.GIB, 60, 30)
+            if result["returncode"]:
+                raise ValueError(f"CUDA release consumer failed for {tier}")
+            hardware = {"device": result["device"], "windows_process_memory": result["windows_memory"]}
+            if not (result["windows_memory"].get("samples", 0) > 0
+                    and result["windows_memory"].get("dedicated_peak_bytes", 0) > 0):
+                raise ValueError(f"CUDA released runtime lacked a dedicated GPU memory observation for {tier}")
+        else:
+            hw = json.loads(command("system_profiler", "SPHardwareDataType", "-json"))["SPHardwareDataType"][0]
+            hardware = {key: hw[key] for key in ("chip_type", "machine_model", "physical_memory")}
+            cap = -(-weight_bytes // acceptance.GIB) + acceptance.MLX_MARGIN_GIB
+            launcher = [sys.executable, "-I", str(ROOT / "scripts/ci/inference_metal_launcher.py"), "--wait-seconds", "900", "--"]
+            guard = [sys.executable, "-I", str(ROOT / "scripts/ci/mlx_tree_guard.py"), str(cap), "1800", "--"]
+            log_path = output / "consumer-run.log"
+            with log_path.open("wb") as log:
+                result = subprocess.run([*launcher, *guard, *invocation], stdout=log, stderr=subprocess.STDOUT)
+            print(log_path.read_text(encoding="utf-8", errors="replace"), flush=True)
+            result.check_returncode()
+            hardware["guard"] = acceptance.speculative_bench_campaign.guard_summary(log_path)
+            if not hardware["guard"]:
+                raise ValueError(f"MLX released runtime lacked the expected process guard record for {tier}")
+        model = json.loads(model_path.read_bytes())
+        if not model["passed"] or model["tier"] != tier:
+            raise ValueError(f"the {tier} release consumer did not pass")
+    finally:
+        if staging.snapshot_versions(base, names) != authenticated:
+            raise ValueError(f"the {tier} shared-cache file identity changed during the release proof")
+    return {"snapshot": build, "hardware": hardware, "model": model, "cache_identity_stable": True}
 
 
 def run(args: argparse.Namespace) -> None:
@@ -183,47 +288,23 @@ def run(args: argparse.Namespace) -> None:
     plan = json.loads((output / "plan.json").read_bytes())
     if plan["metadata_only"]:
         raise ValueError("a metadata-only preflight cannot run acceptance")
-    snapshot = verified_snapshot(plan, output)
     project = output / "consumer"
-    target = output / "target"
+    target = Path(os.environ["DEV_HOST_BUILD_SLOT"]) if args.backend == "candle" else output / "build"
     triple = TARGETS[args.backend][1]
     if plan["runtime"]["target"] != triple:
         raise ValueError("prepared runtime platform does not match this proof")
+    # dev-host: allow-path the Windows target is the existing managed slot for this runner checkout; MLX owns its proof directory.
     subprocess.run(["cargo", "build", "--locked", "--release", "--target", triple, "--target-dir", str(target)],
                    cwd=project, check=True)
-    chat_path = output / "chat.json"
     binary = target / triple / "release" / ("qwen4-release-consumer.exe" if os.name == "nt" else "qwen4-release-consumer")
-    invocation = [str(binary), str(snapshot), plan["snapshot"]["provider"], str(chat_path)]
-    # Reuse the existing physical-card lock and runner process guards. The admission
-    # margins leave room for weights, the MTP head and runtime allocations.
-    from scripts.release import qwen4_acceptance as acceptance
-
-    if args.backend == "candle":
-        required = acceptance.weight_bytes(snapshot) + 8 * acceptance.GIB
-        result = acceptance.run_on_card("consumer-run", invocation, output, required, 60, 30)
-        if result["returncode"]:
-            raise ValueError("CUDA release consumer failed")
-        hardware = result["device"]
-    else:
-        hardware = json.loads(command("system_profiler", "SPHardwareDataType", "-json"))["SPHardwareDataType"][0]
-        hardware = {key: hardware[key] for key in ("chip_type", "machine_model", "physical_memory")}
-        cap = -(-acceptance.weight_bytes(snapshot) // acceptance.GIB) + acceptance.MLX_MARGIN_GIB
-        launcher = [sys.executable, "-I", str(ROOT / "scripts/ci/inference_metal_launcher.py"), "--wait-seconds", "900", "--"]
-        guard = [sys.executable, "-I", str(ROOT / "scripts/ci/mlx_tree_guard.py"), str(cap), "1800", "--"]
-        with (output / "consumer-run.log").open("wb") as log:
-            result = subprocess.run([*launcher, *guard, *invocation], stdout=log, stderr=subprocess.STDOUT)
-        print((output / "consumer-run.log").read_text(encoding="utf-8", errors="replace"), flush=True)
-        result.check_returncode()
-        hardware["guard_cap_gib"] = cap
-    chat = json.loads(chat_path.read_bytes())
-    if not chat["passed"]:
-        raise ValueError("tool chat receipt did not pass")
     shutil.copyfile(project / "Cargo.lock", output / "consumer-Cargo.lock")
     shutil.copyfile(project / "Cargo.toml", output / "consumer-Cargo.toml")
+    # Each process unloads before the next tier can claim a GPU or stage a model.
+    proofs = {tier: run_tier(args.backend, tier, plan["snapshots"][tier], binary, output / tier) for tier in TIERS}
     write_json(output / "acceptance.json", {"schema_version": 1, "item": "SW-7390", "passed": True,
-               "runtime": plan["runtime"], "snapshot": plan["snapshot"], "github_run_id": os.environ["GITHUB_RUN_ID"],
-               "github_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "runner": os.environ["RUNNER_NAME"],
-               "hardware": hardware, "chat": chat})
+               "runtime": plan["runtime"], "official_manifest_sha256": plan["official_manifest_sha256"],
+               "github_run_id": os.environ["GITHUB_RUN_ID"], "github_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+               "runner": os.environ["RUNNER_NAME"], "proofs": proofs})
 
 
 def main() -> int:
@@ -236,7 +317,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         (prepare if args.action == "prepare" else run)(args)
-    except (KeyError, OSError, RuntimeError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
+    except (KeyError, OSError, RuntimeError, ValueError, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         print(f"Qwen 4 release consumer: {exc}", file=sys.stderr)
         return 1
     return 0

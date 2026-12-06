@@ -29,14 +29,76 @@ permissions:
   actions: read
 
 jobs:
+  bind-release:
+    name: Bind the dispatch and CI archive to the final tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.bind.outputs.source_sha }}
+      artifact_id: ${{ steps.bind.outputs.artifact_id }}
+      provenance: ${{ steps.bind.outputs.provenance }}
+    steps:
+      - name: Verify the remote tag and its owning CI artifact
+        id: bind
+        shell: bash
+        env:
+          RUNTIME_TAG: ${{ inputs.runtime_tag }}
+          BUNDLE_RUN_ID: ${{ inputs.bundle_run }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RUNTIME_TAG" =~ ^runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]
+          [[ "$BUNDLE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$GITHUB_REF" = "refs/tags/$RUNTIME_TAG"
+          peeled_ref="$GITHUB_REF^{}"
+          remote=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$peeled_ref")
+          test "$remote" = "$GITHUB_SHA"$'\t'"$peeled_ref"
+          candidate=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/release/VERSION?ref=$GITHUB_SHA")
+          [[ "$candidate" =~ ^runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)$ ]]
+          test "${candidate%-rc.*}" = "$RUNTIME_TAG"
+          candidate_ref="refs/tags/$candidate^{}"
+          candidate_remote=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$candidate_ref")
+          test "$candidate_remote" = "$GITHUB_SHA"$'\t'"$candidate_ref"
+
+          ci_path='.github/workflows/ci.yml'
+          ci_workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" \
+            | jq -ecr --arg path "$ci_path" 'select(.path == $path).id')
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN_ID" \
+            | jq -ec --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg tag "$RUNTIME_TAG" \
+                --arg path "$ci_path" --argjson workflow "$ci_workflow" --argjson id "$BUNDLE_RUN_ID" '
+              select(.id == $id and .workflow_id == $workflow and .path == $path and
+                     .repository.full_name == $repo and .head_repository.full_name == $repo and
+                     .head_sha == $sha and .head_branch == $tag and .event == "push" and
+                     .status == "completed" and .conclusion == "success") |
+              {id, run_attempt, workflow_id, path, head_sha, head_branch, event, conclusion, repository_id: .repository.id}')
+          artifact=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN_ID/artifacts?per_page=100" \
+            | jq -ec --arg name "$RUNTIME_TAG-source" --argjson run "$run" '
+              [.[].artifacts[] | select(.name == $name)] |
+              select(length == 1) | .[0] |
+              select(.expired == false and .id > 0 and .size_in_bytes > 0 and
+                     (.digest | type == "string" and test("^sha256:[a-f0-9]{64}$")) and
+                     .workflow_run.id == $run.id and .workflow_run.head_sha == $run.head_sha and
+                     .workflow_run.head_branch == $run.head_branch and
+                     .workflow_run.repository_id == $run.repository_id and
+                     .workflow_run.head_repository_id == $run.repository_id) |
+              {id, name, digest, size_in_bytes}')
+          provenance=$(jq -nc --arg candidate "$candidate" --argjson run "$run" --argjson artifact "$artifact" \
+            '{candidate_tag: $candidate, run: $run, artifact: $artifact}')
+          artifact_id=$(jq -er .id <<< "$artifact")
+          {
+            echo "source_sha=$GITHUB_SHA"
+            echo "artifact_id=$artifact_id"
+            echo "provenance=$provenance"
+          } >> "$GITHUB_OUTPUT"
+
   consumer:
+    needs: bind-release
     name: Official q4 tool chat (${{ inputs.backend }})
     runs-on: ${{ inputs.backend == 'candle' && fromJSON('["self-hosted","windows","cuda","real-weights"]') || fromJSON(format('["self-hosted","macOS","ARM64","{0}"]', inputs.mac_runner)) }}
     timeout-minutes: 360
     env:
       QWEN4_AT1_BACKEND: ${{ inputs.backend }}
       QWEN4_AT1_TAG: ${{ inputs.runtime_tag }}
-      QWEN4_AT1_BUNDLE_RUN: ${{ inputs.bundle_run }}
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
@@ -48,7 +110,7 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: ${{ inputs.runtime_tag }}
+          ref: ${{ needs.bind-release.outputs.source_sha }}
           persist-credentials: false
       - name: Select Git Bash on Windows
         if: inputs.backend == 'candle'
@@ -67,56 +129,57 @@ jobs:
         if: inputs.backend == 'candle'
         shell: powershell
         run: Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+      - name: Own Windows proof storage and managed build slot
+        if: inputs.backend == 'candle'
+        uses: ./.github/actions/cleanup-runner-storage
+        with:
+          dev-host: 'true'
+          build-slot: 'true'
       - name: Set the task-owned output directory
         shell: bash
-        run: echo "QWEN4_AT1_OUT=$RUNNER_TEMP/qwen4-at1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+        run: |
+          parent="$RUNNER_TEMP"
+          if [[ "$QWEN4_AT1_BACKEND" == candle ]]; then
+            parent="${DEV_HOST_JOB_ROOT:?managed Windows proof storage is required}"
+          fi
+          echo "QWEN4_AT1_OUT=$parent/qwen4-at1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
       - name: Install reviewed CPython
         shell: bash
         run: uv python install 3.12.10 --managed-python --no-bin --no-config
-      - name: Download the passing tag CI source bundle
+      - name: Download the bound CI artifact by ID
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.bind-release.outputs.artifact_id }}
+          BUNDLE_PROVENANCE: ${{ needs.bind-release.outputs.provenance }}
         run: |
-          [[ "$QWEN4_AT1_TAG" =~ ^runtime-[0-9]{4}\.[0-9]{2}\.[0-9]+$ ]]
           mkdir -p "$QWEN4_AT1_OUT"
-          [[ "$QWEN4_AT1_BUNDLE_RUN" =~ ^[1-9][0-9]*$ ]]
-          gh run view "$QWEN4_AT1_BUNDLE_RUN" --repo "$GITHUB_REPOSITORY" \
-            --json databaseId,headSha,headBranch,conclusion,event,workflowName > "$QWEN4_AT1_OUT/bundle-run.json"
-          gh run download "$QWEN4_AT1_BUNDLE_RUN" --repo "$GITHUB_REPOSITORY" \
-            --name "$QWEN4_AT1_TAG-source" --dir "$QWEN4_AT1_OUT/bundle"
+          printf '%s\n' "$BUNDLE_PROVENANCE" > "$QWEN4_AT1_OUT/bundle-provenance.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BUNDLE_ARTIFACT_ID/zip" > "$QWEN4_AT1_OUT/bundle.zip"
       - name: Verify runtime identity, generate consumer and resolve Cargo graph
         shell: bash
         run: |
           uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py prepare \
             --tag "$QWEN4_AT1_TAG" --backend "$QWEN4_AT1_BACKEND" --output "$QWEN4_AT1_OUT"
-      - name: Verify and cache the immutable model files
-        shell: bash
-        env:
-          CANDLE_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
-          MLX_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
-        run: |
-          if [[ "$QWEN4_AT1_BACKEND" == candle ]]; then
-            root="$CANDLE_ROOT"
-          else
-            root="$MLX_ROOT"
-          fi
-          MODEL_PROOF_HUB_ROOT="$root" RUNNER_TEMP="$QWEN4_AT1_OUT" \
-            uv run --python 3.12.10 --no-project python -I scripts/ci/stage_pinned_hub_snapshots.py \
-            --plan "$QWEN4_AT1_OUT/plan.json"
       - name: Build the clean consumer and require a tool chat (MLX)
         if: inputs.backend == 'mlx'
         shell: bash
+        env:
+          MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
         run: |
           uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run \
             --backend mlx --output "$QWEN4_AT1_OUT"
       - name: Build the clean consumer and require a tool chat (CUDA)
         if: inputs.backend == 'candle'
         shell: cmd
+        env:
+          MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+          CANDLE_LLM_DEVICE: auto
         run: |
           call "%VCVARS%" || exit /b 1
           uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run --backend candle --output "%QWEN4_AT1_OUT%"
-      - name: Upload tool chat evidence
+      - name: Upload release consumer evidence
+        id: consumer_artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -125,9 +188,18 @@ jobs:
             ${{ env.QWEN4_AT1_OUT }}/*.json
             ${{ env.QWEN4_AT1_OUT }}/*.log
             ${{ env.QWEN4_AT1_OUT }}/consumer-Cargo.*
+            ${{ env.QWEN4_AT1_OUT }}/SHA256SUMS
+            ${{ env.QWEN4_AT1_OUT }}/q*/*.json
+            ${{ env.QWEN4_AT1_OUT }}/q*/*.log
+            ${{ env.QWEN4_AT1_OUT }}/bf16/*.json
+            ${{ env.QWEN4_AT1_OUT }}/bf16/*.log
           if-no-files-found: error
           retention-days: 90
-      - name: Remove this run's build and scratch files
-        if: always()
+      - name: Confirm Windows evidence publication for managed cleanup
+        if: always() && inputs.backend == 'candle' && steps.consumer_artifact.outcome == 'success'
+        shell: bash
+        run: echo "DEV_HOST_WORK_UPLOADS_COMPLETE=true" >> "$GITHUB_ENV"
+      - name: Remove this run's MLX build and scratch files
+        if: always() && inputs.backend == 'mlx'
         shell: bash
         run: test -z "${QWEN4_AT1_OUT:-}" || rm -rf -- "$QWEN4_AT1_OUT"
