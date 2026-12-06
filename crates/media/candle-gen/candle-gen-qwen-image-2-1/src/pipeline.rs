@@ -7,6 +7,7 @@
 //! Qwen-Image 2.1 latent layout (unpatched `[1, h·w, 64]`, `TimestepConvention::Sigma`).
 
 use candle_core::{DType, Device, IndexOp, Tensor};
+use candle_gen::attention::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::sampling::TimestepConvention;
 use candle_gen::gen_core::tiling::TilingConfig;
 use candle_gen::gen_core::{
@@ -409,6 +410,7 @@ impl BranchRun<'_> {
     /// more. The slot is filled only by a completed extract — an evaluation that fails or is
     /// cancelled leaves it empty, so no later evaluation can decode from a missing or partial
     /// cache.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate(
         &mut self,
         transformer: &QwenImage21Transformer,
@@ -416,6 +418,9 @@ impl BranchRun<'_> {
         latents: &Tensor,
         sigma: f32,
         grid: (usize, usize),
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         report: &mut DenoiseReport,
     ) -> Result<Tensor> {
         let (h, w) = grid;
@@ -424,33 +429,73 @@ impl BranchRun<'_> {
                 Some((reference_latents, layout)) => {
                     let images = joint_images(reference_latents, latents);
                     (
-                        transformer.forward_joint(self.text, &images, sigma, layout)?,
+                        transformer.run_joint_pag_planned(
+                            self.text,
+                            &images,
+                            sigma,
+                            layout,
+                            Ops::Fused,
+                            None,
+                            attention_plan,
+                            transformer_window,
+                            cancel,
+                            Default::default(),
+                        )?,
                         EvaluationPath::Prefill,
                         layout.total_len(),
                     )
                 }
-                None => (
-                    transformer.forward(latents, self.text, sigma, h, w)?,
-                    EvaluationPath::Prefill,
-                    self.text.dim(1)? + h * w,
-                ),
+                None => {
+                    let layout = JointLayout::text_to_image(self.text.dim(1)?, h, w);
+                    let total = layout.total_len();
+                    (
+                        transformer.run_joint_pag_planned(
+                            self.text,
+                            &[latents],
+                            sigma,
+                            &layout,
+                            Ops::Fused,
+                            None,
+                            attention_plan,
+                            transformer_window,
+                            cancel,
+                            Default::default(),
+                        )?,
+                        EvaluationPath::Prefill,
+                        total,
+                    )
+                }
             }
         } else if let Some(cache) = &self.cache {
-            let (velocity, block_tokens) = transformer.cached_counted(latents, sigma, cache)?;
+            let (velocity, block_tokens) = transformer.cached_counted_pag_planned(
+                latents,
+                sigma,
+                cache,
+                None,
+                attention_plan,
+                transformer_window,
+                cancel,
+            )?;
             (velocity, EvaluationPath::Cached, block_tokens)
         } else {
             let (velocity, cache, block_tokens) = match self.conditioned {
-                Some((reference_latents, layout)) => transformer.extract_counted(
+                Some((reference_latents, layout)) => transformer.extract_counted_planned(
                     self.text,
                     &joint_images(reference_latents, latents),
                     sigma,
                     layout,
+                    attention_plan,
+                    transformer_window,
+                    cancel,
                 )?,
-                None => transformer.extract_counted(
+                None => transformer.extract_counted_planned(
                     self.text,
                     &[latents],
                     sigma,
                     &JointLayout::text_to_image(self.text.dim(1)?, h, w),
+                    attention_plan,
+                    transformer_window,
+                    cancel,
                 )?,
             };
             report.kv_cache_bytes += cache.nbytes();
@@ -479,6 +524,9 @@ impl BranchRun<'_> {
         sigma: f32,
         grid: (usize, usize),
         perturb_blocks: &[bool],
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         report: &mut DenoiseReport,
     ) -> Result<Tensor> {
         let (h, w) = grid;
@@ -487,13 +535,16 @@ impl BranchRun<'_> {
                 Some((reference_latents, layout)) => {
                     let images = joint_images(reference_latents, latents);
                     (
-                        transformer.run_joint_pag(
+                        transformer.run_joint_pag_planned(
                             self.text,
                             &images,
                             sigma,
                             layout,
                             Ops::Fused,
                             Some(perturb_blocks),
+                            attention_plan,
+                            transformer_window,
+                            cancel,
                             Default::default(),
                         )?,
                         EvaluationPath::Prefill,
@@ -504,13 +555,16 @@ impl BranchRun<'_> {
                     let layout = JointLayout::text_to_image(self.text.dim(1)?, h, w);
                     let total = layout.total_len();
                     (
-                        transformer.run_joint_pag(
+                        transformer.run_joint_pag_planned(
                             self.text,
                             &[latents],
                             sigma,
                             &layout,
                             Ops::Fused,
                             Some(perturb_blocks),
+                            attention_plan,
+                            transformer_window,
+                            cancel,
                             Default::default(),
                         )?,
                         EvaluationPath::Prefill,
@@ -525,8 +579,15 @@ impl BranchRun<'_> {
                         .into(),
                 )
             })?;
-            let (velocity, block_tokens) =
-                transformer.cached_counted_pag(latents, sigma, cache, Some(perturb_blocks))?;
+            let (velocity, block_tokens) = transformer.cached_counted_pag_planned(
+                latents,
+                sigma,
+                cache,
+                Some(perturb_blocks),
+                attention_plan,
+                transformer_window,
+                cancel,
+            )?;
             (velocity, EvaluationPath::Cached, block_tokens)
         };
         report.perturbed_evaluations.push(ModelEvaluation {
@@ -586,6 +647,31 @@ pub fn denoise_reported_with_pag_and_run(
     report: &mut DenoiseReport,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Tensor> {
+    denoise_reported_with_pag_run_and_memory(
+        inputs,
+        pag,
+        run,
+        AttentionBudget::from_score_elements(candle_gen::ATTN_SCORES_BUDGET as u64, false),
+        None,
+        report,
+        on_progress,
+    )
+}
+
+/// [`denoise_reported_with_pag_and_run`] with explicit rung-3 attention score budget and rung-4
+/// transformer block window.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denoise_reported_with_pag_run_and_memory(
+    inputs: DenoiseInputs<'_>,
+    pag: Option<&PagResolved>,
+    run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+    attention_budget: AttentionBudget,
+    transformer_window: Option<usize>,
+    report: &mut DenoiseReport,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Tensor> {
+    let attention_plan = AttentionPlan::budgeted(attention_budget).with_cancel(inputs.cancel);
+    let cancel = inputs.cancel;
     let grid = latent_grid(inputs.width, inputs.height);
     let (p0_w, p0_h) = run
         .map(|r| r.plan().phase_output_size(0))
@@ -655,11 +741,30 @@ pub fn denoise_reported_with_pag_and_run(
             report,
             ..
         } = &mut *st;
-        let velocity = positive.evaluate(transformer, cached, latents, sigma, step_grid, report)?;
+        let velocity = positive.evaluate(
+            transformer,
+            cached,
+            latents,
+            sigma,
+            step_grid,
+            attention_plan,
+            transformer_window,
+            cancel,
+            report,
+        )?;
         let guided = match negative.as_mut() {
             Some(negative) => {
-                let uncond =
-                    negative.evaluate(transformer, cached, latents, sigma, step_grid, report)?;
+                let uncond = negative.evaluate(
+                    transformer,
+                    cached,
+                    latents,
+                    sigma,
+                    step_grid,
+                    attention_plan,
+                    transformer_window,
+                    cancel,
+                    report,
+                )?;
                 // `neg_noise_pred + true_cfg_scale * (noise_pred - neg_noise_pred)`
                 let diff = ((&velocity - &uncond)? * scale)?;
                 (&uncond + diff)?
@@ -683,6 +788,9 @@ pub fn denoise_reported_with_pag_and_run(
                     sigma,
                     step_grid,
                     &perturb_blocks,
+                    attention_plan,
+                    transformer_window,
+                    cancel,
                     report,
                 )?;
                 let pag_diff = ((&velocity - &perturbed)? * pag_scale as f64)?;

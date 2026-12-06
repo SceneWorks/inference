@@ -30,9 +30,9 @@ use crate::config::{
 };
 use crate::loader;
 use crate::pipeline::{
-    create_noise, decode_rgb, decode_rgba, denoise_reported_with_pag_and_run, encode_references,
-    joint_branch, prepare_conditioning_references, DenoiseInputs, DenoiseReport, JointBranch,
-    KvCacheMode, KvCachePath, ReferenceConditioning,
+    create_noise, decode_rgb, decode_rgba, denoise_reported_with_pag_run_and_memory,
+    encode_references, joint_branch, prepare_conditioning_references, DenoiseInputs, DenoiseReport,
+    JointBranch, KvCacheMode, KvCachePath, ReferenceConditioning,
 };
 use crate::reference::{collect_references, PreparedReference};
 use crate::scheduler;
@@ -622,7 +622,12 @@ fn load_heavy(spec: &LoadSpec) -> Result<Heavy> {
     #[cfg(test)]
     let _diagnostic_bounds = crate::q4_diagnostic::materialization_bounds();
     let root: &Path = loader::snapshot_root(&spec.weights)?;
-    let mut transformer = loader::load_transformer(root)?;
+    let streamed = crate::memory_strategy::is_streamable_spec(spec);
+    let mut transformer = loader::load_transformer_with(root, streamed)?;
+    if streamed {
+        transformer =
+            transformer.with_block_stream(mlx_gen::WeightsSource::Dir(root.join("transformer")));
+    }
     // A pre-quantized tier is already packed — `quantize` would be a no-op over packed weights, so
     // the guard decides rather than the call silently doing nothing.
     if crate::quant::needs_load_time_quant(root, spec.quantize)? {
@@ -639,6 +644,7 @@ fn load_heavy(spec: &LoadSpec) -> Result<Heavy> {
     if !spec.adapters.is_empty() {
         crate::adapters::apply_qwen_image_2_1_adapters(&mut transformer, &spec.adapters)?;
     }
+    transformer.capture_block_adapters();
     #[cfg(test)]
     crate::q4_diagnostic::install_variant(&mut transformer, spec)?;
     let vae = loader::load_vae(root)?;
@@ -970,6 +976,20 @@ impl QwenImage21 {
         run: Option<&gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationReport> {
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        let merged_req;
+        let req = if effective_memory != req.memory {
+            merged_req = {
+                let mut cloned = req.clone();
+                cloned.memory = effective_memory;
+                cloned
+            };
+            &merged_req
+        } else {
+            req
+        };
         self.validate(req)?;
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
@@ -986,6 +1006,8 @@ impl QwenImage21 {
         let actual_steps = params.sigmas.len().saturating_sub(1) as u32;
         let tiling = crate::pipeline::decode_tiling(req);
         mlx_gen::image_execution::policy_debug("qwen-image-2-1.tiling", &tiling);
+        let attention_budget = crate::memory_strategy::attention_budget_for(req);
+        mlx_gen::image_execution::policy_debug("qwen-image-2-1.attention", &attention_budget);
         // sc-24114: request-scoped allocator bounds — cache limit = the derived transient budget
         // (freed buffers above it go back to the OS instead of pooling to the device's working-set
         // line, which is what let the footprint reach 110 GB), memory limit = resident + budget
@@ -1087,6 +1109,15 @@ impl QwenImage21 {
                     references,
                 } = branches;
                 let channels = heavy.transformer.config().in_channels;
+                let transformer_window = crate::memory_strategy::resolve_window_size(
+                    req,
+                    &self.memory_strategy,
+                    heavy.transformer.num_blocks(),
+                )?;
+                mlx_gen::image_execution::policy_debug(
+                    "qwen-image-2-1.transformer_window",
+                    &transformer_window,
+                );
                 // A selection this checkpoint cannot honour is refused, never run as the other
                 // mode: the cache is only valid on a `causal_condition` model (both released
                 // checkpoints are), and a caller that priced a cached render must not be handed a
@@ -1163,7 +1194,7 @@ impl QwenImage21 {
                     let seed = params.base_seed.wrapping_add(i as u64);
                     let latents = create_noise(seed, phase0_w, phase0_h, channels)?;
                     let mut report = DenoiseReport::default();
-                    let latents = denoise_reported_with_pag_and_run(
+                    let latents = denoise_reported_with_pag_run_and_memory(
                         DenoiseInputs {
                             transformer: &heavy.transformer,
                             sigmas: &params.sigmas,
@@ -1187,6 +1218,8 @@ impl QwenImage21 {
                         },
                         resolved_pag.as_ref(),
                         run,
+                        attention_budget,
+                        transformer_window,
                         &mut report,
                         on_progress,
                     )?;

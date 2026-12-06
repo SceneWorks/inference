@@ -150,7 +150,8 @@ pub use config::{
 };
 pub use loader::{
     check_snapshot_variant, load_saved_sigma_schedule, load_scheduler_config, load_text_encoder,
-    load_tokenizer, load_transformer, load_vae, load_vision_config,
+    load_tokenizer, load_transformer, load_transformer_block_streamed, load_vae,
+    load_vision_config,
 };
 pub use memory_strategy::{admission_geometry, AdmissionGeometry};
 pub use pipeline::{
@@ -620,7 +621,11 @@ fn build_residency(
 
 fn load_heavy(spec: &LoadSpec, device: &Device) -> Result<Heavy> {
     let root: &Path = loader::snapshot_root(&spec.weights)?;
-    let mut transformer = loader::load_transformer(root, device)?;
+    let mut transformer = if memory_strategy::is_streamable_spec(spec) {
+        loader::load_transformer_block_streamed(root, device)?
+    } else {
+        loader::load_transformer(root, device)?
+    };
     // One install for every route: T2I, and the 1-10 reference edit, all denoise through this DiT.
     if !spec.adapters.is_empty() {
         let tier = quant::resolve_requested_tier(root, spec.quantize)?;
@@ -976,6 +981,11 @@ impl QwenImage21 {
             serde_json::json!({"true_cfg_bits":params.true_cfg.to_bits(),"negative":params.use_negative}),
         );
         let tiling = crate::pipeline::decode_tiling(req);
+        let attention_budget = memory_strategy::attention_budget_for(req);
+        candle_gen::execution::policy(
+            "qwen21/attention_budget",
+            format!("{attention_budget:?}").into(),
+        );
         let drop = self.drop_count;
         let device = self.device.clone();
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
@@ -1040,6 +1050,15 @@ impl QwenImage21 {
                     references,
                 } = branches;
                 let channels = heavy.transformer.config().in_channels;
+                let transformer_window = memory_strategy::resolve_window_size(
+                    req,
+                    &self.memory_strategy,
+                    heavy.transformer.num_blocks(),
+                )?;
+                candle_gen::execution::policy(
+                    "qwen21/transformer_window",
+                    format!("{transformer_window:?}").into(),
+                );
                 // A selection this checkpoint cannot honour is refused, never run as the other
                 // mode: the cache is only valid on a `causal_condition` model (both released
                 // checkpoints are), and a caller that priced a cached render must not be handed a
@@ -1114,7 +1133,7 @@ impl QwenImage21 {
                     }
                     let latents = create_noise(seed, phase0_w, phase0_h, channels, &device)?;
                     let mut report = DenoiseReport::default();
-                    let latents = denoise_reported_with_pag_and_run(
+                    let latents = pipeline::denoise_reported_with_pag_run_and_memory(
                         DenoiseInputs {
                             transformer: &heavy.transformer,
                             sigmas: &params.sigmas,
@@ -1138,6 +1157,8 @@ impl QwenImage21 {
                         },
                         resolved_pag.as_ref(),
                         run,
+                        attention_budget,
+                        transformer_window,
                         &mut report,
                         on_progress,
                     )?;
