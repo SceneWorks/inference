@@ -565,7 +565,7 @@ impl Decoder {
                 prism: m.is_prism(),
             },
             Decoder::Qwen35(m) if m.config().qwen4.is_some() => {
-                MlxWorkspaceContract::Qwen4(m.config())
+                MlxWorkspaceContract::Qwen4(m.config(), m.adapter_workspace_per_token)
             }
             // The MoE expert gather/scatter lifetime differs from the dense path below and has no
             // complete-model allocator calibration yet. Retain the safe eager estimate rather than
@@ -683,13 +683,16 @@ fn qwen4_request_bytes(
 
 /// What a load of the snapshot in `source` leaves free before it takes anything optional: nothing for
 /// another family than Qwen4, and for that what describing a picture needs.
-fn working_room(source: &Path) -> CoreResult<u64> {
+fn working_room(
+    source: &Path,
+    adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> CoreResult<u64> {
     match read_config_value(source) {
         Ok(config) if matches!(Qwen4Moe::from_config(&config), Ok(Some(_))) => {
             let facts = crate::load_memory::SnapshotFacts::read(source)?;
             let has_encoder = config.get("vision_config").is_some_and(|v| v.is_object())
                 && facts.stores("model.visual.patch_embed.proj.weight");
-            describe_bytes(&config, has_encoder)
+            describe_bytes(&config, has_encoder, adapter)
         }
         _ => Ok(0),
     }
@@ -736,8 +739,15 @@ pub struct LoadMemoryEstimate {
 /// price of a request with a photograph of a megapixel and a few thousand prompt tokens
 /// ([`LlamaProvider::speculative_request_bytes`]). Without an encoder in the snapshot
 /// (`has_encoder`), that of the tokens alone.
-fn describe_bytes(config: &serde_json::Value, has_encoder: bool) -> CoreResult<u64> {
+fn describe_bytes(
+    config: &serde_json::Value,
+    has_encoder: bool,
+    adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> CoreResult<u64> {
     let cfg = Qwen35Config::from_json(config).map_err(to_core)?;
+    let workspace = adapter
+        .map_or(Some(0), |a| cfg.adapter_workspace_per_token(a))
+        .ok_or_else(|| CoreError::Load("adapter workspace geometry overflow".into()))?;
     let vision = has_encoder
         .then(|| Qwen35VisionConfig::from_json(config).map_err(to_core))
         .transpose()?;
@@ -758,7 +768,7 @@ fn describe_bytes(config: &serde_json::Value, has_encoder: bool) -> CoreResult<u
                 qwen35_memory_geometry(&cfg, element),
                 encoding,
                 0,
-                MlxWorkspaceContract::Qwen4(&cfg),
+                MlxWorkspaceContract::Qwen4(&cfg, workspace),
             )
         })
         .zip(qwen4_request_bytes(
@@ -2103,13 +2113,16 @@ impl LlamaProvider {
         // A Qwen4 snapshot loads without its own MTP head where it fits only then, or where the head
         // would leave too little to work with.
         let mut native_head = true;
-        let working_room = working_room(spec.source_path())?;
+        let working_room = working_room(spec.source_path(), validated_adapter.as_ref())?;
         let fits = core_llm::admit_load_memory(required, available);
         let fits_alone = fits.is_ok();
         if let Err(refusal) =
             fits.and_then(|()| core_llm::admit_working_room(available - required, working_room))
         {
-            match crate::load_memory::required_bytes_without_qwen4_head(spec)? {
+            match crate::load_memory::without_qwen4_head_with_adapter(
+                spec,
+                validated_adapter.as_ref(),
+            )? {
                 Some(without) if without <= available => {
                     required = without;
                     native_head = false;
@@ -2311,10 +2324,17 @@ impl LlamaProvider {
 
     /// What [`load`](Self::load) admits the snapshot `spec` names against, read from its headers.
     pub fn load_memory_estimate(spec: &LoadSpec) -> CoreResult<LoadMemoryEstimate> {
+        let adapter = core_llm::adapter::validate_qwen_adapter_load(spec)?;
         Ok(LoadMemoryEstimate {
-            required_bytes: crate::load_memory::required_bytes(spec)?,
-            without_mtp_head_bytes: crate::load_memory::required_bytes_without_qwen4_head(spec)?,
-            working_room_bytes: working_room(spec.source_path())?,
+            required_bytes: crate::load_memory::required_bytes_with_adapter(
+                spec,
+                adapter.as_ref(),
+            )?,
+            without_mtp_head_bytes: crate::load_memory::without_qwen4_head_with_adapter(
+                spec,
+                adapter.as_ref(),
+            )?,
+            working_room_bytes: working_room(spec.source_path(), adapter.as_ref())?,
         })
     }
 
@@ -2432,7 +2452,7 @@ impl LlamaProvider {
                 load_fallbacks.push(why.to_string());
                 descriptor.capabilities = descriptor_for_qwen35(m.config()).capabilities;
             }
-            if is_prism || m.is_quantized() {
+            if is_prism || (m.is_quantized() && !m.supports_qwen4_lora()) {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
             (Decoder::Qwen35(Box::new(m)), descriptor)
@@ -8445,7 +8465,8 @@ fn descriptor_for_qwen35(cfg: &Qwen35Config) -> TextLlmDescriptor {
         Architecture::Qwen35.family()
     }
     .to_string();
-    d.capabilities.supports_lora_adapter = cfg.sensenova_loop.is_none() && cfg.moe.is_none();
+    d.capabilities.supports_lora_adapter =
+        cfg.sensenova_loop.is_none() && (cfg.moe.is_none() || cfg.qwen4.is_some());
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
     // Both proposers at the full-attention layers' backend-true depth (sc-24438); a configured
     // head — dense or sparse-MoE predictor layer — on both the legacy and the per-proposer field.
@@ -8591,7 +8612,7 @@ enum MlxWorkspaceContract<'a> {
         config: &'a Qwen35Config,
         prism: bool,
     },
-    Qwen4(&'a Qwen35Config),
+    Qwen4(&'a Qwen35Config, u64),
 }
 
 /// MLX permits ten completed command buffers to remain in flight and can be building the next
@@ -9014,7 +9035,7 @@ fn estimate_mlx_compressed_request_bytes(
         }
         MlxWorkspaceContract::Eager
         | MlxWorkspaceContract::Qwen35 { .. }
-        | MlxWorkspaceContract::Qwen4(_) => estimate_mlx_request_bytes(
+        | MlxWorkspaceContract::Qwen4(..) => estimate_mlx_request_bytes(
             prompt_tokens,
             max_new_tokens,
             geometry,
@@ -9049,7 +9070,7 @@ fn estimate_mlx_request_bytes(
     let runtime = match contract {
         // The hybrid's contract already prices MLX's evaluation window and allocator rounding from
         // its own frozen probes, and Qwen4's from its own geometry; only the driver's wake is added.
-        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(_) => {
+        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(..) => {
             MLX_REQUEST_WAKE_BYTES
         }
         MlxWorkspaceContract::Eager => mlx_runtime_request_bytes(
@@ -9077,7 +9098,7 @@ fn estimate_mlx_request_bytes(
     let shape = geometry.kv_shape();
     let final_kv = crate::kv_policy::dense_final_kv_bytes(shape, total)?;
     let priced_kv = match contract {
-        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(_) => {
+        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(..) => {
             shape.dense_bytes(total)?
         }
         MlxWorkspaceContract::Eager | MlxWorkspaceContract::Chunked => {
@@ -9226,13 +9247,20 @@ fn estimate_mlx_decoder_bytes(
                 prism,
             )?)
         }
-        MlxWorkspaceContract::Qwen4(config) => estimate_qwen4_decoder_bytes(
+        MlxWorkspaceContract::Qwen4(config, per_token) => estimate_qwen4_decoder_bytes(
             prompt_tokens,
             max_new_tokens,
             geometry,
             vision_workspace_bytes,
             mtp_width,
             config,
+        )?
+        .checked_add(
+            per_token.checked_mul(
+                (prompt_tokens as u64)
+                    .min(crate::models::qwen35::qwen4::PREFILL_TOKENS as u64)
+                    .max(u64::from(mtp_width) + 1),
+            )?,
         ),
     }
 }

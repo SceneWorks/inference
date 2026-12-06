@@ -33,7 +33,15 @@ pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
 
 /// [`required_bytes`] of the Qwen4 snapshot `spec` names when it loads without its MTP head; `None`
 /// for a snapshot of another family or without a head this runtime runs.
+#[cfg(test)]
 pub(crate) fn required_bytes_without_qwen4_head(spec: &LoadSpec) -> Result<Option<u64>> {
+    without_qwen4_head_with_adapter(spec, None)
+}
+
+pub(crate) fn without_qwen4_head_with_adapter(
+    spec: &LoadSpec,
+    validated: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> Result<Option<u64>> {
     let path = spec.source_path();
     if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
         return Ok(None);
@@ -44,7 +52,13 @@ pub(crate) fn required_bytes_without_qwen4_head(spec: &LoadSpec) -> Result<Optio
     }
     facts.drop_qwen4_head()?;
     let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
-    facts.required(quant).map(Some)
+    let base = facts.required(quant)?;
+    let extra = if spec.adapter.is_some() {
+        adapter_required_bytes(&facts, spec, validated)?
+    } else {
+        0
+    };
+    base.checked_add(extra).map(Some).ok_or_else(overflow)
 }
 
 /// Like [`required_bytes`], reusing an already-validated PEFT adapter when the caller has already
@@ -84,7 +98,7 @@ pub(crate) fn required_bytes_with_adapter(
     facts.required(quant)
 }
 
-/// Validate that `facts` is an unquantized dense Qwen3.5/Qwen3.8 snapshot and return the extra
+/// Validate the base family and format against the adapter contract and return the extra
 /// memory budget required to load and materialize `spec.adapter` before any allocation.
 fn adapter_required_bytes(
     facts: &SnapshotFacts,
@@ -116,7 +130,10 @@ fn adapter_required_bytes(
         .filter_map(Value::as_object)
         .flat_map(|h| h.keys())
         .any(|k| k.ends_with(".scales") || k.ends_with(".biases"));
-    if has_quant_parts || has_source_encoding(&facts.headers) {
+    let qwen4 = core_llm::qwen4::Qwen4Moe::from_config(&facts.config)
+        .map_err(|e| Error::Load(e.to_string()))?
+        .is_some();
+    if (!qwen4 && has_quant_parts) || has_source_encoding(&facts.headers) {
         return Err(Error::Unsupported(
             "LoRA adapter requires a dense unquantized base checkpoint; quantized or native-packed bases are unsupported"
                 .into(),
