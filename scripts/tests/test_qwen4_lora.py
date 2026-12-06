@@ -13,21 +13,31 @@ from scripts.release import qwen4_lora as lora
 
 
 SOURCE = "f" * 40
+CANDIDATE = "e" * 40
 DIGEST = lora.fixture()["adapter"]["digest"]
 TEXT = "Le renard roux — fox. 41739."
 GPU = {"name": "mock", "driver": "1", "total_mib": 100, "compute_capability": "12.0", "uuid": "GPU-mock"}
 
 
 class FixtureVerifier:
+    def __init__(self, mixed=False):
+        self.mixed = mixed
+
     def source(self, source):
         if source != SOURCE:
             raise ValueError("unexpected fixture source")
+        if self.mixed:
+            return {"scope": lora.CUDA_PRESSURE_SCOPE, "observed_source_sha": source, "observed_tree": source,
+                    "candidate_source_sha": CANDIDATE, "publication_tree": CANDIDATE,
+                    "changed_paths": sorted(lora.CUDA_PRESSURE_PROOF_PATHS)}
         return {"scope": "exact-tree", "observed_source_sha": source, "observed_tree": source,
                 "candidate_source_sha": source, "publication_tree": source, "changed_paths": []}
 
     def artifact(self, identity, archive, source, workflow, name, *, replay_profile=None):
-        if not (archive.is_file() and identity["run_attempt"] == "1" and source == SOURCE and name
-                and replay_profile is None):
+        pressure = self.mixed and source == CANDIDATE and workflow == lora.QWEN4_WORKFLOW and name.startswith(
+            f"qwen4-cuda-{CANDIDATE}-") and replay_profile is None
+        frozen = source == SOURCE and (replay_profile is None or self.mixed and replay_profile in lora.QWEN4_JOBS)
+        if not (archive.is_file() and identity["run_attempt"] == "1" and name and (frozen or pressure)):
             raise ValueError("unexpected fixture artifact")
         return {"github_conclusion": "success", "verification": "archived_workflow_receipt"}
 
@@ -100,6 +110,17 @@ def generation(optimized, adapted):
                             for _ in replies] if optimized else [],
         "conversations": [{"id": "adapted-chat", "error": None, "replies": replies}],
     }
+
+
+def pressure_witness(record):
+    record["vision_admission_probes"] = [
+        {"request_index": index, "probe_available_bytes": 1, "probe_error": "request_resource_exhausted",
+         "probe_stream_events": 0, "required_bytes": record["admission_told_bytes"][index + 1],
+         "physical_residual_bytes": 21, "settled_tensor_bytes": 8, "vision_loaded_before_probe": False,
+         "vision_loaded_after_probe": False, "vision_loaded_after_request": False}
+        for index in (2, 3)
+    ]
+    return record
 
 
 def native_probe(tier):
@@ -342,6 +363,25 @@ class Qwen4LoRATest(unittest.TestCase):
             self.assertEqual(result["qwen4_full_target_and_isolation_proofs"][0]["actual_devices"],
                              ["mlx-cpu", "mlx-metal"])
             self.assertEqual(result["combinations"][0]["quantized_difference_from_bf16"]["base"]["rmse"], .25)
+            mixed = deepcopy(index)
+            pressure_dir = root / "candle-bf16-optimized"
+            pressure_run = lora.load(pressure_dir / "run.json") | {"commit": CANDIDATE, "timeout": False}
+            lora.dump(pressure_dir / "run.json", pressure_run)
+            for filename in ("record.json", "lora-base-record.json"):
+                path = pressure_dir / filename
+                lora.dump(path, pressure_witness(lora.load(path)))
+            lora.dump(pressure_dir / "lora-receipt.json", lora.make_receipt(pressure_dir))
+            files = {path.relative_to(pressure_dir).as_posix(): path.read_bytes()
+                     for path in pressure_dir.rglob("*") if path.is_file()}
+            mixed["native"][-1] = sealed_archive(root, "candidate-cuda", files, pressure_run["run_id"])
+            combined = lora.matrix(mixed, root, root / "mixed", FixtureVerifier(mixed=True))
+            last = combined["combinations"][-1]
+            self.assertEqual(last["artifact"]["source_sha"], SOURCE)
+            low = last["measured_memory_endpoints"]["fully_optimized"]
+            self.assertEqual(low["artifact"]["source_sha"], CANDIDATE)
+            self.assertEqual(low["artifact"]["observation"]["verification"], "native_cuda_pressure_on_publication_source")
+            self.assertEqual(low["memory"]["base"]["vision_admission_probes"][0]["request_index"], 2)
+            self.assertEqual(combined["independent_reference"]["run_id"], "1")
             rebuilt = deepcopy(index)
             rebuilt["native"].pop()
             with self.assertRaisesRegex(ValueError, "both measured"):
@@ -444,6 +484,76 @@ class Qwen4LoRATest(unittest.TestCase):
             with self.subTest(mutation=mutation), patch.object(lora, "git", side_effect=git_result + [changed]):
                 with self.assertRaisesRegex(ValueError, "frozen Qwen 4 producer or numerical contract"):
                     lora.source_closure(observed, candidate)
+
+    def test_pressure_replay_source_allows_only_both_reviewed_proof_files(self):
+        observed = lora.VERIFIER_REPLAY_SOURCE
+        paths = sorted(lora.CUDA_PRESSURE_PROOF_PATHS)
+        for changed in (paths, paths[:1], [*paths, "Cargo.lock"], [*paths, "release/qwen4-lora-fixture.json"]):
+            git_result = ["observed\nrelease", observed, "\0".join(changed) + "\0"]
+            with self.subTest(changed=changed), patch.object(lora, "git", side_effect=git_result):
+                if changed == paths:
+                    self.assertEqual(lora.source_closure(observed, CANDIDATE)["scope"], lora.CUDA_PRESSURE_SCOPE)
+                else:
+                    with self.assertRaises(ValueError):
+                        lora.source_closure(observed, CANDIDATE)
+
+    def test_fresh_cuda_source_is_exact_and_only_for_an_optimized_anchor(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            closure = FixtureVerifier(mixed=True).source(SOURCE)
+            for revision, route, optimized, scope, valid in (
+                (SOURCE, "mlx", True, lora.CUDA_PRESSURE_SCOPE, True),
+                (SOURCE, "candle", True, lora.CUDA_PRESSURE_SCOPE, True),
+                (CANDIDATE, "candle", True, lora.CUDA_PRESSURE_SCOPE, True),
+                (CANDIDATE, "candle", True, lora.VERIFIER_REPLAY_SCOPE, False),
+                (CANDIDATE, "candle", False, lora.CUDA_PRESSURE_SCOPE, False),
+                (CANDIDATE, "mlx", True, lora.CUDA_PRESSURE_SCOPE, False),
+                ("d" * 40, "candle", True, lora.CUDA_PRESSURE_SCOPE, False),
+            ):
+                lora.dump(directory / "run.json", {"commit": revision})
+                lora.dump(directory / "plan.json", {"lora": {"route": route, "optimized_anchor": optimized}})
+                with self.subTest(revision=revision, route=route, optimized=optimized, scope=scope):
+                    if valid:
+                        result = lora.native_source(directory, SOURCE, closure | {"scope": scope})
+                        self.assertEqual(result, (route, revision, revision == CANDIDATE))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "exact publication candidate"):
+                            lora.native_source(directory, SOURCE, closure | {"scope": scope})
+
+    def test_cuda_pressure_needs_typed_refusal_guard_consistency_and_release(self):
+        record = pressure_witness(generation(True, False))
+        run = {"returncode": 0, "timeout": False, "card": {"told_bytes": 29}}
+        lora.verify_cuda_vision_pressure(record, run)
+        for field, value in (
+            ("request_index", 1), ("probe_available_bytes", True), ("probe_error", "different"),
+            ("probe_stream_events", 1), ("required_bytes", 15), ("physical_residual_bytes", 20),
+            ("vision_loaded_after_probe", True), ("vision_loaded_after_request", True),
+        ):
+            changed = deepcopy(record)
+            changed["vision_admission_probes"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                lora.verify_cuda_vision_pressure(changed, run)
+        with self.assertRaisesRegex(ValueError, "physical card guard"):
+            lora.verify_cuda_vision_pressure(record, run | {"card": {"told_bytes": 30}})
+
+    def test_fresh_cuda_archive_requires_both_pressure_receipts_and_green_workflow(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            identity = {"run_id": "1", "run_attempt": "1"}
+            pressure = {"vision_admission_probes": pressure_witness(generation(True, False))["vision_admission_probes"]}
+            memory = {"endpoint": "fully_optimized", "base": pressure, "adapted": pressure}
+            actual = identity | {"source_sha": CANDIDATE, "backend": "candle", "memory": memory}
+            outcome = {"github_conclusion": "success", "verification": "archived_workflow_receipt"}
+            lora.dump(directory / "lora-receipt.json", actual)
+            for receipt, status, required, message in (
+                (actual | {"memory": memory | {"base": {}}}, outcome, True, "both pressure receipts"),
+                (actual, outcome | {"github_conclusion": "failure"}, True, "successful workflow"),
+                (actual, outcome, False, "exact publication source"),
+            ):
+                with (self.subTest(message=message), patch.object(lora, "make_receipt", return_value=receipt),
+                      self.assertRaisesRegex(ValueError, message)):
+                    lora.require_bound_native(directory, identity, CANDIDATE, status,
+                                              verifier_replay=False, pressure_required=required)
 
     def test_workflow_failure_must_be_the_known_chat_verifier_step(self):
         profile = "qwen4-mlx"

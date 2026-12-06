@@ -74,6 +74,12 @@ under pressure. The receipt records whether each load retained the encoder at
 both endpoints and verifies eviction at the optimized endpoint. Both backends
 stream lookup-table rows from disk at both endpoints.
 
+When the guarded CUDA capacity leaves enough room for the encoder to stay
+resident, the optimized proof first verifies typed request refusal and then
+runs the same image and constrained requests at the admitted memory budget.
+The proof records the physical guard, request budget and encoder placement for
+both loads. Each vision request still runs within the guarded card capacity.
+
 The oracle freezes its numeric tolerance before the native runs using eager vs
 SDPA rounding of the same pinned PEFT and Transformers BF16 model. Native runs
 compare the full vocabulary at the final prompt token, with equal input IDs and
@@ -117,7 +123,11 @@ Run `scripts/release/qwen4_lora.py --check-published-source <matrix>` to verify 
 asset's SHA-256 and the actual published Git tag's tree. The matrix records the
 observed commit and tree and the exact tree to publish. For verifier-only replay,
 the publication candidate must descend from the frozen measurement commit.
-Only the qualification verifier, this guide, the final-tag consumer script and
-the associated tests may differ. The verifier checks that the producer's pins,
-scenario and numerical contract are unchanged. The runtime and workflows are
-identical to the measured source.
+Only the qualification verifier, this guide, the final-tag consumer script,
+the associated tests and the two CUDA conversation proof files may differ. The
+verifier checks that the producer's pins, scenario and numerical contract are
+unchanged. The runtime, workflows and model fixtures are identical to the
+frozen source. The matrix records the source and verification outcome of each
+native run. Only successful CUDA optimized runs with a pressure receipt from
+each load may come from the exact publication candidate. The reference,
+registered proofs and other native observations use the frozen commit.

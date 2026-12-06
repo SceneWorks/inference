@@ -430,6 +430,34 @@ def check_cuda_placements(records: tuple[dict, dict], optimized: bool) -> None:
                "CUDA optimized endpoint retained the vision encoder")
 
 
+def verify_cuda_vision_pressure(record: dict, run: dict) -> None:
+    probes = record.get("vision_admission_probes")
+    demand(isinstance(probes, list) and len(probes) == 2 and all(isinstance(probe, dict) for probe in probes),
+           "CUDA pressure must witness the image and constrained requests")
+    card = run.get("card", {})
+    cap = record["physical_admission_cap_bytes"]
+    budgets = record["admission_told_bytes"]
+    demand(type(run.get("returncode")) is int and run["returncode"] == 0 and run.get("timeout") is False
+           and type(cap) is int and type(card.get("told_bytes")) is int and 0 < cap == card["told_bytes"]
+           and isinstance(budgets, list) and len(budgets) == 5 and budgets[0] == cap,
+           "CUDA pressure must use the existing physical card guard")
+    for index, probe in zip((2, 3), probes):
+        demand(type(probe.get("request_index")) is int and probe["request_index"] == index
+               and type(probe.get("probe_available_bytes")) is int and probe["probe_available_bytes"] == 1
+               and probe.get("probe_error") == "request_resource_exhausted"
+               and type(probe.get("probe_stream_events")) is int and probe["probe_stream_events"] == 0,
+               "CUDA pressure must first refuse each request at one byte before streaming")
+        required, residual, settled = (probe.get(key) for key in
+                                       ("required_bytes", "physical_residual_bytes", "settled_tensor_bytes"))
+        demand(all(type(value) is int for value in (required, residual, settled))
+               and 1 < required <= residual <= cap and 0 < settled and residual + settled == cap
+               and budgets[index + 1] == required,
+               "CUDA pressure request did not run at the admitted bytes within the physical card guard")
+        before, refused = probe.get("vision_loaded_before_probe"), probe.get("vision_loaded_after_probe")
+        demand(type(before) is bool and refused is before and probe.get("vision_loaded_after_request") is False,
+               "CUDA pressure must leave vision unchanged on refusal and release it after admitted generation")
+
+
 def observed_memory(record: dict, run: dict) -> dict:
     def value(name: str) -> int:
         number = record[name]
@@ -440,6 +468,8 @@ def observed_memory(record: dict, run: dict) -> dict:
     demand(bool(peaks) and all(type(peak) is int and peak > 0 for peak in peaks), "missing request memory readings")
     before = value("device_bytes_before_load")
     placement = {name: record[name] for name in CUDA_PLACEMENT_FIELDS} if record["backend"] == "candle" else {}
+    if "vision_admission_probes" in record:
+        placement["vision_admission_probes"] = record["vision_admission_probes"]
     return {
         "before_load_bytes": before,
         "after_load_bytes": value("device_bytes_after_load"),
@@ -596,6 +626,10 @@ def receipt_inputs(output: Path) -> tuple[dict, dict, dict, dict, dict, list[Pat
            "native accelerator and external guard readings were not observed")
     if route == "candle":
         check_cuda_placements((base, record), optimized)
+    if any("vision_admission_probes" in observed for observed in (base, record)):
+        demand(route == "candle" and optimized is True, "vision pressure is restricted to the CUDA optimized endpoint")
+        for observed in (base, record):
+            verify_cuda_vision_pressure(observed, run)
     receipt = {
         "schema_version": 1,
         "source_sha": commit,
@@ -696,6 +730,11 @@ VERIFIER_REPLAY_PATHS = {
     "scripts/tests/test_resolve_snapshot_paths.py",
 }
 VERIFIER_REPLAY_SCOPE = "qwen4-verifier-only"
+CUDA_PRESSURE_SCOPE = "qwen4-verifier-and-cuda-anchor"
+CUDA_PRESSURE_PROOF_PATHS = {
+    "crates/contracts/core-llm/core-llm-testkit/src/conversations.rs",
+    "crates/llm/candle-llm/examples/run_conversations.rs",
+}
 QWEN4_PROFILES = {"mlx": "qwen4-mlx", "candle": "qwen4-cuda"}
 QWEN4_JOBS = {
     "qwen4-mlx": "qwen4 / Qwen4-35B-A3B acceptance (MLX)",
@@ -718,7 +757,8 @@ def matrix_decisions(node: ast.FunctionDef) -> list[ast.AST]:
     # the subsequent row, numerical and registered-proof decisions unchanged.
     replay_metadata = {ast.dump(statement) for statement in ast.parse(
         'verifier.source(source_sha)\nclosure = verifier.source(source_sha)\n'
-        'verifier_replay = closure["scope"] == VERIFIER_REPLAY_SCOPE\n').body}
+        'verifier_replay = closure["scope"] == VERIFIER_REPLAY_SCOPE\n'
+        'verifier_replay = closure["scope"] in (VERIFIER_REPLAY_SCOPE, CUDA_PRESSURE_SCOPE)\n').body}
     loop_index = next(index for index, statement in enumerate(node.body) if isinstance(statement, ast.For))
     preflight = [statement for statement in node.body[:loop_index] if ast.dump(statement) not in replay_metadata]
     native_loop = node.body[loop_index]
@@ -740,11 +780,13 @@ def producer_contract(source_code: str) -> list[str]:
         "check_chat", "observed_memory", "receipt_inputs", "require_bound_native", "check_published_source",
         "check_cuda_placements", "git", "source_closure", "matrix_decisions", "producer_contract", "actions_jobs",
         "actions_job_errors", "failed_verifier_job", "legacy_chat_error", "matches_legacy_receipt",
+        "verify_cuda_vision_pressure", "native_source",
     }
     verifier_constants = {
         "CUDA_PLACEMENT_FIELDS", "VERIFIER_REPLAY_SOURCE", "VERIFIER_REPLAY_PATHS", "VERIFIER_REPLAY_SCOPE",
         "QWEN4_PROFILES", "QWEN4_JOBS", "QWEN4_BUILD_STEP", "QWEN4_UPLOAD_STEP", "VISIBLE_TOKEN_ERROR",
         "FIRST_TURN_THINKING_ERROR", "CUDA_PLACEMENT_ERROR", "VERIFIER_REPLAY_ERRORS",
+        "CUDA_PRESSURE_SCOPE", "CUDA_PRESSURE_PROOF_PATHS",
     }
     nodes = []
     seen = set()
@@ -776,14 +818,17 @@ def source_closure(observed: str, candidate: str) -> dict:
         demand(observed == VERIFIER_REPLAY_SOURCE and git("merge-base", observed, candidate) == observed,
                "candidate source differs from what was measured outside the reviewed verifier replay ancestry")
         changed = sorted(filter(None, git("diff", "--name-only", "--no-renames", "-z", observed, candidate, "--").split("\0")))
-        demand(changed and set(changed) <= VERIFIER_REPLAY_PATHS,
+        demand(changed and set(changed) <= VERIFIER_REPLAY_PATHS | CUDA_PRESSURE_PROOF_PATHS,
                f"candidate source differs from what was measured outside the approved verifier paths: {changed}")
+        pressure_paths = set(changed) & CUDA_PRESSURE_PROOF_PATHS
+        demand(not pressure_paths or pressure_paths == CUDA_PRESSURE_PROOF_PATHS,
+               "candidate CUDA pressure source must contain both reviewed proof paths")
         verifier = "scripts/release/qwen4_lora.py"
         if verifier in changed:
             demand(producer_contract(git("show", f"{observed}:{verifier}"))
                    == producer_contract(git("show", f"{candidate}:{verifier}")),
                    "candidate source changed the frozen Qwen 4 producer or numerical contract")
-        scope = VERIFIER_REPLAY_SCOPE
+        scope = CUDA_PRESSURE_SCOPE if pressure_paths else VERIFIER_REPLAY_SCOPE
     return {"scope": scope, "observed_source_sha": observed, "observed_tree": observed_tree,
             "candidate_source_sha": candidate, "publication_tree": publication_tree, "changed_paths": changed}
 
@@ -918,11 +963,20 @@ def matches_legacy_receipt(expected: dict, actual: dict, directory: Path) -> boo
 
 
 def require_bound_native(directory: Path, identity: dict, source_sha: str, disposition: dict,
-                         *, verifier_replay: bool) -> dict:
+                         *, verifier_replay: bool, pressure_required: bool = False) -> dict:
     actual = make_receipt(directory)
     demand(actual["source_sha"] == source_sha
            and actual["run_id"] == identity["run_id"] and actual["run_attempt"] == identity["run_attempt"],
            "native evidence is from a different source or run attempt")
+    memory = actual.get("memory", {})
+    pressure_witnesses = tuple("vision_admission_probes" in memory.get(case, {}) for case in ("base", "adapted"))
+    if pressure_required:
+        demand(disposition["github_conclusion"] == "success" and actual["backend"] == "candle"
+               and memory.get("endpoint") == "fully_optimized" and all(pressure_witnesses),
+               "candidate CUDA optimized observation needs both pressure receipts and a successful workflow")
+        disposition = disposition | {"verification": "native_cuda_pressure_on_publication_source"}
+    else:
+        demand(not any(pressure_witnesses), "CUDA pressure evidence is restricted to the exact publication source")
     path = directory / "lora-receipt.json"
     if disposition["github_conclusion"] == "success":
         expected = load(path)
@@ -967,6 +1021,18 @@ def registered_proof(directory: Path, artifact: dict, name: str, source_sha: str
             "receipt_sha256": sha256(directory / "receipt.json")}
 
 
+def native_source(directory: Path, source_sha: str, closure: dict) -> tuple[str, str, bool]:
+    observed = load(directory / "run.json")["commit"]
+    plan = load(directory / "plan.json")["lora"]
+    route = plan["route"]
+    pressure_required = observed != source_sha
+    demand(not pressure_required or (closure["scope"] == CUDA_PRESSURE_SCOPE
+           and observed == closure["candidate_source_sha"] and route == "candle"
+           and plan["optimized_anchor"] is True),
+           "only the exact publication candidate can supply a fresh CUDA optimized observation")
+    return route, observed, pressure_required
+
+
 def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> dict:
     """Aggregate only fully observed rows. The immutable release tag binds the matrix by inclusion."""
     root = root.resolve(strict=True)
@@ -975,7 +1041,7 @@ def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> d
     demand(SHA.fullmatch(source_sha) and re.fullmatch(r"runtime-[0-9]{4}\.[0-9]{2}\.[0-9]+", tag),
            "invalid qualification revision or final release tag")
     closure = verifier.source(source_sha)
-    verifier_replay = closure["scope"] == VERIFIER_REPLAY_SCOPE
+    verifier_replay = closure["scope"] in (VERIFIER_REPLAY_SCOPE, CUDA_PRESSURE_SCOPE)
     directory, reference = verified_archive(evidence["reference"], root, staging / "reference")
     verifier.artifact(reference, archive_path(root, evidence["reference"]), source_sha, QWEN4_WORKFLOW, "qwen4-reference")
     reference_path = directory / "lora-reference.json"
@@ -988,14 +1054,16 @@ def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> d
     optimized = {}
     for index, entry in enumerate(evidence["native"]):
         directory, identity = verified_archive(entry, root, staging / f"native-{index}")
-        route = load(directory / "plan.json")["lora"]["route"]
+        route, observed, pressure_required = native_source(directory, source_sha, closure)
         profile = QWEN4_PROFILES[route]
-        artifact_name = f"{profile}-{source_sha}-{identity['run_id']}-{identity['run_attempt']}"
-        disposition = verifier.artifact(identity, archive_path(root, entry), source_sha, QWEN4_WORKFLOW,
-                                        artifact_name, replay_profile=profile if verifier_replay else None)
-        result = require_bound_native(directory, identity, source_sha, disposition, verifier_replay=verifier_replay)
+        artifact_name = f"{profile}-{observed}-{identity['run_id']}-{identity['run_attempt']}"
+        replay = verifier_replay and not pressure_required
+        disposition = verifier.artifact(identity, archive_path(root, entry), observed, QWEN4_WORKFLOW,
+                                        artifact_name, replay_profile=profile if replay else None)
+        result = require_bound_native(directory, identity, observed, disposition,
+                                      verifier_replay=replay, pressure_required=pressure_required)
         pair = result["backend"], result["tier"]
-        identity = identity | {"observation": result["observation"]}
+        identity = identity | {"source_sha": observed, "observation": result["observation"]}
         if result["memory"]["endpoint"] == "fully_optimized":
             demand(pair not in optimized, f"duplicate optimized row {pair}")
             optimized[pair] = {"memory": result["memory"], "artifact": identity,
