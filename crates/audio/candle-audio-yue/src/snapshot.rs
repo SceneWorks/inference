@@ -114,6 +114,18 @@ pub fn lm_load_spec_with_cancel(
     requested: Option<Tier>,
     cancel: Option<CancelFlag>,
 ) -> LoadSpec {
+    lm_load_spec_with_options(dir, requested, cancel, None)
+}
+
+/// [`lm_load_spec_with_cancel`] with an optional explicit `cuda_graphs` override (`Some(false)`
+/// disables CUDA-graph stream/param-cache allocation at load time for E11 droppable-rung opt-out
+/// or optimized composition; `None` follows the process/device default).
+pub fn lm_load_spec_with_options(
+    dir: &Path,
+    requested: Option<Tier>,
+    cancel: Option<CancelFlag>,
+    cuda_graphs: Option<bool>,
+) -> LoadSpec {
     let mut spec = LoadSpec::from_weights_source(WeightsSource::Dir(dir.to_path_buf()));
     spec.quantize = match requested {
         Some(Tier::Q8) => Some(Quantize::Q8),
@@ -121,6 +133,7 @@ pub fn lm_load_spec_with_cancel(
         Some(Tier::Bf16) | None => None,
     };
     spec.cancel = cancel;
+    spec.cuda_graphs = cuda_graphs;
     spec
 }
 

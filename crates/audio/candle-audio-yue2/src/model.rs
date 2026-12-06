@@ -46,12 +46,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use candle_audio::candle_core::{DType, Device, Tensor, D};
+use candle_audio::cuda_graph::{
+    plan_cuda_graph_decode, CudaGraphGeometry, CudaGraphPlan, CudaGraphPlanRequest, CudaGraphPolicy,
+};
 use candle_audio::gen_core;
 use candle_llm::primitives::{
-    apply_rope, embed, sdpa_gqa, swiglu, AttnMask, KvCache, Rope, StaticKvCache,
+    apply_rope, embed, sdpa_gqa, swiglu, AttnMask, DevicePositions, DeviceRope, KvCache, Rope,
+    StaticKvCache,
 };
 #[cfg(test)]
 use candle_nn::VarBuilder;
+use candle_quant_kernels::DecodeAttnSpec;
 use serde_json::Value;
 
 use crate::inventory::ComponentId;
@@ -1715,6 +1720,303 @@ impl Yue2Lm {
             .map_err(backend("lm_head"))?;
         logits.squeeze(1).map_err(err)
     }
+
+    /// Geometry of one YuE2 AR decode session for E11 droppable-rung CUDA-graph workspace pricing
+    /// (`OPT-19`, `SW-7446`).
+    pub fn cuda_graph_geometry(&self, capacity: usize, cfg_branches: usize) -> CudaGraphGeometry {
+        CudaGraphGeometry {
+            num_layers: self.config.num_hidden_layers,
+            hidden_size: self.config.hidden_size as u64,
+            intermediate_size: self.config.intermediate_size as u64,
+            query_heads: self.config.num_attention_heads as u64,
+            head_dim: self.config.head_dim as u64,
+            vocab_size: self.config.vocab_size as u64,
+            staged_vocab_size: self.config.vocab_size as u64,
+            element_bytes: self.dtype.size_in_bytes() as u64,
+            capacity: capacity as u64,
+            batch_rows_per_shape: cfg_branches.max(1) as u64,
+            captured_shapes: 1,
+        }
+    }
+
+    /// Model-specific capture blocker, or `None` when this [`Yue2Lm`] instance can record a
+    /// capture-safe AR decode step (`OPT-19`).
+    pub fn cuda_graph_blocker(&self) -> Option<&'static str> {
+        if self.ar_offloaded {
+            return Some("ar_offloaded");
+        }
+        if self.layer_residency.is_host_streamed() {
+            return Some("host_streamed");
+        }
+        if self.fp8.is_some() {
+            return Some("fp8_ar_host_quant");
+        }
+        if !candle_quant_kernels::decode_attention::served_dtype(self.dtype) {
+            return Some("decode_attention_dtype");
+        }
+        if self.config.head_dim > candle_quant_kernels::DECODE_ATTN_MAX_HEAD_DIM {
+            return Some("decode_attention_head_dim");
+        }
+        if candle_quant_kernels::decode_attention::available(&self.device).is_err() {
+            return Some("decode_attention_unavailable");
+        }
+        None
+    }
+
+    /// Plan whether to engage CUDA-graph AR decode as an E11 `equiv-speed-droppable` rung for a
+    /// session with KV `capacity` and `cfg_branches` (`1` or `2`).
+    ///
+    /// Skips cleanly with zero workspace bytes under [`LayerResidency::HostStreamed`], off-CUDA
+    /// (CPU/Metal), when `policy == CudaGraphPolicy::Disabled`, when the process switch disables
+    /// CUDA graphs, when experimental FP8 AR is active, or when available VRAM headroom is below
+    /// the priced graph workspace.
+    pub fn plan_cuda_graph_decode(
+        &self,
+        capacity: usize,
+        cfg_branches: usize,
+        policy: CudaGraphPolicy,
+        available_budget_bytes: Option<u64>,
+    ) -> CudaGraphPlan {
+        let on_cuda = cfg!(feature = "cuda") && self.device.is_cuda();
+        let process_switch_enabled = candle_llm::decode::cuda_graphs_default_for(on_cuda);
+        let budget = effective_cuda_graph_budget(&self.device, available_budget_bytes);
+        self.plan_cuda_graph_decode_for_target(
+            capacity,
+            cfg_branches,
+            policy,
+            budget,
+            on_cuda,
+            process_switch_enabled,
+        )
+    }
+
+    /// Target-parameterized planner seam used by [`Self::plan_cuda_graph_decode`] and portable
+    /// CPU tests verifying CUDA-target budget and eligibility gates without GPU hardware.
+    pub(crate) fn plan_cuda_graph_decode_for_target(
+        &self,
+        capacity: usize,
+        cfg_branches: usize,
+        policy: CudaGraphPolicy,
+        available_budget_bytes: Option<u64>,
+        on_cuda: bool,
+        process_switch_enabled: bool,
+    ) -> CudaGraphPlan {
+        let model_blocker = if on_cuda {
+            if self.ar_offloaded {
+                Some("ar_offloaded")
+            } else if self.fp8.is_some() {
+                Some("fp8_ar_host_quant")
+            } else if !candle_quant_kernels::decode_attention::served_dtype(self.dtype) {
+                Some("decode_attention_dtype")
+            } else if self.config.head_dim > candle_quant_kernels::DECODE_ATTN_MAX_HEAD_DIM {
+                Some("decode_attention_head_dim")
+            } else if self.device.is_cuda()
+                && candle_quant_kernels::decode_attention::available(&self.device).is_err()
+            {
+                Some("decode_attention_unavailable")
+            } else {
+                None
+            }
+        } else {
+            self.cuda_graph_blocker()
+        };
+        plan_cuda_graph_decode(&CudaGraphPlanRequest {
+            policy,
+            on_cuda,
+            optimized_composition: self.layer_residency.is_host_streamed(),
+            process_switch_enabled,
+            model_blocker,
+            available_budget_bytes,
+            geometry: self.cuda_graph_geometry(capacity, cfg_branches),
+        })
+    }
+
+    /// Lift this model's RoPE inverse frequencies onto `&self.device` for device-position AR
+    /// decode steps. Only constructed when CUDA-graph decode is engaged (zero bytes when skipped).
+    pub(crate) fn device_rope(&self) -> candle_llm::error::Result<DeviceRope> {
+        DeviceRope::new(&self.rope, &self.device)
+    }
+
+    /// Capture-safe `B=1` single-token AR decode step reading all positions from device-staged
+    /// buffers (`DevicePositions` + `DeviceRope` + `StaticKvCache::update_at` +
+    /// `candle_quant_kernels::decode_attention`). Returns `[1, vocab]` logits in `self.dtype`.
+    pub(crate) fn decode_device_step(
+        &self,
+        ids: &Tensor,
+        cache: &mut StaticKvCache,
+        positions: &DevicePositions,
+        device_rope: &DeviceRope,
+    ) -> candle_llm::error::Result<Tensor> {
+        if self.ar_offloaded {
+            return Err(candle_llm::error::Error::Msg(
+                "YuE2 forward: the AR path is offloaded".into(),
+            ));
+        }
+        if self.layer_residency.is_host_streamed() {
+            return Err(candle_llm::error::Error::Unsupported(
+                "YuE2 device-positions step requires resident layers".into(),
+            ));
+        }
+        if self.fp8.is_some() {
+            return Err(candle_llm::error::Error::Unsupported(
+                "YuE2 device-positions step is disabled under experimental FP8 AR".into(),
+            ));
+        }
+        let mut x = embed(&self.embed_tokens, ids)?;
+        let pos = positions.rope_positions(1)?;
+        let (cos, sin) = device_rope.cos_sin(&pos, self.dtype)?;
+        let start = positions.start()?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let p = &layer.ar;
+            let normed = rms_norm(&x, &p.attn_norm, self.config.rms_norm_eps)?;
+            let (q, k, v) = p
+                .attn
+                .project_qkv(&normed, &cos, &sin)
+                .map_err(gen_err_to_llm)?;
+            let (k_buf, v_buf) = cache.update_at(i, &k, &v, &start)?;
+            let attn = candle_quant_kernels::decode_attention(
+                &q,
+                &k_buf,
+                &v_buf,
+                &start,
+                DecodeAttnSpec {
+                    scale: p.attn.scale(),
+                    softcap: None,
+                    window: None,
+                },
+            )?;
+            let out = p.attn.project_out(&attn).map_err(gen_err_to_llm)?;
+            x = (&x + out)?;
+            let normed = rms_norm(&x, &p.mlp_norm, self.config.rms_norm_eps)?;
+            let mlp_out = p.mlp.forward(&normed).map_err(gen_err_to_llm)?;
+            x = (&x + mlp_out)?;
+        }
+        let last = rms_norm(&x, &self.norm, self.config.rms_norm_eps)?;
+        note_ar_proj_call();
+        let logits = self.lm_head.forward(&last, None)?;
+        Ok(logits.squeeze(1)?)
+    }
+
+    /// Capture-safe batched `B=2` CFG single-token AR decode step reusing the two existing `B=1`
+    /// `StaticKvCache`s (`SW-7445` composition) with zero extra KV allocation or padding.
+    ///
+    /// `ids` is `[1, 1]` `u32` (replicated on-device to `[2, 1]`), `cfg_rope_pos` is `[2]` `f32`
+    /// (`[pos_offset, neg_offset]`) staged outside capture. Returns `[2, vocab]` logits in
+    /// `self.dtype` (row 0 = conditional, row 1 = unconditional).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_cfg_device_step(
+        &self,
+        ids: &Tensor,
+        positive: &mut StaticKvCache,
+        negative: &mut StaticKvCache,
+        pos_positions: &DevicePositions,
+        neg_positions: &DevicePositions,
+        cfg_rope_pos: &Tensor,
+        device_rope: &DeviceRope,
+    ) -> candle_llm::error::Result<Tensor> {
+        if self.ar_offloaded {
+            return Err(candle_llm::error::Error::Msg(
+                "YuE2 forward: the AR path is offloaded".into(),
+            ));
+        }
+        if self.layer_residency.is_host_streamed() {
+            return Err(candle_llm::error::Error::Unsupported(
+                "YuE2 CFG device-positions step requires resident layers".into(),
+            ));
+        }
+        if self.fp8.is_some() {
+            return Err(candle_llm::error::Error::Unsupported(
+                "YuE2 CFG device-positions step is disabled under experimental FP8 AR".into(),
+            ));
+        }
+        let input = ids.repeat((2, 1))?;
+        let mut x = embed(&self.embed_tokens, &input)?;
+        let (cos, sin) = device_rope.cos_sin(cfg_rope_pos, self.dtype)?;
+        let shape = (2, 1, self.config.head_dim);
+        let (cos, sin) = (cos.reshape(shape)?, sin.reshape(shape)?);
+        let pos_start = pos_positions.start()?;
+        let neg_start = neg_positions.start()?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let p = &layer.ar;
+            let normed = rms_norm(&x, &p.attn_norm, self.config.rms_norm_eps)?;
+            let (q, k, v) = p
+                .attn
+                .project_qkv(&normed, &cos, &sin)
+                .map_err(gen_err_to_llm)?;
+            let spec = DecodeAttnSpec {
+                scale: p.attn.scale(),
+                softcap: None,
+                window: None,
+            };
+
+            let q_pos = q.narrow(0, 0, 1)?.contiguous()?;
+            let k_pos = k.narrow(0, 0, 1)?;
+            let v_pos = v.narrow(0, 0, 1)?;
+            let (pos_k, pos_v) = positive.update_at(i, &k_pos, &v_pos, &pos_start)?;
+            let attn_pos =
+                candle_quant_kernels::decode_attention(&q_pos, &pos_k, &pos_v, &pos_start, spec)?;
+
+            let q_neg = q.narrow(0, 1, 1)?.contiguous()?;
+            let k_neg = k.narrow(0, 1, 1)?;
+            let v_neg = v.narrow(0, 1, 1)?;
+            let (neg_k, neg_v) = negative.update_at(i, &k_neg, &v_neg, &neg_start)?;
+            let attn_neg =
+                candle_quant_kernels::decode_attention(&q_neg, &neg_k, &neg_v, &neg_start, spec)?;
+
+            let attn = Tensor::cat(&[&attn_pos, &attn_neg], 0)?;
+            let out = p.attn.project_out(&attn).map_err(gen_err_to_llm)?;
+            x = (&x + out)?;
+            let normed = rms_norm(&x, &p.mlp_norm, self.config.rms_norm_eps)?;
+            let mlp_out = p.mlp.forward(&normed).map_err(gen_err_to_llm)?;
+            x = (&x + mlp_out)?;
+        }
+        let last = rms_norm(&x, &self.norm, self.config.rms_norm_eps)?;
+        note_ar_proj_call();
+        let logits = self.lm_head.forward(&last, None)?;
+        Ok(logits.squeeze(1)?)
+    }
+}
+
+fn gen_err_to_llm(e: gen_core::Error) -> candle_llm::error::Error {
+    match e {
+        gen_core::Error::Unsupported(m) => candle_llm::error::Error::Unsupported(m),
+        gen_core::Error::Canceled => candle_llm::error::Error::Canceled,
+        other => candle_llm::error::Error::Msg(other.to_string()),
+    }
+}
+
+/// Resolve effective available VRAM headroom for the droppable CUDA-graph rung: an explicit
+/// caller budget wins, else the tighter of `SCENEWORKS_LLM_AVAILABLE_MEMORY_BYTES` and live CUDA
+/// free memory (`None` when neither constrains the run).
+fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option<u64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let override_bytes = candle_llm::core_llm::operational_memory_override()
+        .ok()
+        .flatten();
+    #[cfg(feature = "cuda")]
+    let live_free = if device.is_cuda() {
+        device.as_cuda_device().ok().and_then(|d| {
+            let context = d.cuda_stream().context();
+            context.bind_to_thread().ok()?;
+            let (free, _total) = context.mem_get_info().ok()?;
+            Some((free as u64).saturating_sub(256 * 1024 * 1024))
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let live_free: Option<u64> = {
+        let _ = device;
+        None
+    };
+    match (override_bytes, live_free) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 #[cfg(all(test, any(feature = "cuda", feature = "metal")))]
@@ -2848,6 +3150,136 @@ mod tests {
                 (0, LayerPathSlot::Nar, false),
                 (0, LayerPathSlot::Ar, false),
             ]
+        );
+    }
+
+    /// OPT-19 (SW-7446) AC2: E11 droppable-rung CUDA-graph planning engages in the CUDA resident
+    /// anchor when VRAM headroom covers the priced workspace, and skips cleanly with zero
+    /// workspace bytes under `HostStreamed`, tight budget, explicit opt-out, process switch off,
+    /// off-CUDA, or AR offload. Weights-free (zero forward compute).
+    #[test]
+    fn cuda_graph_plan_engages_resident_cuda_and_skips_streamed_budget_and_off_cuda() {
+        use candle_audio::cuda_graph::{CudaGraphPolicy, CudaGraphSkipReason};
+
+        let mut resident = synthetic::model(MotPaths::Ar);
+        // Live CPU device always skips with zero workspace bytes.
+        let live_cpu = resident.plan_cuda_graph_decode(64, 2, CudaGraphPolicy::Auto, None);
+        assert!(!live_cpu.engaged());
+        assert_eq!(live_cpu.workspace_bytes(), 0);
+        assert_eq!(live_cpu.skip_reason(), Some(CudaGraphSkipReason::OffCuda));
+
+        for cfg_branches in [1usize, 2] {
+            let engaged = resident.plan_cuda_graph_decode_for_target(
+                64,
+                cfg_branches,
+                CudaGraphPolicy::Auto,
+                Some(256 * 1024 * 1024),
+                true,
+                true,
+            );
+            assert!(engaged.engaged(), "branches={cfg_branches}");
+            let required = engaged.workspace_bytes();
+            assert!(required > 0);
+            assert_eq!(engaged.skip_reason(), None);
+
+            // Exact budget engages; 1 byte short skips with zero workspace bytes.
+            let exact = resident.plan_cuda_graph_decode_for_target(
+                64,
+                cfg_branches,
+                CudaGraphPolicy::Auto,
+                Some(required),
+                true,
+                true,
+            );
+            assert!(exact.engaged());
+            let tight = resident.plan_cuda_graph_decode_for_target(
+                64,
+                cfg_branches,
+                CudaGraphPolicy::Auto,
+                Some(required - 1),
+                true,
+                true,
+            );
+            assert!(!tight.engaged());
+            assert_eq!(tight.workspace_bytes(), 0);
+            assert_eq!(
+                tight.skip_reason(),
+                Some(CudaGraphSkipReason::InsufficientBudget {
+                    required_bytes: required,
+                    available_bytes: required - 1,
+                })
+            );
+
+            // Explicit opt-out skips with zero workspace bytes.
+            let disabled = resident.plan_cuda_graph_decode_for_target(
+                64,
+                cfg_branches,
+                CudaGraphPolicy::Disabled,
+                Some(256 * 1024 * 1024),
+                true,
+                true,
+            );
+            assert!(!disabled.engaged());
+            assert_eq!(disabled.workspace_bytes(), 0);
+            assert_eq!(
+                disabled.skip_reason(),
+                Some(CudaGraphSkipReason::ExplicitlyDisabled)
+            );
+
+            // Process switch off skips with zero workspace bytes.
+            let switch_off = resident.plan_cuda_graph_decode_for_target(
+                64,
+                cfg_branches,
+                CudaGraphPolicy::Auto,
+                Some(256 * 1024 * 1024),
+                true,
+                false,
+            );
+            assert!(!switch_off.engaged());
+            assert_eq!(switch_off.workspace_bytes(), 0);
+            assert_eq!(
+                switch_off.skip_reason(),
+                Some(CudaGraphSkipReason::ProcessSwitchDisabled)
+            );
+        }
+
+        // AR offloaded to host blocks capture with zero workspace bytes.
+        resident.ar_offloaded = true;
+        let offloaded = resident.plan_cuda_graph_decode_for_target(
+            64,
+            1,
+            CudaGraphPolicy::Auto,
+            Some(256 * 1024 * 1024),
+            true,
+            true,
+        );
+        assert!(!offloaded.engaged());
+        assert_eq!(offloaded.workspace_bytes(), 0);
+        assert_eq!(
+            offloaded.skip_reason(),
+            Some(CudaGraphSkipReason::ModelUnsupported("ar_offloaded"))
+        );
+
+        // Host-streamed optimized composition ALWAYS skips with zero workspace bytes.
+        let streamed = synthetic::model_on_with_residency(
+            MotPaths::Ar,
+            &Device::Cpu,
+            DType::F32,
+            LayerResidency::SINGLE_LAYER,
+        );
+        let streamed_plan = streamed.plan_cuda_graph_decode_for_target(
+            64,
+            2,
+            CudaGraphPolicy::Auto,
+            Some(1024 * 1024 * 1024),
+            true,
+            true,
+        );
+        assert!(!streamed_plan.engaged());
+        assert_eq!(streamed_plan.workspace_bytes(), 0);
+        assert_eq!(
+            streamed_plan.skip_reason(),
+            Some(CudaGraphSkipReason::OptimizedComposition)
         );
     }
 }

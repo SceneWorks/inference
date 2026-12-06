@@ -87,6 +87,7 @@
 use std::path::{Path, PathBuf};
 
 use candle_audio::candle_core::{DType, Device};
+use candle_audio::cuda_graph::CudaGraphPolicy;
 use candle_audio::gen_core::{
     self, ArtifactRecord, AudioParams, AudioTrack, GenerationMemory, GenerationOutput,
     GenerationReport, GenerationRequest, GenerationWarning, Generator, LoadShape, LoadSpec,
@@ -712,28 +713,38 @@ pub fn memory_options(
             .map_err(|e| invalid(format!("memory.decode_tile_edge: {e}")))?,
     };
     let lifetimes = crate::weight_plan::yue2_component_lifetimes(stage_residency);
+    let cuda_graphs = if layer_residency.is_host_streamed() {
+        CudaGraphPolicy::Disabled
+    } else {
+        base.cuda_graphs
+    };
     Ok(Some(EngineOptions {
         nar: NarOptions::from_component_lifetimes(&lifetimes, query_tile),
         decode,
         layer_residency,
+        cuda_graphs,
     }))
 }
 
 /// The engine's own memory controls for `spec`: the offload policy's AR offload derived via
 /// shared [`candle_audio::residency::ComponentLifetimes`], the historical query tiles, the
-/// production decode tiling, and the load shape's layer residency (`OPT-20`).
+/// production decode tiling, the load shape's layer residency (`OPT-20`), and the E11 droppable
+/// CUDA-graph policy (`OPT-19`, disabled in optimized `DeferredMaterialization` composition).
 pub fn engine_options(spec: &LoadSpec) -> EngineOptions {
     let lifetimes = crate::weight_plan::yue2_component_lifetimes(
         spec.offload_policy == OffloadPolicy::Sequential,
     );
-    let layer_residency = match spec.load_shape {
-        LoadShape::EagerMaterialization => LayerResidency::Resident,
-        LoadShape::DeferredMaterialization => LayerResidency::SINGLE_LAYER,
+    let (layer_residency, cuda_graphs) = match spec.load_shape {
+        LoadShape::EagerMaterialization => (LayerResidency::Resident, CudaGraphPolicy::Auto),
+        LoadShape::DeferredMaterialization => {
+            (LayerResidency::SINGLE_LAYER, CudaGraphPolicy::Disabled)
+        }
     };
     EngineOptions {
         nar: NarOptions::from_component_lifetimes(&lifetimes, QueryTile::Upstream),
         decode: DecodeOptions::production(),
         layer_residency,
+        cuda_graphs,
     }
 }
 
@@ -1165,8 +1176,30 @@ fn resolve_spec(
     Ok((dirs, GenerationConfig::default(), tier))
 }
 
+/// Whether this load should open a dedicated non-blocking CUDA stream (via `candle_llm::select_device`)
+/// so `GraphRunner` can capture CUDA graphs (`OPT-19`). Disabled under `DeferredMaterialization`
+/// (optimized composition), experimental FP8 AR (host-side quantization), off-CUDA, or when the
+/// process CUDA-graph switch is off.
+pub(crate) fn should_open_cuda_graph_stream(
+    spec: &LoadSpec,
+    cuda_build: bool,
+    process_switch_enabled: bool,
+) -> bool {
+    cuda_build
+        && process_switch_enabled
+        && spec.load_shape == LoadShape::EagerMaterialization
+        && spec.yue2_ar_mode == Yue2ArMode::Native
+}
+
 fn device_and_dtypes(spec: &LoadSpec) -> gen_core::Result<(Device, DType, DType)> {
-    let device = candle_audio::default_device().map_err(gen_core::Error::from)?;
+    let cuda_build = cfg!(feature = "cuda");
+    let process_enabled = candle_llm::decode::cuda_graphs_default_for(cuda_build);
+    let device = if should_open_cuda_graph_stream(spec, cuda_build, process_enabled) {
+        let _scope = candle_llm::decode::cuda_graphs_scope(Some(true));
+        candle_llm::select_device().map_err(gen_core::Error::backend)?
+    } else {
+        candle_audio::default_device().map_err(gen_core::Error::from)?
+    };
     let dtypes = stage_dtypes(spec, &device)?;
     Ok((device, dtypes.0, dtypes.1))
 }

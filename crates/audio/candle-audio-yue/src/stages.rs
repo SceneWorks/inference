@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use candle_audio::cuda_graph::CudaGraphPolicy;
 use candle_audio::gen_core;
 
 use crate::codec::CodecDecoder;
@@ -31,9 +32,26 @@ pub type Stage1ResidencyLoader = Arc<
         + Send
         + Sync,
 >;
+/// A residency- and CUDA-graph-policy-aware stage-1 loader (`OPT-19` × `OPT-20`).
+pub type Stage1PolicyLoader = Arc<
+    dyn Fn(
+            &Assets,
+            Option<Tier>,
+            LayerResidency,
+            CudaGraphPolicy,
+        ) -> gen_core::Result<Box<dyn Stage1Model>>
+        + Send
+        + Sync,
+>;
 /// A stage-2 loader (`None` tier = detect from the staged snapshot).
 pub type Stage2Loader =
     Arc<dyn Fn(&Assets, Option<Tier>) -> gen_core::Result<Box<dyn Stage2Model>> + Send + Sync>;
+/// A CUDA-graph-policy-aware stage-2 loader (`OPT-19`).
+pub type Stage2PolicyLoader = Arc<
+    dyn Fn(&Assets, Option<Tier>, CudaGraphPolicy) -> gen_core::Result<Box<dyn Stage2Model>>
+        + Send
+        + Sync,
+>;
 /// A codec-decoder loader.
 pub type CodecLoader =
     Arc<dyn Fn(&Assets) -> gen_core::Result<Box<dyn CodecDecoder>> + Send + Sync>;

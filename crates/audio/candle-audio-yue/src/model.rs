@@ -615,7 +615,9 @@ pub fn load_variant(variant: Variant, spec: &LoadSpec) -> gen_core::Result<Box<d
         descriptor: descriptor_for(variant),
         engine: YueEngine::new(variant, assets, tier, stages)
             .with_stage1_residency(residency)
-            .with_stage1_residency_loader(Arc::new(crate::stage1::load_with_residency)),
+            .with_stage1_residency_loader(Arc::new(crate::stage1::load_with_residency))
+            .with_stage1_policy_loader(Arc::new(crate::stage1::load_with_residency_and_policy))
+            .with_stage2_policy_loader(Arc::new(crate::stage2::load_with_policy)),
     }))
 }
 
@@ -1113,5 +1115,42 @@ mod tests {
             ),
             Err(gen_core::Error::Unsupported(_))
         ));
+    }
+
+    /// OPT-19 (SW-7446) AC2: `DeferredMaterialization` and per-request host-streamed residency
+    /// always disable CUDA graphs on `YueEngine`, whereas eager resident loads default to `Auto`.
+    #[test]
+    fn deferred_load_shape_and_host_streaming_disable_cuda_graphs_on_yue_engine() {
+        use candle_audio::cuda_graph::CudaGraphPolicy;
+
+        let dir = PathBuf::from("/tmp/yue-policy");
+        let base_spec = LoadSpec::new(WeightsSource::Dir(dir.join("s1")))
+            .with_component(STAGE2_COMPONENT_ID, WeightsSource::Dir(dir.join("s2")))
+            .with_component(XCODEC_COMPONENT_ID, WeightsSource::Dir(dir.join("xc")));
+
+        let eager = load_with_stages(cot(), &base_spec, StageSet::stubs()).unwrap();
+        assert_eq!(eager.engine().cuda_graphs(), CudaGraphPolicy::Auto);
+        assert_eq!(
+            eager
+                .engine()
+                .effective_cuda_graphs(LayerResidency::Resident),
+            CudaGraphPolicy::Auto
+        );
+        assert_eq!(
+            eager
+                .engine()
+                .effective_cuda_graphs(LayerResidency::SINGLE_LAYER),
+            CudaGraphPolicy::Disabled
+        );
+
+        let deferred_spec = base_spec.with_load_shape(LoadShape::DeferredMaterialization);
+        let deferred = load_with_stages(cot(), &deferred_spec, StageSet::stubs()).unwrap();
+        assert_eq!(deferred.engine().cuda_graphs(), CudaGraphPolicy::Disabled);
+        assert_eq!(
+            deferred
+                .engine()
+                .effective_cuda_graphs(LayerResidency::Resident),
+            CudaGraphPolicy::Disabled
+        );
     }
 }

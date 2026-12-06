@@ -95,6 +95,22 @@ pub fn load_with_residency(
     )?))
 }
 
+/// Production loader under an explicit [`LayerResidency`] (`OPT-20`) and E11 droppable-rung
+/// [`candle_audio::cuda_graph::CudaGraphPolicy`] (`OPT-19`, `SW-7446`).
+pub fn load_with_residency_and_policy(
+    assets: &Assets,
+    tier: Option<Tier>,
+    residency: LayerResidency,
+    cuda_graphs: candle_audio::cuda_graph::CudaGraphPolicy,
+) -> gen_core::Result<Box<dyn Stage1Model>> {
+    Ok(Box::new(Stage1Lm::load_with_residency_and_policy(
+        &assets.stage1,
+        tier,
+        residency,
+        cuda_graphs,
+    )?))
+}
+
 /// The weights-free stub loader (the seam test's double).
 pub fn load_stub(_assets: &Assets, _tier: Option<Tier>) -> gen_core::Result<Box<dyn Stage1Model>> {
     Ok(Box::new(StubStage1::default()))

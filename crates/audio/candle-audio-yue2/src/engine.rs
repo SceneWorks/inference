@@ -56,13 +56,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use candle_audio::candle_core::{DType, Device, DeviceLocation};
+use candle_audio::cuda_graph::CudaGraphPolicy;
 use candle_audio::gen_core;
 use serde_json::{json, Map, Value};
 
 use crate::decode::{decode_latents, DecodeMode, DecodeOptions, DecodedAudio};
 use crate::fp8::{self, ArPrecision};
 use crate::generate::{
-    generate_semantic as semantic_decode, plan_score, stage_rng, timing_of, DecodeObserver, Hooks,
+    generate_semantic_with_graph_policy as semantic_decode, plan_score_with_graph_policy,
+    stage_rng, timing_of, DecodeObserver, Hooks,
 };
 use crate::inventory::{Closure, Component, ComponentId, VaeVariant};
 use crate::latent::AcousticLatents;
@@ -369,10 +371,11 @@ impl EngineHooks<'_> {
 /// The effective-configuration keys that record memory controls ([`EngineOptions`]). None
 /// changes a result, so no run, stage or cached-decode identity binds them
 /// ([`Yue2Engine::identity_config`]); `config.json` records them.
-pub const MEMORY_CONFIG_KEYS: [&str; 6] = [
+pub const MEMORY_CONFIG_KEYS: [&str; 7] = [
     "offload_ar",
     "query_tile",
     "layer_residency",
+    "cuda_graphs",
     "vae_decode",
     "vae_core_frames",
     "vae_halo_frames",
@@ -388,15 +391,19 @@ pub struct EngineOptions {
     pub decode: DecodeOptions,
     /// MoT decoder layer residency (`OPT-20`: resident or host-streamed bounded window).
     pub layer_residency: LayerResidency,
+    /// E11 droppable-rung CUDA-graph AR decode policy (`OPT-19`, `SW-7446`).
+    pub cuda_graphs: CudaGraphPolicy,
 }
 
 impl Default for EngineOptions {
-    /// Upstream's off-CUDA acoustic defaults, production decode tiling, and resident MoT layers.
+    /// Upstream's off-CUDA acoustic defaults, production decode tiling, resident MoT layers, and
+    /// `Auto` droppable CUDA-graph AR decode policy.
     fn default() -> Self {
         Self {
             nar: NarOptions::default(),
             decode: DecodeOptions::production(),
             layer_residency: LayerResidency::Resident,
+            cuda_graphs: CudaGraphPolicy::Auto,
         }
     }
 }
@@ -1246,6 +1253,7 @@ impl Yue2Engine {
             "offload_ar": options.nar.offload_ar,
             "query_tile": query_tile,
             "layer_residency": options.layer_residency.to_json(),
+            "cuda_graphs": options.cuda_graphs.to_json(),
             "decoder_release": variant_name(settings.decoder),
             "token_rng": "splitmix64 per stage from the request seed",
             "noise": "splitmix64 box-muller from the request seed",
@@ -1406,6 +1414,17 @@ impl Yue2Engine {
         generation: &GenerationConfig,
         hooks: &mut EngineHooks<'_>,
     ) -> gen_core::Result<SymbolicPlan> {
+        self.plan_with_graph_policy(request, generation, self.options.cuda_graphs, hooks)
+    }
+
+    /// [`Yue2Engine::plan`] with an explicit E11 droppable-rung [`CudaGraphPolicy`] (`OPT-19`).
+    pub fn plan_with_graph_policy(
+        &self,
+        request: &SongRequest,
+        generation: &GenerationConfig,
+        cuda_graphs: CudaGraphPolicy,
+        hooks: &mut EngineHooks<'_>,
+    ) -> gen_core::Result<SymbolicPlan> {
         hooks.check_cancel()?;
         hooks.observer.on_stage(Stage::Plan, StageEvent::Started);
         let plan = match SymbolicPlan::prepare(request.clone(), &self.tokenizer).map_err(msg)? {
@@ -1435,11 +1454,13 @@ impl Yue2Engine {
                     stage: Stage::Plan,
                     observer: &mut *hooks.observer,
                 };
-                let (plan, _) = plan_score(
+                let (plan, _) = plan_score_with_graph_policy(
                     nar.lm(),
                     planning,
                     &self.tokenizer,
                     generation,
+                    cuda_graphs,
+                    None,
                     &mut rng,
                     Hooks {
                         cancelled: hooks.cancelled,
@@ -1481,6 +1502,18 @@ impl Yue2Engine {
         generation: &GenerationConfig,
         hooks: &mut EngineHooks<'_>,
     ) -> gen_core::Result<SemanticResult> {
+        self.generate_semantic_with_graph_policy(plan, generation, self.options.cuda_graphs, hooks)
+    }
+
+    /// [`Yue2Engine::generate_semantic`] with an explicit E11 droppable-rung [`CudaGraphPolicy`]
+    /// (`OPT-19`).
+    pub fn generate_semantic_with_graph_policy(
+        &self,
+        plan: &SymbolicPlan,
+        generation: &GenerationConfig,
+        cuda_graphs: CudaGraphPolicy,
+        hooks: &mut EngineHooks<'_>,
+    ) -> gen_core::Result<SemanticResult> {
         hooks.check_cancel()?;
         hooks
             .observer
@@ -1503,6 +1536,8 @@ impl Yue2Engine {
             plan,
             &conditioning,
             generation,
+            cuda_graphs,
+            None,
             &mut rng,
             Hooks {
                 cancelled: hooks.cancelled,
@@ -1675,8 +1710,10 @@ impl Yue2Engine {
     ) -> gen_core::Result<SongResult> {
         let start = Instant::now();
         self.check_decoder_available(settings.decoder)?;
-        let _residency = self.enter_layer_residency(self.options_for(settings).layer_residency)?;
-        let plan = self.plan(request, &settings.generation, hooks)?;
+        let options = self.options_for(settings);
+        let _residency = self.enter_layer_residency(options.layer_residency)?;
+        let plan =
+            self.plan_with_graph_policy(request, &settings.generation, options.cuda_graphs, hooks)?;
         self.generate_from_plan_timed(plan, settings, hooks, start)
     }
 
@@ -1741,7 +1778,12 @@ impl Yue2Engine {
         start: Instant,
     ) -> gen_core::Result<SongResult> {
         let options = self.options_for(settings);
-        let semantic = self.generate_semantic(&plan, &settings.generation, hooks)?;
+        let semantic = self.generate_semantic_with_graph_policy(
+            &plan,
+            &settings.generation,
+            options.cuda_graphs,
+            hooks,
+        )?;
         let synthesis =
             self.synthesize_with(&semantic, &settings.generation, &options.nar, hooks)?;
         hooks.check_cancel()?;
@@ -1888,6 +1930,7 @@ mod identity_tests {
                 },
                 decode: DecodeOptions::tiled(3).unwrap(),
                 layer_residency: LayerResidency::SINGLE_LAYER,
+                cuda_graphs: CudaGraphPolicy::Disabled,
             }),
             ..plain.clone()
         };
