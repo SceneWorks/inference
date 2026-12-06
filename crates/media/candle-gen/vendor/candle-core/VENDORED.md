@@ -1,5 +1,12 @@
 # Vendored `candle-core` — CUDA-graph parameter cache (sc-24441)
 
+SW-7442 (`OPT-15`, 2026-12-06): `src/cuda_backend/device.rs` and `src/cuda_backend/mod.rs` add
+the scoped thread-local `CudaDevice::with_async_h2d_staging` / `CudaH2dStagingSink` seam used by
+`candle-layers::pinned_prefetch::PinnedBlockPrefetcher` and `CandleBlockStack` for E11 droppable
+double-buffered pinned H2D block prefetch when `window_size >= 2`. With no active staging scope
+(including 1-block optimized composition, resident passes, and off-CUDA), `alloc_zeros`, `clone_htod`,
+and `memcpy_htod` take the unchanged single-stream path with zero overhead.
+
 SW-6925 adds `src/cuda_backend/proof_pool.rs` and two constructor calls. The explicit
 `SCENEWORKS_CUDA_PROOF_POOL_BYTES` byte count installs a private CUDA stream-ordered
 pool with driver-enforced `CUmemPoolProps.maxSize` before streams/library handles
