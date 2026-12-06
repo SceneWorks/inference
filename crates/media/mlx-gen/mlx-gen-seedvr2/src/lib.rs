@@ -21,9 +21,10 @@
 //! `VideoClip` frame sequence → [`GenerationOutput::Video`](mlx_gen::GenerationOutput).
 //!
 //! ## Status
-//! Image + video engine complete (sc-4813 + sc-4814). HD spatial tiling (composing `VAETiler` with
-//! temporal chunking) is a tracked follow-up; the budget sizer + per-frame fallback bound memory
-//! across the realistic operating range and refuse over-budget HD catchably.
+//! Image + video engine complete (sc-4813 + sc-4814), with HD spatial tiling parity
+//! (`LatentCodec::decode_tiled` / `mlx_gen::vae_tiling::tiled_decode` and spatial-tile grids
+//! composed with temporal chunking), staged VAE/DiT residency, and 1-block [`mlx_gen::block_stack::MlxBlockStack`]
+//! DiT streaming (`SW-7450` / `OPT-23`).
 
 pub mod color;
 pub mod config;
@@ -35,7 +36,10 @@ pub mod vae;
 pub mod video;
 pub mod weight_plan;
 
-pub use pipeline::{Seedvr2Driver, Seedvr2Forward, Seedvr2Pipeline, TIMESTEP};
+pub use pipeline::{
+    Seedvr2Driver, Seedvr2Forward, Seedvr2Pipeline, Seedvr2ResidencyConfig,
+    Seedvr2StageStatsSnapshot, Seedvr2StagedPipeline, TIMESTEP,
+};
 pub use video::{Seedvr2OutputLifecycle, Seedvr2RenderPlan, Seedvr2Route};
 
 /// Add all MLX SeedVR2 generators to an explicit media registry builder.

@@ -32,7 +32,7 @@ pub fn convert_vae(raw: &Weights) -> Result<Weights> {
 const ATTN_SUBS: [&str; 4] = ["proj_qkv", "proj_out", "norm_q", "norm_k"];
 
 /// Map a raw DiT key to its converted target name(s) (two for a shared-layer attention `.all`).
-fn dit_targets(k: &str) -> Vec<String> {
+pub(crate) fn dit_targets(k: &str) -> Vec<String> {
     // output AdaLN scale/shift live under `vid_out_ada.` in the checkpoint, flat in the model.
     if let Some(rest) = k.strip_prefix("vid_out_ada.") {
         return vec![rest.to_string()];
@@ -116,6 +116,22 @@ pub fn convert_dit(raw: &Weights) -> Result<Weights> {
         out.alias(&primary, &secondary);
     }
     Ok(out)
+}
+
+/// Convert and cast ONLY the subset of raw DiT keys matching `include_key` (e.g. trunk prefixes or
+/// one `blocks.{i}.` prefix for 1-block [`mlx_gen::block_stack::MlxBlockStack`] streaming).
+///
+/// Preserves the F-012 cast-before-alias invariant so shared `.all` attention buffers materialize
+/// once and are shared between `_vid` and `_txt` handles, without touching unrelated blocks in the
+/// lazy safetensors map.
+pub(crate) fn convert_dit_subset(
+    raw: &Weights,
+    dt: mlx_rs::Dtype,
+    include_key: impl Fn(&str) -> bool,
+) -> Result<Weights> {
+    let mut selected = raw.select_renamed(|key| include_key(key).then(|| key.to_owned()));
+    selected.cast_all(dt)?;
+    convert_dit(&selected)
 }
 
 /// Convert both raw files in `src_dir` and write `vae.safetensors` + `transformer.safetensors`

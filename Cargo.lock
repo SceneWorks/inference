@@ -1116,6 +1116,7 @@ dependencies = [
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
