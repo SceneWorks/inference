@@ -498,6 +498,10 @@ fn vae_component(variant: VaeVariant) -> ComponentId {
 pub struct Yue2Engine {
     tokenizer: Yue2TextTokenizer,
     nar: Mutex<Yue2Nar>,
+    /// Serializes per-request layer residency overrides (`LayerResidencyGuard`) across concurrent
+    /// `&self` requests so no request can mutate `lm.layer_residency` out from under another.
+    /// Lock ordering: always acquire `residency_lock` before `nar`.
+    residency_lock: Mutex<()>,
     vae_source: VaeSource,
     vaes: Mutex<BTreeMap<&'static str, Arc<Yue2Vae>>>,
     mot_identity: Value,
@@ -814,6 +818,7 @@ impl Yue2Engine {
         Ok(Self {
             tokenizer,
             nar: Mutex::new(nar),
+            residency_lock: Mutex::new(()),
             dtype,
             vae_dtype,
             compute_policy,
@@ -906,6 +911,7 @@ impl Yue2Engine {
             attention_heads: nar.lm().config().num_attention_heads,
             max_positions: nar.lm().config().max_position_embeddings,
             nar: Mutex::new(nar),
+            residency_lock: Mutex::new(()),
             weights_sha256: "synthetic".into(),
             ar,
             vae_source: VaeSource::Fixture,
@@ -939,6 +945,12 @@ impl Yue2Engine {
     ) -> Self {
         self.compute_policy = policy;
         self.vae_dtype = vae_dtype;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ar_precision(mut self, ar: ArPrecision) -> Self {
+        self.ar = ar;
         self
     }
 
@@ -1005,10 +1017,28 @@ impl Yue2Engine {
     /// Temporarily apply `residency` to the loaded MoT until the returned guard drops, restoring
     /// the previous residency on exit (including error or panic). A no-op when `residency` matches
     /// the model's current residency.
+    ///
+    /// Refuses `window == 0` and `self.ar == ArPrecision::Fp8 && residency.is_host_streamed()`
+    /// before acquiring locks or migrating any layers. Holds an engine-level residency lock for
+    /// the lifetime of the returned guard so concurrent `&self` requests cannot race on
+    /// `lm.layer_residency`.
     pub(crate) fn enter_layer_residency(
         &self,
         residency: LayerResidency,
     ) -> gen_core::Result<LayerResidencyGuard<'_>> {
+        if let LayerResidency::HostStreamed { window: 0 } = residency {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer window must be >= 1".into(),
+            ));
+        }
+        if self.ar == ArPrecision::Fp8 && residency.is_host_streamed() {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer residency cannot be combined with experimental FP8 AR \
+                 mode"
+                    .into(),
+            ));
+        }
+        let lock = candle_audio::lock_recover(&self.residency_lock);
         let prev = {
             let mut nar = self.lock_nar()?;
             let prev = nar.lm().layer_residency();
@@ -1021,6 +1051,7 @@ impl Yue2Engine {
             engine: self,
             prev,
             current: residency,
+            _lock: lock,
         })
     }
 
@@ -1748,6 +1779,9 @@ pub(crate) struct LayerResidencyGuard<'a> {
     engine: &'a Yue2Engine,
     prev: LayerResidency,
     current: LayerResidency,
+    /// Held until after `Drop::drop` restores `prev`, serializing per-request residency overrides
+    /// across concurrent `&self` requests.
+    _lock: MutexGuard<'a, ()>,
 }
 
 impl Drop for LayerResidencyGuard<'_> {
@@ -1953,5 +1987,93 @@ mod identity_tests {
 
         let fp32 = base.with_stage_compute(gen_core::Yue2ComputePolicy::Fp32, DType::F32);
         assert_ne!(fp32.run_identity(&request, &settings).unwrap(), legacy_id);
+    }
+
+    #[test]
+    fn enter_layer_residency_refuses_fp8_engine_even_when_fp8_is_not_prepared() {
+        let engine =
+            Yue2Engine::synthetic(EngineOptions::default()).with_ar_precision(ArPrecision::Fp8);
+        assert_eq!(engine.ar_precision(), ArPrecision::Fp8);
+        // `lm.fp8` is `None` (same state as after `restore_ar_bf16` following acoustic synthesis):
+        // `enter_layer_residency` must check `self.ar == ArPrecision::Fp8`, not only `lm.fp8`.
+        assert!(!engine.fp8_status().unwrap().active);
+        let err = engine
+            .enter_layer_residency(LayerResidency::SINGLE_LAYER)
+            .err()
+            .expect("FP8 engine must refuse host-streamed residency");
+        assert!(
+            matches!(err, gen_core::Error::Unsupported(ref m) if m.contains("experimental FP8 AR")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            engine.detailed_weight_residency().unwrap().stream_window,
+            None
+        );
+        // Resident residency remains permitted on an FP8 engine.
+        let _guard = engine
+            .enter_layer_residency(LayerResidency::Resident)
+            .unwrap();
+    }
+
+    #[test]
+    fn enter_layer_residency_serializes_concurrent_overrides_across_requests() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let engine = Yue2Engine::synthetic(EngineOptions::default());
+        assert_eq!(
+            engine.detailed_weight_residency().unwrap().stream_window,
+            None
+        );
+        let barrier = Barrier::new(2);
+        let releasing = AtomicBool::new(false);
+        let worker_entered = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let guard1 = engine
+                .enter_layer_residency(LayerResidency::SINGLE_LAYER)
+                .unwrap();
+            assert_eq!(
+                engine.detailed_weight_residency().unwrap().stream_window,
+                Some(1)
+            );
+            // The engine-level residency lock must be held for the lifetime of `guard1`.
+            assert!(engine.residency_lock.try_lock().is_err());
+
+            scope.spawn(|| {
+                barrier.wait();
+                let guard2 = engine
+                    .enter_layer_residency(LayerResidency::HostStreamed { window: 2 })
+                    .unwrap();
+                assert!(
+                    releasing.load(Ordering::SeqCst),
+                    "second request must not enter residency override before first guard releases"
+                );
+                worker_entered.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    engine.detailed_weight_residency().unwrap().stream_window,
+                    Some(2)
+                );
+                drop(guard2);
+            });
+
+            barrier.wait();
+            for _ in 0..16 {
+                std::thread::yield_now();
+            }
+            assert!(!worker_entered.load(Ordering::SeqCst));
+            assert_eq!(
+                engine.detailed_weight_residency().unwrap().stream_window,
+                Some(1)
+            );
+            releasing.store(true, Ordering::SeqCst);
+            drop(guard1);
+        });
+
+        assert!(worker_entered.load(Ordering::SeqCst));
+        assert_eq!(
+            engine.detailed_weight_residency().unwrap().stream_window,
+            None
+        );
     }
 }

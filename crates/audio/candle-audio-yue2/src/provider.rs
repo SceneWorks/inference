@@ -766,7 +766,24 @@ impl Yue2Generator {
             self.engine.options(),
             self.engine.attention_bounds(),
         )?;
+        self.check_layer_residency(&mapped.settings)?;
         Ok(mapped)
+    }
+
+    fn check_layer_residency(&self, settings: &SongSettings) -> gen_core::Result<()> {
+        if self.engine.ar_precision() == ArPrecision::Fp8
+            && self
+                .engine
+                .options_for(settings)
+                .layer_residency
+                .is_host_streamed()
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{PROVIDER_ID}: host-streamed layer residency (memory.stream_transformer_blocks) \
+                 cannot be combined with experimental FP8 AR mode"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -902,6 +919,7 @@ impl Generator for Yue2Generator {
             .capabilities
             .validate_request_audio(PROVIDER_ID, req)?;
         let mapped = self.map(req)?;
+        self.check_layer_residency(&mapped.settings)?;
         if mapped.plan_only {
             return Ok(());
         }

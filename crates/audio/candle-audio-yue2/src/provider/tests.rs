@@ -1616,3 +1616,56 @@ fn reused_engine_stages_do_not_claim_prompt_encoding() {
         ]
     ));
 }
+
+#[test]
+fn validate_refuses_host_streamed_residency_on_fp8_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let generator = Yue2Generator {
+        descriptor: descriptor(),
+        engine: Yue2Engine::synthetic(EngineOptions::default()).with_ar_precision(ArPrecision::Fp8),
+    };
+    assert_eq!(generator.engine().ar_precision(), ArPrecision::Fp8);
+    assert!(!generator.engine().fp8_status().unwrap().active);
+
+    // Baseline request without host streaming validates cleanly.
+    let base = song_request(None);
+    generator.validate(&base).unwrap();
+
+    // Per-request `stream_transformer_blocks = true` must be refused in `validate` (and `map`),
+    // for both full renders and `plan_only` requests, before any compute or layer migration.
+    let mut streamed = song_request(None);
+    streamed.memory = Some(GenerationMemory {
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(1),
+        ..Default::default()
+    });
+    let err = generator.validate(&streamed).unwrap_err();
+    assert!(
+        matches!(err, gen_core::Error::Unsupported(ref m) if m.contains("experimental FP8 AR")),
+        "validate: {err:?}"
+    );
+    let map_err = generator.map(&streamed).unwrap_err();
+    assert!(
+        matches!(map_err, gen_core::Error::Unsupported(ref m) if m.contains("experimental FP8 AR")),
+        "map: {map_err:?}"
+    );
+
+    let mut plan_only = song_request(Some(&tmp.path().join("plan")));
+    plan_only
+        .audio
+        .as_mut()
+        .unwrap()
+        .song
+        .as_mut()
+        .unwrap()
+        .plan_only = true;
+    plan_only.memory = Some(GenerationMemory {
+        stream_transformer_blocks: true,
+        ..Default::default()
+    });
+    let plan_err = generator.validate(&plan_only).unwrap_err();
+    assert!(
+        matches!(plan_err, gen_core::Error::Unsupported(ref m) if m.contains("experimental FP8 AR")),
+        "plan_only validate: {plan_err:?}"
+    );
+}

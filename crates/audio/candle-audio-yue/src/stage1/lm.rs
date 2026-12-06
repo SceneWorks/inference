@@ -38,8 +38,11 @@
 //! 4. **End**: a sampled `<EOA>` ends the segment; when the engine's budget ends it instead,
 //!    [`Stage1Model::end_segment`] appends the forced `<EOA>`.
 
-use candle_audio::candle_core::{DType, Device, Tensor};
+use std::path::Path;
+
+use candle_audio::candle_core::{DType, Device, DeviceLocation, Tensor};
 use candle_audio::gen_core;
+use candle_llm::core_llm;
 use candle_llm::primitives::kv_cache::{KvCache, StaticKvCache};
 use candle_llm::primitives::projection::QuantSpec;
 use candle_llm::primitives::sampler::{
@@ -280,6 +283,246 @@ pub fn stage1_weight_residency_for_config(
     )
 }
 
+/// Synchronizes the actual load device on failure or unwind after any partially constructed model
+/// tensors have dropped, without masking the primary load error.
+struct LoadFailureFence<F: FnOnce() -> candle_audio::candle_core::Result<()>> {
+    fence: Option<F>,
+}
+
+impl<F: FnOnce() -> candle_audio::candle_core::Result<()>> LoadFailureFence<F> {
+    fn new(fence: F) -> Self {
+        Self { fence: Some(fence) }
+    }
+
+    fn disarm(&mut self) {
+        self.fence = None;
+    }
+}
+
+impl<F: FnOnce() -> candle_audio::candle_core::Result<()>> Drop for LoadFailureFence<F> {
+    fn drop(&mut self) {
+        if let Some(fence) = self.fence.take() {
+            if let Err(error) = fence() {
+                eprintln!(
+                    "candle-audio-yue stage 1 partial-load synchronization failed; original load \
+                     error preserved: {error}"
+                );
+            }
+        }
+    }
+}
+
+fn is_frozen_qwen38_config(config: &candle_audio::serde_json::Value) -> bool {
+    use candle_audio::serde_json::Value;
+
+    let text = config.get("text_config").and_then(Value::as_object);
+    config.get("model_type").and_then(Value::as_str) == Some("qwen3_5")
+        && config
+            .get("architectures")
+            .and_then(Value::as_array)
+            .is_some_and(|architectures| {
+                architectures.iter().any(|architecture| {
+                    architecture.as_str() == Some("Qwen3_5ForConditionalGeneration")
+                })
+            })
+        && text.is_some_and(|text| {
+            text.get("model_type").and_then(Value::as_str) == Some("qwen3_5_text")
+                && text.get("hidden_size").and_then(Value::as_u64) == Some(5120)
+                && text.get("num_hidden_layers").and_then(Value::as_u64) == Some(64)
+                && text.get("vocab_size").and_then(Value::as_u64) == Some(248_320)
+                && text.get("mtp_num_hidden_layers").and_then(Value::as_u64) == Some(1)
+        })
+}
+
+fn requires_accelerator(source: &Path) -> bool {
+    use candle_audio::serde_json::Value;
+
+    let path = source.join("config.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(config) = candle_audio::serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    config.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35")
+        || is_frozen_qwen38_config(&config)
+}
+
+fn ensure_supported_device(source: &Path, device: &Device) -> core_llm::Result<()> {
+    if device.is_cpu() && requires_accelerator(source) {
+        return Err(core_llm::Error::Load(
+            "Qwen3.8 and Prism/Bonsai require an accelerator; Candle CPU inference is unsupported"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread operational load budget override for parallel unit tests (mirrors
+    /// `candle_llm::provider::admission::LOAD_BUDGET` so tests do not race on the process-wide
+    /// `SCENEWORKS_LLM_AVAILABLE_MEMORY_BYTES` env var).
+    static LOAD_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_load_budget<R>(budget: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOAD_BUDGET.with(|b| b.set(self.0));
+        }
+    }
+    let _restore = Restore(LOAD_BUDGET.with(|b| b.replace(Some(budget))));
+    f()
+}
+
+fn load_memory_budget() -> core_llm::Result<Option<u64>> {
+    #[cfg(test)]
+    if let Some(budget) = LOAD_BUDGET.with(std::cell::Cell::get) {
+        return Ok(Some(budget));
+    }
+    core_llm::operational_memory_override()
+}
+
+fn host_load_budget(cuda: bool, budget: Option<u64>) -> Option<u64> {
+    (!cuda).then_some(budget).flatten()
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn cuda_usable_memory_bytes(
+    driver_free: u64,
+    device_total: u64,
+    pool_usage: Option<(u64, u64)>,
+) -> Option<u64> {
+    if driver_free > device_total {
+        return None;
+    }
+    let Some((reserved, used)) = pool_usage else {
+        return Some(driver_free);
+    };
+    if used > reserved || reserved > device_total {
+        return None;
+    }
+    let free_plus_reserved = driver_free.checked_add(reserved)?;
+    if free_plus_reserved > device_total {
+        return None;
+    }
+    free_plus_reserved.checked_sub(used)
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_pool_usage(
+    context: &candle_audio::candle_core::cuda_backend::cudarc::driver::CudaContext,
+) -> Option<(u64, u64)> {
+    use candle_audio::candle_core::cuda_backend::cudarc::driver::{result, sys};
+
+    context.bind_to_thread().ok()?;
+    // SAFETY: the live context is bound to this thread, `cu_device` belongs to it, `get_mem_pool`
+    // returns its live current pool, and both output pointers have the u64 type required by these
+    // two CUDA attributes.
+    unsafe {
+        let pool = result::device::get_mem_pool(context.cu_device()).ok()?;
+        let mut reserved = 0_u64;
+        result::mem_pool::get_attribute(
+            pool,
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+            (&mut reserved as *mut u64).cast(),
+        )
+        .ok()?;
+        let mut used = 0_u64;
+        result::mem_pool::get_attribute(
+            pool,
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+            (&mut used as *mut u64).cast(),
+        )
+        .ok()?;
+        Some((reserved, used))
+    }
+}
+
+fn available_device_memory_bytes(device: &Device, budget: Option<u64>) -> core_llm::Result<u64> {
+    let capacity = if device.is_cuda() {
+        #[cfg(feature = "cuda")]
+        {
+            device
+                .synchronize()
+                .map_err(|e| core_llm::Error::Load(format!("CUDA sync before admission: {e}")))?;
+            device.as_cuda_device().ok().and_then(|d| {
+                let context = d.cuda_stream().context();
+                context.bind_to_thread().ok()?;
+                let (free, total) = context.mem_get_info().ok()?;
+                let pool_usage = if context.has_async_alloc() {
+                    Some(cuda_pool_usage(context)?)
+                } else {
+                    None
+                };
+                cuda_usable_memory_bytes(free as u64, total as u64, pool_usage)
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            None
+        }
+    } else {
+        core_llm::available_host_memory_bytes()
+    };
+    core_llm::effective_memory_budget(capacity, budget)
+}
+
+fn admit_stage1_residency_with_budgets(
+    residency: Stage1WeightResidency,
+    is_cuda: bool,
+    host_available: u64,
+    device_available: u64,
+) -> core_llm::Result<()> {
+    let (host_required, device_required) = if is_cuda {
+        (residency.host_bytes, residency.peak_device_bytes)
+    } else {
+        // CPU and Metal share one unified host-memory domain: both host-resident layers/embeddings
+        // and device-resident trunk/window tensors allocate from it.
+        (
+            residency
+                .host_bytes
+                .saturating_add(residency.peak_device_bytes),
+            residency.peak_device_bytes,
+        )
+    };
+    core_llm::admit_load_memory(host_required, host_available)?;
+    core_llm::admit_load_memory(device_required, device_available)?;
+    Ok(())
+}
+
+fn admit_stage1_load_memory(
+    residency: Stage1WeightResidency,
+    device: &Device,
+) -> core_llm::Result<()> {
+    let budget = load_memory_budget()?;
+    let host_available = core_llm::effective_memory_budget(
+        core_llm::available_host_memory_bytes(),
+        host_load_budget(device.is_cuda(), budget),
+    )?;
+    let device_available = available_device_memory_bytes(device, budget)?;
+    admit_stage1_residency_with_budgets(
+        residency,
+        device.is_cuda(),
+        host_available,
+        device_available,
+    )
+}
+
+fn ensure_cpu_stack_for_host_streaming(location: DeviceLocation) -> gen_core::Result<()> {
+    if !matches!(location, DeviceLocation::Cpu) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "candle-audio-yue stage 1: with_host_streaming requires a CPU-loaded stack (current \
+             device is {location:?}); load via Stage1Lm::load_with_residency or \
+             Stage1Lm::load_with_residency_on_device instead"
+        )));
+    }
+    Ok(())
+}
+
 /// The per-segment decode state.
 struct Segment {
     /// CFG scale; `None` = no guidance.
@@ -418,6 +661,12 @@ impl Stage1Lm {
     }
 
     /// Load the stage-1 LM under `residency` targeting an explicit compute `device`.
+    ///
+    /// Validates device support, prices host/device weight residency from `config.json` via
+    /// [`stage1_weight_residency_for_config`], and enforces [`core_llm::admit_load_memory`]
+    /// against effective host and device memory budgets before opening any safetensors weights.
+    /// Wraps weight materialization in a [`LoadFailureFence`] so partial allocations are
+    /// synchronized on failure.
     pub fn load_with_residency_on_device(
         root: &std::path::Path,
         tier: Option<Tier>,
@@ -433,14 +682,35 @@ impl Stage1Lm {
         if let Some(flag) = &cancel {
             flag.check()?;
         }
+        ensure_supported_device(root, device).map_err(crate::snapshot::lm_load_error)?;
         let (dir, _stored) = crate::snapshot::resolve_tier_dir(root, tier, "stage-1")?;
+        ensure_supported_device(&dir, device).map_err(crate::snapshot::lm_load_error)?;
         let cfg = ModelConfig::from_dir(&dir).map_err(llm_load_error)?;
+        if residency.is_host_streamed() && cfg.moe.is_some() {
+            return Err(gen_core::Error::Unsupported(
+                "candle-audio-yue stage 1: host-streamed layer residency is not supported for \
+                 Mixture-of-Experts models"
+                    .into(),
+            ));
+        }
         let quant = match tier {
             Some(Tier::Q8) => Some(QuantSpec::q8()),
             Some(Tier::Q4) => Some(QuantSpec::q4()),
             Some(Tier::Bf16) | None => cfg.quantization,
         };
+        let effective_tier = match quant.map(|q| q.bits()) {
+            None => Tier::Bf16,
+            Some(8) => Tier::Q8,
+            Some(_) => Tier::Q4,
+        };
         let dtype = candle_llm::compute_dtype(device);
+        let weight_residency =
+            stage1_weight_residency_for_config(&cfg, effective_tier, dtype, residency)?;
+        admit_stage1_load_memory(weight_residency, device)
+            .map_err(crate::snapshot::lm_load_error)?;
+
+        let fence_device = device.clone();
+        let mut failed_load_fence = LoadFailureFence::new(move || fence_device.synchronize());
         let weights = Weights::from_dir_with_cancel(&dir, &Device::Cpu, cancel.as_ref())
             .map_err(llm_load_error)?;
         let model = match residency {
@@ -460,7 +730,9 @@ impl Stage1Lm {
             )
             .map_err(llm_load_error)?,
         };
-        Self::from_model(model)
+        let stage1 = Self::from_model(model)?;
+        failed_load_fence.disarm();
+        Ok(stage1)
     }
 
     /// Drive an already-built decoder (e.g. on an explicitly chosen device).
@@ -512,15 +784,37 @@ impl Stage1Lm {
         self
     }
 
-    /// Transition this stage-1 decoder into host-streamed layer residency targeting its current
-    /// compute device (`OPT-20`).
-    pub fn with_host_streaming(mut self, window: usize) -> gen_core::Result<Self> {
+    /// Transition a CPU-loaded stage-1 decoder into host-streamed layer residency targeting
+    /// `device` (`OPT-20`).
+    ///
+    /// Refused with [`gen_core::Error::Unsupported`] unless the decoder's stack is currently
+    /// loaded on `Device::Cpu`, because [`CausalLm::prepare_host_streamed`] requires an already
+    /// host-resident layer stack and embedding table and does not migrate GPU-resident weights
+    /// back to host memory. Use [`Self::load_with_residency`] or
+    /// [`Self::load_with_residency_on_device`] to load directly into host-streamed mode.
+    pub fn with_host_streaming_on_device(
+        mut self,
+        device: &Device,
+        window: usize,
+    ) -> gen_core::Result<Self> {
         let _ = LayerResidency::host_streamed(window)?;
-        let device = self.model.device().clone();
+        ensure_cpu_stack_for_host_streaming(self.model.device().location())?;
         self.model
-            .prepare_host_streamed(&device, window)
+            .prepare_host_streamed(device, window)
             .map_err(llm_err("host streaming"))?;
         Ok(self)
+    }
+
+    /// Transition a CPU-loaded stage-1 decoder into host-streamed layer residency targeting its
+    /// current compute device (`Device::Cpu`) (`OPT-20`).
+    ///
+    /// Refused with [`gen_core::Error::Unsupported`] when `!self.model.device().is_cpu()`; use
+    /// [`Self::with_host_streaming_on_device`] for a CPU-loaded model targeting an accelerator, or
+    /// [`Self::load_with_residency`] / [`Self::load_with_residency_on_device`] to load directly
+    /// into host-streamed mode.
+    pub fn with_host_streaming(self, window: usize) -> gen_core::Result<Self> {
+        let device = self.model.device().clone();
+        self.with_host_streaming_on_device(&device, window)
     }
 
     /// Update the active host-streaming window size on a host-streamed stage-1 decoder.
@@ -1187,6 +1481,244 @@ mod tests {
         assert!(
             stream_lm.weight_residency().peak_device_bytes
                 < res_lm.weight_residency().peak_device_bytes
+        );
+    }
+
+    #[test]
+    fn load_with_residency_on_device_refuses_tight_budget_before_opening_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        // Write ONLY `config.json` (no safetensors files at all): if pre-load admission did not
+        // gate before `Weights::from_dir_with_cancel`, loading would fail with a missing-weights
+        // error instead of a boxed `core_llm::Error::InvalidRequest("load admission: ...")`.
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 4096,
+                "intermediate_size": 11008,
+                "num_attention_heads": 32,
+                "num_hidden_layers": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 84160,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "max_position_embeddings": 16384,
+                "tie_word_embeddings": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        with_load_budget(1_048_576, || {
+            for residency in [LayerResidency::SINGLE_LAYER, LayerResidency::Resident] {
+                let err = Stage1Lm::load_with_residency_on_device(
+                    dir.path(),
+                    None,
+                    residency,
+                    &Device::Cpu,
+                    None,
+                )
+                .unwrap_err();
+                let gen_core::Error::Backend(boxed) = err else {
+                    panic!("{residency:?}: expected boxed admission refusal, got {err:?}");
+                };
+                assert!(
+                    matches!(
+                        boxed.downcast_ref::<core_llm::Error>(),
+                        Some(core_llm::Error::InvalidRequest(msg)) if msg.contains("load admission:")
+                    ),
+                    "{residency:?}: unexpected boxed error: {boxed}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn stage1_admission_enforces_discrete_cuda_host_and_device_budgets() {
+        let cfg = yue_7b_stage1_config();
+        let bf16_resident = stage1_weight_residency_for_config(
+            &cfg,
+            Tier::Bf16,
+            DType::BF16,
+            LayerResidency::Resident,
+        )
+        .unwrap();
+        let bf16_streamed = stage1_weight_residency_for_config(
+            &cfg,
+            Tier::Bf16,
+            DType::BF16,
+            LayerResidency::SINGLE_LAYER,
+        )
+        .unwrap();
+
+        let gib = 1024_u64 * 1024 * 1024;
+        // 4 GiB VRAM + 32 GiB host: resident (12.7 GB) refused on VRAM, 1-layer streamed (1.04 GB
+        // VRAM, 12.0 GB host) admitted.
+        assert!(matches!(
+            admit_stage1_residency_with_budgets(bf16_resident, true, 32 * gib, 4 * gib),
+            Err(core_llm::Error::InvalidRequest(msg)) if msg.contains("load admission:")
+        ));
+        admit_stage1_residency_with_budgets(bf16_streamed, true, 32 * gib, 4 * gib).unwrap();
+        // 4 GiB VRAM + 8 GiB host: 1-layer streamed refused on host budget.
+        assert!(matches!(
+            admit_stage1_residency_with_budgets(bf16_streamed, true, 8 * gib, 4 * gib),
+            Err(core_llm::Error::InvalidRequest(msg)) if msg.contains("load admission:")
+        ));
+        // Unified memory (CPU/Metal): both host and device share one pool.
+        assert!(matches!(
+            admit_stage1_residency_with_budgets(bf16_streamed, false, 8 * gib, 8 * gib),
+            Err(core_llm::Error::InvalidRequest(msg)) if msg.contains("load admission:")
+        ));
+        admit_stage1_residency_with_budgets(bf16_streamed, false, 16 * gib, 16 * gib).unwrap();
+        // CUDA usable-memory pool math credits idle reserved pool bytes and fails closed on
+        // inconsistent driver/pool counts.
+        assert_eq!(
+            cuda_usable_memory_bytes(4 * gib, 16 * gib, None),
+            Some(4 * gib)
+        );
+        assert_eq!(
+            cuda_usable_memory_bytes(4 * gib, 16 * gib, Some((3 * gib, gib))),
+            Some(6 * gib)
+        );
+        assert_eq!(
+            cuda_usable_memory_bytes(4 * gib, 16 * gib, Some((gib, 2 * gib))),
+            None
+        );
+    }
+
+    #[test]
+    fn load_with_residency_on_device_refuses_accelerator_only_checkpoint_on_cpu_before_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({
+                "model_type": "prism_hadamard_qwen35",
+                "hidden_size": 64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = Stage1Lm::load_with_residency_on_device(
+            dir.path(),
+            None,
+            LayerResidency::SINGLE_LAYER,
+            &Device::Cpu,
+            None,
+        )
+        .unwrap_err();
+        let gen_core::Error::Backend(boxed) = err else {
+            panic!("expected boxed device refusal, got {err:?}");
+        };
+        assert!(
+            matches!(
+                boxed.downcast_ref::<core_llm::Error>(),
+                Some(core_llm::Error::Load(msg)) if msg.contains("require an accelerator")
+            ),
+            "unexpected boxed error: {boxed}"
+        );
+    }
+
+    #[test]
+    fn load_failure_fence_syncs_only_when_not_disarmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let c = Arc::clone(&calls);
+            let _armed = LoadFailureFence::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        {
+            let c = Arc::clone(&calls);
+            let mut disarmed = LoadFailureFence::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            disarmed.disarm();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn with_host_streaming_guards_non_cpu_stack_and_supports_cpu_stack() {
+        ensure_cpu_stack_for_host_streaming(DeviceLocation::Cpu).unwrap();
+        for non_cpu in [
+            DeviceLocation::Metal { gpu_id: 0 },
+            DeviceLocation::Cuda { gpu_id: 0 },
+        ] {
+            let err = ensure_cpu_stack_for_host_streaming(non_cpu).unwrap_err();
+            assert!(
+                matches!(err, gen_core::Error::Unsupported(ref msg) if msg.contains("CPU-loaded stack")),
+                "{non_cpu:?}: unexpected error {err:?}"
+            );
+        }
+
+        // Verify CPU-loaded `Stage1Lm` transitions cleanly via both `with_host_streaming` and
+        // `with_host_streaming_on_device`, and still refuses `window == 0`.
+        let vocab = STAGE1_ALLOW_MAX as usize + 64;
+        let cfg = ModelConfig::from_json(&serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "max_position_embeddings": 64,
+            "tie_word_embeddings": false
+        }))
+        .unwrap();
+        let (h, inter) = (16usize, 32usize);
+        let mut map = std::collections::HashMap::new();
+        let zeros = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap();
+        map.insert("model.embed_tokens.weight".into(), zeros(&[vocab, h]));
+        for l in 0..2 {
+            let p = format!("model.layers.{l}");
+            map.insert(format!("{p}.input_layernorm.weight"), zeros(&[h]));
+            map.insert(format!("{p}.self_attn.q_proj.weight"), zeros(&[h, h]));
+            map.insert(format!("{p}.self_attn.k_proj.weight"), zeros(&[h, h]));
+            map.insert(format!("{p}.self_attn.v_proj.weight"), zeros(&[h, h]));
+            map.insert(format!("{p}.self_attn.o_proj.weight"), zeros(&[h, h]));
+            map.insert(format!("{p}.post_attention_layernorm.weight"), zeros(&[h]));
+            map.insert(format!("{p}.mlp.gate_proj.weight"), zeros(&[inter, h]));
+            map.insert(format!("{p}.mlp.up_proj.weight"), zeros(&[inter, h]));
+            map.insert(format!("{p}.mlp.down_proj.weight"), zeros(&[h, inter]));
+        }
+        map.insert("model.norm.weight".into(), zeros(&[h]));
+        map.insert("lm_head.weight".into(), zeros(&[vocab, h]));
+        let weights = Weights::from_map(map, Device::Cpu);
+
+        let build = || {
+            Stage1Lm::from_model(
+                CausalLm::from_weights_dtype(&weights, "", cfg.clone(), None, DType::F32).unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            build().with_host_streaming(0),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            build().with_host_streaming_on_device(&Device::Cpu, 0),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+        let streamed = build().with_host_streaming(1).unwrap();
+        assert_eq!(streamed.residency(), LayerResidency::SINGLE_LAYER);
+        let streamed_explicit = build()
+            .with_host_streaming_on_device(&Device::Cpu, 2)
+            .unwrap();
+        assert_eq!(
+            streamed_explicit.residency(),
+            LayerResidency::HostStreamed { window: 2 }
         );
     }
 }

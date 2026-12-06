@@ -814,6 +814,12 @@ pub struct MotLayer {
     pub nar: Option<MotPath>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LayerPathSlot {
+    Ar,
+    Nar,
+}
+
 /// The YuE2 MoT language model: token embedding, the decoder layers, the final norm and the
 /// untied `lm_head` (the NAR auxiliary heads — `llm2vae`, `vae2llm`, the time and latent-position
 /// embeddings — belong to the acoustic stage, [`crate::nar`], and are not loaded here).
@@ -1023,8 +1029,46 @@ impl Yue2Lm {
     /// Transition layer residency between [`LayerResidency::Resident`] and
     /// [`LayerResidency::HostStreamed`] (`OPT-20`).
     ///
-    /// Refused while the experimental FP8 AR mode is active or when `window == 0`.
+    /// Refused while the experimental FP8 AR mode is active or when `window == 0`. If moving a
+    /// layer mid-loop fails (e.g. device OOM), every already-moved path is rolled back to its
+    /// prior device and `self.layer_residency` stays unchanged so no layers leak on device.
     pub fn set_layer_residency(&mut self, residency: LayerResidency) -> gen_core::Result<()> {
+        if self.device.is_cpu() {
+            return self.set_layer_residency_with(
+                residency,
+                false,
+                |_, _, _| true,
+                |_, _, path, _| path.to_device(&Device::Cpu),
+            );
+        }
+        let device = self.device.clone();
+        self.set_layer_residency_with(
+            residency,
+            true,
+            |_, _, path| path.device().is_cpu(),
+            |_, _, path, to_host| {
+                let target = if to_host { &Device::Cpu } else { &device };
+                path.to_device(target)
+            },
+        )
+    }
+
+    fn set_layer_residency_with<P, F>(
+        &mut self,
+        residency: LayerResidency,
+        migrate_layers: bool,
+        mut is_on_host: P,
+        mut move_path: F,
+    ) -> gen_core::Result<()>
+    where
+        P: FnMut(usize, LayerPathSlot, &MotPath) -> bool,
+        F: FnMut(
+            usize,
+            LayerPathSlot,
+            &MotPath,
+            bool,
+        ) -> candle_audio::candle_core::Result<MotPath>,
+    {
         if let LayerResidency::HostStreamed { window: 0 } = residency {
             return Err(gen_core::Error::Unsupported(
                 "yue2: host-streamed layer window must be >= 1".into(),
@@ -1040,35 +1084,62 @@ impl Yue2Lm {
         if self.layer_residency == residency {
             return Ok(());
         }
-        if !self.device.is_cpu() {
+        if migrate_layers {
             let err = backend("layer residency transition");
-            match residency {
-                LayerResidency::HostStreamed { .. } => {
-                    let host = Device::Cpu;
-                    for layer in &mut self.layers {
-                        if !layer.ar.device().is_cpu() {
-                            layer.ar = layer.ar.to_device(&host).map_err(&err)?;
+            let to_host = residency.is_host_streamed();
+            let mut moved: Vec<(usize, LayerPathSlot)> = Vec::new();
+            let migrate = (|| -> candle_audio::candle_core::Result<()> {
+                for (idx, layer) in self.layers.iter_mut().enumerate() {
+                    let ar_needs_move = if to_host {
+                        !is_on_host(idx, LayerPathSlot::Ar, &layer.ar)
+                    } else {
+                        !self.ar_offloaded && is_on_host(idx, LayerPathSlot::Ar, &layer.ar)
+                    };
+                    if ar_needs_move {
+                        layer.ar = move_path(idx, LayerPathSlot::Ar, &layer.ar, to_host)?;
+                        moved.push((idx, LayerPathSlot::Ar));
+                    }
+                    if let Some(nar) = &mut layer.nar {
+                        let nar_needs_move = if to_host {
+                            !is_on_host(idx, LayerPathSlot::Nar, nar)
+                        } else {
+                            is_on_host(idx, LayerPathSlot::Nar, nar)
+                        };
+                        if nar_needs_move {
+                            *nar = move_path(idx, LayerPathSlot::Nar, nar, to_host)?;
+                            moved.push((idx, LayerPathSlot::Nar));
                         }
-                        if let Some(nar) = &mut layer.nar {
-                            if !nar.device().is_cpu() {
-                                *nar = nar.to_device(&host).map_err(&err)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(failure) = migrate {
+                // Roll back already-moved paths in reverse order to their prior device (host when
+                // restoring to `Resident` failed; compute device when offloading to `HostStreamed`
+                // failed) so no layers remain leaked on device while `self.layer_residency` stays
+                // at its previous value.
+                for &(idx, slot) in moved.iter().rev() {
+                    match slot {
+                        LayerPathSlot::Ar => {
+                            if let Ok(restored) =
+                                move_path(idx, LayerPathSlot::Ar, &self.layers[idx].ar, !to_host)
+                            {
+                                self.layers[idx].ar = restored;
+                            }
+                        }
+                        LayerPathSlot::Nar => {
+                            if let Some(nar) = &mut self.layers[idx].nar {
+                                if let Ok(restored) =
+                                    move_path(idx, LayerPathSlot::Nar, nar, !to_host)
+                                {
+                                    *nar = restored;
+                                }
                             }
                         }
                     }
                 }
-                LayerResidency::Resident => {
-                    let device = self.device.clone();
-                    for layer in &mut self.layers {
-                        if !self.ar_offloaded && !layer.ar.device().same_device(&device) {
-                            layer.ar = layer.ar.to_device(&device).map_err(&err)?;
-                        }
-                        if let Some(nar) = &mut layer.nar {
-                            if !nar.device().same_device(&device) {
-                                *nar = nar.to_device(&device).map_err(&err)?;
-                            }
-                        }
-                    }
-                }
+                let _ = self.device.synchronize();
+                return Err(err(failure));
             }
         }
         self.layer_residency = residency;
@@ -2631,6 +2702,152 @@ mod tests {
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED model::tests::streamed_mot_decode_and_batched_cfg_match_resident_with_one_layer_peak"
+        );
+    }
+
+    #[test]
+    fn set_layer_residency_rolls_back_moved_layers_on_mid_loop_failure() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        // 1. HostStreamed -> Resident failing mid-loop (simulated device OOM on layer 1 NAR):
+        //    layers 0 AR, 0 NAR, 1 AR must all be rolled back in reverse order to host while
+        //    `layer_residency()` stays `HostStreamed`.
+        let mut lm = synthetic::model_on_with_residency(
+            MotPaths::ArAndNar,
+            &Device::Cpu,
+            DType::F32,
+            LayerResidency::SINGLE_LAYER,
+        );
+        let layers = lm.layers().len();
+        assert_eq!(layers, 2);
+        let on_host = RefCell::new(HashMap::from([
+            ((0usize, LayerPathSlot::Ar), true),
+            ((0usize, LayerPathSlot::Nar), true),
+            ((1usize, LayerPathSlot::Ar), true),
+            ((1usize, LayerPathSlot::Nar), true),
+        ]));
+        let events = RefCell::new(Vec::<(usize, LayerPathSlot, bool)>::new());
+
+        let err = lm
+            .set_layer_residency_with(
+                LayerResidency::Resident,
+                true,
+                |idx, slot, _| on_host.borrow()[&(idx, slot)],
+                |idx, slot, path, to_host| {
+                    if !to_host && (idx, slot) == (1, LayerPathSlot::Nar) {
+                        return Err(candle_audio::candle_core::Error::Msg(
+                            "simulated device OOM".into(),
+                        ));
+                    }
+                    on_host.borrow_mut().insert((idx, slot), to_host);
+                    events.borrow_mut().push((idx, slot, to_host));
+                    path.to_device(&Device::Cpu)
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated device OOM"), "{err}");
+        assert_eq!(lm.layer_residency(), LayerResidency::SINGLE_LAYER);
+        assert!(
+            on_host.borrow().values().all(|&host| host),
+            "every already-moved path must be rolled back to host: {:?}",
+            on_host.borrow()
+        );
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (0, LayerPathSlot::Ar, false),
+                (0, LayerPathSlot::Nar, false),
+                (1, LayerPathSlot::Ar, false),
+                // Reverse-order rollback back to host:
+                (1, LayerPathSlot::Ar, true),
+                (0, LayerPathSlot::Nar, true),
+                (0, LayerPathSlot::Ar, true),
+            ]
+        );
+
+        // 2. HostStreamed -> Resident with `ar_offloaded = true` failing on layer 1 NAR:
+        //    AR paths are skipped; layer 0 NAR rolls back to host.
+        lm.ar_offloaded = true;
+        events.borrow_mut().clear();
+        let err = lm
+            .set_layer_residency_with(
+                LayerResidency::Resident,
+                true,
+                |idx, slot, _| on_host.borrow()[&(idx, slot)],
+                |idx, slot, path, to_host| {
+                    if !to_host && (idx, slot) == (1, LayerPathSlot::Nar) {
+                        return Err(candle_audio::candle_core::Error::Msg(
+                            "simulated device OOM".into(),
+                        ));
+                    }
+                    on_host.borrow_mut().insert((idx, slot), to_host);
+                    events.borrow_mut().push((idx, slot, to_host));
+                    path.to_device(&Device::Cpu)
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated device OOM"), "{err}");
+        assert_eq!(lm.layer_residency(), LayerResidency::SINGLE_LAYER);
+        assert!(on_host.borrow().values().all(|&host| host));
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (0, LayerPathSlot::Nar, false),
+                (0, LayerPathSlot::Nar, true)
+            ]
+        );
+
+        // 3. Resident -> HostStreamed failing mid-loop on layer 1 AR:
+        //    layer 0 AR and 0 NAR roll back to compute device while residency stays `Resident`.
+        let mut resident = synthetic::model_on_with_residency(
+            MotPaths::ArAndNar,
+            &Device::Cpu,
+            DType::F32,
+            LayerResidency::Resident,
+        );
+        let res_on_host = RefCell::new(HashMap::from([
+            ((0usize, LayerPathSlot::Ar), false),
+            ((0usize, LayerPathSlot::Nar), false),
+            ((1usize, LayerPathSlot::Ar), false),
+            ((1usize, LayerPathSlot::Nar), false),
+        ]));
+        let res_events = RefCell::new(Vec::<(usize, LayerPathSlot, bool)>::new());
+        let err = resident
+            .set_layer_residency_with(
+                LayerResidency::SINGLE_LAYER,
+                true,
+                |idx, slot, _| res_on_host.borrow()[&(idx, slot)],
+                |idx, slot, path, to_host| {
+                    if to_host && (idx, slot) == (1, LayerPathSlot::Ar) {
+                        return Err(candle_audio::candle_core::Error::Msg(
+                            "simulated host copy failure".into(),
+                        ));
+                    }
+                    res_on_host.borrow_mut().insert((idx, slot), to_host);
+                    res_events.borrow_mut().push((idx, slot, to_host));
+                    path.to_device(&Device::Cpu)
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated host copy failure"),
+            "{err}"
+        );
+        assert_eq!(resident.layer_residency(), LayerResidency::Resident);
+        assert!(
+            res_on_host.borrow().values().all(|&host| !host),
+            "every offloaded path must be rolled back to compute device: {:?}",
+            res_on_host.borrow()
+        );
+        assert_eq!(
+            *res_events.borrow(),
+            vec![
+                (0, LayerPathSlot::Ar, true),
+                (0, LayerPathSlot::Nar, true),
+                (0, LayerPathSlot::Nar, false),
+                (0, LayerPathSlot::Ar, false),
+            ]
         );
     }
 }
