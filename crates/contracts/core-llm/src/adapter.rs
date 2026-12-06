@@ -373,9 +373,9 @@ pub struct QwenAdapterGeometry {
     pub hidden_size: usize,
     /// Dense MLP or shared expert intermediate width.
     pub intermediate_size: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub num_experts: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub moe_intermediate_size: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
@@ -391,6 +391,10 @@ pub struct QwenAdapterGeometry {
     pub rope_theta: f64,
     pub partial_rotary_factor: f64,
     pub layer_types: Vec<QwenLayerKind>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl QwenAdapterGeometry {
@@ -719,6 +723,11 @@ pub struct PeftLoraConfig {
     pub rank_pattern: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub alpha_pattern: BTreeMap<String, f64>,
+    // Preserve PEFT first-match order for Qwen4 without changing the dense wire representation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rank_pattern_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alpha_pattern_order: Vec<String>,
 }
 
 impl PeftLoraConfig {
@@ -1100,7 +1109,20 @@ impl PeftLoraConfig {
             }
         };
 
+        let pattern_order = |field: &str| -> Vec<String> {
+            if is_qwen4 {
+                obj.get(field)
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(|m| m.keys().cloned())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
         Ok(Self {
+            rank_pattern_order: pattern_order("rank_pattern"),
+            alpha_pattern_order: pattern_order("alpha_pattern"),
             peft_type: peft_type.to_string(),
             task_type,
             base_model_name_or_path,
@@ -1582,6 +1604,9 @@ pub fn validate_qwen_adapter_load(load_spec: &LoadSpec) -> Result<Option<Validat
     let Some(adapter_spec) = load_spec.adapter.as_ref() else {
         return Ok(None);
     };
+    if let Some(flag) = &load_spec.cancel {
+        flag.check()?;
+    }
     reject_quantized_adapter_load(load_spec.quantize)?;
     let base_config_path = resolve_base_config_path_for(load_spec.source_path())?;
     validate_adapter(&base_config_path, adapter_spec, Some(load_spec)).map(Some)
@@ -1659,6 +1684,8 @@ fn validate_adapter(
         }
     }
 
+    let header = inspect_safetensors_header(&weights_path)?;
+    let (projections, total_weight_bytes) = resolve_projections(&geometry, &peft_cfg, &header)?;
     if geometry.num_experts != 0 {
         qwen4::verify_base(
             base_config_path,
@@ -1674,9 +1701,7 @@ fn validate_adapter(
             geometry.model_type
         )));
     }
-    let header = inspect_safetensors_header(&weights_path)?;
-    let (projections, total_weight_bytes) = resolve_projections(&geometry, &peft_cfg, &header)?;
-    let weights_sha256 = stream_sha256_hex(&weights_path)?;
+    let weights_sha256 = verified_digest(&weights_path, load)?;
     let adapter_digest = canonical_adapter_digest(&config_sha256, &weights_sha256)?;
 
     if let Some(expected_digest) = adapter_spec.expected_digest.as_deref() {
@@ -1717,6 +1742,25 @@ fn validate_adapter(
         geometry,
         projections,
     })
+}
+
+/// Use a caller-proven content pin if it still resolves to the same file, otherwise
+/// acquire a cancellable, memoized content digest (upgrading identity-only seals).
+fn verified_digest(path: &Path, load: Option<&LoadSpec>) -> Result<String> {
+    let cancel = load.and_then(|s| s.cancel.as_ref());
+    if let Some(flag) = cancel {
+        flag.check()?;
+    }
+    let pinned = load
+        .and_then(|s| s.prepared_pins.as_ref())
+        .and_then(|pins| pins.get(&std::path::absolute(path).ok()?));
+    if let Some(seal) = pinned {
+        seal.ensure_unchanged()?;
+        if let Some(digest) = seal.content_sha256_hex() {
+            return Ok(digest);
+        }
+    }
+    crate::seal::SourceSeal::pin_content(path, cancel)?.require_content_sha256_hex()
 }
 
 fn resolve_projections(
@@ -1812,6 +1856,8 @@ fn resolve_projections(
         }
     }
 
+    let rank_rules = qwen4::patterns(&peft_cfg.rank_pattern_order)?;
+    let alpha_rules = qwen4::patterns(&peft_cfg.alpha_pattern_order)?;
     let mut matched_rank_patterns = BTreeSet::new();
     let mut matched_alpha_patterns = BTreeSet::new();
     let mut projections = Vec::with_capacity(pairs.len());
@@ -1852,23 +1898,41 @@ fn resolve_projections(
             .module_path
             .as_deref()
             .unwrap_or_else(|| proj.peft_suffix());
-        let rank = PeftLoraConfig::resolve_pattern_override(
-            &peft_cfg.rank_pattern,
-            "rank_pattern",
-            full_module,
-            layer,
-            proj,
-            &mut matched_rank_patterns,
-        )?
+        let rank = if geometry.num_experts != 0 {
+            qwen4::pattern_override(
+                &rank_rules,
+                &peft_cfg.rank_pattern,
+                full_module,
+                &mut matched_rank_patterns,
+            )
+        } else {
+            PeftLoraConfig::resolve_pattern_override(
+                &peft_cfg.rank_pattern,
+                "rank_pattern",
+                full_module,
+                layer,
+                proj,
+                &mut matched_rank_patterns,
+            )?
+        }
         .unwrap_or(peft_cfg.r);
-        let lora_alpha = PeftLoraConfig::resolve_pattern_override(
-            &peft_cfg.alpha_pattern,
-            "alpha_pattern",
-            full_module,
-            layer,
-            proj,
-            &mut matched_alpha_patterns,
-        )?
+        let lora_alpha = if geometry.num_experts != 0 {
+            qwen4::pattern_override(
+                &alpha_rules,
+                &peft_cfg.alpha_pattern,
+                full_module,
+                &mut matched_alpha_patterns,
+            )
+        } else {
+            PeftLoraConfig::resolve_pattern_override(
+                &peft_cfg.alpha_pattern,
+                "alpha_pattern",
+                full_module,
+                layer,
+                proj,
+                &mut matched_alpha_patterns,
+            )?
+        }
         .unwrap_or(peft_cfg.lora_alpha);
 
         let (out_features, in_features) = proj.projection_shape(geometry)?;
