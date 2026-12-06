@@ -1,0 +1,92 @@
+{
+  "pinned_source": {
+    "repo": "RedHatAI/gemma-4-31B-it-speculator.dflash2",
+    "revision": "b0cd01b4918aae6b6388272950c4f9851734674b"
+  },
+  "target_checkpoint": "tiny_31b",
+  "draft_checkpoint": "tiny_31b_dflash2",
+  "reference_file": "tiny_31b_dflash2_reference.safetensors",
+  "target_case": "vision_non_square",
+  "seq_len": 111,
+  "aux_hidden_state_layer_ids": [
+    1,
+    3,
+    5
+  ],
+  "target_decoder_layer_indices": [
+    0,
+    2,
+    4
+  ],
+  "sliding_window": 64,
+  "context_rows": 63,
+  "block_size": 8,
+  "mask_token_id": 4,
+  "seed": 93,
+  "smallest_lead": 0.020491361618041992,
+  "window_truncation_max_diff": 1.0728836059570312e-05,
+  "scaled_embed_sensitivity": 5.413689613342285,
+  "block_ids": [
+    175,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4
+  ],
+  "candidates": [
+    [
+      174,
+      152,
+      34,
+      205
+    ],
+    [
+      71,
+      224,
+      237,
+      214
+    ],
+    [
+      223,
+      10,
+      188,
+      26
+    ],
+    [
+      149,
+      181,
+      66,
+      213
+    ],
+    [
+      66,
+      149,
+      219,
+      86
+    ],
+    [
+      66,
+      86,
+      49,
+      55
+    ],
+    [
+      66,
+      86,
+      196,
+      38
+    ]
+  ],
+  "path": [
+    205,
+    237,
+    10,
+    213,
+    219,
+    66,
+    66
+  ]
+}

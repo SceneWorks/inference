@@ -1,0 +1,63 @@
+{
+  "pinned_source": {
+    "repo": "google/gemma-4-26B-A4B-it-assistant",
+    "revision": "6e5aaaf4c42b98394530b8fda2e95cadd65c151c"
+  },
+  "target_checkpoint": "tiny_26b_moe",
+  "assistant_checkpoint": "tiny_26b_assistant",
+  "reference_file": "tiny_26b_assistant_reference.safetensors",
+  "seed": 741213,
+  "shared_kv_target_layers": {
+    "sliding_attention": 4,
+    "full_attention": 5
+  },
+  "cases": {
+    "moe_draft": {
+      "target_case": "moe_image",
+      "seq_len": 97,
+      "anchor_token_id": 159,
+      "draft_ids": [
+        146,
+        244,
+        61,
+        78
+      ],
+      "min_top2_margin": 0.0519101619720459,
+      "verified_text_seq": [
+        2,
+        55,
+        62,
+        71,
+        80,
+        91,
+        112,
+        125,
+        120,
+        91,
+        153,
+        156,
+        9,
+        116,
+        116,
+        116
+      ]
+    },
+    "batch_draft": {
+      "req0_seq_len": 8,
+      "req1_seq_len": 5,
+      "req0_draft_ids": [
+        126,
+        217,
+        169,
+        97
+      ],
+      "req1_draft_ids": [
+        220,
+        240,
+        146,
+        240
+      ],
+      "batched_vs_single_max_diff": 3.081560134887695e-05
+    }
+  }
+}
