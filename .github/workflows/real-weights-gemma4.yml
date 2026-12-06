@@ -1,5 +1,9 @@
 name: Real-weight validation (Gemma 4 describers)
 
+# The `gemma4-cuda`, `gemma4-mlx` and `gemma4-reference` profiles run real-weight acceptance (AT1
+# transformers parity, AT3 speculative comparison, AT4 tight-memory anchor probes) for Gemma 4 31B
+# and 26B-A4B (SW-7416). `scripts/release/gemma4_acceptance.py` documents the acceptance request.
+#
 # The `gemma4-tiers-*` profiles build, check and (when `"publish": true`) publish the q4, q8 and
 # bf16 tiers of the Gemma 4 describers (31B dense and 26B-A4B MoE) to SceneWorks Hugging Face
 # repositories with byte-for-byte tensor difference records against Google's official checkpoints
@@ -11,7 +15,7 @@ name: Real-weight validation (Gemma 4 describers)
 #
 # Called by `real-weights.yml`'s `gemma4` job after its `validate-selection` barrier. No
 # `concurrency` here: the caller's group serializes tier publication per backend and keeps
-# verification dispatches isolated.
+# acceptance and verification dispatches isolated.
 
 on:
   workflow_call:
@@ -21,7 +25,7 @@ on:
         type: string
         required: true
       gemma4_request:
-        description: The caller's dispatched Gemma 4 tiers / verification request (JSON)
+        description: The caller's dispatched Gemma 4 acceptance / tiers / verification request (JSON)
         type: string
         required: true
 
@@ -32,6 +36,151 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
 
 jobs:
+  # `gemma4-cuda` plays Gemma 4 acceptance conversations (AT1/AT3/AT4) with the Candle provider.
+  # `gemma4-reference` records what transformers BF16 makes of the `describe` request on a non-square
+  # image; a later run's `reference_run` downloads it for AT1 comparison.
+  candle-gemma4:
+    name: Gemma 4 acceptance (Candle/CUDA)
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'gemma4-cuda' || inputs.profile == 'gemma4-reference')
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 360
+    permissions:
+      actions: read # the reference artifact of an earlier run
+      contents: read
+    env:
+      GEMMA4_REQUEST: ${{ inputs.gemma4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      # The bottom rung of the arch ladder, not the hardware; see the note on `same-l-cuda`.
+      CUDA_COMPUTE_CAP: "80"
+      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
+      VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Validate the request and initialize the evidence directory
+        id: plan
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4\validate-the-request-and-initialize-the-evidence-directory.cmd
+      - name: Stage the pinned Hub snapshot
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4\stage-the-pinned-hub-snapshot.cmd
+      - name: Fetch the transformers reference the request names
+        if: inputs.profile == 'gemma4-cuda' && steps.plan.outputs.reference_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gemma4-reference
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}/reference
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.reference_run }}
+          github-token: ${{ github.token }}
+      - name: Record the transformers reference
+        if: inputs.profile == 'gemma4-reference'
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4\record-the-transformers-reference.cmd
+      - name: Keep the transformers reference
+        if: inputs.profile == 'gemma4-reference'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gemma4-reference
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}/reference
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      # `dtolnay/rust-toolchain` runs its steps with `shell: bash`; on this runner a bare `bash` is
+      # WSL's, which has no distribution (sc-24446).
+      - name: Select Git Bash
+        if: inputs.profile == 'gemma4-cuda'
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        if: inputs.profile == 'gemma4-cuda'
+        with:
+          toolchain: 1.96.0
+      # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
+      # Candle/CUDA graphs; see `candle-qwen-image-2-1`. Clear it for this job only.
+      - name: Disable unstable sccache wrapper for the heavy Candle lane
+        shell: powershell
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+          Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+      - name: Build, play the conversations and check the record
+        if: inputs.profile == 'gemma4-cuda'
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4\build-and-run.cmd
+      - name: Remove a scratch copy a cancelled run left
+        if: always()
+        shell: cmd
+        run: if exist "%GEMMA4_SCRATCH%" rmdir /s /q "%GEMMA4_SCRATCH%"
+      - name: Keep the Gemma 4 acceptance record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+
+  # Gemma 4 acceptance conversations (AT1/AT3/AT4) with the MLX provider, under `mlx_tree_guard.py`.
+  mlx-gemma4:
+    defaults:
+      run:
+        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 900 -- /bin/bash -e {0}
+    name: Gemma 4 acceptance (MLX)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'gemma4-mlx'
+    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.gemma4_request || '{}').mac_runner == 'cv-validation' && 'cv-validation' || 'rw-llm' }}"]
+    timeout-minutes: 360
+    permissions:
+      actions: read # the reference artifact of an earlier run
+      contents: read
+    env:
+      GEMMA4_REQUEST: ${{ inputs.gemma4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Resolve runner-local snapshot paths
+        run: python3.12 scripts/release/resolve_snapshot_paths.py MODEL_PROOF_HUB_ROOT
+      - name: Report runner disk headroom
+        continue-on-error: true
+        run: scripts/ci/report_runner_disk_headroom.sh MODEL_PROOF_HUB_ROOT
+      - name: Validate the request and initialize the evidence directory
+        id: plan
+        run: source scripts/ci/real-weights/mlx-gemma4/validate-the-request-and-initialize-the-evidence-directory.sh
+      - name: Stage the pinned Hub snapshot
+        run: source scripts/ci/real-weights/mlx-gemma4/stage-the-pinned-hub-snapshot.sh
+      - name: Fetch the transformers reference the request names
+        if: steps.plan.outputs.reference_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gemma4-reference
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}/reference
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.reference_run }}
+          github-token: ${{ github.token }}
+      - name: Build, play the conversations and check the record
+        run: source scripts/ci/real-weights/mlx-gemma4/build-and-run.sh
+      - name: Remove a scratch copy a cancelled run left
+        if: always()
+        shell: bash
+        run: rm -rf "${GEMMA4_SCRATCH:-}"
+      - name: Keep the Gemma 4 acceptance record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gemma4-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+
   # The tiers for candle-llm. Runs on the CPU, so it claims no card; it is here for the Hub cache
   # and the runner's Hugging Face login.
   candle-gemma4-tiers:

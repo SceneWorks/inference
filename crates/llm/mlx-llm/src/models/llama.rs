@@ -2000,6 +2000,47 @@ impl CausalLm {
         self.project_logits(&h)
     }
 
+    /// Run `input_embeds` (`[1, S, hidden]`) through the Gemma 4 / causal decoder from an empty
+    /// cache and project each position's logits in small chunks so large vocabularies (e.g. Gemma
+    /// 4's 262k vocab) never materialize `[1, S, vocab]` all at once.
+    pub(crate) fn each_logits_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> Result<()> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        const CHUNK: i32 = 16;
+        let s = input_embeds.shape()[1];
+        let h = {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            let mut cache = self.new_cache();
+            let hidden = self.gemma4_mm_stack_hidden(
+                input_embeds,
+                input_ids,
+                image_token_id,
+                video_token_id,
+                &mut cache,
+                0,
+            )?;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&hidden)?;
+            hidden
+        };
+        let vocab = self.cfg.vocab_size as usize;
+        for start in (0..s).step_by(CHUNK as usize) {
+            let end = s.min(start + CHUNK);
+            let slice = h.try_index((.., start..end, ..))?;
+            let logits = self.project_logits(&slice)?;
+            let flat = crate::primitives::nn::to_f32_host(&logits)?;
+            for row in flat.chunks_exact(vocab) {
+                on_row(row);
+            }
+        }
+        Ok(())
+    }
+
     fn forward_embeds_masked_split_hidden(
         &self,
         input_embeds: &Array,
