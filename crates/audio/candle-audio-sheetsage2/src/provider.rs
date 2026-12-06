@@ -12,12 +12,14 @@
 
 use std::sync::{Arc, Weak};
 
-use candle_audio::candle_core::Device;
+use candle_audio::candle_core::{DType, Device};
 use candle_audio_yue2::inventory::ComponentId;
 use candle_audio_yue2::license::{authorize_closure, IntendedUse};
 use candle_audio_yue2::{Closure, VerifiedClosure};
+use candle_llm::primitives::StaticKvCache;
 use sha2::{Digest, Sha256};
 
+use crate::model::config::SheetSage2Config;
 use crate::model::weights::Weights;
 use crate::model::SheetSage2Model;
 use crate::pipeline::Stitcher;
@@ -26,6 +28,31 @@ use crate::Error;
 
 /// The model's sample rate.
 pub const SAMPLE_RATE: u32 = 24_000;
+
+/// MERT-v2 query chunk width (`model::mert::ATTENTION_QUERY_CHUNK`).
+pub use crate::model::mert::ATTENTION_QUERY_CHUNK;
+
+/// Fixed window duration of the pinned SheetSage2 + MERT-v2-FullSong checkpoint, in seconds.
+pub const PINNED_WINDOW_SECONDS: u64 = 300;
+/// MERT-v2 encoder output frame rate (24 kHz / (240 × 4) = 25 Hz).
+pub const PINNED_MERT_FRAMES_PER_SEC: u64 = 25;
+/// MERT-v2 Conformer hidden width.
+pub const PINNED_MERT_HIDDEN: u64 = 1024;
+/// MERT-v2 Conformer attention heads.
+pub const PINNED_MERT_HEADS: u64 = 16;
+/// MERT-v2 Conformer feed-forward inner width.
+pub const PINNED_MERT_FFN: u64 = 4096;
+/// SheetSage2 BART decoder layer count.
+pub const PINNED_DECODER_LAYERS: usize = 6;
+/// SheetSage2 BART decoder hidden width.
+pub const PINNED_DECODER_HIDDEN: usize = 512;
+/// SheetSage2 BART decoder attention head count.
+pub const PINNED_DECODER_HEADS: usize = 8;
+/// SheetSage2 BART decoder positional capacity (`max_output_seq_len`).
+pub const PINNED_MAX_OUTPUT_SEQ_LEN: usize = 5120;
+
+/// Simultaneous attention score/probability tiles live during MERT query-chunked self-attention.
+const ENCODER_SCORE_TILES_LIVE: u64 = 2;
 
 /// The longest source a transcription accepts, in seconds (sc-27345), applied after
 /// [`TranscriptionSettings::max_seconds`](crate::review::TranscriptionSettings::max_seconds) crops
@@ -241,11 +268,303 @@ pub(crate) struct ClosureFiles {
     pub parent: Weights,
 }
 
-fn device_name(device: &Device) -> &'static str {
+/// Stable string label for a Candle [`Device`] (`"cpu"`, `"cuda"`, or `"metal"`).
+pub fn device_label(device: &Device) -> &'static str {
     match device {
         Device::Cpu => "cpu",
         Device::Cuda(_) => "cuda",
         Device::Metal(_) => "metal",
+    }
+}
+
+/// Droppable GPU-acceleration rung policy for SheetSage2 transcription (`OPT-21` / `SW-7448`,
+/// E11 `equiv-speed-droppable`).
+///
+/// * [`Self::Cpu`] is the minimum-memory / optimized-composition baseline (zero discrete VRAM;
+///   runs F32 weights and F64 GRN on the host CPU).
+/// * [`Self::Accelerator`] requires a compiled and available GPU backend (CUDA native F64 GRN, or
+///   Metal with the CPU F64 GRN L2 reduction bridge).
+/// * [`Self::AcceleratorOrCpu`] engages CUDA or Metal when compiled and available and falls back
+///   cleanly to [`Device::Cpu`] otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionMode {
+    /// Minimum-memory CPU execution (excluded from GPU residency; used in optimized composition or
+    /// when GPU memory is tight).
+    Cpu,
+    /// Require a GPU accelerator (CUDA or Metal).
+    Accelerator,
+    /// Prefer a GPU accelerator (CUDA or Metal) and fall back cleanly to [`Device::Cpu`].
+    AcceleratorOrCpu,
+}
+
+/// Resolve a [`Device`] for `mode` using GPU ordinal `0`.
+pub fn select_device(mode: ExecutionMode) -> Result<Device, Error> {
+    select_device_for_ordinal(mode, 0)
+}
+
+/// Resolve a [`Device`] for `mode` and GPU ordinal `gpu_ordinal`.
+///
+/// [`ExecutionMode::Cpu`] always returns [`Device::Cpu`] without touching CUDA or Metal.
+pub fn select_device_for_ordinal(mode: ExecutionMode, gpu_ordinal: usize) -> Result<Device, Error> {
+    if mode == ExecutionMode::Cpu {
+        return Ok(Device::Cpu);
+    }
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    let _ = gpu_ordinal;
+
+    #[cfg(feature = "cuda")]
+    let cuda_err = match Device::new_cuda(gpu_ordinal) {
+        Ok(device) => return Ok(device),
+        Err(err) => {
+            #[cfg(not(feature = "metal"))]
+            if mode == ExecutionMode::Accelerator {
+                return Err(Error::Config(format!(
+                    "failed to initialize CUDA device {gpu_ordinal}: {err}"
+                )));
+            }
+            err
+        }
+    };
+    #[cfg(all(feature = "cuda", not(feature = "metal")))]
+    let _ = cuda_err;
+
+    #[cfg(feature = "metal")]
+    match Device::new_metal(gpu_ordinal) {
+        Ok(device) => return Ok(device),
+        Err(err) => {
+            if mode == ExecutionMode::Accelerator {
+                #[cfg(feature = "cuda")]
+                return Err(Error::Config(format!(
+                    "failed to initialize CUDA device {gpu_ordinal} ({cuda_err}) or Metal device \
+                     {gpu_ordinal} ({err})"
+                )));
+                #[cfg(not(feature = "cuda"))]
+                return Err(Error::Config(format!(
+                    "failed to initialize Metal device {gpu_ordinal}: {err}"
+                )));
+            }
+        }
+    }
+
+    match mode {
+        ExecutionMode::Cpu | ExecutionMode::AcceleratorOrCpu => Ok(Device::Cpu),
+        ExecutionMode::Accelerator => Err(Error::Config(
+            "no GPU accelerator backend is compiled into candle-audio-sheetsage2; build with \
+             `cuda` or `metal` or use ExecutionMode::Cpu"
+                .into(),
+        )),
+    }
+}
+
+/// Per-window memory footprint breakdown for SheetSage2 + MERT-v2-FullSong (`OPT-21` / `SW-7448`).
+///
+/// Exposes every device/working-set component explicitly so admission can price the droppable GPU
+/// acceleration rung against live device budgets without duplicating internal model formulas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranscriptionMemoryEstimate {
+    /// Dense F32 parameter bytes for SheetSage2 + MERT-v2-FullSong.
+    pub weight_bytes: u64,
+    /// Peak MERT-v2 encoder working set for one window (query-chunked attention score tiles plus
+    /// Conformer FFN/residual activations).
+    pub encoder_working_bytes: u64,
+    /// Preallocated BART decoder self-attention [`StaticKvCache`] bytes (F32).
+    pub decoder_static_kv_bytes: u64,
+    /// Single-pass projected BART decoder cross-attention K/V bytes for one window (F32).
+    pub decoder_cross_kv_bytes: u64,
+    /// Encoded decoder memory tensor `[1, frames, decoder_hidden]` (F32).
+    pub encoder_memory_bytes: u64,
+}
+
+impl TranscriptionMemoryEstimate {
+    /// Peak working set during the BART autoregressive decode phase (after encoder intermediates
+    /// are dropped): preallocated self-attention [`StaticKvCache`] + cached cross-attention K/V +
+    /// encoder memory.
+    pub const fn decoder_working_bytes(&self) -> u64 {
+        self.decoder_static_kv_bytes
+            .saturating_add(self.decoder_cross_kv_bytes)
+            .saturating_add(self.encoder_memory_bytes)
+    }
+
+    /// Peak working set across the sequential encode -> decode window phases.
+    pub const fn peak_working_bytes(&self) -> u64 {
+        let decode = self.decoder_working_bytes();
+        if self.encoder_working_bytes >= decode {
+            self.encoder_working_bytes
+        } else {
+            decode
+        }
+    }
+
+    /// Total memory footprint on the execution device (weights + peak window working set).
+    pub const fn total_device_bytes(&self) -> u64 {
+        self.weight_bytes.saturating_add(self.peak_working_bytes())
+    }
+
+    /// Device-pool bytes charged when executing on `device` (`0` discrete VRAM on [`Device::Cpu`]).
+    pub fn device_bytes_for(&self, device: &Device) -> u64 {
+        if device.is_cpu() {
+            0
+        } else {
+            self.total_device_bytes()
+        }
+    }
+
+    /// Host-RAM bytes charged when executing on `device`:
+    ///
+    /// * [`Device::Cpu`]: full footprint lives in host RAM.
+    /// * [`Device::Cuda`]: CPU safetensors/LoRA-merge weight staging while loading.
+    /// * [`Device::Metal`]: `0` separate host charge (unified memory shares one pool with
+    ///   [`Self::device_bytes_for`]).
+    pub fn host_bytes_for(&self, device: &Device) -> u64 {
+        match device {
+            Device::Cpu => self.total_device_bytes(),
+            Device::Cuda(_) => self.weight_bytes,
+            Device::Metal(_) => 0,
+        }
+    }
+}
+
+/// Estimate the one-window memory footprint for the pinned SheetSage2 + MERT-v2-FullSong
+/// architecture, given its F32 `weight_bytes` and source duration `seconds`.
+///
+/// Because [`SheetSage2Model::prepare_window`] and [`Transcriber::transcribe_with_cancel`]
+/// unconditionally zero-pad every non-empty window to the full fixed window length
+/// (`PINNED_WINDOW_SECONDS` = 300 s, 7,500 MERT frames), any active transcription (`seconds > 0`)
+/// prices the full fixed padded window; only `seconds == 0` yields `0` frames.
+pub fn estimate_pinned_window_memory(
+    weight_bytes: u64,
+    seconds: u64,
+) -> TranscriptionMemoryEstimate {
+    let frames = if seconds == 0 {
+        0
+    } else {
+        PINNED_WINDOW_SECONDS.saturating_mul(PINNED_MERT_FRAMES_PER_SEC)
+    };
+    estimate_memory_terms(
+        weight_bytes,
+        frames,
+        PINNED_MERT_HIDDEN,
+        PINNED_MERT_HEADS,
+        PINNED_MERT_FFN,
+        PINNED_DECODER_LAYERS,
+        PINNED_DECODER_HIDDEN,
+        PINNED_DECODER_HEADS,
+        PINNED_MAX_OUTPUT_SEQ_LEN,
+    )
+}
+
+/// Estimate the one-window memory footprint for an explicit [`SheetSage2Config`], F32
+/// `weight_bytes`, source duration `window_seconds`, and decode bound `max_output_tokens`.
+///
+/// Because [`SheetSage2Model::prepare_window`] and [`Transcriber::transcribe_with_cancel`]
+/// unconditionally zero-pad every active window to `config.window_samples()` rounded up to the
+/// encoder stride, any active transcription (`window_seconds.is_finite() && window_seconds > 0.0`)
+/// prices the full fixed padded window (`config.window_samples().div_ceil(stride)` frames);
+/// non-positive or non-finite durations yield `0` frames.
+pub fn estimate_window_memory(
+    config: &SheetSage2Config,
+    weight_bytes: u64,
+    window_seconds: f64,
+    max_output_tokens: usize,
+) -> TranscriptionMemoryEstimate {
+    let frames = if window_seconds.is_finite() && window_seconds > 0.0 {
+        let stride = config.backbone.inputs_to_logits_ratio().max(1);
+        config.window_samples().div_ceil(stride) as u64
+    } else {
+        0
+    };
+    let tokens = max_output_tokens.min(config.max_output_seq_len);
+    estimate_memory_terms(
+        weight_bytes,
+        frames,
+        config.backbone.hidden_size as u64,
+        config.backbone.num_attention_heads as u64,
+        config.backbone.intermediate_size as u64,
+        config.decoder_layers,
+        config.hidden_size,
+        config.num_attention_heads,
+        tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_memory_terms(
+    weight_bytes: u64,
+    frames: u64,
+    mert_hidden: u64,
+    mert_heads: u64,
+    mert_ffn: u64,
+    decoder_layers: usize,
+    decoder_hidden: usize,
+    decoder_heads: usize,
+    max_output_tokens: usize,
+) -> TranscriptionMemoryEstimate {
+    let query_chunk = (ATTENTION_QUERY_CHUNK as u64).min(frames);
+    let score_tiles = ENCODER_SCORE_TILES_LIVE
+        .saturating_mul(mert_heads)
+        .saturating_mul(query_chunk)
+        .saturating_mul(frames)
+        .saturating_mul(4);
+    let conformer_activations = 4u64
+        .saturating_mul(mert_hidden)
+        .saturating_add(4u64.saturating_mul(mert_ffn))
+        .saturating_mul(frames)
+        .saturating_mul(4);
+    let encoder_working_bytes = score_tiles.saturating_add(conformer_activations);
+    let head_dim = decoder_hidden / decoder_heads.max(1);
+    let decoder_static_kv_bytes = if max_output_tokens == 0 {
+        0
+    } else {
+        StaticKvCache::buffer_bytes(
+            decoder_layers,
+            1,
+            decoder_heads,
+            head_dim,
+            max_output_tokens,
+            DType::F32,
+        ) as u64
+    };
+    let decoder_cross_kv_bytes = if frames == 0 {
+        0
+    } else {
+        StaticKvCache::buffer_bytes(
+            decoder_layers,
+            1,
+            decoder_heads,
+            head_dim,
+            usize::try_from(frames).unwrap_or(usize::MAX),
+            DType::F32,
+        ) as u64
+    };
+    let encoder_memory_bytes = frames
+        .saturating_mul(decoder_hidden as u64)
+        .saturating_mul(4);
+    TranscriptionMemoryEstimate {
+        weight_bytes,
+        encoder_working_bytes,
+        decoder_static_kv_bytes,
+        decoder_cross_kv_bytes,
+        encoder_memory_bytes,
+    }
+}
+
+/// Decide whether SheetSage2's droppable GPU acceleration rung (`OPT-21` / `SW-7448`, E11
+/// `equiv-speed-droppable`) may engage or must drop cleanly to [`ExecutionMode::Cpu`].
+///
+/// * When `optimized_composition` is `true`, always returns [`ExecutionMode::Cpu`] — droppable
+///   speed rungs are excluded from optimized minimum-memory compositions.
+/// * Otherwise, engages [`ExecutionMode::AcceleratorOrCpu`] iff `available_device_bytes` covers
+///   `estimate.total_device_bytes()`, falling back to [`ExecutionMode::Cpu`] under tight GPU
+///   memory.
+pub fn plan_execution_mode(
+    estimate: &TranscriptionMemoryEstimate,
+    available_device_bytes: u64,
+    optimized_composition: bool,
+) -> ExecutionMode {
+    if optimized_composition || available_device_bytes < estimate.total_device_bytes() {
+        ExecutionMode::Cpu
+    } else {
+        ExecutionMode::AcceleratorOrCpu
     }
 }
 
@@ -267,20 +586,15 @@ fn read_json(path: &std::path::Path) -> Result<(serde_json::Value, String), Erro
     Ok((value, digest))
 }
 
-/// Refuse a device the model cannot run on, before any weight is read.
+/// Validate `device` before any weight is read (`OPT-21` / `SW-7448`).
 ///
-/// The CPU is the validated device. CUDA supports every operation the model uses (including the
-/// ConvNeXt GRN's float64 reduction) but is not yet validated. Candle's Metal backend has no
-/// float32 → float64 cast, so the GRN would fail on the first window after a multi-GiB load; a
-/// Metal device is therefore refused here, and a macOS host transcribes on [`Device::Cpu`].
-pub fn check_device(device: &Device) -> Result<(), Error> {
-    if device.is_metal() {
-        return Err(Error::Config(
-            "SheetSage2 transcription cannot run on Metal (the GRN reduction is float64, which \
-             candle's Metal backend does not support); load it on Device::Cpu"
-                .into(),
-        ));
-    }
+/// All three Candle backends are supported:
+/// * [`Device::Cpu`] — minimum-memory / optimized-composition fallback (native F64 GRN).
+/// * [`Device::Cuda`] — GPU-accelerated execution (all ops including F64 GRN run natively on CUDA).
+/// * [`Device::Metal`] — GPU-accelerated execution (all 24 Conformer blocks and the BART decoder
+///   run on Metal; only ConvNeXt GRN's `[B, 1, C]` L2 time-reduction bridges through CPU float64
+///   because Metal lacks `DType::F64`).
+pub fn check_device(_device: &Device) -> Result<(), Error> {
     Ok(())
 }
 
@@ -300,8 +614,9 @@ pub fn check_parent_pin(sheetsage2_config: &serde_json::Value) -> Result<(), Err
 }
 
 impl Transcriber {
-    /// Load from the verified cover closure (offline; reads only the verified paths) onto `device`:
-    /// the CPU (validated) or CUDA; a Metal device is refused ([`check_device`]).
+    /// Load from the verified cover closure (offline; reads only the verified paths) onto `device`
+    /// ([`Device::Cpu`], [`Device::Cuda`], or [`Device::Metal`]; see [`check_device`] and
+    /// [`plan_execution_mode`]).
     pub fn load(closure: &VerifiedClosure, device: &Device) -> Result<Self, Error> {
         if candle_audio::gen_core::core_llm::check_load_canceled().is_err() {
             return Err(Error::Canceled);
@@ -348,7 +663,7 @@ impl Transcriber {
             mert: repo(mert, mert_config_sha),
             ported_code_revision: crate::PORTED_CODE_REVISION.into(),
             tokenizer_fingerprint: String::new(),
-            device: device_name(device).into(),
+            device: device_label(device).into(),
         };
         Self::from_files(
             ClosureFiles {
@@ -398,6 +713,21 @@ impl Transcriber {
     /// The loaded model.
     pub fn model(&self) -> &SheetSage2Model {
         &self.loaded
+    }
+
+    /// The device this transcriber is resident on.
+    pub fn device(&self) -> &Device {
+        self.loaded.device()
+    }
+
+    /// Whether ConvNeXt GRN L2 time-reductions bridge through CPU float64 (`true` on Metal).
+    pub fn uses_grn_cpu_bridge(&self) -> bool {
+        self.loaded.device().is_metal()
+    }
+
+    /// Preallocated BART self-attention [`StaticKvCache`] bytes for `max_output_tokens` positions.
+    pub fn decoder_static_kv_bytes(&self, max_output_tokens: usize) -> usize {
+        self.loaded.decoder_static_kv_bytes(max_output_tokens)
     }
 
     /// The closure identity every transcription records.
