@@ -6,20 +6,18 @@ use std::sync::{Arc, Mutex};
 
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::snapshot_source::{SceneWorksSnapshot, TierSources};
-#[cfg(test)]
-use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStructuralResidentEvidence,
-    Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
-    MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    MemoryStructuralResidentEvidence, Precision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, WeightsSource, MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
 };
 use sha2::{Digest, Sha256};
 
@@ -87,7 +85,101 @@ pub fn production_calibration_fingerprint(artifact_tier: MemoryNumericTier) -> O
     ))
 }
 
-/// Pure route-level Resident-only memory specification attached to `scail2_14b`.
+const SCAIL2_DECODE_TILE_EDGES: &[u32] = &[384, 320, 256, 192];
+const SCAIL2_DECODE_OVERLAPS: &[u32] = &[64];
+const SCAIL2_ATTENTION_CHUNK_SIZES: &[u32] = &[67_108_864, 16_777_216];
+const SCAIL2_TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8];
+const SCAIL2_TRANSFORMER_WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
+    &[gen_core::TransformerComponent::Dit];
+
+pub(crate) fn staged_from_memory(memory: Option<gen_core::GenerationMemory>) -> bool {
+    memory.is_some_and(|m| m.stage_residency || m.chunk_attention || m.stream_transformer_blocks)
+}
+
+pub(crate) fn attention_budget_from_memory(
+    memory: Option<gen_core::GenerationMemory>,
+) -> candle_gen::Result<Option<usize>> {
+    let Some(memory) = memory else {
+        return Ok(None);
+    };
+    if !memory.chunk_attention {
+        if memory.attention_chunk_size.is_some() {
+            return Err(candle_gen::CandleError::Unsupported(format!(
+                "{PROVIDER_ID}: attention_chunk_size requires chunk_attention"
+            )));
+        }
+        return Ok(None);
+    }
+    let size = memory
+        .attention_chunk_size
+        .unwrap_or(SCAIL2_ATTENTION_CHUNK_SIZES[0]);
+    if size == 0 {
+        return Err(candle_gen::CandleError::Unsupported(format!(
+            "{PROVIDER_ID}: attention_chunk_size must be > 0"
+        )));
+    }
+    Ok(Some(size as usize))
+}
+
+pub(crate) fn transformer_window_from_memory(
+    memory: Option<gen_core::GenerationMemory>,
+) -> candle_gen::Result<Option<usize>> {
+    let Some(memory) = memory else {
+        return Ok(None);
+    };
+    if !memory.stream_transformer_blocks {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(candle_gen::CandleError::Unsupported(format!(
+                "{PROVIDER_ID}: transformer window parameters require stream_transformer_blocks"
+            )));
+        }
+        return Ok(None);
+    }
+    if let Some(component) = memory.transformer_window_component {
+        if !SCAIL2_TRANSFORMER_WINDOW_COMPONENTS.contains(&component) {
+            return Err(candle_gen::CandleError::Unsupported(format!(
+                "{PROVIDER_ID}: unsupported transformer window component {component:?}"
+            )));
+        }
+    }
+    let window = memory
+        .transformer_window_size
+        .unwrap_or(SCAIL2_TRANSFORMER_WINDOW_SIZES[0]);
+    if window == 0 {
+        return Err(candle_gen::CandleError::Unsupported(format!(
+            "{PROVIDER_ID}: transformer_window_size must be > 0"
+        )));
+    }
+    Ok(Some(window as usize))
+}
+
+pub(crate) fn selected_decode_cap(
+    memory: Option<gen_core::GenerationMemory>,
+) -> candle_gen::Result<Option<u32>> {
+    let Some(memory) = memory else {
+        return Ok(None);
+    };
+    if !memory.tile_vae_decode {
+        if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
+            return Err(candle_gen::CandleError::Unsupported(format!(
+                "{PROVIDER_ID}: decode parameters require tile_vae_decode"
+            )));
+        }
+        return Ok(None);
+    }
+    let selected = candle_gen::request_scope::explicit_decode_tiling_with_law(
+        PROVIDER_ID,
+        &gen_core::WAN_VAE16_CAUSAL_TILING_LAW,
+        Some(memory),
+        SCAIL2_DECODE_TILE_EDGES,
+        SCAIL2_DECODE_OVERLAPS,
+        |_, _| Ok(()),
+    )?;
+    Ok(selected.and_then(|cfg| cfg.spatial.map(|sp| sp.tile_px as u32)))
+}
+
+/// Pure route-level S+D+A+T memory specification attached to `scail2_14b` (`SW-7440`).
 pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
     const FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
         MemoryFormulaVariable::AssetBytes,
@@ -97,30 +189,51 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
         MemoryFormulaVariable::OverlayBytes,
     ];
     RouteMemoryContractSpec {
-        resident_only: true,
+        resident_only: false,
         surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
         backend: RouteMemoryBackendSpec::CandleCuda {
             device_residency: true,
-            host_backed_weights: RouteCudaCapabilityMode::Disabled,
-            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            host_backed_weights: RouteCudaCapabilityMode::WhenStreamable,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::WhenStreamable,
             window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
-        staged_residency: RouteStagedResidencyMode::Unsupported,
-        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
-        codec: RouteCodecMemorySpec::Missing,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: SCAIL2_DECODE_TILE_EDGES,
+            overlaps: SCAIL2_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: SCAIL2_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SCAIL2_TRANSFORMER_WINDOW_SIZES,
+            components: SCAIL2_TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
-            include_decode_tile_when_implemented: false,
+            include_decode_tile_when_implemented: true,
             formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
@@ -1108,10 +1221,9 @@ fn validate_route(
             .overlay
             .as_deref()
             .is_some_and(|overlay| overlay != "adapter")
-        || context.selection.strategy != MemoryStrategy::Resident
     {
         return Err(gen_core::Error::Unsupported(format!(
-            "{PROVIDER_ID}: requires the exact one-character animation/replacement Resident route"
+            "{PROVIDER_ID}: requires the exact one-character animation/replacement route"
         )));
     }
     candle_gen::request_scope::admit(gen_core::standard_memory_strategy_safety_check(
@@ -1170,14 +1282,17 @@ pub(crate) fn validate_generation_request(request: &GenerationRequest) -> gen_co
         || request.count != 1
         || request.use_pid()
         || request.features.phases.is_some()
-        || request
-            .memory
-            .is_some_and(|memory| memory != gen_core::GenerationMemory::default())
     {
         return Err(gen_core::Error::Unsupported(format!(
             "{PROVIDER_ID}: request left the admitted animation/replacement envelope"
         )));
     }
+    let _ = selected_decode_cap(request.memory)
+        .map_err(|err| gen_core::Error::Unsupported(err.to_string()))?;
+    let _ = attention_budget_from_memory(request.memory)
+        .map_err(|err| gen_core::Error::Unsupported(err.to_string()))?;
+    let _ = transformer_window_from_memory(request.memory)
+        .map_err(|err| gen_core::Error::Unsupported(err.to_string()))?;
     Ok(())
 }
 
@@ -1199,7 +1314,7 @@ pub(crate) fn prepare_execution(
         context,
     )?
     .with_default_frames(context.geometry.frames)
-    .with_transformer_blocks(0)?
+    .with_transformer_blocks(40)?
     .with_request_validator(move |request| {
         validate_request_identity(&memory_for_validate, &context_for_validate, request)
     });
@@ -1216,10 +1331,33 @@ pub(crate) fn prepare_execution(
     })))
 }
 
-pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
-    provider_id: PROVIDER_ID,
-    contract: provider_contract,
-    safety_check: |spec, contract, context| match PreparedMemory::prepare(spec) {
+fn is_weights_free_contract(contract: &MemoryProviderContract) -> bool {
+    contract
+        .calibration
+        .as_ref()
+        .is_some_and(|id| id.fingerprint == WEIGHTS_FREE_CALIBRATION_FINGERPRINT)
+}
+
+fn weights_free_tier(spec: &LoadSpec) -> gen_core::Result<MemoryNumericTier> {
+    validate_load_spec(spec)?;
+    Ok(MemoryNumericTier {
+        precision: Precision::Bf16,
+        quant: spec.quantize,
+        component_precision_floors: &[],
+    })
+}
+
+fn scail2_registered_safety(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> MemorySafetyDecision {
+    if is_weights_free_contract(contract) {
+        let decision =
+            weights_free_tier(spec).and_then(|tier| validate_route(contract, tier, context));
+        return MemorySafetyDecision::from_validation(decision);
+    }
+    match PreparedMemory::prepare(spec) {
         Ok(prepared) if contract != &prepared.contract => MemorySafetyDecision::Reject {
             reason: format!(
                 "{PROVIDER_ID}: caller contract does not match the sealed load receipt"
@@ -1230,8 +1368,101 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
                 .and_then(|_| validate_route(&prepared.contract, prepared.tier, context)),
         ),
         Err(error) => MemorySafetyDecision::rejected(error),
-    },
+    }
+}
+
+fn scail2_valid_fixtures(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    strategy: MemoryStrategy,
+) -> gen_core::Result<Vec<gen_core::MemoryBehaviorFixture>> {
+    if !matches!(
+        contract
+            .capability(strategy)
+            .map(|capability| &capability.support),
+        Some(MemoryStrategySupport::Implemented)
+    ) {
+        return Ok(Vec::new());
+    }
+    let tier = if is_weights_free_contract(contract) {
+        weights_free_tier(spec)?
+    } else {
+        PreparedMemory::prepare(spec)?.tier
+    };
+    let mut context = gen_core::standard_memory_behavior_context(
+        contract,
+        strategy,
+        tier,
+        gen_core::MemoryBehaviorRoute {
+            mode: gen_core::MemoryMode::Other("animation".to_owned()),
+            reference_count: 1,
+            use_pid: false,
+            has_phases: false,
+            overlay: None,
+        },
+    )?;
+    context.geometry.width = PUBLIC_BUCKETS[0].0;
+    context.geometry.height = PUBLIC_BUCKETS[0].1;
+    context.geometry.frames = PUBLIC_FRAMES[0];
+    if contract.engages(strategy, MemoryStrategy::BoundedDecode) {
+        context.selection.parameters.decode_tile_edge = SCAIL2_DECODE_TILE_EDGES.first().copied();
+        context.selection.parameters.decode_overlap = SCAIL2_DECODE_OVERLAPS.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
+        context.selection.parameters.attention_chunk_size =
+            SCAIL2_ATTENTION_CHUNK_SIZES.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
+        context.selection.parameters.transformer_window_size =
+            SCAIL2_TRANSFORMER_WINDOW_SIZES.first().copied();
+        context.selection.parameters.transformer_window_component =
+            SCAIL2_TRANSFORMER_WINDOW_COMPONENTS.first().copied();
+    }
+    contract.validate_selection(&context.selection)?;
+    let mut fixture = gen_core::MemoryBehaviorFixture::new(context);
+    fixture.request.prompt = "weights-free SCAIL-2 Candle memory behavior".to_owned();
+    Ok(vec![fixture])
+}
+
+fn scail2_prepare_registered_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    if !is_weights_free_contract(contract) {
+        let prepared = PreparedMemory::prepare(spec)?;
+        return prepare_execution(&prepared, Device::Cpu, context);
+    }
+    let tier = weights_free_tier(spec)?;
+    validate_route(contract, tier, context)?;
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        PROVIDER_ID,
+        Device::Cpu,
+        contract,
+        context,
+    )?
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(40)?;
+    Ok(Some(plan.into_handle_with_action(|_| {
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(Device::Cpu),
+        )
+        .map_err(candle_gen::gen_core::Error::from)
+    })))
+}
+
+pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
+    provider_id: PROVIDER_ID,
+    contract: provider_contract,
+    safety_check: scail2_registered_safety,
 };
+
+pub const MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: PROVIDER_ID,
+        valid_fixtures: scail2_valid_fixtures,
+        prepare_execution: scail2_prepare_registered_execution,
+    };
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1278,7 +1509,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn public_cells_and_resident_only_contract_are_exact() {
+    fn public_cells_and_sdat_contract_are_exact() {
         for &(width, height) in PUBLIC_BUCKETS {
             for &frames in PUBLIC_FRAMES {
                 for mode in ["animation", "replacement"] {
@@ -1286,18 +1517,40 @@ pub(crate) mod tests {
                 }
             }
         }
-        let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/unread")));
-        let contract = crate::pipeline::route()
-            .weights_free_memory_contract(&spec)
+        let eager_spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/unread")));
+        let eager = crate::pipeline::route()
+            .weights_free_memory_contract(&eager_spec)
             .unwrap();
+        gen_core_testkit::check_memory_strategy_contract(&eager).unwrap();
         for strategy in MemoryStrategy::ALL {
-            let expected = if strategy == MemoryStrategy::Resident {
-                MemoryStrategySupport::Implemented
-            } else {
+            let expected = if strategy == MemoryStrategy::BoundedTransformerResidency {
                 MemoryStrategySupport::Missing
+            } else {
+                MemoryStrategySupport::Implemented
             };
-            assert_eq!(contract.capability(strategy).unwrap().support, expected);
+            assert_eq!(eager.capability(strategy).unwrap().support, expected);
         }
+
+        let deferred_spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/unread")))
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let deferred = crate::pipeline::route()
+            .weights_free_memory_contract(&deferred_spec)
+            .unwrap();
+        gen_core_testkit::check_memory_strategy_contract(&deferred).unwrap();
+        for strategy in MemoryStrategy::ALL {
+            assert_eq!(
+                deferred.capability(strategy).unwrap().support,
+                MemoryStrategySupport::Implemented
+            );
+        }
+
+        let registry = crate::register_memory_contract_surfaces(crate::register_providers(
+            gen_core::ProviderRegistryBuilder::new(),
+        ))
+        .build()
+        .unwrap();
+        gen_core_testkit::memory_strategy_registry_conformance(&registry, &eager_spec);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &eager_spec);
     }
 
     /// AC (epic SC-22657, E2): the contract publishes the architecture axes read from the snapshot's

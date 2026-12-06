@@ -160,6 +160,55 @@ pub(crate) fn dit_resident_bytes(files: &[PathBuf], quant: Option<Quant>) -> u64
     (raw as f64 * quant_resident_ratio(quant)) as u64
 }
 
+/// Resident transformer bytes under an optional `BoundedTransformerResidency` window (`SW-7440`).
+///
+/// When `block_window` is `None` (or covers all `num_layers` blocks), this equals
+/// [`dit_resident_bytes`]. When `Some(window)` is active with `window < num_layers`, embeds and
+/// output head remain resident while only `window / num_layers` of the `blocks.*` trunk is resident
+/// at once.
+pub(crate) fn dit_resident_bytes_for_window(
+    files: &[PathBuf],
+    quant: Option<Quant>,
+    block_window: Option<usize>,
+    num_layers: usize,
+) -> u64 {
+    let Some(window) = block_window else {
+        return dit_resident_bytes(files, quant);
+    };
+    if num_layers == 0 || window >= num_layers {
+        return dit_resident_bytes(files, quant);
+    }
+    let ratio = quant_resident_ratio(quant);
+    let mut total = 0_u64;
+    for path in files {
+        if let Ok(headers) = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(path) {
+            if !headers.is_empty() {
+                let mut static_raw = 0_u64;
+                let mut blocks_raw = 0_u64;
+                for header in &headers {
+                    if header.name.starts_with("blocks.") {
+                        blocks_raw = blocks_raw.saturating_add(header.data_bytes);
+                    } else {
+                        static_raw = static_raw.saturating_add(header.data_bytes);
+                    }
+                }
+                let static_bytes = (static_raw as f64 * ratio) as u64;
+                let blocks_bytes = (blocks_raw as f64 * ratio) as u64;
+                let windowed_blocks =
+                    ((blocks_bytes as u128) * (window as u128)).div_ceil(num_layers as u128) as u64;
+                total = total
+                    .saturating_add(static_bytes)
+                    .saturating_add(windowed_blocks);
+                continue;
+            }
+        }
+        let full = dit_resident_bytes(std::slice::from_ref(path), quant);
+        let windowed = ((full as u128) * (window as u128)).div_ceil(num_layers as u128) as u64;
+        total = total.saturating_add(windowed);
+    }
+    total
+}
+
 /// The resident fraction of a bf16 weight surface after load-time quantization.
 pub(crate) fn quant_resident_ratio(quant: Option<Quant>) -> f64 {
     match quant.map(|q| q.bits()) {

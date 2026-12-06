@@ -87,6 +87,7 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::wan_ti2v_5b_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -169,6 +170,9 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
         ),
     ];
     route.structure.weight_plan.component_precision_floors = &[];
+    route.structure.weight_plan.plan = Some(crate::weight_plan::wan_14b_moe_weight_plan(
+        "wan2_2_t2v_14b_mlx",
+    ));
     route.structure.adapters =
         gen_core::AdapterSurface::lora_and_lokr(gen_core::AdapterInstallPolicy::FusedMerge)
             .with_routing(
@@ -217,6 +221,9 @@ pub(crate) fn route_i2v_14b() -> gen_core::RouteRecord {
         gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.memory_contract = Some(crate::i2v_memory_strategy::a14b_memory_contract_spec(
         gen_core_memory_wan::WanI2vRoute::I2v14b,
+    ));
+    route.structure.weight_plan.plan = Some(crate::weight_plan::wan_14b_moe_weight_plan(
+        "wan2_2_i2v_14b_mlx",
     ));
     route.defaults.guidance = Some(3.5);
     route.defaults.shift = Some(5.0);

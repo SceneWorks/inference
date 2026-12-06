@@ -50,7 +50,7 @@ pub fn scail2_dit_component_plan() -> ComponentPlan {
         block_layout: BlockLayout::IndexedBlocks {
             prefix: "blocks.".into(),
             count: 40,
-            streamable: false,
+            streamable: true,
         },
         expectations: WeightExpectation {
             required_keys: Vec::new(),

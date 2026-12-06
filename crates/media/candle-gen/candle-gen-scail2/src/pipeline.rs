@@ -129,7 +129,9 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts);
     #[cfg(feature = "cuda")]
     {
-        bindings = bindings.with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION);
+        bindings = bindings
+            .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
+            .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION);
     }
 
     candle_gen::gen_core::RouteRecord {
@@ -681,7 +683,7 @@ impl Scail2 {
         }
     }
 
-    fn load_components(&self) -> CResult<Components> {
+    fn load_text_encoder(&self) -> CResult<(Umt5Encoder, gen_core_tokenizer::TextTokenizer)> {
         let te_vb = match self.layout {
             SnapshotLayout::SharedMlxTier => shared_umt5_vb(&self.root, &self.device)?,
             SnapshotLayout::LegacyComponents => {
@@ -689,21 +691,6 @@ impl Scail2 {
             }
         };
         let te = Umt5Encoder::new(&TextEncoderConfig::umt5_xxl(), te_vb)?;
-        let dit = Scail2Dit::new(self.transformer_vb()?, &self.config)?;
-        let vae_vb = match self.layout {
-            SnapshotLayout::SharedMlxTier => shared_vae_vb(&self.root, &self.device)?,
-            SnapshotLayout::LegacyComponents => component_vb(&self.root, &self.device, "vae")?,
-        };
-        let vae = ProviderVae::new_with_encoder(&Vae16Config::wan21(), vae_vb)?;
-        let clip_vb = match self.layout {
-            SnapshotLayout::SharedMlxTier => cpu_cast_mmap_var_builder(
-                &[self.root.join("clip.safetensors")],
-                DType::F32,
-                &self.device,
-            )?,
-            SnapshotLayout::LegacyComponents => component_vb(&self.root, &self.device, "clip")?,
-        };
-        let clip = ScailClip::new(clip_vb, &ClipVisionConfig::vit_h_14())?;
         let tok = match self.layout {
             SnapshotLayout::SharedMlxTier => crate::generate::build_tokenizer_from_path(
                 self.root.join("tokenizer.json"),
@@ -713,6 +700,79 @@ impl Scail2 {
                 crate::generate::build_tokenizer(&self.root, &TextEncoderConfig::umt5_xxl())?
             }
         };
+        Ok((te, tok))
+    }
+
+    fn load_dit(
+        &self,
+        block_window: Option<usize>,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> CResult<Scail2Dit> {
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(CandleError::Unsupported(format!(
+                "{MODEL_ID}: bounded transformer residency does not support runtime adapters"
+            )));
+        }
+        let dit_vb = self.transformer_vb()?;
+        if let Some(window) = block_window {
+            Ok(Scail2Dit::new_deferred(
+                dit_vb,
+                &self.config,
+                window,
+                cancel.clone(),
+            )?)
+        } else {
+            Ok(Scail2Dit::new(dit_vb, &self.config)?)
+        }
+    }
+
+    fn load_vae_encoder(&self) -> CResult<ProviderVae> {
+        let vae_vb = match self.layout {
+            SnapshotLayout::SharedMlxTier => shared_vae_vb(&self.root, &self.device)?,
+            SnapshotLayout::LegacyComponents => component_vb(&self.root, &self.device, "vae")?,
+        };
+        Ok(ProviderVae::new_with_encoder(
+            &Vae16Config::wan21(),
+            vae_vb,
+        )?)
+    }
+
+    fn load_vae_decoder(&self) -> CResult<ProviderVae> {
+        let vae_vb = match self.layout {
+            SnapshotLayout::SharedMlxTier => shared_vae_vb(&self.root, &self.device)?,
+            SnapshotLayout::LegacyComponents => component_vb(&self.root, &self.device, "vae")?,
+        };
+        Ok(ProviderVae::new(&Vae16Config::wan21(), vae_vb)?)
+    }
+
+    fn load_clip(&self) -> CResult<ScailClip> {
+        let clip_vb = match self.layout {
+            SnapshotLayout::SharedMlxTier => cpu_cast_mmap_var_builder(
+                &[self.root.join("clip.safetensors")],
+                DType::F32,
+                &self.device,
+            )?,
+            SnapshotLayout::LegacyComponents => component_vb(&self.root, &self.device, "clip")?,
+        };
+        Ok(ScailClip::new(clip_vb, &ClipVisionConfig::vit_h_14())?)
+    }
+
+    fn evict_cached_components(&self) -> CResult<()> {
+        let mut cached = candle_gen::lock_recover(&self.components);
+        if cached.is_some() {
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
+            drop(cached.take());
+        }
+        Ok(())
+    }
+
+    fn load_components(&self) -> CResult<Components> {
+        let (te, tok) = self.load_text_encoder()?;
+        let dit = self.load_dit(None, &candle_gen::gen_core::CancelFlag::default())?;
+        let vae = self.load_vae_encoder()?;
+        let clip = self.load_clip()?;
         Ok(Components {
             te,
             dit,
@@ -1327,14 +1387,58 @@ impl Scail2 {
             segment_overlap: SEGMENT_OVERLAP,
         };
         let te_cfg = TextEncoderConfig::umt5_xxl();
-        crate::generate::generate_with_observer(
-            || self.components(),
-            &te_cfg,
-            &job,
-            &req.cancel,
-            observer,
-            on_progress,
-        )
+        let staged = crate::memory_strategy::staged_from_memory(req.memory);
+        let block_window = crate::memory_strategy::transformer_window_from_memory(req.memory)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(CandleError::Unsupported(format!(
+                "{MODEL_ID}: bounded transformer residency does not support runtime adapters"
+            )));
+        }
+        if staged || block_window.is_some() {
+            self.evict_cached_components()?;
+            let load_te = || self.load_text_encoder();
+            let load_clip = || self.load_clip();
+            let load_vae_enc = || self.load_vae_encoder();
+            let load_vae_dec = || self.load_vae_decoder();
+            let load_dit = |window: Option<usize>, cancel: &candle_gen::gen_core::CancelFlag| {
+                self.load_dit(window, cancel)
+            };
+            let sync = || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            };
+            let loaders = crate::generate::StagedLoaders {
+                device: &self.device,
+                load_text_encoder: &load_te,
+                load_clip: &load_clip,
+                load_vae_encoder: &load_vae_enc,
+                load_vae_decoder: &load_vae_dec,
+                load_dit: &load_dit,
+                sync: &sync,
+            };
+            let out = crate::generate::generate_staged_with_observer_and_memory(
+                &loaders,
+                &te_cfg,
+                &job,
+                req.memory,
+                &req.cancel,
+                observer,
+                on_progress,
+            );
+            let _ = sync();
+            out
+        } else {
+            crate::generate::generate_with_observer_and_memory(
+                || self.components(),
+                &te_cfg,
+                &job,
+                req.memory,
+                &req.cancel,
+                observer,
+                on_progress,
+            )
+        }
     }
 }
 
@@ -3065,5 +3169,23 @@ mod tests {
         let m = unloaded();
         Generator::validate(&m, &with_clip_knobs(1.0, 0, ReplacementMode::default()))
             .expect("a default-valued ControlClip must still validate");
+    }
+
+    #[test]
+    fn adapted_scail2_rejects_bounded_transformer_residency() {
+        let mut m = unloaded();
+        m.adapters.push(AdapterSpec::new(
+            PathBuf::from("/tmp/fake.safetensors"),
+            1.0,
+            candle_gen::gen_core::AdapterKind::Lora,
+        ));
+        let err = m
+            .load_dit(Some(1), &candle_gen::gen_core::CancelFlag::default())
+            .err()
+            .expect("adapted SCAIL-2 must fail closed on block_window");
+        assert!(
+            matches!(err, CandleError::Unsupported(_)),
+            "expected Unsupported, got {err:?}"
+        );
     }
 }

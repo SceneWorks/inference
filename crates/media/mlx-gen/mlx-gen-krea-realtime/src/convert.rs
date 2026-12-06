@@ -105,6 +105,11 @@ pub(crate) fn sanitize_transformer_weights(raw: &Weights) -> Result<Weights> {
     Ok(sanitized)
 }
 
+pub(crate) fn sanitize_transformer_weights_in_place(weights: &mut Weights) -> Result<()> {
+    *weights = sanitize_transformer_weights(weights)?;
+    Ok(())
+}
+
 /// Pack a **sanitized** Krea Realtime transformer map into a pre-quantized Q4/Q8 tier (sc-15203, S19),
 /// reusing [`mlx_gen_wan::convert::quantize_wan_transformer`] verbatim — Krea Realtime is Wan-2.1-14B
 /// weight-for-weight, so its `_quantize_predicate` surface (per-block self/cross-attention `q/k/v/o` +

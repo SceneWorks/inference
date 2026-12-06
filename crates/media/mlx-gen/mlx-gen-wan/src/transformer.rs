@@ -548,7 +548,7 @@ impl SelfAttention {
                 &v_read,
                 self.scale,
                 mask.map_or(AttnMask::None, AttnMask::Additive),
-                AttnPolicy::dense(),
+                AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget)),
             )?,
         };
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
@@ -1024,6 +1024,13 @@ pub struct WanTransformer {
     /// inferred from `blocks.is_empty()` so "deferred" and "degenerate zero-layer config" cannot be
     /// confused by a reader or by a future `num_layers` overlay.
     blocks_deferred: bool,
+    /// Optional attached [`WanBlockStream`](crate::residency::WanBlockStream) + window size + cancel
+    /// handle for deferred block streaming (`SW-7440`), enabling all cached, per-token, packed, and
+    /// causal forwards to execute through `MlxBlockStack::run_streamed`.
+    attached_stream: Option<(crate::residency::WanBlockStream, usize, mlx_gen::CancelFlag)>,
+    /// Stored rung-3 attention budget so `set_attention_budget` applies both before and after
+    /// `attach_block_stream`.
+    attn_budget: AttentionBudget,
     head_modulation: Array, // [1, 2, dim]
     head: AdaptableLinear,
     rope: RopeTable,
@@ -1180,6 +1187,8 @@ impl WanTransformer {
             time_projection: load_linear(w, "time_projection", None)?,
             blocks: Vec::new(),
             blocks_deferred: false,
+            attached_stream: None,
+            attn_budget: AttentionBudget::UNBOUNDED,
             head_modulation: f32(w.require("head.modulation")?)?,
             head: load_linear(w, "head.head", None)?,
             rope: RopeTable::new(cfg.dim / cfg.num_heads),
@@ -1199,6 +1208,9 @@ impl WanTransformer {
     /// [[zimage-q8-f32-checkpoint-scales-sc2604]] chokepoint applies but never bites). Per-step compute
     /// then runs `quantized_matmul` (fp32-accumulate) on the bf16 activations the blocks already feed.
     pub fn quantize(&mut self, bits: i32, group: Option<i32>) -> Result<()> {
+        if let Some((stream, _, _)) = &mut self.attached_stream {
+            stream.set_quant_bits(bits);
+        }
         for block in &mut self.blocks {
             block.quantize(bits, group)?;
         }
@@ -1255,15 +1267,30 @@ impl WanTransformer {
         Ok(dit)
     }
 
-    /// Apply ladder rung 3's attention budget to every resident block (sc-15528).
-    ///
-    /// A **deferred** stack has no resident block to configure; its budget travels on the stream
-    /// ([`WanBlockStream::set_attention_budget`](crate::residency::WanBlockStream::set_attention_budget)),
-    /// so this is a no-op there rather than a silent half-application.
+    /// Apply ladder rung 3's attention budget to every resident block and any attached block stream.
     pub fn set_attention_budget(&mut self, budget: mlx_gen::attention::AttentionBudget) {
+        self.attn_budget = budget;
         for block in &mut self.blocks {
             block.set_attention_budget(budget);
         }
+        if let Some((stream, _, _)) = &mut self.attached_stream {
+            stream.set_attention_budget(budget);
+        }
+    }
+
+    /// Attach a [`WanBlockStream`](crate::residency::WanBlockStream) and window size to a deferred
+    /// transformer so `prepare_cross_kv`, `forward_cached`, `forward_tokens_cached`, `forward_packed`,
+    /// and `forward_causal_chunk` stream blocks through `MlxBlockStack::run_streamed` (`SW-7440`).
+    pub fn attach_block_stream(
+        &mut self,
+        mut stream: crate::residency::WanBlockStream,
+        window: usize,
+        cancel: mlx_gen::CancelFlag,
+    ) -> Result<()> {
+        let plan = mlx_gen::block_residency::BlockPlan::new(self.num_blocks(), window)?;
+        stream.set_attention_budget(self.attn_budget);
+        self.attached_stream = Some((stream, plan.window(), cancel));
+        Ok(())
     }
 
     /// [`forward_packed`](Self::forward_packed) over a **windowed** block schedule (ladder rung 4).
@@ -1590,6 +1617,17 @@ impl WanTransformer {
     /// cond/uncond contexts stacked on the batch axis when CFG is on. Returns one `(k, v)` per block,
     /// each `[B, n, text_len, d]`.
     pub fn prepare_cross_kv(&self, context_batch: &Array) -> Result<Vec<(Array, Array)>> {
+        if self.blocks_deferred {
+            let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "wan: deferred transformer requires an attached block stream or \
+                     WanBlockStream::prepare_cross_kv_windowed"
+                        .into(),
+                )
+            })?;
+            let plan = mlx_gen::block_residency::BlockPlan::new(self.num_blocks(), *window)?;
+            return stream.prepare_cross_kv_windowed(context_batch, &plan, cancel);
+        }
         self.blocks
             .iter()
             .map(|block| block.prepare_kv(context_batch))
@@ -1650,6 +1688,37 @@ impl WanTransformer {
         // before returning, so the two approximate mechanisms compose without either knowing about the
         // other and `apply_head` / `unpatchify` below see the shape they always saw (sc-18322).
         let run_blocks = |mut x: Array| -> Result<Array> {
+            if self.blocks_deferred {
+                let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                    Error::Msg("wan: deferred transformer requires an attached block stream".into())
+                })?;
+                let stack = stream.block_stack()?;
+                let config = mlx_gen::block_stack::BlockStackConfig::windowed(*window);
+                let (out, _diag) = stack.run_streamed(
+                    0,
+                    &config,
+                    cancel,
+                    x,
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    || stream.open(),
+                    |view, index| stream.materialize(view, index),
+                    |state: &Array| {
+                        MlxExecPolicy::new().materialize(state)?;
+                        Ok(())
+                    },
+                    |block, state, _kv, ctx| {
+                        let kv = &cross_kv[ctx.local_index];
+                        match prune {
+                            None => block.forward(&state, e0, kv, cos, sin),
+                            Some(pruner) => {
+                                let keep = pruner.keep_for_block(ctx.local_index)?;
+                                block.forward_pruned(&state, e0, kv, cos, sin, keep)
+                            }
+                        }
+                    },
+                )?;
+                return Ok(out);
+            }
             match prune {
                 // The pre-sc-18322 block loop, unchanged.
                 None => {
@@ -1910,6 +1979,18 @@ impl WanTransformer {
         cos: &Array,
         sin: &Array,
     ) -> Result<Array> {
+        if self.blocks_deferred {
+            let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "wan: deferred transformer requires forward_packed_windowed or an attached \
+                     block stream"
+                        .into(),
+                )
+            })?;
+            let plan = mlx_gen::block_residency::BlockPlan::new(self.num_blocks(), *window)?;
+            return self
+                .forward_packed_windowed(tokens, t, cross_kv, cos, sin, stream, &plan, cancel);
+        }
         let (e, e0) = self.time_embed(t)?;
         let mut x = tokens.clone();
         for (block, kv) in self.blocks.iter().zip(cross_kv.iter()) {
@@ -1945,14 +2026,65 @@ impl WanTransformer {
         prev_self_kv: &[(Array, Array)],
         mask: Option<&Array>,
     ) -> Result<(Array, Vec<(Array, Array)>)> {
-        if !prev_self_kv.is_empty() && prev_self_kv.len() != self.blocks.len() {
+        let n_blocks = self.num_blocks();
+        if !prev_self_kv.is_empty() && prev_self_kv.len() != n_blocks {
             return Err(Error::Msg(format!(
-                "wan causal: prev_self_kv must be empty or one (k,v) per layer ({}), got {}",
-                self.blocks.len(),
+                "wan causal: prev_self_kv must be empty or one (k,v) per layer ({n_blocks}), got {}",
                 prev_self_kv.len()
             )));
         }
         let (e, e0) = self.time_embed(t)?;
+        if self.blocks_deferred {
+            let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "wan causal: deferred transformer requires an attached block stream".into(),
+                )
+            })?;
+            let stack = stream.block_stack()?;
+            let config = mlx_gen::block_stack::BlockStackConfig::windowed(*window);
+            let ((x, new_self_kv), _diag) = stack.run_streamed(
+                0,
+                &config,
+                cancel,
+                (tokens.clone(), Vec::with_capacity(n_blocks)),
+                &mut mlx_gen::block_stack::NoopBlockHooks,
+                || stream.open(),
+                |view, index| stream.materialize(view, index),
+                |(state, kv_acc): &(Array, Vec<(Array, Array)>)| {
+                    // Detach the activation and every appended KV pair from the window's weights
+                    // before the window drops, so Metal buffers are actually released.
+                    let mut arrays: Vec<&Array> = Vec::with_capacity(1 + kv_acc.len() * 2);
+                    arrays.push(state);
+                    for (k, v) in kv_acc {
+                        arrays.push(k);
+                        arrays.push(v);
+                    }
+                    MlxExecPolicy::new().materialize_all(arrays)?;
+                    Ok(())
+                },
+                |block, (state, mut kv_acc), _kv, ctx| {
+                    let i = ctx.local_index;
+                    let (pk, pv) = match prev_self_kv.get(i) {
+                        Some((k, v)) => (Some(k), Some(v)),
+                        None => (None, None),
+                    };
+                    let (xo, nk, nv) = block.forward_causal(
+                        &state,
+                        &e0,
+                        &cross_kv[i],
+                        cos,
+                        sin,
+                        pk,
+                        pv,
+                        mask,
+                        None,
+                    )?;
+                    kv_acc.push((nk, nv));
+                    Ok((xo, kv_acc))
+                },
+            )?;
+            return Ok((self.apply_head(&x, &e)?, new_self_kv));
+        }
         let mut x = tokens.clone();
         let mut new_self_kv = Vec::with_capacity(self.blocks.len());
         for (i, (block, kv)) in self.blocks.iter().zip(cross_kv.iter()).enumerate() {

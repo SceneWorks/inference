@@ -385,6 +385,7 @@ pub(crate) fn route_vace() -> mlx_gen::gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::wan_vace_weight_plan("wan_vace_mlx")),
                 ..Default::default()
             },
             output: mlx_gen::gen_core::OutputSurface {
@@ -704,6 +705,15 @@ impl WanVace {
             crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
         }
         let base = &self.config.base;
+        let sequential = crate::i2v_memory_strategy::staged(req);
+        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
+        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: bounded transformer residency does not support runtime adapters",
+                self.descriptor.id
+            )));
+        }
 
         // sc-4986 / sc-12459 (F-008) — fail fast (catchable) if the DiT-denoise stage won't fit,
         // BEFORE the UMT5 encode, the VAE conditioning encode, and the VACE DiT load — the same
@@ -720,7 +730,12 @@ impl WanVace {
         // here.
         preflight_denoise_memory_guard(
             self.descriptor.id,
-            vace_dit_resident_bytes(&vace_transformer_weights_path(&self.root), self.quantize),
+            vace_dit_resident_bytes_for_window(
+                &vace_transformer_weights_path(&self.root),
+                self.quantize,
+                block_window,
+                base.num_layers,
+            ),
             vace_denoise_tokens(&self.config, req)?,
             base.dim,
             false,
@@ -741,14 +756,42 @@ impl WanVace {
         )?;
 
         // --- Stage 3: load the VACE DiT, embed contexts, CFG denoise ---
+        if sequential {
+            mlx_rs::memory::clear_cache();
+        }
         let latents = {
             let mut w = load_vace_transformer_weights(&self.root)?;
-            // LoRA/LoKr (sc-3439): merge the diffusers-named adapters onto the dense bf16 weight map
-            // BEFORE building the transformer and BEFORE quantizing — the fork order (a LoRA folds
-            // into the dense weight, then `spec.quantize` quantizes the merged result). No-op without
-            // adapters (the weight map stays byte-identical).
-            self.merge_adapters(&mut w)?;
-            let mut dit = WanVaceTransformer::from_weights(&w, &self.config, Dtype::Bfloat16)?;
+            let mut dit = if let Some(window) = block_window {
+                if !self.adapters.is_empty() {
+                    return Err(Error::Unsupported(format!(
+                        "{}: bounded transformer residency does not support runtime adapters",
+                        self.descriptor.id
+                    )));
+                }
+                let path = vace_transformer_weights_path(&self.root);
+                let source = if path.is_file() {
+                    WeightsSource::File(path)
+                } else {
+                    WeightsSource::Dir(path)
+                };
+                let stream = crate::vace::WanVaceBlockStream::new(
+                    source,
+                    self.config.clone(),
+                    Dtype::Bfloat16,
+                );
+                let mut dit =
+                    WanVaceTransformer::from_weights_deferred(&w, &self.config, Dtype::Bfloat16)?;
+                dit.attach_block_stream(stream, window, req.cancel.clone())?;
+                dit
+            } else {
+                // LoRA/LoKr (sc-3439): merge the diffusers-named adapters onto the dense bf16 weight map
+                // BEFORE building the transformer and BEFORE quantizing — the fork order (a LoRA folds
+                // into the dense weight, then `spec.quantize` quantizes the merged result). No-op without
+                // adapters (the weight map stays byte-identical).
+                self.merge_adapters(&mut w)?;
+                WanVaceTransformer::from_weights(&w, &self.config, Dtype::Bfloat16)?
+            };
+            drop(w);
             // Q4/Q8 (sc-3440): quantize the DiT `_quantize_predicate` surface in place after the dense
             // build (the diffusers VACE snapshot ships dense bf16 — no pre-quantized VACE snapshot).
             mlx_gen::video_execution::policy(
@@ -758,6 +801,7 @@ impl WanVace {
             if let Some(q) = self.quantize {
                 dit.quantize(q.bits(), None)?;
             }
+            dit.set_attention_budget(attn_budget);
             let total = prep.steps as u32;
             let mut on_step = |i: usize| {
                 on_progress(Progress::Step {
@@ -782,6 +826,9 @@ impl WanVace {
             )?
         };
 
+        if sequential {
+            mlx_rs::memory::clear_cache();
+        }
         // Stage 4: drop reference frames + z16-VAE decode → RGB8 (shared with the dual-expert path).
         vace_decode_tail(&self.root, base, latents, &prep, req, on_progress)
     }
@@ -810,6 +857,20 @@ fn vace_transformer_weights_path(root: &std::path::Path) -> PathBuf {
 /// what the load keeps resident — then the load-time quantization ratio on the cast surface. A
 /// missing or unreadable snapshot prices 0, like [`crate::model::dit_resident_bytes`] (the load then errors loudly).
 pub(crate) fn vace_dit_resident_bytes(path: &std::path::Path, quant: Option<Quant>) -> u64 {
+    vace_dit_resident_bytes_for_window(path, quant, None, 0)
+}
+
+/// Resident VACE DiT weight bytes under an optional `BoundedTransformerResidency` window (`SW-7440`).
+///
+/// Embeddings, output head, and `vace_blocks.*` control hint blocks remain resident; when
+/// `Some(window)` is active with `window < num_layers`, only `window / num_layers` of the main
+/// `blocks.*` trunk is resident at once.
+pub(crate) fn vace_dit_resident_bytes_for_window(
+    path: &std::path::Path,
+    quant: Option<Quant>,
+    block_window: Option<usize>,
+    num_layers: usize,
+) -> u64 {
     let Ok(headers) = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(path) else {
         return 0;
     };
@@ -823,20 +884,31 @@ pub(crate) fn vace_dit_resident_bytes(path: &std::path::Path, quant: Option<Quan
         return 0;
     };
     let ratio = crate::model::quant_resident_ratio(quant);
-    headers
-        .iter()
-        .map(|header| {
-            if let Some(bytes) = encoded.get(&header.name) {
-                *bytes
-            } else if !header.is_float() {
-                header.data_bytes
-            } else if crate::vace::vace_tensor_kept_f32(&header.name) {
-                header.materialized_bytes(4).unwrap_or(header.data_bytes)
-            } else {
-                (header.materialized_bytes(2).unwrap_or(header.data_bytes) as f64 * ratio) as u64
-            }
-        })
-        .sum()
+    let mut static_bytes = 0_u64;
+    let mut main_block_bytes = 0_u64;
+    for header in &headers {
+        let bytes = if let Some(bytes) = encoded.get(&header.name) {
+            *bytes
+        } else if !header.is_float() {
+            header.data_bytes
+        } else if crate::vace::vace_tensor_kept_f32(&header.name) {
+            header.materialized_bytes(4).unwrap_or(header.data_bytes)
+        } else {
+            (header.materialized_bytes(2).unwrap_or(header.data_bytes) as f64 * ratio) as u64
+        };
+        if header.name.starts_with("blocks.") {
+            main_block_bytes = main_block_bytes.saturating_add(bytes);
+        } else {
+            static_bytes = static_bytes.saturating_add(bytes);
+        }
+    }
+    let resident_main_blocks = match block_window {
+        Some(window) if num_layers > 0 && window < num_layers => {
+            ((main_block_bytes as u128) * (window as u128)).div_ceil(num_layers as u128) as u64
+        }
+        _ => main_block_bytes,
+    };
+    static_bytes.saturating_add(resident_main_blocks)
 }
 
 /// Load the VACE transformer weights (diffusers layout) — a consolidated `model.safetensors` or a
@@ -879,6 +951,9 @@ pub(crate) fn route_vace_fun() -> mlx_gen::gen_core::RouteRecord {
         mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_fun_dit_moe").with_expert_switching(),
     );
     route.structure.residency.supports_sequential_offload = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::wan_vace_weight_plan(
+        "wan2_2_vace_fun_14b_mlx",
+    ));
     route.defaults.shift = Some(12.0);
     route.bindings = mlx_gen::gen_core::RouteBindings::generator(descriptor_vace_fun, |spec| {
         load_vace_fun(spec).map_err(Into::into)
@@ -941,6 +1016,8 @@ impl WanVaceFun {
     fn build_expert_staged(
         &self,
         expert: MoeExpert,
+        attn_budget: mlx_gen::attention::AttentionBudget,
+        block_window: Option<usize>,
         cancel: &mlx_gen::CancelFlag,
     ) -> Result<(WanVaceTransformer, usize)> {
         let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(|| {
@@ -949,10 +1026,30 @@ impl WanVaceFun {
         cancel.check_or(|| Error::Canceled)?;
         let mut weights = load_vace_fun_expert_weights_cancelable(&self.root, expert, cancel)?;
         cancel.check_or(|| Error::Canceled)?;
-        let applied = self.merge_expert_adapters(&mut weights, expert)?;
-        cancel.check_or(|| Error::Canceled)?;
-        let mut transformer =
-            WanVaceTransformer::from_weights(&weights, &self.config, Dtype::Bfloat16)?;
+        let (mut transformer, applied) = if let Some(window) = block_window {
+            if !self.adapters.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "{MODEL_ID_VACE_FUN}: bounded transformer residency does not support runtime adapters"
+                )));
+            }
+            let path = vace_fun_expert_weights_path(&self.root, expert);
+            let source = if path.is_file() {
+                WeightsSource::File(path)
+            } else {
+                WeightsSource::Dir(path)
+            };
+            let stream =
+                crate::vace::WanVaceBlockStream::new(source, self.config.clone(), Dtype::Bfloat16);
+            let mut dit =
+                WanVaceTransformer::from_weights_deferred(&weights, &self.config, Dtype::Bfloat16)?;
+            dit.attach_block_stream(stream, window, cancel.clone())?;
+            (dit, 0)
+        } else {
+            let applied = self.merge_expert_adapters(&mut weights, expert)?;
+            cancel.check_or(|| Error::Canceled)?;
+            let dit = WanVaceTransformer::from_weights(&weights, &self.config, Dtype::Bfloat16)?;
+            (dit, applied)
+        };
         cancel.check_or(|| Error::Canceled)?;
         mlx_gen::video_execution::policy(
             "vace_staged_expert_weights",
@@ -967,6 +1064,7 @@ impl WanVaceFun {
             mlx_gen::memory_probe::clear_cache();
             cancel.check_or(|| Error::Canceled)?;
         }
+        transformer.set_attention_budget(attn_budget);
         guard.commit();
         Ok((transformer, applied))
     }
@@ -986,6 +1084,8 @@ impl WanVaceFun {
         ctx_cond: &Array,
         ctx_uncond: Option<&Array>,
         init_noise: &Array,
+        attn_budget: mlx_gen::attention::AttentionBudget,
+        block_window: Option<usize>,
         cancel: &mlx_gen::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
@@ -1068,7 +1168,8 @@ impl WanVaceFun {
             |state| {
                 cancel.check_or(|| Error::Canceled)?;
                 (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (transformer, applied) = self.build_expert_staged(MoeExpert::High, cancel)?;
+                let (transformer, applied) =
+                    self.build_expert_staged(MoeExpert::High, attn_budget, block_window, cancel)?;
                 high_applied.set(applied);
                 Ok(transformer)
             },
@@ -1076,7 +1177,8 @@ impl WanVaceFun {
             |state| {
                 cancel.check_or(|| Error::Canceled)?;
                 (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (transformer, applied) = self.build_expert_staged(MoeExpert::Low, cancel)?;
+                let (transformer, applied) =
+                    self.build_expert_staged(MoeExpert::Low, attn_budget, block_window, cancel)?;
                 low_applied.set(applied);
                 if !self.adapters.is_empty() && high_applied.get() + low_applied.get() == 0 {
                     return Err(Error::Msg(format!(
@@ -1268,6 +1370,13 @@ impl WanVaceFun {
         let base = &self.config.base;
         let offload = crate::i2v_memory_strategy::effective_offload(self.offload_policy, req);
         let sequential = offload == OffloadPolicy::Sequential;
+        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
+        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID_VACE_FUN}: bounded transformer residency does not support runtime adapters"
+            )));
+        }
 
         // sc-4986 / sc-12459 (F-008) — fail fast (catchable) if the DiT-denoise stage won't fit,
         // BEFORE the UMT5 encode, the VAE conditioning encode, and the 27–54 GB dual-expert load.
@@ -1279,13 +1388,17 @@ impl WanVaceFun {
         // forward's working set ~20-30% above this estimate (partially offset by the 0.85
         // headroom) — see the fuller note at the single-expert call site
         // (`WanVace::generate_impl`). Recalibration is hardware-gated and not attempted here.
-        let high_bytes = vace_dit_resident_bytes(
+        let high_bytes = vace_dit_resident_bytes_for_window(
             &vace_fun_expert_weights_path(&self.root, MoeExpert::High),
             self.quantize,
+            block_window,
+            base.num_layers,
         );
-        let low_bytes = vace_dit_resident_bytes(
+        let low_bytes = vace_dit_resident_bytes_for_window(
             &vace_fun_expert_weights_path(&self.root, MoeExpert::Low),
             self.quantize,
+            block_window,
+            base.num_layers,
         );
         preflight_denoise_memory_guard(
             self.descriptor.id,
@@ -1332,6 +1445,8 @@ impl WanVaceFun {
                 &prep.context,
                 prep.context_null.as_ref(),
                 &prep.init_noise,
+                attn_budget,
+                block_window,
                 &req.cancel,
                 on_progress,
             )?
@@ -1376,6 +1491,8 @@ impl WanVaceFun {
                 low_dit.quantize(q.bits(), None)?;
                 req.cancel.check_or(|| Error::Canceled)?;
             }
+            high_dit.set_attention_budget(attn_budget);
+            low_dit.set_attention_budget(attn_budget);
             guard.commit();
             let boundary_timestep = base.boundary * base.num_train_timesteps as f32;
             let total = prep.steps as u32;
@@ -2215,5 +2332,77 @@ mod tests {
                 .err()
                 .expect("cancelled VACE-Fun expert load must abort");
         assert!(matches!(err_cancel, Error::Canceled), "got {err_cancel}");
+    }
+
+    fn write_raw_vace_safetensors(path: &std::path::Path, tensors: &[(&str, &str, &[usize])]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut offset = 0_u64;
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for &(name, dtype, shape) in tensors {
+            let width = match dtype {
+                "F32" | "U32" => 4,
+                "F16" | "BF16" => 2,
+                "U8" => 1,
+                other => panic!("unsupported dtype {other}"),
+            };
+            let bytes = shape.iter().product::<usize>() * width;
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, offset + bytes as u64],
+                }),
+            );
+            data.resize(data.len() + bytes, 0);
+            offset += bytes as u64;
+        }
+        let mut json = serde_json::to_vec(&header).unwrap();
+        while !json.len().is_multiple_of(8) {
+            json.push(b' ');
+        }
+        let mut out = (json.len() as u64).to_le_bytes().to_vec();
+        out.extend(json);
+        out.extend(data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn vace_dit_resident_bytes_for_window_scales_main_blocks_and_preserves_vace_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        // Embeds/head: patch_embedding (BF16 32x16 = 1024 B)
+        // VACE hint blocks (kept resident): 2 * (BF16 32x32 = 2048 B) = 4096 B
+        // Main blocks (streamed): 4 * (BF16 64x32 = 4096 B) = 16384 B
+        write_raw_vace_safetensors(
+            &path,
+            &[
+                ("patch_embedding.weight", "BF16", &[32, 16]),
+                ("vace_blocks.0.proj_out.weight", "BF16", &[32, 32]),
+                ("vace_blocks.1.proj_out.weight", "BF16", &[32, 32]),
+                ("blocks.0.attn1.to_q.weight", "BF16", &[64, 32]),
+                ("blocks.1.attn1.to_q.weight", "BF16", &[64, 32]),
+                ("blocks.2.attn1.to_q.weight", "BF16", &[64, 32]),
+                ("blocks.3.attn1.to_q.weight", "BF16", &[64, 32]),
+            ],
+        );
+        let full = vace_dit_resident_bytes(&path, None);
+        // patch_embedding is kept F32 in VACE (32*16*4 = 2048 B) + 4096 vace_blocks + 16384 main blocks.
+        let static_expected = 2048 + 4096;
+        assert_eq!(full, static_expected + 16384);
+        assert_eq!(
+            vace_dit_resident_bytes_for_window(&path, None, None, 4),
+            full
+        );
+        assert_eq!(
+            vace_dit_resident_bytes_for_window(&path, None, Some(4), 4),
+            full
+        );
+        let win2 = vace_dit_resident_bytes_for_window(&path, None, Some(2), 4);
+        let win1 = vace_dit_resident_bytes_for_window(&path, None, Some(1), 4);
+        assert_eq!(win2, static_expected + 8192);
+        assert_eq!(win1, static_expected + 4096);
+        assert!(win1 < win2 && win2 < full);
     }
 }

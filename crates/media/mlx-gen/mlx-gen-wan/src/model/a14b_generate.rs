@@ -308,6 +308,14 @@ impl Wan14b {
         // byte-identical pre-swap path (both experts co-resident, no per-stage `clear_cache`).
         let offload = crate::i2v_memory_strategy::effective_offload(self.offload_policy, req);
         let sequential = offload == OffloadPolicy::Sequential;
+        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
+        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: bounded transformer residency does not support runtime adapters",
+                self.descriptor.id
+            )));
+        }
 
         // --- Resolve request knobs against config defaults ---
         let vae = A14bProviderVae::VAE_TILING;
@@ -339,11 +347,17 @@ impl Wan14b {
         // sc-12736/sc-12795: every `Sequential` route keeps only ONE expert resident; `Resident`
         // budgets BOTH so an oversized both-resident job is rejected before loading. The
         // denoise always runs cond+uncond (batch 2).
-        let low_bytes =
-            dit_resident_bytes(&[self.root.join("low_noise_model.safetensors")], self.quant);
-        let high_bytes = dit_resident_bytes(
+        let low_bytes = dit_resident_bytes_for_window(
+            &[self.root.join("low_noise_model.safetensors")],
+            self.quant,
+            block_window,
+            cfg.num_layers,
+        );
+        let high_bytes = dit_resident_bytes_for_window(
             &[self.root.join("high_noise_model.safetensors")],
             self.quant,
+            block_window,
+            cfg.num_layers,
         );
         let adapter_mode = if self.config.quantization.is_some() {
             AdapterResidencyMode::Additive
@@ -484,7 +498,12 @@ impl Wan14b {
                     } else {
                         MoeExpert::Low
                     };
-                    let (dit, report) = self.build_expert_staged_cancelable(which, &req.cancel)?;
+                    let (dit, report) = self.build_expert_staged_with_memory(
+                        which,
+                        &req.cancel,
+                        attn_budget,
+                        block_window,
+                    )?;
                     if req.cancel.is_cancelled() {
                         return Err(Error::Canceled);
                     }
@@ -519,11 +538,16 @@ impl Wan14b {
                 boundary_timestep,
                 &init_noise,
                 y.as_ref(),
+                attn_budget,
+                block_window,
                 &req.cancel,
                 on_progress,
             )?
         } else {
-            let (low_dit, high_dit) = self.build_resident_experts_cancelable(&req.cancel)?;
+            let (mut low_dit, mut high_dit) =
+                self.build_resident_experts_cancelable(&req.cancel)?;
+            low_dit.set_attention_budget(attn_budget);
+            high_dit.set_attention_budget(attn_budget);
 
             // Each expert has its own text_embedding weights, so contexts are embedded per expert.
             let low = Expert {

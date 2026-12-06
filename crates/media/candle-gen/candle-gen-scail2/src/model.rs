@@ -241,6 +241,12 @@ pub struct Scail2Inputs<'a> {
     pub replace_flag: bool,
 }
 
+struct Scail2DeferredBlockStream {
+    blocks_vb: VarBuilder<'static>,
+    window: usize,
+    cancel: candle_gen::gen_core::runtime::CancelFlag,
+}
+
 /// The loaded SCAIL-2 DiT.
 pub struct Scail2Dit {
     patch_embedding: Linear,
@@ -258,6 +264,7 @@ pub struct Scail2Dit {
     img_ln4_w: Tensor,
     img_ln4_b: Tensor,
     blocks: Vec<Block>,
+    block_stream: Option<Scail2DeferredBlockStream>,
     head_modulation: Tensor, // [1, 2, dim] f32
     head: Linear,
     rope: ScailRope,
@@ -350,6 +357,7 @@ impl Scail2Dit {
             img_ln4_w: vb.pp("img_emb").pp("proj").pp("4").get(cfg.dim, "weight")?,
             img_ln4_b: vb.pp("img_emb").pp("proj").pp("4").get(cfg.dim, "bias")?,
             blocks,
+            block_stream: None,
             head_modulation: vb.pp("head").get((1, 2, cfg.dim), "modulation")?,
             head: linear(
                 cfg.dim,
@@ -361,6 +369,90 @@ impl Scail2Dit {
             device: vb.device().clone(),
             rope_cache: GeometryCache::new(1),
         })
+    }
+
+    /// Build the SCAIL-2 DiT with **deferred block materialization** (`SW-7440`,
+    /// BoundedTransformerResidency): embeds and output head stay resident while `blocks.*` stream
+    /// `window` blocks at a time via [`candle_gen::block_stack::run_streamed`].
+    pub fn new_deferred(
+        vb: VarBuilder<'static>,
+        cfg: &Scail2Config,
+        window: usize,
+        cancel: candle_gen::gen_core::runtime::CancelFlag,
+    ) -> Result<Self> {
+        if window == 0 {
+            return Err(candle_gen::candle_core::Error::Msg(
+                "scail2: transformer block-stream window must be >= 1".into(),
+            ));
+        }
+        let p3 = [cfg.patch.0, cfg.patch.1, cfg.patch.2];
+        Ok(Self {
+            patch_embedding: conv_as_linear(
+                cfg.dim,
+                cfg.in_dim,
+                &p3,
+                "patch_embedding.weight",
+                Some("patch_embedding.bias"),
+                &vb,
+            )?,
+            patch_embedding_pose: conv_as_linear(
+                cfg.dim,
+                cfg.in_dim,
+                &p3,
+                "patch_embedding_pose.weight",
+                Some("patch_embedding_pose.bias"),
+                &vb,
+            )?,
+            patch_embedding_mask: conv_as_linear(
+                cfg.dim,
+                cfg.mask_dim,
+                &p3,
+                "patch_embedding_mask.weight",
+                Some("patch_embedding_mask.bias"),
+                &vb,
+            )?,
+            text_embedding_0: linear(cfg.text_dim, cfg.dim, vb.pp("text_embedding").pp("0"))?,
+            text_embedding_2: linear(cfg.dim, cfg.dim, vb.pp("text_embedding").pp("2"))?,
+            time_embedding_0: linear(cfg.freq_dim, cfg.dim, vb.pp("time_embedding").pp("0"))?,
+            time_embedding_2: linear(cfg.dim, cfg.dim, vb.pp("time_embedding").pp("2"))?,
+            time_projection: linear(cfg.dim, 6 * cfg.dim, vb.pp("time_projection").pp("1"))?,
+            img_ln0_w: vb.pp("img_emb").pp("proj").pp("0").get(1280, "weight")?,
+            img_ln0_b: vb.pp("img_emb").pp("proj").pp("0").get(1280, "bias")?,
+            img_emb_1: linear(1280, 1280, vb.pp("img_emb").pp("proj").pp("1"))?,
+            img_emb_3: linear(1280, cfg.dim, vb.pp("img_emb").pp("proj").pp("3"))?,
+            img_ln4_w: vb.pp("img_emb").pp("proj").pp("4").get(cfg.dim, "weight")?,
+            img_ln4_b: vb.pp("img_emb").pp("proj").pp("4").get(cfg.dim, "bias")?,
+            blocks: Vec::new(),
+            block_stream: Some(Scail2DeferredBlockStream {
+                blocks_vb: vb.pp("blocks"),
+                window,
+                cancel,
+            }),
+            head_modulation: vb.pp("head").get((1, 2, cfg.dim), "modulation")?,
+            head: linear(
+                cfg.dim,
+                cfg.out_dim * cfg.patch.0 * cfg.patch.1 * cfg.patch.2,
+                vb.pp("head").pp("head"),
+            )?,
+            rope: ScailRope::new(cfg.head_dim()),
+            cfg: cfg.clone(),
+            device: vb.device().clone(),
+            rope_cache: GeometryCache::new(1),
+        })
+    }
+
+    /// Declarative [`BlockStackLayout`] for this SCAIL-2 DiT (`SW-7440`).
+    pub fn block_stack_layout(&self) -> candle_gen::block_stack::BlockStackLayout {
+        candle_gen::block_stack::BlockStackLayout::single_group(
+            "scail2_dit",
+            candle_gen::block_stack::BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                candle_gen::block_stack::BlockGroupKind::CrossAttention,
+                self.cfg.num_layers,
+            )
+            .with_streamable(true),
+        )
     }
 
     /// Build (or reuse) the packed `[additional_ref | ref | video | pose]` RoPE `(cos, sin)` tables for
@@ -426,7 +518,7 @@ impl Scail2Dit {
 
     /// Number of transformer blocks (40 for the 14B).
     pub fn num_blocks(&self) -> usize {
-        self.blocks.len()
+        self.cfg.num_layers
     }
 
     /// The device the DiT weights live on.
@@ -599,10 +691,38 @@ impl Scail2Dit {
         let img_ctx = self.embed_img(inp.clip_fea)?;
 
         // --- transformer blocks (f32 activations) ---
-        let mut x = tokens;
-        for block in &self.blocks {
-            x = block.forward(&x, &e0, &text_ctx, &img_ctx, &cos, &sin)?;
-        }
+        let x = if let Some(stream) = &self.block_stream {
+            let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            let (out, _) = candle_gen::block_stack::run_streamed(
+                &stack,
+                &self.device,
+                0,
+                &candle_gen::block_stack::BlockStackConfig::windowed(stream.window),
+                &stream.cancel,
+                tokens,
+                &mut candle_gen::block_stack::NoopBlockHooks,
+                || Ok(stream.blocks_vb.clone()),
+                |vb, idx| Ok(Block::new(&vb.pp(idx), &self.cfg)?),
+                |block, state, _kv, _ctx| {
+                    Ok(block.forward(&state, &e0, &text_ctx, &img_ctx, &cos, &sin)?)
+                },
+            )
+            .map_err(|err| match err {
+                candle_gen::CandleError::Candle(ce) => ce,
+                candle_gen::CandleError::Canceled => {
+                    candle_gen::candle_core::Error::wrap(candle_gen::CandleError::Canceled)
+                }
+                other => candle_gen::candle_core::Error::Msg(other.to_string()),
+            })?;
+            out
+        } else {
+            let mut x = tokens;
+            for block in &self.blocks {
+                x = block.forward(&x, &e0, &text_ctx, &img_ctx, &cos, &sin)?;
+            }
+            x
+        };
         let xh = self.apply_head(&x, &e)?; // [1, L_total, out_dim·∏patch]
 
         // --- keep only the video tokens, unpatchify back to [16, T, H, W] ---
@@ -894,6 +1014,74 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::q4_and_q8_forwards_consume_additional_references_without_dense_fallback");
+    }
+
+    /// SW-7440 (OPT-13 AC2): resident `Scail2Dit::new` vs S+D+A+T optimized
+    /// `Scail2Dit::new_deferred(window=1)` + `with_scail2_attn_scores_budget(Some(16))` must match
+    /// on multi-frame synthetic video latents.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_and_sdat_deferred_chunked_video_forward_match() {
+        let dev = Device::Cpu;
+        let mut cfg = tiny_config(Quant::Q8);
+        cfg.num_layers = 2;
+        let tensors = tiny_weights(&cfg, 8, &dev);
+        let resident = Scail2Dit::new(
+            VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev),
+            &cfg,
+        )
+        .expect("resident SCAIL2 DiT");
+        let deferred = Scail2Dit::new_deferred(
+            VarBuilder::from_tensors(tensors, DType::F32, &dev),
+            &cfg,
+            1,
+            candle_gen::gen_core::CancelFlag::new(),
+        )
+        .expect("deferred SCAIL2 DiT");
+
+        let x = Tensor::randn(0f32, 1f32, (16, 2, 4, 4), &dev).unwrap();
+        let reference = Tensor::randn(0f32, 1f32, (16, 1, 4, 4), &dev).unwrap();
+        let reference_masks = Tensor::randn(0f32, 1f32, (28, 3, 4, 4), &dev).unwrap();
+        let pose = Tensor::randn(0f32, 1f32, (16, 2, 2, 2), &dev).unwrap();
+        let driving_masks = Tensor::randn(0f32, 1f32, (28, 2, 2, 2), &dev).unwrap();
+        let clip = Tensor::randn(0f32, 1f32, (1, 1, 1280), &dev).unwrap();
+        let context = Tensor::randn(0f32, 1f32, (1, cfg.text_dim), &dev).unwrap();
+
+        let inputs = Scail2Inputs {
+            x: &x,
+            ref_latent: &reference,
+            ref_masks: &reference_masks,
+            pose_latent: &pose,
+            driving_masks: &driving_masks,
+            history_mask: None,
+            additional_ref_latent: None,
+            additional_ref_masks: None,
+            clip_fea: &clip,
+            context: &context,
+            t: 500.0,
+            replace_flag: false,
+        };
+        let res_out = resident.forward(&inputs).expect("resident forward");
+        let opt_out =
+            crate::common::with_scail2_attn_scores_budget(Some(16), || deferred.forward(&inputs))
+                .expect("deferred + chunked forward");
+        assert_eq!(res_out.dims(), &[16, 2, 4, 4]);
+        assert_eq!(opt_out.dims(), res_out.dims());
+        let diff = (res_out - opt_out)
+            .expect("diff")
+            .abs()
+            .expect("abs")
+            .max_all()
+            .expect("max_all")
+            .to_scalar::<f32>()
+            .expect("scalar");
+        assert!(
+            diff < 1e-4,
+            "candle-gen-scail2 resident vs deferred+chunked max_abs_diff={diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::resident_and_sdat_deferred_chunked_video_forward_match");
     }
 }
 

@@ -1160,6 +1160,12 @@ impl CausalKreaTransformer {
         &self.inner
     }
 
+    /// Apply a request-scoped chunked-attention budget to the reused Wan DiT and any attached
+    /// block stream (`SW-7440`, OPT-13).
+    pub fn set_attention_budget(&mut self, budget: mlx_gen::attention::AttentionBudget) {
+        self.inner.set_attention_budget(budget);
+    }
+
     /// Tokens per frame-block (the block-causal unit).
     pub fn block_size(&self) -> usize {
         self.block_size
@@ -1283,19 +1289,21 @@ impl CausalKreaTransformer {
         // A sliding/sink gather is outside the retained kernel's physical layout. Treat that as a
         // capability miss and use the unchanged dense path before mutating the cache, rather than
         // propagating a request error.
-        let packed_positions =
-            if cache.experimental_packed_metal_enabled() && !preview_positions.is_empty() {
-                match cache.prepare_packed_window(s_new) {
-                    Ok(positions) => Some(positions),
-                    Err(error) => {
-                        cache.packed_metal_dense_fallbacks += 1;
-                        cache.last_packed_metal_fallback = Some(error.to_string());
-                        None
-                    }
+        let packed_positions = if cache.experimental_packed_metal_enabled()
+            && !preview_positions.is_empty()
+            && !self.inner.is_deferred()
+        {
+            match cache.prepare_packed_window(s_new) {
+                Ok(positions) => Some(positions),
+                Err(error) => {
+                    cache.packed_metal_dense_fallbacks += 1;
+                    cache.last_packed_metal_fallback = Some(error.to_string());
+                    None
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let (velocity, new_kv) = if let Some(packed_positions) = packed_positions {
             let packed_query_tokens = q_positions.len();
             let packed_key_tokens = packed_positions.len() + packed_query_tokens;

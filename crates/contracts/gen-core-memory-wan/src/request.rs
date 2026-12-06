@@ -337,23 +337,9 @@ pub(super) fn request_mode(
 
 pub(super) fn request_contract_for_mode(
     prepared: &PreparedWanI2vMemory,
-    mode: WanPublicMode,
+    _mode: WanPublicMode,
 ) -> MemoryProviderContract {
-    let mut contract = prepared.contract.clone();
-    if (mode == WanPublicMode::FirstLastFrame && prepared.backend == WanI2vBackend::Mlx)
-        || mode == WanPublicMode::ExtendClip
-        || mode == WanPublicMode::VideoBridge
-        || (mode == WanPublicMode::ReplacePerson && prepared.route == WanI2vRoute::Vace)
-    {
-        let staged = contract
-            .strategies
-            .iter_mut()
-            .find(|capability| capability.strategy == MemoryStrategy::StagedResidency)
-            .expect("Wan strategy table is complete");
-        staged.support = MemoryStrategySupport::Missing;
-        staged.parameters = MemoryParameterRanges::default();
-    }
-    contract
+    prepared.contract.clone()
 }
 
 pub fn contract_for_mode_key(

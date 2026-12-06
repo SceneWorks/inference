@@ -334,38 +334,14 @@ pub fn validate_context(
         WanPublicMode::VideoBridge => geometry.reference_count == 0,
         WanPublicMode::ReplacePerson => (1..=4).contains(&geometry.reference_count),
     };
-    let selection_ok = match mode {
-        WanPublicMode::ExtendClip | WanPublicMode::VideoBridge => {
-            matches!(
-                context.selection.strategy,
-                MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-            )
-        }
-        WanPublicMode::ReplacePerson if prepared.route == WanI2vRoute::Vace => matches!(
-            context.selection.strategy,
-            MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-        ),
-        WanPublicMode::ReplacePerson => {
-            matches!(
-                context.selection.strategy,
-                MemoryStrategy::Resident
-                    | MemoryStrategy::StagedResidency
-                    | MemoryStrategy::BoundedDecode
-            )
-        }
-        WanPublicMode::FirstLastFrame if prepared.backend == WanI2vBackend::Mlx => matches!(
-            context.selection.strategy,
-            MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-        ),
-        WanPublicMode::TextToVideo
-        | WanPublicMode::ImageToVideo
-        | WanPublicMode::FirstLastFrame => matches!(
-            context.selection.strategy,
-            MemoryStrategy::Resident
-                | MemoryStrategy::StagedResidency
-                | MemoryStrategy::BoundedDecode
-        ),
-    };
+    let selection_ok = matches!(
+        context.selection.strategy,
+        MemoryStrategy::Resident
+            | MemoryStrategy::StagedResidency
+            | MemoryStrategy::BoundedDecode
+            | MemoryStrategy::BoundedAttention
+            | MemoryStrategy::BoundedTransformerResidency
+    );
     // Which public modes carry a reference still, named rather than written as the negation of the
     // two that do not: `has_reference != !matches!(..)` said the same thing and read as a typo, and
     // `-D clippy::nonminimal_bool` refuses it on the CUDA lane.
@@ -504,9 +480,9 @@ pub fn geometry_from_request(request: &GenerationRequest) -> MemoryGeometry {
 }
 
 pub fn load_policy_for_selection(selection: MemoryStrategy) -> OffloadPolicy {
-    if selection == MemoryStrategy::StagedResidency || selection == MemoryStrategy::BoundedDecode {
-        OffloadPolicy::Sequential
-    } else {
+    if selection == MemoryStrategy::Resident {
         OffloadPolicy::Resident
+    } else {
+        OffloadPolicy::Sequential
     }
 }

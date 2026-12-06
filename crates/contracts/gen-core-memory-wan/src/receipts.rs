@@ -17,6 +17,13 @@ pub const LIGHTNING_REVISION: &str = "18bccf8884ec0a078eed79785eb4ef13ea16ce1e";
 pub const NATIVE_SCHEDULE: &str = "wan-flow-match-native";
 pub const DECODE_TILE_EDGES: &[u32] = &[192, 256, 384];
 pub const DECODE_OVERLAPS: &[u32] = &[64];
+/// Rung 3 (`BoundedAttention`) score-element budgets shared across Wan-family video routes (SW-7440).
+pub const ATTENTION_CHUNK_SIZES: &[u32] = &[67_108_864, 16_777_216];
+/// Rung 4 (`BoundedTransformerResidency`) block window cadences over Wan-family DiT trunks (SW-7440).
+pub const TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8];
+/// Rung 4 windowed component scope: Wan-family DiT trunk (`BlockStack`).
+pub const TRANSFORMER_WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
+    &[gen_core::TransformerComponent::Dit];
 /// Immutable source receipt carried beside assembled Wan-VACE artifacts.  VACE repositories ship
 /// the control transformer only; the UMT5, z16 VAE and tokenizer are separate upstream sources.
 pub const VACE_SOURCE_RECEIPT_FILE: &str = "wan-vace-source-receipt.json";

@@ -22,7 +22,11 @@
 //! parity gate, bf16 in production). RoPE is applied in f32.
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::{AttentionBudget, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
+    NoopBlockHooks,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{gelu_exact, gelu_tanh, silu};
@@ -30,7 +34,7 @@ use mlx_gen::timestep::{
     sinusoidal_timestep_embedding_with_spec, SinusoidComputeDtype, SinusoidSpec,
 };
 use mlx_gen::weights::{to_f32, Weights};
-use mlx_gen::{Error, Result};
+use mlx_gen::{CancelFlag, Error, Result, WeightsSource};
 use mlx_gen_wan::chunk::{map_seq_chunks, slice_axis0, DitMemoryConfig};
 use mlx_gen_wan::config::WanQuant;
 use mlx_gen_wan::patchify::{patchify, unpatchify};
@@ -143,6 +147,7 @@ struct SelfAttn {
     d: i32,
     scale: f32,
     eps: f32,
+    attn_budget: AttentionBudget,
 }
 
 impl SelfAttn {
@@ -160,6 +165,7 @@ impl SelfAttn {
             d: head_dim as i32,
             scale: (head_dim as f32).powf(-0.5),
             eps: cfg.wan.eps as f32,
+            attn_budget: AttentionBudget::UNBOUNDED,
         })
     }
 
@@ -232,7 +238,7 @@ impl SelfAttn {
                 &v,
                 self.scale,
                 AttnMask::None,
-                AttnPolicy::dense(),
+                AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget)),
             )?;
             Ok(out
                 .transpose_axes(&[0, 2, 1, 3])?
@@ -258,6 +264,7 @@ struct CrossAttnI2V {
     d: i32,
     scale: f32,
     eps: f32,
+    attn_budget: AttentionBudget,
 }
 
 impl CrossAttnI2V {
@@ -278,6 +285,7 @@ impl CrossAttnI2V {
             d: head_dim as i32,
             scale: (head_dim as f32).powf(-0.5),
             eps: cfg.wan.eps as f32,
+            attn_budget: AttentionBudget::UNBOUNDED,
         })
     }
 
@@ -350,13 +358,14 @@ impl CrossAttnI2V {
             let flat = |o: Array| -> Result<Array> {
                 Ok(o.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, len, n * d])?)
             };
+            let policy = AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget));
             let x_txt = flat(AttentionOp::attend_bhsd(
                 &q,
                 &k,
                 &v,
                 self.scale,
                 AttnMask::None,
-                AttnPolicy::dense(),
+                policy,
             )?)?;
             let x_img = flat(AttentionOp::attend_bhsd(
                 &q,
@@ -364,7 +373,7 @@ impl CrossAttnI2V {
                 &v_img,
                 self.scale,
                 AttnMask::None,
-                AttnPolicy::dense(),
+                policy,
             )?)?;
             Ok(add(&x_txt, &x_img)?)
         })?;
@@ -469,6 +478,54 @@ impl Block {
     }
 }
 
+/// Host-backed block stream for deferred SCAIL-2 DiT execution (`SW-7440`, `MlxBlockStack`).
+pub struct Scail2BlockStream {
+    source: WeightsSource,
+    cfg: Scail2Config,
+    quant: Option<(i32, Option<i32>)>,
+    attn_budget: AttentionBudget,
+}
+
+impl Scail2BlockStream {
+    pub fn new(source: WeightsSource, cfg: Scail2Config) -> Self {
+        Self {
+            source,
+            cfg,
+            quant: None,
+            attn_budget: AttentionBudget::UNBOUNDED,
+        }
+    }
+
+    pub fn with_quant(mut self, bits: i32, group: Option<i32>) -> Self {
+        self.quant = Some((bits, group));
+        self
+    }
+
+    fn open_weights(&self) -> Result<Weights> {
+        match &self.source {
+            WeightsSource::File(p) => Weights::from_file(p),
+            WeightsSource::Dir(d) => Weights::from_dir(d),
+        }
+    }
+
+    fn load_block(&self, w: &mut Weights, idx: usize) -> Result<Block> {
+        let mut block = Block::load(w, idx, &self.cfg)?;
+        block.self_attn.attn_budget = self.attn_budget;
+        block.cross.attn_budget = self.attn_budget;
+        w.materialize_accessed()?;
+        w.remove_accessed();
+        if let Some((bits, group)) = self.quant {
+            block.quantize(bits, group)?;
+            let mut arrays = Vec::new();
+            block.push_quant_arrays(&mut arrays);
+            if !arrays.is_empty() {
+                MlxExecPolicy::new().materialize_all(arrays)?;
+            }
+        }
+        Ok(block)
+    }
+}
+
 /// The loaded SCAIL-2 DiT.
 pub struct Scail2Dit {
     patch_embedding: AdaptableLinear,
@@ -486,6 +543,9 @@ pub struct Scail2Dit {
     img_ln4_w: Array,
     img_ln4_b: Array,
     blocks: Vec<Block>,
+    blocks_deferred: bool,
+    attached_stream: Option<(Scail2BlockStream, usize, CancelFlag)>,
+    attn_budget: AttentionBudget,
     head_modulation: Array, // [1, 2, dim] f32
     head: AdaptableLinear,
     rope: ScailRope,
@@ -548,6 +608,9 @@ impl Scail2Dit {
             img_ln4_w: req_f32(w, "img_emb.proj.4.weight")?,
             img_ln4_b: req_f32(w, "img_emb.proj.4.bias")?,
             blocks,
+            blocks_deferred: false,
+            attached_stream: None,
+            attn_budget: AttentionBudget::UNBOUNDED,
             head_modulation: req_f32(w, "head.modulation")?,
             head: load_lin(w, "head.head")?,
             rope: ScailRope::new(cfg.wan.head_dim()),
@@ -559,6 +622,83 @@ impl Scail2Dit {
         // `mlx_gen_qwen_image::loader::load_transformer_with`).
         w.materialize_accessed()?;
         Ok(dit)
+    }
+
+    /// Build the SCAIL-2 DiT with **deferred block materialization** (`SW-7440`,
+    /// BoundedTransformerResidency): embeds and output head stay resident while `blocks.*` stream
+    /// through an attached [`Scail2BlockStream`] via [`MlxBlockStack::run_streamed`].
+    pub fn from_weights_deferred(w: &Weights, cfg: &Scail2Config) -> Result<Self> {
+        let dit = Self {
+            patch_embedding: load_conv(w, "patch_embedding")?,
+            patch_embedding_pose: load_conv(w, "patch_embedding_pose")?,
+            patch_embedding_mask: load_conv(w, "patch_embedding_mask")?,
+            text_embedding_0: load_lin(w, "text_embedding.0")?,
+            text_embedding_2: load_lin(w, "text_embedding.2")?,
+            time_embedding_0: load_lin(w, "time_embedding.0")?,
+            time_embedding_2: load_lin(w, "time_embedding.2")?,
+            time_projection: load_lin(w, "time_projection.1")?,
+            img_ln0_w: req_f32(w, "img_emb.proj.0.weight")?,
+            img_ln0_b: req_f32(w, "img_emb.proj.0.bias")?,
+            img_emb_1: load_lin(w, "img_emb.proj.1")?,
+            img_emb_3: load_lin(w, "img_emb.proj.3")?,
+            img_ln4_w: req_f32(w, "img_emb.proj.4.weight")?,
+            img_ln4_b: req_f32(w, "img_emb.proj.4.bias")?,
+            blocks: Vec::new(),
+            blocks_deferred: true,
+            attached_stream: None,
+            attn_budget: AttentionBudget::UNBOUNDED,
+            head_modulation: req_f32(w, "head.modulation")?,
+            head: load_lin(w, "head.head")?,
+            rope: ScailRope::new(cfg.wan.head_dim()),
+            cfg: cfg.clone(),
+            compute_dtype: Dtype::Float32,
+            mem: DitMemoryConfig::OFF,
+        };
+        w.materialize_accessed()?;
+        Ok(dit)
+    }
+
+    /// Attach a [`Scail2BlockStream`] and window size for deferred block execution (`SW-7440`).
+    pub fn attach_block_stream(
+        &mut self,
+        mut stream: Scail2BlockStream,
+        window: usize,
+        cancel: CancelFlag,
+    ) -> Result<()> {
+        if window == 0 {
+            return Err(Error::Msg(
+                "scail2: transformer block-stream window must be >= 1".into(),
+            ));
+        }
+        stream.attn_budget = self.attn_budget;
+        self.attached_stream = Some((stream, window, cancel));
+        Ok(())
+    }
+
+    /// Set the explicit attention chunking budget (`SW-7440`, BoundedAttention).
+    pub fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.attn_budget = budget;
+        for block in &mut self.blocks {
+            block.self_attn.attn_budget = budget;
+            block.cross.attn_budget = budget;
+        }
+        if let Some((stream, _, _)) = &mut self.attached_stream {
+            stream.attn_budget = budget;
+        }
+    }
+
+    /// Declarative [`BlockStackLayout`] for this SCAIL-2 DiT (`SW-7440`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "scail2_dit",
+            BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                BlockGroupKind::CrossAttention,
+                self.cfg.wan.num_layers,
+            )
+            .with_streamable(true),
+        )
     }
 
     /// Set the matmul compute dtype (f32 for parity, bf16 for production).
@@ -583,6 +723,9 @@ impl Scail2Dit {
     /// quantization group size (`None` ⇒ the mflux/reference default of 64). Compute then runs
     /// `quantized_matmul` (fp32-accumulate) on the bf16 activations the blocks already feed.
     pub fn quantize(&mut self, bits: i32, group: Option<i32>) -> Result<()> {
+        if let Some((stream, _, _)) = &mut self.attached_stream {
+            stream.quant = Some((bits, group));
+        }
         for block in &mut self.blocks {
             block.quantize(bits, group)?;
         }
@@ -601,7 +744,7 @@ impl Scail2Dit {
 
     /// Number of transformer blocks (40 for the 14B).
     pub fn num_blocks(&self) -> usize {
-        self.blocks.len()
+        self.cfg.wan.num_layers
     }
 
     /// Sinusoidal timestep embedding → `(e, e0)`: `e` `[1, dim]` (head modulation), `e0` `[1, 6, dim]`
@@ -806,13 +949,42 @@ impl Scail2Dit {
         // graph (the dominant memory lever; bit-identical — `eval` only schedules materialization).
         // sc-18317 generalized the cadence from the retired `eval_per_block` bool; the decision lives
         // in `DitMemoryConfig::evaluates_after_block` so it cannot drift per call site.
-        let mut x = to_f32(&tokens)?;
-        for (index, block) in self.blocks.iter().enumerate() {
-            x = block.forward(&x, &e0, &text_ctx, &img_ctx, &cos, &sin, cdt, &self.mem)?;
-            if self.mem.evaluates_after_block(index) {
-                MlxExecPolicy::new().materialize(&x)?;
+        let x = if self.blocks_deferred {
+            let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "scail2: deferred transformer requires an attached Scail2BlockStream".into(),
+                )
+            })?;
+            let stack = MlxBlockStack::new(self.block_stack_layout())?;
+            let (out, _) = stack.run_streamed(
+                0,
+                &BlockStackConfig::windowed(*window),
+                cancel,
+                to_f32(&tokens)?,
+                &mut NoopBlockHooks,
+                || stream.open_weights(),
+                |w, idx| stream.load_block(w, idx),
+                |state| MlxExecPolicy::new().materialize(state),
+                |block, state, _kv, ctx| {
+                    let next = block
+                        .forward(&state, &e0, &text_ctx, &img_ctx, &cos, &sin, cdt, &self.mem)?;
+                    if self.mem.evaluates_after_block(ctx.local_index) {
+                        MlxExecPolicy::new().materialize(&next)?;
+                    }
+                    Ok(next)
+                },
+            )?;
+            out
+        } else {
+            let mut x = to_f32(&tokens)?;
+            for (index, block) in self.blocks.iter().enumerate() {
+                x = block.forward(&x, &e0, &text_ctx, &img_ctx, &cos, &sin, cdt, &self.mem)?;
+                if self.mem.evaluates_after_block(index) {
+                    MlxExecPolicy::new().materialize(&x)?;
+                }
             }
-        }
+            x
+        };
         let xh = self.apply_head(&x, &e)?; // [1, L_total, out_dim·∏patch]
 
         // --- keep only the video tokens, unpatchify back to [16, T, H, W] ---
@@ -958,5 +1130,158 @@ mod tests {
         assert_eq!(uniq.len(), n, "duplicate adaptable path");
         let flat: BTreeSet<String> = paths.iter().map(|p| p.replace('.', "_")).collect();
         assert_eq!(flat.len(), n, "kohya-flattened path collision");
+    }
+
+    /// SW-7440 (OPT-13 AC2): resident `Scail2Dit::from_weights` vs S+D+A+T optimized
+    /// `Scail2Dit::from_weights_deferred` + `Scail2BlockStream(window=1)` + chunked 3D attention
+    /// must match on multi-frame synthetic video latents.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_and_sdat_deferred_chunked_video_forward_match() {
+        let mut cfg = Scail2Config::scail2_14b();
+        cfg.wan.dim = 64;
+        cfg.wan.num_heads = 2;
+        cfg.wan.num_layers = 2;
+        cfg.wan.ffn_dim = 128;
+        cfg.wan.freq_dim = 32;
+        cfg.wan.text_dim = 32;
+        cfg.wan.in_dim = 20;
+        cfg.wan.out_dim = 16;
+        cfg.wan.vae_z_dim = 16;
+        cfg.wan.patch_size = (1, 2, 2);
+        cfg.wan.quantization = None;
+        let dim = cfg.wan.dim as i32;
+        let ffn = cfg.wan.ffn_dim as i32;
+        let (pt, ph, pw) = (1_i32, 2_i32, 2_i32);
+        let patch_vol = pt * ph * pw;
+
+        let seed = std::cell::Cell::new(1_u64);
+        let det = |shape: &[i32], scale: f32| -> Array {
+            let n: usize = shape.iter().map(|&d| d as usize).product();
+            let mut data = Vec::with_capacity(n);
+            let mut s = seed.get();
+            for _ in 0..n {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((s >> 11) as f64 / (1_u64 << 53) as f64) as f32 - 0.5;
+                data.push(u * scale);
+            }
+            seed.set(s);
+            Array::from_slice(&data, shape)
+        };
+
+        let mut map: std::collections::HashMap<String, Array> = std::collections::HashMap::new();
+        let put_lin = |map: &mut std::collections::HashMap<String, Array>,
+                       prefix: &str,
+                       out: i32,
+                       inp: i32| {
+            map.insert(format!("{prefix}.weight"), det(&[out, inp], 0.1));
+            map.insert(format!("{prefix}.bias"), det(&[out], 0.05));
+        };
+        map.insert(
+            "patch_embedding.weight".into(),
+            det(&[dim, cfg.wan.in_dim as i32, pt, ph, pw], 0.1),
+        );
+        map.insert("patch_embedding.bias".into(), det(&[dim], 0.05));
+        map.insert(
+            "patch_embedding_pose.weight".into(),
+            det(&[dim, cfg.wan.in_dim as i32, pt, ph, pw], 0.1),
+        );
+        map.insert("patch_embedding_pose.bias".into(), det(&[dim], 0.05));
+        map.insert(
+            "patch_embedding_mask.weight".into(),
+            det(&[dim, cfg.mask_dim as i32, pt, ph, pw], 0.1),
+        );
+        map.insert("patch_embedding_mask.bias".into(), det(&[dim], 0.05));
+        put_lin(&mut map, "text_embedding.0", dim, cfg.wan.text_dim as i32);
+        put_lin(&mut map, "text_embedding.2", dim, dim);
+        put_lin(&mut map, "time_embedding.0", dim, cfg.wan.freq_dim as i32);
+        put_lin(&mut map, "time_embedding.2", dim, dim);
+        put_lin(&mut map, "time_projection.1", 6 * dim, dim);
+        map.insert("img_emb.proj.0.weight".into(), det(&[1280], 0.1));
+        map.insert("img_emb.proj.0.bias".into(), det(&[1280], 0.05));
+        put_lin(&mut map, "img_emb.proj.1", 1280, 1280);
+        put_lin(&mut map, "img_emb.proj.3", dim, 1280);
+        map.insert("img_emb.proj.4.weight".into(), det(&[dim], 0.1));
+        map.insert("img_emb.proj.4.bias".into(), det(&[dim], 0.05));
+        for i in 0..cfg.wan.num_layers {
+            let p = format!("blocks.{i}");
+            map.insert(format!("{p}.modulation"), det(&[1, 6, dim], 0.1));
+            for proj in ["q", "k", "v", "o"] {
+                put_lin(&mut map, &format!("{p}.self_attn.{proj}"), dim, dim);
+            }
+            map.insert(format!("{p}.self_attn.norm_q.weight"), det(&[dim], 0.1));
+            map.insert(format!("{p}.self_attn.norm_k.weight"), det(&[dim], 0.1));
+            for proj in ["q", "k", "v", "o", "k_img", "v_img"] {
+                put_lin(&mut map, &format!("{p}.cross_attn.{proj}"), dim, dim);
+            }
+            for norm in ["norm_q", "norm_k", "norm_k_img"] {
+                map.insert(format!("{p}.cross_attn.{norm}.weight"), det(&[dim], 0.1));
+            }
+            map.insert(format!("{p}.norm3.weight"), det(&[dim], 0.1));
+            map.insert(format!("{p}.norm3.bias"), det(&[dim], 0.05));
+            put_lin(&mut map, &format!("{p}.ffn.0"), ffn, dim);
+            put_lin(&mut map, &format!("{p}.ffn.2"), dim, ffn);
+        }
+        map.insert("head.modulation".into(), det(&[1, 2, dim], 0.1));
+        put_lin(
+            &mut map,
+            "head.head",
+            cfg.wan.out_dim as i32 * patch_vol,
+            dim,
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dit.safetensors");
+        Array::save_safetensors(map, None, &path).expect("save synthetic dit");
+
+        let weights = Weights::from_file(&path).expect("open dit");
+        let resident = Scail2Dit::from_weights(&weights, &cfg).expect("resident");
+        let mut optimized = Scail2Dit::from_weights_deferred(&weights, &cfg).expect("deferred");
+        let stream = Scail2BlockStream::new(WeightsSource::File(path), cfg.clone());
+        optimized
+            .attach_block_stream(stream, 1, CancelFlag::new())
+            .expect("attach block stream");
+
+        let x = det(&[16, 2, 4, 4], 1.0);
+        let reference = det(&[16, 1, 4, 4], 1.0);
+        let ref_masks = det(&[28, 3, 4, 4], 1.0);
+        let pose = det(&[16, 2, 2, 2], 1.0);
+        let driving_masks = det(&[28, 2, 2, 2], 1.0);
+        let clip_fea = det(&[1, 1, 1280], 1.0);
+        let context = det(&[2, cfg.wan.text_dim as i32], 1.0);
+        let inputs = Scail2Inputs {
+            x: &x,
+            ref_latent: &reference,
+            ref_masks: &ref_masks,
+            pose_latent: &pose,
+            driving_masks: &driving_masks,
+            history_mask: None,
+            additional_ref_latent: None,
+            additional_ref_masks: None,
+            clip_fea: &clip_fea,
+            context: &context,
+            t: 500.0,
+            replace_flag: false,
+        };
+        let res_out = resident.forward(&inputs).expect("resident forward");
+        let deferred_unbounded = optimized
+            .forward(&inputs)
+            .expect("deferred unbounded forward");
+        let stream_diff = mlx_gen::testing::max_abs_diff(&res_out, &deferred_unbounded);
+        assert!(
+            stream_diff < 1e-6,
+            "mlx-gen-scail2 resident vs deferred (unbounded) max_abs_diff={stream_diff}"
+        );
+        optimized.set_attention_budget(AttentionBudget::from_score_elements(16, true));
+        let opt_out = optimized.forward(&inputs).expect("optimized forward");
+        let diff = mlx_gen::testing::max_abs_diff(&res_out, &opt_out);
+        assert!(
+            diff < 5e-4,
+            "mlx-gen-scail2 resident vs deferred+chunked max_abs_diff={diff}"
+        );
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::resident_and_sdat_deferred_chunked_video_forward_match");
     }
 }

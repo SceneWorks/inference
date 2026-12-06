@@ -59,6 +59,7 @@ use mlx_gen::{
 use mlx_gen_wan::config::WanQuant;
 use mlx_gen_wan::model::effective_te_quant;
 use mlx_gen_wan::pipeline::auto_tiling_budgeted_z16_quality_overlap;
+use mlx_gen_wan::residency::WanBlockStream;
 use mlx_gen_wan::{
     decode_to_frames, frames_to_images, load_tokenizer, preprocess_i2v_image, Umt5Encoder,
 };
@@ -68,7 +69,10 @@ use mlx_rs::{random, Array};
 use crate::causal::CausalKreaTransformer;
 use crate::config::{KreaRealtimeConfig, MODEL_ID};
 use crate::generate::{generate_i2v_latents, generate_latents, generate_v2v_latents, ArGenParams};
-use crate::load::{load_transformer_weights, probe_packed_quant, resolve_load_time_quant};
+use crate::load::{
+    load_transformer_weights, load_transformer_weights_deferred, probe_packed_quant,
+    resolve_load_time_quant,
+};
 use crate::{ProviderVae, VAE_TILING};
 
 /// z16 Wan VAE temporal compression (a latent frame decodes to `TEMPORAL_STRIDE` output frames).
@@ -887,13 +891,54 @@ fn open_transformer_weights(root: &Path) -> Result<Weights> {
 /// whatever dtype the base carries, which for this bf16-native DiT is bf16 either way. Anything that
 /// still cannot land is returned on `ApplyReport::diff_patch_unapplied` for the provider to put in
 /// front of the user, not left in a log line.
+fn resolve_transformer_source(root: &Path) -> Result<mlx_gen::WeightsSource> {
+    let dit_file = root.join(crate::convert::DIT_FILE);
+    let transformer_dir = root.join("transformer");
+    if dit_file.exists() {
+        Ok(mlx_gen::WeightsSource::File(dit_file))
+    } else if transformer_dir.is_dir() {
+        Ok(mlx_gen::WeightsSource::Dir(transformer_dir))
+    } else {
+        Err(Error::Msg(format!(
+            "krea t2v: no transformer weights in {} (expected dit.safetensors or a transformer/ dir)",
+            root.display()
+        )))
+    }
+}
+
 fn load_transformer(
     root: &Path,
     cfg: &KreaRealtimeConfig,
+    memory: &mlx_gen::gen_core::GenerationMemory,
     adapters: &[AdapterSpec],
     quant: Option<Quant>,
+    cancel: &CancelFlag,
 ) -> Result<(CausalKreaTransformer, Vec<AdapterApplyReport>)> {
+    let attn_budget = crate::memory_strategy::attention_budget_from_memory(Some(*memory))?;
+    let stream_window = crate::memory_strategy::transformer_window_from_memory(Some(*memory))?;
     let weights = open_transformer_weights(root)?;
+    if let Some(window) = stream_window {
+        if !adapters.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: bounded transformer residency does not support runtime adapters"
+            )));
+        }
+        let source = resolve_transformer_source(root)?;
+        let (mut dit, packed, resolved_wan_cfg) = load_transformer_weights_deferred(&weights, cfg)?;
+        let applied_quant = resolve_load_time_quant(MODEL_ID, packed, quant)?;
+        mlx_gen::video_execution::policy(
+            "krea_weight_tier",
+            serde_json::json!({"stored":format!("{packed:?}"),"applied":format!("{applied_quant:?}"),"stream_window":window}),
+        );
+        let mut stream = WanBlockStream::new(source, resolved_wan_cfg, adapters)?
+            .with_key_sanitizer(crate::convert::sanitize_transformer_weights_in_place);
+        if let Some(q) = applied_quant {
+            stream.set_quant_bits(q.bits());
+        }
+        dit.attach_block_stream(stream, window, cancel.clone())?;
+        dit.set_attention_budget(attn_budget);
+        return Ok((CausalKreaTransformer::new(dit, cfg), Vec::new()));
+    }
     let (mut dit, packed) = load_transformer_weights(&weights, cfg)?;
     // Reconcile the requested tier against the one actually on disk, then quantize a dense base if the
     // caller asked for it (a no-op over an already-packed base — hence the reconciliation, which turns
@@ -907,6 +952,7 @@ fn load_transformer(
         dit.quantize(q.bits(), None)?;
     }
     let mut transformer = CausalKreaTransformer::new(dit, cfg);
+    transformer.set_attention_budget(attn_budget);
     let adapter_reports = apply_adapters_reported(&mut transformer, adapters)?;
     Ok((transformer, adapter_reports))
 }
@@ -1036,6 +1082,7 @@ pub(crate) fn generate_t2v_reported(
         &job.memory,
         adapters,
         quant,
+        cancel,
         on_progress,
     )?;
     let params = ArGenParams {
@@ -1048,24 +1095,51 @@ pub(crate) fn generate_t2v_reported(
         memory: job.memory,
     };
     let decoded_frames = (num_latent_frames * TEMPORAL_STRIDE) as i32;
-    let tiling = decode_tiling(
-        latent_h * SPATIAL_STRIDE,
-        latent_w * SPATIAL_STRIDE,
-        decoded_frames,
-    )?;
+    let tiling = match crate::memory_strategy::explicit_decode_tiling(Some(job.memory))? {
+        Some(cfg) => Some(cfg),
+        None => decode_tiling(
+            latent_h * SPATIAL_STRIDE,
+            latent_w * SPATIAL_STRIDE,
+            decoded_frames,
+        )?,
+    };
     // Trim the z16 decode back to the exact requested output count (`(f−1)/4+1` latent → `4·T_lat`
     // decoded over-delivers up to 3 leading frames when `num_frames` is not ≡ 1 (mod 4)).
-    let output = generate_t2v_from_components(
-        &transformer,
-        &cfg,
-        &vae,
-        &context,
-        &params,
-        Some(job.num_frames as usize),
-        tiling.as_ref(),
-        cancel,
-        on_progress,
-    )?;
+    let output = if crate::memory_strategy::staged_from_memory(Some(job.memory)) {
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let latents = generate_latents(&transformer, &cfg, &context, &params, cancel, on_progress)?;
+        denoise_exit_fault(&latents, &params.memory)?;
+        drop(transformer);
+        mlx_gen::memory_probe::clear_cache();
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        on_progress(Progress::Decoding);
+        let output = decode_latents_to_video(
+            &vae,
+            &latents,
+            params.fps,
+            Some(job.num_frames as usize),
+            tiling.as_ref(),
+            cancel,
+        )?;
+        decode_exit_fault(&params.memory)?;
+        output
+    } else {
+        generate_t2v_from_components(
+            &transformer,
+            &cfg,
+            &vae,
+            &context,
+            &params,
+            Some(job.num_frames as usize),
+            tiling.as_ref(),
+            cancel,
+            on_progress,
+        )?
+    };
     emit_reported_video(output, &cfg, adapter_reports, cancel)
 }
 
@@ -1086,6 +1160,7 @@ pub(crate) fn generate_t2v_reported(
 /// the phase EXIT — the conditioning work has run, its produced tensor is evaluated, and no heavy
 /// component is resident yet — matching how `mlx-gen-chroma`'s text-phase closure faults
 /// (`mlx-gen-chroma/src/model.rs`, `eval` of the embeds then the `Conditioning` fault).
+#[allow(clippy::too_many_arguments)]
 fn stage_components(
     root: &Path,
     cfg: &KreaRealtimeConfig,
@@ -1093,6 +1168,7 @@ fn stage_components(
     memory: &mlx_gen::gen_core::GenerationMemory,
     adapters: &[AdapterSpec],
     quant: Option<Quant>,
+    cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<(
     Array,
@@ -1107,7 +1183,8 @@ fn stage_components(
     // released the UMT5; the DiT and VAE below are not loaded yet.
     crate::memory_strategy::calibration_fault(memory, MemoryPhase::Conditioning)?;
     on_progress(Progress::Loading(mlx_gen::LoadPhase::Renderer));
-    let (transformer, adapter_reports) = load_transformer(root, cfg, adapters, quant)?;
+    let (transformer, adapter_reports) =
+        load_transformer(root, cfg, memory, adapters, quant, cancel)?;
     let vae_path = root.join("vae.safetensors");
     let vae_plan = crate::weight_plan::krea_realtime_vae_plan();
     let cancel = CancelFlag::new();
@@ -1252,6 +1329,7 @@ pub(crate) fn generate_i2v_reported(
         &job.memory,
         adapters,
         quant,
+        cancel,
         on_progress,
     )?;
     let params = ArGenParams {
@@ -1264,23 +1342,66 @@ pub(crate) fn generate_i2v_reported(
         memory: job.memory,
     };
     let decoded_frames = ((F_REF + num_generate) * TEMPORAL_STRIDE) as i32;
-    let tiling = decode_tiling(
-        latent_h * SPATIAL_STRIDE,
-        latent_w * SPATIAL_STRIDE,
-        decoded_frames,
-    )?;
-    let output = generate_i2v_from_components(
-        &transformer,
-        &cfg,
-        &vae,
-        &context,
-        reference_image,
-        &params,
-        Some(job.num_frames as usize),
-        tiling.as_ref(),
-        cancel,
-        on_progress,
-    )?;
+    let tiling = match crate::memory_strategy::explicit_decode_tiling(Some(job.memory))? {
+        Some(cfg) => Some(cfg),
+        None => decode_tiling(
+            latent_h * SPATIAL_STRIDE,
+            latent_w * SPATIAL_STRIDE,
+            decoded_frames,
+        )?,
+    };
+    let output = if crate::memory_strategy::staged_from_memory(Some(job.memory)) {
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let width = (params.latent_width * SPATIAL_STRIDE) as u32;
+        let height = (params.latent_height * SPATIAL_STRIDE) as u32;
+        let reference_latents = materialize_and_release_phase(|| {
+            encode_reference_image(&vae, reference_image, width, height)
+        })?;
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let latents = generate_i2v_latents(
+            &transformer,
+            &cfg,
+            &context,
+            &params,
+            &reference_latents,
+            cancel,
+            on_progress,
+        )?;
+        denoise_exit_fault(&latents, &params.memory)?;
+        drop(transformer);
+        mlx_gen::memory_probe::clear_cache();
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        on_progress(Progress::Decoding);
+        let output = decode_latents_to_video(
+            &vae,
+            &latents,
+            params.fps,
+            Some(job.num_frames as usize),
+            tiling.as_ref(),
+            cancel,
+        )?;
+        decode_exit_fault(&params.memory)?;
+        output
+    } else {
+        generate_i2v_from_components(
+            &transformer,
+            &cfg,
+            &vae,
+            &context,
+            reference_image,
+            &params,
+            Some(job.num_frames as usize),
+            tiling.as_ref(),
+            cancel,
+            on_progress,
+        )?
+    };
     emit_reported_video(output, &cfg, adapter_reports, cancel)
 }
 
@@ -1349,6 +1470,7 @@ pub(crate) fn generate_v2v_reported(
         &job.memory,
         adapters,
         quant,
+        cancel,
         on_progress,
     )?;
     let params = ArGenParams {
@@ -1361,24 +1483,70 @@ pub(crate) fn generate_v2v_reported(
         memory: job.memory,
     };
     let decoded_frames = (num_latent * TEMPORAL_STRIDE) as i32;
-    let tiling = decode_tiling(
-        latent_h * SPATIAL_STRIDE,
-        latent_w * SPATIAL_STRIDE,
-        decoded_frames,
-    )?;
-    let output = generate_v2v_from_components(
-        &transformer,
-        &cfg,
-        &vae,
-        &context,
-        source_frames,
-        strength,
-        &params,
-        Some(job.num_frames as usize),
-        tiling.as_ref(),
-        cancel,
-        on_progress,
-    )?;
+    let tiling = match crate::memory_strategy::explicit_decode_tiling(Some(job.memory))? {
+        Some(cfg) => Some(cfg),
+        None => decode_tiling(
+            latent_h * SPATIAL_STRIDE,
+            latent_w * SPATIAL_STRIDE,
+            decoded_frames,
+        )?,
+    };
+    let output = if crate::memory_strategy::staged_from_memory(Some(job.memory)) {
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let width = (params.latent_width * SPATIAL_STRIDE) as u32;
+        let height = (params.latent_height * SPATIAL_STRIDE) as u32;
+        let key = random::key(params.seed)?;
+        mlx_gen::video_execution::draw(0, "krea_v2v_source_posterior_normal", params.seed);
+        let source_latents = materialize_and_release_phase(|| {
+            encode_source_clip(&vae, &cfg, source_frames, width, height, &key)
+        })?;
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let latents = generate_v2v_latents(
+            &transformer,
+            &cfg,
+            &context,
+            &params,
+            &source_latents,
+            strength,
+            cancel,
+            on_progress,
+        )?;
+        denoise_exit_fault(&latents, &params.memory)?;
+        drop(transformer);
+        mlx_gen::memory_probe::clear_cache();
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        on_progress(Progress::Decoding);
+        let output = decode_latents_to_video(
+            &vae,
+            &latents,
+            params.fps,
+            Some(job.num_frames as usize),
+            tiling.as_ref(),
+            cancel,
+        )?;
+        decode_exit_fault(&params.memory)?;
+        output
+    } else {
+        generate_v2v_from_components(
+            &transformer,
+            &cfg,
+            &vae,
+            &context,
+            source_frames,
+            strength,
+            &params,
+            Some(job.num_frames as usize),
+            tiling.as_ref(),
+            cancel,
+            on_progress,
+        )?
+    };
     emit_reported_video(output, &cfg, adapter_reports, cancel)
 }
 

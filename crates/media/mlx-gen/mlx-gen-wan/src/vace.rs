@@ -28,7 +28,8 @@
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::{AttentionBudget, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
+use mlx_gen::block_residency::BlockPlan;
 use mlx_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
 };
@@ -42,7 +43,7 @@ use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::silu;
 use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
-use mlx_gen::{CancelFlag, Error, GenerationRequest, Result};
+use mlx_gen::{CancelFlag, Error, GenerationRequest, Result, WeightsSource};
 use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::{add, concatenate_axis, gt, multiply, split, subtract};
 use mlx_rs::{Array, Dtype};
@@ -145,6 +146,7 @@ struct Attn {
     head_dim: usize,
     scale: f32,
     eps: f32,
+    attn_budget: AttentionBudget,
 }
 
 impl Attn {
@@ -163,7 +165,12 @@ impl Attn {
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
             eps: cfg.base.eps as f32,
+            attn_budget: AttentionBudget::UNBOUNDED,
         })
+    }
+
+    fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.attn_budget = budget;
     }
 
     /// Self-attention with 3-axis RoPE. `x_mod`: `[1, L, dim]` (f32, already modulated). `cos`/`sin`:
@@ -191,8 +198,14 @@ impl Attn {
             .forward(&xw)?
             .reshape(&[b, s, n, d])?
             .transpose_axes(&[0, 2, 1, 3])?;
-        let out =
-            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
+        let out = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            AttnMask::None,
+            AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget)),
+        )?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
     }
@@ -232,8 +245,14 @@ impl Attn {
         } else {
             None
         };
-        let out =
-            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
+        let out = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            AttnMask::None,
+            AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget)),
+        )?;
         mlx_gen::sc20686::finish_read(sc20686, &out, SC20686_VACE_TEXT_KV_READ, true)?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
@@ -299,6 +318,11 @@ impl CoreBlock {
             ffn_fc2: load_linear(w, &format!("{prefix}.ffn.net.2"), dtype)?,
             eps: cfg.base.eps as f32,
         })
+    }
+
+    fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.self_attn.set_attention_budget(budget);
+        self.cross_attn.set_attention_budget(budget);
     }
 
     /// Quantize this block's `_quantize_predicate` surface — self/cross attn `to_q/k/v/to_out.0` +
@@ -386,6 +410,10 @@ impl VaceBlock {
         })
     }
 
+    fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.core.set_attention_budget(budget);
+    }
+
     /// Quantize the inner [`CoreBlock`]'s attn/ffn surface (sc-3440). `proj_in`/`proj_out` stay dense
     /// (they sit outside the `_quantize_predicate`, like the main transformer's `proj_out` head).
     fn quantize(&mut self, bits: i32, group: Option<i32>) -> Result<()> {
@@ -415,6 +443,65 @@ impl VaceBlock {
     }
 }
 
+/// Deferred block-stream descriptor for [`WanVaceTransformer`]'s main block stack (`SW-7440`).
+/// Re-opens the lazy safetensors view per window and materializes `window` main blocks at a time
+/// via [`MlxBlockStack::run_streamed`].
+#[derive(Clone)]
+pub struct WanVaceBlockStream {
+    source: WeightsSource,
+    cfg: WanVaceConfig,
+    compute_dtype: Dtype,
+    quant_bits: Option<i32>,
+    attn_budget: AttentionBudget,
+}
+
+impl WanVaceBlockStream {
+    pub fn new(source: WeightsSource, cfg: WanVaceConfig, compute_dtype: Dtype) -> Self {
+        Self {
+            source,
+            cfg,
+            compute_dtype,
+            quant_bits: None,
+            attn_budget: AttentionBudget::UNBOUNDED,
+        }
+    }
+
+    pub fn set_quant_bits(&mut self, bits: i32) {
+        self.quant_bits = Some(bits);
+    }
+
+    pub fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.attn_budget = budget;
+    }
+
+    fn open(&self) -> Result<Weights> {
+        match &self.source {
+            WeightsSource::Dir(dir) => Weights::from_dir(dir),
+            WeightsSource::File(file) => Weights::from_file(file),
+        }
+    }
+
+    fn materialize(&self, view: &mut Weights, index: usize) -> Result<CoreBlock> {
+        let mut block = CoreBlock::load(
+            view,
+            &format!("blocks.{index}"),
+            &self.cfg,
+            self.compute_dtype,
+        )?;
+        view.remove_accessed();
+        if let Some(bits) = self.quant_bits {
+            block.quantize(bits, None)?;
+            let mut arrays: Vec<&Array> = Vec::new();
+            block.push_quant_arrays(&mut arrays);
+            if !arrays.is_empty() {
+                MlxExecPolicy::new().materialize_all(arrays)?;
+            }
+        }
+        block.set_attention_budget(self.attn_budget);
+        Ok(block)
+    }
+}
+
 /// The Wan-VACE DiT — the base Wan transformer plus the VACE control path. Loaded from a
 /// diffusers-layout VACE checkpoint; runs in `compute_dtype` (f32 for the structural golden, bf16 for
 /// production).
@@ -427,6 +514,9 @@ pub struct WanVaceTransformer {
     text_embedding_0: AdaptableLinear, // condition_embedder.text_embedder.linear_1
     text_embedding_1: AdaptableLinear, // condition_embedder.text_embedder.linear_2
     blocks: Vec<CoreBlock>,
+    blocks_deferred: bool,
+    attached_stream: Option<(WanVaceBlockStream, usize, CancelFlag)>,
+    attn_budget: AttentionBudget,
     vace_blocks: Vec<VaceBlock>,
     head_modulation: Array, // scale_shift_table [1, 2, dim] (f32)
     head: AdaptableLinear,  // proj_out [out·∏patch, dim]
@@ -513,6 +603,9 @@ impl WanVaceTransformer {
                 Dtype::Float32,
             )?,
             blocks,
+            blocks_deferred: false,
+            attached_stream: None,
+            attn_budget: AttentionBudget::UNBOUNDED,
             vace_blocks,
             head_modulation: f32c(&w.require("scale_shift_table")?.reshape(&[1, 2, dim])?)?,
             head: load_linear(w, "proj_out", Dtype::Float32)?,
@@ -527,6 +620,90 @@ impl WanVaceTransformer {
         Ok(dit)
     }
 
+    /// Build embeddings, VACE control blocks, and head while deferring the main `blocks.*` stack
+    /// for windowed streaming via [`MlxBlockStack::run_streamed`] (`SW-7440`).
+    pub fn from_weights_deferred(
+        w: &Weights,
+        cfg: &WanVaceConfig,
+        compute_dtype: Dtype,
+    ) -> Result<Self> {
+        let dim = cfg.base.dim as i32;
+        let mut vace_blocks = Vec::with_capacity(cfg.vace_layers.len());
+        for j in 0..cfg.vace_layers.len() {
+            vace_blocks.push(VaceBlock::load(
+                w,
+                &format!("vace_blocks.{j}"),
+                j == 0,
+                cfg,
+                compute_dtype,
+            )?);
+        }
+        let dit = Self {
+            patch_embedding: load_patch_embedding(w, "patch_embedding")?,
+            vace_patch_embedding: load_patch_embedding(w, "vace_patch_embedding")?,
+            time_embedding_0: load_linear(
+                w,
+                "condition_embedder.time_embedder.linear_1",
+                Dtype::Float32,
+            )?,
+            time_embedding_1: load_linear(
+                w,
+                "condition_embedder.time_embedder.linear_2",
+                Dtype::Float32,
+            )?,
+            time_projection: load_linear(w, "condition_embedder.time_proj", Dtype::Float32)?,
+            text_embedding_0: load_linear(
+                w,
+                "condition_embedder.text_embedder.linear_1",
+                Dtype::Float32,
+            )?,
+            text_embedding_1: load_linear(
+                w,
+                "condition_embedder.text_embedder.linear_2",
+                Dtype::Float32,
+            )?,
+            blocks: Vec::new(),
+            blocks_deferred: true,
+            attached_stream: None,
+            attn_budget: AttentionBudget::UNBOUNDED,
+            vace_blocks,
+            head_modulation: f32c(&w.require("scale_shift_table")?.reshape(&[1, 2, dim])?)?,
+            head: load_linear(w, "proj_out", Dtype::Float32)?,
+            rope: RopeTable::new(cfg.head_dim()),
+            cfg: cfg.clone(),
+            compute_dtype,
+        };
+        w.materialize_accessed()?;
+        Ok(dit)
+    }
+
+    /// Apply ladder rung 3's attention budget to every main/VACE block and any attached block stream.
+    pub fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.attn_budget = budget;
+        for block in &mut self.blocks {
+            block.set_attention_budget(budget);
+        }
+        for vb in &mut self.vace_blocks {
+            vb.set_attention_budget(budget);
+        }
+        if let Some((stream, _, _)) = &mut self.attached_stream {
+            stream.set_attention_budget(budget);
+        }
+    }
+
+    /// Attach a [`WanVaceBlockStream`] and window cadence for deferred main-block streaming.
+    pub fn attach_block_stream(
+        &mut self,
+        mut stream: WanVaceBlockStream,
+        window: usize,
+        cancel: CancelFlag,
+    ) -> Result<()> {
+        let plan = BlockPlan::new(self.cfg.base.num_layers, window)?;
+        stream.set_attention_budget(self.attn_budget);
+        self.attached_stream = Some((stream, plan.window(), cancel));
+        Ok(())
+    }
+
     /// Quantize the DiT's `_quantize_predicate` surface to Q4/Q8 in place (sc-3440): every base block
     /// and every vace block's attn (`to_q/k/v/to_out.0`) + FFN (`net.0.proj`/`net.2`). The patch +
     /// vace-patch embedders, the condition/time/text embedders, the qk/layer norms, the vace
@@ -534,6 +711,9 @@ impl WanVaceTransformer {
     /// surface (sc-2682). Runs on the already-built dense bf16 transformer (post `from_weights`, or
     /// post LoRA/LoKr merge — the fork order: merge a dense adapter, then quantize).
     pub fn quantize(&mut self, bits: i32, group: Option<i32>) -> Result<()> {
+        if let Some((stream, _, _)) = &mut self.attached_stream {
+            stream.set_quant_bits(bits);
+        }
         for block in &mut self.blocks {
             block.quantize(bits, group)?;
         }
@@ -573,14 +753,15 @@ impl WanVaceTransformer {
 
     /// Declarative [`BlockStackLayout`] for this Wan-VACE transformer (`SW-7007` / `SW-7008`).
     pub fn block_stack_layout(&self) -> BlockStackLayout {
+        let count = if self.blocks_deferred {
+            self.cfg.base.num_layers
+        } else {
+            self.blocks.len()
+        };
         BlockStackLayout::single_group(
             "wan_vace",
-            BlockGroupLayout::new(
-                "blocks",
-                "blocks.",
-                BlockGroupKind::CrossAttention,
-                self.blocks.len(),
-            ),
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::CrossAttention, count)
+                .with_streamable(true),
         )
     }
 
@@ -664,12 +845,16 @@ impl WanVaceTransformer {
         if !mlx_gen::sc20686::active() {
             return;
         }
-        let head = &self.blocks[0].cross_attn;
+        let main_layers = if self.blocks_deferred {
+            self.cfg.base.num_layers
+        } else {
+            self.blocks.len()
+        };
         mlx_gen::sc20686::bind_geometry(
             mlx_gen::sc20686::KvGeometry {
-                layers: (self.blocks.len() + self.vace_blocks.len()) as u32,
-                heads: head.num_heads as u32,
-                head_dimension: head.head_dim as u32,
+                layers: (main_layers + self.vace_blocks.len()) as u32,
+                heads: self.cfg.base.num_heads as u32,
+                head_dimension: self.cfg.head_dim() as u32,
                 sq: cache.l as u64,
                 skv: contexts
                     .iter()
@@ -768,20 +953,45 @@ impl WanVaceTransformer {
             control_hs = new_control;
         }
 
-        // Main blocks driven by shared MlxBlockStack + VaceHintInjector (`SW-7007` / `SW-7008`).
+        // Main blocks driven by shared MlxBlockStack + VaceHintInjector (`SW-7007` / `SW-7008` / `SW-7440`).
         let mut vace_hook =
             VaceHintInjector::new(self.cfg.vace_layers.clone(), hints, scales.to_vec())?;
         let stack = MlxBlockStack::new(self.block_stack_layout())?;
-        let cancel = CancelFlag::default();
-        let (x, _) = stack.run_resident(
-            0,
-            &self.blocks,
-            &BlockStackConfig::resident_default(),
-            &cancel,
-            x_tokens,
-            &mut vace_hook,
-            |block, state, _kv, _ctx| block.forward(&state, &e0, context_emb, rope, dt),
-        )?;
+        let x = if self.blocks_deferred {
+            let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "wan-vace: deferred transformer requires an attached block stream".into(),
+                )
+            })?;
+            let config = BlockStackConfig::windowed(*window);
+            let (x, _) = stack.run_streamed(
+                0,
+                &config,
+                cancel,
+                x_tokens,
+                &mut vace_hook,
+                || stream.open(),
+                |view, index| stream.materialize(view, index),
+                |state: &Array| {
+                    MlxExecPolicy::new().materialize(state)?;
+                    Ok(())
+                },
+                |block, state, _kv, _ctx| block.forward(&state, &e0, context_emb, rope, dt),
+            )?;
+            x
+        } else {
+            let cancel = CancelFlag::default();
+            let (x, _) = stack.run_resident(
+                0,
+                &self.blocks,
+                &BlockStackConfig::resident_default(),
+                &cancel,
+                x_tokens,
+                &mut vace_hook,
+                |block, state, _kv, _ctx| block.forward(&state, &e0, context_emb, rope, dt),
+            )?;
+            x
+        };
 
         // Output norm, projection & unpatchify.
         let x = self.apply_head(&x, &e)?; // [1, L, out·∏patch]

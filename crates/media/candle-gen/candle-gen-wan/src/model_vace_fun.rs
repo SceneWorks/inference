@@ -204,8 +204,14 @@ impl Pipeline {
     fn build_expert(
         &self,
         expert: MoeExpert,
+        block_window: Option<usize>,
         cancel: &candle_gen::gen_core::runtime::CancelFlag,
     ) -> CResult<WanVaceTransformer> {
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(CandleError::Unsupported(format!(
+                "{MODEL_ID_VACE_FUN}: bounded transformer residency does not support runtime adapters"
+            )));
+        }
         let device = self.device.clone();
         let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
             let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -246,7 +252,11 @@ impl Pipeline {
             )));
         }
         if adapters.is_empty() {
-            let dit = WanVaceTransformer::new(&self.vace_cfg, vb)?;
+            let dit = if let Some(window) = block_window {
+                WanVaceTransformer::new_deferred(&self.vace_cfg, vb, window, cancel.clone())?
+            } else {
+                WanVaceTransformer::new(&self.vace_cfg, vb)?
+            };
             cancel.check_or(|| CandleError::Canceled)?;
             guard.commit();
             return Ok(dit);
@@ -272,9 +282,9 @@ impl Pipeline {
             );
         });
         cancel.check_or(|| CandleError::Canceled)?;
-        let high = Arc::new(self.build_expert(MoeExpert::High, cancel)?);
+        let high = Arc::new(self.build_expert(MoeExpert::High, None, cancel)?);
         cancel.check_or(|| CandleError::Canceled)?;
-        let low = Arc::new(self.build_expert(MoeExpert::Low, cancel)?);
+        let low = Arc::new(self.build_expert(MoeExpert::Low, None, cancel)?);
         cancel.check_or(|| CandleError::Canceled)?;
         guard.commit();
         Ok(ExpertComponents { high, low })
@@ -705,6 +715,25 @@ impl Generator for WanVaceFunGenerator {
             req,
         );
         let decode_cap = crate::i2v_memory_strategy::selected_decode_cap(req)?;
+        let attn_budget = crate::i2v_memory_strategy::selected_attention_budget(req)?;
+        let block_window = crate::i2v_memory_strategy::selected_transformer_window(req)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID_VACE_FUN}: bounded transformer residency does not support runtime adapters"
+            )));
+        }
+        if effective_offload == OffloadPolicy::Sequential {
+            let mut shared = candle_gen::lock_recover(&self.shared);
+            let mut experts = candle_gen::lock_recover(&self.experts);
+            if shared.is_some() || experts.is_some() {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+                .map_err(gen_core::Error::from)?;
+                drop(experts.take());
+                drop(shared.take());
+            }
+        }
         let pipeline = Pipeline::new(
             &self.root,
             &self.device,
@@ -731,92 +760,100 @@ impl Generator for WanVaceFunGenerator {
         };
         let crossing = expert_schedule_crossing(prepared.steps, prepared.sampler, prepared.shift)?;
         let mut driver_state = candle_gen::driver::DriverRunState::new();
-        match effective_offload {
-            OffloadPolicy::Resident => {
-                let experts = self.experts(&pipeline, &req.cancel)?;
-                let steps = prepared.steps;
-                let guidance_high = prepared.guidance_high;
-                let guidance_low = prepared.guidance_low;
-                pipeline.use_expert(
-                    &experts.high,
-                    &mut prepared,
-                    &mut driver_state,
-                    0..crossing,
-                    0,
-                    guidance_high,
-                    &req.cancel,
-                    on_progress,
-                )?;
-                pipeline.use_expert(
-                    &experts.low,
-                    &mut prepared,
-                    &mut driver_state,
-                    crossing..steps,
-                    1,
-                    guidance_low,
-                    &req.cancel,
-                    on_progress,
-                )?;
-            }
-            OffloadPolicy::Sequential => {
-                struct SwapState<'a> {
-                    prepared: &'a mut Prepared,
-                    driver_state: candle_gen::driver::DriverRunState,
-                    on_progress: &'a mut dyn FnMut(Progress),
-                }
-                let steps = prepared.steps;
-                let mut state = SwapState {
-                    prepared: &mut prepared,
-                    driver_state,
-                    on_progress: &mut *on_progress,
-                };
-                staged_expert_swap_cancelable(
-                    crossing,
-                    steps,
-                    &req.cancel,
-                    &mut state,
-                    |state| {
-                        req.cancel.check_or(|| CandleError::Canceled)?;
-                        (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                        pipeline.build_expert(MoeExpert::High, &req.cancel)
-                    },
-                    |high, state| {
+        crate::transformer::with_dit_attn_scores_budget(
+            attn_budget,
+            || -> gen_core::Result<()> {
+                match effective_offload {
+                    OffloadPolicy::Resident => {
+                        let experts = self.experts(&pipeline, &req.cancel)?;
+                        let steps = prepared.steps;
+                        let guidance_high = prepared.guidance_high;
+                        let guidance_low = prepared.guidance_low;
                         pipeline.use_expert(
-                            high,
-                            state.prepared,
-                            &mut state.driver_state,
+                            &experts.high,
+                            &mut prepared,
+                            &mut driver_state,
                             0..crossing,
                             0,
-                            state.prepared.guidance_high,
+                            guidance_high,
                             &req.cancel,
-                            state.on_progress,
-                        )
-                    },
-                    |state| {
-                        req.cancel.check_or(|| CandleError::Canceled)?;
-                        (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                        pipeline.build_expert(MoeExpert::Low, &req.cancel)
-                    },
-                    |low, state| {
+                            on_progress,
+                        )?;
                         pipeline.use_expert(
-                            low,
-                            state.prepared,
-                            &mut state.driver_state,
+                            &experts.low,
+                            &mut prepared,
+                            &mut driver_state,
                             crossing..steps,
                             1,
-                            state.prepared.guidance_low,
+                            guidance_low,
                             &req.cancel,
-                            state.on_progress,
-                        )
-                    },
-                    || {
-                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-                        )
-                    },
-                )?;
-            }
-        }
+                            on_progress,
+                        )?;
+                    }
+                    OffloadPolicy::Sequential => {
+                        struct SwapState<'a> {
+                            prepared: &'a mut Prepared,
+                            driver_state: candle_gen::driver::DriverRunState,
+                            on_progress: &'a mut dyn FnMut(Progress),
+                        }
+                        let steps = prepared.steps;
+                        let mut state = SwapState {
+                            prepared: &mut prepared,
+                            driver_state,
+                            on_progress: &mut *on_progress,
+                        };
+                        staged_expert_swap_cancelable(
+                            crossing,
+                            steps,
+                            &req.cancel,
+                            &mut state,
+                            |state| {
+                                req.cancel.check_or(|| CandleError::Canceled)?;
+                                (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
+                                pipeline.build_expert(MoeExpert::High, block_window, &req.cancel)
+                            },
+                            |high, state| {
+                                pipeline.use_expert(
+                                    high,
+                                    state.prepared,
+                                    &mut state.driver_state,
+                                    0..crossing,
+                                    0,
+                                    state.prepared.guidance_high,
+                                    &req.cancel,
+                                    state.on_progress,
+                                )
+                            },
+                            |state| {
+                                req.cancel.check_or(|| CandleError::Canceled)?;
+                                (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
+                                pipeline.build_expert(MoeExpert::Low, block_window, &req.cancel)
+                            },
+                            |low, state| {
+                                pipeline.use_expert(
+                                    low,
+                                    state.prepared,
+                                    &mut state.driver_state,
+                                    crossing..steps,
+                                    1,
+                                    state.prepared.guidance_low,
+                                    &req.cancel,
+                                    state.on_progress,
+                                )
+                            },
+                            || {
+                                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                                    &candle_gen::exec_policy::CandleExecPolicy::new(
+                                        self.device.clone(),
+                                    ),
+                                )
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
         let vae = match resident_shared {
             Some(shared) => shared.vae,
             None => {
@@ -937,6 +974,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
+                plan: Some(crate::weight_plan::wan_vace_fun_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()
@@ -1478,7 +1516,7 @@ mod tests {
 
         let cancel = candle_gen::gen_core::runtime::CancelFlag::new();
         let err = pipe
-            .build_expert(MoeExpert::High, &cancel)
+            .build_expert(MoeExpert::High, None, &cancel)
             .err()
             .expect("missing VACE keys must fail closed before payload load");
         assert!(
@@ -1517,7 +1555,7 @@ mod tests {
         let cancelled = candle_gen::gen_core::runtime::CancelFlag::new();
         cancelled.cancel();
         let err_cancel = pipe
-            .build_expert(MoeExpert::High, &cancelled)
+            .build_expert(MoeExpert::High, None, &cancelled)
             .err()
             .expect("cancelled VACE-Fun expert load must abort");
         assert!(
