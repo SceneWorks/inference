@@ -232,7 +232,10 @@ pub use seal::{
     ArtifactSealProgress, ArtifactSealProgressState, PreparedFilePins, PreparedSourcePins,
     SingleFlight, SingleFlightGuard, SourceSeal,
 };
-pub use source::{FileStatFingerprint, OffloadPolicy, ResolvedFileIdentity, WeightsSource};
+pub use source::{
+    FileStatFingerprint, LayerResidency, OffloadPolicy, ResolvedFileIdentity, StreamObservation,
+    WeightsSource,
+};
 pub use speculative::tree::{
     build_lattice_tree, ngram_propose_tree, resolve_tree_verify, resolve_tree_verify_with,
     select_tree_graph_bucket, tree_workspace_rows, DraftLattice, DraftTree, LatticeSampler,

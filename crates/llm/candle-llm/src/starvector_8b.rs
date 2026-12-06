@@ -69,21 +69,28 @@ impl StarVector8bModel {
         })
     }
 
-    fn from_staged(vision: StagedSiglipVision, weights: &Weights) -> Result<Self> {
+    fn from_staged_with_decoder(
+        vision: StagedSiglipVision,
+        weights: &Weights,
+        decoder: StarCoder2,
+        offload_policy: core_llm::OffloadPolicy,
+    ) -> Result<Self> {
         Ok(Self {
             vision,
             adapter: StarVector8bAdapter::from_weights(weights, "model.image_projection")?,
-            decoder: StarCoder2::from_weights(
-                weights,
-                "model.svg_transformer.transformer",
-                StarCoder2Config::STARVECTOR_8B,
-            )?,
-            offload_policy: core_llm::OffloadPolicy::Sequential,
+            decoder,
+            offload_policy,
         })
     }
 
     pub fn vision_encoder_loaded(&self) -> bool {
         self.vision.is_loaded()
+    }
+
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.decoder.stream_observation()
     }
 
     /// Encode the image, join it to the `<svg` prompt embeddings and prefill them into a fresh
@@ -220,6 +227,7 @@ impl CandleStarVector8bProvider {
         validate_snapshot(dir).map_err(to_core)?;
         let device = crate::device::select_eager_device().map_err(to_core)?;
         let stage_vision = spec.offload_policy.is_sequential();
+        let sequential_layers = spec.layer_residency.is_sequential();
         let staged_vision = stage_vision
             .then(|| {
                 StagedSiglipVision::on_demand(
@@ -231,7 +239,12 @@ impl CandleStarVector8bProvider {
             })
             .transpose()
             .map_err(to_core)?;
-        let weights = if stage_vision {
+        let weights = if sequential_layers {
+            let source = crate::residency::StreamedWeightsSource::from_path(dir);
+            source.open_non_layer_excluding(&device, |name| {
+                stage_vision && name.starts_with("model.image_encoder.visual_encoder.")
+            })
+        } else if stage_vision {
             Weights::from_dir_without(dir, &device, |name| {
                 name.starts_with("model.image_encoder.visual_encoder.")
             })
@@ -256,9 +269,52 @@ impl CandleStarVector8bProvider {
             &starvector,
             tokenizer.encode(SVG_PROMPT, false)?.len(),
         )?;
-        let model = match staged_vision {
-            Some(vision) => StarVector8bModel::from_staged(vision, &weights).map_err(to_core)?,
-            None => StarVector8bModel::from_weights(&weights).map_err(to_core)?,
+        let model = if sequential_layers {
+            let vision = match staged_vision {
+                Some(v) => v,
+                None => StagedSiglipVision::resident(
+                    SiglipVisionTower::from_weights(
+                        &weights,
+                        "model.image_encoder.visual_encoder",
+                        siglip_config(),
+                    )
+                    .map_err(to_core)?,
+                ),
+            };
+            let decoder = StarCoder2::from_source_sequential(
+                &weights,
+                crate::residency::StreamedWeightsSource::from_path(dir),
+                "model.svg_transformer.transformer",
+                StarCoder2Config::STARVECTOR_8B,
+                1,
+            )
+            .map_err(to_core)?;
+            StarVector8bModel::from_staged_with_decoder(
+                vision,
+                &weights,
+                decoder,
+                spec.offload_policy,
+            )
+            .map_err(to_core)?
+        } else {
+            match staged_vision {
+                Some(vision) => {
+                    let decoder = StarCoder2::from_weights(
+                        &weights,
+                        "model.svg_transformer.transformer",
+                        StarCoder2Config::STARVECTOR_8B,
+                    )
+                    .map_err(to_core)?;
+                    StarVector8bModel::from_staged_with_decoder(
+                        vision,
+                        &weights,
+                        decoder,
+                        core_llm::OffloadPolicy::Sequential,
+                    )
+                    .map_err(to_core)?
+                }
+                None => StarVector8bModel::from_weights(&weights).map_err(to_core)?,
+            }
         };
         spec.verify_source_pins()?;
         Ok(Self {
@@ -275,6 +331,14 @@ impl CandleStarVector8bProvider {
     /// Whether the SigLIP vision tower is currently resident on the device.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.model.vision_encoder_loaded()
+    }
+
+    /// Decoder layer-streaming observation handle when loaded with
+    /// `LoadSpec::layer_residency == Sequential` (`SW-7428` / `OPT-1`).
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     pub fn memory_report(&self) -> StarVectorCandleMemory {

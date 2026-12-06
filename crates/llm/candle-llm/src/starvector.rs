@@ -396,14 +396,20 @@ impl CandleStarVectorProvider {
         read_config(dir).map_err(to_core)?;
         let device = crate::device::select_eager_device().map_err(to_core)?;
         let stage_vision = spec.offload_policy.is_sequential();
+        let sequential_layers = spec.layer_residency.is_sequential();
         let staged_vision = stage_vision
             .then(|| crate::models::starvector::StagedStarVectorClip::on_demand(dir, &device))
             .transpose()
             .map_err(to_core)?;
-        let headers = stage_vision
+        let headers = (stage_vision || sequential_layers)
             .then(|| crate::provider::snapshot_tensor_headers(dir))
             .transpose()?;
-        let weights = if stage_vision {
+        let weights = if sequential_layers {
+            let source = crate::residency::StreamedWeightsSource::from_path(dir);
+            source.open_non_layer_excluding(&device, |name| {
+                stage_vision && crate::models::StarVectorClip::is_vision_tensor(name)
+            })
+        } else if stage_vision {
             Weights::from_dir_without(
                 dir,
                 &device,
@@ -433,9 +439,42 @@ impl CandleStarVectorProvider {
         let descriptor = descriptor();
         let svg = svg_descriptor();
         validate_loaded_svg_context_cap("StarVector-1B", &descriptor, &svg, prompt.len())?;
-        let model = match staged_vision {
-            Some(vision) => StarVectorModel::from_staged(vision, &weights).map_err(to_core)?,
-            None => StarVectorModel::from_weights(&weights).map_err(to_core)?,
+        let model = if sequential_layers {
+            let vision = match staged_vision {
+                Some(v) => v,
+                None => crate::models::starvector::StagedStarVectorClip::resident(
+                    crate::models::StarVectorClip::from_weights(&weights).map_err(to_core)?,
+                ),
+            };
+            let decoder = crate::models::StarVectorDecoder::from_source_sequential(
+                &weights,
+                crate::residency::StreamedWeightsSource::from_path(dir),
+                crate::models::starvector::StarVectorDecoderGeometry::STARVECTOR_1B,
+                1,
+            )
+            .map_err(to_core)?;
+            StarVectorModel::from_staged_with_decoder(
+                vision,
+                &weights,
+                decoder,
+                spec.offload_policy,
+            )
+            .map_err(to_core)?
+        } else {
+            match staged_vision {
+                Some(vision) => {
+                    let decoder = crate::models::StarVectorDecoder::from_weights(&weights)
+                        .map_err(to_core)?;
+                    StarVectorModel::from_staged_with_decoder(
+                        vision,
+                        &weights,
+                        decoder,
+                        core_llm::OffloadPolicy::Sequential,
+                    )
+                    .map_err(to_core)?
+                }
+                None => StarVectorModel::from_weights(&weights).map_err(to_core)?,
+            }
         };
         spec.verify_source_pins()?;
         Ok(Self {
@@ -458,6 +497,18 @@ impl CandleStarVectorProvider {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .vision_encoder_loaded()
+    }
+
+    /// Decoder layer-streaming observation handle when loaded with
+    /// `LoadSpec::layer_residency == Sequential` (`SW-7428` / `OPT-1`).
+    pub fn stream_observation(
+        &self,
+    ) -> Option<std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stream_observation()
+            .cloned()
     }
 }
 pub fn descriptor() -> core_llm::TextLlmDescriptor {

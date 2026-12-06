@@ -281,6 +281,17 @@ impl JoyCaptionModel {
         dir: impl AsRef<Path>,
         offload_policy: core_llm::OffloadPolicy,
     ) -> Result<Self> {
+        Self::from_dir_with_residency(dir, offload_policy, core_llm::LayerResidency::Resident)
+    }
+
+    /// Like [`from_dir_with_policy`](Self::from_dir_with_policy), additionally honoring
+    /// `layer_residency` (`SW-7428` / `OPT-1`): under `Sequential`, decoder layers stream per pass
+    /// instead of remaining resident.
+    pub fn from_dir_with_residency(
+        dir: impl AsRef<Path>,
+        offload_policy: core_llm::OffloadPolicy,
+        layer_residency: core_llm::LayerResidency,
+    ) -> Result<Self> {
         let dir = dir.as_ref();
         let text = crate::__model_input_reader!(
             std::fs::read_to_string(dir.join("config.json")),
@@ -302,6 +313,7 @@ impl JoyCaptionModel {
             .unwrap_or_default();
 
         let stage_vision = offload_policy.is_sequential();
+        let stream_layers = layer_residency.is_sequential();
         let staged = if stage_vision {
             Some(StagedSiglipVision::on_demand(
                 dir,
@@ -311,12 +323,25 @@ impl JoyCaptionModel {
         } else {
             None
         };
-        let w = if stage_vision {
+        let source = crate::residency::StreamedWeightsSource::Dir(dir.to_path_buf());
+        let w = if stream_layers {
+            source.open_non_layer_excluding(|name| {
+                stage_vision && name.starts_with("vision_tower.")
+            })?
+        } else if stage_vision {
             Weights::from_dir_without(dir, |name| name.starts_with("vision_tower."))?
         } else {
             Weights::from_dir(dir)?
         };
-        let language = CausalLm::from_weights(&w, "language_model", llama_cfg)?;
+        let language = if stream_layers {
+            let m =
+                CausalLm::build_sequential_lazy(&w, source, "language_model", llama_cfg, None, 1)?;
+            w.verify_accessed_gpu_view()?;
+            m.materialize_weights()?;
+            m
+        } else {
+            CausalLm::from_weights(&w, "language_model", llama_cfg)?
+        };
         let vision = match staged {
             Some(vision) => vision,
             None => StagedSiglipVision::resident(SiglipVisionTower::from_weights(
@@ -345,6 +370,13 @@ impl JoyCaptionModel {
     /// Whether the SigLIP vision tower weights are currently resident in memory.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.vision.is_loaded()
+    }
+
+    /// The decoder layer streaming observation record, or `None` when layers are resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.language.stream_observation()
     }
 
     /// The language config.
@@ -471,8 +503,12 @@ impl JoyCaptionProvider {
             ));
         }
         let dir = spec.source_path();
-        let model =
-            JoyCaptionModel::from_dir_with_policy(dir, spec.offload_policy).map_err(to_core)?;
+        let model = JoyCaptionModel::from_dir_with_residency(
+            dir,
+            spec.offload_policy,
+            spec.layer_residency,
+        )
+        .map_err(to_core)?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
         spec.verify_source_pins()?;
         Ok(Self {
@@ -486,6 +522,13 @@ impl JoyCaptionProvider {
     /// Whether the SigLIP vision tower weights are currently resident in memory.
     pub fn vision_encoder_loaded(&self) -> bool {
         self.model.vision_encoder_loaded()
+    }
+
+    /// The decoder layer streaming observation record, or `None` when layers are resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     /// Render the request's messages into the model's LLaVA chat prompt + the single image.

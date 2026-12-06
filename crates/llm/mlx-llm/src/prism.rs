@@ -81,6 +81,17 @@ impl PrismMlxPack {
 
     /// Read and validate the frozen Prism schema plus its explicit Hadamard contract.
     pub fn from_dir(dir: &Path, config: &serde_json::Value, weights: &Weights) -> Result<Self> {
+        let keys: BTreeSet<String> = weights.keys().map(str::to_owned).collect();
+        Self::from_dir_with_keys(dir, config, &keys)
+    }
+
+    /// Header-key counterpart to [`Self::from_dir`] used by sequential layer streaming so full
+    /// decoder layer tensors are validated before load without materializing them in RAM.
+    pub(crate) fn from_dir_with_keys(
+        dir: &Path,
+        config: &serde_json::Value,
+        weight_keys: &BTreeSet<String>,
+    ) -> Result<Self> {
         require_eq(config, "schema_version", &serde_json::json!(2))?;
         require_eq(
             config,
@@ -266,12 +277,12 @@ impl PrismMlxPack {
             }
             for suffix in ["weight", "scales", "biases", "signs"] {
                 let key = format!("language_model.{}.{}", module.path, suffix);
-                if !weights.contains(&key) {
+                if !weight_keys.contains(&key) {
                     return Err(Error::MissingTensor(key));
                 }
             }
         }
-        for key in weights.keys().filter(|key| {
+        for key in weight_keys.iter().filter(|key| {
             key.starts_with("language_model.")
                 && (key.ends_with(".signs") || key.ends_with(".scales") || key.ends_with(".biases"))
         }) {
@@ -285,7 +296,7 @@ impl PrismMlxPack {
                 )));
             }
         }
-        let has_vision_tower = weights.keys().any(|k| k.starts_with("vision_tower."));
+        let has_vision_tower = weight_keys.iter().any(|k| k.starts_with("vision_tower."));
         if components
             .get("vision")
             .and_then(|v| v.as_bool())

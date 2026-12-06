@@ -36,7 +36,19 @@ pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
 pub(crate) fn required_bytes_without_qwen4_head(spec: &LoadSpec) -> Result<Option<u64>> {
     let path = spec.source_path();
     if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+        if spec.layer_residency.is_sequential() {
+            return Err(Error::Unsupported(
+                "layer_residency=Sequential requires a safetensors snapshot; GGUF files are unsupported"
+                    .into(),
+            ));
+        }
         return Ok(None);
+    }
+    if spec.layer_residency.is_sequential() && spec.adapter.is_some() {
+        return Err(Error::Unsupported(
+            "layer_residency=Sequential does not support external LoRA adapters (`LoadSpec::adapter`)"
+                .into(),
+        ));
     }
     let mut facts = SnapshotFacts::read(path)?;
     if spec.offload_policy.is_sequential() {
@@ -46,6 +58,9 @@ pub(crate) fn required_bytes_without_qwen4_head(spec: &LoadSpec) -> Result<Optio
         return Ok(None);
     }
     facts.drop_qwen4_head()?;
+    if spec.layer_residency.is_sequential() {
+        facts.keep_largest_decoder_layer_window(1)?;
+    }
     let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
     facts.required(quant).map(Some)
 }
@@ -57,11 +72,23 @@ pub(crate) fn required_bytes_with_adapter(
     spec: &LoadSpec,
     validated_adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
 ) -> Result<u64> {
+    if spec.layer_residency.is_sequential() && spec.adapter.is_some() {
+        return Err(Error::Unsupported(
+            "layer_residency=Sequential does not support external LoRA adapters (`LoadSpec::adapter`)"
+                .into(),
+        ));
+    }
     if spec.adapter.is_some() {
         core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
     }
     let path = spec.source_path();
     if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+        if spec.layer_residency.is_sequential() {
+            return Err(Error::Unsupported(
+                "layer_residency=Sequential requires a safetensors snapshot; GGUF files are unsupported"
+                    .into(),
+            ));
+        }
         if spec.adapter.is_some() {
             return Err(Error::Unsupported(
                 "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
@@ -82,12 +109,30 @@ pub(crate) fn required_bytes_with_adapter(
     if spec.offload_policy.is_sequential() {
         facts.drop_vision_tensors()?;
     }
+    if spec.layer_residency.is_sequential() {
+        facts.keep_largest_decoder_layer_window(1)?;
+    }
     if spec.adapter.is_some() {
         let extra = adapter_required_bytes(&facts, spec, validated_adapter)?;
         let base = facts.required(quant)?;
         return base.checked_add(extra).ok_or_else(overflow);
     }
     facts.required(quant)
+}
+
+/// Read only safetensors JSON headers from `shards`, returning every tensor key present across the
+/// snapshot without reading any tensor payload bytes.
+pub(crate) fn snapshot_header_keys(
+    shards: &[std::path::PathBuf],
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut out = std::collections::BTreeSet::new();
+    for shard in shards {
+        let header = read_safetensors_header(shard)?;
+        for tensor in header_tensors(&header)? {
+            out.insert(tensor.name.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 /// Read only safetensors JSON headers from `shards`, returning each tensor's stored byte count.
@@ -300,6 +345,54 @@ impl SnapshotFacts {
             }
             if let Some(tensors) = header.as_object_mut() {
                 tensors.retain(|name, _| !is_vision(name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Retain only the non-layer trunk tensors plus the `window_layers` heaviest physical decoder
+    /// layer(s) when `LoadSpec::layer_residency == Sequential` (`SW-7428` / `OPT-1`).
+    ///
+    /// Preserves all trunk tensors (`embed_tokens`, `norm`, `lm_head`, optional `mtp.*`, and any
+    /// resident vision/audio tensors) and keeps the heaviest `window_layers` layer(s) so downstream
+    /// `required(quant)` prices exact trunk + active window + casts/transients without altering
+    /// any `Resident` calibrated probe.
+    pub(crate) fn keep_largest_decoder_layer_window(&mut self, window_layers: usize) -> Result<()> {
+        let mut layer_bytes: std::collections::BTreeMap<usize, u64> =
+            std::collections::BTreeMap::new();
+        for header in &self.headers {
+            for tensor in header_tensors(header)? {
+                if let Some(layer_idx) = crate::residency::layer_index_of(tensor.name) {
+                    let entry = layer_bytes.entry(layer_idx).or_default();
+                    *entry = entry.checked_add(tensor.stored).ok_or_else(overflow)?;
+                }
+            }
+        }
+        if layer_bytes.len() <= window_layers {
+            return Ok(());
+        }
+        let mut ranked: Vec<(usize, u64)> = layer_bytes.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let kept_layers: std::collections::BTreeSet<usize> = ranked
+            .into_iter()
+            .take(window_layers.max(1))
+            .map(|(idx, _)| idx)
+            .collect();
+        let keep_tensor = |name: &str| match crate::residency::layer_index_of(name) {
+            None => true,
+            Some(idx) => kept_layers.contains(&idx),
+        };
+        for header in &mut self.headers {
+            for tensor in header_tensors(header)? {
+                if !keep_tensor(tensor.name) {
+                    self.payload = self
+                        .payload
+                        .checked_sub(tensor.stored)
+                        .ok_or_else(overflow)?;
+                }
+            }
+            if let Some(tensors) = header.as_object_mut() {
+                tensors.retain(|name, _| keep_tensor(name));
             }
         }
         Ok(())
@@ -725,7 +818,7 @@ fn source_load_extra(shards: &[std::path::PathBuf], headers: &[Value]) -> Result
     }
 }
 
-fn read_safetensors_header(path: &Path) -> Result<Value> {
+pub(crate) fn read_safetensors_header(path: &Path) -> Result<Value> {
     let mut file =
         load_progress::reader::open_with_phase(path, load_progress::LoadActivityPhase::Checking)
             .map_err(|e| Error::Load(e.to_string()))?;

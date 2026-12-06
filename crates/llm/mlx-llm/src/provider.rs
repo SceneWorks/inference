@@ -591,6 +591,13 @@ impl Decoder {
         }
     }
 
+    fn stream_observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        match self {
+            Decoder::Causal(m) => m.stream_observation(),
+            Decoder::Qwen35(m) => m.stream_observation(),
+        }
+    }
+
     /// What the resident projections hold (SW-7200): the affine spec's bit width when they are
     /// quantized, dense when they are not, unknown for a quantized decoder with no affine spec
     /// (Prism).
@@ -2082,6 +2089,20 @@ impl LlamaProvider {
     fn load_inner(spec: &LoadSpec, materialize_campaign_weights: bool) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
+        if spec.layer_residency.is_sequential() {
+            if spec.adapter.is_some() {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential does not support external LoRA adapters (`LoadSpec::adapter`)"
+                        .into(),
+                ));
+            }
+            if spec.source_path().extension().and_then(|v| v.to_str()) == Some("gguf") {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential requires a safetensors snapshot; GGUF files are unsupported"
+                        .into(),
+                ));
+            }
+        }
         if spec.projector_source.is_some()
             && spec.source_path().extension().and_then(|v| v.to_str()) != Some("gguf")
         {
@@ -2369,7 +2390,19 @@ impl LlamaProvider {
         native_head: bool,
     ) -> CoreResult<Self> {
         let dir = spec.source_path();
+        if spec.layer_residency.is_sequential() && validated_adapter.is_some() {
+            return Err(CoreError::Unsupported(
+                "layer_residency=Sequential does not support external LoRA adapters (`LoadSpec::adapter`)"
+                    .into(),
+            ));
+        }
         if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
+            if spec.layer_residency.is_sequential() {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential requires a safetensors snapshot; GGUF files are unsupported"
+                        .into(),
+                ));
+            }
             if validated_adapter.is_some() {
                 return Err(CoreError::Unsupported(
                     "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
@@ -2441,7 +2474,41 @@ impl LlamaProvider {
         } else {
             None
         };
-        let mut weights = if staged_vision.is_some() {
+        let stream_layers = spec.layer_residency.is_sequential();
+        let is_qwen4 = matches!(Qwen4Moe::from_config(&cfg_value), Ok(Some(_)));
+        let stream_source = if stream_layers {
+            if let Some(shards) =
+                crate::sensenova_snapshot::release_shards(dir, &cfg_value).map_err(to_core)?
+            {
+                Some(crate::residency::StreamedWeightsSource::validated_dir(
+                    dir, shards,
+                ))
+            } else if is_qwen4 {
+                let shards = core_llm::qwen4::weight_shards(dir)?;
+                Some(crate::residency::StreamedWeightsSource::validated_dir(
+                    dir, shards,
+                ))
+            } else {
+                Some(crate::residency::StreamedWeightsSource::Dir(
+                    dir.to_path_buf(),
+                ))
+            }
+        } else {
+            None
+        };
+        let mut weights = if let Some(source) = stream_source.as_ref() {
+            let vision_prefix = staged_layout.prefix();
+            let skip_vision = staged_vision.is_some();
+            let mut w = source
+                .open_non_layer_excluding(|name| {
+                    skip_vision && is_vision_tensor_for(name, vision_prefix)
+                })
+                .map_err(to_core)?;
+            if is_qwen4 {
+                w.lookup_dir = Some(dir.to_path_buf());
+            }
+            w
+        } else if staged_vision.is_some() {
             let prefix = staged_layout.prefix();
             Weights::from_configured_dir_without(dir, &cfg_value, |name| {
                 is_vision_tensor_for(name, prefix)
@@ -2463,10 +2530,21 @@ impl LlamaProvider {
             }
             let mut descriptor = descriptor_for_qwen35(&qcfg);
             let m = if is_prism {
-                let pack = PrismMlxPack::from_dir(dir, &cfg_value, &weights).map_err(to_core)?;
+                let pack = if stream_layers {
+                    let shards = Weights::dir_shards(dir).map_err(to_core)?;
+                    let header_keys = crate::load_memory::snapshot_header_keys(&shards)?;
+                    PrismMlxPack::from_dir_with_keys(dir, &cfg_value, &header_keys)
+                        .map_err(to_core)?
+                } else {
+                    PrismMlxPack::from_dir(dir, &cfg_value, &weights).map_err(to_core)?
+                };
                 descriptor.family = "prism_hadamard_qwen35".into();
-                let model =
-                    Qwen35Model::build_prism_lazy(&weights, qcfg, &pack).map_err(to_core)?;
+                let model = if let Some(source) = stream_source.clone() {
+                    Qwen35Model::build_prism_sequential_lazy(&weights, source, qcfg, &pack, 1)
+                        .map_err(to_core)?
+                } else {
+                    Qwen35Model::build_prism_lazy(&weights, qcfg, &pack).map_err(to_core)?
+                };
                 materialize_decoder(&mut weights, &model.param_groups())?;
                 if pack.has_vision_tower && staged_vision.is_none() {
                     let keys = weights
@@ -2484,8 +2562,12 @@ impl LlamaProvider {
             } else {
                 // The text decoder nests under `model.language_model` in the VLM-wrapped checkpoint.
                 let prefix = qwen35_dense_prefix(|key| weights.contains(key))?;
-                let mut model =
-                    Qwen35Model::build_lazy(&weights, prefix, qcfg, quant).map_err(to_core)?;
+                let mut model = if let Some(source) = stream_source.clone() {
+                    Qwen35Model::build_sequential_lazy(&weights, source, prefix, qcfg, quant, 1)
+                        .map_err(to_core)?
+                } else {
+                    Qwen35Model::build_lazy(&weights, prefix, qcfg, quant).map_err(to_core)?
+                };
                 // Group by group: read, verify, convert, release (sc-24446) — the order
                 // `load_memory::required_bytes` prices.
                 materialize_decoder(&mut weights, &model.param_groups())?;
@@ -2502,15 +2584,23 @@ impl LlamaProvider {
                 load_fallbacks.push(why.to_string());
                 descriptor.capabilities = descriptor_for_qwen35(m.config()).capabilities;
             }
-            if is_prism || m.is_quantized() {
+            if is_prism || m.is_quantized() || stream_layers {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
             (Decoder::Qwen35(Box::new(m)), descriptor)
         } else {
             let cfg = ModelConfig::from_json(&cfg_value).map_err(to_core)?;
-            let descriptor = descriptor_for(&cfg);
-            let m = CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?;
+            let mut descriptor = descriptor_for(&cfg);
+            let m = if let Some(source) = stream_source.clone() {
+                CausalLm::build_sequential_lazy(&weights, source, "", cfg, quant, 1)
+                    .map_err(to_core)?
+            } else {
+                CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?
+            };
             materialize_decoder(&mut weights, &m.param_groups())?;
+            if stream_layers {
+                descriptor.capabilities.supports_lora_adapter = false;
+            }
             let m = m.with_weights_identity(snapshot_weights_identity(dir));
             (Decoder::Causal(Box::new(m)), descriptor)
         };
@@ -2839,6 +2929,13 @@ impl LlamaProvider {
     /// Whether the loaded model's projections are quantized.
     pub fn is_quantized(&self) -> bool {
         self.model.is_quantized() || !self.load_report.projections.is_empty()
+    }
+
+    /// The streaming loader's observation record, or `None` when decoder layers are held resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     /// The cross-turn prefix cache's byte budget (sc-24437) — what the load admitted for it.
@@ -9656,6 +9753,8 @@ fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> boo
     v.get(token_key).and_then(|x| x.as_i64()).is_some()
 }
 
+#[cfg(test)]
+pub(crate) mod opt1_sequential_layers_tests;
 #[cfg(test)]
 pub(crate) mod opt2_staged_vlm_tests;
 #[cfg(test)]
