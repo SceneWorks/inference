@@ -22,6 +22,10 @@ const UNIFIED_12B_CONFIG: &str =
 const CHAT_GOLDENS: &str = include_str!("../../../../llm/testdata/gemma4/chat_goldens.json");
 const REDUCED_TOKENIZER: &str =
     include_str!("../../../../llm/testdata/gemma4/tokenizer_reduced.json");
+const TINY_31B_CONFIG: &str = include_str!("../../../../llm/testdata/gemma4/tiny_31b/config.json");
+const TINY_26B_MOE_CONFIG: &str =
+    include_str!("../../../../llm/testdata/gemma4/tiny_26b_moe/config.json");
+const TINY_TOKENIZER: &str = include_str!("../../../../llm/testdata/gemma4/tiny_tokenizer.json");
 
 #[test]
 fn parses_all_four_published_gemma4_configs_into_one_descriptor() {
@@ -758,4 +762,80 @@ fn prompt_opens_thinking_segments_ignores_user_lookalikes() {
         open,
         close
     ));
+}
+
+#[test]
+fn parses_tiny_31b_and_tiny_26b_moe_fixture_configs_and_tokenizer() {
+    let tok = Tokenizer::from_json_with_markers(TINY_TOKENIZER, &REPLY_MARKERS)
+        .expect("tiny_tokenizer.json must load with Gemma 4 reply markers");
+    assert_eq!(tok.vocab_size(), 256);
+
+    for (name, raw, is_moe, pos_emb_size, expected_budgets) in [
+        (
+            "tiny_31b",
+            TINY_31B_CONFIG,
+            false,
+            10_240,
+            ImageSoftTokenBudget::SUPPORTED.to_vec(),
+        ),
+        (
+            "tiny_26b_moe",
+            TINY_26B_MOE_CONFIG,
+            true,
+            2_520,
+            vec![
+                ImageSoftTokenBudget::B70,
+                ImageSoftTokenBudget::B140,
+                ImageSoftTokenBudget::B280,
+            ],
+        ),
+    ] {
+        let json: Value = serde_json::from_str(raw).expect(name);
+        assert_eq!(
+            Architecture::from_config(&json).unwrap(),
+            Architecture::Gemma4,
+            "{name}"
+        );
+        let desc = Gemma4Descriptor::from_json(&json)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .unwrap_or_else(|| panic!("{name}: expected Some(Gemma4Descriptor)"));
+
+        assert_eq!(desc.decoder.hidden_size, 64, "{name}");
+        assert_eq!(desc.decoder.num_hidden_layers, 6, "{name}");
+        assert_eq!(desc.decoder.vocab_size, 256, "{name}");
+        assert_eq!(desc.decoder.sliding.sliding_window, Some(1024), "{name}");
+        assert_eq!(
+            desc.decoder.bidirectional,
+            Some(BidirectionalAttention::Vision),
+            "{name}"
+        );
+        assert!(desc.decoder.full.k_eq_v, "{name}");
+        assert_eq!(desc.decoder.final_logit_softcapping, Some(30.0), "{name}");
+        assert_eq!(desc.tokens.boi_token_id, Some(249), "{name}");
+        assert_eq!(desc.tokens.image_token_id, Some(250), "{name}");
+        assert_eq!(desc.tokens.eoi_token_id, Some(251), "{name}");
+        assert_eq!(desc.tokens.video_token_id, Some(252), "{name}");
+        assert_eq!(desc.tokens.eos_token_ids, vec![1, 106], "{name}");
+
+        if is_moe {
+            assert_eq!(
+                desc.moe,
+                Some(Gemma4MoeConfig {
+                    num_experts: 16,
+                    top_k_experts: 8,
+                    moe_intermediate_size: 16,
+                }),
+                "{name}"
+            );
+        } else {
+            assert_eq!(desc.moe, None, "{name}");
+        }
+
+        let vision = desc.vision.as_ref().expect("gemma4_vision");
+        assert_eq!(vision.patch_size, 16, "{name}");
+        assert_eq!(vision.pooling_kernel_size, 3, "{name}");
+        assert_eq!(vision.position_embedding_size, pos_emb_size, "{name}");
+        assert!(vision.standardize, "{name}");
+        assert_eq!(vision.supported_budgets(), expected_budgets, "{name}");
+    }
 }

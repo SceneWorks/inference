@@ -1215,4 +1215,35 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn parses_tiny_gemma4_31b_and_26b_moe_fixture_configs() {
+        for (name, raw, has_moe, inter) in [
+            (
+                "tiny_31b",
+                include_str!("../../testdata/gemma4/tiny_31b/config.json"),
+                false,
+                128,
+            ),
+            (
+                "tiny_26b_moe",
+                include_str!("../../testdata/gemma4/tiny_26b_moe/config.json"),
+                true,
+                64,
+            ),
+        ] {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            let cfg = ModelConfig::from_json(&v).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(cfg.architecture, Architecture::Gemma4, "{name}");
+            assert!(cfg.is_gemma4(), "{name}");
+            assert_eq!(cfg.hidden_size, 64, "{name}");
+            assert_eq!(cfg.intermediate_size, inter, "{name}");
+            assert_eq!(cfg.num_layers, 6, "{name}");
+            assert_eq!(cfg.vocab_size, 256, "{name}");
+            assert_eq!(cfg.layer_attention(5).head_dim, 32, "{name}");
+            assert!(cfg.layer_attention(5).k_eq_v, "{name}");
+            assert_eq!(cfg.gemma4_moe().is_some(), has_moe, "{name}");
+            assert!(cfg.gemma4_vision().is_some(), "{name}");
+        }
+    }
 }
