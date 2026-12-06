@@ -12,7 +12,9 @@
 //! directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
 //! a decode step ([`mlx_llm::decode::step_profile`]) and counts the kernels they run.
-//! `RUN_CONVERSATIONS_DRAFT=<directory>` loads that block draft beside the model.
+//! `RUN_CONVERSATIONS_DRAFT=<directory>` sets `LoadSpec::draft_source` (assistant or single block
+//! draft) and `RUN_CONVERSATIONS_BLOCK_DRAFT=<directory>` sets `LoadSpec::block_draft_source`
+//! (dedicated block draft such as DFlash2 alongside an assistant draft).
 
 #[cfg(target_os = "macos")]
 #[path = "../../test-support/metal_work.rs"]
@@ -39,15 +41,27 @@ use std::time::Instant;
 /// memory, so a run whose arrays passed it says nothing about that Mac.
 const MLX_LIMIT: &str = "RUN_CONVERSATIONS_MLX_LIMIT_BYTES";
 
-/// A block draft to load beside the model, at its default precision, as a describer does (SW-F394).
+/// An optional draft model or single block draft to load beside the model (`LoadSpec::draft_source`).
 const DRAFT: &str = "RUN_CONVERSATIONS_DRAFT";
+
+/// An optional dedicated block draft (e.g. DFlash2) to load beside the model (`LoadSpec::block_draft_source`).
+const BLOCK_DRAFT: &str = "RUN_CONVERSATIONS_BLOCK_DRAFT";
+
+fn load_spec(snapshot: &str) -> LoadSpec {
+    let mut spec = LoadSpec::dense(snapshot);
+    spec.draft_source = std::env::var(DRAFT).ok().filter(|draft| !draft.is_empty());
+    spec.block_draft_source = std::env::var(BLOCK_DRAFT)
+        .ok()
+        .filter(|draft| !draft.is_empty());
+    spec
+}
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (snapshot, scenario, record, compare) =
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["estimate", snapshot] => {
-                println!("{}", estimate(&LoadSpec::dense(snapshot))?);
+                println!("{}", estimate(&load_spec(snapshot))?);
                 return Ok(());
             }
             ["run", snapshot, scenario, record] => (snapshot, scenario, record, None),
@@ -65,8 +79,7 @@ fn main() -> Result<(), String> {
         let limit = limit.parse().map_err(|e| format!("{MLX_LIMIT}: {e}"))?;
         memory::set_memory_limit(limit);
     }
-    let mut spec = LoadSpec::dense(snapshot);
-    spec.draft_source = std::env::var(DRAFT).ok().filter(|draft| !draft.is_empty());
+    let spec = load_spec(snapshot);
 
     let mut header = Map::new();
     header.insert("backend".into(), json!("mlx"));

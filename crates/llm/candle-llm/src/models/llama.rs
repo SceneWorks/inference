@@ -4056,6 +4056,42 @@ impl CausalLm {
         self.project_logits(&h)
     }
 
+    /// Run `embeds` (`[1, S, hidden]`) through the decoder from an empty cache with optional Gemma 4
+    /// `sliding_mask` and project each position's logits in small chunks so large vocabularies
+    /// (e.g. Gemma 4's 262k vocab) never materialize `[1, S, vocab]` all at once.
+    pub(crate) fn each_logits_from_embeds_vision(
+        &self,
+        embeds: &Tensor,
+        sliding_mask: Option<&Tensor>,
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> Result<()> {
+        const CHUNK: usize = 16;
+        self.require_causal_capable("each_logits_from_embeds_vision")?;
+        let (_, s, _) = embeds.dims3()?;
+        let tables = self.rope_tables_seq(s as i32, 0)?;
+        let h = {
+            let mut cache = self.new_cache();
+            self.decode_stack_from_embeds_vision(
+                embeds,
+                &mut cache,
+                &tables,
+                AttnMask::Causal,
+                sliding_mask,
+            )?
+        };
+        let vocab = self.cfg.vocab_size as usize;
+        for start in (0..s).step_by(CHUNK) {
+            let len = (s - start).min(CHUNK);
+            let slice = h.narrow(1, start, len)?.contiguous()?;
+            let logits = self.project_logits(&slice)?.to_dtype(DType::F32)?;
+            let flat = logits.flatten_all()?.to_vec1::<f32>()?;
+            for row in flat.chunks_exact(vocab) {
+                on_row(row);
+            }
+        }
+        Ok(())
+    }
+
     /// Single-sequence / uniform-batch last-position logits from precomputed `embeds` with optional
     /// Gemma 4 `sliding_mask` on `sliding_attention` layers.
     pub fn decode_logits_from_embeds_vision_seq(

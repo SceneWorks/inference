@@ -357,6 +357,7 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                     "moss-edit-cuda", "moss-edit-metal", "moss-cpu-fixture",
                     "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit", "qwen4-cuda",
                     "qwen4-mlx", "qwen4-reference",
+                    "gemma4-cuda", "gemma4-mlx", "gemma4-reference",
                     "gemma4-verify-tiers-candle", "gemma4-verify-tiers-mlx",
                     "eng16-chained-denoise-mlx", "eng16-chained-denoise-cuda"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
