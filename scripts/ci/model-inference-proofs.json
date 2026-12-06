@@ -31658,6 +31658,178 @@
     "package": "candle-gen-iris",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "source": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Native Iris generator/depth/restoration/trainer/control/preview through explicit registry or build-device helper; crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "configuration_source": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source_default_cpu",
+    "configurations": {
+      "source_default_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6/source_default_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6/source_selected_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_metal": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6/source_selected_metal",
+        "environment": {},
+        "cargo_features": [
+          "metal",
+          "model-inference-proof"
+        ],
+        "backend": "candle-metal",
+        "expected_devices": [
+          "candle-metal"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-iris",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+    "source": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Native Iris generator/depth/restoration/trainer/control/preview through explicit registry or build-device helper; crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+    "configuration_source": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source_default_cpu",
+    "configurations": {
+      "source_default_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss/source_default_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss/source_selected_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_metal": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss/source_selected_metal",
+        "environment": {},
+        "cargo_features": [
+          "metal",
+          "model-inference-proof"
+        ],
+        "backend": "candle-metal",
+        "expected_devices": [
+          "candle-metal"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-iris",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "curricula_parity::activation_checkpointing_gradients_equal_the_plain_graph",
     "source": "crates/media/candle-gen/candle-gen-iris/tests/curricula_parity.rs",
     "cargo_target_metadata": {
@@ -32529,6 +32701,92 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/depth_train_lifecycle.rs::depth_train_lifecycle::activation_checkpointing_leaves_the_run_unchanged",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-iris",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "depth_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "source": "crates/media/candle-gen/candle-gen-iris/tests/depth_train_lifecycle.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Native Iris generator/depth/restoration/trainer/control/preview through explicit registry or build-device helper; crates/media/candle-gen/candle-gen-iris/tests/depth_train_lifecycle.rs::depth_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "configuration_source": "crates/media/candle-gen/candle-gen-iris/tests/depth_train_lifecycle.rs::depth_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source_default_cpu",
+    "configurations": {
+      "source_default_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/depth_train_lifecycle.rs::depth_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6/source_default_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/depth_train_lifecycle.rs::depth_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6/source_selected_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_metal": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/depth_train_lifecycle.rs::depth_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6/source_selected_metal",
+        "environment": {},
+        "cargo_features": [
+          "metal",
+          "model-inference-proof"
+        ],
+        "backend": "candle-metal",
+        "expected_devices": [
+          "candle-metal"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/depth_train_lifecycle.rs::depth_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
       "requirements": []
     }
   },
@@ -35734,6 +35992,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/restoration_train_lifecycle.rs::restoration_train_lifecycle::activation_checkpointing_leaves_the_run_unchanged",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-iris",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "restoration_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "source": "crates/media/candle-gen/candle-gen-iris/tests/restoration_train_lifecycle.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed miniature Iris retained backbones/text/teacher/critic/LPIPS/models and train graphs on common::cpu or Device::Cpu; crates/media/candle-gen/candle-gen-iris/tests/restoration_train_lifecycle.rs::restoration_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "configuration_source": "crates/media/candle-gen/candle-gen-iris/tests/restoration_train_lifecycle.rs::restoration_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/restoration_train_lifecycle.rs::restoration_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/restoration_train_lifecycle.rs::restoration_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
       "requirements": []
     }
   },
@@ -152473,6 +152785,51 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/mlx-gen/mlx-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::stage_presets_chain_256_to_512_with_repa_and_a_new_phase",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-iris",
+    "target": "integration",
+    "source": "crates/media/mlx-gen/mlx-gen-iris/tests/curricula_lifecycle.rs",
+    "fqn": "curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+    "execution_role": "cpu_child",
+    "backend": "cpu",
+    "protocol": "model-inference-cpu-child-v1",
+    "fixture_identity": {
+      "kind": "committed-and-source-defined-miniature",
+      "fixture_root": "crates/media/mlx-gen/mlx-gen-iris/tests/fixtures",
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-iris/tests/curricula_lifecycle.rs",
+      "baseline_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87"
+    },
+    "output_contract": {
+      "kind": "existing-test-assertions-and-existing-metrics",
+      "fqn": "curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+      "extra_render_for_evidence": false
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+    "expected_devices": [
+      "mlx-cpu"
+    ],
+    "device_observation": "Actual selected/task-local execution stream device; source scope preserved; default device is not counted as used",
+    "device_environment": "MODEL_INFERENCE_CASE_FQN",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-iris/tests/curricula_lifecycle.rs",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-iris/tests/curricula_lifecycle.rs::curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
       "requirements": []
     }
   },

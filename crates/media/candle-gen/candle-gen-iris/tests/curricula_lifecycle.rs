@@ -649,3 +649,266 @@ fn a_pre_curricula_checkpoint_resumes_exactly_body() {
         );
     }
 }
+
+/// SW-7435 (OPT-8) AC1: precomputing/staging the frozen FP32 DINOv2 REPA teacher alongside
+/// `TextConditioningMode::Cached` drops BOTH encoders before step 0 and produces identical
+/// flow + REPA losses and weights (tested on both `repa` and `irepa` variants).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss() {
+    cpu_process(
+        "curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+        cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss_body,
+    );
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss");
+}
+
+fn cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss_body() {
+    let (data, tdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let items = dataset(data.path());
+    let teacher = random_teacher(&tdir.path().join("dinov2_vits14"));
+
+    for variant in ["repa", "irepa"] {
+        let (out_otf, out_cached) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let make_cfg = |cached: bool| {
+            let mut cfg = tiny_preset("stage1_256", 16);
+            cfg.steps = 2;
+            cfg.batch_size = 2;
+            cfg.save_every = 2;
+            let o = opts(&mut cfg);
+            o.insert(
+                "text_conditioning".into(),
+                json!(if cached { "cached" } else { "on_the_fly" }),
+            );
+            o.insert(
+                "repa_conditioning".into(),
+                json!(if cached { "cached" } else { "on_the_fly" }),
+            );
+            let repa = o.get_mut("repa").unwrap().as_object_mut().unwrap();
+            repa.insert("variant".into(), json!(variant));
+            repa.insert("teacher".into(), json!("dinov2_vits14"));
+            repa.insert("teacher_dim".into(), json!(384));
+            repa.insert("teacher_image_size".into(), json!(56));
+            repa.insert("proj_hidden_dim".into(), json!(32));
+            repa.insert("layer".into(), json!(1));
+            cfg
+        };
+        let mut t_otf = trainer_with(Some(&teacher));
+        let mut t_cached = trainer_with(Some(&teacher));
+        assert_eq!(
+            train(
+                t_otf.as_mut(),
+                &request(&items, make_cfg(false), out_otf.path())
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            train(
+                t_cached.as_mut(),
+                &request(&items, make_cfg(true), out_cached.path()),
+            )
+            .unwrap(),
+            2
+        );
+
+        let m_otf = metrics(out_otf.path());
+        let m_cached = metrics(out_cached.path());
+        let run_otf = m_otf.iter().find(|r| r["kind"] == "run").unwrap();
+        let run_cached = m_cached.iter().find(|r| r["kind"] == "run").unwrap();
+        assert_eq!(run_otf["text_encoder_resident"], json!(true));
+        assert_eq!(run_otf["repa_teacher_resident"], json!(true));
+        assert_eq!(run_cached["text_encoder_resident"], json!(false));
+        assert_eq!(run_cached["repa_teacher_resident"], json!(false));
+        assert_eq!(run_cached["repa_cached_items"], json!(4));
+
+        let steps_otf: Vec<&Json> = m_otf.iter().filter(|r| r["kind"] == "step").collect();
+        let steps_cached: Vec<&Json> = m_cached.iter().filter(|r| r["kind"] == "step").collect();
+        assert_eq!(steps_otf.len(), 2);
+        assert_eq!(steps_cached.len(), 2);
+        for (a, b) in steps_otf.iter().zip(&steps_cached) {
+            for key in [
+                "loss/flow",
+                "loss/repa_raw",
+                "loss/repa_weighted",
+                "loss/total",
+            ] {
+                let va = a[key].as_f64().unwrap();
+                let vb = b[key].as_f64().unwrap();
+                assert!(
+                    (va - vb).abs() <= 1e-5,
+                    "{variant} {key}: on_the_fly={va} vs cached={vb}"
+                );
+            }
+        }
+        let (la, lb) = (latest(out_otf.path()), latest(out_cached.path()));
+        for f in ["trainable.safetensors", "ema.safetensors"] {
+            let ta = candle_gen::candle_core::safetensors::load(la.join(f), &cpu()).unwrap();
+            let tb = candle_gen::candle_core::safetensors::load(lb.join(f), &cpu()).unwrap();
+            assert_eq!(ta.len(), tb.len());
+            for (k, va) in &ta {
+                let a = va
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let b = tb[k]
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let worst = a
+                    .iter()
+                    .zip(&b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0f32, f32::max);
+                assert!(worst <= 1e-5, "{variant} {f} {k}: max |Δ| = {worst:.3e}");
+            }
+        }
+    }
+}
+
+/// SW-7435 (OPT-8) AC2: CPU-offloaded FP32 AdamW + EMA on Candle matches resident FP32 weights,
+/// EMA, optimizer state, and exported weights within 1e-6 (including preview rendering and
+/// cross-mode resume from a resident checkpoint).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6() {
+    cpu_process(
+        "curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6",
+        cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6_body,
+    );
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED curricula_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6");
+}
+
+fn cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6_body() {
+    let (data, out_res, out_cpu, out_resume) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let items = dataset(data.path());
+    let make_cfg = |offload: &str| {
+        let mut cfg = base();
+        cfg.steps = 2;
+        cfg.batch_size = 2;
+        cfg.save_every = 1;
+        cfg.sample_every = 2;
+        cfg.sample_steps = 1;
+        cfg.sample_prompts = vec!["a red fox in the snow".into()];
+        let o = opts(&mut cfg);
+        o.insert("text_conditioning".into(), json!("cached"));
+        o.insert("ema_enabled".into(), json!(true));
+        o.insert("ema_decay".into(), json!(0.9));
+        o.insert("export_weights".into(), json!("ema"));
+        o.insert("preview_weights".into(), json!("ema"));
+        o.insert("log_every".into(), json!(1));
+        o.insert("optimizer_offload".into(), json!(offload));
+        cfg
+    };
+
+    let mut t_res = trainer_with(None);
+    let mut t_cpu = trainer_with(None);
+    let res_out = on_cpu(|| {
+        t_res
+            .train(
+                &request(&items, make_cfg("none"), out_res.path()),
+                &mut |_| {},
+            )
+            .unwrap()
+    });
+    let cpu_out = on_cpu(|| {
+        t_cpu
+            .train(
+                &request(&items, make_cfg("cpu"), out_cpu.path()),
+                &mut |_| {},
+            )
+            .unwrap()
+    });
+    assert_eq!((res_out.steps, cpu_out.steps), (2, 2));
+
+    let m_res = metrics(out_res.path());
+    let m_cpu = metrics(out_cpu.path());
+    let run_cpu = m_cpu.iter().find(|r| r["kind"] == "run").unwrap();
+    assert_eq!(run_cpu["optimizer_offload"], json!("cpu"));
+    assert_eq!(run_cpu["optimizer_offloaded_to_cpu"], json!(true));
+    assert_eq!(run_cpu["ema_offloaded_to_cpu"], json!(true));
+
+    let steps_res: Vec<&Json> = m_res.iter().filter(|r| r["kind"] == "step").collect();
+    let steps_cpu: Vec<&Json> = m_cpu.iter().filter(|r| r["kind"] == "step").collect();
+    assert_eq!(steps_res.len(), 2);
+    assert_eq!(steps_cpu.len(), 2);
+    for (a, b) in steps_res.iter().zip(&steps_cpu) {
+        for key in ["loss", "loss/flow", "grad_norm"] {
+            let la = a[key].as_f64().unwrap();
+            let lb = b[key].as_f64().unwrap();
+            assert!((la - lb).abs() <= 1e-6, "{key}: resident={la} vs cpu={lb}");
+        }
+    }
+
+    let assert_same_safetensors = |pa: &Path, pb: &Path, label: &str| {
+        let ta = candle_gen::candle_core::safetensors::load(pa, &cpu()).unwrap();
+        let tb = candle_gen::candle_core::safetensors::load(pb, &cpu()).unwrap();
+        assert_eq!(ta.len(), tb.len(), "{label}: tensor count");
+        for (k, va) in &ta {
+            let a = va
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let b = tb[k]
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let worst = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            assert!(worst <= 1e-6, "{label} {k}: max |Δ| = {worst:.3e}");
+        }
+    };
+    let (la, lb) = (latest(out_res.path()), latest(out_cpu.path()));
+    for f in [
+        "trainable.safetensors",
+        "ema.safetensors",
+        "optimizer.safetensors",
+    ] {
+        assert_same_safetensors(&la.join(f), &lb.join(f), f);
+    }
+    assert_same_safetensors(&res_out.adapter_path, &cpu_out.adapter_path, "export");
+
+    // Cross-mode resume: resume step 1 of the resident run with `optimizer_offload: "cpu"`.
+    let step1 = checkpoint_root(out_res.path(), "curricula.safetensors").join("step_00000001");
+    let mut resume_cfg = make_cfg("cpu");
+    opts(&mut resume_cfg).insert(
+        "resume_from".into(),
+        json!(step1.to_string_lossy().to_string()),
+    );
+    let mut t_resume = trainer_with(None);
+    let resumed_out = on_cpu(|| {
+        t_resume
+            .train(&request(&items, resume_cfg, out_resume.path()), &mut |_| {})
+            .unwrap()
+    });
+    assert_eq!(resumed_out.steps, 2);
+    assert_same_safetensors(
+        &res_out.adapter_path,
+        &resumed_out.adapter_path,
+        "cross-mode resume export",
+    );
+}

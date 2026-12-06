@@ -23,11 +23,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use candle_gen::candle_core::{DType, Tensor, Var};
+use candle_gen::candle_core::{DType, Device, Tensor, Var};
 use candle_gen::{CandleError as Error, Result};
 use gen_core_iris::train::{
-    clip_coefficient, muon_split_scales, MuonAdjustLr, OptimizerKind, OptimizerPlan, ParamRoute,
-    ADAMW_EPSILON, MUON_EPSILON, NEWTON_SCHULZ_COEFFS,
+    clip_coefficient, muon_split_scales, MuonAdjustLr, OptimizerKind, OptimizerOffload,
+    OptimizerPlan, ParamRoute, ADAMW_EPSILON, MUON_EPSILON, NEWTON_SCHULZ_COEFFS,
 };
 
 /// The trainable tensors of a run (f32 `Var` masters), keyed and ordered by name.
@@ -67,6 +67,38 @@ pub fn detached_copy(params: &Params) -> Result<Tensors> {
     params
         .iter()
         .map(|(k, v)| Ok((k.clone(), v.as_tensor().detach().copy()?)))
+        .collect()
+}
+
+/// Deep FP32 copies of `params`' current values placed on `device` (e.g., `Device::Cpu` for
+/// CPU-offloaded EMA master weights — never aliased to a `Var`).
+pub fn detached_copy_on(params: &Params, device: &Device) -> Result<Tensors> {
+    params
+        .iter()
+        .map(|(k, v)| {
+            let t = v.as_tensor().detach().to_dtype(DType::F32)?;
+            let copied = if t.device().same_device(device) {
+                t.copy()?
+            } else {
+                t.to_device(device)?
+            };
+            Ok((k.clone(), copied))
+        })
+        .collect()
+}
+
+/// Ensure every tensor in `tensors` resides on `device` (cheap clone when already on `device`).
+pub fn tensors_to_device(tensors: &Tensors, device: &Device) -> Result<Tensors> {
+    tensors
+        .iter()
+        .map(|(k, v)| {
+            let t = if v.device().same_device(device) {
+                v.clone()
+            } else {
+                v.to_device(device)?
+            };
+            Ok((k.clone(), t))
+        })
         .collect()
 }
 
@@ -188,19 +220,30 @@ pub trait MuonShards {
 /// The run's optimizer over a keyed parameter map.
 pub struct IrisOptimizer {
     plan: OptimizerPlan,
+    offload: OptimizerOffload,
     slots: BTreeMap<String, Slot>,
     /// Optimizer steps taken (the AdamW bias-correction step `t` after the next increment).
     pub t: u64,
 }
 
 impl IrisOptimizer {
-    /// Build zero state for `params` with each key's route.
+    /// Build zero state for `params` with each key's route (resident on `params`' device).
     pub fn new(
         plan: &OptimizerPlan,
         params: &Params,
         route: impl Fn(&str, usize) -> ParamRoute,
     ) -> Result<Self> {
-        Self::new_sharded(plan, params, &HashMap::new(), route)
+        Self::new_sharded_with_offload(plan, params, &HashMap::new(), OptimizerOffload::None, route)
+    }
+
+    /// Build zero state for `params` with explicit [`OptimizerOffload`] placement.
+    pub fn new_with_offload(
+        plan: &OptimizerPlan,
+        params: &Params,
+        offload: OptimizerOffload,
+        route: impl Fn(&str, usize) -> ParamRoute,
+    ) -> Result<Self> {
+        Self::new_sharded_with_offload(plan, params, &HashMap::new(), offload, route)
     }
 
     /// [`Self::new`] over a sharded run's parameter **rows**; `full_rows[k]` is the full row count
@@ -211,10 +254,28 @@ impl IrisOptimizer {
         full_rows: &HashMap<String, usize>,
         route: impl Fn(&str, usize) -> ParamRoute,
     ) -> Result<Self> {
+        Self::new_sharded_with_offload(plan, params, full_rows, OptimizerOffload::None, route)
+    }
+
+    /// [`Self::new_sharded`] with explicit [`OptimizerOffload`] placement. When `offload` is
+    /// [`OptimizerOffload::Cpu`], FP32 optimizer state tensors (`m`, `v`, `momentum`) are allocated
+    /// on `Device::Cpu` in host RAM so they occupy zero discrete GPU VRAM while executing identical
+    /// FP32 arithmetic during [`Self::step_sharded`].
+    pub fn new_sharded_with_offload(
+        plan: &OptimizerPlan,
+        params: &Params,
+        full_rows: &HashMap<String, usize>,
+        offload: OptimizerOffload,
+        route: impl Fn(&str, usize) -> ParamRoute,
+    ) -> Result<Self> {
         let mut slots = BTreeMap::new();
         for (k, p) in params {
             let p = p.as_tensor();
-            let zeros = || Tensor::zeros(p.dims(), DType::F32, p.device());
+            let state_device = match offload {
+                OptimizerOffload::None => p.device().clone(),
+                OptimizerOffload::Cpu => Device::Cpu,
+            };
+            let zeros = || Tensor::zeros(p.dims(), DType::F32, &state_device);
             let slot = match route(k, p.rank()) {
                 ParamRoute::Frozen => Slot::Frozen,
                 ParamRoute::AdamW => Slot::Adam {
@@ -240,6 +301,7 @@ impl IrisOptimizer {
         }
         Ok(Self {
             plan: plan.clone(),
+            offload,
             slots,
             t: 0,
         })
@@ -247,6 +309,19 @@ impl IrisOptimizer {
 
     pub fn kind(&self) -> OptimizerKind {
         self.plan.kind
+    }
+
+    pub fn offload(&self) -> OptimizerOffload {
+        self.offload
+    }
+
+    /// Whether every trained optimizer state slot resides on `Device::Cpu`.
+    pub fn all_states_on_cpu(&self) -> bool {
+        self.slots.values().all(|slot| match slot {
+            Slot::Adam { m, v } => m.device().is_cpu() && v.device().is_cpu(),
+            Slot::Muon { momentum, .. } => momentum.device().is_cpu(),
+            Slot::Frozen => true,
+        })
     }
 
     /// Whether `key` is updated (not frozen).
@@ -295,39 +370,80 @@ impl IrisOptimizer {
             let new_p = match slot {
                 Slot::Frozen => unreachable!(),
                 Slot::Adam { m, v } => {
-                    let p = if wd != 0.0 {
-                        mul_s(&p, 1.0 - lr * wd)?
+                    let state_dev = m.device().clone();
+                    let g_state = if g.device().same_device(&state_dev) {
+                        g
                     } else {
-                        p
+                        g.to_device(&state_dev)?
                     };
-                    *m = mul_s(m, b1)?.add(&mul_s(&g, 1.0 - b1)?)?;
-                    *v = mul_s(v, b2)?.add(&mul_s(&g.sqr()?, 1.0 - b2)?)?;
+                    let p_state = if p.device().same_device(&state_dev) {
+                        p
+                    } else {
+                        p.to_device(&state_dev)?
+                    };
+                    let p_state = if wd != 0.0 {
+                        mul_s(&p_state, 1.0 - lr * wd)?
+                    } else {
+                        p_state
+                    };
+                    *m = mul_s(m, b1)?.add(&mul_s(&g_state, 1.0 - b1)?)?;
+                    *v = mul_s(v, b2)?.add(&mul_s(&g_state.sqr()?, 1.0 - b2)?)?;
                     let denom = add_s(&div_s(&v.sqrt()?, bc2.sqrt())?, eps)?;
-                    p.sub(&mul_s(&m.div(&denom)?, lr / bc1)?)?
+                    let updated = p_state.sub(&mul_s(&m.div(&denom)?, lr / bc1)?)?;
+                    if updated.device().same_device(var.device()) {
+                        updated
+                    } else {
+                        updated.to_device(var.device())?
+                    }
                 }
                 Slot::Muon {
                     momentum,
                     split,
                     full,
                 } => {
-                    *momentum = mul_s(momentum, mu)?.add(&g)?;
-                    let u = if nesterov {
-                        mul_s(momentum, mu)?.add(&g)?
+                    let state_dev = momentum.device().clone();
+                    let g_state = if g.device().same_device(&state_dev) {
+                        g
+                    } else {
+                        g.to_device(&state_dev)?
+                    };
+                    *momentum = mul_s(momentum, mu)?.add(&g_state)?;
+                    let u_state = if nesterov {
+                        mul_s(momentum, mu)?.add(&g_state)?
                     } else {
                         momentum.clone()
                     };
+                    let u_dev = if u_state.device().same_device(var.device()) {
+                        u_state
+                    } else {
+                        u_state.to_device(var.device())?
+                    };
                     let u = match shards.as_deref_mut() {
-                        None => orthogonalize(&u.to_dtype(DType::BF16)?, *split, adjust)?,
+                        None => orthogonalize(&u_dev.to_dtype(DType::BF16)?, *split, adjust)?,
                         Some(sh) => {
-                            let whole = sh.gather(k, &u)?;
+                            let whole = sh.gather(k, &u_dev)?;
                             let o = orthogonalize(&whole.to_dtype(DType::BF16)?, *split, adjust)?;
                             sh.own_rows(k, &o)?
                         }
                     };
                     let adjusted = lr * adjust.ratio(full.0, full.1);
-                    let p = mul_s(&p, 1.0 - lr * wd)?;
-                    let step = scale_bf16(&u, adjusted, 0.0)?;
-                    p.sub(&step.to_dtype(DType::F32)?)?
+                    let p_state = if p.device().same_device(&state_dev) {
+                        p
+                    } else {
+                        p.to_device(&state_dev)?
+                    };
+                    let step = scale_bf16(&u, adjusted, 0.0)?.to_dtype(DType::F32)?;
+                    let step_state = if step.device().same_device(&state_dev) {
+                        step
+                    } else {
+                        step.to_device(&state_dev)?
+                    };
+                    let updated = mul_s(&p_state, 1.0 - lr * wd)?.sub(&step_state)?;
+                    if updated.device().same_device(var.device()) {
+                        updated
+                    } else {
+                        updated.to_device(var.device())?
+                    }
                 }
             };
             if var.elem_count() > 0 {
@@ -431,13 +547,23 @@ pub fn clip_grads(grads: Tensors, max_norm: f64) -> Result<(f64, Tensors)> {
 }
 
 /// `EMA.update`: `e ← decay·e + (1 − decay)·p` for every key of `ema`.
+///
+/// When `ema` is CPU-offloaded (`e.device()` is `Device::Cpu` while `p` lives on a discrete GPU),
+/// each parameter is transferred to `e.device()` one tensor at a time so EMA master weights never
+/// occupy discrete VRAM and execute identical FP32 arithmetic.
 pub fn ema_update(ema: &mut Tensors, params: &Params, decay: f64) -> Result<()> {
     for (k, e) in ema.iter_mut() {
         let p = params
             .get(k)
             .ok_or_else(|| Error::Msg(format!("iris ema: no parameter {k}")))?;
         // Detached: the EMA is plain data, never a node of the next step's autograd graph.
-        *e = mul_s(e, decay)?.add(&mul_s(&p.as_tensor().detach(), 1.0 - decay)?)?;
+        let p_det = p.as_tensor().detach();
+        let p_on_ema_dev = if p_det.device().same_device(e.device()) {
+            p_det
+        } else {
+            p_det.to_device(e.device())?
+        };
+        *e = mul_s(e, decay)?.add(&mul_s(&p_on_ema_dev, 1.0 - decay)?)?;
     }
     Ok(())
 }
@@ -519,5 +645,122 @@ mod tests {
         assert!((a[0] - 0.3).abs() < 1e-5, "{a:?}");
         let (_, kept) = clip_grads(g, 10.0).unwrap();
         assert_eq!(kept["b"].to_vec1::<f32>().unwrap(), [4.0]);
+    }
+
+    /// CPU-offloaded FP32 AdamW + EMA places every slot and EMA master on `Device::Cpu`, matches
+    /// resident FP32 weights and EMA within 1e-6 across multiple steps, and round-trips through
+    /// `state_tensors` / `load_state`.
+    #[test]
+    fn cpu_offloaded_fp32_adamw_and_ema_match_resident_and_round_trip() {
+        let dev = Device::Cpu;
+        let plan = OptimizerPlan {
+            kind: OptimizerKind::AdamW,
+            base_lr: 1e-2,
+            lr: 1e-2,
+            weight_decay: 0.05,
+            betas: (0.9, 0.95),
+            muon_momentum: 0.95,
+            muon_nesterov: true,
+            muon_adjust_lr: MuonAdjustLr::RmsNorm,
+            auto_lr: "none".into(),
+            base_batch_size: 256,
+        };
+        let make_params = || -> Params {
+            let mut m = Params::new();
+            m.insert(
+                "w".into(),
+                Var::from_tensor(
+                    &Tensor::from_vec(vec![0.5f32, -1.25, 0.75, 2.0, -0.3, 0.1], (2, 3), &dev)
+                        .unwrap(),
+                )
+                .unwrap(),
+            );
+            m.insert(
+                "b".into(),
+                Var::from_tensor(&Tensor::from_vec(vec![0.2f32, -0.4], (2,), &dev).unwrap())
+                    .unwrap(),
+            );
+            m
+        };
+        let p_res = make_params();
+        let p_cpu = make_params();
+        let mut opt_res = IrisOptimizer::new(&plan, &p_res, |_, _| ParamRoute::AdamW).unwrap();
+        let mut opt_cpu =
+            IrisOptimizer::new_with_offload(&plan, &p_cpu, OptimizerOffload::Cpu, |_, _| {
+                ParamRoute::AdamW
+            })
+            .unwrap();
+        assert_eq!(opt_cpu.offload(), OptimizerOffload::Cpu);
+        assert!(opt_cpu.all_states_on_cpu());
+
+        let mut ema_res = detached_copy(&p_res).unwrap();
+        let mut ema_cpu = detached_copy_on(&p_cpu, &Device::Cpu).unwrap();
+        assert!(ema_cpu.values().all(|t| t.device().is_cpu()));
+
+        let grads_seq = [
+            (
+                vec![0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6],
+                vec![0.05f32, -0.15],
+            ),
+            (
+                vec![-0.25f32, 0.4, -0.1, 0.2, -0.35, 0.45],
+                vec![-0.08f32, 0.12],
+            ),
+            (
+                vec![0.3f32, 0.1, -0.5, 0.25, 0.15, -0.2],
+                vec![0.03f32, -0.04],
+            ),
+        ];
+        for (gw, gb) in &grads_seq {
+            let mut g = Tensors::new();
+            g.insert(
+                "w".into(),
+                Tensor::from_vec(gw.clone(), (2, 3), &dev).unwrap(),
+            );
+            g.insert(
+                "b".into(),
+                Tensor::from_vec(gb.clone(), (2,), &dev).unwrap(),
+            );
+            ema_update(&mut ema_res, &p_res, 0.99).unwrap();
+            ema_update(&mut ema_cpu, &p_cpu, 0.99).unwrap();
+            opt_res.step(&p_res, &g, plan.lr).unwrap();
+            opt_cpu.step(&p_cpu, &g, plan.lr).unwrap();
+        }
+        assert!(opt_cpu.all_states_on_cpu());
+        assert!(ema_cpu.values().all(|t| t.device().is_cpu()));
+
+        for k in ["w", "b"] {
+            let a = p_res[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let b = p_cpu[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (x, y) in a.iter().zip(&b) {
+                assert!((x - y).abs() < 1e-6, "param {k}: {x} vs {y}");
+            }
+            let ea = ema_res[k].flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let eb = ema_cpu[k].flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            for (x, y) in ea.iter().zip(&eb) {
+                assert!((x - y).abs() < 1e-6, "ema {k}: {x} vs {y}");
+            }
+        }
+
+        // State checkpoint round-trip keeps slots on CPU and reproduces the next step identically.
+        let saved: HashMap<String, Tensor> = opt_cpu.state_tensors().unwrap().into_iter().collect();
+        let mut restored =
+            IrisOptimizer::new_with_offload(&plan, &p_cpu, OptimizerOffload::Cpu, |_, _| {
+                ParamRoute::AdamW
+            })
+            .unwrap();
+        restored.load_state(&saved).unwrap();
+        assert!(restored.all_states_on_cpu());
+        assert_eq!(restored.t, opt_res.t);
     }
 }

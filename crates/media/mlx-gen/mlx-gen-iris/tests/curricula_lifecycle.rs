@@ -626,3 +626,118 @@ fn a_pre_curricula_checkpoint_resumes_exactly_body() {
         );
     }
 }
+
+/// SW-7435 (OPT-8) AC1: precomputing/staging the frozen FP32 DINOv2 REPA teacher alongside
+/// `TextConditioningMode::Cached` drops BOTH encoders before step 0 and produces identical
+/// flow + REPA losses and weights on MLX (tested on both `repa` and `irepa` variants).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss() {
+    cpu_process(
+        "curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss",
+        || {
+            cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss_body();
+            eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED curricula_lifecycle::cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss");
+        },
+    );
+}
+
+fn cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss_body() {
+    let (data, tdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let items = dataset(data.path());
+    let teacher = random_teacher(&tdir.path().join("dinov2_vits14"));
+
+    for variant in ["repa", "irepa"] {
+        let (out_otf, out_cached) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let make_cfg = |cached: bool| {
+            let mut cfg = tiny_preset("stage1_256", 16);
+            cfg.steps = 2;
+            cfg.batch_size = 2;
+            cfg.save_every = 2;
+            let o = opts(&mut cfg);
+            o.insert(
+                "text_conditioning".into(),
+                json!(if cached { "cached" } else { "on_the_fly" }),
+            );
+            o.insert(
+                "repa_conditioning".into(),
+                json!(if cached { "cached" } else { "on_the_fly" }),
+            );
+            let repa = o.get_mut("repa").unwrap().as_object_mut().unwrap();
+            repa.insert("variant".into(), json!(variant));
+            repa.insert("teacher".into(), json!("dinov2_vits14"));
+            repa.insert("teacher_dim".into(), json!(384));
+            repa.insert("teacher_image_size".into(), json!(56));
+            repa.insert("proj_hidden_dim".into(), json!(32));
+            repa.insert("layer".into(), json!(1));
+            cfg
+        };
+        let mut t_otf = trainer_with(Some(&teacher));
+        let mut t_cached = trainer_with(Some(&teacher));
+        assert_eq!(
+            train(
+                t_otf.as_mut(),
+                &request(&items, make_cfg(false), out_otf.path())
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            train(
+                t_cached.as_mut(),
+                &request(&items, make_cfg(true), out_cached.path()),
+            )
+            .unwrap(),
+            2
+        );
+
+        let m_otf = metrics(out_otf.path());
+        let m_cached = metrics(out_cached.path());
+        let run_otf = m_otf.iter().find(|r| r["kind"] == "run").unwrap();
+        let run_cached = m_cached.iter().find(|r| r["kind"] == "run").unwrap();
+        assert_eq!(run_otf["text_encoder_resident"], json!(true));
+        assert_eq!(run_otf["repa_teacher_resident"], json!(true));
+        assert_eq!(run_cached["text_encoder_resident"], json!(false));
+        assert_eq!(run_cached["repa_teacher_resident"], json!(false));
+        assert_eq!(run_cached["repa_cached_items"], json!(4));
+
+        let steps_otf: Vec<&Json> = m_otf.iter().filter(|r| r["kind"] == "step").collect();
+        let steps_cached: Vec<&Json> = m_cached.iter().filter(|r| r["kind"] == "step").collect();
+        assert_eq!(steps_otf.len(), 2);
+        assert_eq!(steps_cached.len(), 2);
+        for (a, b) in steps_otf.iter().zip(&steps_cached) {
+            for key in [
+                "loss/flow",
+                "loss/repa_raw",
+                "loss/repa_weighted",
+                "loss/total",
+            ] {
+                let va = a[key].as_f64().unwrap();
+                let vb = b[key].as_f64().unwrap();
+                assert!(
+                    (va - vb).abs() <= 1e-5,
+                    "{variant} {key}: on_the_fly={va} vs cached={vb}"
+                );
+            }
+        }
+        let (la, lb) = (latest(out_otf.path()), latest(out_cached.path()));
+        for f in ["trainable.safetensors", "ema.safetensors"] {
+            on_cpu(|| {
+                let ta = Array::load_safetensors(la.join(f)).unwrap();
+                let tb = Array::load_safetensors(lb.join(f)).unwrap();
+                assert_eq!(ta.len(), tb.len());
+                for (k, va) in &ta {
+                    let a = va.as_dtype(Dtype::Float32).unwrap();
+                    let b = tb[k].as_dtype(Dtype::Float32).unwrap();
+                    let worst = a
+                        .as_slice::<f32>()
+                        .iter()
+                        .zip(b.as_slice::<f32>())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0f32, f32::max);
+                    assert!(worst <= 1e-5, "{variant} {f} {k}: max |Δ| = {worst:.3e}");
+                }
+            });
+        }
+    }
+}

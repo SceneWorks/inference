@@ -30,8 +30,8 @@ use gen_core_iris::train::{
     adapter_param_route, checkpoint_root, checkpoint_staging_dir, file_stem, full_param_route,
     latest_checkpoint, linear_paths_from_keys, lr_factor, mix_seed, prune_checkpoints,
     publish_checkpoint, DataWalk, HostRng, MixedPrecision, MuonAdjustLr, OptimizerKind,
-    OptimizerPlan, ParamRoute, ResumeDataPolicy, WeightsSelect, CKPT_EMA, CKPT_OPTIMIZER,
-    CKPT_STATE, CKPT_TRAINABLE, TECHNIQUES,
+    OptimizerOffload, OptimizerPlan, ParamRoute, ResumeDataPolicy, WeightsSelect, CKPT_EMA,
+    CKPT_OPTIMIZER, CKPT_STATE, CKPT_TRAINABLE, TECHNIQUES,
 };
 use gen_core_iris::FAMILY;
 use gen_core_iris::{
@@ -59,7 +59,8 @@ use super::model::{
     AdapterTarget, TrainModel, Trainable,
 };
 use super::optim::{
-    clip_grads, ema_update, mul_s, save_tensors, snapshot, IrisOptimizer, Params, Tensors,
+    clip_grads, detached_copy_on, ema_update, mul_s, save_tensors, snapshot, tensors_to_device,
+    IrisOptimizer, Params, Tensors,
 };
 use super::{check_backbone_keys, load_source, load_tensors, vars};
 use crate::dit::{ForwardHooks, IrisDiT, NoHooks, TextBatch};
@@ -754,23 +755,33 @@ impl Run {
         };
         let g = &plan.generator;
         let cfg_model = config.model.clone();
-        let mut opt = IrisOptimizer::new(
+        let state_device = match plan.optimizer_offload {
+            OptimizerOffload::None => device.clone(),
+            OptimizerOffload::Cpu => Device::Cpu,
+        };
+        let mut opt = IrisOptimizer::new_with_offload(
             &adamw_plan(g.lr, g.betas, g.weight_decay),
             &params,
+            plan.optimizer_offload,
             |k, nd| match adapter_targets.get(k) {
                 Some(t) => adapter_param_route(t, nd, OptimizerKind::AdamW),
                 None => full_param_route(k, nd, OptimizerKind::AdamW, &cfg_model),
             },
         )?;
-        let mut ema = plan.ema.map(|_| snapshot_detached(&params));
+        let mut ema = match plan.ema {
+            Some(_) => Some(detached_copy_on(&params, &state_device)?),
+            None => None,
+        };
 
         let (frozen, mut head, mut sn) = build_frozen(res, &plan, trainer.nets.as_ref(), &device)?;
         let head_cfg = frozen.critic.head;
         let c = &plan.critic;
-        let mut critic_opt =
-            IrisOptimizer::new(&adamw_plan(c.lr, c.betas, c.weight_decay), &head, |_, _| {
-                ParamRoute::AdamW
-            })?;
+        let mut critic_opt = IrisOptimizer::new_with_offload(
+            &adamw_plan(c.lr, c.betas, c.weight_decay),
+            &head,
+            plan.optimizer_offload,
+            |_, _| ParamRoute::AdamW,
+        )?;
 
         let walk = DataWalk::new(req.items.len(), plan.batch_size)?;
         if let Some(w) = walk.unused_tail_warning() {
@@ -816,14 +827,17 @@ impl Run {
                 v.set(&restored[k])?;
             }
             if let Some(e) = ema.as_mut() {
-                *e = load_tensors(&dir.join(CKPT_EMA), &device)?
+                *e = load_tensors(&dir.join(CKPT_EMA), &state_device)?
                     .into_iter()
                     .collect();
             }
-            opt.load_state(&load_tensors(&dir.join(CKPT_OPTIMIZER), &device)?)?;
+            opt.load_state(&load_tensors(&dir.join(CKPT_OPTIMIZER), &state_device)?)?;
             let critic = load_tensors(&dir.join(CKPT_CRITIC), &device)?;
             (head, sn) = head_from_tensors(&head_cfg, |k| critic.get(k).cloned())?;
-            critic_opt.load_state(&load_tensors(&dir.join(CKPT_CRITIC_OPTIMIZER), &device)?)?;
+            critic_opt.load_state(&load_tensors(
+                &dir.join(CKPT_CRITIC_OPTIMIZER),
+                &state_device,
+            )?)?;
             step = saved.step;
             sched_step = saved.scheduler_step;
             lr = saved.lr;
@@ -1252,6 +1266,7 @@ impl Run {
                 .map(|(k, v)| Ok((k, v.to_dtype(DType::F32)?)))
                 .collect::<Result<_>>()?,
             Trainable::Adapter { kind, targets, .. } => {
+                let tensors = tensors_to_device(&tensors, &self.device)?;
                 let mut base = load_source(&self.init_weights, None, &self.device)?;
                 for t in targets {
                     let key = format!("{}.weight", t.path);
@@ -1301,7 +1316,8 @@ impl Run {
     ) -> Result<()> {
         let pair = training_pair(&req.items[0], &self.plan, 1, 0)?;
         let batch = PairBatch::from_pairs(std::slice::from_ref(&pair), &self.device)?;
-        let dit = self.model.dit(&self.selected(self.plan.preview_weights))?;
+        let weights = tensors_to_device(&self.selected(self.plan.preview_weights), &self.device)?;
+        let dit = self.model.dit(&weights)?;
         let x = self.frozen.restore(&dit, &batch.lq)?.clamp(-1f32, 1f32)?;
         let image = crate::pipeline::to_image(&x)?;
         on_progress(TrainingProgress::Sample {

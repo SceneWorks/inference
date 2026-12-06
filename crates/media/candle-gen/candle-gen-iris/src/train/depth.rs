@@ -44,8 +44,8 @@ use gen_core_iris::{
     train::{
         backbone_identity, checkpoint_root, checkpoint_staging_dir, file_stem, full_param_route,
         latest_checkpoint, lr_factor, prune_checkpoints, publish_checkpoint, read_checkpoint_state,
-        CheckpointState, DataWalk, MixedPrecision, ResumeDataPolicy, WeightsSelect, CKPT_EMA,
-        CKPT_OPTIMIZER, CKPT_STATE, CKPT_TRAINABLE, TECHNIQUES,
+        CheckpointState, DataWalk, MixedPrecision, OptimizerOffload, ResumeDataPolicy,
+        WeightsSelect, CKPT_EMA, CKPT_OPTIMIZER, CKPT_STATE, CKPT_TRAINABLE, TECHNIQUES,
     },
 };
 use gen_core_iris::{
@@ -59,8 +59,8 @@ use gen_core_train::{
 
 use super::model::{grads_under_ac, save_safetensors_atomic};
 use super::optim::{
-    clip_grads, detached_copy, ema_update, mul_s, save_tensors, snapshot, IrisOptimizer, Params,
-    Tensors,
+    clip_grads, detached_copy_on, ema_update, mul_s, save_tensors, snapshot, tensors_to_device,
+    IrisOptimizer, Params, Tensors,
 };
 use crate::depth::{depth_forward_hooked, DepthParts};
 use crate::dit::{ForwardHooks, IrisDiT, NoHooks};
@@ -771,11 +771,18 @@ impl Run {
         let params = vars(tensors)?;
         let cfg_model = config.model.clone();
         let kind = plan.optimizer.kind;
-        let mut opt = IrisOptimizer::new(&plan.optimizer, &params, |k, nd| {
-            full_param_route(k, nd, kind, &cfg_model)
-        })?;
+        let state_device = match plan.optimizer_offload {
+            OptimizerOffload::None => device.clone(),
+            OptimizerOffload::Cpu => Device::Cpu,
+        };
+        let mut opt = IrisOptimizer::new_with_offload(
+            &plan.optimizer,
+            &params,
+            plan.optimizer_offload,
+            |k, nd| full_param_route(k, nd, kind, &cfg_model),
+        )?;
         let mut ema = match plan.ema {
-            Some(_) => Some(detached_copy(&params)?),
+            Some(_) => Some(detached_copy_on(&params, &state_device)?),
             None => None,
         };
 
@@ -822,7 +829,7 @@ impl Run {
                 var.set(&t.to_dtype(DType::F32)?)?;
             }
             if let Some(e) = ema.as_mut() {
-                let saved_ema = load_tensors(&dir.join(CKPT_EMA), &device)?;
+                let saved_ema = load_tensors(&dir.join(CKPT_EMA), &state_device)?;
                 for (k, v) in e.iter_mut() {
                     *v = saved_ema
                         .get(k)
@@ -830,7 +837,7 @@ impl Run {
                         .to_dtype(DType::F32)?;
                 }
             }
-            opt.load_state(&load_tensors(&dir.join(CKPT_OPTIMIZER), &device)?)?;
+            opt.load_state(&load_tensors(&dir.join(CKPT_OPTIMIZER), &state_device)?)?;
             step = saved.step;
             sched_step = saved.scheduler_step;
             lr = if plan.override_lr_on_resume {
@@ -1144,7 +1151,7 @@ impl Run {
         let items: Vec<usize> = self.kept.iter().copied().take(pv.items).collect();
         let total = items.len() as u32;
         let (h, w) = (self.plan.augment.height, self.plan.augment.width);
-        let tensors = self.selected(pv.weights);
+        let tensors = tensors_to_device(&self.selected(pv.weights), &self.model.device)?;
         for (n, &i) in items.iter().enumerate() {
             if req.cancel.is_cancelled() {
                 return Ok(());

@@ -1227,6 +1227,69 @@ pub enum TextConditioningMode {
     Cached,
 }
 
+impl TextConditioningMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OnTheFly => "on_the_fly",
+            Self::Cached => "cached",
+        }
+    }
+}
+
+/// How the frozen FP32 DINOv2 REPA teacher features are produced. Both are numerically identical
+/// (the teacher is frozen and deterministic over deterministically preprocessed images);
+/// `OnTheFly` is upstream's (run the teacher on each batch), `Cached` precomputes every training
+/// item's teacher target tokens once before step 0 and drops the teacher before the training loop
+/// starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepaConditioningMode {
+    #[default]
+    OnTheFly,
+    Cached,
+}
+
+impl RepaConditioningMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OnTheFly => "on_the_fly",
+            Self::Cached => "cached",
+        }
+    }
+}
+
+/// Where FP32 optimizer states (AdamW moments / Muon momentum) and EMA master weights live.
+///
+/// * `None` (default): resident on the training device (upstream behavior).
+/// * `Cpu`: offloaded to host RAM (`Device::Cpu`) for Candle/CUDA discrete VRAM fine-tuning,
+///   saving ~24–36 GB discrete VRAM on Iris-3B while executing identical FP32 arithmetic. Never
+///   enabled on MLX unified memory (CPU and GPU share one physical memory pool so host offload
+///   saves zero bytes; MLX trainers explicitly refuse `Cpu`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptimizerOffload {
+    #[default]
+    None,
+    Cpu,
+}
+
+impl OptimizerOffload {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    pub fn parse(scope: &str, value: Option<&str>) -> Result<Self> {
+        match value {
+            None | Some("none") => Ok(Self::None),
+            Some("cpu") => Ok(Self::Cpu),
+            Some(other) => Err(Error::Msg(format!(
+                "{scope}: optimizer_offload {other:?} (none | cpu)"
+            ))),
+        }
+    }
+}
+
 /// `train.resume_data_policy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeDataPolicy {
@@ -1272,6 +1335,8 @@ pub struct PreviewPlan {
 /// | `caption_field`, `caption_fields` | `data.*` | `"caption"`, `[]` |
 /// | `on_caption_overflow` | `text_encoder.on_caption_overflow` | backbone config's |
 /// | `text_conditioning` | (on the fly) | `"on_the_fly"` (`"cached"`) |
+/// | `repa_conditioning` | (on the fly) | `"on_the_fly"` (`"cached"`) |
+/// | `optimizer_offload` | (resident) | `"none"` (`"cpu"` — Candle/CUDA discrete VRAM only; refused on MLX) |
 /// | `keep_last_checkpoints`, `milestone_steps` | `train.*` | 0, `[]` |
 /// | `resume_from` | `train.resume_from` (path) | unset |
 /// | `resume_data_policy`, `override_lr_on_resume` | `train.*` | `"exact"`, false |
@@ -1354,6 +1419,9 @@ const OPTION_KEYS_S11: [&str; 28] = [
     "preview_at_step_one",
     "preview_order",
 ];
+/// Minimum-memory optimization knobs (OPT-8 / SW-7435): numerically equivalent; omitted from
+/// resume identities so pre-SW-7435 checkpoints and configs remain byte-identical.
+const OPTION_KEYS_OPT8: [&str; 2] = ["repa_conditioning", "optimizer_offload"];
 
 impl IrisTrainOptions {
     /// Read the options object from a request (absent = all defaults). Unknown keys are refused.
@@ -1371,13 +1439,15 @@ impl IrisTrainOptions {
             if !OPTION_KEYS.contains(&key.as_str())
                 && !OPTION_KEYS_EXTRA.contains(&key.as_str())
                 && !OPTION_KEYS_S11.contains(&key.as_str())
+                && !OPTION_KEYS_OPT8.contains(&key.as_str())
             {
                 return Err(Error::Unsupported(format!(
                     "iris training: model_options.{OPTIONS_KEY}.{key} is not an Iris training \
-                     option (known: {}, {}, {})",
+                     option (known: {}, {}, {}, {})",
                     OPTION_KEYS.join(", "),
                     OPTION_KEYS_EXTRA.join(", "),
-                    OPTION_KEYS_S11.join(", ")
+                    OPTION_KEYS_S11.join(", "),
+                    OPTION_KEYS_OPT8.join(", ")
                 )));
             }
         }
@@ -1516,6 +1586,10 @@ pub struct IrisTrainPlan {
     pub caption_fields: Vec<String>,
     pub on_caption_overflow: String,
     pub text_conditioning: TextConditioningMode,
+    /// How the frozen DINOv2 REPA teacher features are produced (`on_the_fly` | `cached`).
+    pub repa_conditioning: RepaConditioningMode,
+    /// Where FP32 optimizer states and EMA master weights live (`none` | `cpu`).
+    pub optimizer_offload: OptimizerOffload,
     /// Checkpoint cadence in optimizer steps (`TrainingConfig::save_every / grad_accum`); 0 = off.
     pub save_every: u32,
     pub keep_last_checkpoints: usize,
@@ -1986,6 +2060,19 @@ impl IrisTrainPlan {
                 )))
             }
         };
+        let repa_conditioning = match opts.string("repa_conditioning")?.as_deref() {
+            None | Some("on_the_fly") => RepaConditioningMode::OnTheFly,
+            Some("cached") => RepaConditioningMode::Cached,
+            Some(other) => {
+                return Err(Error::Msg(format!(
+                    "iris training: repa_conditioning {other:?} (on_the_fly | cached)"
+                )))
+            }
+        };
+        let optimizer_offload = OptimizerOffload::parse(
+            "iris training",
+            opts.string("optimizer_offload")?.as_deref(),
+        )?;
         let resume_data_policy = match opts.string("resume_data_policy")?.as_deref() {
             None | Some("exact") => ResumeDataPolicy::Exact,
             Some("new_phase") => ResumeDataPolicy::NewPhase,
@@ -2137,6 +2224,8 @@ impl IrisTrainPlan {
             caption_fields: opts.strings("caption_fields")?,
             on_caption_overflow,
             text_conditioning,
+            repa_conditioning,
+            optimizer_offload,
             save_every: cfg.save_every / accum_u32,
             keep_last_checkpoints: opts.u64("keep_last_checkpoints")?.unwrap_or(0) as usize,
             milestone_steps,
