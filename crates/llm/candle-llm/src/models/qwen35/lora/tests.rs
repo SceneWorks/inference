@@ -364,21 +364,65 @@ fn cache_continuations(model: &Qwen35Model, prompt: &[i32]) {
             .forward_step(&mut trial, prefill.clone().with_hidden(true))
             .unwrap();
         model.forward_step(&mut serial, prefill.clone()).unwrap();
+        let start = trial.offset();
+        let tally = crate::decode::graph::graph_tally();
+        runner
+            .verify_tokens(&mut trial, StepRequest::all(&candidates).with_hidden(true))
+            .unwrap();
+        let captured = crate::decode::graph::graph_tally().since(&tally);
+        assert!(
+            captured.captured > 0 && captured.replayed > 0,
+            "hidden verify graph: {}",
+            captured.describe()
+        );
+        assert_eq!(runner.refusal(), None);
+        trial.rollback_to(start).unwrap();
+        let host_sync = crate::primitives::host_sync::host_sync_count;
+        let before = host_sync();
+        runner
+            .verify_tokens(&mut trial, StepRequest::all(&candidates).with_hidden(true))
+            .unwrap();
+        let host_transfers = host_sync() - before;
+        trial.rollback_to(start).unwrap();
+        let tally = crate::decode::graph::graph_tally();
+        let before = host_sync();
         let (candidate, count) = runner
             .verify_tokens(&mut trial, StepRequest::all_ids(&ids).with_hidden(true))
             .unwrap();
+        let device_transfers = host_sync() - before;
+        let replay = crate::decode::graph::graph_tally().since(&tally);
+        assert_eq!(
+            replay.replayed,
+            candidates.len() as u64,
+            "{}",
+            replay.describe()
+        );
+        assert_eq!(replay.eager, 0);
+        assert_eq!(runner.refusal(), None);
+        assert_eq!(
+            device_transfers,
+            host_transfers + 1,
+            "verify candidate ID reads: device={device_transfers}, host={host_transfers}"
+        );
+        eprintln!("hidden graph, accepted prefix {accepted}: {}; host-ID syncs={host_transfers}, device-ID syncs={device_transfers}", replay.describe());
         assert_eq!(count, candidates.len());
+        let hidden = candidate.hidden.unwrap();
+        assert_eq!(hidden.dim(1).unwrap(), candidates.len());
         for (i, id) in candidates[..=accepted].iter().enumerate() {
             let one = model
-                .forward_step(&mut serial, StepRequest::all(&[*id]))
+                .forward_step(&mut serial, StepRequest::all(&[*id]).with_hidden(true))
                 .unwrap();
             equal(
                 &candidate.logits.narrow(1, i, 1).unwrap(),
                 &one.logits,
                 "verify versus ordinary target row",
             );
+            equal(
+                &hidden.narrow(1, i, 1).unwrap(),
+                &one.hidden.unwrap(),
+                "retained hidden versus ordinary target row",
+            );
         }
-        assert_eq!(candidate.hidden.unwrap().dim(1).unwrap(), candidates.len());
         trial.rollback_to(serial.offset()).unwrap();
         let after = runner
             .forward_step(&mut trial, StepRequest::all(&[next]))

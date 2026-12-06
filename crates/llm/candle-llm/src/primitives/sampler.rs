@@ -1141,7 +1141,7 @@ fn read_token_id(id: &Tensor) -> Result<u32> {
 
 /// Read a `[n]` tensor of token ids to the host: one counted host sync (an `n`-element copy,
 /// never the logits — no logits-row copy is counted).
-fn read_token_ids(ids: &Tensor) -> Result<Vec<u32>> {
+pub(crate) fn read_token_ids(ids: &Tensor) -> Result<Vec<u32>> {
     note_host_sync();
     Ok(ids.to_vec1::<u32>()?)
 }

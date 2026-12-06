@@ -2959,7 +2959,7 @@ impl Qwen35Cache {
     /// Called at the start of every forward over `steps` new positions: refuses a step that would
     /// end past a static cache's capacity ([`Error::KvCapacityExceeded`], before any layer runs or
     /// any state changes). The per-token checkpoints are written by the layers themselves.
-    fn begin_forward(&mut self, steps: usize) -> Result<()> {
+    fn begin_forward(&self, steps: usize) -> Result<()> {
         if let Some(capacity) = self.kv_capacity() {
             let end = usize::try_from(self.offset())
                 .unwrap_or(0)
@@ -3455,6 +3455,10 @@ impl DecodeCache for Qwen35Cache {
 
     fn rollback_to(&mut self, n: i32) -> Result<()> {
         Qwen35Cache::rollback_to(self, n)
+    }
+
+    fn check_step_capacity(&self, tokens: usize) -> Result<()> {
+        self.begin_forward(tokens)
     }
 
     fn can_take_back(&self, n: usize) -> bool {
@@ -5870,8 +5874,10 @@ impl Qwen35Model {
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
         // Continuous text/vision prefill enters here directly, outside a StepRequest.
-        let _prefill = (self.exact_qwen4_rows && cache.offset() == 0)
-            .then(|| crate::primitives::prefill_scope(true));
+        let exact_prefill =
+            self.exact_qwen4_rows && self.layers.iter().any(DecoderLayer::has_qwen4_adapter);
+        let _prefill =
+            (exact_prefill && cache.offset() == 0).then(|| crate::primitives::prefill_scope(true));
         cache.begin_forward(ids.len())?;
         let keep = cache.max_checkpoints;
         let Qwen35Cache {
@@ -5899,7 +5905,7 @@ impl Qwen35Model {
             let tables = qwen4.table_rows(&[&*state], &[tile], self.dtype, &self.device)?;
             // Embeddings, trig tables and n-gram rows depend only on absolute positions
             // and token history. Keep their batched host reads/uploads in either mode.
-            let width = if self.exact_qwen4_rows { 1 } else { tile.len() };
+            let width = if exact_prefill { 1 } else { tile.len() };
             for (i, ids) in tile.chunks(width).enumerate() {
                 check_canceled()?;
                 let slice = |t: &Tensor| t.narrow(1, i * width, ids.len());
