@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use mlx_gen::exec_policy::materialize_all;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::quant::{is_quant_aligned, quantize_cached, quantize_map};
 #[cfg(test)]
 use mlx_gen::quant::{load_dir_map, save_map};
@@ -779,8 +779,21 @@ fn stream_quantize_dir(
             QuantDirStreamAction::Quantized { src_key, base } => {
                 if !pending_quant.contains_key(&dst_key) {
                     let src_arr = reader.read_array(src_key)?;
-                    let src_bytes = src_arr.nbytes() as u64;
-                    let wbf16 = src_arr.as_dtype(Dtype::Bfloat16)?;
+                    let wbf16 = if src_arr.dtype() == Dtype::Bfloat16 {
+                        src_arr
+                    } else {
+                        let src_bytes = src_arr.nbytes() as u64;
+                        let cast = src_arr.as_dtype(Dtype::Bfloat16)?;
+                        materialize(&cast)?;
+                        writer.observe_live(
+                            pending_quant.len() + 2,
+                            pending_bytes
+                                .saturating_add(src_bytes)
+                                .saturating_add(cast.nbytes() as u64),
+                        );
+                        drop(src_arr);
+                        cast
+                    };
                     let wbf16_bytes = wbf16.nbytes() as u64;
                     let (wq, scales, biases) = quantize_cached(&wbf16, group_size, bits)?;
                     materialize_all([&wq, &scales, &biases])?;
@@ -788,10 +801,9 @@ fn stream_quantize_dir(
                     writer.observe_live(
                         pending_quant.len() + 4,
                         pending_bytes
-                            .saturating_add(src_bytes.max(wbf16_bytes))
+                            .saturating_add(wbf16_bytes)
                             .saturating_add(packed_bytes),
                     );
-                    drop(src_arr);
                     drop(wbf16);
                     pending_quant.insert(format!("{base}.weight"), wq);
                     pending_quant.insert(format!("{base}.scales"), scales);
@@ -1581,7 +1593,7 @@ mod tests {
         let dit_small = tmp.path().join("dit_small");
         let dit_large = tmp.path().join("dit_large");
         make_sharded_dit(&dit_small, 2);
-        make_sharded_dit(&dit_large, 12);
+        make_sharded_dit(&dit_large, 16);
 
         for bits in [4, 8] {
             let ref_dir = tmp.path().join(format!("dit_ref_q{bits}"));

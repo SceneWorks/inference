@@ -670,11 +670,13 @@ impl SafetensorsStreamWriter {
             (planned.dtype, planned.shape.clone(), *want)
         };
 
-        let got_dtype = mlx_to_stored_dtype(array.dtype())?;
-        if got_dtype != expected_dtype {
+        let expected_mlx_dtype = stored_to_mlx_dtype(expected_dtype);
+        if array.dtype() != expected_mlx_dtype {
             return Err(Error::Msg(format!(
-                "safetensors stream: tensor {name:?} has dtype {:?}, planned {:?}",
-                got_dtype, expected_dtype
+                "safetensors stream: tensor {name:?} has MLX dtype {:?}, planned {:?} (expected MLX {:?})",
+                array.dtype(),
+                expected_dtype,
+                expected_mlx_dtype
             )));
         }
         let got_shape: Vec<usize> = array.shape().iter().map(|&d| d as usize).collect();
@@ -1130,5 +1132,180 @@ mod tests {
         let mut r = SafetensorsStreamReader::open(&dst).unwrap();
         assert_eq!(r.read_bytes("a").unwrap(), vec![5, 6]);
         assert_eq!(r.read_bytes("b").unwrap(), vec![7, 8]);
+    }
+
+    #[test]
+    fn fp8_passthrough_and_transposed_read_write_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("fp8_src.safetensors");
+        let dst_path = tmp.path().join("fp8_dst.safetensors");
+
+        let e4m3_pass_bytes: Vec<u8> = vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let e4m3_conv_bytes: Vec<u8> = (0u8..24).collect();
+        let e5m2_conv_bytes: Vec<u8> = (40u8..52).collect();
+        let e8m0_mat_bytes: Vec<u8> = (100u8..106).collect();
+
+        // Build an FP8 source file carrying all three FP8 storage dtypes.
+        let mut src_writer = SafetensorsStreamWriter::create(
+            &src_path,
+            vec![
+                PlannedTensor::new("fp8_e4m3_conv", StoredDtype::F8_E4M3, vec![2, 3, 2, 2]),
+                PlannedTensor::new("fp8_e4m3_pass", StoredDtype::F8_E4M3, vec![2, 3]),
+                PlannedTensor::new("fp8_e5m2_conv", StoredDtype::F8_E5M2, vec![2, 2, 3]),
+                PlannedTensor::new("fp8_e8m0_mat", StoredDtype::F8_E8M0, vec![3, 2]),
+            ],
+            None,
+        )
+        .unwrap();
+        src_writer
+            .write_bytes("fp8_e4m3_conv", &e4m3_conv_bytes)
+            .unwrap();
+        src_writer
+            .write_bytes("fp8_e4m3_pass", &e4m3_pass_bytes)
+            .unwrap();
+        src_writer
+            .write_bytes("fp8_e5m2_conv", &e5m2_conv_bytes)
+            .unwrap();
+        src_writer
+            .write_bytes("fp8_e8m0_mat", &e8m0_mat_bytes)
+            .unwrap();
+        src_writer.finish().unwrap();
+
+        // Stream passthrough + transposed read_array -> write_array while preserving FP8 dtypes.
+        let mut reader = SafetensorsStreamReader::open(&src_path).unwrap();
+        let mut writer = SafetensorsStreamWriter::create(
+            &dst_path,
+            vec![
+                PlannedTensor::new("fp8_e4m3_conv", StoredDtype::F8_E4M3, vec![2, 2, 2, 3]),
+                PlannedTensor::new("fp8_e4m3_pass", StoredDtype::F8_E4M3, vec![2, 3]),
+                PlannedTensor::new("fp8_e5m2_conv", StoredDtype::F8_E5M2, vec![2, 3, 2]),
+                PlannedTensor::new("fp8_e8m0_mat", StoredDtype::F8_E8M0, vec![2, 3]),
+            ],
+            None,
+        )
+        .unwrap();
+
+        // Mismatched MLX dtype (e.g. Int8 instead of Uint8) must still be rejected for FP8.
+        let wrong_dtype = Array::from_slice(&[0i8; 24], &[2, 2, 2, 3]);
+        assert!(
+            writer.write_array("fp8_e4m3_conv", &wrong_dtype).is_err(),
+            "non-Uint8 array must be rejected for planned FP8 tensor"
+        );
+
+        let mut scratch = vec![0u8; 8];
+        while let Some(name) = writer.next_name().map(str::to_owned) {
+            match name.as_str() {
+                "fp8_e4m3_pass" => {
+                    let bytes = reader.require(&name).unwrap().data_bytes;
+                    writer
+                        .write_from_reader_ranges(
+                            &name,
+                            &mut reader,
+                            &[(&name, 0, bytes)],
+                            &mut scratch,
+                        )
+                        .unwrap();
+                }
+                "fp8_e4m3_conv" => {
+                    let arr = reader
+                        .read_array(&name)
+                        .unwrap()
+                        .transpose_axes(&[0, 2, 3, 1])
+                        .unwrap();
+                    assert_eq!(arr.dtype(), Dtype::Uint8);
+                    writer.write_array(&name, &arr).unwrap();
+                }
+                "fp8_e5m2_conv" => {
+                    let arr = reader
+                        .read_array(&name)
+                        .unwrap()
+                        .transpose_axes(&[0, 2, 1])
+                        .unwrap();
+                    assert_eq!(arr.dtype(), Dtype::Uint8);
+                    writer.write_array(&name, &arr).unwrap();
+                }
+                "fp8_e8m0_mat" => {
+                    let arr = reader
+                        .read_array(&name)
+                        .unwrap()
+                        .transpose_axes(&[1, 0])
+                        .unwrap();
+                    assert_eq!(arr.dtype(), Dtype::Uint8);
+                    writer.write_array(&name, &arr).unwrap();
+                }
+                other => panic!("unexpected tensor {other}"),
+            }
+        }
+        let stats = writer.finish().unwrap();
+        assert_eq!(stats.tensors_written, 4);
+        assert_eq!(stats.passthrough_tensors, 1);
+        assert_eq!(stats.transformed_tensors, 3);
+
+        let _layout = gen_core::weightsmeta::safetensors_file_tensor_locations(&dst_path).unwrap();
+        let mut out_reader = SafetensorsStreamReader::open(&dst_path).unwrap();
+
+        let expected_e4m3_conv = {
+            let mut buf = Vec::new();
+            let a = Array::from_slice(&e4m3_conv_bytes, &[2, 3, 2, 2])
+                .transpose_axes(&[0, 2, 3, 1])
+                .unwrap();
+            write_array_raw_bytes(&a, &mut buf).unwrap();
+            buf
+        };
+        let expected_e5m2_conv = {
+            let mut buf = Vec::new();
+            let a = Array::from_slice(&e5m2_conv_bytes, &[2, 2, 3])
+                .transpose_axes(&[0, 2, 1])
+                .unwrap();
+            write_array_raw_bytes(&a, &mut buf).unwrap();
+            buf
+        };
+        let expected_e8m0_mat = {
+            let mut buf = Vec::new();
+            let a = Array::from_slice(&e8m0_mat_bytes, &[3, 2])
+                .transpose_axes(&[1, 0])
+                .unwrap();
+            write_array_raw_bytes(&a, &mut buf).unwrap();
+            buf
+        };
+
+        for (name, dtype, shape, want_bytes) in [
+            (
+                "fp8_e4m3_pass",
+                StoredDtype::F8_E4M3,
+                vec![2, 3],
+                e4m3_pass_bytes,
+            ),
+            (
+                "fp8_e4m3_conv",
+                StoredDtype::F8_E4M3,
+                vec![2, 2, 2, 3],
+                expected_e4m3_conv,
+            ),
+            (
+                "fp8_e5m2_conv",
+                StoredDtype::F8_E5M2,
+                vec![2, 3, 2],
+                expected_e5m2_conv,
+            ),
+            (
+                "fp8_e8m0_mat",
+                StoredDtype::F8_E8M0,
+                vec![2, 3],
+                expected_e8m0_mat,
+            ),
+        ] {
+            let info = out_reader.require(name).unwrap();
+            assert_eq!(
+                info.dtype, dtype,
+                "{name}: FP8 stored dtype must be preserved"
+            );
+            assert_eq!(info.shape, shape, "{name}: shape mismatch");
+            assert_eq!(
+                out_reader.read_bytes(name).unwrap(),
+                want_bytes,
+                "{name}: raw bytes mismatch"
+            );
+        }
     }
 }

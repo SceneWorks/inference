@@ -46,7 +46,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use mlx_gen::exec_policy::materialize_all;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::safetensors_stream::{
     mlx_affine_quant_shapes, PlannedTensor, SafetensorsStreamReader, SafetensorsStreamWriter,
     StoredDtype, StreamWriteStats, STREAM_COPY_CHUNK_BYTES,
@@ -299,20 +299,9 @@ fn conv_channels_last(key: &str, v: &Array, allow_3d: bool, allow_2d: bool) -> R
 fn sanitize_transformer(raw: &Weights) -> HashMap<String, Array> {
     let mut out = HashMap::new();
     for k in raw.keys() {
-        let Some(rest) = k.strip_prefix("model.diffusion_model.") else {
+        let Some(new) = sanitize_transformer_key(k) else {
             continue;
         };
-        if k.contains("embeddings_connector") {
-            continue;
-        }
-        let new = rest
-            .replace(".to_out.0.", ".to_out.")
-            .replace(".ff.net.0.proj.", ".ff.proj_in.")
-            .replace(".ff.net.2.", ".ff.proj_out.")
-            .replace(".audio_ff.net.0.proj.", ".audio_ff.proj_in.")
-            .replace(".audio_ff.net.2.", ".audio_ff.proj_out.")
-            .replace(".linear_1.", ".linear1.")
-            .replace(".linear_2.", ".linear2.");
         out.insert(new, raw.require(k).expect("key from keys()").clone());
     }
     out
@@ -367,23 +356,9 @@ fn sanitize_vae_half(
     mean_key: &str,
     std_key: &str,
 ) -> Result<HashMap<String, Array>> {
-    let prefix = ns.prefix();
-    let stats = format!("{prefix}per_channel_statistics.");
-    let half_prefix = format!("{prefix}{half}.");
     let mut out = HashMap::new();
     for k in raw.keys() {
-        if k.contains("position_ids") || !k.starts_with(prefix) {
-            continue;
-        }
-        let new = if let Some(stat) = k.strip_prefix(&stats) {
-            match stat {
-                "mean-of-means" => mean_key.to_string(),
-                "std-of-means" => std_key.to_string(),
-                _ => continue,
-            }
-        } else if let Some(rest) = k.strip_prefix(&half_prefix) {
-            rest.to_string()
-        } else {
+        let Some(new) = sanitize_vae_half_key(k, ns, half, mean_key, std_key) else {
             continue;
         };
         let v = conv_channels_last(&new, raw.require(k)?, true, true)?;
@@ -423,17 +398,7 @@ fn sanitize_vae_encoder(raw: &Weights, ns: VaeNamespace) -> Result<HashMap<Strin
 fn sanitize_audio_vae(raw: &Weights) -> Result<HashMap<String, Array>> {
     let mut out = HashMap::new();
     for k in raw.keys() {
-        let new = if let Some(rest) = k.strip_prefix("audio_vae.decoder.") {
-            rest.to_string()
-        } else if k.starts_with("audio_vae.per_channel_statistics.") {
-            if k.contains("mean-of-means") {
-                "per_channel_statistics._mean_of_means".to_string()
-            } else if k.contains("std-of-means") {
-                "per_channel_statistics._std_of_means".to_string()
-            } else {
-                continue;
-            }
-        } else {
+        let Some(new) = sanitize_audio_vae_key(k) else {
             continue;
         };
         let v = conv_channels_last(&new, raw.require(k)?, false, true)?;
@@ -450,19 +415,13 @@ fn sanitize_audio_vae(raw: &Weights) -> Result<HashMap<String, Array>> {
 fn sanitize_vocoder(raw: &Weights) -> Result<HashMap<String, Array>> {
     let mut out = HashMap::new();
     for k in raw.keys() {
-        if !k.starts_with("vocoder.") {
+        let Some(new) = sanitize_vocoder_key(k) else {
             continue;
-        }
-        let new = k.replace("vocoder.", "");
+        };
         let src = raw.require(k)?;
-        let v = if new.contains("weight") && src.ndim() == 3 {
-            if new.contains("ups") {
-                src.transpose_axes(&[1, 2, 0])?
-            } else {
-                src.transpose_axes(&[0, 2, 1])?
-            }
-        } else {
-            src.clone()
+        let v = match vocoder_transpose_axes(&new, src.ndim()) {
+            Some(axes) => src.transpose_axes(axes)?,
+            None => src.clone(),
         };
         out.insert(new, v);
     }
@@ -483,19 +442,10 @@ fn sanitize_vocoder(raw: &Weights) -> Result<HashMap<String, Array>> {
 fn build_connector(raw: &Weights) -> HashMap<String, Array> {
     let mut out = HashMap::new();
     for k in raw.keys() {
-        if k.contains("embeddings_connector") {
-            if let Some(rest) = k.strip_prefix("model.diffusion_model.") {
-                out.insert(
-                    rest.to_string(),
-                    raw.require(k).expect("key from keys()").clone(),
-                );
-            }
-        } else if k.starts_with("text_embedding_projection.") {
-            out.insert(
-                k.to_string(),
-                raw.require(k).expect("key from keys()").clone(),
-            );
-        }
+        let Some(new) = build_connector_key(k) else {
+            continue;
+        };
+        out.insert(new, raw.require(k).expect("key from keys()").clone());
     }
     out
 }
@@ -741,8 +691,21 @@ fn stream_transformer_component(
             TransformerStreamAction::Quantized { src_key, base } => {
                 if !pending_quant.contains_key(&dst_key) {
                     let src_arr = reader.read_array(src_key)?;
-                    let src_bytes = src_arr.nbytes() as u64;
-                    let v = cast_array_bf16(src_arr)?;
+                    let v = if matches!(src_arr.dtype(), Dtype::Float32 | Dtype::Float16) {
+                        let src_bytes = src_arr.nbytes() as u64;
+                        let cast = src_arr.as_dtype(Dtype::Bfloat16)?;
+                        materialize(&cast)?;
+                        writer.observe_live(
+                            pending_quant.len() + 2,
+                            pending_bytes
+                                .saturating_add(src_bytes)
+                                .saturating_add(cast.nbytes() as u64),
+                        );
+                        drop(src_arr);
+                        cast
+                    } else {
+                        src_arr
+                    };
                     let v_bytes = v.nbytes() as u64;
                     let (wq, scales, biases) = quantize(&v, opts.group_size, opts.bits)?;
                     materialize_all([&wq, &scales, &biases])?;
@@ -750,7 +713,7 @@ fn stream_transformer_component(
                     writer.observe_live(
                         pending_quant.len() + 4,
                         pending_bytes
-                            .saturating_add(src_bytes.max(v_bytes))
+                            .saturating_add(v_bytes)
                             .saturating_add(packed_bytes),
                     );
                     drop(v);
