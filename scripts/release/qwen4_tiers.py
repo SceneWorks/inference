@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Build the q4, q8 and bf16 tiers of a Qwen4-35B-A3B checkpoint and publish them (SW-7383).
+"""Build the q4, q8 and bf16 tiers of a Qwen4-35B-A3B checkpoint and publish them (SW-7383, SW-7388).
 
 ``SOURCES`` lists the checkpoints and, per backend, the SceneWorks repository their tiers go to. A
-checkpoint without one is built and checked, never published.
+checkpoint without one is built and checked, never published. Qwen's release itself is published as
+q4 and q8 only: its bf16 files stay in Qwen's repository, which ``release/qwen4-official-manifest.json``
+names.
 
 ``plan`` reads ``$QWEN4_REQUEST``, a JSON object whose keys are all optional::
 
-    {"source": a key of SOURCES ("heretic"),
+    {"source": a key of SOURCES ("heretic" or "official"),
      "tiers": a list from q4, q8 and bf16 (all three),
      "publish": true to publish, instead of building, checking and reporting only,
      "differences_run": the id of an earlier run of these profiles whose record `compare` takes,
      "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation"}
 
 ``compare`` compares the source's tensors with Qwen's release, byte for byte, and writes
-``DIFFERENCES_FROM_OFFICIAL.json``. It fails if one is in the vision encoder, the lookup table or the
+``DIFFERENCES_FROM_OFFICIAL.json`` (not for Qwen's release itself). It fails if one is in the vision encoder, the lookup table or the
 MTP head. Shards the two repositories store with the same digest are not read. The record depends on
 nothing but the two pinned revisions, so one of an earlier run serves as well.
 
@@ -50,8 +52,13 @@ SOURCES: dict[str, dict[str, Any]] = {
         "pin": "hub:aimeri/Qwen4-35B-A3B-heretic@589cbbc5b9ca330aaed92a76742048c4614c4059",
         "targets": {"mlx": "SceneWorks/qwen4-35b-a3b-heretic-mlx",
                     "candle": "SceneWorks/qwen4-35b-a3b-heretic-candle"},
+        "item": "SW-7383",
     },
-    "official": {"pin": OFFICIAL, "targets": {}},
+    "official": {
+        "pin": OFFICIAL,
+        "targets": {"mlx": "SceneWorks/qwen4-35b-a3b-mlx", "candle": "SceneWorks/qwen4-35b-a3b-candle"},
+        "item": "SW-7388",
+    },
 }
 TIERS = {
     "q4": "4-bit projections, experts, MTP head and lookup table; 8-bit token embedding and output head; "
@@ -61,8 +68,23 @@ TIERS = {
     "bf16": "the source's weight files, unchanged",
 }
 STORAGE = {
-    "mlx": "MLX affine groups of 64, read by mlx-llm",
-    "candle": "GGML blocks (Q8_0 and Q4_K), read by candle-llm",
+    "mlx": "MLX affine groups of 64, with the lookup table in GGML blocks, read by mlx-llm",
+    "candle": "GGML blocks (Q8_0, Q4_K and Q4_0), read by candle-llm",
+}
+#: How each quantized tier stores its tensors, as `stored` writes them, and the formats that are in its files.
+TIER_STORAGE = {
+    ("mlx", "q4"): ("MLX affine groups of 64: 4-bit projections, experts and MTP head, 8-bit token embedding and "
+                    "output head; GGML Q4_0 blocks for the lookup table; bf16 for the rest",
+                    {"mlx-affine-4bit-g64", "mlx-affine-8bit-g64", "Q4_0", "BF16", "I64"}),
+    ("mlx", "q8"): ("MLX affine groups of 64, 8-bit: projections, experts, MTP head, token embedding and output "
+                    "head; GGML Q8_0 blocks for the lookup table; bf16 for the rest",
+                    {"mlx-affine-8bit-g64", "Q8_0", "BF16", "I64"}),
+    ("candle", "q4"): ("GGML blocks: Q4_K projections, experts and MTP head, Q8_0 token embedding and output head, "
+                       "Q4_0 lookup table; bf16 for the rest",
+                       {"Q4_K", "Q4_0", "Q8_0", "BF16", "I64"}),
+    ("candle", "q8"): ("GGML Q8_0 blocks: projections, experts, MTP head, lookup table, token embedding and output "
+                       "head; bf16 for the rest",
+                       {"Q8_0", "BF16", "I64"}),
 }
 #: The licence both checkpoints declare.
 LICENSE = "Apache-2.0"
@@ -100,6 +122,8 @@ def plan(environ: dict[str, str]) -> dict[str, Any]:
         raise RequestError("publish must be true or false")
     if publish and not SOURCES[source]["targets"]:
         raise RequestError(f"no repository is approved for the tiers of {source!r}: they are not published")
+    if publish and source == "official" and "bf16" in tiers:
+        raise RequestError("Qwen's bf16 files stay in Qwen's repository: publish only q4 and q8 of the official source")
     if "differences_run" in request and source == "official":
         raise RequestError("Qwen's release has no differences from itself")
     earlier = {"differences_run": run_id(request, "differences_run")} if "differences_run" in request else {}
@@ -291,25 +315,39 @@ def documents(folder: Path, tier: str, backend: str, source: dict[str, str]) -> 
     record = {
         "source_repo": source["repository"], "source_revision": source["revision"], "license": LICENSE,
         "tier": tier, "content": TIERS[tier], "recipe": recipe,
-        "storage": "bf16" if tier == "bf16" else STORAGE[backend],
+        "storage": "bf16" if tier == "bf16" else TIER_STORAGE[backend, tier][0],
         "producer": "SceneWorks/inference", "producer_revision": commit,
         "workflow_run": f"{os.environ.get('GITHUB_SERVER_URL', '')}/{os.environ.get('GITHUB_REPOSITORY', '')}"
                         f"/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}",
     }
     write_json(folder / "SOURCE_REVISION.json", record)
-    text = (f"# `{tier}/`\n\n"
-            f"SceneWorks made this folder from `{source['repository']}` at revision `{source['revision']}` "
-            f"with SceneWorks/inference at `{commit}`.\n\n"
-            f"- Content: {TIERS[tier]}.\n- Recipe: {recipe}.\n- Storage: {record['storage']}.\n\n"
+    (folder / "README.md").write_text(tier_readme(record), encoding="utf-8", newline="\n")
+
+
+def tier_readme(record: dict[str, Any]) -> str:
+    """A tier folder's README, from its SOURCE_REVISION.json `record`."""
+    formats = record.get("tensor_formats")
+    counted = ("- Tensor formats in the weight files: "
+               + ", ".join(f"{form} ({count})" for form, count in formats.items()) + ".\n") if formats else ""
+    return (f"# `{record['tier']}/`\n\n"
+            f"SceneWorks made this folder from `{record['source_repo']}` at revision `{record['source_revision']}` "
+            f"with SceneWorks/inference at `{record['producer_revision']}`.\n\n"
+            f"- Content: {record['content']}.\n- Recipe: {record['recipe']}.\n- Storage: {record['storage']}.\n"
+            f"{counted}\n"
             "The folder is a whole snapshot: config, tokenizer, weights and lookup table.\n\n"
-            f"License: {LICENSE}, see `LICENSE`.\n")
-    (folder / "README.md").write_text(text, encoding="utf-8", newline="\n")
+            f"License: {record['license']}, see `LICENSE`.\n")
 
 
 def repository_readme(backend: str, source: dict[str, str], present: set[str]) -> str:
     """The card of a repository with the tiers `present`. It says nothing about one run, so that a rerun
     does not change it."""
     tiers = "\n".join(f"- `{tier}/`: {text}." for tier, text in TIERS.items() if tier in present)
+    if official(source):
+        provenance = ("The source is Qwen's release itself; its bf16 weights are in that repository at this "
+                      "revision and are not copied here.\n\n")
+    else:
+        provenance = (f"`{DIFFERENCES}` lists every tensor in which the source differs from Qwen's release, "
+                      "`Qwen/Qwen4-35B-A3B`. None is in the vision encoder, the lookup table or the MTP head.\n\n")
     return (f"---\nlicense: {LICENSE.lower()}\nbase_model: {source['repository']}\n"
             "base_model_relation: quantized\npipeline_tag: image-text-to-text\n---\n\n"
             f"# {source['repository'].split('/')[1]} for SceneWorks ({backend})\n\n"
@@ -317,9 +355,12 @@ def repository_readme(backend: str, source: dict[str, str], present: set[str]) -
             f"{source['revision']}) at revision `{source['revision']}`, for {backend}-llm in SceneWorks/inference. "
             f"q4 and q8 are {STORAGE[backend]}; other software may not load them.\n\n{tiers}\n\n"
             "Each folder is a whole snapshot and has a `SOURCE_REVISION.json` with its recipe. "
-            f"`{DIFFERENCES}` lists every tensor in which the source differs from Qwen's release, "
-            "`Qwen/Qwen4-35B-A3B`. None is in the vision encoder, the lookup table or the MTP head.\n\n"
-            f"License: {LICENSE}, see `LICENSE`.\n")
+            f"{provenance}License: {LICENSE}, see `LICENSE`.\n")
+
+
+def official(source: dict[str, str]) -> bool:
+    """Whether `source` is Qwen's release, which has no differences from itself."""
+    return f"hub:{source['repository']}@{source['revision']}" == OFFICIAL
 
 
 def keep_published(repository: str, info: Any, tier: str, files: dict[str, Path], digests: dict[str, tuple],
@@ -346,7 +387,7 @@ def build(output: Path, backend: str, preparer: Path, scratch: Path) -> None:
     document, snapshot = read_json(output / "plan.json"), snapshot_of(output)
     source = document["hub_snapshots"][SNAPSHOT_ENV]
     target = SOURCES[document["source"]]["targets"].get(backend)
-    if document["publish"]:
+    if document["publish"] and not official(source):
         check_differences(output, source)
     receipt = read_json(output / "hub-snapshots-receipt.json")["snapshots"][SNAPSHOT_ENV]
     staged = {row["path"]: row for row in receipt["files"]}
@@ -384,14 +425,16 @@ def build(output: Path, backend: str, preparer: Path, scratch: Path) -> None:
             head = publish_hf_tiers.repository_head(HfApi(), target)
             keep_published(target, head, tier, files, digests, scratch)
             present = {row.rfilename.split("/")[0] for row in head.siblings or []} | {tier}
-            root = {"LICENSE": snapshot / "LICENSE", DIFFERENCES: output / DIFFERENCES,
-                    "README.md": scratch / "README.md"}
+            root = {"LICENSE": snapshot / "LICENSE", "README.md": scratch / "README.md"}
+            if not official(source):
+                root[DIFFERENCES] = output / DIFFERENCES
             root["README.md"].write_text(repository_readme(backend, source, present), encoding="utf-8", newline="\n")
             local = {f"{tier}/{name}": path for name, path in files.items()} | root
             known = {f"{tier}/{name}": digest for name, digest in digests.items()}
             known |= {name: publish_hf_tiers.file_digests(path) for name, path in root.items()}
             entry["revision"] = publish_hf_tiers.publish(
-                target, local, [tier], f"SW-7383: {tier} tier (inference {os.environ.get('GITHUB_SHA', '')})",
+                target, local, [tier],
+                f"{SOURCES[document['source']]['item']}: {tier} tier (inference {os.environ.get('GITHUB_SHA', '')})",
                 digests=known, copy_from=(source["repository"], source["revision"]), head=head)["revision"]
         entry["bytes"] = sum(digest[0] for digest in digests.values())
         entry["files"] = [{"path": f"{tier}/{name}", "size": digests[name][0], "sha256": digests[name][1]}
