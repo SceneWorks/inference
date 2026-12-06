@@ -975,8 +975,16 @@ impl Yue2Lm {
             )));
         }
         let cap = cache.capacity();
+        let expected_offset = cache.layer_offset(0);
         for i in 0..layers {
-            let end = cache.layer_offset(i) + step;
+            let offset = cache.layer_offset(i);
+            if offset != expected_offset {
+                return Err(gen_core::Error::Msg(format!(
+                    "YuE2 forward: {branch} KV cache layer {i} offset {offset} does not match \
+                     layer 0 offset {expected_offset}"
+                )));
+            }
+            let end = offset + step;
             if end > cap {
                 return Err(gen_core::Error::Msg(format!(
                     "candle-audio-yue2 kv cache: {branch} layer {i} needs {end} positions, \
@@ -1078,6 +1086,37 @@ impl Yue2Lm {
         self.forward_last(&[token], cache)
     }
 
+    /// Whether batched `[2, 1, hidden]` CFG decode is scale-independent for the current AR weight
+    /// mode. Active CUDA FP8 AR weights quantize activations with a single dynamic per-tensor
+    /// `amax`, which would couple the positive and negative CFG branches across dim 0; all other
+    /// AR weight modes (dense BF16/F32, GGML Q8/Q4, checkpoint) are independent across batch rows.
+    fn cfg_decode_is_batched(fp8_active: bool) -> bool {
+        !fp8_active
+    }
+
+    /// Whether [`Yue2Lm::decode_cfg`] uses the batched `[2, 1, hidden]` path for this model's
+    /// current AR weight mode.
+    pub(crate) fn uses_batched_cfg_decode(&self) -> bool {
+        Self::cfg_decode_is_batched(self.fp8.is_some())
+    }
+
+    /// Run `body` against `(positive, negative)` and roll both caches back to their pre-call
+    /// offsets if `body` fails mid-forward, preventing partially advanced or desynchronized layers.
+    fn with_cfg_cache_rollback<T>(
+        positive: &mut StaticKvCache,
+        negative: &mut StaticKvCache,
+        body: impl FnOnce(&mut StaticKvCache, &mut StaticKvCache, usize, usize) -> gen_core::Result<T>,
+    ) -> gen_core::Result<T> {
+        let pos_start = positive.offset() as usize;
+        let neg_start = negative.offset() as usize;
+        let result = body(positive, negative, pos_start, neg_start);
+        if result.is_err() {
+            let _ = positive.truncate(pos_start as i32);
+            let _ = negative.truncate(neg_start as i32);
+        }
+        result
+    }
+
     /// Append one token to both `positive` and `negative` CFG caches in a single batched
     /// `[2, 1, hidden]` AR forward and return both branches' next-position logits `[2, vocab]`
     /// (row `0` = positive/conditional, row `1` = negative/unconditional) in the model dtype.
@@ -1086,13 +1125,17 @@ impl Yue2Lm {
     /// allocation and zero KV padding even when `positive.offset() != negative.offset()`), while
     /// batching `[2, 1, hidden]` across the AR Q/K/V, O, MLP and `lm_head` projections so every AR
     /// weight matrix is read once per decode step instead of twice.
+    ///
+    /// While the experimental CUDA FP8 AR mode is active (`self.fp8.is_some()`), falls back to two
+    /// independent `B=1` forwards stacked along dim 0 so per-tensor dynamic E4M3 activation scaling
+    /// never couples the positive and negative branches. On any mid-forward error, both caches are
+    /// rolled back to their pre-call offsets.
     pub fn decode_cfg(
         &self,
         token: u32,
         positive: &mut StaticKvCache,
         negative: &mut StaticKvCache,
     ) -> gen_core::Result<Tensor> {
-        let err = backend("forward");
         if self.ar_offloaded {
             return Err(gen_core::Error::Msg(
                 "YuE2 forward: the AR path is offloaded (restore it with `Yue2Lm::restore_ar`)"
@@ -1108,8 +1151,39 @@ impl Yue2Lm {
         self.check_cache_step("positive", positive, 1)?;
         self.check_cache_step("negative", negative, 1)?;
 
-        let pos_start = positive.offset() as usize;
-        let neg_start = negative.offset() as usize;
+        Self::with_cfg_cache_rollback(
+            positive,
+            negative,
+            |positive, negative, pos_start, neg_start| {
+                if self.uses_batched_cfg_decode() {
+                    self.decode_cfg_batched(token, positive, negative, pos_start, neg_start)
+                } else {
+                    self.decode_cfg_sequential(token, positive, negative)
+                }
+            },
+        )
+    }
+
+    fn decode_cfg_sequential(
+        &self,
+        token: u32,
+        positive: &mut StaticKvCache,
+        negative: &mut StaticKvCache,
+    ) -> gen_core::Result<Tensor> {
+        let pos_logits = self.forward_last(&[token], positive)?;
+        let neg_logits = self.forward_last(&[token], negative)?;
+        Tensor::stack(&[&pos_logits, &neg_logits], 0).map_err(backend("forward"))
+    }
+
+    fn decode_cfg_batched(
+        &self,
+        token: u32,
+        positive: &mut StaticKvCache,
+        negative: &mut StaticKvCache,
+        pos_start: usize,
+        neg_start: usize,
+    ) -> gen_core::Result<Tensor> {
+        let err = backend("forward");
         let input = Tensor::from_slice(&[token, token], (2, 1), &self.device).map_err(&err)?;
         let mut x = embed(&self.embed_tokens, &input).map_err(backend("embed"))?;
         let (cos, sin) = self.cfg_rope_tables(pos_start, neg_start)?;
@@ -1684,11 +1758,132 @@ mod tests {
         assert!(lm.decode_cfg(42, &mut pos, &mut bad_layers).is_err());
         assert_eq!(pos.offset(), 1);
 
+        // Desynchronized per-layer offsets fail before touching either cache.
+        let mut skewed = lm.new_cache(4).unwrap();
+        let kv = Tensor::zeros(
+            (1, lm.config().num_key_value_heads, 1, lm.config().head_dim),
+            lm.dtype(),
+            lm.device(),
+        )
+        .unwrap();
+        skewed.update(0, &kv, &kv).unwrap();
+        assert_eq!(skewed.layer_offset(0), 1);
+        assert_eq!(skewed.layer_offset(1), 0);
+        let err = lm.decode_cfg(42, &mut pos, &mut skewed).unwrap_err();
+        assert!(
+            err.to_string().contains("offset"),
+            "unexpected error for skewed negative cache: {err}"
+        );
+        assert_eq!(pos.offset(), 1);
+        assert_eq!(skewed.layer_offset(0), 1);
+        assert_eq!(skewed.layer_offset(1), 0);
+        let err = lm.decode_cfg(42, &mut skewed, &mut neg_ok).unwrap_err();
+        assert!(
+            err.to_string().contains("offset"),
+            "unexpected error for skewed positive cache: {err}"
+        );
+        assert_eq!(neg_ok.offset(), 1);
+        assert_eq!(skewed.layer_offset(0), 1);
+        assert_eq!(skewed.layer_offset(1), 0);
+
         // Offloaded AR path fails before touching either cache.
         lm.offload_ar().unwrap();
         assert!(lm.decode_cfg(42, &mut pos, &mut neg_ok).is_err());
         assert_eq!(pos.offset(), 1);
         assert_eq!(neg_ok.offset(), 1);
+    }
+
+    #[test]
+    fn cfg_decode_fp8_guard_selects_independent_b1_only_when_fp8_active() {
+        assert!(Yue2Lm::cfg_decode_is_batched(false));
+        assert!(!Yue2Lm::cfg_decode_is_batched(true));
+        let lm = synthetic::model(MotPaths::Ar);
+        assert!(lm.uses_batched_cfg_decode());
+    }
+
+    #[test]
+    fn cfg_cache_rollback_restores_uniform_offsets_on_mid_forward_error() {
+        let cfg = synthetic::config();
+        let mut pos = StaticKvCache::new(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            6,
+            DType::F32,
+            &Device::Cpu,
+        )
+        .unwrap();
+        let mut neg = StaticKvCache::new(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            6,
+            DType::F32,
+            &Device::Cpu,
+        )
+        .unwrap();
+        pos.advance(2).unwrap();
+        neg.advance(1).unwrap();
+        let pos_addrs: Vec<_> = (0..cfg.num_hidden_layers)
+            .map(|i| pos.storage_addresses(i).unwrap())
+            .collect();
+        let neg_addrs: Vec<_> = (0..cfg.num_hidden_layers)
+            .map(|i| neg.storage_addresses(i).unwrap())
+            .collect();
+        let kv = Tensor::zeros(
+            (1, cfg.num_key_value_heads, 1, cfg.head_dim),
+            DType::F32,
+            &Device::Cpu,
+        )
+        .unwrap();
+
+        // Mid-layer batched failure: layer 0 advanced on both caches, layer 1 did not.
+        let res: gen_core::Result<()> = Yue2Lm::with_cfg_cache_rollback(
+            &mut pos,
+            &mut neg,
+            |pos, neg, pos_start, neg_start| {
+                assert_eq!((pos_start, neg_start), (2, 1));
+                pos.update(0, &kv, &kv).unwrap();
+                neg.update(0, &kv, &kv).unwrap();
+                Err(gen_core::Error::Msg("simulated mid-layer failure".into()))
+            },
+        );
+        assert!(res.is_err());
+        for i in 0..cfg.num_hidden_layers {
+            assert_eq!(pos.layer_offset(i), 2);
+            assert_eq!(neg.layer_offset(i), 1);
+            assert_eq!(pos.storage_addresses(i).unwrap(), pos_addrs[i]);
+            assert_eq!(neg.storage_addresses(i).unwrap(), neg_addrs[i]);
+        }
+
+        // Sequential-fallback failure: positive completed all layers, negative failed after layer 0.
+        let res: gen_core::Result<()> =
+            Yue2Lm::with_cfg_cache_rollback(&mut pos, &mut neg, |pos, neg, _, _| {
+                pos.advance(1).unwrap();
+                neg.update(0, &kv, &kv).unwrap();
+                Err(gen_core::Error::Msg(
+                    "simulated second-branch failure".into(),
+                ))
+            });
+        assert!(res.is_err());
+        for i in 0..cfg.num_hidden_layers {
+            assert_eq!(pos.layer_offset(i), 2);
+            assert_eq!(neg.layer_offset(i), 1);
+        }
+
+        // Successful step preserves both caches' advances.
+        Yue2Lm::with_cfg_cache_rollback(&mut pos, &mut neg, |pos, neg, _, _| {
+            pos.advance(1).unwrap();
+            neg.advance(1).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for i in 0..cfg.num_hidden_layers {
+            assert_eq!(pos.layer_offset(i), 3);
+            assert_eq!(neg.layer_offset(i), 2);
+        }
     }
 
     /// Batched `[2, 1, H]` CFG decode reusing the two existing `positive` / `negative`
