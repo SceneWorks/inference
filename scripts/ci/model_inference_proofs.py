@@ -2080,6 +2080,10 @@ def main() -> int:
                 if args.binding_env is None:
                     raise ValueError('dispatch SenseNova through the real-weights model-inference-proofs bridge')
                 asset_setup = 'sensenova-loop'
+            if any('SCENEWORKS_QWEN4_LORA_FIXTURE' in row.get('required_environment', []) for row in rows):
+                if asset_setup != 'none':
+                    raise ValueError('the Qwen4 LoRA oracle cannot combine with another asset setup')
+                asset_setup = 'qwen4-lora-fixture'
             plan = {'runner': runner, 'asset_setup': asset_setup, 'backend': args.backend, 'request': value, 'selected': len(rows),
                     'bindings': [identity(row) for row in rows]}
             if hub_snapshots:

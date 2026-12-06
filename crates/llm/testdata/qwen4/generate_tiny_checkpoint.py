@@ -199,11 +199,11 @@ def official_tensors(model, mtp, config):
     return tensors
 
 
-def save_checkpoint(tensors, config):
+def save_checkpoint(tensors, config, destination=TINY):
     """Three files, with the lookup table's shards divided between the first two."""
-    if TINY.exists():
-        shutil.rmtree(TINY)
-    TINY.mkdir()
+    if destination == TINY and destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir()
 
     def file_of(name):
         if match := re.search(r"shard_(\d+)", name):
@@ -214,12 +214,12 @@ def save_checkpoint(tensors, config):
     for part in range(3):
         file = f"model-{part + 1:05}-of-00003.safetensors"
         chosen = {n: t for n, t in tensors.items() if file_of(n) == part}
-        save_file(chosen, TINY / file, metadata={"format": "pt"})
+        save_file(chosen, destination / file, metadata={"format": "pt"})
         weight_map |= dict.fromkeys(chosen, file)
     size = sum(t.numel() * t.element_size() for t in tensors.values())
     index = {"metadata": {"total_size": size}, "weight_map": dict(sorted(weight_map.items()))}
-    (TINY / "model.safetensors.index.json").write_text(json.dumps(index, indent=2) + "\n")
-    (TINY / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    (destination / "model.safetensors.index.json").write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+    (destination / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
 
 def cases(generator):
