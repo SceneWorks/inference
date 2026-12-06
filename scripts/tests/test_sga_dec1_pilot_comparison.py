@@ -105,6 +105,35 @@ def _write_verified_file(path, payload):
 
 
 class Dec1PilotComparisonTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The workspace job checks out only the candidate commit. Give the
+        # metadata tests their own history and exercise Git's actual ancestry check.
+        root = Path(cls.enterClassContext(TemporaryDirectory())).resolve()
+
+        def git(*args):
+            return paired.git(root, "-c", "user.name=Proof test", "-c", "user.email=test@localhost",
+                              "-c", "commit.gpgsign=false", *args)
+
+        git("init", "-q")
+        git("commit", "--allow-empty", "-qm", "common ancestor")
+        common = git("rev-parse", "HEAD")
+        git("commit", "--allow-empty", "-qm", "divergent commit")
+        cls.divergent = git("rev-parse", "HEAD")
+        git("checkout", "-q", "--detach", common)
+        git("commit", "--allow-empty", "-qm", "baseline")
+        cls.base = git("rev-parse", "HEAD")
+        (root / "candidate.txt").write_text("candidate\n", encoding="utf-8")
+        git("add", "candidate.txt")
+        git("commit", "-qm", "candidate")
+        cls.head = git("rev-parse", "HEAD")
+        cls.base_tree = git("rev-parse", cls.base + "^{tree}")
+        cls.head_tree = git("rev-parse", cls.head + "^{tree}")
+
+        cls.enterClassContext(patch.object(pilots, "ROOT", root))
+        cls.enterClassContext(patch.object(pilots, "BASE", cls.base))
+        cls.enterClassContext(patch.object(proof, "ROOT", root))
+
     def test_validate_request_routes_mlx_nax_and_cuda_card_free_or_named(self):
         self.assertEqual(
             pilots.validate_request("mlx", {"selection": "sga-dec1-pilots", "profile": "supra2", "runner": "nax"}).package("mlx"),
@@ -139,41 +168,35 @@ class Dec1PilotComparisonTests(unittest.TestCase):
                 pilots.validate_request(backend, bad)
 
     def test_plan_builds_valid_contract_for_all_four_pilot_combinations(self):
-        head = paired.git(pilots.ROOT, "rev-parse", "HEAD")
-        tree = paired.git(pilots.ROOT, "rev-parse", head + "^{tree}")
-        with patch.object(proof, "repository_identity", return_value={"revision": head, "tree": tree}):
-            for backend, profile, req in (
-                ("mlx", "supra2", {"selection": "sga-dec1-pilots", "profile": "supra2", "runner": "nax"}),
-                ("mlx", "flux3", {"selection": "sga-dec1-pilots", "profile": "flux3", "runner": "nax"}),
-                ("candle-cuda", "supra2", {"selection": "sga-dec1-pilots", "profile": "supra2"}),
-                ("candle-cuda", "flux3", {"selection": "sga-dec1-pilots", "profile": "flux3", "cuda_device_uuid": UUID}),
-            ):
-                contract = pilots.plan(backend, req, head)
-                self.assertEqual(contract["protocol"], pilots.PROTOCOL)
-                self.assertEqual(contract["asset_setup"], pilots.ASSET_SETUP)
-                self.assertEqual(contract["base"]["revision"], pilots.BASE)
-                self.assertEqual(contract["head"]["revision"], head)
-                self.assertEqual(contract["overlay_sha256"]["base"], contract["overlay_sha256"]["head"])
-                self.assertEqual(contract["expected_samples"], [name for name, _ in pilots.SAMPLES])
-                if backend == "mlx":
-                    self.assertEqual(contract["runner"], proof.NAX_ROUTES["nax"]["labels"])
-                else:
-                    self.assertEqual(contract["runner"], proof.RUNNERS["candle-cuda"])
-                    self.assertEqual(contract["settings"]["pool_cap_bytes"], pilots.POOL_CAP_BYTES[profile])
+        for backend, profile, req in (
+            ("mlx", "supra2", {"selection": "sga-dec1-pilots", "profile": "supra2", "runner": "nax"}),
+            ("mlx", "flux3", {"selection": "sga-dec1-pilots", "profile": "flux3", "runner": "nax"}),
+            ("candle-cuda", "supra2", {"selection": "sga-dec1-pilots", "profile": "supra2"}),
+            ("candle-cuda", "flux3", {"selection": "sga-dec1-pilots", "profile": "flux3", "cuda_device_uuid": UUID}),
+        ):
+            contract = pilots.plan(backend, req, self.head)
+            self.assertEqual(contract["protocol"], pilots.PROTOCOL)
+            self.assertEqual(contract["asset_setup"], pilots.ASSET_SETUP)
+            self.assertEqual(contract["base"], {"revision": self.base, "tree": self.base_tree})
+            self.assertEqual(contract["head"], {"revision": self.head, "tree": self.head_tree})
+            self.assertEqual(contract["overlay_sha256"]["base"], contract["overlay_sha256"]["head"])
+            self.assertEqual(contract["expected_samples"], [name for name, _ in pilots.SAMPLES])
+            if backend == "mlx":
+                self.assertEqual(contract["runner"], proof.NAX_ROUTES["nax"]["labels"])
+            else:
+                self.assertEqual(contract["runner"], proof.RUNNERS["candle-cuda"])
+                self.assertEqual(contract["settings"]["pool_cap_bytes"], pilots.POOL_CAP_BYTES[profile])
 
     def test_plan_cli_prints_valid_json_for_card_free_cuda_and_mlx(self):
-        head = paired.git(pilots.ROOT, "rev-parse", "HEAD")
-        tree = paired.git(pilots.ROOT, "rev-parse", head + "^{tree}")
         for backend, req in (
             ("mlx", {"selection": "sga-dec1-pilots", "profile": "flux3", "runner": "nax"}),
             ("candle-cuda", {"selection": "sga-dec1-pilots", "profile": "supra2"}),
         ):
             buf = io.StringIO()
             with patch.dict(os.environ, {"TEST_REQ": json.dumps(req)}), \
-                 patch.object(proof, "repository_identity", return_value={"revision": head, "tree": tree}), \
                  patch.object(sys, "argv", [
                      "sga_dec1_pilot_comparison.py", "--plan", "--backend", backend,
-                     "--request-env", "TEST_REQ", "--expected-sha", head,
+                     "--request-env", "TEST_REQ", "--expected-sha", self.head,
                  ]), \
                  redirect_stdout(buf):
                 pilots.main()
@@ -182,19 +205,12 @@ class Dec1PilotComparisonTests(unittest.TestCase):
             self.assertEqual(parsed["asset_setup"], pilots.ASSET_SETUP)
 
     def test_plan_refuses_non_descendant_or_base_head(self):
+        request = {"selection": "sga-dec1-pilots", "profile": "supra2", "runner": "nax"}
         with self.assertRaisesRegex(ValueError, "checked-out repository revision"):
-            pilots.plan(
-                "mlx",
-                {"selection": "sga-dec1-pilots", "profile": "supra2", "runner": "nax"},
-                pilots.BASE,
-            )
-        with patch.object(proof, "repository_identity", return_value={"revision": pilots.BASE, "tree": "x"}):
-            with self.assertRaisesRegex(ValueError, "baseline"):
-                pilots.plan(
-                    "mlx",
-                    {"selection": "sga-dec1-pilots", "profile": "supra2", "runner": "nax"},
-                    pilots.BASE,
-                )
+            pilots.plan("mlx", request, self.base)
+        for baseline in (self.head, self.divergent):
+            with patch.object(pilots, "BASE", baseline), self.assertRaisesRegex(ValueError, "baseline"):
+                pilots.plan("mlx", request, self.head)
 
     def test_overlay_builder_injects_common_and_cuda_pool_cap_cleanly(self):
         for profile in pilots.PROFILES:
@@ -333,11 +349,8 @@ class Dec1PilotComparisonTests(unittest.TestCase):
             pilots.summarize(dict(reversed(list(obs.items()))), preflight)
 
     def test_verify_roundtrip_and_tamper_refusal(self):
-        head = paired.git(pilots.ROOT, "rev-parse", "HEAD")
-        tree = paired.git(pilots.ROOT, "rev-parse", head + "^{tree}")
         req = {"selection": "sga-dec1-pilots", "profile": "supra2", "runner": "nax"}
-        with patch.object(proof, "repository_identity", return_value={"revision": head, "tree": tree}):
-            contract = pilots.plan("mlx", req, head)
+        contract = pilots.plan("mlx", req, self.head)
         profile = pilots.validate_request("mlx", req)
         toolchain = {
             "rustc_version": "rustc 1.96.0",
@@ -410,11 +423,8 @@ class Dec1PilotComparisonTests(unittest.TestCase):
                 os.environ.update(old_env)
 
     def test_verify_allows_clean_card_selection_refusal_and_blocks_fake_claim(self):
-        head = paired.git(pilots.ROOT, "rev-parse", "HEAD")
-        tree = paired.git(pilots.ROOT, "rev-parse", head + "^{tree}")
         req = {"selection": "sga-dec1-pilots", "profile": "flux3"}
-        with patch.object(proof, "repository_identity", return_value={"revision": head, "tree": tree}):
-            contract = pilots.plan("candle-cuda", req, head)
+        contract = pilots.plan("candle-cuda", req, self.head)
         profile = pilots.validate_request("candle-cuda", req)
         refusal = {
             "rule": CARD_SELECTION_RULE,
