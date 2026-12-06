@@ -78,9 +78,7 @@ def unpack_ci_bundle(output: Path, tag: str, commit: str) -> dict:
         members = zipped.namelist()
         if len(members) != len(names) or set(members) != names:
             raise ValueError("tag CI ZIP must contain exactly the canonical release bundle files")
-        for name in sorted(names):
-            with zipped.open(name) as source, (bundle / name).open("xb") as destination:
-                shutil.copyfileobj(source, destination)
+        zipped.extractall(bundle, members=sorted(names))
     # Check the exact checksum target set before handing the files to the standard verifier.
     lines = (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     entries = [re.fullmatch(r"([a-f0-9]{64})  ([^/\\]+)", line) for line in lines]
@@ -312,7 +310,7 @@ def main() -> int:
     parser.add_argument("action", choices=("prepare", "run"))
     parser.add_argument("--backend", required=True, choices=TARGETS)
     parser.add_argument("--output", required=True, type=lambda path: Path(path).resolve())
-    parser.add_argument("--tag", default=(ROOT / "release/VERSION").read_text().strip().split("-rc.")[0])
+    parser.add_argument("--tag", default=(ROOT / "release/VERSION").read_text(encoding="utf-8").strip().split("-rc.")[0])
     parser.add_argument("--preflight", action="store_true", help="generate and validate Cargo metadata without fetching or executing the runtime")
     args = parser.parse_args()
     try:
