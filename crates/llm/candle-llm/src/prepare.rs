@@ -752,8 +752,11 @@ fn has_foreign_vision_config(config_json: &Path) -> bool {
         .ok()
         .and_then(|t| serde_json::from_str::<Json>(&t).ok())
         .is_some_and(|v| {
-            v.get("vision_config").is_some()
-                && !matches!(Architecture::from_config(&v), Ok(Architecture::Qwen35))
+            v.get("vision_config").is_some_and(|vc| !vc.is_null())
+                && !matches!(
+                    Architecture::from_config(&v),
+                    Ok(Architecture::Qwen35 | Architecture::Gemma4)
+                )
         })
 }
 

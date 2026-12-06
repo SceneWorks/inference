@@ -58,7 +58,11 @@ use crate::decode::step_profile::part;
 use crate::error::{Error, Result};
 use crate::primitives::fused;
 use crate::primitives::host_sync::note_host_sync;
-use crate::primitives::nn::{sigmoid_round_once, swiglu, swiglu_round_once};
+use crate::primitives::nn::{
+    gelu, rms_norm, rms_norm_unscaled, sigmoid_round_once, swiglu, swiglu_round_once,
+};
+#[cfg(test)]
+use crate::primitives::projection::ProjectionKind;
 use crate::primitives::projection::{Projection, WeightCensus};
 
 /// The most tokens a step may route through a device dispatch. Decode steps (one token per
@@ -173,8 +177,18 @@ fn host_reads_stall(device: &Device) -> bool {
         || FORCE_DEVICE_DISPATCH.with(Cell::get)
 }
 
-/// A SwiGLU MLP over three projections: a routed expert of a bank Candle cannot stack, or the
-/// always-on shared expert.
+/// Elementwise gated activation applied between an expert's gate and up projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ExpertActivation {
+    /// `silu(gate) * up` (Qwen2-MoE, Qwen3.6-MoE, DeepSeek-V2).
+    #[default]
+    Silu,
+    /// `gelu_pytorch_tanh(gate) * up` (Gemma 4 26B-A4B).
+    GeluApprox,
+}
+
+/// A SwiGLU/GeGLU MLP over three projections: a routed expert of a bank Candle cannot stack, or
+/// the always-on shared expert.
 pub struct SwiGlu {
     /// Gate projection.
     pub gate: Projection,
@@ -185,11 +199,22 @@ pub struct SwiGlu {
 }
 
 impl SwiGlu {
-    /// `down(silu(gate(x)) · up(x))`, the SiLU as in [`SparseMoe::round_once`].
+    /// `down(act(gate(x)) · up(x))`, using `silu` and `round_once` as in [`SparseMoe::round_once`].
     fn forward(&self, x: &Tensor, round_once: bool) -> Result<Tensor> {
+        self.forward_with(x, ExpertActivation::Silu, round_once)
+    }
+
+    /// `down(act(gate(x)) · up(x))` under explicit gated [`ExpertActivation`].
+    fn forward_with(
+        &self,
+        x: &Tensor,
+        activation: ExpertActivation,
+        round_once: bool,
+    ) -> Result<Tensor> {
         let g = self.gate.forward(x)?;
         let up = self.up.forward(x)?;
-        self.down.forward(&activated(&g, &up, round_once)?)
+        self.down
+            .forward(&activated_with(&g, &up, activation, round_once)?)
     }
 
     /// Add the three projections to a census.
@@ -236,11 +261,21 @@ enum Layout {
 
 /// The routed experts: their layout, plus — for a CUDA bank the indexed kernels serve — the
 /// gate / up / down expert-address tables they read the weights through.
-struct ExpertBank {
+pub(crate) struct ExpertBank {
     layout: Layout,
     /// The indexed tables, or why the bank has none (a stable label: `not_cuda`, `prism`,
     /// `mixed`, `format`, ...).
     indexed: std::result::Result<Box<[IndexedExperts; 3]>, &'static str>,
+    /// Whether a gathered dispatch on CUDA (the indexed kernels refused) was logged.
+    gather_noted: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct RoutedDispatch {
+    kind: Dispatch,
+    activation: ExpertActivation,
+    round_once: bool,
+    dtype: DType,
 }
 
 /// How a step's routed experts are dispatched.
@@ -326,7 +361,7 @@ fn gemv_err(e: MoeGemvError) -> Error {
 }
 
 impl ExpertBank {
-    fn new(experts: Vec<SwiGlu>) -> Result<Self> {
+    pub(crate) fn new(experts: Vec<SwiGlu>) -> Result<Self> {
         let dense = |p: &Projection| match p {
             Projection::Dense(l) if l.bias().is_none() => Some(l.weight().clone()),
             _ => None,
@@ -341,6 +376,7 @@ impl ExpertBank {
             return Ok(Self {
                 layout: Layout::PerExpert(experts),
                 indexed,
+                gather_noted: AtomicBool::new(false),
             });
         }
         let mut parts: [Vec<Tensor>; 3] = Default::default();
@@ -350,11 +386,29 @@ impl ExpertBank {
             }
         }
         let [gate, up, down] = parts;
-        let (gate, up, down) = (
+        Self::build_stacked(
             Tensor::stack(&gate, 0)?,
             Tensor::stack(&up, 0)?,
             Tensor::stack(&down, 0)?,
-        );
+        )
+    }
+
+    pub(crate) fn from_dense_stacks(gate: Tensor, up: Tensor, down: Tensor) -> Result<Self> {
+        let (ng, _, hg) = gate.dims3()?;
+        let (nu, _, hu) = up.dims3()?;
+        let (nd, hd, _) = down.dims3()?;
+        if ng == 0 || ng != nu || ng != nd || hg != hu || hg != hd {
+            return Err(Error::Config(format!(
+                "inconsistent dense expert stack shapes: gate={:?}, up={:?}, down={:?}",
+                gate.dims(),
+                up.dims(),
+                down.dims()
+            )));
+        }
+        Self::build_stacked(gate, up, down)
+    }
+
+    fn build_stacked(gate: Tensor, up: Tensor, down: Tensor) -> Result<Self> {
         let indexed = indexed_bank([&gate, &up, &down].map(|w| match IndexedExperts::dense(w) {
             Ok(bank) => Ok(Ok(bank)),
             Err(MoeGemvError::Refused(r)) => Ok(Err(r.label())),
@@ -363,7 +417,15 @@ impl ExpertBank {
         Ok(Self {
             layout: Layout::Stacked { gate, up, down },
             indexed,
+            gather_noted: AtomicBool::new(false),
         })
+    }
+
+    fn num_experts(&self) -> usize {
+        match &self.layout {
+            Layout::Stacked { gate, .. } => gate.dim(0).unwrap_or(0),
+            Layout::PerExpert(experts) => experts.len(),
+        }
     }
 
     /// Expert `e`'s `part` applied to `x` `[n, in]`.
@@ -382,15 +444,195 @@ impl ExpertBank {
         }
     }
 
-    /// Expert `e`'s SwiGLU on `x` `[n, hidden]`.
-    fn expert(&self, e: usize, x: &Tensor, round_once: bool) -> Result<Tensor> {
+    /// Expert `e`'s gated MLP on `x` `[n, hidden]`.
+    fn expert(
+        &self,
+        e: usize,
+        x: &Tensor,
+        activation: ExpertActivation,
+        round_once: bool,
+    ) -> Result<Tensor> {
         match &self.layout {
             Layout::Stacked { .. } => {
                 let g = self.project(e, ExpertPart::Gate, x)?;
                 let up = self.project(e, ExpertPart::Up, x)?;
-                self.project(e, ExpertPart::Down, &activated(&g, &up, round_once)?)
+                self.project(
+                    e,
+                    ExpertPart::Down,
+                    &activated_with(&g, &up, activation, round_once)?,
+                )
             }
-            Layout::PerExpert(experts) => experts[e].forward(x, round_once),
+            Layout::PerExpert(experts) => experts[e].forward_with(x, activation, round_once),
+        }
+    }
+
+    #[cfg(test)]
+    fn expert_kind(&self, e: usize, part: ExpertPart) -> ProjectionKind {
+        match &self.layout {
+            Layout::Stacked { .. } => ProjectionKind::Dense,
+            Layout::PerExpert(experts) => experts[e].part(part).kind(),
+        }
+    }
+
+    fn push_devices(&self, out: &mut Vec<Device>) {
+        match &self.layout {
+            Layout::Stacked { gate, .. } => out.push(gate.device().clone()),
+            Layout::PerExpert(experts) => {
+                for expert in experts {
+                    for p in [&expert.gate, &expert.up, &expert.down] {
+                        if let Some(dev) = p.device() {
+                            out.push(dev);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn record(&self, census: &mut WeightCensus) {
+        match &self.layout {
+            Layout::Stacked { gate, up, down } => {
+                for w in [gate, up, down] {
+                    let experts = w.dim(0).unwrap_or(0) as u64;
+                    let tally = &mut census.projections.dense;
+                    tally.count += experts;
+                    tally.params += w.elem_count() as u64;
+                    tally.resident_bytes += (w.elem_count() * w.dtype().size_in_bytes()) as u64;
+                }
+            }
+            Layout::PerExpert(experts) => {
+                for expert in experts {
+                    expert.record(census);
+                }
+            }
+        }
+    }
+
+    fn device_dispatch(&self, act: DType, t: usize, num_experts: usize) -> Dispatch {
+        if t <= DEVICE_DISPATCH_MAX_ROWS.max(num_experts) && self.indexed_refusal(act).is_none() {
+            return Dispatch::Indexed;
+        }
+        match self.layout {
+            Layout::Stacked { .. } if t <= DEVICE_DISPATCH_MAX_ROWS => Dispatch::Gathered,
+            _ => Dispatch::Grouped,
+        }
+    }
+
+    fn effective_dispatch(
+        &self,
+        device: &Device,
+        act: DType,
+        t: usize,
+        num_experts: usize,
+    ) -> Dispatch {
+        if FORCE_GROUPED_DISPATCH.with(Cell::get) || !host_reads_stall(device) {
+            Dispatch::Grouped
+        } else {
+            self.device_dispatch(act, t, num_experts)
+        }
+    }
+
+    fn graph_refusal(&self, act: DType, num_experts: usize) -> Option<&'static str> {
+        (self.device_dispatch(act, DEVICE_DISPATCH_MAX_ROWS, num_experts) == Dispatch::Grouped)
+            .then(|| host_dispatch_reason(self.indexed_refusal(act)))
+    }
+
+    fn indexed_table_bytes(&self) -> usize {
+        self.indexed.as_ref().map_or(0, |banks| {
+            banks.iter().map(IndexedExperts::table_bytes).sum()
+        })
+    }
+
+    fn forward_bytes(&self, act: DType, top_k: usize, rows: usize) -> u64 {
+        let gathered = self.gathered_bytes_per_token(act, top_k);
+        let routed = self.routed_bytes_per_token(act, top_k);
+        routed
+            .saturating_mul(rows as u64)
+            .max(gathered.saturating_mul(rows.min(DEVICE_DISPATCH_MAX_ROWS) as u64))
+    }
+
+    /// Group the routed `(token, weight)` pairs per expert on the host, run each expert on just
+    /// its tokens, and `index_add` the weighted outputs back.
+    fn dispatch_grouped(
+        &self,
+        num_experts: usize,
+        xf: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+        activation: ExpertActivation,
+        round_once: bool,
+    ) -> Result<Tensor> {
+        let (t, h) = xf.dims2()?;
+        let (dtype, device) = (xf.dtype(), xf.device());
+        let mut routed: Vec<Vec<(u32, f32)>> = vec![Vec::new(); num_experts];
+        for (ti, row) in read_routes(ids, weights)?.into_iter().enumerate() {
+            for (e, w) in row {
+                routed[e as usize].push((ti as u32, w));
+            }
+        }
+        let mut out = Tensor::zeros((t, h), dtype, device)?;
+        for (e, toks) in routed.iter().enumerate() {
+            if toks.is_empty() {
+                continue;
+            }
+            let n = toks.len();
+            let idx = Tensor::from_vec(
+                toks.iter().map(|&(ti, _)| ti).collect::<Vec<u32>>(),
+                (n,),
+                device,
+            )?;
+            let wts = Tensor::from_vec(
+                toks.iter().map(|&(_, w)| w).collect::<Vec<f32>>(),
+                (n, 1),
+                device,
+            )?
+            .to_dtype(dtype)?;
+            let xe = xf.index_select(&idx, 0)?; // [n, h]
+            let ye = self
+                .expert(e, &xe, activation, round_once)?
+                .broadcast_mul(&wts)?; // [n, h]
+            out = out.index_add(&idx, &ye, 0)?;
+        }
+        Ok(out)
+    }
+
+    fn dispatch_routed(
+        &self,
+        xf: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+        dispatch: RoutedDispatch,
+    ) -> Result<Tensor> {
+        match (dispatch.kind, &self.layout) {
+            (Dispatch::Gathered, Layout::Stacked { gate, up, down }) => {
+                if xf.device().is_cuda() && !self.gather_noted.swap(true, Ordering::Relaxed) {
+                    // On CUDA the indexed kernels serve every stacked bank; a gather there means
+                    // they were refused (a compile failure) — said once per block, by name.
+                    tracing::warn!(
+                        cause = self.indexed_refusal(dispatch.dtype).unwrap_or("unknown"),
+                        "MoE experts gathered by index_select on CUDA: the indexed kernels are \
+                         unavailable"
+                    );
+                }
+                bump(&DEVICE_DISPATCHES);
+                bump(&EXPERT_GATHERS);
+                dispatch_stacked(
+                    xf,
+                    ids,
+                    weights,
+                    [gate, up, down],
+                    dispatch.activation,
+                    dispatch.round_once,
+                )
+            }
+            _ => self.dispatch_grouped(
+                self.num_experts(),
+                xf,
+                ids,
+                weights,
+                dispatch.activation,
+                dispatch.round_once,
+            ),
         }
     }
 
@@ -526,8 +768,6 @@ pub struct SparseMoe {
     /// activation dtype once, as the reference of Qwen4 does, and not by Candle's kernel of the
     /// dtype, which rounds after every step.
     pub(crate) round_once: bool,
-    /// Whether a gathered dispatch on CUDA (the indexed kernels refused) was logged.
-    gather_noted: AtomicBool,
 }
 
 impl SparseMoe {
@@ -577,7 +817,6 @@ impl SparseMoe {
             shared_gate,
             routing,
             round_once: false,
-            gather_noted: AtomicBool::new(false),
         })
     }
 
@@ -595,30 +834,26 @@ impl SparseMoe {
         self.routing.experts_per_tok.clamp(1, self.num_experts)
     }
 
-    /// The device dispatch a `t`-row step takes on a GPU, or [`Dispatch::Grouped`]: indexed when
-    /// the indexed kernels serve the bank, else gathered for a stacked bank and a decode-sized step.
-    /// The one dispatch decision — [`forward`](Self::forward) and
-    /// [`graph_refusal`](Self::graph_refusal) both read it.
+    #[cfg(test)]
     fn device_dispatch(&self, t: usize) -> Dispatch {
-        if self.indexes(t) && self.bank.indexed_refusal(self.dtype).is_none() {
-            return Dispatch::Indexed;
-        }
-        match self.bank.layout {
-            Layout::Stacked { .. } if t <= DEVICE_DISPATCH_MAX_ROWS => Dispatch::Gathered,
-            _ => Dispatch::Grouped,
-        }
+        self.bank.device_dispatch(self.dtype, t, self.num_experts)
     }
 
-    /// Whether `t` rows are few enough for the indexed kernels: a decode step, or a piece of a prompt
-    /// with at most a row per expert.
-    ///
-    /// The grouped dispatch issues about fifteen operations for every expert any row is routed to,
-    /// and a hundred rows reach most of them. On an RTX PRO 6000 the 40 layers of Qwen4-35B, 256
-    /// experts each, took 0.7 to 1 s for the hundred new tokens of a conversation's next turn. An
-    /// indexed row costs about 0.8 ms there in steps of one to four, so as many rows as experts should
-    /// take about 0.2 s.
+    #[cfg(test)]
     fn indexes(&self, t: usize) -> bool {
         t <= DEVICE_DISPATCH_MAX_ROWS.max(self.num_experts)
+    }
+
+    #[cfg(test)]
+    fn dispatch_grouped(&self, xf: &Tensor, ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
+        self.bank.dispatch_grouped(
+            self.num_experts,
+            xf,
+            ids,
+            weights,
+            ExpertActivation::Silu,
+            self.round_once,
+        )
     }
 
     /// Why a decode step through this block cannot be captured as a CUDA graph, if it cannot: a
@@ -627,8 +862,7 @@ impl SparseMoe {
     /// serve the bank, `moe_expert_host_dispatch:<cause>` ([`HOST_DISPATCH_REASONS`]), so it reaches
     /// `graph_support`, the runner's fallback reason and the decode report by name.
     pub fn graph_refusal(&self) -> Option<&'static str> {
-        (self.device_dispatch(DEVICE_DISPATCH_MAX_ROWS) == Dispatch::Grouped)
-            .then(|| host_dispatch_reason(self.indexed_refusal()))
+        self.bank.graph_refusal(self.dtype, self.num_experts)
     }
 
     /// Why the indexed kernels do not serve this block's experts (`not_cuda`, `prism`, `mixed`,
@@ -643,9 +877,7 @@ impl SparseMoe {
     /// [`IndexedExperts::table_bytes`]) — `0` without them. A load prices at most
     /// `3 · experts · MAX_TABLE_BYTES_PER_EXPERT` per MoE layer for them.
     pub fn indexed_table_bytes(&self) -> usize {
-        self.bank.indexed.as_ref().map_or(0, |banks| {
-            banks.iter().map(IndexedExperts::table_bytes).sum()
-        })
+        self.bank.indexed_table_bytes()
     }
 
     /// Device bytes a decode step through this block's routed experts allocates per token row
@@ -660,21 +892,11 @@ impl SparseMoe {
     /// gathered dispatch's expert copies only for the [`DEVICE_DISPATCH_MAX_ROWS`] rows that may
     /// take it.
     pub(crate) fn forward_bytes(&self, rows: usize) -> u64 {
-        let gathered = self.bank.gathered_bytes_per_token(self.dtype, self.top_k());
-        let routed = self.bank.routed_bytes_per_token(self.dtype, self.top_k());
-        routed
-            .saturating_mul(rows as u64)
-            .max(gathered.saturating_mul(rows.min(DEVICE_DISPATCH_MAX_ROWS) as u64))
+        self.bank.forward_bytes(self.dtype, self.top_k(), rows)
     }
 
     /// Route every token on the device: the top-k expert ids `[t, k]` (u32, most probable first)
     /// and their f32 weights `[t, k]`, from `xf` `[t, hidden]`.
-    ///
-    /// The arithmetic is the pre-change host router's, op for op: an f32 softmax, the k most
-    /// probable experts, then either `p / Σ top-k p` (the sum taken in the same most-probable-first
-    /// order) or `p · routed_scaling_factor`. The host router clamped the sum at
-    /// `f32::MIN_POSITIVE`; it can never reach it — the top-k include the largest probability,
-    /// which is at least `1 / experts` — so no clamp is taken here.
     pub fn route(&self, xf: &Tensor) -> Result<(Tensor, Tensor)> {
         self.route_logits(&self.router_logits(xf)?)
     }
@@ -686,18 +908,9 @@ impl SparseMoe {
 
     fn route_logits(&self, logits: &Tensor) -> Result<(Tensor, Tensor)> {
         let k = self.top_k();
-        let probs = candle_nn::ops::softmax_last_dim(&logits.to_dtype(DType::F32)?)?;
-        let ids = probs
-            .arg_sort_last_dim(false)?
-            .narrow(1, 0, k)?
-            .contiguous()?; // [t, k]
-        let top = probs.gather(&ids, 1)?; // [t, k]
+        let (_, ids, top) = softmax_top_k(logits, k)?;
         let weights = if self.routing.norm_topk_prob {
-            let mut denom = top.narrow(1, 0, 1)?;
-            for j in 1..k {
-                denom = (denom + top.narrow(1, j, 1)?)?;
-            }
-            top.broadcast_div(&denom)?
+            normalize_top_k(&top, k)?
         } else {
             (top * f64::from(self.routing.routed_scaling_factor))?
         };
@@ -730,11 +943,9 @@ impl SparseMoe {
         let (b, s, h) = x.dims3()?;
         let t = b * s;
         let xf = x.reshape((t, h))?;
-        let dispatch = if FORCE_GROUPED_DISPATCH.with(Cell::get) || !host_reads_stall(xf.device()) {
-            Dispatch::Grouped
-        } else {
-            self.device_dispatch(t)
-        };
+        let dispatch = self
+            .bank
+            .effective_dispatch(xf.device(), self.dtype, t, self.num_experts);
         let timed = part("expert routing", x.device());
         let logits = self.router_logits(&xf)?;
         if let (Dispatch::Indexed, Ok(banks)) = (dispatch, &self.bank.indexed) {
@@ -743,7 +954,7 @@ impl SparseMoe {
             let timed = part("experts", x.device());
             bump(&DEVICE_DISPATCHES);
             bump(&INDEXED_DISPATCHES);
-            let y = indexed_outputs(&xf, &ids, banks, self.round_once)?;
+            let y = indexed_outputs(&xf, &ids, banks, ExpertActivation::Silu, self.round_once)?;
             drop(timed);
             let _timed = part("shared expert", x.device());
             let (shared, gate) = self.shared_expert(&xf)?;
@@ -755,23 +966,17 @@ impl SparseMoe {
         let (ids, weights) = self.route_logits(&logits)?;
         drop(timed);
         let timed = part("experts", x.device());
-        let routed = match (dispatch, &self.bank.layout) {
-            (Dispatch::Gathered, Layout::Stacked { gate, up, down }) => {
-                if xf.device().is_cuda() && !self.gather_noted.swap(true, Ordering::Relaxed) {
-                    // On CUDA the indexed kernels serve every stacked bank; a gather there means
-                    // they were refused (a compile failure) — said once per block, by name.
-                    tracing::warn!(
-                        cause = self.indexed_refusal().unwrap_or("unknown"),
-                        "MoE experts gathered by index_select on CUDA: the indexed kernels are \
-                         unavailable"
-                    );
-                }
-                bump(&DEVICE_DISPATCHES);
-                bump(&EXPERT_GATHERS);
-                dispatch_stacked(&xf, &ids, &weights, [gate, up, down], self.round_once)?
-            }
-            _ => self.dispatch_grouped(&xf, &ids, &weights)?,
-        };
+        let routed = self.bank.dispatch_routed(
+            &xf,
+            &ids,
+            &weights,
+            RoutedDispatch {
+                kind: dispatch,
+                activation: ExpertActivation::Silu,
+                round_once: self.round_once,
+                dtype: self.dtype,
+            },
+        )?;
         drop(timed);
         let _timed = part("shared expert", x.device());
         let (shared, gate) = self.shared_expert(&xf)?;
@@ -788,44 +993,6 @@ impl SparseMoe {
             self.shared.forward(xf, self.round_once)?,
             gate.map(|g| g.forward(xf)).transpose()?,
         ))
-    }
-
-    /// Group the routed (token, weight) pairs per expert on the host, run each expert on just its
-    /// tokens, and `index_add` the weighted outputs back.
-    fn dispatch_grouped(&self, xf: &Tensor, ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
-        let (t, h) = xf.dims2()?;
-        let (dtype, device) = (xf.dtype(), xf.device());
-        let mut routed: Vec<Vec<(u32, f32)>> = vec![Vec::new(); self.num_experts];
-        for (ti, row) in read_routes(ids, weights)?.into_iter().enumerate() {
-            for (e, w) in row {
-                routed[e as usize].push((ti as u32, w));
-            }
-        }
-        let mut out = Tensor::zeros((t, h), dtype, device)?;
-        for (e, toks) in routed.iter().enumerate() {
-            if toks.is_empty() {
-                continue;
-            }
-            let n = toks.len();
-            let idx = Tensor::from_vec(
-                toks.iter().map(|&(ti, _)| ti).collect::<Vec<u32>>(),
-                (n,),
-                device,
-            )?;
-            let wts = Tensor::from_vec(
-                toks.iter().map(|&(_, w)| w).collect::<Vec<f32>>(),
-                (n, 1),
-                device,
-            )?
-            .to_dtype(dtype)?;
-            let xe = xf.index_select(&idx, 0)?; // [n, h]
-            let ye = self
-                .bank
-                .expert(e, &xe, self.round_once)?
-                .broadcast_mul(&wts)?; // [n, h]
-            out = out.index_add(&idx, &ye, 0)?;
-        }
-        Ok(out)
     }
 
     /// Expert `e`'s `part` applied to `x` `[n, in]` — the per-expert view a test compares
@@ -847,10 +1014,7 @@ impl SparseMoe {
         e: usize,
         part: ExpertPart,
     ) -> crate::primitives::projection::ProjectionKind {
-        match &self.bank.layout {
-            Layout::Stacked { .. } => crate::primitives::projection::ProjectionKind::Dense,
-            Layout::PerExpert(experts) => experts[e].part(part).kind(),
-        }
+        self.bank.expert_kind(e, part)
     }
 
     /// Add the block's weights to a census. A stacked dense bank counts as its per-expert dense
@@ -862,24 +1026,289 @@ impl SparseMoe {
                 packed => census.projections.record(packed),
             }
         }
-        match &self.bank.layout {
-            Layout::Stacked { gate, up, down } => {
-                for w in [gate, up, down] {
-                    let experts = w.dim(0).unwrap_or(0) as u64;
-                    let tally = &mut census.projections.dense;
-                    tally.count += experts;
-                    tally.params += w.elem_count() as u64;
-                    tally.resident_bytes += (w.elem_count() * w.dtype().size_in_bytes()) as u64;
-                }
-            }
-            Layout::PerExpert(experts) => {
-                for expert in experts {
-                    expert.record(census);
-                }
-            }
-        }
+        self.bank.record(census);
         self.shared.record(census);
     }
+}
+
+/// Trace intermediates of a Gemma 4 MoE routing pass (for parity verification tests).
+#[cfg(test)]
+pub(crate) struct Gemma4MoeTrace {
+    pub(crate) router_logits: Tensor,
+    pub(crate) router_probs: Tensor,
+    pub(crate) topk_indices: Tensor,
+    pub(crate) topk_weights: Tensor,
+    pub(crate) moe_branch_out: Tensor,
+}
+
+/// Gemma 4 `enable_moe_block` sparse routed experts + router (`SW-7409`).
+///
+/// The parallel dense MLP lives on the owning decoder layer so the pre/post norms stay orthogonal,
+/// while this block owns the router (`rms_norm_unscaled -> * router.scale * hidden^-0.5 -> proj`,
+/// F32 softmax top-k normalization, `* per_expert_scale[topk]`), `pre_feedforward_layernorm_2`,
+/// the GeGLU expert bank, and `post_feedforward_layernorm_2`.
+pub struct Gemma4Moe {
+    router: Projection,
+    router_scale: Tensor,
+    per_expert_scale: Tensor,
+    pre_ff_ln_2: Tensor,
+    post_ff_ln_2: Tensor,
+    root_size: f64,
+    eps: f64,
+    dtype: DType,
+    bank: ExpertBank,
+    num_experts: usize,
+    top_k: usize,
+}
+
+impl Gemma4Moe {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_bank(
+        router: Projection,
+        router_scale: Tensor,
+        per_expert_scale: Tensor,
+        pre_ff_ln_2: Tensor,
+        post_ff_ln_2: Tensor,
+        bank: ExpertBank,
+        top_k: usize,
+        eps: f64,
+        dtype: DType,
+    ) -> Result<Self> {
+        let num_experts = bank.num_experts();
+        let (router_experts, hidden) = router.dims();
+        if num_experts == 0 || router_experts != num_experts {
+            return Err(Error::Config(format!(
+                "Gemma4Moe router outputs {router_experts} experts, expected {num_experts}"
+            )));
+        }
+        if hidden == 0 {
+            return Err(Error::Config(
+                "Gemma4Moe hidden_size must be positive".into(),
+            ));
+        }
+        if router_scale.dims() != [hidden] {
+            return Err(Error::Config(format!(
+                "Gemma4Moe router.scale has shape {:?}, expected [{hidden}]",
+                router_scale.dims()
+            )));
+        }
+        if per_expert_scale.dims() != [num_experts] {
+            return Err(Error::Config(format!(
+                "Gemma4Moe router.per_expert_scale has shape {:?}, expected [{num_experts}]",
+                per_expert_scale.dims()
+            )));
+        }
+        let top_k = top_k.clamp(1, num_experts);
+        Ok(Self {
+            router,
+            router_scale,
+            per_expert_scale,
+            pre_ff_ln_2,
+            post_ff_ln_2,
+            root_size: (hidden as f64).powf(-0.5),
+            eps,
+            dtype,
+            bank,
+            num_experts,
+            top_k,
+        })
+    }
+
+    pub fn graph_refusal(&self) -> Option<&'static str> {
+        self.bank.graph_refusal(self.dtype, self.num_experts)
+    }
+
+    pub(crate) fn forward_bytes(&self, rows: usize) -> u64 {
+        self.bank.forward_bytes(self.dtype, self.top_k, rows)
+    }
+
+    pub fn push_devices(&self, out: &mut Vec<Device>) {
+        if let Some(dev) = self.router.device() {
+            out.push(dev);
+        }
+        self.bank.push_devices(out);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn num_experts(&self) -> usize {
+        self.num_experts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expert_kind(
+        &self,
+        e: usize,
+        part: ExpertPart,
+    ) -> crate::primitives::projection::ProjectionKind {
+        self.bank.expert_kind(e, part)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn indexed_table_bytes(&self) -> usize {
+        self.bank.indexed_table_bytes()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn step_bytes_per_token(&self) -> u64 {
+        self.bank.step_bytes_per_token(self.dtype, self.top_k)
+    }
+
+    pub fn record(&self, census: &mut WeightCensus) {
+        match &self.router {
+            Projection::Dense(linear) => census.record_tensor(linear.weight()),
+            packed => census.projections.record(packed),
+        }
+        for t in [
+            &self.router_scale,
+            &self.per_expert_scale,
+            &self.pre_ff_ln_2,
+            &self.post_ff_ln_2,
+        ] {
+            census.record_tensor(t);
+        }
+        self.bank.record(census);
+    }
+
+    fn router_logits(&self, xf: &Tensor) -> Result<Tensor> {
+        let normed = rms_norm_unscaled(xf, self.eps)?;
+        let scaled = normed
+            .broadcast_mul(&self.router_scale)?
+            .affine(self.root_size, 0.0)?;
+        __model_proof_output!(self.router.forward(&scaled))
+    }
+
+    fn route_logits_with_probs(&self, logits: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        let (probs, ids, top) = softmax_top_k(logits, self.top_k)?;
+        let normed = normalize_top_k(&top, self.top_k)?;
+        let weights = self.scale_routes(&ids, &normed)?;
+        Ok((probs, ids, weights))
+    }
+
+    fn scale_routes(&self, ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
+        let (t, k) = ids.dims2()?;
+        let flat = ids.flatten_all()?;
+        let scales = self
+            .per_expert_scale
+            .index_select(&flat, 0)?
+            .reshape((t, k))?
+            .to_dtype(weights.dtype())?;
+        Ok(weights.broadcast_mul(&scales)?)
+    }
+
+    fn ascending_routes(&self, logits: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
+        #[cfg(feature = "cuda")]
+        if logits.dtype() == dtype {
+            if let Some(routes) = fused::attempt(&[logits], || {
+                fused_decode::moe_route(logits, self.top_k, true, 1.0)
+            }) {
+                let (ids, weights) = routes?;
+                return Ok((ids, self.scale_routes(&ids, &weights)?));
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        fused::note_not_attempted();
+        let (_, ids, weights) = self.route_logits_with_probs(logits)?;
+        ascending(&ids, &weights, dtype)
+    }
+
+    /// Run Gemma 4's routed expert branch on the post-attention residual `r` `[batch, seq, hidden]`,
+    /// returning `post_feedforward_layernorm_2(experts_out)`.
+    pub fn forward(&self, r: &Tensor) -> Result<Tensor> {
+        let (b, s, h) = r.dims3()?;
+        let t = b * s;
+        let xf = r.reshape((t, h))?;
+        let dispatch = self
+            .bank
+            .effective_dispatch(xf.device(), self.dtype, t, self.num_experts);
+        let timed = part("expert routing", r.device());
+        let logits = self.router_logits(&xf)?;
+        if let (Dispatch::Indexed, Ok(banks)) = (dispatch, &self.bank.indexed) {
+            let (ids, weights) = self.ascending_routes(&logits, xf.dtype())?;
+            drop(timed);
+            let _timed = part("experts", r.device());
+            bump(&DEVICE_DISPATCHES);
+            bump(&INDEXED_DISPATCHES);
+            let xe = rms_norm(&xf, &self.pre_ff_ln_2, self.eps)?;
+            let y = indexed_outputs(&xe, &ids, banks, ExpertActivation::GeluApprox, false)?;
+            let routed = weighted_sum(&y, &weights, h)?;
+            return rms_norm(&routed.reshape((b, s, h))?, &self.post_ff_ln_2, self.eps);
+        }
+        let (_, ids, weights) = self.route_logits_with_probs(&logits)?;
+        drop(timed);
+        let _timed = part("experts", r.device());
+        let xe = rms_norm(&xf, &self.pre_ff_ln_2, self.eps)?;
+        let routed = self.bank.dispatch_routed(
+            &xe,
+            &ids,
+            &weights,
+            RoutedDispatch {
+                kind: dispatch,
+                activation: ExpertActivation::GeluApprox,
+                round_once: false,
+                dtype: self.dtype,
+            },
+        )?;
+        rms_norm(&routed.reshape((b, s, h))?, &self.post_ff_ln_2, self.eps)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forward_with_trace(&self, r: &Tensor) -> Result<Gemma4MoeTrace> {
+        let (b, s, h) = r.dims3()?;
+        let t = b * s;
+        let xf = r.reshape((t, h))?;
+        let router_logits = self.router_logits(&xf)?;
+        let (router_probs, topk_indices, topk_weights) =
+            self.route_logits_with_probs(&router_logits)?;
+        let xe = rms_norm(&xf, &self.pre_ff_ln_2, self.eps)?;
+        let dispatch = self
+            .bank
+            .effective_dispatch(xf.device(), self.dtype, t, self.num_experts);
+        let routed = if let (Dispatch::Indexed, Ok(banks)) = (dispatch, &self.bank.indexed) {
+            let (ids, weights) = ascending(&topk_indices, &topk_weights, xf.dtype())?;
+            let y = indexed_outputs(&xe, &ids, banks, ExpertActivation::GeluApprox, false)?;
+            weighted_sum(&y, &weights, h)?
+        } else {
+            self.bank.dispatch_routed(
+                &xe,
+                &topk_indices,
+                &topk_weights,
+                RoutedDispatch {
+                    kind: dispatch,
+                    activation: ExpertActivation::GeluApprox,
+                    round_once: false,
+                    dtype: self.dtype,
+                },
+            )?
+        };
+        let moe_branch_out = rms_norm(&routed.reshape((b, s, h))?, &self.post_ff_ln_2, self.eps)?;
+        Ok(Gemma4MoeTrace {
+            router_logits,
+            router_probs,
+            topk_indices,
+            topk_weights,
+            moe_branch_out,
+        })
+    }
+}
+
+fn softmax_top_k(logits: &Tensor, k: usize) -> Result<(Tensor, Tensor, Tensor)> {
+    let probs = candle_nn::ops::softmax_last_dim(&logits.to_dtype(DType::F32)?)?;
+    let ids = probs
+        .arg_sort_last_dim(false)?
+        .narrow(1, 0, k)?
+        .contiguous()?; // [t, k]
+    let top = probs.gather(&ids, 1)?; // [t, k]
+    Ok((probs, ids, top))
+}
+
+fn normalize_top_k(top: &Tensor, k: usize) -> Result<Tensor> {
+    let mut denom = top.narrow(1, 0, 1)?;
+    for j in 1..k {
+        denom = (denom + top.narrow(1, j, 1)?)?;
+    }
+    Ok(top.broadcast_div(&denom)?)
 }
 
 /// Routes `[t, k]` with every token's experts in ascending order, and their weights in `dtype`: the
@@ -897,19 +1326,38 @@ fn indexed_outputs(
     xf: &Tensor,
     ids: &Tensor,
     [gate, up, down]: &[IndexedExperts; 3],
+    activation: ExpertActivation,
     round_once: bool,
 ) -> Result<Tensor> {
     let g = project_indexed(gate, xf, ids, MoeRows::PerToken)?; // [t·k, inter]
     let u = project_indexed(up, xf, ids, MoeRows::PerToken)?;
-    project_indexed(down, &activated(&g, &u, round_once)?, ids, MoeRows::PerSlot)
+    project_indexed(
+        down,
+        &activated_with(&g, &u, activation, round_once)?,
+        ids,
+        MoeRows::PerSlot,
+    )
 }
 
 /// `silu(gate) · up`, the SiLU as in [`SparseMoe::round_once`].
+#[cfg(test)]
 pub(crate) fn activated(gate: &Tensor, up: &Tensor, round_once: bool) -> Result<Tensor> {
-    if round_once {
-        swiglu_round_once(gate, up)
-    } else {
-        swiglu(gate, up)
+    activated_with(gate, up, ExpertActivation::Silu, round_once)
+}
+
+pub(crate) fn activated_with(
+    gate: &Tensor,
+    up: &Tensor,
+    activation: ExpertActivation,
+    round_once: bool,
+) -> Result<Tensor> {
+    match activation {
+        ExpertActivation::Silu if round_once => swiglu_round_once(gate, up),
+        ExpertActivation::Silu => swiglu(gate, up),
+        ExpertActivation::GeluApprox if round_once => Ok(gelu(&gate.to_dtype(DType::F32)?)?
+            .to_dtype(gate.dtype())?
+            .broadcast_mul(up)?),
+        ExpertActivation::GeluApprox => Ok(gelu(gate)?.broadcast_mul(up)?),
     }
 }
 
@@ -988,6 +1436,7 @@ fn dispatch_stacked(
     ids: &Tensor,
     weights: &Tensor,
     [gate, up, down]: [&Tensor; 3],
+    activation: ExpertActivation,
     round_once: bool,
 ) -> Result<Tensor> {
     let (t, h) = xf.dims2()?;
@@ -1005,7 +1454,7 @@ fn dispatch_stacked(
     let g = project(&xs, gate)?; // [t·k, 1, inter]
     let u = project(&xs, up)?;
     weighted_sum(
-        &project(&activated(&g, &u, round_once)?, down)?,
+        &project(&activated_with(&g, &u, activation, round_once)?, down)?,
         &weights,
         h,
     )
@@ -1137,7 +1586,17 @@ mod tests {
                 panic!("a dense bank stacks")
             };
             let device = |x: &Tensor, ids: &Tensor, weights: &Tensor| {
-                host(&dispatch_stacked(x, ids, weights, [gate, up, down], false).unwrap())
+                host(
+                    &dispatch_stacked(
+                        x,
+                        ids,
+                        weights,
+                        [gate, up, down],
+                        ExpertActivation::Silu,
+                        false,
+                    )
+                    .unwrap(),
+                )
             };
             for t in 1..=DEVICE_DISPATCH_MAX_ROWS {
                 let mut rng = SplitMix64::new(0x2444_0200 + t as u64);
@@ -1396,7 +1855,15 @@ mod tests {
             let x = randn(&[t, h], &mut SplitMix64::new(t as u64));
             let (ids, weights) = moe.route(&x).unwrap();
             let stacked = median_ms(&|| {
-                dispatch_stacked(&x, &ids, &weights, [gate, up, down], false).unwrap();
+                dispatch_stacked(
+                    &x,
+                    &ids,
+                    &weights,
+                    [gate, up, down],
+                    ExpertActivation::Silu,
+                    false,
+                )
+                .unwrap();
             });
             let grouped = median_ms(&|| {
                 moe.dispatch_grouped(&x, &ids, &weights).unwrap();
@@ -1430,16 +1897,21 @@ mod tests {
             "storage_and_layout",
             "to_cpu_storage",
         ];
-        const DEVICE_PATH: [&str; 12] = [
+        const DEVICE_PATH: [&str; 17] = [
             "route",
             "router_logits",
             "route_logits",
+            "route_logits_with_probs",
+            "scale_routes",
+            "softmax_top_k",
+            "normalize_top_k",
             "ascending_routes",
             "ascending",
             "dispatch_stacked",
             "indexed_outputs",
             "weighted_sum",
             "activated",
+            "activated_with",
             "gated",
             "combine",
             "project_indexed",
@@ -1448,9 +1920,13 @@ mod tests {
         // over device tables, no host read — audited, and listed on purpose by its receiver.
         // Router weights are resident projections; this call preserves the device-only routing path.
         // `fused_decode` is kernel launches too.
-        const DEVICE_OPS: [&str; 55] = [
+        const DEVICE_OPS: [&str; 63] = [
             "router_logits",
             "route_logits",
+            "route_logits_with_probs",
+            "scale_routes",
+            "softmax_top_k",
+            "normalize_top_k",
             "ascending",
             "weighted_sum",
             "gated",
@@ -1470,9 +1946,13 @@ mod tests {
             "Tensor::zeros",
             "candle_nn::ops::softmax_last_dim",
             "activated",
+            "activated_with",
             "swiglu",
             "swiglu_round_once",
             "sigmoid_round_once",
+            "gelu",
+            "rms_norm_unscaled",
+            "affine",
             "project",
             "top_k",
             "matmul",

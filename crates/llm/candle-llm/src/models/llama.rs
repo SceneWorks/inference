@@ -54,7 +54,9 @@ use crate::primitives::attention::{
 use crate::primitives::decode_cache::DecodeCache;
 use crate::primitives::device_positions::{DevicePositions, DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::kv_cache::{KvCache, KvCacheKind};
-use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu};
+#[cfg(test)]
+use crate::primitives::moe::Gemma4MoeTrace;
+use crate::primitives::moe::{ExpertBank, Gemma4Moe, MoeRouting, SparseMoe, SwiGlu};
 use crate::primitives::nn::{
     embed, gelu, rms_norm, rms_norm_residual, rms_norm_unscaled, soft_cap, swiglu,
 };
@@ -105,7 +107,7 @@ fn dense_tensor(
 /// that quantizes a layer tensor debug-asserts it, so the pricing and the loader cannot drift
 /// apart unnoticed.
 pub(crate) fn quantizes_layer_tensor(suffix: &str) -> bool {
-    const PROJECTIONS: [&str; 23] = [
+    const PROJECTIONS: [&str; 25] = [
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
         "self_attn.v_proj.weight",
@@ -129,13 +131,16 @@ pub(crate) fn quantizes_layer_tensor(suffix: &str) -> bool {
         "mlp.shared_experts.gate_proj.weight",
         "mlp.shared_experts.up_proj.weight",
         "mlp.shared_experts.down_proj.weight",
+        "experts.gate_up_proj",
+        "experts.down_proj",
     ];
     if PROJECTIONS.contains(&suffix) {
         return true;
     }
-    // `mlp.experts.{e}.{gate,up,down}_proj.weight`
+    // `mlp.experts.{e}.{gate,up,down}_proj.weight` or Gemma 4 `experts.{e}.{gate,up,down}_proj.weight`
     suffix
         .strip_prefix("mlp.experts.")
+        .or_else(|| suffix.strip_prefix("experts."))
         .and_then(|rest| rest.split_once('.'))
         .is_some_and(|(expert, projection)| {
             expert.parse::<usize>().is_ok()
@@ -1004,7 +1009,7 @@ impl CausalLm {
         window: usize,
         options: &EncoderLoadOptions,
     ) -> Result<Self> {
-        if cfg.moe.is_some() {
+        if cfg.moe.is_some() || cfg.gemma4_moe().is_some() {
             return Err(Error::Unsupported(
                 "from_weights_host_streamed is not supported for Mixture-of-Experts models".into(),
             ));
@@ -1556,63 +1561,7 @@ impl CausalLm {
                 })
             };
 
-            // Feed-forward: sparse MoE, ChatGLM3 fused SwiGLU, or dense MLP.
-            let moe_layer = cfg.moe.filter(|m| i >= m.first_k_dense_replace);
-            let ffn = if let Some(moe) = moe_layer {
-                let mut experts = Vec::with_capacity(moe.num_experts);
-                for e in 0..moe.num_experts {
-                    let ep = |s: &str| lp(&format!("mlp.experts.{e}.{s}"));
-                    experts.push(SwiGlu {
-                        gate: proj(ep("gate_proj.weight"), Some(cfg.hidden_size as usize))?,
-                        up: proj(ep("up_proj.weight"), Some(cfg.hidden_size as usize))?,
-                        down: proj(ep("down_proj.weight"), None)?,
-                    });
-                }
-                let shared_stem = if w.contains(&lp("mlp.shared_experts.gate_proj.weight")) {
-                    "mlp.shared_experts"
-                } else {
-                    "mlp.shared_expert"
-                };
-                let shared_gate_key = lp("mlp.shared_expert_gate.weight");
-                Ffn::Moe(SparseMoe::from_projections(
-                    w.linear(&lp("mlp.gate.weight"), dtype, None)?,
-                    dtype, // [num_experts, hidden]
-                    experts,
-                    SwiGlu {
-                        gate: proj(
-                            lp(&format!("{shared_stem}.gate_proj.weight")),
-                            Some(cfg.hidden_size as usize),
-                        )?,
-                        up: proj(
-                            lp(&format!("{shared_stem}.up_proj.weight")),
-                            Some(cfg.hidden_size as usize),
-                        )?,
-                        down: proj(lp(&format!("{shared_stem}.down_proj.weight")), None)?,
-                    },
-                    if w.contains(&shared_gate_key) {
-                        Some(w.linear(&shared_gate_key, dtype, None)?) // [1, hidden]
-                    } else {
-                        None
-                    },
-                    MoeRouting {
-                        experts_per_tok: moe.num_experts_per_tok,
-                        norm_topk_prob: moe.norm_topk_prob,
-                        routed_scaling_factor: moe.routed_scaling_factor,
-                    },
-                )?)
-            } else if cfg.architecture.is_chatglm3() {
-                let gate_up = GateUp::Fused(proj_b(
-                    lp("mlp.dense_h_to_4h.weight"),
-                    Some(cfg.hidden_size as usize),
-                )?);
-                let down = proj_b(lp("mlp.dense_4h_to_h.weight"), Some(inter))?;
-                Ffn::Dense(LlamaMlp {
-                    gate_up,
-                    down,
-                    gelu: false,
-                    upcast: upcast_projections,
-                })
-            } else {
+            let mut load_dense_mlp = || -> Result<LlamaMlp> {
                 let inter = match cfg.gemma4.as_deref() {
                     Some(g) => g.layer_intermediate_size(i, cfg.intermediate_size) as usize,
                     None => inter,
@@ -1685,12 +1634,216 @@ impl CausalLm {
                         )
                     }
                 };
-                Ffn::Dense(LlamaMlp {
+                Ok(LlamaMlp {
                     gate_up,
                     down: proj(lp("mlp.down_proj.weight"), Some(inter))?,
                     gelu: gemma,
                     upcast: upcast_projections,
                 })
+            };
+
+            // Feed-forward: sparse MoE, Gemma 4 MoE (`enable_moe_block`), ChatGLM3 fused SwiGLU, or dense MLP.
+            let moe_layer = cfg.moe.filter(|m| i >= m.first_k_dense_replace);
+            let ffn = if let Some(moe) = moe_layer {
+                let mut experts = Vec::with_capacity(moe.num_experts);
+                for e in 0..moe.num_experts {
+                    let ep = |s: &str| lp(&format!("mlp.experts.{e}.{s}"));
+                    experts.push(SwiGlu {
+                        gate: proj(ep("gate_proj.weight"), Some(cfg.hidden_size as usize))?,
+                        up: proj(ep("up_proj.weight"), Some(cfg.hidden_size as usize))?,
+                        down: proj(ep("down_proj.weight"), None)?,
+                    });
+                }
+                let shared_stem = if w.contains(&lp("mlp.shared_experts.gate_proj.weight")) {
+                    "mlp.shared_experts"
+                } else {
+                    "mlp.shared_expert"
+                };
+                let shared_gate_key = lp("mlp.shared_expert_gate.weight");
+                Ffn::Moe(SparseMoe::from_projections(
+                    w.linear(&lp("mlp.gate.weight"), dtype, None)?,
+                    dtype, // [num_experts, hidden]
+                    experts,
+                    SwiGlu {
+                        gate: proj(
+                            lp(&format!("{shared_stem}.gate_proj.weight")),
+                            Some(cfg.hidden_size as usize),
+                        )?,
+                        up: proj(
+                            lp(&format!("{shared_stem}.up_proj.weight")),
+                            Some(cfg.hidden_size as usize),
+                        )?,
+                        down: proj(lp(&format!("{shared_stem}.down_proj.weight")), None)?,
+                    },
+                    if w.contains(&shared_gate_key) {
+                        Some(w.linear(&shared_gate_key, dtype, None)?) // [1, hidden]
+                    } else {
+                        None
+                    },
+                    MoeRouting {
+                        experts_per_tok: moe.num_experts_per_tok,
+                        norm_topk_prob: moe.norm_topk_prob,
+                        routed_scaling_factor: moe.routed_scaling_factor,
+                    },
+                )?)
+            } else if cfg.architecture.is_chatglm3() {
+                let gate_up = GateUp::Fused(proj_b(
+                    lp("mlp.dense_h_to_4h.weight"),
+                    Some(cfg.hidden_size as usize),
+                )?);
+                let down = proj_b(lp("mlp.dense_4h_to_h.weight"), Some(inter))?;
+                Ffn::Dense(LlamaMlp {
+                    gate_up,
+                    down,
+                    gelu: false,
+                    upcast: upcast_projections,
+                })
+            } else if let Some(g4_moe) = cfg.gemma4_moe().copied() {
+                let dense = Box::new(load_dense_mlp()?);
+                let post_ff_ln_1 = norm_w(lp("post_feedforward_layernorm_1.weight"))?;
+                let ne = g4_moe.num_experts;
+                let mi = usize::try_from(g4_moe.moe_intermediate_size).map_err(|_| {
+                    Error::Config(format!(
+                        "invalid Gemma 4 moe_intermediate_size {}",
+                        g4_moe.moe_intermediate_size
+                    ))
+                })?;
+                let hidden = cfg.hidden_size as usize;
+                let expert_dev = layer_target.unwrap_or_else(|| w.device());
+                let per_expert_probe = lp("experts.0.gate_proj.weight");
+                let gu_key = lp("experts.gate_up_proj");
+                let down_key = lp("experts.down_proj");
+                let bank = if w.contains(&per_expert_probe) {
+                    let mut load_part =
+                        |suffix: &str, expected_in: Option<usize>| -> Result<Vec<Projection>> {
+                            let keys: Vec<String> = (0..ne)
+                                .map(|e| lp(&format!("experts.{e}.{suffix}")))
+                                .collect();
+                            let blocks = keys
+                                .iter()
+                                .map(|key| Ok(w.plain(key)?.filter(|t| is_ggml_block_tensor(t))))
+                                .collect::<Result<Option<Vec<_>>>>()?;
+                            if let Some(blocks) =
+                                blocks.filter(|b| b.iter().all(|t| t.dims() == b[0].dims()))
+                            {
+                                loaded_any_quantized = true;
+                                debug_assert_priced(&keys[0], format);
+                                return Projection::load_stored_block_parts(
+                                    &keys[0],
+                                    &Tensor::cat(&blocks, 0)?,
+                                    keys.len(),
+                                    format,
+                                    expert_dev,
+                                );
+                            }
+                            keys.into_iter().map(|key| proj(key, expected_in)).collect()
+                        };
+                    let (gate, up, down) = (
+                        load_part("gate_proj.weight", Some(hidden))?,
+                        load_part("up_proj.weight", Some(hidden))?,
+                        load_part("down_proj.weight", Some(mi))?,
+                    );
+                    let mut experts = Vec::with_capacity(ne);
+                    for ((gate, up), down) in gate.into_iter().zip(up).zip(down) {
+                        if matches!(gate, Projection::Quantized(_) | Projection::Nvfp4(_))
+                            || matches!(up, Projection::Quantized(_) | Projection::Nvfp4(_))
+                            || matches!(down, Projection::Quantized(_) | Projection::Nvfp4(_))
+                        {
+                            loaded_any_quantized = true;
+                        }
+                        experts.push(SwiGlu { gate, up, down });
+                    }
+                    ExpertBank::new(experts)?
+                } else {
+                    let gu_encoded = w.encoded_device(&gu_key).is_some();
+                    let down_encoded = w.encoded_device(&down_key).is_some();
+                    let gu_stored = w.plain(&gu_key)?.is_some_and(is_ggml_block_tensor);
+                    let down_stored = w.plain(&down_key)?.is_some_and(is_ggml_block_tensor);
+                    let gu_affine = w.contains(&format!("{gu_key}.scales"));
+                    let down_affine = w.contains(&format!("{down_key}.scales"));
+                    if format.is_some()
+                        || gu_encoded
+                        || down_encoded
+                        || gu_stored
+                        || down_stored
+                        || gu_affine
+                        || down_affine
+                    {
+                        debug_assert_priced(&gu_key, format);
+                        debug_assert_priced(&down_key, format);
+                        let gate_up = super::qwen35::stacked_expert_projections(
+                            w,
+                            &gu_key,
+                            weight_dtype,
+                            expert_dev,
+                            format,
+                            quant_mode,
+                            [ne, 2 * mi, hidden],
+                            2,
+                        )?;
+                        let down = super::qwen35::stacked_expert_projections(
+                            w,
+                            &down_key,
+                            weight_dtype,
+                            expert_dev,
+                            format,
+                            quant_mode,
+                            [ne, hidden, mi],
+                            1,
+                        )?;
+                        let experts = super::qwen35::assemble_stacked_experts(gate_up, down);
+                        if experts.iter().any(|e| {
+                            matches!(e.gate, Projection::Quantized(_) | Projection::Nvfp4(_))
+                                || matches!(e.up, Projection::Quantized(_) | Projection::Nvfp4(_))
+                                || matches!(e.down, Projection::Quantized(_) | Projection::Nvfp4(_))
+                        }) {
+                            loaded_any_quantized = true;
+                        }
+                        ExpertBank::new(experts)?
+                    } else {
+                        let gu = req_layer_compute(gu_key)?;
+                        let down = req_layer_compute(down_key)?.contiguous()?;
+                        if gu.dims() != [ne, 2 * mi, hidden] {
+                            return Err(Error::Config(format!(
+                                "Gemma 4 `experts.gate_up_proj` has shape {:?}, expected [{ne}, {}, {hidden}]",
+                                gu.dims(),
+                                2 * mi
+                            )));
+                        }
+                        if down.dims() != [ne, hidden, mi] {
+                            return Err(Error::Config(format!(
+                                "Gemma 4 `experts.down_proj` has shape {:?}, expected [{ne}, {hidden}, {mi}]",
+                                down.dims()
+                            )));
+                        }
+                        let gate = gu.narrow(1, 0, mi)?.contiguous()?;
+                        let up = gu.narrow(1, mi, mi)?.contiguous()?;
+                        ExpertBank::from_dense_stacks(gate, up, down)?
+                    }
+                };
+                let router = Projection::load(req_layer_compute(lp("router.proj.weight"))?, None)?;
+                let router_scale = req_layer_compute(lp("router.scale"))?;
+                let per_expert_scale = req_layer_compute(lp("router.per_expert_scale"))?;
+                let pre_ff_ln_2 = norm_w(lp("pre_feedforward_layernorm_2.weight"))?;
+                let post_ff_ln_2 = norm_w(lp("post_feedforward_layernorm_2.weight"))?;
+                let moe = Box::new(Gemma4Moe::from_bank(
+                    router,
+                    router_scale,
+                    per_expert_scale,
+                    pre_ff_ln_2,
+                    post_ff_ln_2,
+                    bank,
+                    g4_moe.top_k_experts,
+                    eps,
+                    dtype,
+                )?);
+                Ffn::Gemma4Moe {
+                    dense,
+                    post_ff_ln_1,
+                    moe,
+                }
+            } else {
+                Ffn::Dense(load_dense_mlp()?)
             };
 
             // Gemma-2 / Gemma-3 / GLM-4 / Gemma 4 wrap the block in a 4-norm "sandwich";
@@ -1816,50 +1969,58 @@ impl CausalLm {
     /// The resident device of every layer projection and optional LM head whose storage exposes a
     /// direct device handle (dense, quantized `QTensor`, and checkpoint-native projections).
     pub fn projection_devices(&self) -> Vec<Device> {
-        let mut out = Vec::new();
-        let mut push = |p: &Projection| {
+        fn push_proj(out: &mut Vec<Device>, p: &Projection) {
             if let Some(dev) = p.device() {
                 out.push(dev);
             }
-        };
+        }
+        let mut out = Vec::new();
         if let Some(lm_head) = &self.lm_head {
-            push(&lm_head.projection);
+            push_proj(&mut out, &lm_head.projection);
         }
         for layer in self.stack.layers() {
             match &layer.attn {
                 Attention::Gqa(a) => {
                     match &a.qkv {
                         QkvWeights::Separate(q, kv) => {
-                            push(q);
+                            push_proj(&mut out, q);
                             if let Some(kv) = kv {
-                                push(kv.key());
+                                push_proj(&mut out, kv.key());
                                 if let Some(v) = kv.value() {
-                                    push(v);
+                                    push_proj(&mut out, v);
                                 }
                             }
                         }
-                        QkvWeights::Fused(qkv) => push(qkv),
+                        QkvWeights::Fused(qkv) => push_proj(&mut out, qkv),
                     }
-                    push(&a.o);
+                    push_proj(&mut out, &a.o);
                 }
                 Attention::Mla(a) => {
                     for p in [&a.q_proj, &a.q_a_proj, &a.q_b_proj].into_iter().flatten() {
-                        push(p);
+                        push_proj(&mut out, p);
                     }
                     for p in [&a.kv_a_proj, &a.kv_b_proj, &a.o_proj] {
-                        push(p);
+                        push_proj(&mut out, p);
                     }
                 }
             }
-            if let Ffn::Dense(mlp) = &layer.ffn {
+            let push_mlp = |out: &mut Vec<Device>, mlp: &LlamaMlp| {
                 match &mlp.gate_up {
                     GateUp::Separate(g, u) => {
-                        push(g);
-                        push(u);
+                        push_proj(out, g);
+                        push_proj(out, u);
                     }
-                    GateUp::Fused(gu) => push(gu),
+                    GateUp::Fused(gu) => push_proj(out, gu),
                 }
-                push(&mlp.down);
+                push_proj(out, &mlp.down);
+            };
+            match &layer.ffn {
+                Ffn::Dense(mlp) => push_mlp(&mut out, mlp),
+                Ffn::Gemma4Moe { dense, moe, .. } => {
+                    push_mlp(&mut out, dense);
+                    moe.push_devices(&mut out);
+                }
+                Ffn::Moe(_) => {}
             }
         }
         out
@@ -2030,6 +2191,7 @@ impl CausalLm {
             .iter()
             .filter_map(|l| match &l.ffn {
                 Ffn::Moe(m) => Some(m.forward_bytes(rows)),
+                Ffn::Gemma4Moe { moe, .. } => Some(moe.forward_bytes(rows)),
                 Ffn::Dense(_) => None,
             })
             .max()
@@ -3697,6 +3859,104 @@ impl CausalLm {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct Gemma4Layer0BatchTrace {
+    pub(crate) input: Tensor,
+    pub(crate) residual_before_ffn: Tensor,
+    pub(crate) router_logits: Tensor,
+    pub(crate) router_probs: Tensor,
+    pub(crate) topk_indices: Tensor,
+    pub(crate) topk_weights: Tensor,
+    pub(crate) mlp_branch_out: Tensor,
+    pub(crate) moe_branch_out: Tensor,
+    pub(crate) output: Tensor,
+    pub(crate) all_logits: Tensor,
+}
+
+#[cfg(test)]
+impl CausalLm {
+    pub(crate) fn gemma4_moe_expert_kind(
+        &self,
+        layer_idx: usize,
+        expert: usize,
+        part: crate::primitives::moe::ExpertPart,
+    ) -> Option<crate::primitives::projection::ProjectionKind> {
+        let layer = self.stack.layers().get(layer_idx)?;
+        match &layer.ffn {
+            Ffn::Gemma4Moe { moe, .. } => Some(moe.expert_kind(expert, part)),
+            Ffn::Moe(m) => Some(m.expert_kind(expert, part)),
+            Ffn::Dense(_) => None,
+        }
+    }
+
+    pub(crate) fn gemma4_moe_num_experts(&self, layer_idx: usize) -> Option<usize> {
+        let layer = self.stack.layers().get(layer_idx)?;
+        match &layer.ffn {
+            Ffn::Gemma4Moe { moe, .. } => Some(moe.num_experts()),
+            Ffn::Moe(m) => Some(m.num_experts()),
+            Ffn::Dense(_) => None,
+        }
+    }
+
+    pub(crate) fn debug_gemma4_layer0_batch_trace(
+        &self,
+        input_ids: &Tensor,
+    ) -> Result<Gemma4Layer0BatchTrace> {
+        let layers = self.stack.layers();
+        let layer0 = layers
+            .first()
+            .ok_or_else(|| Error::Msg("model has zero layers".into()))?;
+        let embeds = self.embed(input_ids)?;
+        let s = embeds.dim(1)? as i32;
+        let tables = self.rope_tables_seq(s, 0)?;
+        let mut cache = self.new_cache();
+        let mut shared_kv = SharedKv::default();
+
+        let trace0 = {
+            let kind0 = self.cfg.layer_type(0);
+            let (cos0, sin0) = tables.for_type(kind0);
+            let mut state0 = LayerState {
+                cache: Some(&mut cache),
+                layer_idx: 0,
+                shared_kv: &mut shared_kv,
+                formulation: self.attn_formulation,
+                additive_gqa: false,
+                step: StepAttention::Reference,
+                narrowing: MaskNarrowing::Causal,
+            };
+            layer0.forward_gemma4_traced(&embeds, cos0, sin0, AttnMask::Causal, &mut state0)?
+        };
+        let mut h = trace0.output.clone();
+        for (i, layer) in layers.iter().enumerate().skip(1) {
+            let kind = self.cfg.layer_type(i);
+            let (cos_i, sin_i) = tables.for_type(kind);
+            let mut state = LayerState {
+                cache: Some(&mut cache),
+                layer_idx: i,
+                shared_kv: &mut shared_kv,
+                formulation: self.attn_formulation,
+                additive_gqa: false,
+                step: StepAttention::Reference,
+                narrowing: MaskNarrowing::Causal,
+            };
+            h = layer.forward(&h, cos_i, sin_i, AttnMask::Causal, &mut state)?;
+        }
+        let all_logits = self.project_logits(&h)?;
+        Ok(Gemma4Layer0BatchTrace {
+            input: trace0.input,
+            residual_before_ffn: trace0.residual_before_ffn,
+            router_logits: trace0.moe.router_logits,
+            router_probs: trace0.moe.router_probs,
+            topk_indices: trace0.moe.topk_indices,
+            topk_weights: trace0.moe.topk_weights,
+            mlp_branch_out: trace0.mlp_branch_out,
+            moe_branch_out: trace0.moe.moe_branch_out,
+            output: trace0.output,
+            all_logits,
+        })
+    }
+}
+
 /// Ensures one teardown `device.synchronize()` executes at the end of a host-streamed forward
 /// (propagating errors on normal exit, and still synchronizing on early cancellation or error).
 struct StreamTeardown<'a> {
@@ -3928,6 +4188,7 @@ impl StepModel for CausalLm {
         }
         if let Some(reason) = self.stack.layers().iter().find_map(|l| match &l.ffn {
             Ffn::Moe(m) => m.graph_refusal(),
+            Ffn::Gemma4Moe { moe, .. } => moe.graph_refusal(),
             Ffn::Dense(_) => None,
         }) {
             return Err(reason);
@@ -4253,7 +4514,7 @@ impl LlamaLayer {
                 };
                 m.down = q_proj(&m.down)?;
             }
-            Ffn::Moe(_) => {
+            Ffn::Moe(_) | Ffn::Gemma4Moe { .. } => {
                 return Err(Error::Unsupported(
                     "quantize_onto is not supported for MoE layers".into(),
                 ));
@@ -4331,6 +4592,15 @@ impl LlamaLayer {
         match &self.ffn {
             Ffn::Dense(m) => m.record(census),
             Ffn::Moe(m) => m.record(census),
+            Ffn::Gemma4Moe {
+                dense,
+                post_ff_ln_1,
+                moe,
+            } => {
+                dense.record(census);
+                census.record_tensor(post_ff_ln_1);
+                moe.record(census);
+            }
         }
     }
 
@@ -4375,12 +4645,33 @@ impl LlamaLayer {
         self.combine_ffn(x, &attn)
     }
 
-    /// The residual + MLP half shared by both forwards: the Llama pre-norm, or the Gemma-2 4-norm
-    /// sandwich when `pre_ff_ln`/`post_ff_ln` are set. `x` is the block input, `attn` the attention out.
+    /// The residual + MLP half shared by both forwards: the Llama pre-norm, the Gemma-2 4-norm
+    /// sandwich when `pre_ff_ln`/`post_ff_ln` are set, or Gemma 4's parallel dense + routed-MoE
+    /// branch (`Ffn::Gemma4Moe`). `x` is the block input, `attn` the attention out.
     fn combine_ffn(&self, x: &Tensor, attn: &Tensor) -> Result<Tensor> {
-        let h = match (&self.pre_ff_ln, &self.post_ff_ln) {
-            // Gemma-2 sandwich: post-norm the attention output and the MLP output before each add.
-            (Some(pre_ff), Some(post_ff)) => {
+        let h = match (&self.pre_ff_ln, &self.post_ff_ln, &self.ffn) {
+            (
+                Some(pre_ff),
+                Some(post_ff),
+                Ffn::Gemma4Moe {
+                    dense,
+                    post_ff_ln_1,
+                    moe,
+                },
+            ) => {
+                let attn = rms_norm(attn, &self.post_ln, self.eps)?;
+                let r = x.broadcast_add(&attn)?;
+                let h1 = rms_norm(
+                    &dense.forward(&rms_norm(&r, pre_ff, self.eps)?)?,
+                    post_ff_ln_1,
+                    self.eps,
+                )?;
+                let h2 = moe.forward(&r)?;
+                let ffn = rms_norm(&(h1 + h2)?, post_ff, self.eps)?;
+                r.broadcast_add(&ffn)?
+            }
+            // Gemma-2 / Gemma-3 / GLM-4 / dense Gemma 4 sandwich: post-norm attention & MLP.
+            (Some(pre_ff), Some(post_ff), _) => {
                 let attn = rms_norm(attn, &self.post_ln, self.eps)?;
                 let h = x.broadcast_add(&attn)?;
                 let ffn = self.ffn.forward(&rms_norm(&h, pre_ff, self.eps)?)?;
@@ -4395,6 +4686,10 @@ impl LlamaLayer {
                 h.broadcast_add(&ffn)?
             }
         };
+        self.apply_layer_scalar(h)
+    }
+
+    fn apply_layer_scalar(&self, h: Tensor) -> Result<Tensor> {
         // Gemma 4: `hidden_states *= self.layer_scalar`, after **both** residual adds — it scales
         // the block's whole contribution, residual stream included, not just the MLP branch.
         match &self.layer_scalar {
@@ -4402,20 +4697,87 @@ impl LlamaLayer {
             None => Ok(h),
         }
     }
+
+    #[cfg(test)]
+    fn forward_gemma4_traced(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        mask: AttnMask<'_>,
+        state: &mut LayerState<'_>,
+    ) -> Result<LlamaGemma4LayerTrace> {
+        let (
+            Some(pre_ff),
+            Some(post_ff),
+            Ffn::Gemma4Moe {
+                dense,
+                post_ff_ln_1,
+                moe,
+            },
+        ) = (&self.pre_ff_ln, &self.post_ff_ln, &self.ffn)
+        else {
+            return Err(Error::Msg(
+                "forward_gemma4_traced called on non-Gemma4Moe layer".into(),
+            ));
+        };
+        let attn = self.attn.forward(
+            &rms_norm(x, &self.input_ln, self.eps)?,
+            cos,
+            sin,
+            mask,
+            state,
+        )?;
+        let attn = rms_norm(&attn, &self.post_ln, self.eps)?;
+        let r = x.broadcast_add(&attn)?;
+        let h1 = rms_norm(
+            &dense.forward(&rms_norm(&r, pre_ff, self.eps)?)?,
+            post_ff_ln_1,
+            self.eps,
+        )?;
+        let moe_trace = moe.forward_with_trace(&r)?;
+        let ffn = rms_norm(
+            &(h1.clone() + &moe_trace.moe_branch_out)?,
+            post_ff,
+            self.eps,
+        )?;
+        let output = self.apply_layer_scalar(r.broadcast_add(&ffn)?)?;
+        Ok(LlamaGemma4LayerTrace {
+            input: x.clone(),
+            residual_before_ffn: r,
+            mlp_branch_out: h1,
+            moe: moe_trace,
+            output,
+        })
+    }
 }
 
-/// A layer's feed-forward network: a dense SwiGLU MLP, or a sparse Mixture-of-Experts bank (the
-/// shared [`SparseMoe`] block — Qwen2-MoE, DeepSeek-V2).
+#[cfg(test)]
+struct LlamaGemma4LayerTrace {
+    input: Tensor,
+    residual_before_ffn: Tensor,
+    mlp_branch_out: Tensor,
+    moe: Gemma4MoeTrace,
+    output: Tensor,
+}
+
+/// A layer's feed-forward network: a dense SwiGLU MLP, a sparse Mixture-of-Experts bank
+/// ([`SparseMoe`] — Qwen2-MoE, DeepSeek-V2), or Gemma 4's parallel dense + routed-MoE block.
 enum Ffn {
     Dense(LlamaMlp),
     Moe(SparseMoe),
+    Gemma4Moe {
+        dense: Box<LlamaMlp>,
+        post_ff_ln_1: Tensor,
+        moe: Box<Gemma4Moe>,
+    },
 }
 
 impl Ffn {
     fn copy_to_device(&self, device: &Device) -> Result<Self> {
         match self {
             Ffn::Dense(m) => Ok(Ffn::Dense(m.copy_to_device(device)?)),
-            Ffn::Moe(_) => Err(Error::Unsupported(
+            Ffn::Moe(_) | Ffn::Gemma4Moe { .. } => Err(Error::Unsupported(
                 "host-streamed copy_to_device is not supported for MoE layers".into(),
             )),
         }
@@ -4425,6 +4787,9 @@ impl Ffn {
         match self {
             Ffn::Dense(m) => m.forward(x),
             Ffn::Moe(m) => m.forward(x),
+            Ffn::Gemma4Moe { .. } => Err(Error::Msg(
+                "Gemma4Moe layer forward must run through combine_ffn".into(),
+            )),
         }
     }
 }

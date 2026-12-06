@@ -1756,7 +1756,7 @@ fn kv_attention_geometry(cfg: &crate::config::ModelConfig) -> core_llm::KvAttent
             .query_pre_attn_scalar
             .map(|scalar| u64::try_from(scalar).unwrap_or(0)),
         latent_or_shared_kv: cfg.mla.is_some() || cfg.gemma4.is_some(),
-        mixture_of_experts: cfg.moe.is_some(),
+        mixture_of_experts: cfg.moe.is_some() || cfg.gemma4_moe().is_some(),
     }
 }
 

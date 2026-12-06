@@ -482,10 +482,16 @@ impl PricedDecoder {
             experts.saturating_mul(3 * candle_quant_kernels::MAX_TABLE_BYTES_PER_EXPERT as u64)
         };
         match self {
-            PricedDecoder::Causal(cfg) => cfg.moe.map_or(0, |m| {
-                let layers = cfg.num_layers.saturating_sub(m.first_k_dense_replace) as u64;
-                layers.saturating_mul(per_layer(m.num_experts as u64))
-            }),
+            PricedDecoder::Causal(cfg) => {
+                if let Some(m) = cfg.moe {
+                    let layers = cfg.num_layers.saturating_sub(m.first_k_dense_replace) as u64;
+                    layers.saturating_mul(per_layer(m.num_experts as u64))
+                } else if let Some(m) = cfg.gemma4_moe() {
+                    (cfg.num_layers as u64).saturating_mul(per_layer(m.num_experts as u64))
+                } else {
+                    0
+                }
+            }
             PricedDecoder::Qwen35(cfg, _) => cfg.moe.as_ref().map_or(0, |m| {
                 let layers = cfg.num_layers.saturating_add(cfg.mtp_num_hidden_layers) as u64;
                 layers.saturating_mul(per_layer(m.num_experts.max(0) as u64))
@@ -791,10 +797,31 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 );
                 let stem = key.strip_suffix(".weight").unwrap_or(key);
                 if let (None, Some(scales)) = (stored, tensors.get(&format!("{stem}.scales"))) {
-                    // Repacked whole, a fused `qkv_proj` / `gate_up_proj` included.
+                    // Repacked whole, a fused `qkv_proj` / `gate_up_proj` or stacked MoE included.
                     let biases = tensors.get(&format!("{stem}.biases"));
                     add(affine_q8_repack_bytes(format, tensor, scales, biases)?)?;
                     continue;
+                }
+                if stored.is_none() {
+                    if let [experts, rows, cols] = tensor.shape[..] {
+                        let per_expert = match (suffix, cfg.gemma4_moe()) {
+                            ("experts.gate_up_proj", Some(moe)) => {
+                                Some((moe.moe_intermediate_size as usize, 2usize))
+                            }
+                            ("experts.down_proj", Some(_)) => Some((rows, 1usize)),
+                            _ => None,
+                        };
+                        if let Some((part_rows, parts_per_expert)) = per_expert {
+                            if !format.keeps_dense(part_rows, cols) {
+                                consumed.insert(key.as_str());
+                            }
+                            let slice = format.projection_bytes(part_rows, cols)?;
+                            for _ in 0..experts.saturating_mul(parts_per_expert) {
+                                add(slice)?;
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let Some((rows, cols)) = stored
                     .map(|(_, rows, cols)| (rows, cols))
@@ -1380,13 +1407,16 @@ pub(super) fn affine_q8_repack_bytes(
     let CopyFormat::Ggml(quant) = format else {
         return Some(0);
     };
-    let geometry = (
-        weight.dims2(),
-        scales.dims2(),
-        biases.and_then(TensorHeader::dims2),
-    );
-    let (Some(codes), Some(scales), Some(biases)) = geometry else {
-        return Some(0);
+    let (experts, codes, scales, biases) = match (
+        &weight.shape[..],
+        &scales.shape[..],
+        biases.map(|b| &b.shape[..]),
+    ) {
+        (&[wr, wc], &[sr, sc], Some(&[br, bc])) => (1usize, (wr, wc), (sr, sc), (br, bc)),
+        (&[e, wr, wc], &[es, sr, sc], Some(&[eb, br, bc])) if e == es && e == eb => {
+            (e, (wr, wc), (sr, sc), (br, bc))
+        }
+        _ => return Some(0),
     };
     let in_dim = (quant.bits() == 8)
         .then(|| {
@@ -1401,7 +1431,9 @@ pub(super) fn affine_q8_repack_bytes(
         .flatten();
     match in_dim {
         Some(in_dim) => ggml_device_bytes(
-            (codes.0 as u64).checked_mul(in_dim as u64)?,
+            (experts as u64)
+                .checked_mul(codes.0 as u64)?
+                .checked_mul(in_dim as u64)?,
             candle_core::quantized::GgmlDType::Q8_0,
         ),
         None => Some(0),
