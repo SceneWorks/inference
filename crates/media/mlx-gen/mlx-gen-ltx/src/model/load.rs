@@ -386,7 +386,7 @@ pub fn load_25(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
 /// Staging the diffusion-video-VAE component is the alternate-decoder selection contract.  A
 /// bundle may contain both VAE variants for catalog discovery; only an explicit component choice
 /// switches the provider away from its ordinary convolutional decoder.
-pub(super) fn ltx25_video_component(spec: &LoadSpec) -> LtxComponent {
+pub(crate) fn ltx25_video_component(spec: &LoadSpec) -> LtxComponent {
     match ltx25_decoder_selection(spec) {
         Ltx25DecoderSelection::Conv => LtxComponent::ConvVideoVae,
         Ltx25DecoderSelection::DiffusionBudgeted(_) => LtxComponent::DiffusionVideoVae,

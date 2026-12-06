@@ -318,3 +318,10 @@ mod depth_anchoring_tests;
 /// a random-init tiny Depth-Anything-V2. Drives the same [`compute_ltx25_step_loss_grads`] /
 /// [`Ltx25DepthFrames`] / [`refuse_ltx25_depth_anchoring`] `train_25_impl` runs. CPU.
 mod ltx25_depth_anchoring_tests;
+
+// The runtime bundles already expose this training facade to consumers.
+pub use crate::training_clip::Ltx25ClipEncoder;
+pub use gen_core_ltx::training_clip::{
+    Ltx25ClipGeometry, Ltx25ClipInput, Ltx25ClipWorkflow, Ltx25PreparedReceipt,
+    LTX25_CLIP_AUDIO_CHANNELS, LTX25_CLIP_AUDIO_RATE,
+};
