@@ -43,7 +43,8 @@ use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, DeviceLocation, Tensor};
 use candle_audio::cuda_graph::{
-    plan_cuda_graph_decode, CudaGraphGeometry, CudaGraphPlan, CudaGraphPlanRequest, CudaGraphPolicy,
+    plan_cuda_graph_decode, resolve_cuda_graph_budget, CudaGraphGeometry, CudaGraphPlan,
+    CudaGraphPlanRequest, CudaGraphPolicy,
 };
 use candle_audio::gen_core;
 use candle_llm::core_llm;
@@ -778,7 +779,11 @@ impl StepModel for Stage1CfgGraphModel<'_> {
     }
 }
 
-fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option<u64> {
+fn effective_cuda_graph_budget(
+    device: &Device,
+    explicit: Option<u64>,
+    pending_kv_bytes: u64,
+) -> Option<u64> {
     if explicit.is_some() {
         return explicit;
     }
@@ -789,7 +794,7 @@ fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option
             let context = d.cuda_stream().context();
             context.bind_to_thread().ok()?;
             let (free, _total) = context.mem_get_info().ok()?;
-            Some((free as u64).saturating_sub(256 * 1024 * 1024))
+            Some(free as u64)
         })
     } else {
         None
@@ -799,12 +804,7 @@ fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option
         let _ = device;
         None
     };
-    match (override_bytes, live_free) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    resolve_cuda_graph_budget(explicit, override_bytes, live_free, pending_kv_bytes)
 }
 
 /// The candle-llm driven stage 1 (see the module docs).
@@ -861,6 +861,12 @@ pub struct Stage1Lm {
     /// raw conditional logits), before the penalty and the masks.
     #[cfg(test)]
     pub(crate) first_scores: Vec<Vec<f32>>,
+    /// Test hook (CUDA proof): when enabled, record every decode step's pre-sampler scores.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) record_step_scores: bool,
+    /// Test hook (CUDA proof): every decode step's pre-sampler scores when `record_step_scores`.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) step_scores: Vec<Vec<f32>>,
     /// Test hook: attention masks built on the host (per prefill chunk and per segment step mask;
     /// never per decode step).
     #[cfg(test)]
@@ -1146,6 +1152,10 @@ impl Stage1Lm {
             segment: None,
             #[cfg(test)]
             first_scores: Vec::new(),
+            #[cfg(all(test, feature = "cuda"))]
+            record_step_scores: false,
+            #[cfg(all(test, feature = "cuda"))]
+            step_scores: Vec::new(),
             #[cfg(test)]
             host_mask_builds: 0,
         })
@@ -1263,12 +1273,35 @@ impl Stage1Lm {
         }
     }
 
+    /// Pending static KV allocation (in bytes) if CUDA graphs engage for `(capacity, batch)` and
+    /// the matching graph KV cache is not already resident and reusable.
+    pub(crate) fn pending_graph_kv_bytes(&self, capacity: usize, batch: usize) -> u64 {
+        let batch = batch.max(1);
+        let reuse = capacity == self.capacity
+            && batch == self.batch
+            && if batch == 1 {
+                self.graph_b1_cache.is_some()
+            } else {
+                self.graph_cfg_cache.is_some()
+            };
+        if reuse {
+            0
+        } else {
+            (self.model.static_kv_bytes(capacity) as u64).saturating_mul(batch as u64)
+        }
+    }
+
     /// Evaluate the E11 droppable-rung CUDA-graph plan for a segment with KV `capacity` and
     /// `batch` (`1` unguided or `2` CFG).
     pub fn cuda_graph_plan_for(&self, capacity: usize, batch: usize) -> CudaGraphPlan {
         let on_cuda = cfg!(feature = "cuda") && self.model.device().is_cuda();
         let process_switch_enabled = cuda_graphs_default_for(on_cuda);
-        let budget = effective_cuda_graph_budget(self.model.device(), self.cuda_graph_budget_bytes);
+        let pending_kv_bytes = self.pending_graph_kv_bytes(capacity, batch);
+        let budget = effective_cuda_graph_budget(
+            self.model.device(),
+            self.cuda_graph_budget_bytes,
+            pending_kv_bytes,
+        );
         self.cuda_graph_plan_for_target(capacity, batch, on_cuda, process_switch_enabled, budget)
     }
 
@@ -1681,6 +1714,8 @@ impl Stage1Model for Stage1Lm {
         self.segment = None;
         #[cfg(test)]
         self.first_scores.clear();
+        #[cfg(all(test, feature = "cuda"))]
+        self.step_scores.clear();
         Ok(())
     }
 
@@ -1764,6 +1799,14 @@ impl Stage1Model for Stage1Lm {
             self.batch = batch;
         }
         self.uncond_start = self.window.len() - 1;
+        // Release any stale mismatched graph KV cache before measuring live CUDA free VRAM so
+        // `cuda_graph_plan_for` sees the true pre-allocation free memory and accounts accurately
+        // for `pending_graph_kv_bytes`.
+        if self.batch == 1 {
+            self.graph_cfg_cache = None;
+        } else {
+            self.graph_b1_cache = None;
+        }
         let graph_plan = self.cuda_graph_plan_for(self.capacity, self.batch);
         self.last_graph_plan = Some(graph_plan);
         candle_audio::execution::policy("stage1-cuda-graph", graph_plan.to_json());
@@ -1852,6 +1895,10 @@ impl Stage1Model for Stage1Lm {
         #[cfg(test)]
         if self.segment.as_ref().is_some_and(|s| s.generated == 0) {
             self.first_scores.push(scores.clone());
+        }
+        #[cfg(all(test, feature = "cuda"))]
+        if self.record_step_scores {
+            self.step_scores.push(scores.clone());
         }
         let seg = self.segment.as_mut().expect("checked above");
         let allowed = if seg.generated < seg.min_new_tokens {
@@ -2519,5 +2566,56 @@ mod tests {
             Some(false),
         );
         assert_eq!(spec_off.cuda_graphs, Some(false));
+
+        // Pending KV cache allocation reduces live CUDA headroom before planning and drops CUDA
+        // graphs cleanly when post-KV free VRAM falls below the required workspace.
+        use candle_audio::cuda_graph::CUDA_GRAPH_FREE_RESERVE_BYTES;
+        for batch in [1usize, 2] {
+            let pending_kv = resident.pending_graph_kv_bytes(64, batch);
+            assert_eq!(
+                pending_kv,
+                (resident.model.static_kv_bytes(64) as u64) * (batch as u64)
+            );
+            assert!(pending_kv > 0);
+            let required = resident
+                .cuda_graph_plan_for_target(64, batch, true, true, Some(256 * 1024 * 1024))
+                .workspace_bytes();
+            let exact_free = CUDA_GRAPH_FREE_RESERVE_BYTES + pending_kv + required;
+            let fits = resolve_cuda_graph_budget(None, None, Some(exact_free), pending_kv);
+            assert!(
+                resident
+                    .cuda_graph_plan_for_target(64, batch, true, true, fits)
+                    .engaged(),
+                "batch={batch}: exact post-KV headroom should engage"
+            );
+            let short = resolve_cuda_graph_budget(None, None, Some(exact_free - 1), pending_kv);
+            let dropped = resident.cuda_graph_plan_for_target(64, batch, true, true, short);
+            assert!(
+                !dropped.engaged(),
+                "batch={batch}: post-KV headroom 1 byte short must drop CUDA graphs"
+            );
+            assert_eq!(dropped.workspace_bytes(), 0);
+            assert_eq!(
+                dropped.skip_reason(),
+                Some(CudaGraphSkipReason::InsufficientBudget {
+                    required_bytes: required,
+                    available_bytes: required - 1,
+                })
+            );
+        }
+
+        // Once the matching graph KV cache is resident and reusable, pending KV drops to 0.
+        let mut resident_reused = build();
+        resident_reused.capacity = 64;
+        resident_reused.batch = 1;
+        resident_reused.graph_b1_cache = Some(
+            SendStaticStepKvCache::try_new(resident_reused.model.new_static_cache(64).unwrap())
+                .unwrap(),
+        );
+        assert_eq!(resident_reused.pending_graph_kv_bytes(64, 1), 0);
+        assert_eq!(
+            resident_reused.pending_graph_kv_bytes(64, 2),
+            (resident_reused.model.static_kv_bytes(64) as u64) * 2
+        );
     }
 }

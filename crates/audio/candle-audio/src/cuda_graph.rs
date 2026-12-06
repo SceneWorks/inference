@@ -32,6 +32,35 @@ pub const GRAPH_POOL_BYTES_PER_LAYER: u64 = 2 * (1 << 20);
 /// position pair).
 pub const STAGING_METADATA_BYTES_PER_SHAPE: u64 = 512;
 
+/// Conservative driver/stream VRAM margin reserved out of live CUDA free memory before spending
+/// headroom on the droppable CUDA-graph workspace (256 MiB).
+pub const CUDA_GRAPH_FREE_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Resolve the effective available VRAM headroom for [`plan_cuda_graph_decode`]:
+/// - an explicit caller budget (`Some(_)`) wins verbatim;
+/// - otherwise, subtract [`CUDA_GRAPH_FREE_RESERVE_BYTES`] and any unallocated `pending_kv_bytes`
+///   from `live_free_bytes` before taking the tighter bound with `override_bytes`.
+pub fn resolve_cuda_graph_budget(
+    explicit: Option<u64>,
+    override_bytes: Option<u64>,
+    live_free_bytes: Option<u64>,
+    pending_kv_bytes: u64,
+) -> Option<u64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let post_kv_free = live_free_bytes.map(|free| {
+        free.saturating_sub(CUDA_GRAPH_FREE_RESERVE_BYTES)
+            .saturating_sub(pending_kv_bytes)
+    });
+    match (override_bytes, post_kv_free) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Caller-facing CUDA-graph AR decode policy (E11 `equiv-speed-droppable`).
 ///
 /// Never affects generated tokens or audio (output-equivalent), so it is excluded from stage and
@@ -548,5 +577,76 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn resolve_cuda_graph_budget_subtracts_pending_kv_bytes_and_drops_graphs_when_post_kv_is_short()
+    {
+        let geom = yue_stage1_7b_geometry(2);
+        let est = estimate_workspace(&geom).unwrap();
+        let pending_kv = 128 * 1024 * 1024u64;
+        let base = CudaGraphPlanRequest {
+            policy: CudaGraphPolicy::Auto,
+            on_cuda: true,
+            optimized_composition: false,
+            process_switch_enabled: true,
+            model_blocker: None,
+            available_budget_bytes: None,
+            geometry: geom,
+        };
+
+        // Live free VRAM covers reserve + pending KV + graph workspace exactly -> engages.
+        let exact_free = CUDA_GRAPH_FREE_RESERVE_BYTES + pending_kv + est.total_bytes;
+        let exact_budget = resolve_cuda_graph_budget(None, None, Some(exact_free), pending_kv);
+        assert_eq!(exact_budget, Some(est.total_bytes));
+        let engaged = plan_cuda_graph_decode(&CudaGraphPlanRequest {
+            available_budget_bytes: exact_budget,
+            ..base
+        });
+        assert!(engaged.engaged());
+        assert_eq!(engaged.workspace_bytes(), est.total_bytes);
+
+        // 1 byte less live free VRAM -> post-KV headroom falls below workspace -> drops cleanly.
+        let short_budget = resolve_cuda_graph_budget(None, None, Some(exact_free - 1), pending_kv);
+        assert_eq!(short_budget, Some(est.total_bytes - 1));
+        let dropped = plan_cuda_graph_decode(&CudaGraphPlanRequest {
+            available_budget_bytes: short_budget,
+            ..base
+        });
+        assert!(!dropped.engaged());
+        assert_eq!(dropped.workspace_bytes(), 0);
+        assert_eq!(
+            dropped.skip_reason(),
+            Some(CudaGraphSkipReason::InsufficientBudget {
+                required_bytes: est.total_bytes,
+                available_bytes: est.total_bytes - 1,
+            })
+        );
+
+        // Without subtracting pending KV (reusing an existing KV cache), the same free VRAM fits.
+        let reused_budget = resolve_cuda_graph_budget(None, None, Some(exact_free - 1), 0);
+        assert_eq!(reused_budget, Some(pending_kv + est.total_bytes - 1));
+        assert!(plan_cuda_graph_decode(&CudaGraphPlanRequest {
+            available_budget_bytes: reused_budget,
+            ..base
+        })
+        .engaged());
+
+        // Explicit budget override wins without subtracting pending KV again.
+        assert_eq!(
+            resolve_cuda_graph_budget(Some(est.total_bytes), None, Some(0), pending_kv),
+            Some(est.total_bytes)
+        );
+
+        // Process override clamps the effective headroom if tighter than post-KV free VRAM.
+        assert_eq!(
+            resolve_cuda_graph_budget(
+                None,
+                Some(est.total_bytes - 1),
+                Some(exact_free),
+                pending_kv
+            ),
+            Some(est.total_bytes - 1)
+        );
     }
 }

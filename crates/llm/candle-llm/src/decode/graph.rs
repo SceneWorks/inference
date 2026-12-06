@@ -1368,6 +1368,11 @@ pub(crate) mod cuda {
     // `self.stream.context().bind_to_thread()` before touching either handle, and `Graph` holds
     // exclusive ownership of both handles.
     unsafe impl Send for Graph {}
+    const _: fn() = || {
+        fn assert_send<T: Send>() {}
+        assert_send::<Arc<CudaStream>>();
+        assert_send::<CudaDevice>();
+    };
 
     #[cfg(test)]
     thread_local! {

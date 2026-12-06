@@ -1245,7 +1245,6 @@ fn cuda_graph_device_step_b1_and_cfg_match_eager_logits() {
 #[cfg(feature = "cuda")]
 mod cuda {
     use super::*;
-    use candle_audio::candle_core::DType;
     use candle_audio::cuda_graph::CudaGraphPolicy;
 
     fn tiny_model_on(fx: &Value, device: &Device) -> CausalLm {
@@ -1265,21 +1264,28 @@ mod cuda {
         let fx = fixture();
         let prompts = prompts(&fx);
         let seed = seed(&fx);
+        // Bar `<EOA>` across all 8 steps (`min_new_tokens = 8`) so WarmUp + Capture + VerifyReplay
+        // + Replays always execute, and use greedy decoding (`temperature = 0.0`) alongside direct
+        // per-step score comparisons (`< 1e-2`) so BF16 rounding cannot trigger a stochastic flake.
         let mut guided = decode_config(&fx["runs"]["budgetOnly"]["decode"], true);
         guided.max_new_tokens = 8;
-        guided.min_new_tokens = 0;
+        guided.min_new_tokens = 8;
+        guided.temperature = 0.0;
         let mut unguided = decode_config(&fx["runs"]["budgetOnly"]["decode"], false);
         unguided.max_new_tokens = 8;
-        unguided.min_new_tokens = 0;
+        unguided.min_new_tokens = 8;
+        unguided.temperature = 0.0;
 
         for (label, cfg) in [("b1", &unguided), ("cfg_b2", &guided)] {
             let mut eager = Stage1Lm::from_model(tiny_model_on(&fx, &device))
                 .unwrap()
                 .with_cuda_graphs(CudaGraphPolicy::Disabled);
+            eager.record_step_scores = true;
             let mut graphed = Stage1Lm::from_model(tiny_model_on(&fx, &device))
                 .unwrap()
                 .with_cuda_graphs(CudaGraphPolicy::Auto)
                 .with_cuda_graph_budget(Some(512 * 1024 * 1024));
+            graphed.record_step_scores = true;
             let r_eager = render(&mut eager, &prompts, cfg, seed);
             let r_graph = render(&mut graphed, &prompts, cfg, seed);
 
@@ -1291,6 +1297,36 @@ mod cuda {
                 graphed.captured_cuda_graphs() >= 1,
                 "{label}: expected >= 1 captured graph"
             );
+            assert!(
+                r_graph.segments.iter().all(|s| s.len() == 9),
+                "{label}: expected 8 generated tokens + forced <EOA> per segment"
+            );
+            assert_eq!(
+                graphed.step_scores.len(),
+                eager.step_scores.len(),
+                "{label}: step score count mismatch"
+            );
+            assert_eq!(
+                graphed.step_scores.len(),
+                prompts.len() * 8,
+                "{label}: expected 8 recorded decode steps per segment"
+            );
+            for (step, (g, e)) in graphed
+                .step_scores
+                .iter()
+                .zip(&eager.step_scores)
+                .enumerate()
+            {
+                let max_diff = g
+                    .iter()
+                    .zip(e)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-2,
+                    "{label} step {step}: graphed scores diverged from eager: max |Δ| = {max_diff}"
+                );
+            }
             assert_eq!(
                 r_graph.segments, r_eager.segments,
                 "{label}: tokens diverged"

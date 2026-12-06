@@ -285,14 +285,11 @@ impl YueEngine {
         // Thread the unified CancelFlag into stage-1 `candle-llm` weight loading via the shared
         // load-cancel guard so mid-load cancels abort promptly too.
         let effective_cuda_graphs = self.effective_cuda_graphs(stage1_residency);
-        let graph_scope_override = if effective_cuda_graphs.is_disabled() {
-            Some(false)
-        } else {
-            None
-        };
         check_cancel(cancel)?;
         let mut stage1 = {
-            let _graph_scope = candle_llm::decode::cuda_graphs_scope(graph_scope_override);
+            let _graph_scope = effective_cuda_graphs
+                .is_disabled()
+                .then(|| candle_llm::decode::cuda_graphs_scope(Some(false)));
             let _load_cancel = candle_llm::core_llm::install_load_cancel(Some(cancel.clone()));
             if let Some(loader) = &self.stage1_policy_loader {
                 (loader)(
@@ -309,7 +306,9 @@ impl YueEngine {
         };
         on_event(YueEvent::StageLoaded(Stage::Stage1));
         let segments = {
-            let _graph_scope = candle_llm::decode::cuda_graphs_scope(graph_scope_override);
+            let _graph_scope = effective_cuda_graphs
+                .is_disabled()
+                .then(|| candle_llm::decode::cuda_graphs_scope(Some(false)));
             self.run_stage1(stage1.as_mut(), req, &prompt, total, cancel, on_event)
         };
         release(Stage::Stage1, stage1, on_event);
@@ -337,7 +336,9 @@ impl YueEngine {
         // Stage 2: upsample each track to the full codebook grid.
         check_cancel(cancel)?;
         let mut stage2 = {
-            let _graph_scope = candle_llm::decode::cuda_graphs_scope(graph_scope_override);
+            let _graph_scope = effective_cuda_graphs
+                .is_disabled()
+                .then(|| candle_llm::decode::cuda_graphs_scope(Some(false)));
             let _load_cancel = candle_llm::core_llm::install_load_cancel(Some(cancel.clone()));
             if let Some(loader) = &self.stage2_policy_loader {
                 (loader)(&self.assets, self.tier, effective_cuda_graphs)?
@@ -347,7 +348,9 @@ impl YueEngine {
         };
         on_event(YueEvent::StageLoaded(Stage::Stage2));
         let grids = {
-            let _graph_scope = candle_llm::decode::cuda_graphs_scope(graph_scope_override);
+            let _graph_scope = effective_cuda_graphs
+                .is_disabled()
+                .then(|| candle_llm::decode::cuda_graphs_scope(Some(false)));
             (|| {
                 let mut out = Vec::with_capacity(2);
                 for (track, cb0) in [

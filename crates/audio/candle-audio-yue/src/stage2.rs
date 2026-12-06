@@ -40,7 +40,8 @@
 
 use candle_audio::candle_core::{DType, Device, Tensor};
 use candle_audio::cuda_graph::{
-    plan_cuda_graph_decode, CudaGraphGeometry, CudaGraphPlan, CudaGraphPlanRequest, CudaGraphPolicy,
+    plan_cuda_graph_decode, resolve_cuda_graph_budget, CudaGraphGeometry, CudaGraphPlan,
+    CudaGraphPlanRequest, CudaGraphPolicy,
 };
 use candle_audio::gen_core::{self, CancelFlag};
 use candle_llm::core_llm::operational_memory_override;
@@ -135,7 +136,11 @@ fn backend(e: impl std::error::Error + Send + Sync + 'static) -> gen_core::Error
     gen_core::Error::backend(e)
 }
 
-fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option<u64> {
+fn effective_cuda_graph_budget(
+    device: &Device,
+    explicit: Option<u64>,
+    pending_kv_bytes: u64,
+) -> Option<u64> {
     if explicit.is_some() {
         return explicit;
     }
@@ -146,9 +151,7 @@ fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option
             let context = d.cuda_stream().context();
             context.bind_to_thread().ok()?;
             let (free, _total) = context.mem_get_info().ok()?;
-            // Reserve a conservative 256 MiB driver/stream margin before spending free VRAM on
-            // the droppable graph workspace.
-            Some((free as u64).saturating_sub(256 * 1024 * 1024))
+            Some(free as u64)
         })
     } else {
         None
@@ -158,12 +161,7 @@ fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option
         let _ = device;
         None
     };
-    match (override_bytes, live_free) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    resolve_cuda_graph_budget(explicit, override_bytes, live_free, pending_kv_bytes)
 }
 
 /// [`DecodeCache`] adapter for batched Stage 2 teacher-forced decode (`batch >= 1`, `len = 1` or
@@ -512,13 +510,29 @@ impl CandleStage2Lm {
         None
     }
 
+    /// Pending static KV allocation (in bytes) if CUDA graphs engage for `(batch, capacity)` and
+    /// no matching graph KV cache is already resident and reusable.
+    pub(crate) fn pending_graph_kv_bytes(&self, batch: usize, capacity: usize) -> u64 {
+        let reuse = self
+            .graph_cache
+            .as_ref()
+            .is_some_and(|c| c.batch() == batch && c.capacity() == capacity);
+        if reuse {
+            0
+        } else {
+            (self.model.static_kv_bytes(capacity) as u64).saturating_mul(batch as u64)
+        }
+    }
+
     /// Plan E11 CUDA-graph eligibility for a chunk group `(batch, capacity)` on this model's
     /// live device and effective budget.
     pub fn cuda_graph_plan_for(&self, batch: usize, capacity: usize) -> CudaGraphPlan {
         let device = self.model.device();
         let on_cuda = cfg!(feature = "cuda") && device.is_cuda();
         let process_switch_enabled = cuda_graphs_default_for(on_cuda);
-        let budget = effective_cuda_graph_budget(device, self.cuda_graph_budget_bytes);
+        let pending_kv_bytes = self.pending_graph_kv_bytes(batch, capacity);
+        let budget =
+            effective_cuda_graph_budget(device, self.cuda_graph_budget_bytes, pending_kv_bytes);
         self.cuda_graph_plan_for_target(batch, capacity, on_cuda, process_switch_enabled, budget)
     }
 
@@ -595,24 +609,29 @@ impl Stage2Lm for CandleStage2Lm {
             )));
         }
 
+        let reuse = self
+            .graph_cache
+            .as_ref()
+            .is_some_and(|c| c.batch() == batch && c.capacity() == capacity);
+        if !reuse {
+            // Release any previous group's mismatched graph/KV buffers before measuring live CUDA
+            // free VRAM so planning accounts only for the upcoming KV allocation.
+            self.graph_state = None;
+            self.graph_cache = None;
+            self.cache = None;
+        }
+
         let plan = self.cuda_graph_plan_for(batch, capacity);
         candle_audio::execution::policy("stage2-cuda-graph", plan.to_json());
         self.last_graph_plan = Some(plan);
 
         if plan.engaged() {
             self.cache = None;
-            let reuse = self
-                .graph_cache
-                .as_ref()
-                .is_some_and(|c| c.batch() == batch && c.capacity() == capacity);
             if reuse {
                 if let Some(cache) = self.graph_cache.as_mut() {
                     cache.reset();
                 }
             } else {
-                // Release the previous group's graph + KV buffers before allocating the new shape.
-                self.graph_state = None;
-                self.graph_cache = None;
                 let cache = self
                     .model
                     .new_static_cache_batched(batch, capacity)

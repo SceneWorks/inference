@@ -616,6 +616,52 @@ fn stage2_cuda_graph_plan_engages_resident_cuda_and_skips_budget_disabled_and_of
     assert_eq!(cache.graph_identity(), id);
     cache.reset();
     assert_eq!(cache.len(), 0);
+
+    // Pending KV allocation reduces live CUDA free VRAM before planning and drops CUDA graphs
+    // cleanly when post-KV headroom falls below the required workspace.
+    use candle_audio::cuda_graph::{resolve_cuda_graph_budget, CUDA_GRAPH_FREE_RESERVE_BYTES};
+    for batch in [1usize, 2, DEFAULT_BATCH_SIZE] {
+        let pending_kv = lm.pending_graph_kv_bytes(batch, 2702);
+        assert_eq!(
+            pending_kv,
+            (lm.model().static_kv_bytes(2702) as u64) * (batch as u64)
+        );
+        assert!(pending_kv > 0);
+        let required = lm
+            .cuda_graph_plan_for_target(batch, 2702, true, true, Some(512 * 1024 * 1024))
+            .workspace_bytes();
+        let exact_free = CUDA_GRAPH_FREE_RESERVE_BYTES + pending_kv + required;
+        let fits = resolve_cuda_graph_budget(None, None, Some(exact_free), pending_kv);
+        assert!(
+            lm.cuda_graph_plan_for_target(batch, 2702, true, true, fits)
+                .engaged(),
+            "batch={batch}: exact post-KV headroom should engage"
+        );
+        let short = resolve_cuda_graph_budget(None, None, Some(exact_free - 1), pending_kv);
+        let dropped = lm.cuda_graph_plan_for_target(batch, 2702, true, true, short);
+        assert!(
+            !dropped.engaged(),
+            "batch={batch}: post-KV headroom 1 byte short must drop CUDA graphs"
+        );
+        assert_eq!(dropped.workspace_bytes(), 0);
+        assert_eq!(
+            dropped.skip_reason(),
+            Some(CudaGraphSkipReason::InsufficientBudget {
+                required_bytes: required,
+                available_bytes: required - 1,
+            })
+        );
+    }
+
+    // Reusing an existing matching graph KV cache drops pending KV bytes to 0; a mismatched shape
+    // still prices its full pending allocation.
+    let mut lm_reused = lm;
+    lm_reused.graph_cache = Some(cache);
+    assert_eq!(lm_reused.pending_graph_kv_bytes(2, 32), 0);
+    assert_eq!(
+        lm_reused.pending_graph_kv_bytes(DEFAULT_BATCH_SIZE, 32),
+        (lm_reused.model().static_kv_bytes(32) as u64) * (DEFAULT_BATCH_SIZE as u64)
+    );
 }
 
 /// OPT-19 (SW-7446) AC1/AC2 portable synthetic parity proof: drives `Stage2GraphModel` +
@@ -748,13 +794,14 @@ mod cuda {
             .with_cuda_graphs(CudaGraphPolicy::Auto)
             .with_cuda_graph_budget(Some(512 * 1024 * 1024));
 
-        // 4 frames x batch 2 gives 1 prefill + 3 len=2 frame boundaries + 24 len=1 residual steps,
-        // enough to warm, capture, verify, and replay BOTH the `len = 1` and `len = 2` graph shapes.
+        // 5 frames x batch 2 gives 1 prefill + 4 len=2 frame boundaries + 30 len=1 residual steps,
+        // enough to warm, capture, verify, and execute a full post-verify `Plan::Replay` for BOTH
+        // the `len = 1` and `len = 2` graph shapes (`t = 4` replays `len = 2`).
         let batch = 2usize;
-        let frames = 4usize;
+        let frames = 5usize;
         let capacity = chunk_capacity(frames);
-        let row0 = vec![10u32, 20, 30, 40];
-        let row1 = vec![50u32, 60, 70, 80];
+        let row0 = vec![10u32, 20, 30, 40, 50];
+        let row1 = vec![50u32, 60, 70, 80, 90];
         let mut feed_e = vec![chunk_prefix(&row0), chunk_prefix(&row1)];
         let mut feed_g = feed_e.clone();
 
