@@ -70,7 +70,9 @@ use mlx_rs::{Array, Dtype};
 #[cfg(feature = "model-inference-proof")]
 mod sensenova_proof;
 mod sequence_logits;
+mod vision_tower;
 pub use sequence_logits::SequenceInputs;
+use vision_tower::{is_vision_tensor_for, VisionTower, VisionTowerLayout};
 
 /// The registry id of this provider.
 pub const PROVIDER_ID: &str = "mlx-llama";
@@ -671,7 +673,7 @@ fn qwen4_request_bytes(
     let streams = cfg.qwen4.as_ref()?.residual_streams.count as u64;
     let row = (cfg.stream_width() as u64).checked_mul(element)?;
     let beyond_first = row - row / streams;
-    let piece = prompt.min(crate::models::qwen35::qwen4::PREFILL_TOKENS as usize);
+    let piece = prompt.min(crate::models::qwen35::qwen4::prefill_tokens() as usize);
     let prompt_rows = if route.is_mtp() { 2 * prompt as u64 } else { 0 };
     let keep = route.width() + 1;
     let tokens = prompt.checked_add(new as usize)?.checked_add(keep)?;
@@ -778,7 +780,7 @@ fn describe_bytes(config: &serde_json::Value, has_encoder: bool) -> CoreResult<u
 /// share the identical Qwen3-VL ViT tower (`Qwen3VLVisionModel == Qwen35VisionModel`); only the
 /// decoder prefill differs ([`Decoder::Qwen35`] vs [`Decoder::Causal`]).
 struct Qwen35Vision {
-    tower: Qwen35VisionModel,
+    tower: VisionTower,
     processor: Qwen35ImageProcessor,
     vision_start_token_id: Option<i32>,
     image_token_id: i32,
@@ -844,7 +846,12 @@ impl Qwen35Vision {
                     .saturating_mul(12),
             );
         }
-        let required = vision_workspace_bytes(cfg, tokens, pixels, largest_frame)
+        let workspace = vision_workspace_bytes(cfg, tokens, pixels, largest_frame)
+            .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        let required = self
+            .tower
+            .load_bytes()
+            .checked_add(workspace)
             .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
         Ok((tokens, required))
     }
@@ -861,7 +868,8 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         let out = self
             .tower
-            .forward_with_deepstack(&pixels, &grid)
+            .get()?
+            .forward_within(&pixels, &grid, self.tower.attention_scores())
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid[0]))
     }
@@ -869,7 +877,7 @@ impl Qwen35Vision {
     /// Encode one **video** (sampled frames) to its merged patch rows `[grid_t·n_per_frame, hidden]`,
     /// the per-tap DeepStack features, and the `video_grid_thw` (`[grid_t, h, w]`). The ViT tower is
     /// modality-agnostic — it processes the `grid_t` temporal patches as a block-diagonal-masked
-    /// frame sequence exactly like multiple images — so this reuses `forward_with_deepstack`. The
+    /// frame sequence exactly like multiple images — so this reuses `forward_within`. The
     /// per-frame timestamp tokens are rendered separately (Text–Timestamp Alignment); here we only
     /// produce the visual features and the grid.
     fn encode_video(&self, video: &VideoRef) -> CoreResult<(Array, Vec<Array>, [i32; 3])> {
@@ -881,7 +889,8 @@ impl Qwen35Vision {
         let (pixels, grid) = self.processor.preprocess_video(&frames).map_err(to_core)?;
         let out = self
             .tower
-            .forward_with_deepstack(&pixels, &[grid])
+            .get()?
+            .forward_within(&pixels, &[grid], self.tower.attention_scores())
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid))
     }
@@ -904,11 +913,16 @@ fn vision_workspace_bytes(
     // Pricing all frames together is conservative even when attention is frame-local.
     let merge = cfg.spatial_merge_size.max(1) as u64;
     let patches = (tokens as u64).checked_mul(merge)?.checked_mul(merge)?;
-    let attention = patches
+    let mut attention = patches
         .checked_mul(patches)?
         .checked_mul(dim(cfg.num_heads))?
         .checked_mul(12)?
         .min(vision_attention_bytes(cfg, largest_frame)?);
+    if let Some(cap) = crate::models::qwen35::qwen4::SmallPieces::vision_attn_scores_cap() {
+        let row = (largest_frame as u64).checked_mul(dim(cfg.num_heads))?;
+        let capped = row.max(cap as u64).checked_mul(12)?;
+        attention = attention.min(capped);
+    }
     let mlp = patches
         .checked_mul(dim(cfg.intermediate_size))?
         .checked_mul(12)?;
@@ -1232,6 +1246,8 @@ pub struct LlamaProvider {
     /// Validated external PEFT LoRA adapter identity bound to this provider, or `None` for
     /// unadapted base execution (SW-F382).
     adapter_identity: Option<core_llm::adapter::AdapterIdentity>,
+    /// Component residency policy bound at load time (`SW-7429` / `OPT-2`).
+    offload_policy: core_llm::OffloadPolicy,
 }
 
 // A failing load unwinds partial arrays before this earlier-declared guard.
@@ -2366,7 +2382,6 @@ impl LlamaProvider {
         let campaign_family =
             core_llm::kv_model_family(arch.family(), &architecture_name, &model_type)
                 .map(crate::kv_policy::campaign_family);
-        let mut weights = Weights::from_configured_dir(dir, &cfg_value).map_err(to_core)?;
         let is_prism =
             cfg_value.get("model_type").and_then(|v| v.as_str()) == Some("prism_hadamard_qwen35");
         if is_prism && quant.is_some() {
@@ -2380,6 +2395,38 @@ impl LlamaProvider {
                     .into(),
             ));
         }
+
+        // In sequential residency (`SW-7429` / `OPT-2`), validate the vision tower from headers
+        // only and skip reading vision tensors until a multimodal request actually encodes an image
+        // or video.
+        let staged_layout = if is_prism {
+            VisionTowerLayout::PrismMlx
+        } else if crate::sensenova_snapshot::tier(&cfg_value)
+            .map_err(to_core)?
+            .is_some()
+        {
+            VisionTowerLayout::SenseNovaLoop
+        } else {
+            VisionTowerLayout::Standard
+        };
+        let staged_vision = if spec.offload_policy.is_sequential()
+            && (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
+            && cfg_value.get("vision_config").is_some()
+        {
+            let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
+            VisionTower::on_demand_with(dir, &cfg_value, &vcfg, staged_layout)?
+        } else {
+            None
+        };
+        let mut weights = if staged_vision.is_some() {
+            let prefix = staged_layout.prefix();
+            Weights::from_configured_dir_without(dir, &cfg_value, |name| {
+                is_vision_tensor_for(name, prefix)
+            })
+            .map_err(to_core)?
+        } else {
+            Weights::from_configured_dir(dir, &cfg_value).map_err(to_core)?
+        };
 
         let mut prism_vision_weights = None;
         // What the decoder's own load could not attach (E2): a configured native MTP head the
@@ -2398,7 +2445,7 @@ impl LlamaProvider {
                 let model =
                     Qwen35Model::build_prism_lazy(&weights, qcfg, &pack).map_err(to_core)?;
                 materialize_decoder(&mut weights, &model.param_groups())?;
-                if pack.has_vision_tower {
+                if pack.has_vision_tower && staged_vision.is_none() {
                     let keys = weights
                         .keys()
                         .filter(|key| key.starts_with("vision_tower."))
@@ -2445,30 +2492,41 @@ impl LlamaProvider {
             (Decoder::Causal(Box::new(m)), descriptor)
         };
 
-        // Qwen-VL vision: load the ViT tower when the checkpoint carries `model.visual.*` (a wrapped
-        // VLM) and the config exposes a `vision_config`. Covers Qwen3.6 (`qwen3_5`) and Qwen3-VL
-        // (`qwen3_vl`), which share the identical Qwen3-VL ViT tower. Absent → a text-only checkpoint.
-        let vision_prefix = if weights.contains("model.visual.patch_embed.proj.weight") {
-            Some("model.visual")
-        } else if is_prism && weights.contains("vision_tower.patch_embed.proj.weight") {
-            Some("vision_tower")
+        // Qwen-VL vision: attach the staged on-demand tower (Sequential) or load the resident ViT
+        // tower when the checkpoint carries `model.visual.*` / `vision_tower.*` and exposes a
+        // `vision_config`. Covers Qwen3.6 (`qwen3_5`), Qwen3-VL (`qwen3_vl`), Qwen4, and
+        // SenseNova-Loop. Absent → a text-only checkpoint.
+        let vision_tower = if let Some(staged) = staged_vision {
+            Some(staged)
         } else {
-            None
-        };
-        let mut vision = if let (true, Some(prefix)) = (
-            (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
-                && cfg_value.get("vision_config").is_some(),
-            vision_prefix,
-        ) {
-            let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
-            let tower = if is_prism {
-                Qwen35VisionModel::from_mlx_weights(&weights, prefix, vcfg.clone())
-            } else if descriptor.family == "sensenova_loop" {
-                Qwen35VisionModel::from_sensenova_weights(&weights, prefix, vcfg.clone())
+            let vision_prefix = if weights.contains("model.visual.patch_embed.proj.weight") {
+                Some("model.visual")
+            } else if is_prism && weights.contains("vision_tower.patch_embed.proj.weight") {
+                Some("vision_tower")
             } else {
-                Qwen35VisionModel::from_weights(&weights, prefix, vcfg.clone())
+                None
+            };
+            if let (true, Some(prefix)) = (
+                (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
+                    && cfg_value.get("vision_config").is_some(),
+                vision_prefix,
+            ) {
+                let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
+                let tower = if is_prism {
+                    Qwen35VisionModel::from_mlx_weights(&weights, prefix, vcfg.clone())
+                } else if descriptor.family == "sensenova_loop" {
+                    Qwen35VisionModel::from_sensenova_weights(&weights, prefix, vcfg.clone())
+                } else {
+                    Qwen35VisionModel::from_weights(&weights, prefix, vcfg.clone())
+                }
+                .map_err(to_core)?;
+                Some(VisionTower::resident(tower))
+            } else {
+                None
             }
-            .map_err(to_core)?;
+        };
+        let mut vision = if let Some(tower) = vision_tower {
+            let vcfg = tower.config().clone();
             let image_token_id = cfg_value
                 .get("image_token_id")
                 .and_then(|x| x.as_i64())
@@ -2619,6 +2677,7 @@ impl LlamaProvider {
                 ..weights.native_load_report()
             },
             adapter_identity,
+            offload_policy: spec.offload_policy,
         })
     }
 
@@ -2712,7 +2771,7 @@ impl LlamaProvider {
                 descriptor.capabilities.supports_vision = true;
                 descriptor.capabilities.supports_video = true;
                 Some(Qwen35Vision {
-                    tower,
+                    tower: VisionTower::resident(tower),
                     processor: Qwen35ImageProcessor::default(),
                     vision_start_token_id: resolve_vision_start_token_id(None, &loaded.tokenizer),
                     image_token_id: 248056,
@@ -2750,6 +2809,7 @@ impl LlamaProvider {
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
+            offload_policy: spec.offload_policy,
         })
     }
 
@@ -2848,6 +2908,12 @@ impl LlamaProvider {
         self._prism_vision_weights.is_some()
     }
 
+    /// Whether a vision-capable provider's vision encoder weights are currently resident in memory.
+    /// `None` when this provider has no Qwen-VL vision tower.
+    pub fn vision_encoder_loaded(&self) -> Option<bool> {
+        self.vision.as_ref().map(|v| v.tower.is_loaded())
+    }
+
     /// Assemble a provider from already-loaded parts with a default Llama-3 template (used by tests
     /// and converters that don't have a `tokenizer_config.json`).
     pub fn from_parts(model: CausalLm, tokenizer: Tokenizer, stop_tokens: Vec<i32>) -> Self {
@@ -2894,6 +2960,7 @@ impl LlamaProvider {
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
+            offload_policy: core_llm::OffloadPolicy::Resident,
         }
     }
 
@@ -3056,7 +3123,22 @@ impl LlamaProvider {
         &self,
         prompt_ids: &[i32],
         messages: &[Message],
+        footprint: Option<&mut dyn FnMut() -> u64>,
+    ) -> CoreResult<MultimodalPrefill> {
+        self.prepare_multimodal_with(
+            prompt_ids,
+            messages,
+            footprint,
+            self.offload_policy.is_sequential(),
+        )
+    }
+
+    fn prepare_multimodal_with(
+        &self,
+        prompt_ids: &[i32],
+        messages: &[Message],
         mut footprint: Option<&mut dyn FnMut() -> u64>,
+        release_tower: bool,
     ) -> CoreResult<MultimodalPrefill> {
         let vision = self.vision.as_ref().ok_or_else(|| {
             CoreError::Load("qwen-vl vision: provider has no vision tower".into())
@@ -3130,13 +3212,17 @@ impl LlamaProvider {
             }
         }
 
-        if self.model.qwen4().is_some() {
-            // Computed with the first piece of the prompt, the encoder's buffers would still be there
-            // when that piece needs its own.
+        let release_now = self.offload_policy.is_sequential() || release_tower;
+        if self.model.qwen4().is_some() || release_now {
+            // Materialize the encoded visual outputs BEFORE releasing the vision tower so MLX's
+            // lazy graph no longer retains strong references to vision-tower buffers.
             let rows = || feats.iter().chain(deepstack_by_tap.iter().flatten());
             MlxExecPolicy::new()
                 .materialize_all(rows())
                 .map_err(|e| to_core(e.into()))?;
+            if release_now {
+                vision.tower.release();
+            }
             mlx_rs::memory::clear_cache();
             if let Some((read, held_before)) = footprint.zip(held_before) {
                 let rows = rows().map(|a| a.nbytes() as u64).sum();
@@ -5388,10 +5474,10 @@ impl LlamaProvider {
         output
     }
 
-    /// Return what a finished Qwen4 request left in MLX's buffer cache, its K/V of the whole context
-    /// among it: the process would hold that until the next request.
+    /// Return what a finished Qwen4 or sequential-residency request left in MLX's buffer cache,
+    /// its K/V of the whole context among it: the process would hold that until the next request.
     fn release_qwen4_request(&self) {
-        if self.model.qwen4().is_some() {
+        if self.model.qwen4().is_some() || self.offload_policy.is_sequential() {
             mlx_rs::memory::clear_cache();
         }
     }
@@ -5515,6 +5601,8 @@ impl LlamaProvider {
             return Err(CoreError::Canceled); // typed pre-inference cancel
         }
         let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
+        let _small_pieces = (flags.small_pieces || self.offload_policy.is_sequential())
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         // The fused-primitive routes the whole request builds — the vision tower and a prefill
         // run outside the engine included — are what its report names (E3).
         let fused_start = crate::primitives::fused::fused_tally();
@@ -6107,6 +6195,27 @@ impl LlamaProvider {
             required.saturating_add(snapshot_bytes),
             planned_admission.admission.available,
         ) {
+            // Before clamping speculation depth or refusing, retry with `SmallPieces` chunked
+            // prefill and tiled vision attention (`SW-7429` / `OPT-2`).
+            if matches!(error, CoreError::RequestResourceExhausted(_))
+                && !flags.small_pieces
+                && !self.offload_policy.is_sequential()
+            {
+                drop(compressed_outcome);
+                drop(_progress);
+                drop(_small_pieces);
+                return self.generate_resolving(
+                    req,
+                    on_event,
+                    observer,
+                    packed,
+                    prefix_cache,
+                    AutoResolveFlags {
+                        small_pieces: true,
+                        ..flags
+                    },
+                );
+            }
             // Under `auto`, first drop adaptive depth growth headroom back to `recommended_depth`
             // so a tight request that previously fit is never refused for adaptive ceiling sizing,
             // and on Qwen4 further down to one draft; then withdraw an un-admitted proposer and
@@ -6234,10 +6343,11 @@ impl LlamaProvider {
                 planned_admission.admission.available,
             );
             let mut held = footprint::current;
-            Some(self.prepare_multimodal(
+            Some(self.prepare_multimodal_with(
                 &prompt_ids,
                 &req.messages,
                 waits.then_some(&mut held as &mut dyn FnMut() -> u64),
+                self.offload_policy.is_sequential(),
             )?)
         } else {
             None
@@ -7457,6 +7567,8 @@ struct AutoResolveFlags {
     prompt_lookup_withheld: bool,
     /// The deepest `auto` may draft, its adaptive growth included.
     depth_limit: Option<u32>,
+    /// Run prefill and vision attention in smaller bounded pieces (`SW-7429` / `OPT-2`).
+    small_pieces: bool,
 }
 
 /// The proposer a request runs on the engine, after its resolved plan meets the request's shape
@@ -8683,7 +8795,7 @@ fn estimate_qwen4_decoder_bytes(
     mtp_width: u32,
     config: &Qwen35Config,
 ) -> Option<u64> {
-    use crate::models::qwen35::qwen4::{PREFILL_TOKENS, SPARSE_EVAL_QUERIES, SPARSE_TILE};
+    use crate::models::qwen35::qwen4::{prefill_tokens, SPARSE_EVAL_QUERIES, SPARSE_TILE};
     const F32: u64 = 4;
     let nonnegative = |value: i32| u64::try_from(value).ok();
     let (qwen4, moe) = (config.qwen4.as_ref()?, config.moe.as_ref()?);
@@ -8693,7 +8805,7 @@ fn estimate_qwen4_decoder_bytes(
     let hidden = geometry.hidden_size;
     let prompt = u64::try_from(prompt_tokens).ok()?;
     let total = prompt.checked_add(u64::from(max_new_tokens))?;
-    let piece = prompt.min(nonnegative(PREFILL_TOKENS)?);
+    let piece = prompt.min(nonnegative(prefill_tokens())?);
 
     // The prompt's input rows, as embedded and with the images in place, and its rotary tables.
     let rotary = nonnegative(config.rotary_dim())?;
@@ -8821,7 +8933,9 @@ fn estimate_qwen35_workspace_extra_bytes(
     config: &Qwen35Config,
     prism: bool,
 ) -> Option<u64> {
-    let prompt = u64::try_from(prompt_tokens).ok()?;
+    let raw_prompt = u64::try_from(prompt_tokens).ok()?;
+    let prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+        .map_or(raw_prompt, |chunk| raw_prompt.min(chunk as u64));
     let nonnegative = |value: i32| u64::try_from(value).ok();
     let hidden = nonnegative(config.hidden_size)?;
     let intermediate = nonnegative(config.intermediate_size)?;
@@ -9131,7 +9245,9 @@ fn mlx_runtime_request_bytes(
     geometry: LlmMemoryGeometry,
     dense_block_padding: bool,
 ) -> Option<u64> {
-    let prompt = u64::try_from(prompt_tokens).ok()?;
+    let raw_prompt = u64::try_from(prompt_tokens).ok()?;
+    let prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+        .map_or(raw_prompt, |chunk| raw_prompt.min(chunk as u64));
     let kv_position = checked_product([
         geometry.layers,
         geometry.kv_heads,
@@ -9454,6 +9570,8 @@ fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> boo
     v.get(token_key).and_then(|x| x.as_i64()).is_some()
 }
 
+#[cfg(test)]
+pub(crate) mod opt2_staged_vlm_tests;
 #[cfg(test)]
 pub(crate) mod qwen4_tests;
 #[cfg(test)]

@@ -1072,6 +1072,7 @@ fn qwen35_provider(model: Qwen35Model) -> LlamaProvider {
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
         adapter_identity: None,
+        offload_policy: core_llm::OffloadPolicy::Resident,
     }
 }
 
@@ -1109,6 +1110,7 @@ fn qwen35_moe_provider() -> LlamaProvider {
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
         adapter_identity: None,
+        offload_policy: core_llm::OffloadPolicy::Resident,
     }
 }
 
@@ -7185,7 +7187,7 @@ fn qwen35_vl_provider_with_block_draft(format: core_llm::BlockDraftFormat) -> Ll
     ))
     .unwrap();
     provider.vision = Some(Qwen35Vision {
-        tower,
+        tower: VisionTower::resident(tower),
         processor: Qwen35ImageProcessor::default(),
         vision_start_token_id: Some((vocab - 3) as i32),
         image_token_id: (vocab - 2) as i32,
@@ -8531,7 +8533,7 @@ fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cance
     .unwrap();
     provider.constraint_table = OnceCell::new();
     provider.vision = Some(Qwen35Vision {
-        tower,
+        tower: VisionTower::resident(tower),
         processor: Qwen35ImageProcessor::default(),
         vision_start_token_id: Some((vocab - 3) as i32),
         image_token_id: (vocab - 2) as i32,

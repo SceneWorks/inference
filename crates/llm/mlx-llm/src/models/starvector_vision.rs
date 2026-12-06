@@ -4,14 +4,18 @@
 //! OpenAI-CLIP style `VisionTransformer` weights and a BatchNorm-over-token-rows adapter.  Keeping
 //! that distinction here prevents silently applying the later 8B SigLIP preprocessing/projection.
 
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
 use crate::primitives::Projection;
 use mlx_rs::ops::{
     add, broadcast_to, concatenate_axis, multiply, rsqrt, sigmoid, split_sections, subtract,
 };
 use mlx_rs::Array;
 
-use crate::error::Result;
-use crate::primitives::attention::{sdpa, AttnMask};
+use crate::error::{Error, Result};
+use crate::primitives::attention::sdpa_bidirectional_within;
 use crate::primitives::nn::{conv2d, layer_norm};
 use crate::primitives::Weights;
 
@@ -100,6 +104,102 @@ impl StarVectorClipVision {
             1e-5,
         )
     }
+
+    /// Whether a StarVector-1B tensor belongs to the CLIP image encoder (`model.image_encoder.*`).
+    pub(crate) fn is_vision_tensor(name: &str) -> bool {
+        name.starts_with("model.image_encoder.")
+    }
+
+    /// Required header keys for on-demand CLIP validation before reading weights.
+    pub(crate) fn required_keys(prefix: &str) -> Vec<String> {
+        let visual = |suffix: &str| format!("{prefix}.visual_encoder.{suffix}");
+        let mut keys = vec![
+            visual("conv1.weight"),
+            visual("class_embedding"),
+            visual("positional_embedding"),
+            visual("ln_pre.weight"),
+            visual("ln_pre.bias"),
+            format!("{prefix}.ln_vision.weight"),
+            format!("{prefix}.ln_vision.bias"),
+        ];
+        for i in 0..LAYERS {
+            let b = visual(&format!("transformer.resblocks.{i}"));
+            keys.extend([
+                format!("{b}.ln_1.weight"),
+                format!("{b}.ln_1.bias"),
+                format!("{b}.attn.in_proj_weight"),
+                format!("{b}.attn.in_proj_bias"),
+                format!("{b}.attn.out_proj.weight"),
+                format!("{b}.attn.out_proj.bias"),
+                format!("{b}.ln_2.weight"),
+                format!("{b}.ln_2.bias"),
+                format!("{b}.mlp.c_fc.weight"),
+                format!("{b}.mlp.c_fc.bias"),
+                format!("{b}.mlp.c_proj.weight"),
+                format!("{b}.mlp.c_proj.bias"),
+            ]);
+        }
+        keys
+    }
+}
+
+/// On-demand staged wrapper for [`StarVectorClipVision`] (`SW-7429` / `OPT-2`).
+pub(crate) struct StagedStarVectorClip {
+    source: Option<(PathBuf, String)>,
+    loaded: RefCell<Option<Rc<StarVectorClipVision>>>,
+}
+
+impl StagedStarVectorClip {
+    pub(crate) fn resident(vision: StarVectorClipVision) -> Self {
+        Self {
+            source: None,
+            loaded: RefCell::new(Some(Rc::new(vision))),
+        }
+    }
+
+    pub(crate) fn on_demand(dir: &Path, prefix: impl Into<String>) -> Result<Self> {
+        let prefix = prefix.into();
+        let shards = Weights::dir_shards(dir)?;
+        let headers = crate::load_memory::snapshot_header_bytes(&shards)
+            .map_err(|e| Error::Msg(e.to_string()))?;
+        let mut missing = StarVectorClipVision::required_keys(&prefix);
+        missing.retain(|key| !headers.contains_key(key));
+        if !missing.is_empty() {
+            return Err(Error::Msg(format!(
+                "starvector CLIP vision encoder is incomplete; missing {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(Self {
+            source: Some((dir.to_path_buf(), prefix)),
+            loaded: RefCell::new(None),
+        })
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded.borrow().is_some()
+    }
+
+    pub(crate) fn get(&self) -> Result<Rc<StarVectorClipVision>> {
+        if let Some(vision) = self.loaded.borrow().as_ref() {
+            return Ok(vision.clone());
+        }
+        let (dir, prefix) = self.source.as_ref().ok_or_else(|| {
+            Error::Msg("starvector CLIP: no backing snapshot to load from".into())
+        })?;
+        let prefix_dot = format!("{prefix}.");
+        let w = Weights::from_dir_without(dir, |name| !name.starts_with(&prefix_dot))?;
+        let vision = Rc::new(StarVectorClipVision::from_weights(&w, prefix)?);
+        *self.loaded.borrow_mut() = Some(vision.clone());
+        Ok(vision)
+    }
+
+    pub(crate) fn release(&self) {
+        if self.source.is_some() {
+            *self.loaded.borrow_mut() = None;
+            mlx_rs::memory::clear_cache();
+        }
+    }
 }
 
 struct ClipBlock {
@@ -162,12 +262,12 @@ impl ClipBlock {
         let query = heads(&parts[0])?;
         let key = heads(&parts[1])?;
         let value = heads(&parts[2])?;
-        let attended = sdpa(
+        let attended = sdpa_bidirectional_within(
             &query,
             &key,
             &value,
             1.0 / (head_dim as f32).sqrt(),
-            AttnMask::None,
+            crate::models::qwen35::qwen4::SmallPieces::vision_attn_scores_cap(),
         )?
         .transpose_axes(&[0, 2, 1, 3])?
         .reshape(&[batch, sequence, WIDTH])?;

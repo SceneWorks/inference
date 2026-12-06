@@ -5782,6 +5782,32 @@ impl Qwen35Model {
                 .streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, KeptRows::None)?
                 .0);
         }
+        let s = input_ids.dim(1)?;
+        if let Some(chunk) = qwen4::small_prefill_chunk() {
+            if s > chunk && !cache.steps_on_device(s, offset) {
+                let mut pieces = Vec::with_capacity(s.div_ceil(chunk));
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let ids_piece = input_ids.narrow(1, start, len)?;
+                    let h = self
+                        .embed_tokens
+                        .forward(&ids_piece)?
+                        .to_dtype(self.dtype)?;
+                    let (cos, sin) = self.rope.cos_sin(
+                        len as i32,
+                        offset + start as i32,
+                        self.dtype,
+                        &self.device,
+                    )?;
+                    pieces
+                        .push(self.hidden_from_embeds_checked(&h, &cos, &sin, cache, check, tap)?);
+                }
+                return Ok(Tensor::cat(&pieces, 1)?);
+            }
+        }
         let h = self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?;
         let s = h.dim(1)?;
         if cache.steps_on_device(s, offset) {
@@ -6283,6 +6309,36 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         offset: i32,
     ) -> Result<Tensor> {
+        if self.qwen4.is_none() {
+            let s = input_ids.dim(1)?;
+            if let Some(chunk) = qwen4::small_prefill_chunk() {
+                if s > chunk && !cache.steps_on_device(s, offset) {
+                    self.validate_cache(cache)?;
+                    let mut last_h = None;
+                    for start in (0..s).step_by(chunk) {
+                        if start > 0 {
+                            check_canceled()?;
+                        }
+                        let len = (s - start).min(chunk);
+                        let ids_piece = input_ids.narrow(1, start, len)?;
+                        let h = self
+                            .embed_tokens
+                            .forward(&ids_piece)?
+                            .to_dtype(self.dtype)?;
+                        let (cos, sin) = self.rope.cos_sin(
+                            len as i32,
+                            offset + start as i32,
+                            self.dtype,
+                            &self.device,
+                        )?;
+                        last_h = Some(self.hidden_from_embeds(&h, &cos, &sin, cache)?);
+                    }
+                    let last_h = last_h
+                        .ok_or_else(|| Error::Msg("qwen3_5 decode_logits: empty prompt".into()))?;
+                    return self.project_last(&last_h);
+                }
+            }
+        }
         let h = self.hidden(input_ids, cache, offset)?;
         self.project_last(&h)
     }
@@ -6444,10 +6500,77 @@ impl Qwen35Model {
                 (h, taps.ok_or_else(DecoderLayer::mismatch)?)
             }
             None => {
-                let mut taps = Taps::new(layers, keep);
-                let h = self
-                    .hidden_checked(input_ids, cache, offset, check, &mut |i, h| taps.take(i, h))?;
-                (h, taps.finish(self.layers.len())?)
+                let s = input_ids.dim(1)?;
+                if let Some(chunk) = qwen4::small_prefill_chunk() {
+                    if s > chunk && !cache.steps_on_device(s, offset) {
+                        self.validate_cache(cache)?;
+                        let from = s - keep.map_or(s, |k| k.min(s));
+                        let mut hidden_pieces = Vec::new();
+                        let mut tap_pieces = Vec::new();
+                        for start in (0..s).step_by(chunk) {
+                            if start > 0 {
+                                check_canceled()?;
+                            }
+                            let len = (s - start).min(chunk);
+                            let ids_piece = input_ids.narrow(1, start, len)?;
+                            let h0 = self
+                                .embed_tokens
+                                .forward(&ids_piece)?
+                                .to_dtype(self.dtype)?;
+                            let (cos, sin) = self.rope.cos_sin(
+                                len as i32,
+                                offset + start as i32,
+                                self.dtype,
+                                &self.device,
+                            )?;
+                            let n = (start + len).saturating_sub(from).min(len);
+                            let mut piece_taps = (n > 0).then(|| Taps::new(layers, Some(n)));
+                            let h_piece = self.hidden_from_embeds_checked(
+                                &h0,
+                                &cos,
+                                &sin,
+                                cache,
+                                check,
+                                &mut |i, h| {
+                                    if let Some(t) = piece_taps.as_mut() {
+                                        t.take(i, h)?;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            if let Some(t) = piece_taps {
+                                tap_pieces.push(t.finish(self.layers.len())?);
+                            }
+                            if scope == LogitsScope::All || start + len == s {
+                                hidden_pieces.push(h_piece);
+                            }
+                        }
+                        let h = if hidden_pieces.len() == 1 {
+                            hidden_pieces.remove(0)
+                        } else {
+                            Tensor::cat(&hidden_pieces, 1)?
+                        };
+                        let taps = if tap_pieces.len() == 1 {
+                            tap_pieces.remove(0)
+                        } else {
+                            Tensor::cat(&tap_pieces, 1)?
+                        };
+                        (h, taps)
+                    } else {
+                        let mut taps = Taps::new(layers, keep);
+                        let h =
+                            self.hidden_checked(input_ids, cache, offset, check, &mut |i, h| {
+                                taps.take(i, h)
+                            })?;
+                        (h, taps.finish(self.layers.len())?)
+                    }
+                } else {
+                    let mut taps = Taps::new(layers, keep);
+                    let h = self.hidden_checked(input_ids, cache, offset, check, &mut |i, h| {
+                        taps.take(i, h)
+                    })?;
+                    (h, taps.finish(self.layers.len())?)
+                }
             }
         };
         let logits = match scope {
@@ -6492,13 +6615,87 @@ impl Qwen35Model {
         self.validate_cache(cache)?;
         // A prompt prefill (sc-24446): the linear layers ring only its final state.
         let _prefill = crate::primitives::prefill_scope(true);
+        let h0 = embeds.to_dtype(self.dtype)?;
+        let s = h0.dim(1)?;
+        if let Some(chunk) = qwen4::small_prefill_chunk() {
+            if s > chunk {
+                let from = s - keep.map_or(s, |k| k.min(s));
+                let mut vis_offset = 0usize;
+                let mut last_h = None;
+                let mut tap_pieces = Vec::new();
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let end = start + len;
+                    let pos_piece = [
+                        &positions[0][start..end],
+                        &positions[1][start..end],
+                        &positions[2][start..end],
+                    ];
+                    let mask_piece = &visual_pos_mask[start..end];
+                    let vis_count = mask_piece.iter().filter(|&&m| m).count();
+                    let deepstack_piece: Vec<Tensor> = if vis_count == 0 {
+                        Vec::new()
+                    } else {
+                        deepstack
+                            .iter()
+                            .map(|f| f.narrow(0, vis_offset, vis_count))
+                            .collect::<candle_core::Result<Vec<_>>>()?
+                    };
+                    vis_offset += vis_count;
+                    let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
+                        pos_piece,
+                        self.cfg.mrope_section_resolved(),
+                        self.dtype,
+                        &self.device,
+                    )?;
+                    let mut h = h0.narrow(1, start, len)?;
+                    cache.begin_forward(len)?;
+                    let n = end.saturating_sub(from).min(len);
+                    let mut piece_taps = (n > 0).then(|| Taps::new(layers, Some(n)));
+                    for (i, (&physical, slot)) in
+                        self.visits.iter().zip(cache.layers.iter_mut()).enumerate()
+                    {
+                        h = self.layers[physical].forward(
+                            &h,
+                            &cos,
+                            &sin,
+                            slot,
+                            self.attn_formulation,
+                        )?;
+                        if let Some(feature) = deepstack_piece.get(i) {
+                            h = deepstack::add_visual_features(&h, mask_piece, feature)?;
+                        }
+                        if let Some(t) = piece_taps.as_mut() {
+                            t.take(i, &h)?;
+                        }
+                    }
+                    if let Some(t) = piece_taps {
+                        tap_pieces.push(t.finish(self.layers.len())?);
+                    }
+                    if end == s {
+                        last_h = Some(h);
+                    }
+                }
+                let h = last_h
+                    .ok_or_else(|| Error::Msg("qwen3_5 tapped prefill: empty prompt".into()))?;
+                let taps = if tap_pieces.len() == 1 {
+                    tap_pieces.remove(0)
+                } else {
+                    Tensor::cat(&tap_pieces, 1)?
+                };
+                return Ok((self.project_last(&h)?, taps));
+            }
+        }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
             self.cfg.mrope_section_resolved(),
             self.dtype,
             &self.device,
         )?;
-        let mut h = embeds.to_dtype(self.dtype)?;
+        let mut h = h0;
         cache.begin_forward(h.dim(1)?)?;
         let mut taps = Taps::new(layers, keep);
         for (i, (&physical, slot)) in self.visits.iter().zip(cache.layers.iter_mut()).enumerate() {
@@ -7127,13 +7324,43 @@ impl Qwen35Model {
                 self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, KeptRows::None)?;
             return self.project_last(&h);
         }
+        let h0 = embeds.to_dtype(self.dtype)?;
+        let s = h0.dim(1)?;
+        if let Some(chunk) = qwen4::small_prefill_chunk() {
+            if s > chunk {
+                let mut last_h = None;
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let end = start + len;
+                    let pos_piece = [
+                        &positions[0][start..end],
+                        &positions[1][start..end],
+                        &positions[2][start..end],
+                    ];
+                    let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
+                        pos_piece,
+                        self.cfg.mrope_section_resolved(),
+                        self.dtype,
+                        &self.device,
+                    )?;
+                    let piece = h0.narrow(1, start, len)?;
+                    last_h = Some(self.hidden_from_embeds(&piece, &cos, &sin, cache)?);
+                }
+                let h = last_h
+                    .ok_or_else(|| Error::Msg("qwen3_5 embeds prefill: empty prompt".into()))?;
+                return self.project_last(&h);
+            }
+        }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
             self.cfg.mrope_section_resolved(),
             self.dtype,
             &self.device,
         )?;
-        let h = self.hidden_from_embeds(&embeds.to_dtype(self.dtype)?, &cos, &sin, cache)?;
+        let h = self.hidden_from_embeds(&h0, &cos, &sin, cache)?;
         self.project_last(&h)
     }
 
@@ -7181,14 +7408,92 @@ impl Qwen35Model {
             }
             return self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, kept);
         }
+        let h0 = embeds.to_dtype(self.dtype)?;
+        let s = h0.dim(1)?;
+        if let Some(chunk) = qwen4::small_prefill_chunk() {
+            if s > chunk {
+                let keep_all = !matches!(kept, KeptRows::None);
+                let mut vis_offset = 0usize;
+                let mut pieces = Vec::new();
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let end = start + len;
+                    let pos_piece = [
+                        &positions[0][start..end],
+                        &positions[1][start..end],
+                        &positions[2][start..end],
+                    ];
+                    let mask_piece = &visual_pos_mask[start..end];
+                    let vis_count = mask_piece.iter().filter(|&&m| m).count();
+                    let deepstack_piece: Vec<Tensor> = if vis_count == 0 {
+                        Vec::new()
+                    } else {
+                        deepstack
+                            .iter()
+                            .map(|f| f.narrow(0, vis_offset, vis_count))
+                            .collect::<candle_core::Result<Vec<_>>>()?
+                    };
+                    vis_offset += vis_count;
+                    let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
+                        pos_piece,
+                        self.cfg.mrope_section_resolved(),
+                        self.dtype,
+                        &self.device,
+                    )?;
+                    let h_piece_in = h0.narrow(1, start, len)?;
+                    cache.begin_forward(len)?;
+                    let Qwen35Cache {
+                        layers, paged_kv, ..
+                    } = cache;
+                    let mut attn_idx = 0usize;
+                    let h_piece = deepstack_fused_decoder_layers(
+                        &h_piece_in,
+                        mask_piece,
+                        &deepstack_piece,
+                        self.visits.len(),
+                        |i, h| {
+                            let physical = self.visits[i];
+                            let paged = if !self.cfg.is_linear(physical) {
+                                let idx = attn_idx;
+                                attn_idx += 1;
+                                paged_kv.as_mut().map(|p| (p, idx))
+                            } else {
+                                None
+                            };
+                            self.layers[physical].forward_with_paged(
+                                h,
+                                &cos,
+                                &sin,
+                                &mut layers[i],
+                                self.attn_formulation,
+                                None,
+                                None,
+                                paged,
+                            )
+                        },
+                    )?;
+                    if keep_all || end == s {
+                        pieces.push(h_piece);
+                    }
+                }
+                let h = if pieces.len() == 1 {
+                    pieces.remove(0)
+                } else {
+                    Tensor::cat(&pieces, 1)?
+                };
+                return Ok((h, None));
+            }
+        }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
             self.cfg.mrope_section_resolved(),
             self.dtype,
             &self.device,
         )?;
-        let h0 = embeds.to_dtype(self.dtype)?;
-        cache.begin_forward(h0.dim(1)?)?;
+        cache.begin_forward(s)?;
         let Qwen35Cache {
             layers, paged_kv, ..
         } = cache;

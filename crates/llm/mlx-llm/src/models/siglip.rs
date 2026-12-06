@@ -15,14 +15,17 @@
 //! [`SiglipVisionConfig::default`] is the so400m-patch14-384 geometry; nothing here is
 //! JoyCaption-specific (the feature-layer choice lives with the VLM in [`crate::joycaption`]).
 
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
 use crate::primitives::Projection;
 use mlx_rs::ops::add;
 use mlx_rs::Array;
 
 use crate::error::{Error, Result};
-use crate::primitives::attention::AttnMask;
+use crate::primitives::attention::sdpa_bidirectional_within;
 use crate::primitives::nn::{conv2d, gelu_tanh, layer_norm};
-use crate::primitives::sdpa;
 use crate::primitives::Weights;
 
 /// Geometry of a SigLIP vision tower.
@@ -63,6 +66,32 @@ impl Default for SiglipVisionConfig {
 }
 
 impl SiglipVisionConfig {
+    /// Parse an optional HF `vision_config` JSON object, defaulting any omitted fields to
+    /// `siglip2-so400m-patch14-384`.
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let d = Self::default();
+        let i32_or = |key: &str, fallback: i32| {
+            v.get(key)
+                .and_then(|x| x.as_i64())
+                .map(|x| x as i32)
+                .unwrap_or(fallback)
+        };
+        Self {
+            image_size: i32_or("image_size", d.image_size),
+            patch_size: i32_or("patch_size", d.patch_size),
+            num_channels: i32_or("num_channels", d.num_channels),
+            hidden_size: i32_or("hidden_size", d.hidden_size),
+            intermediate_size: i32_or("intermediate_size", d.intermediate_size),
+            num_hidden_layers: i32_or("num_hidden_layers", d.num_hidden_layers),
+            num_attention_heads: i32_or("num_attention_heads", d.num_attention_heads),
+            layer_norm_eps: v
+                .get("layer_norm_eps")
+                .and_then(|x| x.as_f64())
+                .map(|x| x as f32)
+                .unwrap_or(d.layer_norm_eps),
+        }
+    }
+
     /// Per-head dimension.
     pub fn head_dim(&self) -> i32 {
         self.hidden_size / self.num_attention_heads
@@ -147,13 +176,57 @@ impl SiglipVisionTower {
         Ok(add(&patches, &pos)?)
     }
 
+    /// Required tensor keys of a SigLIP vision tower under `prefix`.
+    pub(crate) fn required_keys(prefix: &str, cfg: &SiglipVisionConfig) -> Vec<String> {
+        let p = |leaf: &str| join(prefix, leaf);
+        let mut keys = vec![
+            p("embeddings.patch_embedding.weight"),
+            p("embeddings.position_embedding.weight"),
+            p("post_layernorm.weight"),
+            p("post_layernorm.bias"),
+        ];
+        for i in 0..cfg.num_hidden_layers {
+            let l = |leaf: &str| p(&format!("encoder.layers.{i}.{leaf}"));
+            keys.extend([
+                l("layer_norm1.weight"),
+                l("layer_norm1.bias"),
+                l("layer_norm2.weight"),
+                l("layer_norm2.bias"),
+                l("self_attn.q_proj.weight"),
+                l("self_attn.k_proj.weight"),
+                l("self_attn.v_proj.weight"),
+                l("self_attn.out_proj.weight"),
+                l("mlp.fc1.weight"),
+                l("mlp.fc2.weight"),
+            ]);
+        }
+        keys
+    }
+
     /// Run the tower over preprocessed NHWC `pixel_values`, collecting the per-layer hidden states.
     pub fn forward(&self, pixel_values: &Array) -> Result<SiglipVisionOutput> {
+        self.forward_within(
+            pixel_values,
+            crate::models::qwen35::qwen4::SmallPieces::vision_attn_scores_cap(),
+        )
+    }
+
+    /// Like [`Self::forward`], optionally capping per-tile vision attention scores (`SW-7429`).
+    pub(crate) fn forward_within(
+        &self,
+        pixel_values: &Array,
+        attention_scores: Option<usize>,
+    ) -> Result<SiglipVisionOutput> {
         let mut hidden = self.embeddings(pixel_values)?;
         let mut hidden_states = Vec::with_capacity(self.layers.len() + 1);
         hidden_states.push(hidden.clone());
         for layer in &self.layers {
-            hidden = layer.forward(&hidden)?;
+            hidden = layer.forward_within(&hidden, attention_scores)?;
+            if attention_scores.is_some() {
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&hidden)?;
+                mlx_rs::memory::clear_cache();
+            }
             hidden_states.push(hidden.clone());
         }
         let last_hidden_state = layer_norm(
@@ -171,6 +244,74 @@ impl SiglipVisionTower {
     /// The tower geometry.
     pub fn config(&self) -> &SiglipVisionConfig {
         &self.cfg
+    }
+}
+
+/// A SigLIP vision tower that is either permanently resident or staged on demand from disk and
+/// released after visual encoding (`SW-7429` / `OPT-2`).
+pub(crate) struct StagedSiglipVision {
+    cfg: SiglipVisionConfig,
+    source: Option<(PathBuf, String)>,
+    loaded: RefCell<Option<Rc<SiglipVisionTower>>>,
+}
+
+impl StagedSiglipVision {
+    pub(crate) fn resident(tower: SiglipVisionTower) -> Self {
+        Self {
+            cfg: *tower.config(),
+            source: None,
+            loaded: RefCell::new(Some(Rc::new(tower))),
+        }
+    }
+
+    pub(crate) fn on_demand(
+        dir: &Path,
+        prefix: impl Into<String>,
+        cfg: SiglipVisionConfig,
+    ) -> Result<Self> {
+        let prefix = prefix.into();
+        let shards = Weights::dir_shards(dir)?;
+        let headers = crate::load_memory::snapshot_header_bytes(&shards)
+            .map_err(|e| Error::Msg(e.to_string()))?;
+        let mut missing = SiglipVisionTower::required_keys(&prefix, &cfg);
+        missing.retain(|key| !headers.contains_key(key));
+        if !missing.is_empty() {
+            return Err(Error::Msg(format!(
+                "siglip vision encoder is incomplete; missing {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(Self {
+            cfg,
+            source: Some((dir.to_path_buf(), prefix)),
+            loaded: RefCell::new(None),
+        })
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded.borrow().is_some()
+    }
+
+    pub(crate) fn get(&self) -> Result<Rc<SiglipVisionTower>> {
+        if let Some(tower) = self.loaded.borrow().as_ref() {
+            return Ok(tower.clone());
+        }
+        let (dir, prefix) = self
+            .source
+            .as_ref()
+            .ok_or_else(|| Error::Msg("siglip vision: no backing snapshot to load from".into()))?;
+        let prefix_dot = format!("{prefix}.");
+        let w = Weights::from_dir_without(dir, |name| !name.starts_with(&prefix_dot))?;
+        let tower = Rc::new(SiglipVisionTower::from_weights(&w, prefix, self.cfg)?);
+        *self.loaded.borrow_mut() = Some(tower.clone());
+        Ok(tower)
+    }
+
+    pub(crate) fn release(&self) {
+        if self.source.is_some() {
+            *self.loaded.borrow_mut() = None;
+            mlx_rs::memory::clear_cache();
+        }
     }
 }
 
@@ -210,9 +351,9 @@ impl SiglipEncoderLayer {
         })
     }
 
-    fn forward(&self, x: &Array) -> Result<Array> {
+    fn forward_within(&self, x: &Array, attention_scores: Option<usize>) -> Result<Array> {
         let y = layer_norm(x, Some(&self.ln1_w), Some(&self.ln1_b), self.eps)?;
-        let x = add(x, &self.attn.forward(&y)?)?;
+        let x = add(x, &self.attn.forward_within(&y, attention_scores)?)?;
         let y = layer_norm(&x, Some(&self.ln2_w), Some(&self.ln2_b), self.eps)?;
         Ok(add(&x, &self.mlp.forward(&y)?)?)
     }
@@ -263,7 +404,7 @@ impl SiglipAttention {
         })
     }
 
-    fn forward(&self, x: &Array) -> Result<Array> {
+    fn forward_within(&self, x: &Array, attention_scores: Option<usize>) -> Result<Array> {
         let sh = x.shape();
         let (b, n) = (sh[0], sh[1]);
         let to_heads = |a: Array| -> Result<Array> {
@@ -274,7 +415,7 @@ impl SiglipAttention {
         let k = to_heads(self.k.forward(x)?)?;
         let v = to_heads(self.v.forward(x)?)?;
         // SigLIP attention is fully bidirectional — no mask.
-        let out = sdpa(&q, &k, &v, self.scale, AttnMask::None)?;
+        let out = sdpa_bidirectional_within(&q, &k, &v, self.scale, attention_scores)?;
         let out =
             out.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, n, self.num_heads * self.head_dim])?;

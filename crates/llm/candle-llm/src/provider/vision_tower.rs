@@ -1,5 +1,6 @@
-//! The vision encoder a loaded Qwen-VL model encodes images with, which a Qwen4 model reads from
-//! its snapshot when it is first needed and frees again when a request needs the room.
+//! The vision encoder a loaded Qwen-VL model encodes images with, which a staged model reads from
+//! its snapshot when it is first needed and frees again when a request needs the room or runs in
+//! sequential residency (`SW-7429` / `OPT-2`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,18 +9,55 @@ use candle_layers::attention::CONSTRAINED_ATTN_SCORES_BUDGET;
 
 use super::*;
 
-/// The module a Qwen snapshot stores its vision encoder under.
+/// The module a standard Qwen-VL snapshot stores its vision encoder under.
 const VISION_PREFIX: &str = "model.visual";
 
-/// Whether a snapshot's tensor belongs to its vision encoder.
-pub(super) fn is_vision_tensor(name: &str) -> bool {
-    name.strip_prefix(VISION_PREFIX)
+/// The module a Prism/Bonsai MLX VLM snapshot stores its vision encoder under.
+const PRISM_VISION_PREFIX: &str = "vision_tower";
+
+/// Whether a snapshot's tensor belongs to a vision encoder stored under `prefix`.
+pub(super) fn is_vision_tensor_for(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
         .is_some_and(|rest| rest.starts_with('.'))
 }
 
-/// The most attention scores an encoder computes at once for a request short of memory
-/// ([`SmallPieces`]): 50 MB of them where [`CONSTRAINED_ATTN_SCORES_BUDGET`] is 800 MB.
-const SMALL_ATTN_SCORES: usize = 4 * 1024 * 1024;
+/// Whether a snapshot's tensor belongs to its standard `model.visual.*` vision encoder.
+pub(super) fn is_vision_tensor(name: &str) -> bool {
+    is_vision_tensor_for(name, VISION_PREFIX)
+}
+
+/// Whether a snapshot's tensor belongs to any Qwen-VL / Prism vision encoder (`model.visual.*` or
+/// `vision_tower.*`).
+pub(super) fn is_any_vision_tensor(name: &str) -> bool {
+    is_vision_tensor_for(name, VISION_PREFIX) || is_vision_tensor_for(name, PRISM_VISION_PREFIX)
+}
+
+/// Which on-disk layout and compute dtype an on-demand Qwen-VL vision tower loads with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VisionTowerLayout {
+    /// Standard Qwen3.5 / Qwen3.8 / Qwen3-VL / Qwen4 checkpoint (`model.visual.*`, cast to F32).
+    Standard,
+    /// SenseNova-Loop checkpoint (`model.visual.*`, loaded from Loop release shards at compute dtype).
+    SenseNovaLoop,
+    /// Prism/Bonsai MLX checkpoint (`vision_tower.*`, channels-last Conv3d, cast to F32).
+    PrismMlx,
+}
+
+impl VisionTowerLayout {
+    pub(super) fn prefix(self) -> &'static str {
+        match self {
+            Self::Standard | Self::SenseNovaLoop => VISION_PREFIX,
+            Self::PrismMlx => PRISM_VISION_PREFIX,
+        }
+    }
+
+    fn resident_dtype(self, device: &Device) -> DType {
+        match self {
+            Self::Standard | Self::PrismMlx => DType::F32,
+            Self::SenseNovaLoop => crate::device::compute_dtype(device),
+        }
+    }
+}
 
 /// The encoder of a loaded model.
 pub(super) struct VisionTower {
@@ -33,6 +71,7 @@ pub(super) struct VisionTower {
 struct TowerSource {
     dir: PathBuf,
     device: Device,
+    layout: VisionTowerLayout,
     /// Bytes of the loaded encoder, which is also the most its load holds on the device.
     resident: u64,
 }
@@ -48,19 +87,31 @@ impl VisionTower {
         }
     }
 
-    /// The encoder of the Qwen4 snapshot in `dir`, not read yet. `None` when the snapshot has none;
-    /// an incomplete one is refused.
+    /// The encoder of the standard Qwen-VL snapshot in `dir`, not read yet. `None` when the
+    /// snapshot has none; an incomplete one is refused.
     pub(super) fn on_demand(
         dir: &Path,
         device: &Device,
         config: &Qwen35VisionConfig,
     ) -> CoreResult<Option<Self>> {
+        Self::on_demand_with(dir, device, config, VisionTowerLayout::Standard)
+    }
+
+    /// The encoder of the Qwen-VL snapshot in `dir` under `layout`, not read yet. `None` when the
+    /// snapshot has no vision tensors under that layout's prefix; an incomplete one is refused.
+    pub(super) fn on_demand_with(
+        dir: &Path,
+        device: &Device,
+        config: &Qwen35VisionConfig,
+        layout: VisionTowerLayout,
+    ) -> CoreResult<Option<Self>> {
+        let prefix = layout.prefix();
         let mut tensors = snapshot_tensor_headers(dir)?;
-        tensors.retain(|name, _| is_vision_tensor(name));
+        tensors.retain(|name, _| is_vision_tensor_for(name, prefix));
         if tensors.is_empty() {
             return Ok(None);
         }
-        let mut missing = Qwen35VisionModel::required_keys(VISION_PREFIX, config);
+        let mut missing = Qwen35VisionModel::required_keys(prefix, config);
         missing.retain(|key| !tensors.contains_key(key));
         if !missing.is_empty() {
             return Err(CoreError::Load(format!(
@@ -72,13 +123,15 @@ impl VisionTower {
             .values()
             .map(|t| t.shape.iter().map(|&d| d as u64).product::<u64>())
             .sum();
+        let dtype = layout.resident_dtype(device);
         Ok(Some(Self {
             config: config.clone(),
             attention_scores: CONSTRAINED_ATTN_SCORES_BUDGET as usize,
             source: Some(TowerSource {
                 dir: dir.to_path_buf(),
                 device: device.clone(),
-                resident: elements * DType::F32.size_in_bytes() as u64,
+                layout,
+                resident: elements * dtype.size_in_bytes() as u64,
             }),
             loaded: Mutex::new(None),
         }))
@@ -90,11 +143,7 @@ impl VisionTower {
 
     /// The most attention scores the encoder computes at once for a request of this thread.
     pub(super) fn attention_scores(&self) -> usize {
-        if SmallPieces::active() {
-            self.attention_scores.min(SMALL_ATTN_SCORES)
-        } else {
-            self.attention_scores
-        }
+        SmallPieces::attn_scores_cap(self.attention_scores)
     }
 
     /// The bytes encoding `tokens` visual tokens needs beside the encoder, with the `pixels` bytes
@@ -192,23 +241,42 @@ pub(super) fn describe_bytes(dir: &Path, device: &Device, config: &Value) -> Cor
 }
 
 impl TowerSource {
-    /// Read on the host and cast there to the f32 the encoder computes in, so the device never
+    /// Read on the host and cast there to the dtype the encoder computes in, so the device never
     /// holds a tensor twice.
     fn read(&self, config: &Qwen35VisionConfig) -> crate::Result<Qwen35VisionModel> {
-        let stored =
-            Weights::from_dir_without(&self.dir, &Device::Cpu, |name| !is_vision_tensor(name))?;
+        let prefix = self.layout.prefix();
+        let dtype = self.layout.resident_dtype(&self.device);
+        let stored = match self.layout {
+            VisionTowerLayout::SenseNovaLoop => Weights::from_shards_without(
+                crate::sensenova_loop::shards(&self.dir),
+                &Device::Cpu,
+                &|name| !is_vision_tensor_for(name, prefix),
+            )?,
+            VisionTowerLayout::Standard | VisionTowerLayout::PrismMlx => {
+                Weights::from_dir_without(&self.dir, &Device::Cpu, |name| {
+                    !is_vision_tensor_for(name, prefix)
+                })?
+            }
+        };
         let tensors = stored
             .try_into_map()?
             .into_iter()
             .map(|(name, tensor)| {
-                let tensor = tensor.to_dtype(DType::F32)?.to_device(&self.device)?;
+                let tensor = tensor.to_dtype(dtype)?.to_device(&self.device)?;
                 Ok((name, tensor))
             })
             .collect::<candle_core::Result<_>>()?;
-        Qwen35VisionModel::from_weights(
-            &Weights::from_map(tensors, self.device.clone()),
-            VISION_PREFIX,
-            config.clone(),
-        )
+        let weights = Weights::from_map(tensors, self.device.clone());
+        match self.layout {
+            VisionTowerLayout::Standard => {
+                Qwen35VisionModel::from_weights(&weights, prefix, config.clone())
+            }
+            VisionTowerLayout::SenseNovaLoop => {
+                Qwen35VisionModel::from_weights_dtype(&weights, prefix, config.clone(), dtype)
+            }
+            VisionTowerLayout::PrismMlx => {
+                Qwen35VisionModel::from_mlx_weights(&weights, prefix, config.clone())
+            }
+        }
     }
 }

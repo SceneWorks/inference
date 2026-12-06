@@ -229,8 +229,28 @@ impl StarCoder2 {
         embeds: &Tensor,
         cache: &mut StepKvCache,
     ) -> Result<Tensor> {
-        let offset = DecodeCache::len(cache) + cache.rope_delta();
+        let s = embeds.dim(1)?;
         let formulation = self.cache_formulation(cache);
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+            if s > chunk {
+                let mut last_state = None;
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        crate::decode::cancel::check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let piece = embeds.narrow(1, start, len)?;
+                    let offset = DecodeCache::len(cache) + cache.rope_delta();
+                    last_state = Some(self.normed_states(&piece, cache, offset, formulation)?);
+                }
+                let state = last_state
+                    .ok_or_else(|| Error::Msg("starcoder2: empty prefill embeds".into()))?;
+                let sequence = state.dim(1)?;
+                let last = state.narrow(1, sequence - 1, 1)?.squeeze(1)?;
+                return self.head.forward(&last);
+            }
+        }
+        let offset = DecodeCache::len(cache) + cache.rope_delta();
         let state = self.normed_states(embeds, cache, offset, formulation)?;
         let sequence = state.dim(1)?;
         let last = state.narrow(1, sequence - 1, 1)?.squeeze(1)?;

@@ -3598,9 +3598,9 @@ impl Qwen35Model {
         cache.push_tokens(&host_ids(input_ids)?)
     }
 
-    /// [`Self::hidden_from_embeds`] over a prompt. Qwen4 runs a long one in pieces of
-    /// [`qwen4::PREFILL_TOKENS`], between which a cancelled request stops, and unless `all` returns
-    /// the last piece's states only.
+    /// [`Self::hidden_from_embeds`] over a prompt. Qwen4 (and any Qwen3.5/3.8/Loop model under
+    /// [`qwen4::SmallPieces`]) runs a long prompt in pieces of [`qwen4::prefill_tokens`], between
+    /// which a cancelled request stops, and unless `all` returns the last piece's states only.
     fn prefill_from_embeds(
         &self,
         embeds: &Array,
@@ -3609,10 +3609,12 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         all: bool,
     ) -> Result<Array> {
-        if self.streams.is_none() {
+        let s = embeds.shape()[1];
+        let chunk = qwen4::prefill_tokens();
+        let should_chunk = self.streams.is_some() || (qwen4::SmallPieces::active() && s > chunk);
+        if !should_chunk {
             return self.hidden_from_embeds(embeds, cos, sin, cache);
         }
-        let s = embeds.shape()[1];
         cache.capture_across(cache.offset() + s);
         let mut kept = Vec::new();
         for piece in qwen4::prefill_pieces(s) {
@@ -3841,7 +3843,8 @@ impl Qwen35Model {
         positions: [&[i32]; 3],
     ) -> Result<Array> {
         let s = embeds.shape()[1];
-        if self.streams.is_none() || s <= qwen4::PREFILL_TOKENS {
+        let chunk = qwen4::prefill_tokens();
+        if (self.streams.is_none() && !qwen4::SmallPieces::active()) || s <= chunk {
             let warmed = self.mtp_hidden_from_embeds(embeds, hidden_states, cache, positions)?;
             return Ok(warmed.0);
         }
@@ -4008,7 +4011,7 @@ impl Qwen35Model {
         let h0 = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
         let (cos, sin) = self.rope.cos_sin(h0.shape()[1], offset, compute())?;
         let (tapped, h) =
-            self.tapped_layers(h0, &cos, &sin, cache, layers, keep, all, |_, h| Ok(h))?;
+            self.tapped_layers(h0, &cos, &sin, cache, layers, keep, all, None, &[])?;
         let logits = if all {
             self.project(&h)?
         } else {
@@ -4054,20 +4057,18 @@ impl Qwen35Model {
             layers,
             keep,
             false,
-            |i, h| match deepstack.get(i) {
-                Some(feature) => deepstack::add_visual_features(&h, visual_pos_mask, feature),
-                None => Ok(h),
-            },
+            Some(visual_pos_mask),
+            deepstack,
         )?;
         Ok((tapped, self.project_last(&h)?))
     }
 
-    /// Run every decoder layer over `h0` roped by (`cos`, `sin`), `fuse` applied after each layer
-    /// (its index, its output), keeping the rows of `layers` that a block draft reads — their last
+    /// Run every decoder layer over `h0` roped by (`cos`, `sin`), fusing any DeepStack features
+    /// after the first layers, keeping the rows of `layers` that a block draft reads — their last
     /// `keep` rows — concatenated on the feature axis. Returns the taps and the last layer's
-    /// (fused) output. Qwen4 runs a long prompt in pieces as
-    /// [`prefill_from_embeds`](Self::prefill_from_embeds) does, and unless `all` returns the output
-    /// of the last one only.
+    /// (fused) output. Qwen4 (and any Qwen3.5/3.8/Loop model under [`qwen4::SmallPieces`]) runs a
+    /// long prompt in pieces as [`prefill_from_embeds`](Self::prefill_from_embeds) does, and unless
+    /// `all` returns the output of the last one only.
     #[allow(clippy::too_many_arguments)]
     fn tapped_layers(
         &self,
@@ -4078,57 +4079,87 @@ impl Qwen35Model {
         layers: &[usize],
         keep: Option<usize>,
         all: bool,
-        mut fuse: impl FnMut(usize, Array) -> Result<Array>,
+        visual_pos_mask: Option<&[bool]>,
+        deepstack: &[Array],
     ) -> Result<(Array, Array)> {
+        use mlx_rs::ops::indexing::TryIndexOp;
         cache.check_plan(&self.cfg)?;
         let s = h0.shape()[1];
         let rows = keep.map_or(s, |k| i32::try_from(k).unwrap_or(i32::MAX).min(s));
-        let pieces: Vec<_> = if self.streams.is_some() && s > qwen4::PREFILL_TOKENS {
-            cache.capture_across(cache.offset() + s);
-            qwen4::prefill_pieces(s).collect()
-        } else {
-            std::iter::once(0..s).collect()
-        };
+        let chunk = qwen4::prefill_tokens();
+        let pieces: Vec<_> =
+            if (self.streams.is_some() || qwen4::SmallPieces::active()) && s > chunk {
+                cache.capture_across(cache.offset() + s);
+                qwen4::prefill_pieces(s).collect()
+            } else {
+                std::iter::once(0..s).collect()
+            };
         let (mut tapped, mut out) = (Vec::new(), Vec::new());
+        let mut vis_offset = 0i32;
         for piece in pieces {
             let part = |a: &Array| qwen4::prefill_piece(a, &piece);
             let (cos, sin, mut h) = (part(cos)?, part(sin)?, part(&h0)?);
+            let mask_piece = visual_pos_mask.map(|m| &m[piece.start as usize..piece.end as usize]);
+            let deepstack_piece: Vec<Array> = match mask_piece {
+                Some(mp) if !deepstack.is_empty() => {
+                    let vis_count = mp.iter().filter(|&&m| m).count() as i32;
+                    let sliced = if vis_count == 0 {
+                        Vec::new()
+                    } else {
+                        deepstack
+                            .iter()
+                            .map(|f| {
+                                f.try_index((vis_offset..vis_offset + vis_count, ..))
+                                    .map_err(Error::from)
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    vis_offset += vis_count;
+                    sliced
+                }
+                _ => Vec::new(),
+            };
             // The first of this piece's rows to keep.
             let first = (s - rows).clamp(piece.start, piece.end) - piece.start;
             let n = piece.end - piece.start;
             let mut taps: Vec<Option<Array>> = vec![None; layers.len()];
             for i in 0..self.cfg.visit_count() {
                 let mut read = None;
-                h = fuse(i, self.visit_tapped(i, &h, &cos, &sin, cache, &mut read)?)?;
+                h = self.visit_tapped(i, &h, &cos, &sin, cache, &mut read)?;
+                if let (Some(mp), Some(feature)) = (mask_piece, deepstack_piece.get(i)) {
+                    h = deepstack::add_visual_features(&h, mp, feature)?;
+                }
                 // Qwen4's rows of a layer are what the next one reads of its streams.
                 let (layer, x) = match self.streams {
                     Some(_) => (i.checked_sub(1), read.as_ref().unwrap_or(&h)),
                     None => (Some(i), &h),
                 };
-                for (tap, _) in taps
-                    .iter_mut()
-                    .zip(layers)
-                    .filter(|(_, &l)| Some(l) == layer)
-                {
-                    *tap = Some(if first > 0 {
-                        let idx = Array::arange::<i32, i32>(first, n, None)?;
-                        x.take_axis(&idx, 1)?
-                    } else {
-                        x.clone()
-                    });
+                if first < n {
+                    for (tap, _) in taps
+                        .iter_mut()
+                        .zip(layers)
+                        .filter(|(_, &l)| Some(l) == layer)
+                    {
+                        *tap = Some(if first > 0 {
+                            let idx = Array::arange::<i32, i32>(first, n, None)?;
+                            x.take_axis(&idx, 1)?
+                        } else {
+                            x.clone()
+                        });
+                    }
                 }
             }
-            let taps: Vec<Array> = taps.into_iter().collect::<Option<_>>().ok_or_else(|| {
-                Error::Config(format!(
-                    "qwen3_5: tapped layers {layers:?} outside the {}-layer decoder",
-                    self.layers.len()
-                ))
-            })?;
             if first < n {
+                let taps: Vec<Array> =
+                    taps.into_iter().collect::<Option<_>>().ok_or_else(|| {
+                        Error::Config(format!(
+                            "qwen3_5: tapped layers {layers:?} outside the {}-layer decoder",
+                            self.layers.len()
+                        ))
+                    })?;
                 let refs: Vec<&Array> = taps.iter().collect();
                 tapped.push(concatenate_axis(&refs, 2)?);
             }
-            drop(taps);
             if piece.end < s {
                 cache.materialize(tapped.last().into_iter().chain(all.then_some(&h)))?;
             }
@@ -4309,7 +4340,7 @@ impl Qwen35Model {
         let h0 = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
         let (cos, sin) = self.rope.cos_sin_at(positions, compute())?;
         let (tapped, h) =
-            self.tapped_layers(h0, &cos, &sin, cache, layers, None, true, |_, h| Ok(h))?;
+            self.tapped_layers(h0, &cos, &sin, cache, layers, None, true, None, &[])?;
         Ok((self.project(&h)?, tapped))
     }
 
@@ -4653,6 +4684,53 @@ impl Qwen35Model {
             }
             return self.prefill_from_embeds(&h0, cos, sin, cache, all);
         }
+        let s = h0.shape()[1];
+        if let Some(chunk) = qwen4::small_prefill_tokens() {
+            if s > chunk {
+                use mlx_rs::ops::indexing::TryIndexOp;
+                cache.capture_across(cache.offset() + s);
+                let mut vis_offset = 0i32;
+                let mut kept = Vec::new();
+                for piece in qwen4::prefill_pieces(s) {
+                    let end = piece.end;
+                    let part = |a: &Array| qwen4::prefill_piece(a, &piece);
+                    let (h_in, cos_p, sin_p) = (part(&h0)?, part(cos)?, part(sin)?);
+                    let mask_piece = &visual_pos_mask[piece.start as usize..end as usize];
+                    let vis_count = mask_piece.iter().filter(|&&m| m).count() as i32;
+                    let deepstack_piece: Vec<Array> = if vis_count == 0 || deepstack.is_empty() {
+                        Vec::new()
+                    } else {
+                        deepstack
+                            .iter()
+                            .map(|f| {
+                                f.try_index((vis_offset..vis_offset + vis_count, ..))
+                                    .map_err(Error::from)
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    vis_offset += vis_count;
+                    let h = deepstack_fused_decoder_layers(
+                        &h_in,
+                        mask_piece,
+                        &deepstack_piece,
+                        self.cfg.visit_count(),
+                        |i, h| self.visit(i, h, &cos_p, &sin_p, cache),
+                    )?;
+                    if end < s {
+                        cache.materialize(all.then_some(&h))?;
+                    }
+                    if all || end == s {
+                        kept.push(h);
+                    } else {
+                        drop(h);
+                    }
+                    if end < s {
+                        qwen4::between_pieces()?;
+                    }
+                }
+                return qwen4::join(kept, 1);
+            }
+        }
         deepstack_fused_decoder_layers(
             &h0,
             visual_pos_mask,
@@ -4681,8 +4759,9 @@ impl Qwen35Model {
         let mut cache = self.new_cache();
         cache.push_tokens(input_ids)?;
         let len = input_ids.len() as i32;
-        for start in (0..len).step_by(qwen4::PREFILL_TOKENS as usize) {
-            let end = len.min(start + qwen4::PREFILL_TOKENS);
+        let step = qwen4::prefill_tokens();
+        for start in (0..len).step_by(step as usize) {
+            let end = len.min(start + step);
             let part = |a: &Array| a.try_index((.., start..end, ..));
             let h =
                 self.hidden_from_embeds(&part(&embeds)?, &part(&cos)?, &part(&sin)?, &mut cache)?;

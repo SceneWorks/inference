@@ -26,6 +26,7 @@ use crate::decode::{
 };
 use crate::error::{Error, Result};
 use crate::image::resize_bicubic_u8;
+use crate::models::starvector_vision::StagedStarVectorClip;
 use crate::models::{
     GptBigCode, GptBigCodeConfig, StarVectorAdapter, StarVectorClipVision, IMAGE_SIZE, IMAGE_TOKENS,
 };
@@ -64,16 +65,34 @@ pub struct StarVectorMlxMemory {
 /// an ordinary new registry load, so lifecycle ownership never escapes the provider instance.
 pub struct StarVector1bModel {
     load_report: core_llm::LoadReport,
-    vision: StarVectorClipVision,
+    vision: StagedStarVectorClip,
     adapter: StarVectorAdapter,
     decoder: GptBigCode,
+    offload_policy: core_llm::OffloadPolicy,
 }
 
 impl StarVector1bModel {
-    fn from_dir(dir: &Path) -> Result<Self> {
-        let weights = Weights::from_dir(dir)?;
+    fn from_dir_with_policy(dir: &Path, offload_policy: core_llm::OffloadPolicy) -> Result<Self> {
+        let stage_vision = offload_policy.is_sequential();
+        let staged = if stage_vision {
+            Some(StagedStarVectorClip::on_demand(dir, "model.image_encoder")?)
+        } else {
+            None
+        };
+        let weights = if stage_vision {
+            Weights::from_dir_without(dir, StarVectorClipVision::is_vision_tensor)?
+        } else {
+            Weights::from_dir(dir)?
+        };
+        let vision = match staged {
+            Some(vision) => vision,
+            None => StagedStarVectorClip::resident(StarVectorClipVision::from_weights(
+                &weights,
+                "model.image_encoder",
+            )?),
+        };
         Ok(Self {
-            vision: StarVectorClipVision::from_weights(&weights, "model.image_encoder")?,
+            vision,
             adapter: StarVectorAdapter::from_weights(&weights, "model.image_projection")?,
             decoder: GptBigCode::from_weights(
                 &weights,
@@ -81,7 +100,13 @@ impl StarVector1bModel {
                 GptBigCodeConfig::STARVECTOR_1B,
             )?,
             load_report: weights.native_load_report(),
+            offload_policy,
         })
+    }
+
+    /// Whether the CLIP vision tower weights are currently resident in memory.
+    pub fn vision_encoder_loaded(&self) -> bool {
+        self.vision.is_loaded()
     }
 
     fn prefill(
@@ -89,8 +114,21 @@ impl StarVector1bModel {
         image: &core_llm::ImageRef,
         prompt: &[i32],
     ) -> Result<(Array, Box<dyn crate::primitives::kv_cache::KvCache>)> {
+        let _small_pieces = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         let pixels = preprocess_image(image)?;
-        let vision = self.adapter.forward(&self.vision.forward(&pixels)?)?;
+        let vision = self
+            .adapter
+            .forward(&self.vision.get()?.forward(&pixels)?)?;
+        if self.offload_policy.is_sequential() {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new()
+                .materialize(&vision)
+                .map_err(|e| Error::Msg(format!("starvector-1b vision materialize: {e}")))?;
+            self.vision.release();
+        }
         let text = self.decoder.raw_embed(&input_ids(prompt))?;
         let embeds = concatenate_axis(&[&vision, &text], 1)?;
         let embeds = self.decoder.position_embeds(&embeds, 0)?;
@@ -134,7 +172,8 @@ impl StarVector1bProvider {
             &starvector,
             tokenizer.encode(SVG_PROMPT, false)?.len(),
         )?;
-        let model = StarVector1bModel::from_dir(dir).map_err(to_core)?;
+        let model =
+            StarVector1bModel::from_dir_with_policy(dir, spec.offload_policy).map_err(to_core)?;
         spec.verify_source_pins()?;
         Ok(Self {
             speculative_default: core_llm::defaults::MLX.speculative,
@@ -143,6 +182,11 @@ impl StarVector1bProvider {
             model,
             tokenizer,
         })
+    }
+
+    /// Whether the CLIP vision tower weights are currently resident in memory.
+    pub fn vision_encoder_loaded(&self) -> bool {
+        self.model.vision_encoder_loaded()
     }
 
     /// Observe MLX allocator state without mutating global allocator/cache policy.
@@ -754,12 +798,14 @@ mod tests {
             starvector: starvector_descriptor(),
             model: StarVector1bModel {
                 load_report: weights.native_load_report(),
-                vision: StarVectorClipVision::from_weights_with_layers(
-                    &weights,
-                    "model.image_encoder",
-                    1,
-                )
-                .unwrap(),
+                vision: StagedStarVectorClip::resident(
+                    StarVectorClipVision::from_weights_with_layers(
+                        &weights,
+                        "model.image_encoder",
+                        1,
+                    )
+                    .unwrap(),
+                ),
                 adapter: StarVectorAdapter::from_weights(&weights, a).unwrap(),
                 decoder: GptBigCode::from_weights(
                     &weights,
@@ -773,6 +819,7 @@ mod tests {
                     },
                 )
                 .unwrap(),
+                offload_policy: core_llm::OffloadPolicy::Resident,
             },
             tokenizer: word_tokenizer(VOCAB as usize, &[]),
         }

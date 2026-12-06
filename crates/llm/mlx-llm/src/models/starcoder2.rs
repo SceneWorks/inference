@@ -118,6 +118,46 @@ impl StarCoder2 {
         offset: i32,
     ) -> Result<Array> {
         let sequence = embeds.shape()[1];
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_tokens() {
+            if sequence > chunk {
+                use crate::error::Error;
+                use mlx_layers::exec_policy::MlxExecPolicy;
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                let mut last_hidden = None;
+                for piece in crate::models::qwen35::qwen4::prefill_pieces(sequence) {
+                    let mut hidden = crate::models::qwen35::qwen4::prefill_piece(embeds, &piece)?;
+                    let (cos, sin) = self.rope.cos_sin(
+                        piece.end - piece.start,
+                        offset + piece.start,
+                        embeds.dtype(),
+                    )?;
+                    for (index, layer) in self.layers.iter().enumerate() {
+                        hidden = layer.forward(&hidden, &cos, &sin, cache, index)?;
+                    }
+                    if piece.end < sequence {
+                        MlxExecPolicy::new()
+                            .materialize(&hidden)
+                            .map_err(|e| Error::Msg(format!("starcoder2 prefill eval: {e}")))?;
+                        drop(hidden);
+                        crate::models::qwen35::qwen4::between_pieces()?;
+                    } else {
+                        last_hidden = Some(hidden);
+                    }
+                }
+                let hidden = last_hidden
+                    .ok_or_else(|| Error::Msg("starcoder2: empty prefill sequence".into()))?;
+                let hidden = layer_norm(
+                    &hidden,
+                    Some(&self.final_norm_weight),
+                    Some(&self.final_norm_bias),
+                    self.cfg.layer_norm_eps,
+                )?;
+                let last =
+                    hidden.take_axis(Array::from_slice(&[hidden.shape()[1] - 1], &[1]), 1)?;
+                let logits = self.embed_tokens.forward(&last)?;
+                return Ok(logits.reshape(&[hidden.shape()[0], self.cfg.vocab_size])?);
+            }
+        }
         let (cos, sin) = self.rope.cos_sin(sequence, offset, embeds.dtype())?;
         let mut hidden = embeds.clone();
         for (index, layer) in self.layers.iter().enumerate() {

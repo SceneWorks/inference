@@ -27,43 +27,102 @@ pub(crate) const PREFILL_CHUNK: usize = 4096;
 
 /// [`PREFILL_CHUNK`] for a request short of memory ([`SmallPieces`]). In a published model a piece of
 /// 4,096 tokens works with 1.8 GB, and one of 1,024 with a quarter of that.
-const SMALL_PREFILL_CHUNK: usize = 1024;
+pub(crate) const SMALL_PREFILL_CHUNK: usize = 1024;
+
+/// The most vision attention scores an encoder computes at once under [`SmallPieces`]: 50 MB of
+/// them where `CONSTRAINED_ATTN_SCORES_BUDGET` is 800 MB.
+pub(crate) const SMALL_ATTN_SCORES: usize = 4 * 1024 * 1024;
 
 thread_local! {
     static SMALL_PIECES: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static SMALL_CHUNK_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static SMALL_ATTN_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// While it lives, this thread prices and runs a prompt and its images in smaller pieces than usual:
 /// slower, with the same result, for a request that does not fit otherwise.
 pub(crate) struct SmallPieces {
     before: bool,
+    #[cfg(test)]
+    before_chunk: Option<usize>,
+    #[cfg(test)]
+    before_attn: Option<usize>,
 }
 
 impl SmallPieces {
     pub(crate) fn begin() -> Self {
         Self {
             before: SMALL_PIECES.replace(true),
+            #[cfg(test)]
+            before_chunk: SMALL_CHUNK_OVERRIDE.replace(None),
+            #[cfg(test)]
+            before_attn: SMALL_ATTN_OVERRIDE.replace(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_with_chunk(chunk: usize) -> Self {
+        Self {
+            before: SMALL_PIECES.replace(true),
+            before_chunk: SMALL_CHUNK_OVERRIDE.replace(Some(chunk.max(1))),
+            before_attn: SMALL_ATTN_OVERRIDE.replace(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_with_limits(chunk: Option<usize>, attn_scores: Option<usize>) -> Self {
+        Self {
+            before: SMALL_PIECES.replace(true),
+            before_chunk: SMALL_CHUNK_OVERRIDE.replace(chunk.map(|c| c.max(1))),
+            before_attn: SMALL_ATTN_OVERRIDE.replace(attn_scores.map(|s| s.max(1))),
         }
     }
 
     pub(crate) fn active() -> bool {
         SMALL_PIECES.get()
     }
+
+    pub(crate) fn attn_scores_cap(default_scores: usize) -> usize {
+        if !Self::active() {
+            return default_scores;
+        }
+        #[cfg(test)]
+        if let Some(cap) = SMALL_ATTN_OVERRIDE.get() {
+            return default_scores.min(cap);
+        }
+        default_scores.min(SMALL_ATTN_SCORES)
+    }
 }
 
 impl Drop for SmallPieces {
     fn drop(&mut self) {
         SMALL_PIECES.set(self.before);
+        #[cfg(test)]
+        {
+            SMALL_CHUNK_OVERRIDE.set(self.before_chunk);
+            SMALL_ATTN_OVERRIDE.set(self.before_attn);
+        }
     }
 }
 
 /// Positions of a prompt that are in the decoder at a time on this thread.
-pub(super) fn prefill_chunk() -> usize {
+pub(crate) fn prefill_chunk() -> usize {
     if SmallPieces::active() {
+        #[cfg(test)]
+        if let Some(chunk) = SMALL_CHUNK_OVERRIDE.get() {
+            return chunk;
+        }
         SMALL_PREFILL_CHUNK
     } else {
         PREFILL_CHUNK
     }
+}
+
+/// Active [`SmallPieces`] prefill chunk size, or `None` when [`SmallPieces`] is inactive.
+pub(crate) fn small_prefill_chunk() -> Option<usize> {
+    SmallPieces::active().then(prefill_chunk)
 }
 
 /// An upper bound of the device bytes a request allocates when its prompt is `prompt` tokens and it

@@ -546,7 +546,7 @@ impl PricedDecoder {
 
 /// A checkpoint tensor as its safetensors header describes it (never its data).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct TensorHeader {
+pub(crate) struct TensorHeader {
     /// The safetensors dtype tag (`BF16`, `U32`, …).
     pub(super) dtype: String,
     /// The shape, outermost first.
@@ -567,14 +567,27 @@ impl TensorHeader {
     }
 }
 
+/// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a
+/// safetensors snapshot without its vision-encoder tensors (`model.visual.*` / `vision_tower.*`),
+/// which stay on disk until an image/video request needs them under sequential residency.
+pub(super) fn checkpoint_bytes_without_vision(dir: &Path) -> CoreResult<(u64, u64)> {
+    let mut bytes = (0u64, 0u64);
+    for shard in snapshot_shards(dir)? {
+        let read = file_bytes_without(&shard, is_any_vision_tensor)
+            .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
+        bytes = (bytes.0.saturating_add(read), bytes.1.max(read));
+    }
+    Ok(bytes)
+}
+
 /// Every tensor header of a snapshot, keyed by name.
-pub(super) type SnapshotTensors = std::collections::HashMap<String, TensorHeader>;
+pub(crate) type SnapshotTensors = std::collections::HashMap<String, TensorHeader>;
 
 /// The tensor headers of the shards `Weights::from_dir` reads — every `*.safetensors` file in
 /// `dir`, in name order, a later shard's tensor replacing an earlier one's — from each shard's
 /// JSON header only. An unreadable directory or header is [`CoreError::Load`] (the load would
 /// fail reading it too).
-pub(super) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors> {
+pub(crate) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors> {
     let shards = snapshot_shards(dir)?;
     let mut tensors = SnapshotTensors::new();
     for shard in shards {

@@ -136,6 +136,41 @@ impl GptBigCode {
     /// Prefill multimodal embeddings. Vision rows already occupy positions `0..offset`; `embeds`
     /// must therefore include their own positional rows before this call.
     pub fn logits_from_embeds(&self, embeds: &Array, cache: &mut dyn KvCache) -> Result<Array> {
+        let sequence = embeds.shape()[1];
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_tokens() {
+            if sequence > chunk {
+                use mlx_layers::exec_policy::MlxExecPolicy;
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                let mut last_hidden = None;
+                for piece in crate::models::qwen35::qwen4::prefill_pieces(sequence) {
+                    let mut hidden = crate::models::qwen35::qwen4::prefill_piece(embeds, &piece)?;
+                    for (index, layer) in self.layers.iter().enumerate() {
+                        hidden = layer.forward(&hidden, cache, index)?;
+                    }
+                    if piece.end < sequence {
+                        MlxExecPolicy::new()
+                            .materialize(&hidden)
+                            .map_err(|e| Error::Msg(format!("gpt_bigcode prefill eval: {e}")))?;
+                        drop(hidden);
+                        crate::models::qwen35::qwen4::between_pieces()?;
+                    } else {
+                        last_hidden = Some(hidden);
+                    }
+                }
+                let hidden = last_hidden
+                    .ok_or_else(|| Error::Msg("gpt_bigcode: empty prefill sequence".into()))?;
+                let hidden = layer_norm(
+                    &hidden,
+                    Some(&self.final_norm_weight),
+                    Some(&self.final_norm_bias),
+                    1e-5,
+                )?;
+                let last =
+                    hidden.take_axis(Array::from_slice(&[hidden.shape()[1] - 1], &[1]), 1)?;
+                let logits = self.token_embedding.forward(&last)?;
+                return Ok(logits.reshape(&[hidden.shape()[0], self.cfg.vocab_size])?);
+            }
+        }
         let mut hidden = embeds.clone();
         for (index, layer) in self.layers.iter().enumerate() {
             hidden = layer.forward(&hidden, cache, index)?;
@@ -146,7 +181,6 @@ impl GptBigCode {
             Some(&self.final_norm_bias),
             1e-5,
         )?;
-        let sequence = hidden.shape()[1];
         let last = hidden.take_axis(Array::from_slice(&[sequence - 1], &[1]), 1)?;
         let logits = self.token_embedding.forward(&last)?;
         Ok(logits.reshape(&[hidden.shape()[0], self.cfg.vocab_size])?)

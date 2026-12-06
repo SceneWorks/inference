@@ -2115,6 +2115,27 @@ impl CausalLm {
     ) -> Result<Tensor> {
         let (b, s, _) = embeds.dims3()?;
         let _prefill = crate::primitives::prefill_scope(true);
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+            if s > chunk {
+                let mut last_h = None;
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        crate::decode::cancel::check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let piece = embeds.narrow(1, start, len)?;
+                    last_h = Some(self.step_hidden(&piece, cache)?);
+                }
+                let h = last_h.ok_or_else(|| {
+                    Error::Msg("CausalLm::step_prefill_from_embeds: empty".into())
+                })?;
+                let last_len = h.dim(1)?;
+                let last_h = h.narrow(1, last_len - 1, 1)?.contiguous()?;
+                return Ok(self
+                    .project_logits(&last_h)?
+                    .reshape((b, self.cfg.vocab_size as usize))?);
+            }
+        }
         let h = self.step_hidden(embeds, cache)?;
         let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
         Ok(self
@@ -2283,10 +2304,33 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         offset: i32,
     ) -> Result<Tensor> {
-        let s = input_embeds.dim(1)? as i32;
+        let s = input_embeds.dim(1)?;
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+            if s > chunk {
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        crate::decode::cancel::check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let piece = input_embeds.narrow(1, start, len)?;
+                    let tables = self.rope_tables_seq(len as i32, offset + start as i32)?;
+                    if start + len == s {
+                        return self.forward_to_last_logits(
+                            &piece,
+                            cache,
+                            &tables,
+                            AttnMask::Causal,
+                            false,
+                        );
+                    }
+                    let _ =
+                        self.run_decoder_stack(&piece, cache, &tables, AttnMask::Causal, false)?;
+                }
+            }
+        }
         // Single-sequence / uniform batch: positions [offset, offset+s) shared across the batch, with
         // an implicit bottom-right causal mask; cos/sin `[1, s, head_dim]` broadcast over the batch.
-        let tables = self.rope_tables_seq(s, offset)?;
+        let tables = self.rope_tables_seq(s as i32, offset)?;
         self.forward_to_last_logits(input_embeds, cache, &tables, AttnMask::Causal, false)
     }
 
@@ -2972,13 +3016,93 @@ impl CausalLm {
                     .to_string(),
             ));
         }
+        let h0 = embeds.to_dtype(self.dtype)?;
+        let s = h0.dim(1)?;
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+            if s > chunk {
+                let Stack::Resident(layers) = &self.stack else {
+                    return Err(Error::Unsupported(
+                        "mrope_deepstack_hidden requires resident layers; use \
+                         encode_taps_from_embeds for host-streamed encoders"
+                            .into(),
+                    ));
+                };
+                let mut vis_offset = 0usize;
+                let mut last_h = None;
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        crate::decode::cancel::check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let end = start + len;
+                    let pos_piece = [
+                        &positions[0][start..end],
+                        &positions[1][start..end],
+                        &positions[2][start..end],
+                    ];
+                    let mask_piece = &visual_pos_mask[start..end];
+                    let vis_count = mask_piece.iter().filter(|&&m| m).count();
+                    let deepstack_piece: Vec<Tensor> = if vis_count == 0 {
+                        Vec::new()
+                    } else {
+                        deepstack
+                            .iter()
+                            .map(|f| f.narrow(0, vis_offset, vis_count))
+                            .collect::<candle_core::Result<Vec<_>>>()?
+                    };
+                    vis_offset += vis_count;
+                    let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
+                        pos_piece,
+                        self.cfg.mrope_section_resolved(),
+                        self.dtype,
+                        &self.device,
+                    )?;
+                    let h_piece_in = h0.narrow(1, start, len)?;
+                    let mut cur = h_piece_in.device().clone();
+                    let mut cos_d = cos.clone();
+                    let mut sin_d = sin.clone();
+                    let mut shared_kv = SharedKv::default();
+                    let h_piece = deepstack_fused_decoder_layers(
+                        &h_piece_in,
+                        mask_piece,
+                        &deepstack_piece,
+                        layers.len(),
+                        |i, h| {
+                            let dev = &self.layer_devices[i];
+                            let h = if cur.same_device(dev) {
+                                h.clone()
+                            } else {
+                                cos_d = cos.to_device(dev)?;
+                                sin_d = sin.to_device(dev)?;
+                                cur = dev.clone();
+                                h.to_device(dev)?
+                            };
+                            let mut state = LayerState {
+                                cache: Some(&mut *cache),
+                                layer_idx: i,
+                                shared_kv: &mut shared_kv,
+                                formulation,
+                                additive_gqa: false,
+                                step: StepAttention::Reference,
+                                narrowing: MaskNarrowing::Causal,
+                            };
+                            layers[i].forward(&h, &cos_d, &sin_d, AttnMask::Causal, &mut state)
+                        },
+                    )?;
+                    if end == s {
+                        last_h = Some(h_piece);
+                    }
+                }
+                return last_h
+                    .ok_or_else(|| Error::Msg("mrope_deepstack_hidden: empty prompt".into()));
+            }
+        }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
             self.cfg.mrope_section_resolved(),
             self.dtype,
             &self.device,
         )?;
-        let h0 = embeds.to_dtype(self.dtype)?;
         // The hidden state + RoPE tables follow each layer onto its device (a no-op clone for a
         // single-device model); DeepStack features are moved onto the running device by the fusion.
         let mut cur = h0.device().clone();
@@ -3632,6 +3756,44 @@ impl StepModel for CausalLm {
         let embeds = self.embed(&ids)?;
         let (b, s, _) = embeds.dims3()?;
         let _prefill = crate::primitives::prefill_scope(request.prefill);
+        if request.prefill {
+            if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+                if s > chunk {
+                    if request.scope == LogitsScope::Last && !request.want_hidden {
+                        let logits = self.step_prefill_from_embeds(&embeds, cache)?;
+                        return Ok(StepOutput {
+                            logits,
+                            hidden: None,
+                        });
+                    }
+                    let mut pieces = Vec::with_capacity(s.div_ceil(chunk));
+                    for start in (0..s).step_by(chunk) {
+                        if start > 0 {
+                            crate::decode::cancel::check_canceled()?;
+                        }
+                        let len = (s - start).min(chunk);
+                        let piece = embeds.narrow(1, start, len)?;
+                        pieces.push(self.step_hidden(&piece, cache)?);
+                    }
+                    let h = Tensor::cat(&pieces, 1)?;
+                    let logits = match request.scope {
+                        LogitsScope::Last => {
+                            let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
+                            self.project_logits(&last_h)?
+                                .reshape((b, self.cfg.vocab_size as usize))?
+                        }
+                        LogitsScope::All => self.project_logits(&h)?,
+                    };
+                    let hidden = if request.want_hidden {
+                        let norm = self.require_norm()?;
+                        Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+                    } else {
+                        None
+                    };
+                    return Ok(StepOutput { logits, hidden });
+                }
+            }
+        }
         let h = self.step_hidden(&embeds, cache)?;
         let logits = match request.scope {
             LogitsScope::Last => {

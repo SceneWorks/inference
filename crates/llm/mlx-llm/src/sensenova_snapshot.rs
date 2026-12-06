@@ -1,6 +1,6 @@
 //! Exact source and native affine tier layouts. MLX loads the target index of the
 //! original release; a separately published MTP file is not part of that index.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use core_llm::qwen4::Qwen4Moe;
 use core_llm::sensenova_loop::{self, SenseNovaLoop, MODEL_REVISION, TARGET_SHARDS};
@@ -85,10 +85,19 @@ impl Weights {
     /// Load an HF directory with its wrapper configuration. Preserve the target
     /// shard set and check the native tier before materializing its tensors.
     pub fn from_configured_dir(dir: &Path, config: &Value) -> Result<Self> {
+        Self::from_configured_dir_without(dir, config, |_| false)
+    }
+
+    /// [`Self::from_configured_dir`] omitting tensors where `skip(name)` is true.
+    pub(crate) fn from_configured_dir_without(
+        dir: &Path,
+        config: &Value,
+        skip: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         let Some(tier) = tier(config)? else {
             return match Qwen4Moe::from_config(config).map_err(Error::Unsupported)? {
-                Some(_) => Weights::from_lookup_dir(dir),
-                None => Weights::from_dir(dir),
+                Some(_) => Weights::from_lookup_dir_without(dir, skip),
+                None => Weights::from_dir_without(dir, skip),
             };
         };
         sensenova_loop::validate_sidecars(dir).map_err(Error::Config)?;
@@ -99,15 +108,36 @@ impl Weights {
             }
             Tier::Affine(spec) => Some(spec),
         };
-        let weights = Weights::from_shards(tier.shards(dir))?;
-        validate_layout(&weights, stored)?;
+        let shards = tier.shards(dir);
+        let weights = Weights::from_selected_shards(&shards, |name| !skip(name))?;
+        validate_layout(&weights, stored, &skip)?;
         Ok(weights)
     }
 }
 
-fn validate_layout(weights: &Weights, stored: Option<QuantSpec>) -> Result<()> {
+pub(crate) fn configured_shards(dir: &Path, config: &Value) -> Result<Vec<PathBuf>> {
+    if let Some(tier) = tier(config)? {
+        return Ok(tier.shards(dir));
+    }
+    if Qwen4Moe::from_config(config)
+        .map_err(Error::Unsupported)?
+        .is_some()
+    {
+        return core_llm::qwen4::weight_shards(dir).map_err(|e| Error::Msg(e.to_string()));
+    }
+    Weights::dir_shards(dir)
+}
+
+fn validate_layout(
+    weights: &Weights,
+    stored: Option<QuantSpec>,
+    skip: &dyn Fn(&str) -> bool,
+) -> Result<()> {
     let mut count = 0;
     let mut check = |key: &str, shape: &[usize], dtype: Dtype| -> Result<()> {
+        if skip(key) {
+            return Ok(());
+        }
         let tensor = weights
             .metadata(key)
             .ok_or_else(|| Error::MissingTensor(key.into()))?;
@@ -269,7 +299,9 @@ mod incomplete {
             .to_string();
         assert!(sidecar.contains("tokenizer.json"));
         let empty = Weights::from_map(Default::default());
-        let missing = validate_layout(&empty, None).unwrap_err().to_string();
+        let missing = validate_layout(&empty, None, &|_| false)
+            .unwrap_err()
+            .to_string();
         assert!(missing.contains("lm_head.weight"));
     }
 }
