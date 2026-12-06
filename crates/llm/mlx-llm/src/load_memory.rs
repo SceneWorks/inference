@@ -39,6 +39,9 @@ pub(crate) fn required_bytes_without_qwen4_head(spec: &LoadSpec) -> Result<Optio
         return Ok(None);
     }
     let mut facts = SnapshotFacts::read(path)?;
+    if spec.offload_policy.is_sequential() {
+        facts.drop_vision_tensors()?;
+    }
     if facts.qwen4_head()? != Some(core_llm::NativeMtp::Build) {
         return Ok(None);
     }
@@ -75,13 +78,30 @@ pub(crate) fn required_bytes_with_adapter(
         return language.checked_add(projector).ok_or_else(overflow);
     }
     let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
-    let facts = SnapshotFacts::read(path)?;
+    let mut facts = SnapshotFacts::read(path)?;
+    if spec.offload_policy.is_sequential() {
+        facts.drop_vision_tensors()?;
+    }
     if spec.adapter.is_some() {
         let extra = adapter_required_bytes(&facts, spec, validated_adapter)?;
         let base = facts.required(quant)?;
         return base.checked_add(extra).ok_or_else(overflow);
     }
     facts.required(quant)
+}
+
+/// Read only safetensors JSON headers from `shards`, returning each tensor's stored byte count.
+pub(crate) fn snapshot_header_bytes(
+    shards: &[std::path::PathBuf],
+) -> Result<std::collections::HashMap<String, u64>> {
+    let mut out = std::collections::HashMap::new();
+    for shard in shards {
+        let header = read_safetensors_header(shard)?;
+        for tensor in header_tensors(&header)? {
+            out.insert(tensor.name.to_owned(), tensor.stored);
+        }
+    }
+    Ok(out)
 }
 
 /// Validate that `facts` is an unquantized dense Qwen3.5/Qwen3.8 snapshot and return the extra
@@ -259,6 +279,27 @@ impl SnapshotFacts {
             }
             if let Some(tensors) = header.as_object_mut() {
                 tensors.retain(|name, _| !name.starts_with(MTP_HEAD));
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget deferred VLM vision-tower tensors (`model.visual.*` / `vision_tower.*`) when
+    /// sequential residency stages them on demand (`SW-7429` / `OPT-2`).
+    fn drop_vision_tensors(&mut self) -> Result<()> {
+        let is_vision =
+            |name: &str| name.starts_with("model.visual.") || name.starts_with("vision_tower.");
+        for header in &mut self.headers {
+            for tensor in header_tensors(header)? {
+                if is_vision(tensor.name) {
+                    self.payload = self
+                        .payload
+                        .checked_sub(tensor.stored)
+                        .ok_or_else(overflow)?;
+                }
+            }
+            if let Some(tensors) = header.as_object_mut() {
+                tensors.retain(|name, _| !is_vision(name));
             }
         }
         Ok(())

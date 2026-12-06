@@ -38,7 +38,9 @@ use crate::decode::{
 use crate::device::select_eager_device;
 use crate::error::{to_core, Error, Result};
 use crate::image::{SiglipImageProcessor, SiglipPreprocess};
-use crate::models::siglip::{select_vision_feature, SiglipVisionConfig, SiglipVisionTower};
+use crate::models::siglip::{
+    select_vision_feature, SiglipVisionConfig, SiglipVisionTower, StagedSiglipVision,
+};
 use crate::models::CausalLm;
 use crate::primitives::nn::{gelu, gelu_erf};
 use crate::primitives::projection::QuantSpec;
@@ -256,12 +258,13 @@ pub struct LlavaGeneration {
 /// A loaded LLaVA VLM: vision tower, projector, language decoder, and image preprocessor.
 pub struct LlavaModel {
     native_census: crate::primitives::ProjectionCensus,
-    vision: SiglipVisionTower,
+    vision: StagedSiglipVision,
     projector: LlavaProjector,
     language: CausalLm,
     processor: SiglipImageProcessor,
     cfg: LlavaConfig,
     device: Device,
+    offload_policy: core_llm::OffloadPolicy,
 }
 
 impl LlavaModel {
@@ -283,6 +286,38 @@ impl LlavaModel {
         requested: Option<QuantSpec>,
     ) -> Result<Self> {
         let dir = dir.as_ref();
+        let w = Weights::from_dir(dir, device)?;
+        Self::from_dir_loaded(
+            dir,
+            device,
+            requested,
+            core_llm::OffloadPolicy::Resident,
+            w,
+            None,
+        )
+    }
+
+    /// Like [`from_dir_with`](Self::from_dir_with), honoring `offload_policy`: under
+    /// [`core_llm::OffloadPolicy::Sequential`], the SigLIP vision tower stays on disk until an
+    /// image is encoded and is released immediately after visual projection before decoder prefill.
+    pub fn from_dir_with_policy(
+        dir: impl AsRef<Path>,
+        device: &Device,
+        requested: Option<QuantSpec>,
+        offload_policy: core_llm::OffloadPolicy,
+    ) -> Result<Self> {
+        if !offload_policy.is_sequential() {
+            return Self::from_dir_with(dir, device, requested);
+        }
+        let dir = dir.as_ref();
+        let cfg = Self::read_config(dir)?;
+        let staged =
+            StagedSiglipVision::on_demand(dir, device, "vision_tower.vision_model", cfg.vision)?;
+        let w = Weights::from_dir_without(dir, device, |name| name.starts_with("vision_tower."))?;
+        Self::from_dir_loaded(dir, device, requested, offload_policy, w, Some(staged))
+    }
+
+    fn read_config(dir: &Path) -> Result<LlavaConfig> {
         let text = crate::__model_input_reader!(
             std::fs::read_to_string(dir.join("config.json")),
             "crates/llm/candle-llm/src/llava.rs::from_dir_with::std::fs::read_to_string@11509",
@@ -292,12 +327,28 @@ impl LlavaModel {
         )?;
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| Error::Config(format!("llava config.json: {e}")))?;
-        let cfg = LlavaConfig::from_json(&v)?;
+        LlavaConfig::from_json(&v)
+    }
 
+    fn from_dir_loaded(
+        dir: &Path,
+        device: &Device,
+        requested: Option<QuantSpec>,
+        offload_policy: core_llm::OffloadPolicy,
+        w: Weights,
+        staged_vision: Option<StagedSiglipVision>,
+    ) -> Result<Self> {
+        let cfg = Self::read_config(dir)?;
         let quant = requested.or(cfg.text.quantization);
-        let w = Weights::from_dir(dir, device)?;
         let language = CausalLm::from_weights_with(&w, "language_model", cfg.text.clone(), quant)?;
-        let vision = SiglipVisionTower::from_weights(&w, "vision_tower.vision_model", cfg.vision)?;
+        let vision = match staged_vision {
+            Some(staged) => staged,
+            None => StagedSiglipVision::resident(SiglipVisionTower::from_weights(
+                &w,
+                "vision_tower.vision_model",
+                cfg.vision,
+            )?),
+        };
         let projector =
             LlavaProjector::from_weights(&w, "multi_modal_projector", cfg.projector_gelu_tanh)?;
         let processor = SiglipImageProcessor {
@@ -312,7 +363,13 @@ impl LlavaModel {
             processor,
             cfg,
             device: device.clone(),
+            offload_policy,
         })
+    }
+
+    /// Whether the SigLIP vision tower is currently resident on the device.
+    pub fn vision_encoder_loaded(&self) -> bool {
+        self.vision.is_loaded()
     }
 
     /// The LLaVA wiring (text + vision configs, splice parameters).
@@ -342,10 +399,18 @@ impl LlavaModel {
     /// Encode interleaved RGB8 `pixels` (`width*height*3` bytes) into projected image features
     /// `[1, image_seq_length, hidden]` (f32).
     pub fn image_features(&self, pixels: &[u8], width: usize, height: usize) -> Result<Tensor> {
+        let _small = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard(&self.device));
         let pix = self
             .processor
             .preprocess(pixels, width, height, &self.device)?;
-        let out = self.vision.forward(&pix)?;
+        let out = self.vision.get()?.forward(&pix)?;
         let feat = select_vision_feature(&out, self.cfg.vision_feature_layer)?;
         // CLIP-style "default" strategy drops the class token (row 0); SigLIP "full" keeps all rows.
         let feat = match self.cfg.select_strategy {
@@ -355,7 +420,11 @@ impl LlavaModel {
                 feat.narrow(1, 1, n - 1)?
             }
         };
-        self.projector.forward(&feat)
+        let projected = self.projector.forward(&feat)?;
+        if let Some(guard) = release_guard {
+            guard.finish()?;
+        }
+        Ok(projected)
     }
 
     /// Generate a caption from a tokenized prompt (containing a single `image_token_id`) and the
@@ -397,6 +466,10 @@ impl LlavaModel {
         let feat = image_features.to_dtype(self.language.compute_dtype())?;
         let spliced = splice_image_features(&embeds, &expanded, &feat, self.cfg.image_token_id)?;
 
+        let _small = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         let mut cache = self.language.new_step_cache();
         let logits = self
             .language
@@ -474,7 +547,8 @@ impl LlavaProvider {
         let requested = requested_quantization(spec)?;
         let dir = spec.source_path();
         let device = select_eager_device().map_err(to_core)?;
-        let model = LlavaModel::from_dir_with(dir, &device, requested).map_err(to_core)?;
+        let model = LlavaModel::from_dir_with_policy(dir, &device, requested, spec.offload_policy)
+            .map_err(to_core)?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
         // `eos_token_ids` always returns a non-empty model-specific set or the Llama-3 fallback.
         let stop_tokens = crate::provider::eos_token_ids(dir);
@@ -492,6 +566,11 @@ impl LlavaProvider {
     /// The loaded model.
     pub fn model(&self) -> &LlavaModel {
         &self.model
+    }
+
+    /// Whether the SigLIP vision tower is currently resident on the device.
+    pub fn vision_encoder_loaded(&self) -> bool {
+        self.model.vision_encoder_loaded()
     }
 
     /// Render the request into a chat prompt and the single image. Exactly one image is supported;

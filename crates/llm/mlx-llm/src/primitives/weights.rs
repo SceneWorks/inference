@@ -185,9 +185,8 @@ impl Weights {
         })
     }
 
-    /// Load and merge every `*.safetensors` shard in a snapshot directory.
-    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref();
+    /// List all `*.safetensors` shards in `dir` in sorted order.
+    pub(crate) fn dir_shards(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
         let mut shards: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
@@ -199,7 +198,21 @@ impl Weights {
             )));
         }
         shards.sort();
-        Self::from_shards(shards)
+        Ok(shards)
+    }
+
+    /// Load and merge every `*.safetensors` shard in a snapshot directory.
+    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::from_shards(Self::dir_shards(dir.as_ref())?)
+    }
+
+    /// [`Self::from_dir`] omitting tensors where `skip(name)` is true.
+    pub(crate) fn from_dir_without(
+        dir: impl AsRef<Path>,
+        skip: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let shards = Self::dir_shards(dir.as_ref())?;
+        Self::from_selected_shards(&shards, |name| !skip(name))
     }
 
     pub(crate) fn from_shards(shards: Vec<std::path::PathBuf>) -> Result<Self> {
@@ -210,9 +223,15 @@ impl Weights {
     /// [`NgramTable`](core_llm::qwen4::NgramTable) reads row by row instead. Files that hold nothing
     /// else are not opened.
     pub(crate) fn from_lookup_dir(dir: &Path) -> Result<Self> {
+        Self::from_lookup_dir_without(dir, |_| false)
+    }
+
+    /// [`Self::from_lookup_dir`] additionally omitting tensors where `skip(name)` is true.
+    pub(crate) fn from_lookup_dir_without(dir: &Path, skip: impl Fn(&str) -> bool) -> Result<Self> {
         let shards = core_llm::qwen4::weight_shards(dir).map_err(|e| Error::Msg(e.to_string()))?;
-        let weights =
-            Self::from_selected_shards(&shards, |key| !core_llm::qwen4::is_table_tensor(key))?;
+        let weights = Self::from_selected_shards(&shards, |key| {
+            !core_llm::qwen4::is_table_tensor(key) && !skip(key)
+        })?;
         Ok(Self {
             lookup_dir: Some(dir.to_path_buf()),
             ..weights

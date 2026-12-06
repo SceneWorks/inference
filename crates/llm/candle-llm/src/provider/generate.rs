@@ -608,7 +608,8 @@ impl LlamaProvider {
         let policy = self.request_cuda_graphs();
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(policy));
         let cuda_graphs_on = cuda_graphs_enabled();
-        let _small_pieces = flags.small_pieces.then(SmallPieces::begin);
+        let _small_pieces =
+            (flags.small_pieces || self.offload_policy.is_sequential()).then(SmallPieces::begin);
 
         // Multimodal (Qwen-VL + image/video content): replace image/video blocks with the Qwen-VL
         // placeholder text so the (vision-free) chat template renders the vision framing
@@ -1034,15 +1035,17 @@ impl LlamaProvider {
             Ok::<_, CoreError>((plan, items))
         };
         let available = request_available_memory(self.model.device())?;
-        // A Qwen4 encoder that a short request cannot keep is freed once it has run.
+        // An on-demand vision encoder is freed right after visual encoding whenever sequential
+        // residency is active (`SW-7429`) or a short request cannot keep it beside the decode.
+        let sequential_release = self.offload_policy.is_sequential();
         let without_tower = self
             .vision
             .as_ref()
-            .filter(|_| required > available)
+            .filter(|_| sequential_release || required > available)
             .and_then(|vision| {
                 let freed =
                     vision.required_freeing_tower(required, vision_workspace, visual_tokens)?;
-                Some((vision, freed)).filter(|_| freed < required)
+                (sequential_release || freed < required).then_some((vision, freed))
             });
         let required = without_tower.map_or(required, |(_, freed)| freed);
         let (boundary_plan, planned_with_costs, planned_admission) = if prefix_store {
@@ -1188,8 +1191,9 @@ impl LlamaProvider {
             required.saturating_add(snapshot_bytes),
             planned_admission.admission.available,
         ) {
-            if qwen4
-                && !flags.small_pieces
+            if !flags.small_pieces
+                && !self.offload_policy.is_sequential()
+                && self.model.supports_small_prefill_chunk()
                 && matches!(error, CoreError::RequestResourceExhausted(_))
             {
                 drop(_cuda_graphs_scope);
@@ -1302,14 +1306,18 @@ impl LlamaProvider {
         // becomes the effective sequence). `None` on the text-only path.
         let mm = if multimodal && !gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
-            Some(self.prepare_multimodal(&prompt_ids, &req.messages)?)
+            Some(self.prepare_multimodal_with(
+                &prompt_ids,
+                &req.messages,
+                without_tower.is_some(),
+            )?)
         } else {
+            if let Some((vision, _)) = without_tower {
+                sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
+                vision.tower.release();
+            }
             None
         };
-        if let Some((vision, _)) = without_tower {
-            sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
-            vision.tower.release();
-        }
         let g4 = if gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             Some(self.prepare_gemma4(&prompt_ids, &req.messages)?)
@@ -3498,6 +3506,7 @@ impl LlamaProvider {
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Qwen35BatchResults {
+        let _small_pieces = self.offload_policy.is_sequential().then(SmallPieces::begin);
         let Some((batch_geom, prepared, mut results)) =
             self.prepare_qwen35_batch(model, reqs, indices)
         else {

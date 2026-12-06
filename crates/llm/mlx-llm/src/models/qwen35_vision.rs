@@ -32,6 +32,8 @@ use mlx_rs::ops::{add, concatenate_axis, multiply, split, sum_axis};
 use mlx_rs::{Array, Dtype};
 
 use crate::error::{Error, Result};
+use crate::primitives::attention::sdpa_bidirectional_within;
+#[cfg(test)]
 use crate::primitives::attention::{sdpa, AttnMask};
 use crate::primitives::nn::{gelu, gelu_tanh, layer_norm, linear};
 use crate::primitives::rope::apply_rope;
@@ -244,16 +246,26 @@ impl VisionBlock {
         head_dim: i32,
         norm_eps: f32,
         cu_seqlens: &[i32],
+        attention_scores: Option<usize>,
     ) -> Result<Array> {
         let y = layer_norm(x, Some(&self.n1_w), Some(&self.n1_b), norm_eps)?;
         let x = add(
             x,
-            &self.attn(&y, cos, sin, num_heads, head_dim, cu_seqlens)?,
+            &self.attn(
+                &y,
+                cos,
+                sin,
+                num_heads,
+                head_dim,
+                cu_seqlens,
+                attention_scores,
+            )?,
         )?;
         let y = layer_norm(&x, Some(&self.n2_w), Some(&self.n2_b), norm_eps)?;
         Ok(add(&x, &self.mlp(&y)?)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attn(
         &self,
         x: &Array,
@@ -262,6 +274,7 @@ impl VisionBlock {
         num_heads: i32,
         head_dim: i32,
         cu_seqlens: &[i32],
+        attention_scores: Option<usize>,
     ) -> Result<Array> {
         let n = x.shape()[0];
         let hidden = num_heads * head_dim;
@@ -293,7 +306,7 @@ impl VisionBlock {
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         let scale = (head_dim as f32).powf(-0.5);
-        let out = vision_sdpa(&q, &k, &v, scale, cu_seqlens)?;
+        let out = vision_sdpa(&q, &k, &v, scale, cu_seqlens, attention_scores)?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[n, hidden])?;
         self.proj.forward(&out)
     }
@@ -527,10 +540,52 @@ impl Qwen35VisionModel {
             .pooler_output)
     }
 
+    /// Required tensor keys of a Qwen-VL vision tower of this geometry under `prefix`.
+    pub(crate) fn required_keys(prefix: &str, cfg: &Qwen35VisionConfig) -> Vec<String> {
+        let mut keys = vec![
+            join(prefix, "patch_embed.proj.weight"),
+            join(prefix, "pos_embed.weight"),
+        ];
+        for block in 0..cfg.depth {
+            for norm in ["norm1", "norm2"] {
+                keys.push(join(prefix, &format!("blocks.{block}.{norm}.weight")));
+                keys.push(join(prefix, &format!("blocks.{block}.{norm}.bias")));
+            }
+            for proj in ["attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2"] {
+                keys.push(join(prefix, &format!("blocks.{block}.{proj}.weight")));
+            }
+        }
+        let taps = 0..cfg.deepstack_visual_indexes.len();
+        for merger in std::iter::once("merger".to_owned())
+            .chain(taps.map(|tap| format!("deepstack_merger_list.{tap}")))
+        {
+            keys.push(join(prefix, &format!("{merger}.norm.weight")));
+            keys.push(join(prefix, &format!("{merger}.norm.bias")));
+            keys.push(join(prefix, &format!("{merger}.linear_fc1.weight")));
+            keys.push(join(prefix, &format!("{merger}.linear_fc2.weight")));
+        }
+        keys
+    }
+
     pub fn forward_with_deepstack(
         &self,
         pixel_values: &Array,
         grid_thw: &[[i32; 3]],
+    ) -> Result<Qwen35VisionOutput> {
+        self.forward_within(
+            pixel_values,
+            grid_thw,
+            crate::models::qwen35::qwen4::SmallPieces::vision_attn_scores_cap(),
+        )
+    }
+
+    /// Like [`Self::forward_with_deepstack`], optionally capping per-tile vision attention scores
+    /// to `attention_scores` (`SW-7429` / `OPT-2`).
+    pub(crate) fn forward_within(
+        &self,
+        pixel_values: &Array,
+        grid_thw: &[[i32; 3]],
+        attention_scores: Option<usize>,
     ) -> Result<Qwen35VisionOutput> {
         let cfg = &self.cfg;
         let merge = cfg.spatial_merge_size;
@@ -552,13 +607,25 @@ impl Qwen35VisionModel {
 
         let mut deepstack_features = Vec::with_capacity(self.deepstack_mergers.len());
         for (layer_num, blk) in self.blocks.iter().enumerate() {
-            hs = blk.forward(&hs, &cos, &sin, cfg.num_heads, head_dim, cfg.norm_eps, &cu)?;
-            if self.frozen_hf_bf16 {
-                // Release each block's attention and FFN scratch before the
-                // next block on full-resolution product images.
+            hs = blk.forward(
+                &hs,
+                &cos,
+                &sin,
+                cfg.num_heads,
+                head_dim,
+                cfg.norm_eps,
+                &cu,
+                attention_scores,
+            )?;
+            if self.frozen_hf_bf16 || attention_scores.is_some() {
+                // Release each block's attention and FFN scratch before the next block on
+                // full-resolution product images or under SmallPieces bounded attention.
                 {
                     use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
                     mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&hs)?;
+                }
+                if attention_scores.is_some() {
+                    mlx_rs::memory::clear_cache();
                 }
             }
             if let Some(tap) = cfg
@@ -753,11 +820,19 @@ fn vision_rotary(pos_ids: &[(i32, i32)], head_dim: i32, theta: f32) -> Result<(A
 }
 
 /// Run bidirectional attention independently for each frame. The single-frame path remains one
-/// direct, maskless SDPA call. Multi-frame Q/K/V are range-sliced views, so auxiliary storage is
-/// linear in the number of frames rather than a dense `n × n` host mask.
-fn vision_sdpa(q: &Array, k: &Array, v: &Array, scale: f32, cu: &[i32]) -> Result<Array> {
+/// direct, maskless SDPA call (or query-tiled when `attention_scores` caps per-tile scores).
+/// Multi-frame Q/K/V are range-sliced views, so auxiliary storage is linear in the number of
+/// frames rather than a dense `n × n` host mask.
+fn vision_sdpa(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    cu: &[i32],
+    attention_scores: Option<usize>,
+) -> Result<Array> {
     if cu.len() <= 2 {
-        return sdpa(q, k, v, scale, AttnMask::None);
+        return sdpa_bidirectional_within(q, k, v, scale, attention_scores);
     }
 
     let mut outputs = Vec::with_capacity(cu.len() - 1);
@@ -766,7 +841,13 @@ fn vision_sdpa(q: &Array, k: &Array, v: &Array, scale: f32, cu: &[i32]) -> Resul
         let q_frame = q.try_index((.., .., start..end, ..))?;
         let k_frame = k.try_index((.., .., start..end, ..))?;
         let v_frame = v.try_index((.., .., start..end, ..))?;
-        outputs.push(sdpa(&q_frame, &k_frame, &v_frame, scale, AttnMask::None)?);
+        outputs.push(sdpa_bidirectional_within(
+            &q_frame,
+            &k_frame,
+            &v_frame,
+            scale,
+            attention_scores,
+        )?);
     }
     let refs: Vec<&Array> = outputs.iter().collect();
     Ok(concatenate_axis(&refs, 2)?)
@@ -899,7 +980,7 @@ mod tests {
         let mask = Array::from_slice(&dense, &[1, 1, n, n]);
         let scale = (dim as f32).powf(-0.5);
 
-        let segmented = vision_sdpa(&q, &k, &v, scale, &cu).unwrap();
+        let segmented = vision_sdpa(&q, &k, &v, scale, &cu, None).unwrap();
         let reference = sdpa(&q, &k, &v, scale, AttnMask::Additive(&mask)).unwrap();
         let got = segmented.as_slice::<f32>();
         let expected = reference.as_slice::<f32>();

@@ -1536,6 +1536,38 @@ impl CausalLm {
         offset: i32,
     ) -> Result<Array> {
         let s = input_embeds.shape()[1];
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_tokens() {
+            if s > chunk {
+                use mlx_layers::exec_policy::MlxExecPolicy;
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                let mut last_logits = None;
+                for piece in crate::models::qwen35::qwen4::prefill_pieces(s) {
+                    let piece_embeds =
+                        crate::models::qwen35::qwen4::prefill_piece(input_embeds, &piece)?;
+                    let piece_len = piece.end - piece.start;
+                    let ropes = self.stack_rope(piece_len, offset + piece.start)?;
+                    if piece.end < s {
+                        let h =
+                            self.run_decoder_stack(&piece_embeds, cache, &ropes, AttnMask::Causal)?;
+                        MlxExecPolicy::new()
+                            .materialize(&h)
+                            .map_err(|e| Error::Msg(format!("small_pieces prefill eval: {e}")))?;
+                        drop(h);
+                        crate::models::qwen35::qwen4::between_pieces()?;
+                    } else {
+                        last_logits = Some(self.forward_to_last_logits(
+                            &piece_embeds,
+                            cache,
+                            &ropes,
+                            AttnMask::Causal,
+                        )?);
+                    }
+                }
+                return last_logits.ok_or_else(|| {
+                    Error::Msg("decode_logits_from_embeds: empty prefill sequence".into())
+                });
+            }
+        }
         let ropes = self.stack_rope(s, offset)?;
         self.forward_to_last_logits(input_embeds, cache, &ropes, AttnMask::Causal)
     }
@@ -1658,6 +1690,69 @@ impl CausalLm {
         let h0 = embeds.as_dtype(self.compute_dtype)?;
         let s = h0.shape()[1];
         let layers = self.resident_layers()?;
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_tokens() {
+            if s > chunk {
+                use mlx_layers::exec_policy::MlxExecPolicy;
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                use mlx_rs::ops::indexing::TryIndexOp;
+                let mut vis_offset = 0i32;
+                let mut last_h = None;
+                for piece in crate::models::qwen35::qwen4::prefill_pieces(s) {
+                    let h_in = crate::models::qwen35::qwen4::prefill_piece(&h0, &piece)?;
+                    let cos_p =
+                        crate::models::qwen35::qwen4::prefill_piece(&ropes.primary.0, &piece)?;
+                    let sin_p =
+                        crate::models::qwen35::qwen4::prefill_piece(&ropes.primary.1, &piece)?;
+                    let piece_ropes = RopeTables::uniform(cos_p, sin_p);
+                    let mask_piece = &visual_pos_mask[piece.start as usize..piece.end as usize];
+                    let vis_count = mask_piece.iter().filter(|&&m| m).count() as i32;
+                    let deepstack_piece: Vec<Array> = if vis_count == 0 || deepstack.is_empty() {
+                        Vec::new()
+                    } else {
+                        deepstack
+                            .iter()
+                            .map(|f| {
+                                f.try_index((vis_offset..vis_offset + vis_count, ..))
+                                    .map_err(Error::from)
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    vis_offset += vis_count;
+                    let mut shared = SharedKv::default();
+                    let h = deepstack_fused_decoder_layers(
+                        &h_in,
+                        mask_piece,
+                        &deepstack_piece,
+                        layers.len(),
+                        |i, h| {
+                            layers[i].forward(
+                                h,
+                                &piece_ropes,
+                                AttnMask::Causal,
+                                MaskNarrowing::Causal,
+                                Some(cache),
+                                i,
+                                &mut shared,
+                            )
+                        },
+                    )?;
+                    if piece.end < s {
+                        MlxExecPolicy::new()
+                            .materialize(&h)
+                            .map_err(|e| Error::Msg(format!("small_pieces deepstack eval: {e}")))?;
+                        drop(h);
+                        crate::models::qwen35::qwen4::between_pieces()?;
+                    } else {
+                        last_h = Some(take_last(&h, piece.end - piece.start)?);
+                    }
+                }
+                let last_h = last_h.ok_or_else(|| {
+                    Error::Msg("decode_logits_from_embeds_mrope_deepstack: empty prefill".into())
+                })?;
+                let logits = self.project_logits(&last_h)?;
+                return Ok(logits.reshape(&[logits.shape()[0], self.cfg.vocab_size])?);
+            }
+        }
         let mut shared = SharedKv::default();
         let h = deepstack_fused_decoder_layers(
             &h0,

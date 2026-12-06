@@ -5780,9 +5780,14 @@ fn prism_provider(head: Option<&std::path::Path>) -> (tempfile::TempDir, super::
         r#"{"eos_token_id":999}"#,
     )
     .unwrap();
-    let mut provider =
-        super::LlamaProvider::load_dir(target.path(), &candle_core::Device::Cpu, None, true)
-            .unwrap();
+    let mut provider = super::LlamaProvider::load_dir(
+        target.path(),
+        &candle_core::Device::Cpu,
+        None,
+        true,
+        core_llm::OffloadPolicy::Resident,
+    )
+    .unwrap();
     provider.attach_mtp_head(head);
     (target, provider)
 }
@@ -6662,6 +6667,7 @@ fn a_modelopt_nvfp4_snapshot_is_priced_as_staged_nvfp4_and_refused_off_blackwell
 
 /// The block draft through the provider (SW-F360, SW-7197).
 mod block_draft;
+mod opt2_staged_vlm;
 mod qwen4;
 
 #[test]

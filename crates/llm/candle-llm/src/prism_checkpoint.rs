@@ -181,13 +181,22 @@ fn gguf_activation_gdn(
 
 impl PrismMlxCheckpoint {
     pub fn open(dir: &Path, device: &Device, config: &Value) -> Result<Self> {
+        Self::open_without(dir, device, config, |_| false)
+    }
+
+    pub fn open_without(
+        dir: &Path,
+        device: &Device,
+        config: &Value,
+        skip: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         validate_config(config)?;
         let metadata = read_metadata(dir)?;
         let modules = config
             .get("modules")
             .and_then(Value::as_array)
             .ok_or_else(|| Error::Config("Prism config missing modules array".into()))?;
-        let loaded = Weights::from_dir(dir, device)?;
+        let loaded = Weights::from_dir_without(dir, device, skip)?;
         let mut tensors = loaded.try_into_map()?;
         let mut packed = HashMap::with_capacity(modules.len());
         let mut declared = BTreeSet::new();
