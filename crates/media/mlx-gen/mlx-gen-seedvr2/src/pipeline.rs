@@ -776,6 +776,7 @@ impl Seedvr2Pipeline {
         neg_embed: &Array,
         timestep: &Array,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let model_input = concatenate_axis(&[noise, condition], 1)?; // (B,33,T',h,w)
         self.transformer.forward(&model_input, neg_embed, timestep)
     }
@@ -2247,6 +2248,7 @@ impl Seedvr2StagedPipeline {
         timestep: &Array,
         cancel: &CancelFlag,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let model_input = concatenate_axis(&[noise, condition], 1)?;
         let (out, diag) = dit.forward_with_cancel(&model_input, neg_embed, timestep, cancel)?;
         self.stats.record_dit_diag(&diag);

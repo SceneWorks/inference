@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{
-    add, concatenate_axis, log, matmul, maximum, mean_axis, multiply, rsqrt, split, sum_axis, tanh,
+    add, concatenate_axis, log, matmul, maximum, mean_axis, multiply, rsqrt, split, sum_axis,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -659,9 +659,10 @@ impl MochiTransformerBlock {
         let emb = linear_b(&silu_temb_cd, &self.norm1_w, &self.norm1_b)?;
         let c = chunk_last(&emb, 4)?;
         let (scale_msa, gate_msa, scale_mlp, gate_mlp) = (&c[0], &c[1], &c[2], &c[3]);
-        let norm_h = multiply(
+        let norm_h = mlx_gen::nn::scale_modulate(
             &rms_weightless(hidden, eps)?,
-            &add(&unsqueeze1(scale_msa)?, Array::from_f32(1.0))?,
+            &unsqueeze1(scale_msa)?,
+            false,
         )?;
 
         // norm1_context (text).
@@ -669,17 +670,19 @@ impl MochiTransformerBlock {
             NormContext::Zero { lin_w, lin_b } => {
                 let emb_c = linear_b(&silu_temb_cd, lin_w, lin_b)?;
                 let cc = chunk_last(&emb_c, 4)?;
-                let norm_e = multiply(
+                let norm_e = mlx_gen::nn::scale_modulate(
                     &rms_weightless(enc, eps)?,
-                    &add(&unsqueeze1(&cc[0])?, Array::from_f32(1.0))?,
+                    &unsqueeze1(&cc[0])?,
+                    false,
                 )?;
                 (norm_e, Some((cc[1].clone(), cc[2].clone(), cc[3].clone())))
             }
             NormContext::Continuous { lin_w, lin_b } => {
                 let scale_c = linear_b(&silu_temb_cd, lin_w, lin_b)?;
-                let norm_e = multiply(
+                let norm_e = mlx_gen::nn::scale_modulate(
                     &rms_weightless(enc, eps)?,
-                    &add(&unsqueeze1(&scale_c)?, Array::from_f32(1.0))?,
+                    &unsqueeze1(&scale_c)?,
+                    false,
                 )?;
                 (norm_e, None)
             }
@@ -690,48 +693,42 @@ impl MochiTransformerBlock {
 
         // Visual residuals: tanh-gated attn (norm2), SwiGLU FFN with (1+scale_mlp) mod (norm3),
         // tanh-gated ff (norm4).
-        let hidden = add(
+        let hidden = mlx_gen::nn::gated_tanh(
             hidden,
-            &multiply(
-                &rms_weightless(&attn_h, eps)?,
-                &unsqueeze1(&tanh(gate_msa)?)?,
-            )?,
+            &unsqueeze1(gate_msa)?,
+            &rms_weightless(&attn_h, eps)?,
         )?;
-        let norm_h2 = multiply(
+        let norm_h2 = mlx_gen::nn::scale_modulate(
             &rms_weightless(&hidden, eps)?,
-            &add(&unsqueeze1(scale_mlp)?, Array::from_f32(1.0))?,
+            &unsqueeze1(scale_mlp)?,
+            false,
         )?;
         let ff_out = self.ff.forward(&norm_h2)?;
-        let hidden = add(
+        let hidden = mlx_gen::nn::gated_tanh(
             &hidden,
-            &multiply(
-                &rms_weightless(&ff_out, eps)?,
-                &unsqueeze1(&tanh(gate_mlp)?)?,
-            )?,
+            &unsqueeze1(gate_mlp)?,
+            &rms_weightless(&ff_out, eps)?,
         )?;
 
         // Text residuals (skipped on the final context_pre_only block).
         let enc = if let (Some((e_gate_msa, e_scale_mlp, e_gate_mlp)), Some(attn_e), Some(ff_ctx)) =
             (ctx_gates, attn_e, &self.ff_context)
         {
-            let enc = add(
+            let enc = mlx_gen::nn::gated_tanh(
                 enc,
-                &multiply(
-                    &rms_weightless(&attn_e, eps)?,
-                    &unsqueeze1(&tanh(&e_gate_msa)?)?,
-                )?,
+                &unsqueeze1(&e_gate_msa)?,
+                &rms_weightless(&attn_e, eps)?,
             )?;
-            let norm_e2 = multiply(
+            let norm_e2 = mlx_gen::nn::scale_modulate(
                 &rms_weightless(&enc, eps)?,
-                &add(&unsqueeze1(&e_scale_mlp)?, Array::from_f32(1.0))?,
+                &unsqueeze1(&e_scale_mlp)?,
+                false,
             )?;
             let ff_e = ff_ctx.forward(&norm_e2)?;
-            add(
+            mlx_gen::nn::gated_tanh(
                 &enc,
-                &multiply(
-                    &rms_weightless(&ff_e, eps)?,
-                    &unsqueeze1(&tanh(&e_gate_mlp)?)?,
-                )?,
+                &unsqueeze1(&e_gate_mlp)?,
+                &rms_weightless(&ff_e, eps)?,
             )?
         } else {
             enc.clone()
@@ -1222,10 +1219,7 @@ impl MochiTransformer3DModel {
         let so = chunk_last(&emb, 2)?;
         let (scale, shift) = (&so[0], &so[1]);
         let normed = layer_norm(&hs, None, None, 1e-6)?;
-        let hs = add(
-            &multiply(&normed, &add(&unsqueeze1(scale)?, Array::from_f32(1.0))?)?,
-            &unsqueeze1(shift)?,
-        )?;
+        let hs = mlx_gen::nn::modulate(&normed, &unsqueeze1(scale)?, &unsqueeze1(shift)?, false)?;
         let hs = linear_b(
             &hs.as_dtype(self.proj_out_w.dtype())?,
             &self.proj_out_w,

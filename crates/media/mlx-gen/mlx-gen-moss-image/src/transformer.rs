@@ -630,7 +630,12 @@ impl Block {
         }
         let m =
             |i| -> Result<Array> { Ok(slice_axis(modulation, 1, i, 1)?.reshape(&[1, 1, g.dim])?) };
-        let y = mlx_gen::nn::modulate_eager(&self.n1.forward(x)?, &m(1)?, &m(0)?, true)?
+        let modulate_fn = if training {
+            mlx_gen::nn::modulate_eager
+        } else {
+            mlx_gen::nn::modulate
+        };
+        let y = modulate_fn(&self.n1.forward(x)?, &m(1)?, &m(0)?, true)?
             .as_dtype(self.projections[0].dtype())?;
         let q = qk_norm(&self.projections[0].forward(&y)?, &self.qn, g)?;
         let k = qk_norm(&self.projections[1].forward(&y)?, &self.kn, g)?;
@@ -646,16 +651,22 @@ impl Block {
             false,
             perturbed_video_len,
         )?)?;
-        let x = add(x, multiply(a, m(2)?)?)?;
-        let y = mlx_gen::nn::modulate_eager(&self.n2.forward(&x)?, &m(4)?, &m(3)?, true)?
+        let x = if training {
+            add(x, multiply(a, m(2)?)?)?
+        } else {
+            mlx_gen::nn::gated(x, &m(2)?, &a)?
+        };
+        let y = modulate_fn(&self.n2.forward(&x)?, &m(4)?, &m(3)?, true)?
             .as_dtype(self.projections[0].dtype())?;
         let fused = self.projections[4].forward(&y)?;
         let hidden = slice_axis(&fused, 2, 0, g.ffn)?;
         let gate = slice_axis(&fused, 2, g.ffn, g.ffn)?;
-        Ok(add(
-            x,
-            multiply(self.projections[5].forward(&situ(&hidden, &gate)?)?, m(5)?)?,
-        )?)
+        let ff_out = self.projections[5].forward(&situ(&hidden, &gate)?)?;
+        if training {
+            Ok(add(x, multiply(ff_out, m(5)?)?)?)
+        } else {
+            mlx_gen::nn::gated(&x, &m(5)?, &ff_out)
+        }
     }
 
     pub(crate) fn base_weight_bytes(&self) -> u64 {
@@ -1713,7 +1724,7 @@ impl Block {
     ) -> Result<(Array, Array, Array)> {
         let m =
             |i| -> Result<Array> { Ok(slice_axis(modulation, 1, i, 1)?.reshape(&[1, 1, g.dim])?) };
-        let y = mlx_gen::nn::modulate_eager(&self.n1.forward(x)?, &m(1)?, &m(0)?, true)?
+        let y = mlx_gen::nn::modulate(&self.n1.forward(x)?, &m(1)?, &m(0)?, true)?
             .as_dtype(self.projections[0].dtype())?;
         let shape = [1, x.shape()[1], g.heads, g.dim / g.heads];
         let q = qk_norm(&self.projections[0].forward(&y)?, &self.qn, g)?.reshape(&shape)?;
@@ -1745,23 +1756,15 @@ impl Block {
             attention
                 .transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[1, x.shape()[1], g.dim])?;
-        let x = add(
-            x,
-            multiply(self.projections[3].forward(&attention)?, m(2)?)?,
-        )?;
-        let y = mlx_gen::nn::modulate_eager(&self.n2.forward(&x)?, &m(4)?, &m(3)?, true)?
+        let x = mlx_gen::nn::gated(x, &m(2)?, &self.projections[3].forward(&attention)?)?;
+        let y = mlx_gen::nn::modulate(&self.n2.forward(&x)?, &m(4)?, &m(3)?, true)?
             .as_dtype(self.projections[0].dtype())?;
         let fused = self.projections[4].forward(&y)?;
-        Ok(add(
-            x,
-            multiply(
-                self.projections[5].forward(&edit_situ(
-                    &slice_axis(&fused, 2, 0, g.ffn)?,
-                    &slice_axis(&fused, 2, g.ffn, g.ffn)?,
-                )?)?,
-                m(5)?,
-            )?,
-        )?)
+        let ff_out = self.projections[5].forward(&edit_situ(
+            &slice_axis(&fused, 2, 0, g.ffn)?,
+            &slice_axis(&fused, 2, g.ffn, g.ffn)?,
+        )?)?;
+        mlx_gen::nn::gated(&x, &m(5)?, &ff_out)
     }
     fn edit_reference(
         &self,

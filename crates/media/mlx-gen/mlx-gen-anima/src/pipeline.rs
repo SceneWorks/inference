@@ -531,6 +531,7 @@ pub(crate) fn denoise_loop_bounded(
     attention: AttentionPlan<'_>,
     window: Option<BlockWindow<'_>>,
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     // Canonical factory/schedule plan shared with Turbo's header-only sampling projection.
     // Low-level parity hooks retain their historical unknown-name fallback; real requests already
     // passed the descriptor floor before reaching this function.
@@ -644,6 +645,7 @@ pub(crate) fn denoise_loop_planned(
     attention: AttentionPlan<'_>,
     window: Option<BlockWindow<'_>>,
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let sigmas = run.plan().denoise_sigmas();
     let spans = run.plan().denoise_spans();
     let guidance_scale = run.plan().guidance();

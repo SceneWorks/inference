@@ -856,6 +856,7 @@ fn denoise_segment(
     on_progress: &mut dyn FnMut(Progress),
     mut advance: impl FnMut(usize, &Array, &Array) -> Result<Array>,
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let segment = phase.identity.pass;
     let steps = phase.sigmas.len() - 1;
     let mut latent = apply_clean_history(noise, history)?;

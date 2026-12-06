@@ -139,6 +139,7 @@ pub fn denoise_flow_map_with_references(
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     shared::denoise_flow_map_with_references_pag(
         dit.inner(),
         "flux3_flow_map_mlx",
@@ -191,6 +192,7 @@ pub fn denoise_cfg_with_references(
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     shared::denoise_base_with_references_pag(
         dit.inner(),
         "flux3_base_cfg_mlx",
@@ -259,6 +261,7 @@ pub fn denoise_one_with_references(
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let (h, w) = params.latent_shape()?;
     let channels = dit.config().image_in_channels;
     let ids = image_ids(h, w, dit.config().image_rope_scale as f32);

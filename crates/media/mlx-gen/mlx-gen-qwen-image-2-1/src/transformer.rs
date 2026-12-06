@@ -48,7 +48,7 @@ use mlx_gen::{CancelFlag, Error, Result, WeightsSource};
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::indexing::IndexOp;
-use mlx_rs::ops::{add, broadcast_to, concatenate_axis, mean_axis, multiply, r#where, split, tanh};
+use mlx_rs::ops::{add, broadcast_to, concatenate_axis, mean_axis, multiply, r#where, split};
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
@@ -191,9 +191,10 @@ fn zero_center_rms_norm(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
 }
 
 /// `x · (1 + scale)` with the literal `1` in `scale`'s dtype (upstream's bf16 `1 + scale`).
+/// Routes through the shared retained-compiled [`mlx_gen::nn::scale_modulate`] epilogue when
+/// compile glue is enabled (`SW-7443`), falling back cleanly in composable mode or when disabled.
 fn scale_residual(x: &Array, scale: &Array) -> Result<Array> {
-    let one = Array::from_f32(1.0).as_dtype(scale.dtype())?;
-    Ok(multiply(x, &add(&one, scale)?)?)
+    mlx_gen::nn::scale_modulate(x, scale, true)
 }
 
 /// Adjacent-pair complex rotation of `x` `[B, S, H, D]` by `cos`/`sin` `[S, D/2]`, in f32 and cast
@@ -606,7 +607,7 @@ impl Block {
             )?,
         };
         trace.push(format!("block_{index}_attn"), &a)?;
-        let x = add(x, &multiply(&tanh(&m.gate1)?, &a)?)?;
+        let x = mlx_gen::nn::gated_tanh(x, &m.gate1, &a)?;
         let h = scale_residual(&layer_norm(&x, None, None, self.eps)?, &m.scale2)?;
         #[cfg(test)]
         if index == 0 && crate::q4_diagnostic::capture_enabled() {
@@ -617,7 +618,7 @@ impl Block {
         }
         let f = self.mlp.forward(&h)?;
         trace.push(format!("block_{index}_mlp"), &f)?;
-        let out = add(&x, &multiply(&tanh(&m.gate2)?, &f)?)?;
+        let out = mlx_gen::nn::gated_tanh(&x, &m.gate2, &f)?;
         trace.push(format!("block_{index}_out"), &out)?;
         Ok(out)
     }
@@ -2493,5 +2494,55 @@ mod tests {
         crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_block_stream_and_chunked_attention_parity");
+    }
+
+    #[test]
+    fn compiled_scale_residual_matches_eager_and_records_compile_disposition() {
+        let x = Array::from_slice(
+            &[1.0f32, -0.5, 0.25, 2.0, -1.5, 0.75, 0.125, -0.25],
+            &[1, 2, 4],
+        );
+        let scale = Array::from_slice(
+            &[0.25f32, -0.5, 1.0, 0.125, -0.25, 0.5, 0.75, -0.125],
+            &[1, 2, 4],
+        );
+        let gate = Array::from_slice(
+            &[0.5f32, -0.75, 0.25, 1.25, -0.5, 0.125, -1.0, 0.375],
+            &[1, 2, 4],
+        );
+        let y = Array::from_slice(
+            &[-0.25f32, 1.5, -0.75, 0.5, 1.0, -0.5, 0.25, 0.75],
+            &[1, 2, 4],
+        );
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager_scaled = scale_residual(&x, &scale).unwrap();
+        let eager_gated = mlx_gen::nn::gated_tanh_eager(&x, &gate, &y).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope = mlx_gen::diagnostics::begin_observed_request(
+            "qwen21-opt16-epilogue-parity",
+            "qwen_image_2_1",
+        )
+        .unwrap();
+        let compiled_scaled = scale_residual(&x, &scale).unwrap();
+        let compiled_gated = mlx_gen::nn::gated_tanh(&x, &gate, &y).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_scaled, &eager_scaled)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_gated, &eager_gated)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_SCALE_MODULATE,
+                ..
+            }
+        )));
     }
 }

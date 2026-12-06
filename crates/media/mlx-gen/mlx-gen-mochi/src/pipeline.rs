@@ -64,6 +64,7 @@ pub(crate) fn denoise_schedule(
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     mlx_gen::video_execution::sampling(
         "mochi",
         "flow_euler",

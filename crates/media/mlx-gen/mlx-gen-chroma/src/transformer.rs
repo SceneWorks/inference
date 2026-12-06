@@ -16,7 +16,7 @@
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, LinearFacts};
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
-use mlx_gen::nn::{gated, gelu_tanh, silu};
+use mlx_gen::nn::{gated, gelu_tanh_compiled, silu};
 /// Re-exported so the model's denoise loop can enable the shared `mx.compile` fusion of the DiT's
 /// elementwise glue (adaLN modulate + gated residuals), matching FLUX.1/FLUX.2 (F-101/F-102).
 /// [`CompileGlueGuard`] is the RAII form the production denoise binds so the toggle is restored on
@@ -435,7 +435,8 @@ impl FeedForward {
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        self.lin2.forward(&gelu_tanh(&self.lin1.forward(x)?)?)
+        self.lin2
+            .forward(&gelu_tanh_compiled(&self.lin1.forward(x)?)?)
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
@@ -716,7 +717,7 @@ impl SingleBlock {
             &row(temb, 1)?,
             &row(temb, 0)?,
         )?;
-        let mlp = gelu_tanh(&self.proj_mlp.forward(&norm_hidden)?)?;
+        let mlp = gelu_tanh_compiled(&self.proj_mlp.forward(&norm_hidden)?)?;
         let attn = self.attn.forward(&norm_hidden, rope, mask, attention)?;
         let proj = self
             .proj_out

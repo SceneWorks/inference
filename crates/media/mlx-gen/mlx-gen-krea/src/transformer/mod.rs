@@ -2129,8 +2129,7 @@ impl Krea2Transformer {
         let (scale, shift) = (&parts[0], &parts[1]); // each [b, 1, hidden]
                                                      // Strong-f32 `1`: the shared eager `nn::modulate_eager` (SW-6140), the same three-op chain
                                                      // as the inline affine it replaced.
-        let normed =
-            mlx_gen::nn::modulate_eager(&self.final_norm.forward(x)?, scale, shift, false)?;
+        let normed = mlx_gen::nn::modulate(&self.final_norm.forward(x)?, scale, shift, false)?;
         self.final_linear.forward_with_phase(&normed, adapters)
     }
 
