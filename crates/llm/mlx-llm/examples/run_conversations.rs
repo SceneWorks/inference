@@ -118,6 +118,15 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     header.insert("backend".into(), json!("mlx"));
     header.insert("metal_device".into(), mlx_memory::metal_device()?);
     header.insert(
+        "mlx_switches".into(),
+        json!({
+            "gdn": mlx_llm::switches::GDN_KERNEL.enabled(),
+            "pipelining": mlx_llm::switches::PIPELINING.enabled(),
+            "device_sampler": mlx_llm::switches::DEVICE_SAMPLER.enabled(),
+            "fused_rotation": mlx_llm::switches::FUSED_ROTATION.enabled(),
+        }),
+    );
+    header.insert(
         "host_available_bytes_before_load".into(),
         json!(core_llm::available_host_memory_bytes()),
     );
@@ -164,6 +173,16 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     let mut document =
         core_llm_testkit::run_conversations(&measured, scenario, record, header, Some(&memory))?;
     measured.settle();
+    let current = mlx_rs::Stream::task_local_or_default()
+        .get_device()
+        .and_then(|device| device.get_type())
+        .map_err(|error| error.to_string())?;
+    document["metal_device"]["active_stream"] =
+        json!(if matches!(current, mlx_rs::DeviceType::Gpu) {
+            "mlx-metal"
+        } else {
+            "mlx-cpu"
+        });
     document["memory_requests"] = json!(measured.requests.take());
     let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
     std::fs::write(record, text + "\n").map_err(|e| format!("write {}: {e}", record.display()))?;

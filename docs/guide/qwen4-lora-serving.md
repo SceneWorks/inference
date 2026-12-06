@@ -1,6 +1,6 @@
 # Qwen 4 LoRA serving
 
-Pin the final `runtime-*` tag named in `release/qwen4-lora-matrix.json` and consume
+Pin the final `runtime-*` tag named in the release's `qwen4-lora-matrix.json` asset and consume
 `release/qwen4-official-manifest.json` from the same immutable tagged source.
 The platform bundle works with `default-features = false`. It re-exports the LLM
 backend as `llm` and the common types as `core_llm`. Select `runtime-macos` for
@@ -69,7 +69,9 @@ SDPA rounding of the same pinned PEFT and Transformers BF16 model. Native runs
 compare the full vocabulary at the final prompt token, with equal input IDs and
 positions, and verify that the adapter changes the logits. Native q4 and q8
 results report their difference against the same backend's paired BF16 base
-and adapted logits. The matrix reports quantization drift as measured error.
+and adapted logits on the same hardware class, driver and numerical settings.
+The matrix reports quantization drift and delta alignment as measured values
+and requires a nonzero adapter effect beyond the repeated unadapted output.
 
 Use `model-inference-proofs.yml` for the registered MLX and CUDA Qwen 4 tiny
 model cases and the two Qwen 3.8 LoRA cases per backend. Use the Metal
@@ -89,11 +91,14 @@ and the `qwen38` archives keyed by `mlx-micro`, `mlx-real`, `candle-micro` and
 optional `directory` inside the ZIP for the selected capacity row, and an
 `artifact` object. Use the successful GitHub run's attempt, artifact ID and
 artifact SHA-256 as `run_id`, `run_attempt`, `artifact_id` and
-`artifact_sha256`. Supply IDs as decimal strings and omit the `sha256:` prefix.
+`artifact_sha256`. Supply IDs as decimal strings and omit the `sha256:` prefix. For each registered proof,
+include its original dispatch request as `proof_request`.
 
-The generator checks the downloaded archives and rebuilds their summaries from
-native receipts. It records the measured source SHA. If publication adds the
-generated matrix or release metadata after the proof, check the final tag's
-source diff against that SHA and verify that all qualification-affecting inputs
-and code match. The tag binds the generated file by inclusion, and the release
-artifact hashes bind any detached copies.
+The generator checks each successful run attempt and archive identity against
+the live read-only GitHub API. It rebuilds native summaries and uses the
+registered proof verifier for each tiny and Qwen 3.8 archive. Publish
+`qwen4-lora-matrix.json` as an asset of the release named in the matrix.
+Run `scripts/release/qwen4_lora.py --check-published-source <matrix>` to
+verify that asset's SHA-256 and prove that the published Git tag has the exact
+source tree used by the measurements. The consumer guide ships in the tagged
+source bundle.

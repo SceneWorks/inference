@@ -1200,6 +1200,11 @@ def run_on_card(name: str, command: list[str], output: Path, required_bytes: int
         print(f"running on GPU {device['index']} ({device['uuid']}), {device['free_mib']} MiB free",
               flush=True)
         os.environ["CUDA_VISIBLE_DEVICES"] = device["uuid"]
+        if len(command) > 1 and any(part in ("lora-qualify", "lora-anchor", "--adapter") for part in command[1:]):
+            device["compute_capability"] = subprocess.check_output(
+                ["nvidia-smi", f"--id={device['uuid']}", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                encoding="utf-8", timeout=10).strip()
+            receipt["engine_controls"] = {key: os.environ.get(key) for key in qwen4_lora.CUDA_SWITCHES}
         with card_with_free(device, free_bytes, output) if free_bytes else nullcontext() as card, \
                 windows_memory(device["uuid"]) as (job, memory):
             if card:
@@ -1340,6 +1345,11 @@ def run_on_mac(output: Path, snapshot: Path, binary: Path, run_minutes: float,
         mac = receipt["mac"] = {"memory_bytes": memory_bytes, "available_bytes": memory_bytes - MAC_SYSTEM_BYTES,
                                 "working_set_bytes": working_set_bytes(memory_bytes)}
         environ |= {ADMISSION_ENV: str(mac["available_bytes"]), MLX_LIMIT_ENV: str(mac["working_set_bytes"])}
+    if "lora" in document:
+        receipt["metal_host"] = {key: subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", field], encoding="utf-8", timeout=10).strip()
+            for key, field in (("model", "hw.model"), ("soc", "machdep.cpu.brand_string"),
+                               ("os_build", "kern.osversion"))}
     log = output / "run.log"
     with log.open("wb") as handle:
         returncode = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=environ).returncode
@@ -1398,6 +1408,14 @@ def run_reference(output: Path, wait_minutes: float, run_minutes: float) -> bool
          "--scenario", str(output / "scenario.json"), "--output", str(output / "reference"), *reference_args],
         output, weight_bytes(snapshot) + REFERENCE_MARGIN_BYTES, wait_minutes, run_minutes)
     print((output / "transformers.stdout.log").read_text(encoding="utf-8", errors="replace"))
+    if adapter and result["returncode"] == 0:
+        evidence = output / "reference/lora-reference.json"
+        reference = read_json(evidence)
+        reference["assets"] = qwen4_lora.stage_receipts(
+            output, document, qwen4_lora.source("candle", "bf16"), verify_payload=False)
+        qwen4_lora.verify_loaded_paths(result["argv"], reference["assets"], reference=True)
+        reference["execution"] = {key: result[key] for key in ("argv", "device")}
+        write_json(evidence, reference)
     return result["returncode"] == 0
 
 
@@ -1463,7 +1481,7 @@ def comparison_markdown(comparison: dict[str, Any]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "verify-assets", "run", "run-mlx", "reference", "check"):
+    for name in ("plan", "verify-assets", "verify-reference", "run", "run-mlx", "reference", "check"):
         command = commands.add_parser(name)
         command.add_argument("--output", type=Path, required=True)
         if name in ("run", "run-mlx"):
@@ -1500,8 +1518,19 @@ def main() -> int:
         document = {} if args.command == "check" else read_json(args.output / "plan.json")
         if args.command == "verify-assets":
             if "lora" in document:
-                snapshot_of(args.output)
+                snapshot = snapshot_of(args.output)
                 lora_args(document)
+                route, mode = document["lora"]["route"], document["lora"]["mode"]
+                row = qwen4_lora.source("candle", "bf16") if route == "reference" else qwen4_lora.source(route, mode)
+                qwen4_lora.stage_receipts(args.output, document, row, verify_payload=True)
+                qwen4_lora.check_vocab(snapshot)
+            return 0
+        if args.command == "verify-reference":
+            if "lora" in document and "reference_run" in document:
+                reference = read_json(args.output / "reference/lora-reference.json")
+                qwen4_lora.verified_reference(reference, os.environ["GITHUB_SHA"])
+                if reference["run_id"] != document["reference_run"]:
+                    raise RequestError("downloaded independent reference is another run")
             return 0
         if args.command in ("run-mlx", "reference") and "card_free_gib" in document:
             raise RequestError("card_free_gib is of the qwen4-cuda run; a Mac has mac_memory_gib")

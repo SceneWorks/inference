@@ -121,18 +121,24 @@ fn recovery(
         cancel: core_llm::CancelFlag::new(),
         ..request.clone()
     };
-    let mut partial = 0;
+    let mut partial = Vec::new();
     let output = provider
         .generate(&mid_stream, &mut |event| {
-            if matches!(event, StreamEvent::Token { .. }) {
-                partial += 1;
+            if let StreamEvent::Token { id, .. } = event {
+                partial.push(id);
                 mid_stream.cancel.cancel();
             }
         })
         .map_err(|e| e.to_string())?;
-    if partial == 0 || output.finish_reason != Some(FinishReason::Cancelled) {
+    // The streaming contract allows at most two tokens after the cancellation callback.
+    if partial.is_empty()
+        || partial.len() > 3
+        || partial.len() >= expected.len()
+        || !expected.starts_with(&partial)
+        || output.finish_reason != Some(FinishReason::Cancelled)
+    {
         return Err(format!(
-            "expected a cancelled stream after a token, got {partial} tokens and {:?}",
+            "expected a short, proper cancelled prefix, got {partial:?} and {:?}",
             output.finish_reason
         ));
     }
@@ -348,16 +354,21 @@ pub fn qualify<P: TextLlm>(
             "base/adapted/reloaded identity cold prefix miss or unchanged base proof failed".into(),
         );
     }
+    let reloaded_logits = logits(
+        &|req, ids, row| sequence(&reloaded, req, ids, row),
+        scenario,
+    )?;
     unload(reloaded, &cleanup)?;
 
     Ok(json!({
         "adapter_digest": digest,
         "base": base_logits,
         "adapted": adapted_logits,
+        "reloaded_base": reloaded_logits,
         "base_tokens": base_tokens,
         "adapted_tokens": adapted_tokens,
         "reloaded_base_tokens": reloaded_tokens,
-        "identity_cold_prefix_hits": [0, 0, 0],
+        "cold_decode_prefix_hits": [0, 0, 0],
         "cache_and_draft": cache,
         "batch": batch,
         "recovery": recovery,

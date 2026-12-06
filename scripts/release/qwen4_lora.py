@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -27,6 +28,9 @@ WEIGHTS = "adapter_model.safetensors"
 ADAPTER_ENV = "QWEN4_ADAPTER_SNAPSHOT"
 IMAGE = "tests/fixtures/veda_ab/ref_fox.png"
 LOGIT_IMAGE = "tests/fixtures/qwen4_sceneworks_warmup/synthetic_scene.png"
+VOCAB_SIZE = 248_320
+CUDA_SWITCHES = ("CUDA_DEVICE_ORDER", "CUDA_COMPUTE_CAP", "CUDA_PATH", "CANDLE_LLM_DEVICE",
+                 "CANDLE_LLM_CUDA_GRAPHS", "CANDLE_LLM_CUDA_STREAM", "CANDLE_LLM_DEVICE_POSITIONS")
 CODE = "41739"
 PART = "KX-4417"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -65,10 +69,12 @@ def demand(condition: Any, description: str) -> None:
 def fixture() -> dict:
     data = load(FIXTURE)
     demand(data["base"] == {"repository": OFFICIAL, "revision": REVISION}, "fixture base is not official")
+    demand(data["vocab_size"] == VOCAB_SIZE, "inconsistent released Qwen 4 vocabulary")
     adapter = data["adapter"]
     demand(SHA.fullmatch(adapter["revision"]), "adapter needs an immutable revision")
     demand(adapter["license"] == "Apache-2.0", "adapter license differs from the reviewed Apache-2.0 grant")
-    demand(set(adapter["files"]) == {CONFIG, WEIGHTS, "LICENSE"}, "incomplete adapter file inventory")
+    expected = {CONFIG, WEIGHTS, "LICENSE", ".gitattributes", "README.md", "SHA256SUMS", "eval_results.json"}
+    demand(set(adapter["files"]) == expected, "incomplete adapter file inventory")
     for entry in adapter["files"].values():
         demand(type(entry["bytes"]) is int and entry["bytes"] > 0 and SHA256.fullmatch(entry["sha256"]),
                "invalid adapter file identity")
@@ -91,6 +97,12 @@ def check_adapter(path: Path) -> dict:
     return adapter
 
 
+def check_vocab(snapshot: Path) -> None:
+    config = load(snapshot / "config.json")
+    demand(config.get("text_config", config).get("vocab_size") == VOCAB_SIZE,
+           "snapshot logit dimension differs from the official config")
+
+
 def source(backend: str, tier: str) -> dict:
     builds = [row for row in load(MANIFEST)["builds"] if row["backend"] == backend and row["build"] == tier]
     demand(len(builds) == 1 and builds[0]["source"] == fixture()["base"],
@@ -100,6 +112,75 @@ def source(backend: str, tier: str) -> dict:
 
 def hub(row: dict) -> str:
     return f"hub:{row['repository']}@{row['revision']}" + ("/" + row["subfolder"] if row.get("subfolder") else "")
+
+
+def asset_inventory(row: dict) -> dict:
+    adapter = fixture()["adapter"]
+    return {
+        "QWEN4_SNAPSHOT": {
+            "pin": {key: row[key] for key in ("repository", "revision", "subfolder")},
+            "files": {file["path"]: {"bytes": file["size"], "sha256": file["sha256"]}
+                      for file in row["files"]},
+        },
+        ADAPTER_ENV: {
+            "pin": {"repository": adapter["repository"], "revision": adapter["revision"], "subfolder": ""},
+            "files": adapter["files"],
+        },
+    }
+
+
+def stage_receipts(output: Path, plan: dict, row: dict, *, verify_payload: bool) -> dict:
+    raw = output / "hub-snapshots-receipt.json"
+    if not raw.is_file():
+        raw = output.parent / raw.name
+    staged = load(raw)["snapshots"]
+    inventory = asset_inventory(row)
+    paths = {"QWEN4_SNAPSHOT": plan["snapshot"], ADAPTER_ENV: plan["lora"]["adapter_path"]}
+    demand(set(staged) == set(plan["hub_snapshots"]) == set(inventory), "incomplete staged snapshot slots")
+    result = {}
+    verified_path = raw.with_name("lora-verified-assets.json")
+    if not verify_payload:
+        saved = load(verified_path)
+    for name, expected in inventory.items():
+        pin, expected_files, path = expected["pin"], expected["files"], paths[name]
+        entry = staged[name]
+        demand(all(entry[key] == value for key, value in pin.items()) and plan["hub_snapshots"][name] == pin
+               and entry["path"] == path and entry["status"] == "hub_content_verified"
+               and SHA256.fullmatch(entry["manifest_sha256"]), f"unauthenticated Hub snapshot slot {name}")
+        observed = {file["path"]: file for file in entry["files"]}
+        demand(len(observed) == len(entry["files"]) and observed.keys() == expected_files.keys(),
+               f"verified inventory differs from the fixture in {name}")
+        for filename, file in expected_files.items():
+            verified = observed[filename]
+            demand(verified["bytes"] == file["bytes"], f"staged asset size differs: {filename}")
+            if verified["kind"] == "lfs_sha256":
+                demand(verified["digest"] == file["sha256"], f"staged asset hash differs: {filename}")
+            else:
+                demand(verified["kind"] == "git_blob_sha1" and SHA.fullmatch(verified["digest"]),
+                       f"invalid staged asset hash: {filename}")
+                if verify_payload:
+                    relative = filename.removeprefix(pin["subfolder"] + "/") if pin["subfolder"] else filename
+                    demand(sha256(Path(path) / relative) == file["sha256"],
+                           f"staged Git asset SHA-256 differs: {filename}")
+        result[name] = pin | {"path": path, "hub_manifest_sha256": entry["manifest_sha256"],
+                              "status": "hub_content_verified", "files": expected_files}
+    if verify_payload:
+        dump(verified_path, result)
+    else:
+        demand(saved == result, "preflight SHA-256 inventory differs from staged snapshots")
+    return result
+
+
+def verify_loaded_paths(argv: list, assets: dict, *, reference: bool) -> None:
+    base, adapter = assets["QWEN4_SNAPSHOT"]["path"], assets[ADAPTER_ENV]["path"]
+    if reference:
+        demand(argv[argv.index("--snapshot") + 1] == base and argv[argv.index("--adapter") + 1] == adapter,
+               "independent interpreter was launched with different checkpoint paths")
+    else:
+        if "--" in argv:
+            argv = argv[argv.index("--") + 1:]
+        demand(argv[1] in ("lora-qualify", "lora-anchor") and argv[2:5] == [base, adapter, fixture()["adapter"]["digest"]],
+               "native provider was launched with different checkpoint paths or adapter digest")
 
 
 def plan_input(request: dict, profile: str) -> tuple[dict, str, dict]:
@@ -196,7 +277,7 @@ def check_chat(record: dict) -> dict:
 
 
 def vector(value: Any) -> list[float]:
-    demand(isinstance(value, list) and len(value) >= 1024
+    demand(isinstance(value, list) and len(value) == VOCAB_SIZE
            and all(type(item) in (int, float) and math.isfinite(item) for item in value),
            "missing or invalid full-vocabulary logits")
     return value
@@ -241,6 +322,25 @@ def reference_limits(reference: dict) -> dict:
     return result
 
 
+def native_effect(probe: dict, expected_sequence: dict) -> dict:
+    for case in ("base", "adapted", "reloaded_base"):
+        bind_sequence(expected_sequence, probe[case])
+    base = vector(probe["base"]["logits"])
+    adapted = vector(probe["adapted"]["logits"])
+    restored = vector(probe["reloaded_base"]["logits"])
+    effect = metrics(base, adapted)
+    repeated = metrics(base, restored)
+    demand(effect["rmse"] > repeated["rmse"], "adapter changed no logits beyond the unadapted repeat")
+    return {"adapter_minus_base": effect, "unadapted_repeat": repeated}
+
+
+def delta_correlation(left: list[float], right: list[float]) -> float:
+    demand(len(left) == len(right), "adapter delta vectors have different vocabularies")
+    denom = math.sqrt(math.fsum(a * a for a in left) * math.fsum(b * b for b in right))
+    demand(denom > 0 and math.isfinite(denom), "non-finite or unobservable adapter delta")
+    return math.fsum(a * b for a, b in zip(left, right)) / denom
+
+
 def comparison(reference: dict, measured: dict) -> dict:
     bounds = reference_limits(reference)
     for case in ("base", "adapted"):
@@ -264,7 +364,7 @@ def comparison(reference: dict, measured: dict) -> dict:
 def check_probes(probe: dict) -> None:
     demand(probe["adapter_digest"] == fixture()["adapter"]["digest"], "wrong loaded adapter")
     demand(bool(probe["base_tokens"]) and probe["reloaded_base_tokens"] == probe["base_tokens"]
-           and probe["identity_cold_prefix_hits"] == [0, 0, 0], "unadapted reload or cross-identity isolation failed")
+           and probe["cold_decode_prefix_hits"] == [0, 0, 0], "unadapted reload or cold-request prefix behavior failed")
     adapted = probe["adapted_tokens"]
     demand(bool(adapted), "empty adapted output")
     path = probe["cache_and_draft"]
@@ -278,7 +378,9 @@ def check_probes(probe: dict) -> None:
     recovery = probe["recovery"]
     demand(recovery["request_refusal"] == "RequestResourceExhausted" and recovery["after_refusal"] == adapted
            and recovery["pre_cancel"] == "Canceled" and recovery["mid_stream_finish"] == "Cancelled"
-           and recovery["partial_tokens"] > 0 and recovery["after_cancellation"] == adapted,
+           and 0 < len(recovery["partial_tokens"]) <= 3 and len(recovery["partial_tokens"]) < len(adapted)
+           and adapted[:len(recovery["partial_tokens"])] == recovery["partial_tokens"]
+           and recovery["after_cancellation"] == adapted,
            "adapted memory refusal or cancellation did not recover")
 
 
@@ -316,12 +418,23 @@ def verified_reference(reference: dict, commit: str) -> None:
     demand(reference["schema_version"] == 1 and reference["source_sha"] == commit,
            "independent reference was produced by a different qualification source")
     demand(reference["adapter_digest"] == data["adapter"]["digest"] and reference["base_identity"] == data["base"]
-           and reference["dtype"] == "bfloat16" and reference["versions"]["peft"] == data["peft"],
+           and reference["dtype"] == "bfloat16" and reference["versions"] == data["reference_versions"],
            "independent reference model, adapter, dtype or PEFT revision differs")
     require_run(reference["run_id"])
     require_run(reference["run_attempt"])
     demand(reference["tolerance"] == reference_limits(reference),
            "independent numeric tolerance does not reproduce from its frozen comparison")
+    expected = asset_inventory(source("candle", "bf16"))
+    assets = reference["assets"]
+    demand(set(assets) == set(expected) and all(
+        assets[name]["status"] == "hub_content_verified" and assets[name]["files"] == asset["files"]
+        and SHA256.fullmatch(assets[name]["hub_manifest_sha256"])
+        and all(assets[name][key] == value for key, value in asset["pin"].items())
+        for name, asset in expected.items()), "reference asset provenance differs from official model or adapter")
+    verify_loaded_paths(reference["execution"]["argv"], assets, reference=True)
+    device = reference["execution"]["device"]
+    demand(all(device.get(key) for key in ("name", "uuid", "driver", "total_mib", "compute_capability")),
+           "missing independent reference device and driver provenance")
 
 
 def anchor_memory(base: dict, adapted: dict, run: dict, optimized: bool) -> dict:
@@ -363,6 +476,35 @@ def anchor_memory(base: dict, adapted: dict, run: dict, optimized: bool) -> dict
     }
 
 
+def numerical_execution(route: str, base: dict, adapted: dict, run: dict) -> dict:
+    demand(base["load"].get("cuda_graphs") == adapted["load"].get("cuda_graphs"),
+           "base and adapted CUDA graph settings differ")
+    if route == "candle":
+        identity = {key: run["device"][key] for key in ("name", "driver", "total_mib", "compute_capability")}
+        demand(all(identity.values()) and re.fullmatch(r"[0-9]+\.[0-9]+", identity["compute_capability"]),
+               "missing actual CUDA device class, driver or compute capability")
+        controls = run["engine_controls"]
+        demand(set(controls) == set(CUDA_SWITCHES) and controls["CANDLE_LLM_DEVICE"] in (None, "", "auto"),
+               "Candle device or engine controls are missing")
+        result = {"hardware": identity, "controls": controls, "device_uuid": run["device"]["uuid"]}
+    else:
+        identity = run["metal_host"]
+        demand(all(identity.get(key) for key in ("model", "soc", "os_build")) and
+               base["metal_device"] == adapted["metal_device"] and adapted["metal_device"]["active_stream"] == "mlx-metal",
+               "missing actual Metal stream, device class or system build")
+        demand(base["mlx_switches"] == adapted["mlx_switches"]
+               and set(adapted["mlx_switches"]) == {"gdn", "pipelining", "device_sampler", "fused_rotation"},
+               "MLX engine settings differ")
+        result = {"hardware": identity | adapted["metal_device"], "controls": adapted["mlx_switches"]}
+    return result | {"graph_setting": adapted["load"].get("cuda_graphs"), "backend": route}
+
+
+def same_numerics(left: dict, right: dict) -> bool:
+    # Matched physical card model, memory, compute capability, and driver are interchangeable.
+    return {key: value for key, value in left.items() if key != "device_uuid"} == {
+        key: value for key, value in right.items() if key != "device_uuid"}
+
+
 def receipt_inputs(output: Path) -> tuple[dict, dict, dict, dict, dict, list[Path]]:
     plan_file = output / "plan.json"
     plan = load(plan_file)
@@ -383,19 +525,9 @@ def receipt_inputs(output: Path) -> tuple[dict, dict, dict, dict, dict, list[Pat
     demand(plan["model"] == hub(row) and plan["lora"]["base_pin"] == plan["model"]
            and plan["scenario_sha256"] == sha256(scenario_path) and load(scenario_path) == scenario(),
            "native model or scenario differs from the official qualification inputs")
-    staged_file = output / "hub-snapshots-receipt.json"
-    if not staged_file.is_file():
-        staged_file = output.parent / "hub-snapshots-receipt.json"
-    stages = load(staged_file)["snapshots"]
-    adapter = fixture()["adapter"]
-    expected_pins = {
-        "QWEN4_SNAPSHOT": {key: row[key] for key in ("repository", "revision", "subfolder")},
-        ADAPTER_ENV: {"repository": adapter["repository"], "revision": adapter["revision"], "subfolder": ""},
-    }
-    demand(plan["hub_snapshots"] == expected_pins and stages.keys() == expected_pins.keys()
-           and all(all(stages[name][key] == value for key, value in pin.items())
-                   for name, pin in expected_pins.items()), "unauthenticated base or adapter Hub pin")
-    digest = adapter["digest"]
+    assets = stage_receipts(output, plan, row, verify_payload=False)
+    verify_loaded_paths(run["argv"], assets, reference=False)
+    digest = fixture()["adapter"]["digest"]
     demand(record["backend"] == base["backend"] == route
            and base["adapter_digest"] is None and record["adapter_digest"] == digest,
            "observed backend or load identity does not match the plan")
@@ -416,16 +548,21 @@ def receipt_inputs(output: Path) -> tuple[dict, dict, dict, dict, dict, list[Pat
         "run_id": run["run_id"],
         "run_attempt": run["run_attempt"],
         "memory": anchor_memory(base, record, run, optimized),
+        "numerical_execution": numerical_execution(route, base, record, run),
     }
-    paths = [plan_file, run_file, base_file, record_file, staged_file, scenario_path]
+    stage_folder = output if (output / "hub-snapshots-receipt.json").is_file() else output.parent
+    paths = [plan_file, run_file, base_file, record_file, scenario_path, stage_folder / "hub-snapshots-receipt.json",
+             stage_folder / "lora-verified-assets.json"]
     return plan, run, base, record, receipt, paths
 
 
 def make_receipt(output: Path) -> dict:
-    plan, _, _, record, receipt, paths = receipt_inputs(output)
+    plan, _, base, record, receipt, paths = receipt_inputs(output)
+    base_chat = check_chat(base)
     if plan["lora"]["optimized_anchor"]:
-        check_chat(record)
-        return receipt | {"file_sha256": {path.name: sha256(path) for path in paths}}
+        adapted_chat = check_chat(record)
+        return receipt | {"chat": adapted_chat, "base_chat": base_chat,
+                          "file_sha256": {path.name: sha256(path) for path in paths}}
 
     reference_file = output / "reference/lora-reference.json"
     if not reference_file.is_file():
@@ -440,8 +577,7 @@ def make_receipt(output: Path) -> dict:
     batch = probe["batch"]
     demand(batch["expected"][0] == probe["adapted_tokens"] and all(batch["expected"])
            and batch["expected"] == batch["tokens"], "adapted batching differs from individual requests")
-    for case in ("base", "adapted"):
-        bind_sequence(reference, probe[case])
+    effect = native_effect(probe, reference)
     parity = comparison(reference, probe) if receipt["tier"] == "bf16" else None
     if parity is not None:
         demand(all(row["passed"] for row in parity.values()), f"BF16 PEFT comparison failed: {parity}")
@@ -450,7 +586,9 @@ def make_receipt(output: Path) -> dict:
                       "sha256": sha256(reference_file)},
         "file_sha256": {path.name: sha256(path) for path in paths + [probe_file]},
         "bf16_peft": parity,
+        "adapter_effect": effect,
         "chat": chat,
+        "base_chat": base_chat,
         "runtime_checks": {"prefix": probe["cache_and_draft"]["prefix"],
                            "mtp": probe["cache_and_draft"]["mtp"],
                            "batch": batch,
@@ -481,9 +619,59 @@ def require_artifact(identity: dict) -> dict:
                               f"/artifacts/{identity['artifact_id']}"}
 
 
+QWEN4_WORKFLOW = ".github/workflows/real-weights.yml"
+REGISTERED_WORKFLOW = ".github/workflows/model-inference-proofs.yml"
+
+
+def github_api(resource: str) -> dict:
+    return json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/SceneWorks/inference/{resource}"], cwd=ROOT, timeout=30))
+
+
+class LiveProofs:
+    """Authenticate the read-only GitHub run and artifact records before accepting receipts."""
+
+    def source(self, source_sha: str) -> None:
+        trees = subprocess.check_output(
+            ["git", "rev-parse", "HEAD^{tree}", f"{source_sha}^{{tree}}"],
+            cwd=ROOT, encoding="utf-8").splitlines()
+        demand(len(trees) == 2 and trees[0] == trees[1],
+               "verify registered cases from the exact qualification source tree")
+        subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT, check=True)
+
+    def artifact(self, identity: dict, archive: Path, source_sha: str, workflow: str, name: str) -> None:
+        run_id, attempt, artifact_id = (int(identity[key]) for key in ("run_id", "run_attempt", "artifact_id"))
+        run = github_api(f"actions/runs/{run_id}/attempts/{attempt}")
+        artifact = github_api(f"actions/artifacts/{artifact_id}")
+        demand((run["id"], run["run_attempt"], run["head_sha"], run["path"], run["event"],
+                run["status"], run["conclusion"]) ==
+               (run_id, attempt, source_sha, workflow, "workflow_dispatch", "completed", "success"),
+               f"GitHub did not attest an accepted run attempt on the exact qualification source: {run_id}")
+        parent = artifact["workflow_run"]
+        demand((artifact["id"], artifact["name"], artifact["digest"], artifact["size_in_bytes"],
+                artifact["expired"], parent["id"], parent["head_sha"]) ==
+               (artifact_id, name, "sha256:" + identity["artifact_sha256"], archive.stat().st_size,
+                False, run_id, source_sha), f"GitHub did not attest the exact Actions artifact: {artifact_id}")
+
+    def registered(self, directory: Path, staging: Path, request: dict, source_sha: str,
+                   name: str, lane: str) -> None:
+        from scripts.ci import model_inference_proofs as proofs
+
+        value = proofs.request(json.dumps(request), lane)
+        rows = proofs.select(proofs.load_registry(proofs.REGISTRY_PATH), value["selection"], lane,
+                             value.get("configuration"))
+        demand([proofs.identity(row) for row in rows] == [name], "registered declaration selected different cases")
+        report = proofs.verify_artifacts(directory, staging, value, source_sha, rows, lane)
+        demand(report["accepted_model_run"] is True, f"registered native proof was not accepted: {name}")
+
+
+def archive_path(root: Path, entry: dict) -> Path:
+    return (root / entry["archive"]).resolve()
+
+
 def verified_archive(entry: dict, root: Path, destination: Path) -> tuple[Path, dict]:
     identity = require_artifact(entry["artifact"])
-    archive = (root / entry["archive"]).resolve()
+    archive = archive_path(root, entry)
     demand(archive.is_relative_to(root) and sha256(archive) == identity["artifact_sha256"],
            "downloaded ZIP does not match its GitHub artifact SHA-256")
     with zipfile.ZipFile(archive) as contents:
@@ -520,13 +708,16 @@ def registered_proof(directory: Path, artifact: dict, name: str, source_sha: str
             "receipt_sha256": sha256(directory / "receipt.json")}
 
 
-def matrix(evidence: dict, root: Path, staging: Path) -> dict:
+def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> dict:
     """Aggregate only fully observed rows. The immutable release tag binds the matrix by inclusion."""
     root = root.resolve(strict=True)
+    staging = staging.resolve()
     source_sha, tag = evidence["source_sha"], evidence["release_tag"]
     demand(SHA.fullmatch(source_sha) and re.fullmatch(r"runtime-[0-9]{4}\.[0-9]{2}\.[0-9]+", tag),
            "invalid qualification revision or final release tag")
+    verifier.source(source_sha)
     directory, reference = verified_archive(evidence["reference"], root, staging / "reference")
+    verifier.artifact(reference, archive_path(root, evidence["reference"]), source_sha, QWEN4_WORKFLOW, "qwen4-reference")
     reference_path = directory / "lora-reference.json"
     reference_data = load(reference_path)
     verified_reference(reference_data, source_sha)
@@ -539,9 +730,13 @@ def matrix(evidence: dict, root: Path, staging: Path) -> dict:
         directory, identity = verified_archive(entry, root, staging / f"native-{index}")
         result = require_bound_native(directory, identity, source_sha)
         pair = result["backend"], result["tier"]
+        profile = "qwen4-mlx" if result["backend"] == "mlx" else "qwen4-cuda"
+        artifact_name = f"{profile}-{source_sha}-{identity['run_id']}-{identity['run_attempt']}"
+        verifier.artifact(identity, archive_path(root, entry), source_sha, QWEN4_WORKFLOW, artifact_name)
         if result["memory"]["endpoint"] == "fully_optimized":
             demand(pair not in optimized, f"duplicate optimized row {pair}")
             optimized[pair] = {"memory": result["memory"], "artifact": identity,
+                               "numerical_execution": result["numerical_execution"],
                                "receipt_file_sha256": result["file_sha256"]}
             continue
         demand({k: result["reference"][k] for k in ("run_id", "run_attempt")}
@@ -555,16 +750,28 @@ def matrix(evidence: dict, root: Path, staging: Path) -> dict:
            "all native rows must use the exact uploaded independent reference file")
     rows = []
     for backend in BACKENDS:
-        _, dense, _ = native[backend, "bf16"]
+        dense_receipt, dense, _ = native[backend, "bf16"]
         for tier in TIERS:
             result, probe, artifact = native[backend, tier]
+            demand(same_numerics(result["numerical_execution"], dense_receipt["numerical_execution"]),
+                   f"native tier {backend}/{tier} used different hardware or numerical settings")
+            low = optimized[backend, tier]
+            demand(same_numerics(result["numerical_execution"], low["numerical_execution"]),
+                   f"memory endpoints use different devices or engine controls for {backend}/{tier}")
+            for case in ("base", "adapted"):
+                demand(result["memory"][case]["requests"] == low["memory"][case]["requests"],
+                       f"memory endpoints used different observed request geometry in {backend}/{tier}/{case}")
             differences = None
             if tier != "bf16":
                 for case in ("base", "adapted"):
                     bind_sequence(dense[case], probe[case])
                 differences = {case: metrics(vector(probe[case]["logits"]), vector(dense[case]["logits"]))
                                for case in ("base", "adapted")}
-            rows.append({key: result[key] for key in ("backend", "tier", "base", "adapter_digest", "bf16_peft")}
+                differences["delta_cosine_to_bf16"] = delta_correlation(
+                    delta(probe["base"]["logits"], probe["adapted"]["logits"]),
+                    delta(dense["base"]["logits"], dense["adapted"]["logits"]))
+            rows.append({key: result[key] for key in ("backend", "tier", "base", "adapter_digest", "bf16_peft", "adapter_effect",
+                                                      "numerical_execution")}
                         | {"status": "qualified", "quantized_difference_from_bf16": differences,
                            "measured_memory_endpoints": {
                                "resident_or_mandatorily_staged": result["memory"],
@@ -577,6 +784,10 @@ def matrix(evidence: dict, root: Path, staging: Path) -> dict:
         results = []
         for key, case in expected.items():
             directory, identity = verified_archive(variants[key], root, staging / key)
+            lane = "mlx" if case.startswith("mlx-llm/") else "candle-cuda"
+            artifact_name = f"model-proof-{source_sha}-{lane}-{identity['run_id']}-{identity['run_attempt']}"
+            verifier.artifact(identity, archive_path(root, variants[key]), source_sha, REGISTERED_WORKFLOW, artifact_name)
+            verifier.registered(directory, staging, variants[key]["proof_request"], source_sha, case, lane)
             results.append(registered_proof(directory, identity, case, source_sha))
         return results
 
@@ -598,14 +809,45 @@ def matrix(evidence: dict, root: Path, staging: Path) -> dict:
     }
 
 
+def check_published_source(matrix_path: Path) -> None:
+    matrix_document = load(matrix_path)
+    tag, measured = matrix_document["release_tag"], matrix_document["qualification_source_sha"]
+    demand(re.fullmatch(r"runtime-[0-9]{4}\.[0-9]{2}\.[0-9]+", tag) and SHA.fullmatch(measured),
+           "matrix has an invalid release tag or measurement commit")
+    release = github_api(f"releases/tags/{tag}")
+    demand(release["tag_name"] == tag and not release["draft"], "runtime release is not published")
+    assets = [asset for asset in release["assets"] if asset["name"] == "qwen4-lora-matrix.json"]
+    demand(len(assets) == 1 and assets[0]["digest"] == "sha256:" + sha256(matrix_path),
+           "the published matrix asset differs from the verified bytes")
+    target = github_api(f"git/ref/tags/{tag}")["object"]
+    if target["type"] == "tag":
+        target = github_api(f"git/tags/{target['sha']}")["object"]
+    demand(target["type"] == "commit" and SHA.fullmatch(target["sha"]), "published tag has no exact commit")
+    tree = subprocess.check_output(
+        ["git", "rev-parse", f"{measured}^{{tree}}", f"{target['sha']}^{{tree}}"],
+        cwd=ROOT, encoding="utf-8")
+    left, right = tree.splitlines()
+    demand(left == right, "published runtime tree differs from what was measured")
+    print(f"{tag} at {target['sha']} has exactly the measured source tree of {measured}.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--evidence", type=Path)
+    action.add_argument("--check-published-source", type=Path, metavar="MATRIX")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.check_published_source:
+        if args.output is not None:
+            parser.error("--output applies only to matrix generation")
+        check_published_source(args.check_published_source)
+        return
+    if args.output is None:
+        parser.error("--output is required for matrix generation")
     root = args.evidence.resolve().parent
     with tempfile.TemporaryDirectory(prefix="qwen4-lora-evidence-", dir=root) as staging:
-        dump(args.output, matrix(load(args.evidence), root, Path(staging)))
+        dump(args.output, matrix(load(args.evidence), root, Path(staging), LiveProofs()))
 
 
 if __name__ == "__main__":
