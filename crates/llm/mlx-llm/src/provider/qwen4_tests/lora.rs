@@ -1,4 +1,6 @@
 //! Cross-runtime oracle for the explicit Qwen4 adapter workflow.
+#![cfg(test)]
+
 use super::*;
 use core_llm::adapter::{LlmAdapterSpec, QwenLoraProjection, ValidatedLlmAdapter};
 use std::path::PathBuf;
