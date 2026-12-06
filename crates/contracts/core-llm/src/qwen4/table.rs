@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use half::f16;
 use memmap2::{Mmap, MmapOptions};
@@ -303,6 +304,15 @@ impl NgramTable {
     /// The disk reads them together, so pass the rows of everything the next forward runs in one
     /// call. Each lies in one page, or rarely two.
     pub fn read(&self, rows: &[u64]) -> Result<Vec<f32>> {
+        let started = std::time::Instant::now();
+        let read = self.read_rows(rows);
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        READ_NANOS.fetch_add(nanos, Ordering::Relaxed);
+        READS.fetch_add(1, Ordering::Relaxed);
+        read
+    }
+
+    fn read_rows(&self, rows: &[u64]) -> Result<Vec<f32>> {
         if let Some(row) = rows.iter().find(|&&row| row >= self.rows) {
             return Err(Error::Msg(format!(
                 "n-gram row {row} is outside the {}-row table",
@@ -351,6 +361,17 @@ impl NgramTable {
             }
         }
     }
+}
+
+static READ_NANOS: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
+
+/// The time this process has spent in [`NgramTable::read`], and the number of reads, so far.
+pub fn table_read_totals() -> (std::time::Duration, u64) {
+    (
+        std::time::Duration::from_nanos(READ_NANOS.load(Ordering::Relaxed)),
+        READS.load(Ordering::Relaxed),
+    )
 }
 
 /// Whether a checkpoint tensor belongs to a lookup table (its rows or the hash constants beside
