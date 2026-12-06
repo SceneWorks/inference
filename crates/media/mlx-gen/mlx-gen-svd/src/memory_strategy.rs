@@ -8,16 +8,17 @@ use std::rc::Rc;
 use mlx_gen::gen_core::MemoryRunOutcome;
 use mlx_gen::gen_core::{
     self, ComponentLifetimes, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, Precision, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
-    WeightsSource,
+    MemoryBehaviorFixture, MemoryBudget, MemoryCacheState, MemoryContractSurfaceSelector,
+    MemoryContractSurfaceTier, MemoryFormulaVariable, MemoryGeometry, MemoryMode,
+    MemoryNumericTier, MemoryOptimizationAuthority, MemoryPhase, MemoryProviderContract,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    OffloadPolicy, Precision, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -867,10 +868,143 @@ pub fn prepare_execution<'a>(
     )))
 }
 
-pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
-    provider_id: crate::MODEL_ID,
-    contract: memory_strategy_contract,
-    safety_check: |spec, contract, context| match PreparedSvdMemory::prepare(spec) {
+fn weights_free_numeric_tier() -> MemoryNumericTier {
+    MemoryNumericTier {
+        precision: Precision::Bf16,
+        quant: None,
+        component_precision_floors: &[],
+    }
+}
+
+fn weights_free_tier(
+    _spec: &LoadSpec,
+    _contract: &MemoryProviderContract,
+) -> gen_core::Result<MemoryNumericTier> {
+    Ok(weights_free_numeric_tier())
+}
+
+fn weights_free_handshake_gate(
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<()> {
+    if contract.calibration.is_none()
+        && (context.calibration_abi != 0
+            || !context.calibration_fingerprint.is_empty()
+            || context.load_shape != contract.load_shape)
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: structural-estimate handshake crossed ABI, fingerprint, or load shape",
+            crate::MODEL_ID
+        )));
+    }
+    Ok(())
+}
+
+fn weights_free_route_gate(
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<()> {
+    let geometry = context.geometry;
+    if !matches!(
+        context.selection.strategy,
+        MemoryStrategy::Resident | MemoryStrategy::StagedResidency | MemoryStrategy::BoundedDecode
+    ) || context.mode.as_key() != "image_to_video"
+        || geometry.batch != 1
+        || geometry.reference_count != 1
+        || !context.has_reference
+        || !PUBLIC_GEOMETRIES.contains(&(geometry.width, geometry.height))
+        || !(1..=25).contains(&geometry.frames)
+        || context.overlay.is_some()
+        || context.use_pid
+        || context.has_phases
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: crossed SVD weights-free memory context",
+            crate::MODEL_ID
+        )));
+    }
+    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+        mlx_gen::request_scope::validate_r2_decode_domain(
+            crate::MODEL_ID,
+            &mlx_gen::codecs::SVD_TILING_LAW,
+            DECODE_TILE_EDGES,
+            DECODE_OVERLAP,
+            context.selection.parameters.decode_tile_edge,
+            context.selection.parameters.decode_overlap,
+        )?;
+    }
+    Ok(())
+}
+
+const WEIGHTS_FREE_MEMORY_PROFILE: gen_core::ProviderMemoryProfile =
+    gen_core::ProviderMemoryProfile {
+        tier: gen_core::MemoryProfileTier::Resolved(weights_free_tier),
+        gates: gen_core::MemoryProfileGates {
+            before: Some(weights_free_handshake_gate),
+            within: Some(weights_free_route_gate),
+            after: None,
+        },
+        ..gen_core::ProviderMemoryProfile::STANDARD
+    };
+
+fn validate_weights_free_contract_identity(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+) -> gen_core::Result<()> {
+    if !matches!(spec.weights, WeightsSource::Dir(_))
+        || spec.precision != Precision::Bf16
+        || spec.quantize.is_some()
+        || !spec.adapters.is_empty()
+        || spec.control.is_some()
+        || !spec.extra_controls.is_empty()
+        || spec.ip_adapter.is_some()
+        || spec.pid.is_some()
+        || spec.identity.is_some()
+        || spec.text_encoder.is_some()
+        || !matches!(
+            spec.offload_policy,
+            OffloadPolicy::Resident | OffloadPolicy::Sequential
+        )
+        || !spec
+            .resolved_route
+            .as_deref()
+            .is_none_or(|id| id == crate::MODEL_ID)
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: weights-free SVD witness requires the dense bf16 directory route",
+            crate::MODEL_ID
+        )));
+    }
+    gen_core::reject_unknown_components(spec, &[], crate::MODEL_ID)?;
+    let expected = crate::model::route_svd().weights_free_memory_contract(spec)?;
+    if expected != *contract {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: caller contract differs from the SVD weights-free witness",
+            crate::MODEL_ID
+        )));
+    }
+    Ok(())
+}
+
+fn registered_safety_check(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> MemorySafetyDecision {
+    if contract.asset_facts == MemoryAssetFacts::default() {
+        if let Err(error) = validate_weights_free_contract_identity(spec, contract) {
+            return MemorySafetyDecision::rejected(error);
+        }
+        return gen_core::standard_registered_safety_check(
+            &WEIGHTS_FREE_MEMORY_PROFILE,
+            spec,
+            contract,
+            context,
+        );
+    }
+    match PreparedSvdMemory::prepare(spec) {
         Ok(prepared) if prepared.contract == *contract => safety_check(&prepared, context),
         Ok(_) => MemorySafetyDecision::Reject {
             reason: format!(
@@ -879,8 +1013,155 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
             ),
         },
         Err(error) => MemorySafetyDecision::rejected(error),
-    },
+    }
+}
+
+fn registered_valid_fixtures(
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    strategy: MemoryStrategy,
+) -> gen_core::Result<Vec<MemoryBehaviorFixture>> {
+    if !strategy.is_optimized()
+        || !matches!(
+            contract.capability(strategy).map(|cap| &cap.support),
+            Some(MemoryStrategySupport::Implemented)
+        )
+    {
+        return Ok(Vec::new());
+    }
+    let context = MemoryRunContext {
+        reference_resources: None,
+        low_res_start: None,
+        selection: contract.representative_selection(
+            strategy,
+            weights_free_numeric_tier(),
+            false,
+        )?,
+        optimization_authority: MemoryOptimizationAuthority::Estimated,
+        calibration_abi: 0,
+        calibration_fingerprint: String::new(),
+        load_shape: contract.load_shape,
+        mode: MemoryMode::Other("image_to_video".into()),
+        has_reference: true,
+        use_pid: false,
+        has_phases: false,
+        geometry: MemoryGeometry {
+            width: PUBLIC_GEOMETRIES[0].0,
+            height: PUBLIC_GEOMETRIES[0].1,
+            batch: 1,
+            frames: 25,
+            reference_count: 1,
+        },
+        overlay: None,
+        budget: MemoryBudget {
+            total_bytes: 32 * 1024 * 1024 * 1024,
+            committed_bytes: 0,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        },
+        predicted_peak_bytes: 8 * 1024 * 1024 * 1024,
+        cache_state: MemoryCacheState::Cold,
+        evidence_revision: "svd-mlx-structural-estimate".to_owned(),
+    };
+    let mut fixture = MemoryBehaviorFixture::new(context);
+    fixture.request.width = PUBLIC_GEOMETRIES[0].0;
+    fixture.request.height = PUBLIC_GEOMETRIES[0].1;
+    fixture.request.frames = Some(25);
+    fixture.request.video_mode = Some(gen_core::VideoMode::ImageToVideo);
+    Ok(vec![fixture])
+}
+
+fn weights_free_execution(
+    _provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = svd_component_lifetimes()?;
+    let default_frames = context.geometry.frames;
+    mlx_gen::request_scope::prepare_mlx_execution(
+        MemorySafetyDecision::Accept,
+        crate::MODEL_ID,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_default_frames(default_frames)
+                .with_component_lifetimes(Some(lifetimes)))
+        },
+    )
+}
+
+fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    if contract.asset_facts == MemoryAssetFacts::default() {
+        validate_weights_free_contract_identity(spec, contract)?;
+        return gen_core::standard_prepare_execution(
+            &WEIGHTS_FREE_MEMORY_PROFILE,
+            crate::MODEL_ID,
+            spec,
+            contract,
+            context,
+            weights_free_execution,
+        );
+    }
+    let prepared = PreparedSvdMemory::prepare(spec)?;
+    if prepared.contract != *contract {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: provider contract crossed its sealed artifact",
+            crate::MODEL_ID
+        )));
+    }
+    validate_context(&prepared, context)?;
+    let lifetimes = svd_component_lifetimes()?;
+    let default_frames = context.geometry.frames;
+    let plan = mlx_gen::request_scope::MlxExecutionPlan::from_contract(
+        crate::MODEL_ID,
+        &prepared.contract,
+        context,
+    )?
+    .with_default_frames(default_frames)
+    .with_component_lifetimes(Some(lifetimes));
+    let active_guard = Rc::new(RefCell::new(ActiveSvdEvidence::new(
+        context.evidence_revision.clone(),
+    )));
+    let apply_guard = Rc::clone(&active_guard);
+    let expected_revision = context.evidence_revision.clone();
+    Ok(Some(plan.into_handle_with_hooks(
+        move |_execution, request| {
+            let actual = request_evidence_revision(&prepared, request)?;
+            if actual != expected_revision {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: request axes crossed after admission",
+                    crate::MODEL_ID
+                )));
+            }
+            apply_guard.borrow_mut().arm()
+        },
+        move |_outcome| {
+            active_guard.borrow_mut().disarm();
+            mlx_gen::request_scope::mlx_device_cleanup()
+        },
+    )))
+}
+
+pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
+    provider_id: crate::MODEL_ID,
+    contract: memory_strategy_contract,
+    safety_check: registered_safety_check,
 };
+
+pub(crate) const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: crate::MODEL_ID,
+        valid_fixtures: registered_valid_fixtures,
+        prepare_execution: registered_prepare_execution,
+    }
+}
 
 #[cfg(test)]
 mod tests {

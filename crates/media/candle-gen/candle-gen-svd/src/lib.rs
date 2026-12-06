@@ -371,7 +371,8 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_runtime_facts(memory_strategy::runtime_facts)
             .with_memory_load_validation(memory_strategy::validate_load)
-            .with_memory_registration(memory_strategy::MEMORY_REGISTRATION),
+            .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
+            .with_memory_execution_registration(memory_strategy::memory_execution()),
     }
 }
 
@@ -912,7 +913,11 @@ impl SvdGenerator {
             });
         if effective_offload == OffloadPolicy::Sequential {
             // Release any previously cached resident aggregate before staged execution begins.
-            *candle_gen::lock_recover(&self.components) = None;
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )?;
+            }
         }
         let mut dispatch_state = (on_progress, Some(latents), observer);
         let frames = dispatch_svd_offload(

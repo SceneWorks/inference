@@ -167,7 +167,7 @@ impl Pipeline {
         Ok(transformer)
     }
 
-    fn sync_device(&self) -> CResult<()> {
+    pub(crate) fn sync_device(&self) -> CResult<()> {
         let exec = candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone());
         gen_core::exec_policy::ExecPolicy::synchronize(&exec)
             .map_err(|error| CandleError::Msg(error.to_string()))

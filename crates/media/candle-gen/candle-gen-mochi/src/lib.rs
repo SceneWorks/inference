@@ -256,7 +256,9 @@ impl MochiGenerator {
         let layout = self.component_layout()?;
         let (frames, fps) = if execution.stage_residency {
             // Release any cached resident components before staged 3-phase execution.
-            *candle_gen::lock_recover(&self.components) = None;
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                self.pipe.sync_device()?;
+            }
             self.pipe
                 .render_staged_with_observer(req, &layout, execution, observer, on_progress)?
         } else {
@@ -272,7 +274,9 @@ impl MochiGenerator {
                 || {
                     let mut slot = candle_gen::lock_recover(&self.components);
                     if slot.as_ref().is_none_or(|(key, _)| *key != cache_key) {
-                        *slot = None;
+                        if slot.take().is_some() {
+                            self.pipe.sync_device()?;
+                        }
                         let loaded = self
                             .pipe
                             .load_components_with_execution(Arc::clone(&layout), cache_key)?;

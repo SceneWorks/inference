@@ -234844,11 +234844,6 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "route_metadata": {
-      "ignore_reason": "needs the SVD checkpoint in the HF cache",
-      "env_gates": [],
-      "route": "preexisting #[ignore] manual workflow (env-gated); run with --ignored --nocapture per the crate's documented command"
-    },
     "cargo_target_metadata": {
       "name": "integration",
       "kind": [

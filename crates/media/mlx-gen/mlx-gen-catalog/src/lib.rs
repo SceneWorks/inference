@@ -1053,7 +1053,11 @@ mod tests {
         // SW-7013 Slice D completes the migration across all 61 MLX memory routes (58 non-resident-only +
         // 3 `resident_only` routes), eliminating all legacy fixtures while preserving all 592
         // surfaces identically.
-        assert_eq!(registry.memory_strategy_registrations().len(), 61);
+        // SW-7441 (OPT-14) adds `mlx-gen-mochi` (+1 registration, +12 surfaces), promotes
+        // `mlx-gen-ltx` `ltx_2_3` to the full 12-surface deferred matrix (+6 surfaces), and
+        // promotes `mlx-gen-svd` from `resident_only: true` to S+D (`resident_only: false`,
+        // +4 surfaces) — 61 -> 62 registrations, 3 -> 2 resident-only routes, 592 -> 614 surfaces.
+        assert_eq!(registry.memory_strategy_registrations().len(), 62);
         let route_derived: Vec<_> = registry
             .memory_strategy_registrations()
             .filter(|registration| {
@@ -1077,7 +1081,7 @@ mod tests {
                     .is_some_and(|spec| spec.resident_only)
             })
             .count();
-        assert_eq!(resident_only_count, 3);
+        assert_eq!(resident_only_count, 2);
         let surfaces = registry.memory_contract_surfaces().unwrap();
         // 51 providers witness the complete 3-tier x 2-policy x 2-shape MLX surface (MiniMax-H3
         // joined them in the sc-17137 sync, FLUX.2 Dev Control has its exact fixture, LTX-2.5
@@ -1120,9 +1124,12 @@ mod tests {
         // MOSS Base and SFT each witness bf16 + resident + eager — one surface apiece.
         // SW-7090's `minimax_h3_image` publishes the dense tier, resident, at both materialization
         // shapes — eager, and SW-7094's deferred (rung 4) load — +2.
+        // SW-7441 (OPT-14): `mochi_1` joins the 12-surface group (+12), `ltx_2_3` adds the deferred
+        // half of its 3-tier x 2-policy matrix (+6, joining the 12-surface group), and `svd_xt`
+        // leaves `resident_only` to publish dense bf16 x 2 policies x 2 load shapes (+4) — 614 total.
         assert_eq!(
             surfaces.len(),
-            45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2
+            47 * 12 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2 + 4
         );
         // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
         // and Iris restoration (a transform): real routes with no gen-core generator registration.

@@ -2193,7 +2193,9 @@ impl Pipeline {
 
         // Phase 1a: Gemma text encoder ONLY -> encode -> explicit drop + sync BEFORE DiT load.
         let (video_ctx, audio_ctx, negative_context, frames) = {
+            candle_gen::residency::check_cancel(&req.cancel)?;
             let (te, tokenizer, duration_head) = self.load_phase1_text_encoder()?;
+            candle_gen::residency::check_cancel(&req.cancel)?;
             let (input_ids, mask01) = self.tokenize(&tokenizer, &req.prompt)?;
             let (video_ctx, audio_ctx, negative_context) =
                 candle_gen::gen_core::with_prompt_encoding(
@@ -2264,7 +2266,9 @@ impl Pipeline {
             let (canvas_frames, keyframe_positions, geometry) =
                 Self::resolve_dfr_canvas(req, frames)?;
             let image_keyframes = if needs_ltx_vae_encoder(req) {
+                candle_gen::residency::check_cancel(&req.cancel)?;
                 let encoder_vae = self.load_phase1_vae_encoder()?;
+                candle_gen::residency::check_cancel(&req.cancel)?;
                 let encoded = self.encode_dfr_keyframes(req, &encoder_vae, geometry.t)?;
                 drop(encoder_vae);
                 self.sync_device()?;
@@ -2281,7 +2285,9 @@ impl Pipeline {
             )
         } else if needs_ltx_vae_encoder(req) {
             let geometry = pipeline::two_stage_geometry(frames, req.width, req.height);
+            candle_gen::residency::check_cancel(&req.cancel)?;
             let encoder_vae = self.load_phase1_vae_encoder()?;
+            candle_gen::residency::check_cancel(&req.cancel)?;
             let keyframes =
                 self.build_keyframes(req, &encoder_vae, geometry.t, req.width / 2, req.height / 2)?;
             let stage2_keyframes =
@@ -2296,16 +2302,12 @@ impl Pipeline {
         };
 
         // Phase 2: AvDiT (resident or block-streamed) + upsamplers + stats-only VAE -> denoise ->
-        // explicit drop + sync BEFORE video/audio decoders load.
+        // explicit drop (including Phase-1 conditioning tensors) + sync BEFORE video/audio decoders load.
         let (vlat, alat, out_fps) = {
-            if self.transformer_variant.is_dev() {
-                candle_gen::residency::check_cancel(&req.cancel)?;
-            }
+            candle_gen::residency::check_cancel(&req.cancel)?;
             let (avdit, upsampler, temporal_upsampler, stats_vae) =
                 self.load_phase2_denoiser(adapters, execution, &req.cancel)?;
-            if self.transformer_variant.is_dev() {
-                candle_gen::residency::check_cancel(&req.cancel)?;
-            }
+            candle_gen::residency::check_cancel(&req.cancel)?;
             candle_gen::execution::policy(
                 "ltx_pipeline",
                 serde_json::json!({
@@ -2363,6 +2365,13 @@ impl Pipeline {
                 )?;
                 (vlat, alat, fps)
             };
+            drop(video_ctx);
+            drop(audio_ctx);
+            drop(negative_context);
+            drop(dfr_keyframes);
+            drop(keyframes);
+            drop(stage2_keyframes);
+            drop(clips);
             drop(stats_vae);
             drop(temporal_upsampler);
             drop(upsampler);
@@ -2372,7 +2381,9 @@ impl Pipeline {
         };
 
         // Phase 3: Video + audio decoders ONLY -> decode -> explicit drop + sync.
+        candle_gen::residency::check_cancel(&req.cancel)?;
         let (vae, diffusion_decoder, audio_chain) = self.load_phase3_decoders()?;
+        candle_gen::residency::check_cancel(&req.cancel)?;
         let (images, audio) = self.decode_av_outputs(
             req,
             seed,
@@ -2441,7 +2452,9 @@ impl LtxGenerator {
             .is_none_or(|(cached_key, _)| *cached_key != key)
         {
             // Switching request modes must not retain both VAE variants or loader styles at once.
-            *slot = None;
+            if slot.take().is_some() {
+                pipe.sync_device()?;
+            }
             let loaded =
                 pipe.load_components(&self.adapters, key.with_vae_encoder, key.execution, cancel)?;
             *slot = Some((key, loaded));
@@ -2756,7 +2769,9 @@ impl Generator for LtxGenerator {
             || req.memory.as_ref().is_some_and(|m| m.stage_residency);
         let (frames, fps, audio) = if stage_residency {
             // Release any previously cached resident components before staged execution.
-            *candle_gen::lock_recover(&self.components) = None;
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                pipe.sync_device()?;
+            }
             pipe.render_staged(req, &self.adapters, execution, on_progress)?
         } else {
             let key = LtxComponentsKey {
@@ -3638,7 +3653,9 @@ impl Generator for Ltx25Generator {
         let (frames, fps, audio) = if stage_residency {
             // Release any previously cached resident components before staged execution so Gemma-4
             // TE and AvDiT never coexist in device memory.
-            *candle_gen::lock_recover(&self.components) = None;
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                pipe.sync_device()?;
+            }
             pipe.render_staged(req, &self.adapters, execution, on_progress)?
         } else {
             let mut slot = candle_gen::lock_recover(&self.components);
@@ -3653,7 +3670,9 @@ impl Generator for Ltx25Generator {
                 if self.transformer_variant.is_dev() {
                     candle_gen::residency::check_cancel(&req.cancel)?;
                 }
-                *slot = None;
+                if slot.take().is_some() {
+                    pipe.sync_device()?;
+                }
                 let components = pipe.load_components_split(
                     &self.adapters,
                     key.with_vae_encoder,

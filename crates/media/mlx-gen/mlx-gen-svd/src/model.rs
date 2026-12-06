@@ -187,7 +187,8 @@ pub(crate) fn route_svd() -> gen_core::RouteRecord {
             provider_id: MODEL_ID,
             compile: compile_video_plan,
         })
-        .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION),
+        .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
+        .with_memory_execution_registration(crate::memory_strategy::memory_execution()),
     }
 }
 

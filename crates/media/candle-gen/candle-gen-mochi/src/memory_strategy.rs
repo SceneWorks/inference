@@ -13,18 +13,18 @@ use std::path::Path;
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadSpec, MemoryArchitectureFacts, MemoryAssetFacts,
-    MemoryBehaviorFixture, MemoryFixtureMode, MemoryFixturePhases, MemoryFixtureRoute,
-    MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryProfileFixtures,
-    MemoryProfileGates, MemoryProviderContract, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, ProviderMemoryProfile,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
-    RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
+    MemoryBehaviorFixture, MemoryFixtureMode, MemoryFixtureRoute, MemoryFormulaVariable,
+    MemoryMode, MemoryNumericTier, MemoryProfileFixtures, MemoryProfileGates,
+    MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, ProviderMemoryProfile, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 
 use crate::config::MochiVaeConfig;
@@ -188,33 +188,22 @@ pub fn execution_for_request(
             transformer_window_size: None,
         });
     };
-    if let Some(contract) = contract {
-        if memory.tile_vae_decode {
-            let cap = contract.capability(MemoryStrategy::BoundedDecode);
+    let require_implemented = |strategy: MemoryStrategy, label: &str| -> gen_core::Result<()> {
+        if let Some(contract) = contract {
+            let cap = contract.capability(strategy);
             if !cap.is_some_and(|c| c.support == MemoryStrategySupport::Implemented) {
                 return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: tile_vae_decode is not executable on this loaded contract"
+                    "{MODEL_ID}: {label} is not executable on this loaded contract"
                 )));
             }
         }
-        if memory.attention_chunk_size.is_some() {
-            let cap = contract.capability(MemoryStrategy::BoundedAttention);
-            if !cap.is_some_and(|c| c.support == MemoryStrategySupport::Implemented) {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: attention_chunk_size is not executable on this loaded contract"
-                )));
-            }
-        }
-        if memory.transformer_window_size.is_some() {
-            let cap = contract.capability(MemoryStrategy::BoundedTransformerResidency);
-            if !cap.is_some_and(|c| c.support == MemoryStrategySupport::Implemented) {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: transformer_window_size requires a deferred block-streamed load"
-                )));
-            }
-        }
+        Ok(())
+    };
+    if memory.stage_residency {
+        require_implemented(MemoryStrategy::StagedResidency, "stage_residency")?;
     }
     let decode_cap = if memory.tile_vae_decode {
+        require_implemented(MemoryStrategy::BoundedDecode, "tile_vae_decode")?;
         validate_decode(MODEL_ID, memory.decode_tile_edge, memory.decode_overlap)?;
         let edge = memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGES[0]);
         let overlap = memory.decode_overlap.unwrap_or(DECODE_OVERLAP);
@@ -226,25 +215,70 @@ pub fn execution_for_request(
     } else {
         None
     };
-    if let Some(chunk) = memory.attention_chunk_size {
+    let attention_chunk_size = if memory.chunk_attention {
+        require_implemented(MemoryStrategy::BoundedAttention, "chunk_attention")?;
+        let chunk = memory.attention_chunk_size.ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: chunk_attention requires attention_chunk_size"
+            ))
+        })?;
         if !ATTENTION_CHUNK_SIZES.contains(&chunk) {
             return Err(gen_core::Error::Unsupported(format!(
                 "{MODEL_ID}: attention_chunk_size {chunk} is outside published {ATTENTION_CHUNK_SIZES:?}"
             )));
         }
-    }
-    if let Some(window) = memory.transformer_window_size {
+        Some(chunk)
+    } else if memory.attention_chunk_size.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: attention_chunk_size requires chunk_attention=true"
+        )));
+    } else {
+        None
+    };
+    let transformer_window_size = if memory.stream_transformer_blocks {
+        require_implemented(
+            MemoryStrategy::BoundedTransformerResidency,
+            "stream_transformer_blocks",
+        )?;
+        if !stage_residency {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: stream_transformer_blocks requires staged residency"
+            )));
+        }
+        let window = memory.transformer_window_size.ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: stream_transformer_blocks requires transformer_window_size"
+            ))
+        })?;
         if !TRANSFORMER_WINDOW_SIZES.contains(&window) {
             return Err(gen_core::Error::Unsupported(format!(
                 "{MODEL_ID}: transformer_window_size {window} is outside published {TRANSFORMER_WINDOW_SIZES:?}"
             )));
         }
-    }
+        let component = memory
+            .transformer_window_component
+            .unwrap_or(TransformerComponent::Dit);
+        if component != TransformerComponent::Dit {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: transformer_window_component {component:?} is not the published {:?} scope",
+                TransformerComponent::Dit
+            )));
+        }
+        Some(window)
+    } else if memory.transformer_window_size.is_some()
+        || memory.transformer_window_component.is_some()
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: transformer window parameters require stream_transformer_blocks=true"
+        )));
+    } else {
+        None
+    };
     Ok(MochiExecution {
         stage_residency,
         decode_cap,
-        attention_chunk_size: memory.attention_chunk_size,
-        transformer_window_size: memory.transformer_window_size,
+        attention_chunk_size,
+        transformer_window_size,
     })
 }
 
@@ -323,10 +357,9 @@ pub(crate) fn snapshot_architecture_facts(
     provider_id: &'static str,
     spec: &LoadSpec,
 ) -> MemoryArchitectureFacts {
-    match &spec.weights {
-        WeightsSource::Dir(root) => architecture_facts_from_snapshot(provider_id, root, spec),
-        WeightsSource::File(_) => MemoryArchitectureFacts::default(),
-    }
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
 }
 
 pub(crate) fn runtime_facts(
@@ -381,8 +414,7 @@ const MEMORY_PROFILE: ProviderMemoryProfile = ProviderMemoryProfile {
     fixtures: MemoryProfileFixtures::routes(&[MemoryFixtureRoute::new(
         MemoryFixtureMode::Other("text_to_video"),
         0,
-    )
-    .with_phases(MemoryFixturePhases::Always)])
+    )])
     .implemented_only(),
     architecture: Some(gen_core::MemoryArchitectureSource::Snapshot(
         architecture_facts_from_snapshot,
@@ -405,6 +437,11 @@ fn route_gate(
     if context.use_pid {
         return Err(gen_core::Error::Unsupported(format!(
             "{provider_id}: there is no PiD decoder on Mochi 1"
+        )));
+    }
+    if context.has_phases {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: Mochi 1 does not support multi-phase video schedules"
         )));
     }
     if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
@@ -588,8 +625,11 @@ mod tests {
                 tile_vae_decode: true,
                 decode_tile_edge: Some(DECODE_TILE_EDGES[0]),
                 decode_overlap: Some(DECODE_OVERLAP),
+                chunk_attention: true,
                 attention_chunk_size: Some(ATTENTION_CHUNK_SIZES[0]),
+                stream_transformer_blocks: true,
                 transformer_window_size: Some(TRANSFORMER_WINDOW_SIZES[0]),
+                transformer_window_component: Some(TransformerComponent::Dit),
                 ..Default::default()
             }),
             ..Default::default()
@@ -617,8 +657,71 @@ mod tests {
         assert!(execution_for_request(&bad, OffloadPolicy::Sequential, Some(&contract)).is_err());
 
         // Out-of-domain decode tile edge fails closed.
-        let mut bad = req;
+        let mut bad = req.clone();
         bad.memory.as_mut().unwrap().decode_tile_edge = Some(777);
         assert!(execution_for_request(&bad, OffloadPolicy::Sequential, Some(&contract)).is_err());
+
+        // Boolean-only R3/R4 flags without required parameters fail closed.
+        let mut bad = req.clone();
+        bad.memory.as_mut().unwrap().attention_chunk_size = None;
+        assert!(execution_for_request(&bad, OffloadPolicy::Sequential, Some(&contract)).is_err());
+
+        let mut bad = req.clone();
+        bad.memory.as_mut().unwrap().transformer_window_size = None;
+        assert!(execution_for_request(&bad, OffloadPolicy::Sequential, Some(&contract)).is_err());
+
+        // Stray R3/R4 parameters when the enabling boolean is false fail closed.
+        let mut bad = req.clone();
+        bad.memory.as_mut().unwrap().chunk_attention = false;
+        assert!(execution_for_request(&bad, OffloadPolicy::Sequential, Some(&contract)).is_err());
+
+        let mut bad = req.clone();
+        bad.memory.as_mut().unwrap().stream_transformer_blocks = false;
+        assert!(execution_for_request(&bad, OffloadPolicy::Sequential, Some(&contract)).is_err());
+
+        let mut bad = req.clone();
+        bad.memory.as_mut().unwrap().stream_transformer_blocks = false;
+        bad.memory.as_mut().unwrap().transformer_window_size = None;
+        assert!(execution_for_request(&bad, OffloadPolicy::Sequential, Some(&contract)).is_err());
+
+        // Non-DiT transformer_window_component fails closed.
+        for bad_component in [
+            TransformerComponent::TextEncoder,
+            TransformerComponent::Both,
+        ] {
+            let mut bad = req.clone();
+            bad.memory.as_mut().unwrap().transformer_window_component = Some(bad_component);
+            assert!(
+                execution_for_request(&bad, OffloadPolicy::Sequential, Some(&contract)).is_err()
+            );
+        }
+
+        // Boolean-only R4 flag on eager load fails contract check.
+        let eager_spec = LoadSpec::new(WeightsSource::Dir("/mochi-1".into()));
+        let eager_contract = weights_free_memory_strategy_contract(&eager_spec).unwrap();
+        let mut bad = req;
+        bad.memory.as_mut().unwrap().transformer_window_size = None;
+        assert!(
+            execution_for_request(&bad, OffloadPolicy::Resident, Some(&eager_contract)).is_err()
+        );
+    }
+
+    #[test]
+    fn weights_free_contract_publishes_default_architecture_facts_and_rejects_phases() {
+        let spec = deferred_sequential_spec();
+        let contract = weights_free_memory_strategy_contract(&spec).unwrap();
+        assert_eq!(
+            contract.architecture_facts,
+            MemoryArchitectureFacts::default()
+        );
+        let fixtures =
+            registered_valid_fixture(&spec, &contract, MemoryStrategy::StagedResidency).unwrap();
+        assert!(!fixtures.is_empty());
+        let mut phased = fixtures[0].context.clone();
+        phased.has_phases = true;
+        assert!(matches!(
+            safety_check(&spec, &contract, &phased),
+            MemorySafetyDecision::Reject { .. }
+        ));
     }
 }
