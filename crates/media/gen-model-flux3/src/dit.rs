@@ -244,32 +244,74 @@ impl<B: Flux3Backend> Block<B> {
         compute: DType,
         pag_image_placements: Option<&[(usize, usize)]>,
     ) -> Result<B::Tensor, B::Error> {
-        let x_mod = b.layernorm_modulation(x, m.scale, m.shift)?;
-        let [q, k, v] = b.apply_qkv_projections(
+        forward_block_with_linears(
+            b,
+            [
+                &self.q_proj,
+                &self.k_proj,
+                &self.v_proj,
+                &self.mlp_in,
+                &self.attn_out,
+                &self.mlp_out,
+            ],
             self.projection_pack.as_ref(),
-            &self.q_proj,
-            &self.k_proj,
-            &self.v_proj,
-            &x_mod,
-        )?;
-        let split = |t: B::Tensor| -> Result<B::Tensor, B::Error> {
-            let batched = b.unsqueeze(&t, 0)?;
-            b.split_heads(&batched, heads)
-        };
-        let q = b.rmsnorm_rope(&split(q)?, &self.query_norm, rope)?;
-        let k = b.rmsnorm_rope(&split(k)?, &self.key_norm, rope)?;
-        let v = split(v)?;
-        let attn = b.packed_attention(&q, &k, &v, bounds, compute, pag_image_placements)?;
-        let mlp_in_out = b.apply_flux3_linear(&self.mlp_in, &x_mod)?;
-        let mut gate_up = chunk_last(b, &mlp_in_out, 2)?;
-        let up = gate_up.pop().expect("two chunks");
-        let gate_in = gate_up.pop().expect("two chunks");
-        let gated_mlp = promote_mul(b, &b.silu(&gate_in)?, &up)?;
-        let mlp = b.apply_flux3_linear(&self.mlp_out, &gated_mlp)?;
-        let attn_proj = b.apply_flux3_linear(&self.attn_out, &attn)?;
-        let delta = promote_add(b, &attn_proj, &mlp)?;
-        let gated_delta = promote_mul(b, m.gate, &delta)?;
-        promote_add(b, x, &gated_delta)
+            &self.query_norm,
+            &self.key_norm,
+            x,
+            rope,
+            bounds,
+            m,
+            heads,
+            compute,
+            pag_image_placements,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_checkpointed(
+        &self,
+        b: &B,
+        x: &B::Tensor,
+        rope: &B::RopeTable,
+        bounds: &[(usize, usize)],
+        m: Modulation<'_, B::Tensor>,
+        heads: usize,
+        compute: DType,
+    ) -> Result<B::Tensor, B::Error> {
+        let owned_bounds = bounds.to_vec();
+        b.checkpoint_block(
+            [
+                &self.q_proj,
+                &self.k_proj,
+                &self.v_proj,
+                &self.mlp_in,
+                &self.attn_out,
+                &self.mlp_out,
+            ],
+            &self.query_norm,
+            &self.key_norm,
+            x,
+            rope,
+            m.shift,
+            m.scale,
+            m.gate,
+            move |b, linears, query_norm, key_norm, x, rope, shift, scale, gate| {
+                forward_block_with_linears(
+                    b,
+                    linears,
+                    None,
+                    query_norm,
+                    key_norm,
+                    x,
+                    rope,
+                    &owned_bounds,
+                    Modulation { shift, scale, gate },
+                    heads,
+                    compute,
+                    None,
+                )
+            },
+        )
     }
 
     fn projection_mut(
@@ -290,6 +332,44 @@ impl<B: Flux3Backend> Block<B> {
             .into()),
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_block_with_linears<B: Flux3Backend>(
+    b: &B,
+    linears: [&B::Flux3Linear; 6],
+    projection_pack: Option<&B::ProjectionPack>,
+    query_norm: &B::Tensor,
+    key_norm: &B::Tensor,
+    x: &B::Tensor,
+    rope: &B::RopeTable,
+    bounds: &[(usize, usize)],
+    m: Modulation<'_, B::Tensor>,
+    heads: usize,
+    compute: DType,
+    pag_image_placements: Option<&[(usize, usize)]>,
+) -> Result<B::Tensor, B::Error> {
+    let [q_proj, k_proj, v_proj, mlp_in, attn_out, mlp_out] = linears;
+    let x_mod = b.layernorm_modulation(x, m.scale, m.shift)?;
+    let [q, k, v] = b.apply_qkv_projections(projection_pack, q_proj, k_proj, v_proj, &x_mod)?;
+    let split = |t: B::Tensor| -> Result<B::Tensor, B::Error> {
+        let batched = b.unsqueeze(&t, 0)?;
+        b.split_heads(&batched, heads)
+    };
+    let q = b.rmsnorm_rope(&split(q)?, query_norm, rope)?;
+    let k = b.rmsnorm_rope(&split(k)?, key_norm, rope)?;
+    let v = split(v)?;
+    let attn = b.packed_attention(&q, &k, &v, bounds, compute, pag_image_placements)?;
+    let mlp_in_out = b.apply_flux3_linear(mlp_in, &x_mod)?;
+    let mut gate_up = chunk_last(b, &mlp_in_out, 2)?;
+    let up = gate_up.pop().expect("two chunks");
+    let gate_in = gate_up.pop().expect("two chunks");
+    let gated_mlp = promote_mul(b, &b.silu(&gate_in)?, &up)?;
+    let mlp = b.apply_flux3_linear(mlp_out, &gated_mlp)?;
+    let attn_proj = b.apply_flux3_linear(attn_out, &attn)?;
+    let delta = promote_add(b, &attn_proj, &mlp)?;
+    let gated_delta = promote_mul(b, m.gate, &delta)?;
+    promote_add(b, x, &gated_delta)
 }
 
 struct LastLayer<B: Flux3Backend> {
@@ -347,6 +427,66 @@ pub struct SampleTokens<'a, T> {
     pub timestep: f32,
     /// Flow map only: target timestep (`timesteps_ref`).
     pub target_timestep: Option<f32>,
+}
+
+/// Frozen pre-block embeddings, RoPE tables, modulations, and stream-merge indices prepared once
+/// for a training micro-step so both segmented VJP (Candle) and in-graph functional checkpointing
+/// (MLX) execute the exact same per-block and tail math as [`Flux3Dit::forward_training`].
+pub struct PreparedTrainingForward<B: Flux3Backend> {
+    active_modes: Vec<usize>,
+    initial_streams: Vec<B::Tensor>,
+    early_ropes: Vec<B::RopeTable>,
+    early_mods: Vec<[B::Tensor; 3]>,
+    early_bounds: Vec<Vec<(usize, usize)>>,
+    merge_spans: Vec<(usize, usize, usize)>,
+    single_rope: B::RopeTable,
+    single_mod: [B::Tensor; 3],
+    sample_bounds: Vec<(usize, usize)>,
+    placement: Vec<(usize, usize)>,
+    image_vecs: Vec<B::Tensor>,
+    total_image_tokens: usize,
+}
+
+impl<B: Flux3Backend> PreparedTrainingForward<B> {
+    /// Non-empty modes present in this packed micro-batch (`[0, 2]` for Captioned, `[0, 1, 2]`
+    /// for PairedEdit).
+    pub fn active_modes(&self) -> &[usize] {
+        &self.active_modes
+    }
+
+    /// Index into [`Self::initial_streams`] / active-stream slice for `mode` (`0`, `1`, or `2`).
+    pub fn mode_slot(&self, mode: usize) -> Option<usize> {
+        self.active_modes.iter().position(|&m| m == mode)
+    }
+
+    /// Embedded initial streams in [`Self::active_modes`] order (all produced by frozen input
+    /// projections).
+    pub fn initial_streams(&self) -> &[B::Tensor] {
+        &self.initial_streams
+    }
+
+    /// Total number of image tokens across all samples in this packed forward.
+    pub fn total_image_tokens(&self) -> usize {
+        self.total_image_tokens
+    }
+
+    /// Narrow and concatenate per-mode early-block outputs into the unified single-stream input.
+    pub fn merge_streams(&self, b: &B, streams: &[B::Tensor]) -> Result<B::Tensor, B::Error> {
+        if streams.len() != self.active_modes.len() {
+            return Err(CoreError::Msg(format!(
+                "flux3: merge_streams expected {} active mode streams, got {}",
+                self.active_modes.len(),
+                streams.len()
+            ))
+            .into());
+        }
+        let mut chunks = Vec::with_capacity(self.merge_spans.len());
+        for &(slot, start, len) in &self.merge_spans {
+            chunks.push(b.narrow(&streams[slot], 0, start, len)?);
+        }
+        let refs: Vec<&B::Tensor> = chunks.iter().collect();
+        promote_cat(b, &refs, 0)
+    }
 }
 
 /// Backend-generic FLUX.3 Diffusion Transformer (`FLUX.3 [klein]` flow-map and CFG base).
@@ -688,6 +828,361 @@ impl<B: Flux3Backend> Flux3Dit<B> {
         }
         self.backend
             .with_op_mode(OpMode::Composable, || self.forward_pag(samples, None))
+    }
+
+    /// Checkpointed training forward pass executed under [`OpMode::Composable`]: runs each active
+    /// early block and each single-stream block through [`Flux3Backend::checkpoint_block`] so
+    /// functional-autodiff backends (MLX) discard per-block intermediates during forward and
+    /// recompute them during backward.
+    ///
+    /// Refuses distilled flow-map checkpoints ([`Self::is_flow_map`]).
+    pub fn forward_training_checkpointed(
+        &self,
+        samples: &[SampleTokens<'_, B::Tensor>],
+    ) -> Result<B::Tensor, B::Error> {
+        if self.is_flow_map() {
+            return Err(CoreError::Unsupported(
+                "flux3 training: requires the undistilled base DiT".into(),
+            )
+            .into());
+        }
+        self.backend.with_op_mode(OpMode::Composable, || {
+            let plan = self.prepare_training_forward(samples)?;
+            let mut early_outputs = Vec::with_capacity(plan.active_modes.len());
+            for (slot, &mode) in plan.active_modes.iter().enumerate() {
+                let mut x = plan.initial_streams[slot].clone();
+                for block_idx in 0..self.cfg.depth {
+                    x = self.forward_early_block_checkpointed(&plan, mode, block_idx, &x)?;
+                }
+                early_outputs.push(x);
+            }
+            let mut h = plan.merge_streams(&self.backend, &early_outputs)?;
+            for block_idx in 0..self.cfg.depth_single {
+                h = self.forward_single_block_checkpointed(&plan, block_idx, &h)?;
+            }
+            self.forward_final_layer(&plan, &h)
+        })
+    }
+
+    /// Prepare frozen input projections, RoPE tables, modulations, and stream-merge layout for one
+    /// training micro-step (`OpMode::Composable` must be active when called by an external
+    /// segmented VJP driver such as Candle's `checkpointed_backward`).
+    ///
+    /// Refuses distilled flow-map checkpoints ([`Self::is_flow_map`]).
+    pub fn prepare_training_forward(
+        &self,
+        samples: &[SampleTokens<'_, B::Tensor>],
+    ) -> Result<PreparedTrainingForward<B>, B::Error> {
+        if self.is_flow_map() {
+            return Err(CoreError::Unsupported(
+                "flux3 training: requires the undistilled base DiT".into(),
+            )
+            .into());
+        }
+        if samples.is_empty() {
+            return Err(CoreError::Msg("flux3: forward over no samples".into()).into());
+        }
+        let b = &self.backend;
+        let expected_txt_in = b.expected_text_in_channels(&self.state, &self.cfg);
+
+        let mut data: [Vec<&B::Tensor>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut ids: [Vec<[f32; 4]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut bounds: [Vec<(usize, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut early: Vec<[[B::Tensor; 3]; 3]> = Vec::with_capacity(samples.len());
+        let mut single: Vec<[[B::Tensor; 3]; 3]> = Vec::with_capacity(samples.len());
+        let mut image_vecs: Vec<B::Tensor> = Vec::with_capacity(samples.len());
+        let mut total_image_tokens = 0usize;
+
+        for s in samples {
+            let img_dims = b.dims(s.image)?;
+            let txt_dims = b.dims(s.text)?;
+            if img_dims.len() != 2 || txt_dims.len() != 2 {
+                return Err(CoreError::Msg(format!(
+                    "flux3: expected 2-D image/text tokens, got {img_dims:?} / {txt_dims:?}"
+                ))
+                .into());
+            }
+            let (n_img, c_img) = (img_dims[0], img_dims[1]);
+            let (n_txt, c_txt) = (txt_dims[0], txt_dims[1]);
+            if s.image_ids.len() != n_img || s.text_ids.len() != n_txt {
+                return Err(CoreError::Msg(format!(
+                    "flux3: ids ({} image, {} text) do not match the tokens ({n_img}, {n_txt})",
+                    s.image_ids.len(),
+                    s.text_ids.len()
+                ))
+                .into());
+            }
+            if c_img != self.cfg.image_in_channels || c_txt != expected_txt_in {
+                return Err(CoreError::Msg(format!(
+                    "flux3: token widths {img_dims:?} / {txt_dims:?} do not match the DiT ({} / {})",
+                    self.cfg.image_in_channels, self.cfg.text_in_channels
+                ))
+                .into());
+            }
+            total_image_tokens += n_img;
+            push_mode(
+                b,
+                0,
+                &mut data,
+                &mut ids,
+                &mut bounds,
+                Some((s.image, s.image_ids)),
+            )?;
+            push_mode(b, 1, &mut data, &mut ids, &mut bounds, s.image_cond)?;
+            push_mode(
+                b,
+                2,
+                &mut data,
+                &mut ids,
+                &mut bounds,
+                Some((s.text, s.text_ids)),
+            )?;
+
+            let v_img = self.mode_vec(s.timestep, s.target_timestep)?;
+            let v_zero = self.mode_vec(0.0, s.target_timestep)?;
+            let v = [v_img, v_zero.clone(), v_zero];
+            let mut e: Vec<[B::Tensor; 3]> = Vec::with_capacity(3);
+            let mut g: Vec<[B::Tensor; 3]> = Vec::with_capacity(3);
+            for (mode, vec) in v.iter().enumerate() {
+                e.push(self.early_mod[mode].forward(b, vec)?);
+                g.push(self.single_mod[mode].forward(b, vec)?);
+            }
+            early.push([e.remove(0), e.remove(0), e.remove(0)]);
+            single.push([g.remove(0), g.remove(0), g.remove(0)]);
+            image_vecs.push(v[0].clone());
+        }
+
+        let mut active_modes = Vec::with_capacity(3);
+        let mut mode_to_slot = [None; 3];
+        let mut initial_streams = Vec::with_capacity(3);
+        let mut early_ropes = Vec::with_capacity(3);
+        let mut early_mods = Vec::with_capacity(3);
+        let mut early_bounds = Vec::with_capacity(3);
+        for mode in 0..3 {
+            if data[mode].is_empty() {
+                continue;
+            }
+            let slot = active_modes.len();
+            mode_to_slot[mode] = Some(slot);
+            active_modes.push(mode);
+            let x = promote_cat(b, &data[mode], 0)?;
+            let x = match mode {
+                0 => b.apply_flux3_linear(&self.emb_in_image, &x)?,
+                1 => b.apply_flux3_linear(&self.emb_in_image_cond, &x)?,
+                _ => b.project_text_tokens(&self.state, &self.txt_in, &x, &self.device)?,
+            };
+            initial_streams.push(x);
+            early_ropes.push(self.rope(&ids[mode])?);
+            early_mods.push(self.broadcast_modulation(&early, mode, &bounds[mode])?);
+            early_bounds.push(bounds[mode].clone());
+        }
+
+        let hidden = self.cfg.hidden;
+        let mut merge_spans = Vec::new();
+        let mut id_chunks: Vec<[f32; 4]> = Vec::new();
+        let mut mods: [Vec<B::Tensor>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut run_lengths: Vec<usize> = Vec::new();
+        let mut sample_bounds: Vec<(usize, usize)> = Vec::with_capacity(samples.len());
+        let mut placement: Vec<(usize, usize)> = Vec::with_capacity(samples.len());
+        let mut offset = 0usize;
+        for (s, single_rows) in single.iter().enumerate() {
+            let start = offset;
+            for (mode, slot) in mode_to_slot.iter().enumerate() {
+                let (span_a, span_b) = bounds[mode][s];
+                if span_b > span_a {
+                    let slot = slot.expect("non-empty mode registered an active slot");
+                    let len = span_b - span_a;
+                    merge_spans.push((slot, span_a, len));
+                    id_chunks.extend_from_slice(&ids[mode][span_a..span_b]);
+                    for (i, m) in mods.iter_mut().enumerate() {
+                        m.push(single_rows[mode][i].clone());
+                    }
+                    run_lengths.push(len);
+                    if mode == 0 {
+                        placement.push((offset, offset + len));
+                    }
+                    offset += len;
+                }
+            }
+            sample_bounds.push((start, offset));
+        }
+        let single_rope = self.rope(&id_chunks)?;
+        let expand = |rows: &[B::Tensor]| -> Result<B::Tensor, B::Error> {
+            let mut parts = Vec::with_capacity(rows.len());
+            for (row, &len) in rows.iter().zip(&run_lengths) {
+                parts.push(b.expand_modulation_row(row, len, hidden)?);
+            }
+            let refs: Vec<&B::Tensor> = parts.iter().collect();
+            promote_cat(b, &refs, 0)
+        };
+        let single_mod = [expand(&mods[0])?, expand(&mods[1])?, expand(&mods[2])?];
+
+        Ok(PreparedTrainingForward {
+            active_modes,
+            initial_streams,
+            early_ropes,
+            early_mods,
+            early_bounds,
+            merge_spans,
+            single_rope,
+            single_mod,
+            sample_bounds,
+            placement,
+            image_vecs,
+            total_image_tokens,
+        })
+    }
+
+    /// Execute one early per-mode block (`mode`: 0 = image, 1 = image_cond, 2 = text;
+    /// `block_idx`: `0..cfg.depth`) against a [`PreparedTrainingForward`].
+    pub fn forward_early_block(
+        &self,
+        plan: &PreparedTrainingForward<B>,
+        mode: usize,
+        block_idx: usize,
+        x: &B::Tensor,
+    ) -> Result<B::Tensor, B::Error> {
+        let slot = plan.mode_slot(mode).ok_or_else(|| {
+            CoreError::Msg(format!(
+                "flux3: mode {mode} is inactive in prepared forward"
+            ))
+        })?;
+        let block = self.early_block(mode, block_idx)?;
+        let m = &plan.early_mods[slot];
+        block.forward(
+            &self.backend,
+            x,
+            &plan.early_ropes[slot],
+            &plan.early_bounds[slot],
+            Modulation {
+                shift: &m[0],
+                scale: &m[1],
+                gate: &m[2],
+            },
+            self.cfg.heads,
+            self.compute,
+            None,
+        )
+    }
+
+    fn forward_early_block_checkpointed(
+        &self,
+        plan: &PreparedTrainingForward<B>,
+        mode: usize,
+        block_idx: usize,
+        x: &B::Tensor,
+    ) -> Result<B::Tensor, B::Error> {
+        let slot = plan.mode_slot(mode).ok_or_else(|| {
+            CoreError::Msg(format!(
+                "flux3: mode {mode} is inactive in prepared forward"
+            ))
+        })?;
+        let block = self.early_block(mode, block_idx)?;
+        let m = &plan.early_mods[slot];
+        block.forward_checkpointed(
+            &self.backend,
+            x,
+            &plan.early_ropes[slot],
+            &plan.early_bounds[slot],
+            Modulation {
+                shift: &m[0],
+                scale: &m[1],
+                gate: &m[2],
+            },
+            self.cfg.heads,
+            self.compute,
+        )
+    }
+
+    fn early_block(&self, mode: usize, block_idx: usize) -> Result<&Block<B>, B::Error> {
+        let blocks = match mode {
+            0 => &self.image_blocks,
+            1 => &self.image_cond_blocks,
+            2 => &self.txt_blocks,
+            _ => {
+                return Err(CoreError::Msg(format!("flux3: invalid mode index {mode}")).into());
+            }
+        };
+        blocks.get(block_idx).ok_or_else(|| {
+            CoreError::Msg(format!(
+                "flux3: early block {block_idx} out of range for mode {mode} (depth {})",
+                blocks.len()
+            ))
+            .into()
+        })
+    }
+
+    /// Execute one shared single-stream block (`block_idx`: `0..cfg.depth_single`) against a
+    /// [`PreparedTrainingForward`].
+    pub fn forward_single_block(
+        &self,
+        plan: &PreparedTrainingForward<B>,
+        block_idx: usize,
+        h: &B::Tensor,
+    ) -> Result<B::Tensor, B::Error> {
+        let block = self.single_blocks.get(block_idx).ok_or_else(|| {
+            CoreError::Msg(format!(
+                "flux3: single block {block_idx} out of range (depth_single {})",
+                self.single_blocks.len()
+            ))
+        })?;
+        block.forward(
+            &self.backend,
+            h,
+            &plan.single_rope,
+            &plan.sample_bounds,
+            Modulation {
+                shift: &plan.single_mod[0],
+                scale: &plan.single_mod[1],
+                gate: &plan.single_mod[2],
+            },
+            self.cfg.heads,
+            self.compute,
+            None,
+        )
+    }
+
+    fn forward_single_block_checkpointed(
+        &self,
+        plan: &PreparedTrainingForward<B>,
+        block_idx: usize,
+        h: &B::Tensor,
+    ) -> Result<B::Tensor, B::Error> {
+        let block = self.single_blocks.get(block_idx).ok_or_else(|| {
+            CoreError::Msg(format!(
+                "flux3: single block {block_idx} out of range (depth_single {})",
+                self.single_blocks.len()
+            ))
+        })?;
+        block.forward_checkpointed(
+            &self.backend,
+            h,
+            &plan.single_rope,
+            &plan.sample_bounds,
+            Modulation {
+                shift: &plan.single_mod[0],
+                scale: &plan.single_mod[1],
+                gate: &plan.single_mod[2],
+            },
+            self.cfg.heads,
+            self.compute,
+        )
+    }
+
+    /// Execute the frozen `LastLayer` over the leading image tokens of `h` for each sample.
+    pub fn forward_final_layer(
+        &self,
+        plan: &PreparedTrainingForward<B>,
+        h: &B::Tensor,
+    ) -> Result<B::Tensor, B::Error> {
+        let b = &self.backend;
+        let mut outs = Vec::with_capacity(plan.placement.len());
+        for (s, &(start, end)) in plan.placement.iter().enumerate() {
+            let image = b.narrow(h, 0, start, end - start)?;
+            outs.push(self.final_layer.forward(b, &image, &plan.image_vecs[s])?);
+        }
+        let refs: Vec<&B::Tensor> = outs.iter().collect();
+        promote_cat(b, &refs, 0)
     }
 
     /// Single-path forward supporting generation, PAG perturbation over `pag_layers`, and

@@ -98,6 +98,7 @@ impl Loader<'_> {
 
 /// `nn.Linear(bias=False)` as the repo's [`AdaptableLinear`]: the bare forward is `x·Wᵀ`, and an
 /// installed LoRA (sc-26239) adds its residual on top.
+#[derive(Clone)]
 pub struct Linear {
     inner: AdaptableLinear,
     compute: Dtype,
@@ -150,6 +151,62 @@ impl Linear {
                 b: up.transpose_axes(&[1, 0])?.as_dtype(self.compute)?,
                 scale: scale as f32,
             }]);
+        Ok(())
+    }
+
+    /// Append this projection's traced LoRA `(a, b)` arrays to `out` so `mlx_rs::transforms::checkpoint`
+    /// threads them explicitly across a checkpointed block boundary.
+    pub(crate) fn push_training_lora_arrays(&self, out: &mut Vec<Array>) -> Result<()> {
+        for adapter in self.inner.adapters() {
+            match adapter {
+                mlx_gen::adapters::Adapter::Lora { a, b, .. } => {
+                    out.push(a.clone());
+                    out.push(b.clone());
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "flux3 checkpoint: only plain additive LoRA adapters are supported".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebind this cloned projection's LoRA `(a, b)` arrays from the checkpoint closure's traced
+    /// input slice `arrays`, preserving each adapter's scalar `scale`.
+    pub(crate) fn rebind_training_lora_arrays(
+        &mut self,
+        arrays: &[Array],
+        cursor: &mut usize,
+    ) -> Result<()> {
+        if self.inner.adapters().is_empty() {
+            return Ok(());
+        }
+        let mut rebound = Vec::with_capacity(self.inner.adapters().len());
+        for adapter in self.inner.adapters() {
+            match adapter {
+                mlx_gen::adapters::Adapter::Lora { scale, .. } => {
+                    if *cursor + 2 > arrays.len() {
+                        return Err(Error::Msg(
+                            "flux3 checkpoint: adapter factor input underflow".into(),
+                        ));
+                    }
+                    rebound.push(mlx_gen::adapters::Adapter::Lora {
+                        a: arrays[*cursor].clone(),
+                        b: arrays[*cursor + 1].clone(),
+                        scale: *scale,
+                    });
+                    *cursor += 2;
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "flux3 checkpoint: only plain additive LoRA adapters are supported".into(),
+                    ));
+                }
+            }
+        }
+        self.inner.set_adapters(rebound);
         Ok(())
     }
 

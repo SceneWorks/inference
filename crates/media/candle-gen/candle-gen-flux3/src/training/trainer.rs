@@ -515,3 +515,45 @@ fn execute(
         }
     })
 }
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use candle_gen::gen_core::train::{TrainingConfig, TrainingItem};
+
+    #[test]
+    fn validate_accepts_both_resident_and_checkpointed_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()));
+        spec.precision = Precision::Fp32;
+        let trainer = load_trainer(&spec).unwrap();
+        for gradient_checkpointing in [false, true] {
+            let req = TrainingRequest {
+                items: vec![TrainingItem::captioned(
+                    dir.path().join("0.png"),
+                    "synthetic".into(),
+                )],
+                config: TrainingConfig {
+                    optimizer: "adamw".into(),
+                    train_dtype: "f32".into(),
+                    timestep_type: "uniform".into(),
+                    resolution: 64,
+                    rank: 2,
+                    alpha: 2.0,
+                    steps: 1,
+                    batch_size: 1,
+                    gradient_accumulation: 1,
+                    gradient_checkpointing,
+                    ..TrainingConfig::default()
+                },
+                output_dir: dir.path().join(format!("out-{gradient_checkpointing}")),
+                file_name: "adapter.safetensors".into(),
+                trigger_words: vec![],
+                cancel: CancelFlag::new(),
+            };
+            trainer
+                .validate(&req)
+                .unwrap_or_else(|e| panic!("gradient_checkpointing={gradient_checkpointing}: {e}"));
+        }
+    }
+}

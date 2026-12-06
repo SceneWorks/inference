@@ -231,6 +231,10 @@ pub fn build(
                 req.config.gradient_accumulation.to_string(),
             ),
             (
+                "gradient_checkpointing".into(),
+                opts.gradient_checkpointing.to_string(),
+            ),
+            (
                 "accumulation_scaling".into(),
                 "loss/configured_N_before_backward; epoch-tail flush".into(),
             ),

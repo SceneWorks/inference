@@ -11,7 +11,9 @@ use crate::dit::MlxFlux3Backend;
 use crate::{Flux3Dit, SampleTokens};
 use gen_backend::{ParameterSet, TrainableParam};
 use gen_core_flux3::training::{lora_targets, LoraTarget};
-use gen_model_flux3::{flow_matching_loss_and_grads, Flux3TrainModel};
+use gen_model_flux3::{
+    flow_matching_loss_and_grads, flow_matching_loss_and_grads_checkpointed, Flux3TrainModel,
+};
 use mlx_gen::train::lora::LoraParams;
 use mlx_gen::{Error, Result};
 use mlx_rs::{Array, Dtype};
@@ -100,6 +102,32 @@ impl TrainingGraph {
         target: &Array,
         weight: f32,
     ) -> Result<(f32, LoraParams)> {
+        self.loss_and_grads_with_checkpointing(params, samples, target, weight, false)
+    }
+
+    /// Checkpointed variant wrapping every active early block and every single-stream block in
+    /// `mlx_rs::transforms::checkpoint` so per-block intermediates are recomputed during backward.
+    pub fn loss_and_grads_checkpointed(
+        &mut self,
+        params: &LoraParams,
+        samples: &[SampleTokens<'_>],
+        target: &Array,
+        weight: f32,
+    ) -> Result<(f32, LoraParams)> {
+        self.loss_and_grads_with_checkpointing(params, samples, target, weight, true)
+    }
+
+    /// Evaluate scalar F32 velocity loss and gradients, selecting per-block activation
+    /// checkpointing when `gradient_checkpointing` is `true` or monolithic autograd (resident
+    /// anchor) when `false`.
+    pub fn loss_and_grads_with_checkpointing(
+        &mut self,
+        params: &LoraParams,
+        samples: &[SampleTokens<'_>],
+        target: &Array,
+        weight: f32,
+        gradient_checkpointing: bool,
+    ) -> Result<(f32, LoraParams)> {
         self.validate_factors(params)?;
         let backend = *self.dit.inner().backend();
         let mut model = MlxTrainModel {
@@ -108,7 +136,11 @@ impl TrainingGraph {
             params,
             scale: self.scale,
         };
-        flow_matching_loss_and_grads(&backend, &mut model, samples, target, weight)
+        if gradient_checkpointing {
+            flow_matching_loss_and_grads_checkpointed(&backend, &mut model, samples, target, weight)
+        } else {
+            flow_matching_loss_and_grads(&backend, &mut model, samples, target, weight)
+        }
     }
 }
 

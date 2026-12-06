@@ -142,6 +142,98 @@ impl Flux3Backend for MlxFlux3Backend {
             .as_dtype(compute)?;
         Ok(uncond.add(&scaled)?.as_dtype(compute)?)
     }
+
+    fn checkpoint_block<F>(
+        &self,
+        linears: [&Linear; 6],
+        query_norm: &Array,
+        key_norm: &Array,
+        x: &Array,
+        rope: &(Array, Array),
+        shift: &Array,
+        scale: &Array,
+        gate: &Array,
+        run: F,
+    ) -> Result<Array>
+    where
+        F: Fn(
+                &Self,
+                [&Linear; 6],
+                &Array,
+                &Array,
+                &Array,
+                &(Array, Array),
+                &Array,
+                &Array,
+                &Array,
+            ) -> Result<Array>
+            + 'static,
+    {
+        let mut inputs = vec![
+            x.clone(),
+            shift.clone(),
+            scale.clone(),
+            gate.clone(),
+            rope.0.clone(),
+            rope.1.clone(),
+        ];
+        for linear in linears {
+            linear.push_training_lora_arrays(&mut inputs)?;
+        }
+        let backend = *self;
+        let base_linears = [
+            linears[0].clone(),
+            linears[1].clone(),
+            linears[2].clone(),
+            linears[3].clone(),
+            linears[4].clone(),
+            linears[5].clone(),
+        ];
+        let query_norm = query_norm.clone();
+        let key_norm = key_norm.clone();
+        let mut segment = mlx_rs::transforms::checkpoint(move |arrays: &[Array]| {
+            let mut rebound = base_linears.clone();
+            let mut cursor = 6usize;
+            for linear in &mut rebound {
+                linear
+                    .rebind_training_lora_arrays(arrays, &mut cursor)
+                    .map_err(|e| mlx_rs::error::Exception::custom(e.to_string()))?;
+            }
+            if cursor != arrays.len() {
+                return Err(mlx_rs::error::Exception::custom(
+                    "flux3 checkpoint: adapter factor arity mismatch",
+                ));
+            }
+            let rope = (arrays[4].clone(), arrays[5].clone());
+            let out = run(
+                &backend,
+                [
+                    &rebound[0],
+                    &rebound[1],
+                    &rebound[2],
+                    &rebound[3],
+                    &rebound[4],
+                    &rebound[5],
+                ],
+                &query_norm,
+                &key_norm,
+                &arrays[0],
+                &rope,
+                &arrays[1],
+                &arrays[2],
+                &arrays[3],
+            )
+            .map_err(|e| mlx_rs::error::Exception::custom(e.to_string()))?;
+            Ok(vec![out])
+        });
+        let mut outputs = segment(&inputs)?;
+        if outputs.len() != 1 {
+            return Err(Error::Msg(
+                "flux3 checkpoint: block produced wrong output count".into(),
+            ));
+        }
+        Ok(outputs.remove(0))
+    }
 }
 
 fn load_mlp(l: &Loader<'_>, prefix: &str) -> Result<MlpParts<Linear>> {

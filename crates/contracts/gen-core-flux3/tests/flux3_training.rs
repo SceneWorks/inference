@@ -262,3 +262,111 @@ fn captioned_runs_never_reach_the_reference_only_projections() {
     assert!(Workflow::PairedEdit.trains(reference));
     assert!(Workflow::PairedEdit.trains(image));
 }
+
+#[test]
+fn gradient_checkpointing_toggle_is_accepted_and_bound_in_resume_identity() {
+    use gen_core_flux3::{Flux3Config, SamplerConfig, TextEncoderConfig, VaeConfig};
+    use options::TrainingOptions;
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let image = temp.path().join("item.png");
+    std::fs::write(&image, b"metadata-only-hash-input").unwrap();
+    let make_req = |gradient_checkpointing: bool| {
+        let mut req = options_request(serde_json::json!({}));
+        req.items[0].image_path = image.clone();
+        req.config.gradient_checkpointing = gradient_checkpointing;
+        req
+    };
+
+    let resident_req = make_req(false);
+    let resident_opts = TrainingOptions::parse(&resident_req).unwrap();
+    assert!(!resident_opts.gradient_checkpointing);
+
+    let ckpt_req = make_req(true);
+    let ckpt_opts = TrainingOptions::parse(&ckpt_req).unwrap();
+    assert!(ckpt_opts.gradient_checkpointing);
+
+    let cfg = Flux3Config {
+        format_version: 1,
+        model: "flux3-klein-base".into(),
+        quantization: None,
+        torch_dtype: "f32".into(),
+        dit: DitConfig {
+            hidden: 32,
+            heads: 4,
+            depth: 1,
+            depth_single: 2,
+            mlp_ratio: 2.0,
+            axes_dim: vec![2, 2, 2, 2],
+            theta: 10000.0,
+            image_in_channels: 8,
+            image_cond_in_channels: 8,
+            text_in_channels: 12,
+            out_modes: vec!["image".into()],
+            vec_in_dim: None,
+            image_rope_scale: 0.5,
+            flow_map: false,
+        },
+        text_encoder: TextEncoderConfig {
+            path: "text_encoder".into(),
+            tokenizer: "text_encoder".into(),
+            layers: vec![1],
+            pad_multiple: 8,
+            max_tokens: 512,
+            dtype: "f32".into(),
+        },
+        vae: VaeConfig {
+            path: "ae.safetensors".into(),
+            dtype: "f32".into(),
+        },
+        sampler: SamplerConfig {
+            steps: 50,
+            guidance: Some(3.5),
+            alpha: 1.0,
+            size: [64, 64],
+        },
+    };
+    let targets = lora_targets(&cfg.dit, &[]).unwrap();
+    let artifacts = BTreeMap::from([("synthetic".into(), "a".repeat(64))]);
+    let resident_id = identity::build(
+        &resident_req,
+        &cfg,
+        &resident_opts,
+        artifacts.clone(),
+        &targets,
+        &[],
+        "candle",
+    )
+    .unwrap();
+    let ckpt_id = identity::build(
+        &ckpt_req,
+        &cfg,
+        &ckpt_opts,
+        artifacts,
+        &targets,
+        &[],
+        "candle",
+    )
+    .unwrap();
+    assert_eq!(
+        resident_id
+            .configuration
+            .get("gradient_checkpointing")
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        ckpt_id
+            .configuration
+            .get("gradient_checkpointing")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_ne!(
+        resident_id.configuration.get("config_sha256"),
+        ckpt_id.configuration.get("config_sha256")
+    );
+    assert_ne!(resident_id.preprocessing, ckpt_id.preprocessing);
+    assert!(resident_id.ensure_matches(&ckpt_id).is_err());
+}
