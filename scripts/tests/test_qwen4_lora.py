@@ -414,6 +414,20 @@ class Qwen4LoRATest(unittest.TestCase):
             self.assertEqual(resident_base["requests"], optimized_base["requests"])
             self.assertNotEqual(resident_base["observed_requests"], optimized_base["observed_requests"])
             self.assertEqual(combined["independent_reference"]["run_id"], "1")
+            path = pressure_dir / "lora-base-record.json"
+            record = lora.load(path)
+            record["conversations"][0]["replies"][0]["prompt_tokens"] += 13
+            lora.dump(path, record)
+            pressure_receipt = lora.make_receipt(pressure_dir)
+            for case in ("base", "adapted"):
+                memory = pressure_receipt["memory"][case]
+                memory["requests"] = memory.pop("observed_requests")
+            lora.dump(pressure_dir / "lora-receipt.json", pressure_receipt)
+            files = {path.relative_to(pressure_dir).as_posix(): path.read_bytes()
+                     for path in pressure_dir.rglob("*") if path.is_file()}
+            mixed["native"][-1] = sealed_archive(root, "mismatched-cuda", files, pressure_run["run_id"])
+            with self.assertRaisesRegex(ValueError, "different initial prompt-token counts in candle/bf16/base"):
+                lora.matrix(mixed, root, root / "mismatched-first-prompt", FixtureVerifier(mixed=True))
             rebuilt = deepcopy(index)
             rebuilt["native"].pop()
             with self.assertRaisesRegex(ValueError, "both measured"):
@@ -531,6 +545,8 @@ class Qwen4LoRATest(unittest.TestCase):
             (lora.TINY_CASES["mlx-tiny"], "another-registered-proof"),
             ('rules["multiplier"]', "500"),
             ('differences["delta_cosine_to_bf16"]', 'differences["unrelated_value"]'),
+            ('== low["memory"][case]["observed_requests"][0]["prompt_tokens"]',
+             '> low["memory"][case]["observed_requests"][0]["prompt_tokens"]'),
         ):
             self.assertIn(original, source_code)
             changed = source_code.replace(original, mutation, 1)

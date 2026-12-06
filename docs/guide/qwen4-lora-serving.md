@@ -42,7 +42,9 @@ The matrix carries the measured resident or mandatory-staged endpoint and the
 measured lower-memory endpoint for each build. Both replay the same pinned chat
 fixture, ordered turns and tool rounds, and requested new-token budgets for the
 base and adapted loads. The `observed_requests` field records actual prompt and
-generated token counts for each request. These counts can vary across endpoints.
+generated token counts for each request. The initial prompt-token count must
+match across endpoints because the first reply has no generated history. Later
+prompt-token counts and all generated lengths can vary across endpoints.
 Each optimized observation records the capacity the guard tested and the
 selected MTP and prefix-cache state. The smallest capacity observed in this
 campaign is a working observation for the stated scope. Use the runtime's live

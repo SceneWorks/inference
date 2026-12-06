@@ -767,12 +767,19 @@ def git(*args: str) -> str:
 
 
 def matrix_decisions(node: ast.FunctionDef) -> list[ast.AST]:
-    # Ingress changes to authenticate and replay the raw native archives. Keep
-    # the subsequent row, numerical and registered-proof decisions unchanged.
+    # Replay changes ingress and adds one stricter prompt check. Preserve the
+    # original row, numerical and registered-proof decisions.
     replay_metadata = {ast.dump(statement) for statement in ast.parse(
         'verifier.source(source_sha)\nclosure = verifier.source(source_sha)\n'
         'verifier_replay = closure["scope"] == VERIFIER_REPLAY_SCOPE\n'
         'verifier_replay = closure["scope"] in (VERIFIER_REPLAY_SCOPE, CUDA_PRESSURE_SCOPE)\n').body}
+    initial_prompt_check = ast.dump(ast.parse(
+        'demand(result["memory"][case]["observed_requests"][0]["prompt_tokens"] == '
+        'low["memory"][case]["observed_requests"][0]["prompt_tokens"], '
+        'f"memory endpoints used different initial prompt-token counts in {backend}/{tier}/{case}")').body[0])
+    for loop in ast.walk(node):
+        if isinstance(loop, ast.For):
+            loop.body = [statement for statement in loop.body if ast.dump(statement) != initial_prompt_check]
     loop_index = next(index for index, statement in enumerate(node.body) if isinstance(statement, ast.For))
     preflight = [statement for statement in node.body[:loop_index] if ast.dump(statement) not in replay_metadata]
     native_loop = node.body[loop_index]
@@ -1144,6 +1151,9 @@ def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> d
             for case in ("base", "adapted"):
                 demand(result["memory"][case]["requests"] == low["memory"][case]["requests"],
                        f"memory endpoints used different observed request geometry in {backend}/{tier}/{case}")
+                demand(result["memory"][case]["observed_requests"][0]["prompt_tokens"]
+                       == low["memory"][case]["observed_requests"][0]["prompt_tokens"],
+                       f"memory endpoints used different initial prompt-token counts in {backend}/{tier}/{case}")
             differences = None
             if tier != "bf16":
                 for case in ("base", "adapted"):
