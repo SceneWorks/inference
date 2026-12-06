@@ -267,10 +267,10 @@ test('dev-host setup binds a fresh invocation, preserves Cargo consumers and kee
   const managedWork = join(root, 'hosts/HOST/t/8765abcd'), slot = join(root, 'hosts/HOST/build/test/key/slot-0');
   await mkdir(managedWork, { recursive: true }); await mkdir(slot, { recursive: true });
   const withSlot = { ...env, 'INPUT_BUILD-SLOT': 'true' };
-  const givingSlot = directory => async (_binary, args) => ({ stdout: args[0] === '--version' ? 'dev-host 0.3.1' : args[0] === 'check' ? 'ok' : `TMPDIR=${managedWork}\nCARGO_TARGET_DIR=${directory}\n` });
+  const givingSlot = directory => async (_binary, args) => ({ stdout: args[0] === '--version' ? 'dev-host 0.3.1' : args[0] === 'check' ? 'ok' : `TMPDIR=${managedWork}\nCARGO_TARGET_DIR=${directory}\n` }); // dev-host: allow-path fixture asserts the managed slot is not exported as the process-wide Cargo target.
   const managedExports = await prepareDevHost(withSlot, { run: givingSlot(slot) });
   assert.equal(managedExports.DEV_HOST_BUILD_SLOT, slot);
-  assert.doesNotMatch(await readFile(env.GITHUB_ENV, 'utf8'), /^CARGO_TARGET_DIR=/m);
+  assert.doesNotMatch(await readFile(env.GITHUB_ENV, 'utf8'), /^CARGO_TARGET_DIR=/m); // dev-host: allow-path fixture asserts the managed slot is not exported as the process-wide Cargo target.
   await mkdir(hostedWork, { recursive: true }); await mkdir(strayWork, { recursive: true });
   const giving = tmp => async (_binary, args) => ({ stdout: args[0] === '--version' ? 'dev-host 0.3.1' : args[0] === 'check' ? 'ok' : `TMPDIR=${tmp}\n` });
   assert.equal((await prepareDevHost(env, { run: giving(hostedWork), nonce: 'hosted' })).DEV_HOST_JOB_ROOT, hostedWork);
