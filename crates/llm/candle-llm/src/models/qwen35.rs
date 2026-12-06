@@ -5588,6 +5588,27 @@ impl Qwen35Model {
         })
     }
 
+    /// Maximum temporary adapter activation bytes per token of a continuous batch.
+    pub(crate) fn adapter_step_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| {
+                let mixer = match &layer.mixer {
+                    Mixer::Delta(d) => d.adapters.workspace_per_row(),
+                    Mixer::Attn(a) => a.adapters.workspace_per_row(),
+                };
+                match &layer.ffn {
+                    Ffn::Moe(m) => mixer.max(
+                        m.adapter_bytes_per_row()
+                            .saturating_add(m.gathered_adapter_bytes()),
+                    ),
+                    Ffn::Dense(_) => mixer,
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The most bytes the routed experts of any layer allocate for a forward of up to `rows` token
     /// rows ([`SparseMoe::forward_bytes`](crate::primitives::moe::SparseMoe::forward_bytes);
     /// sc-24440) — `0` for a dense model.
@@ -5595,7 +5616,16 @@ impl Qwen35Model {
         self.layers
             .iter()
             .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
+                Ffn::Moe(m) => {
+                    let mixer = match &l.mixer {
+                        Mixer::Delta(d) => d.adapters.workspace_per_row(),
+                        Mixer::Attn(a) => a.adapters.workspace_per_row(),
+                    };
+                    Some(
+                        m.forward_bytes(rows)
+                            .saturating_add(mixer.saturating_mul(rows as u64)),
+                    )
+                }
                 Ffn::Dense(_) => None,
             })
             .max()

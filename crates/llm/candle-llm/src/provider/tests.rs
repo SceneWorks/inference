@@ -7422,6 +7422,7 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
     };
 
     let geom = Qwen35BatchGeometry {
+        adapter_scratch_per_slot: 0,
         recurrent_bytes_per_slot: 48 * (48 * 128 * 128 * 4 + 3 * 10_240 * 2),
         gdn_scratch_per_slot: 48 * 128 * 128 * 4,
         full_attn_layers: 16,

@@ -46,6 +46,23 @@ impl<const N: usize> LinearAdapters<N> {
             .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)))[index] = Some(factors);
     }
 
+    pub fn workspace_per_row(&self) -> u64 {
+        self.0
+            .as_ref()
+            .and_then(|slots| {
+                slots
+                    .iter()
+                    .flatten()
+                    .map(|f| {
+                        let (input, rank) = f.a.dims2().expect("validated LoRA A");
+                        let output = f.b.dims()[1];
+                        ((input + rank + 4 * output) * f.a.dtype().size_in_bytes()) as u64
+                    })
+                    .max()
+            })
+            .unwrap_or(0)
+    }
+
     pub fn record(&self, census: &mut WeightCensus) {
         if let Some(slots) = &self.0 {
             for adapter in slots.iter().flatten() {
@@ -155,6 +172,12 @@ impl ExpertFactors {
         self.indexed.as_ref().map_or(0, |banks| {
             banks.iter().map(IndexedExperts::table_bytes).sum()
         })
+    }
+
+    /// Gathered fallback holds one copy of both factors per selected slot.
+    pub fn gathered_factor_bytes(&self) -> u64 {
+        ((self.a.elem_count() + self.b.elem_count()) / self.a.dims()[0]
+            * self.a.dtype().size_in_bytes()) as u64
     }
 
     pub fn workspace_per_slot(&self) -> u64 {

@@ -2781,6 +2781,7 @@ pub(super) struct BatchExecutionMeta {
 pub(crate) struct Qwen35BatchGeometry {
     pub recurrent_bytes_per_slot: u64,
     pub gdn_scratch_per_slot: u64,
+    pub adapter_scratch_per_slot: u64,
     /// What a Qwen4 slot keeps beside its KV and recurrent states: a fixed part, and its index
     /// keys per token of context.
     pub index_bytes_per_slot: u64,
@@ -2865,7 +2866,10 @@ pub(crate) fn qwen35_batch_step_workspace_bytes(
         .checked_add(geom.kv_heads.checked_mul(geom.head_dim)?.checked_mul(2)?)?
         .checked_mul(geom.kv_element_bytes)?;
     let logits = k_u64.checked_mul(geom.vocab_size)?.checked_mul(4)?;
-    let gdn_scratch = k_u64.checked_mul(geom.gdn_scratch_per_slot)?;
+    let gdn_scratch = k_u64.checked_mul(
+        geom.gdn_scratch_per_slot
+            .checked_add(geom.adapter_scratch_per_slot)?,
+    )?;
     let gathered_kv = top_k_tokens
         .checked_mul(2)?
         .checked_mul(geom.kv_heads)?
@@ -3347,6 +3351,7 @@ impl LlamaProvider {
             index_bytes_per_slot,
             index_bytes_per_token,
             gdn_scratch_per_slot,
+            adapter_scratch_per_slot: model.adapter_step_bytes(),
             full_attn_layers: u64::try_from(model.full_attention_layers()).ok()?,
             kv_heads: u64::try_from(cfg.num_kv_heads.max(0)).ok()?,
             head_dim: u64::try_from(cfg.head_dim.max(0)).ok()?,

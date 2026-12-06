@@ -719,16 +719,32 @@ impl SparseMoe {
     /// (the dispatch's workspace and temporaries, `experts_per_tok` slots) — what admission prices
     /// per token on top of the dense step working set.
     pub fn step_bytes_per_token(&self) -> u64 {
-        self.bank.step_bytes_per_token(self.dtype, self.top_k()) + self.adapter_bytes_per_row()
+        self.bank
+            .step_bytes_per_token(self.dtype, self.top_k())
+            .saturating_add(self.adapter_bytes_per_row())
+            .saturating_add(self.gathered_adapter_bytes())
     }
 
-    fn adapter_bytes_per_row(&self) -> u64 {
+    pub(crate) fn adapter_bytes_per_row(&self) -> u64 {
         self.adapters
             .routed()
             .map(ExpertFactors::workspace_per_slot)
             .max()
             .unwrap_or(0)
-            * self.top_k() as u64
+            .saturating_mul(self.top_k() as u64)
+            .max(self.adapters.shared.workspace_per_row())
+    }
+
+    pub(crate) fn gathered_adapter_bytes(&self) -> u64 {
+        if self.bank.gathered_bytes_per_token(self.dtype, self.top_k()) == 0 {
+            return 0;
+        }
+        self.adapters
+            .routed()
+            .map(ExpertFactors::gathered_factor_bytes)
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(self.top_k() as u64)
     }
 
     /// The most device bytes the routed experts allocate for a forward of up to `rows` token rows.
@@ -736,7 +752,10 @@ impl SparseMoe {
     /// gathered dispatch's expert copies only for the [`DEVICE_DISPATCH_MAX_ROWS`] rows that may
     /// take it.
     pub(crate) fn forward_bytes(&self, rows: usize) -> u64 {
-        let gathered = self.bank.gathered_bytes_per_token(self.dtype, self.top_k());
+        let gathered = self
+            .bank
+            .gathered_bytes_per_token(self.dtype, self.top_k())
+            .saturating_add(self.gathered_adapter_bytes());
         let routed = self.bank.routed_bytes_per_token(self.dtype, self.top_k());
         routed
             .saturating_mul(rows as u64)

@@ -50,8 +50,7 @@ fn logits(model: &Qwen35Model, reference: &HashMap<String, Tensor>, case: &str) 
         .unwrap()
         .to_device(model.device())
         .unwrap();
-    model
-        .forward(&ids, &mut model.new_cache(), 0)
+    __model_proof_output!(model.forward(&ids, &mut model.new_cache(), 0))
         .unwrap()
         .squeeze(0)
         .unwrap()
@@ -87,7 +86,11 @@ fn peft_reference(
             .unwrap()
             .unwrap();
             let a = Weights::from_file(&v.weights_path, device).unwrap();
+            let stale = model.new_cache();
+            let prefix = stale.prefix_snapshot().unwrap();
             model.apply_qwen_lora_adapter(&v, &a).unwrap();
+            assert!(model.validate_cache(&stale).is_err());
+            assert!(model.new_cache().restore_prefix(&prefix).is_err());
         }
         let mut current = Vec::new();
         for (i, case) in ["short", "long"].into_iter().enumerate() {
@@ -114,7 +117,11 @@ fn peft_reference(
         if baseline.is_empty() {
             baseline = current;
         }
+        let old = model.new_cache();
         model.clear_qwen_lora_adapter().unwrap();
+        if name != "base" {
+            assert!(model.validate_cache(&old).is_err());
+        }
     }
 }
 
@@ -402,7 +409,7 @@ fn qwen4_lora_peft_and_runtime_candle_cuda() {
     fs::create_dir_all(&dir).unwrap();
     fs::copy(
         root.join("receipt.json"),
-        dir.join("candle-qwen4-lora-fixture-receipt.json"),
+        dir.join("qwen4-candle-peft-fixture.json"),
     )
     .unwrap();
     let receipt: Value =
@@ -447,7 +454,7 @@ fn qwen4_lora_peft_and_runtime_candle_cuda() {
         };
         let mut identities = BTreeSet::new();
         let mut original = None;
-        let mut previous = None;
+        let mut previous: Option<([Tensor; 2], Vec<Vec<u32>>)> = None;
         for identity in [None, Some("adapter"), Some("alternate"), None] {
             let spec = spec(&base, &tier, identity.map(|n| root.join(n)).as_deref());
             let provider = LlamaProvider::load(&spec).unwrap();
@@ -470,16 +477,22 @@ fn qwen4_lora_peft_and_runtime_candle_cuda() {
                     .unwrap();
                 projection_parity(&provider, &validated);
                 graph(&provider, &short);
-                let (baseline, _): &([Tensor; 2], Vec<Vec<u32>>) = original.as_ref().unwrap();
+                let (baseline, base_tokens): &([Tensor; 2], Vec<Vec<u32>>) =
+                    original.as_ref().unwrap();
+                assert_ne!(
+                    base_tokens, &tokens,
+                    "{name}: adapter did not change either generated token stream"
+                );
                 for (i, logit) in current.iter().enumerate() {
                     let delta = max_abs((logit - &baseline[i]).unwrap());
                     eprintln!("{name} {identity:?} case {i}: max logit delta {delta}");
                     assert!(delta > 0.);
-                    if let Some(p) = &previous {
+                    if let Some((p, prior_tokens)) = &previous {
+                        assert_ne!(prior_tokens, &tokens);
                         assert!(max_abs((logit - &p[i]).unwrap()) > 0.);
                     }
                 }
-                previous = Some(current);
+                previous = Some((current, tokens));
             } else if let Some((baseline, prior)) = &original {
                 assert_eq!(prior, &tokens);
                 for (i, logit) in current.iter().enumerate() {
@@ -490,5 +503,5 @@ fn qwen4_lora_peft_and_runtime_candle_cuda() {
             }
         }
     }
-    println!("MODEL_INFERENCE_BODY_COMPLETED models::qwen35::lora::tests::qwen4_lora_peft_and_runtime_candle_cuda");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::lora::tests::qwen4_lora_peft_and_runtime_candle_cuda");
 }
