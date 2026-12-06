@@ -9840,6 +9840,7 @@ fn gemma4_assistant_load_admission_and_auto_fallback_without_brand_bias() {
             draft_context: 0,
             prompt_tokens: 32,
             max_new_tokens: 32,
+            ..Default::default()
         },
     );
     assert_ne!(no_draft_plan.primary().proposer, ProposerKind::DraftModel);
@@ -9867,6 +9868,7 @@ fn gemma4_assistant_load_admission_and_auto_fallback_without_brand_bias() {
             draft_context: 262_144,
             prompt_tokens: 32,
             max_new_tokens: 32,
+            ..Default::default()
         },
     );
     assert_eq!(auto_plan.primary().proposer, ProposerKind::DraftModel);
@@ -9881,7 +9883,117 @@ fn gemma4_assistant_load_admission_and_auto_fallback_without_brand_bias() {
             draft_context: 262_144,
             prompt_tokens: 32,
             max_new_tokens: 32,
+            ..Default::default()
         },
     );
     assert_ne!(withheld_plan.primary().proposer, ProposerKind::DraftModel);
+}
+
+#[test]
+fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
+    let tiny_dflash2 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata/gemma4/tiny_31b_dflash2");
+    assert_eq!(
+        core_llm::BlockDraftFormat::of_dir(&tiny_dflash2),
+        Some(core_llm::BlockDraftFormat::DFlash2)
+    );
+    let q8_spec = LoadSpec::dense(tiny_dflash2.to_string_lossy().into_owned());
+    let q4_spec = q8_spec.clone().with_draft_quantize(Quantize::Q4);
+    let shadow_spec = q8_spec.clone().with_draft_lm_head_quantize(Quantize::Q8);
+    let q8_bytes = draft_required_bytes(&q8_spec).unwrap();
+    let q4_bytes = draft_required_bytes(&q4_spec).unwrap();
+    let shadow_bytes = draft_required_bytes(&shadow_spec).unwrap();
+    assert!(
+        q8_bytes > q4_bytes,
+        "Q8 {q8_bytes} should exceed Q4 {q4_bytes}"
+    );
+    assert!(
+        shadow_bytes > q8_bytes,
+        "shadow lm_head {shadow_bytes} should exceed base {q8_bytes}"
+    );
+
+    // LoadSpec carries both assistant (`draft_source`) and DFlash2 (`block_draft_source`).
+    let dual = LoadSpec::dense("target")
+        .with_draft("assistant")
+        .with_block_draft("dflash2");
+    assert_eq!(dual.draft_source.as_deref(), Some("assistant"));
+    assert_eq!(dual.block_draft_source.as_deref(), Some("dflash2"));
+
+    // MLX per-tier preference: BF16 prefers BlockDraft, Q8/Q4 prefer DraftModel; either
+    // falls back to the other installed draft if withheld.
+    let mut caps = provider_descriptor().capabilities;
+    caps.speculative = vec![
+        ProposerCapabilities {
+            proposer: SpeculativeProposer::DraftModel,
+            recommended_depth: 4,
+            max_depth: 8,
+        },
+        ProposerCapabilities {
+            proposer: SpeculativeProposer::BlockDraft,
+            recommended_depth: 7,
+            max_depth: 7,
+        },
+        prompt_lookup_capabilities(8),
+    ];
+    let bf16_pref = core_llm::gemma4_31b_preferred_proposer(
+        core_llm::DecodeBackend::Mlx,
+        core_llm::ResidentQuantization::Dense,
+    );
+    assert_eq!(bf16_pref, SpeculativeProposer::BlockDraft);
+    let bf16_plan = core_llm::resolve_auto_candidates(
+        &caps,
+        core_llm::AutoCandidateContext {
+            auto_prefers_block_draft: bf16_pref == SpeculativeProposer::BlockDraft,
+            auto_prefers_draft_model: bf16_pref == SpeculativeProposer::DraftModel,
+            draft_context: 262_144,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(bf16_plan.primary().proposer, ProposerKind::BlockDraft);
+    let bf16_fallback = core_llm::resolve_auto_candidates(
+        &caps,
+        core_llm::AutoCandidateContext {
+            auto_prefers_block_draft: true,
+            block_draft_withheld: true,
+            draft_context: 262_144,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(bf16_fallback.primary().proposer, ProposerKind::DraftModel);
+
+    for bits in [4u32, 8] {
+        let q_pref = core_llm::gemma4_31b_preferred_proposer(
+            core_llm::DecodeBackend::Mlx,
+            core_llm::ResidentQuantization::Bits(bits),
+        );
+        assert_eq!(q_pref, SpeculativeProposer::DraftModel);
+        let q_plan = core_llm::resolve_auto_candidates(
+            &caps,
+            core_llm::AutoCandidateContext {
+                auto_prefers_block_draft: q_pref == SpeculativeProposer::BlockDraft,
+                auto_prefers_draft_model: q_pref == SpeculativeProposer::DraftModel,
+                draft_context: 262_144,
+                prompt_tokens: 64,
+                max_new_tokens: 64,
+                ..Default::default()
+            },
+        );
+        assert_eq!(q_plan.primary().proposer, ProposerKind::DraftModel);
+        let q_fallback = core_llm::resolve_auto_candidates(
+            &caps,
+            core_llm::AutoCandidateContext {
+                auto_prefers_draft_model: true,
+                draft_model_withheld: true,
+                draft_context: 262_144,
+                prompt_tokens: 64,
+                max_new_tokens: 64,
+                ..Default::default()
+            },
+        );
+        assert_eq!(q_fallback.primary().proposer, ProposerKind::BlockDraft);
+    }
 }

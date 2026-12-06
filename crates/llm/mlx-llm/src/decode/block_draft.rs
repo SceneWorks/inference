@@ -33,14 +33,32 @@ use core_llm::{build_lattice_tree, DraftLattice, DraftTree, ProposerKind};
 
 use crate::decode::engine::{
     seq_rows, CheckpointRingRollback, DraftSampler, Drafts, LogitsScope, Proposal, ProposeContext,
-    Proposer, SpeculativeTarget, TargetOutput, TreeInputs,
+    Proposer, SpeculativeTarget, TargetOutput, TreeInputs, TruncateRollback,
 };
 use crate::error::{Error, Result};
 use crate::models::{
-    BlockDraft, BlockDraftContext, BlockDraftPrefixSnapshot, Qwen35Cache, Qwen35Model,
+    BlockDraft, BlockDraftContext, BlockDraftPrefixSnapshot, CausalLm, Qwen35Cache, Qwen35Model,
 };
 use crate::primitives::input_ids;
+use crate::primitives::kv_cache::ContiguousKvCache;
 use crate::primitives::projection::Projection;
+
+/// The target model operations a [`BlockDraftProposer`] needs beside [`SpeculativeTarget`]:
+/// embedding a block `[anchor, mask × …]` and scoring draft rows against the target's LM head.
+///
+/// For Gemma 4 (`TappedCausalLm`), embeddings are **raw unscaled** `embed_tokens.weight` (NO
+/// `sqrt(hidden_size)`) and LM head logits are **raw unsoftcapped** (NO `final_logit_softcapping`)
+/// per RedHatAI's `DFlash2DraftModel` contract (SW-7413).
+pub trait BlockDraftHost {
+    /// Embed block token ids `[1, T]` → `[1, T, hidden]` for the draft's block forward.
+    fn embed_for_block_draft(&self, ids: &Array) -> Result<Array>;
+    /// Score normalized draft rows `[n, hidden]` → `[n, vocab]` through the target's LM head.
+    fn lm_head_for_block_draft(&self, rows: &Array) -> Result<Array>;
+    /// Gather dense rows of the target's LM head by token id (DSpine refinement).
+    fn lm_head_rows_for_block_draft(&self, ids: &Array) -> Result<Array>;
+    /// Target vocabulary width.
+    fn vocab_size_for_block_draft(&self) -> usize;
+}
 
 /// The Qwen35 hybrid or Qwen4 as a block draft's target: its hidden rows are the outputs of `layers`
 /// (0-based; of Qwen4's four streams, what the next layer's attention reads), concatenated, and a
@@ -167,6 +185,160 @@ impl SpeculativeTarget for TappedQwen35<'_> {
     }
 }
 
+impl BlockDraftHost for Qwen35Model {
+    fn embed_for_block_draft(&self, ids: &Array) -> Result<Array> {
+        self.embed_input_ids(ids)
+    }
+
+    fn lm_head_for_block_draft(&self, rows: &Array) -> Result<Array> {
+        self.lm_head(rows)
+    }
+
+    fn lm_head_rows_for_block_draft(&self, ids: &Array) -> Result<Array> {
+        self.lm_head_rows(ids)
+    }
+
+    fn vocab_size_for_block_draft(&self) -> usize {
+        self.config().vocab_size as usize
+    }
+}
+
+impl BlockDraftHost for TappedQwen35<'_> {
+    fn embed_for_block_draft(&self, ids: &Array) -> Result<Array> {
+        self.model.embed_input_ids(ids)
+    }
+
+    fn lm_head_for_block_draft(&self, rows: &Array) -> Result<Array> {
+        self.model.lm_head(rows)
+    }
+
+    fn lm_head_rows_for_block_draft(&self, ids: &Array) -> Result<Array> {
+        self.model.lm_head_rows(ids)
+    }
+
+    fn vocab_size_for_block_draft(&self) -> usize {
+        self.model.config().vocab_size as usize
+    }
+}
+
+/// A Gemma 4 [`CausalLm`] as a block draft's target (SW-7413): its hidden rows are the
+/// pre-final-norm decoder outputs of `layers` (0-based, mapped from 1-based
+/// `aux_hidden_state_layer_ids`), concatenated, capped at the last `keep` rows (E5).
+pub struct TappedCausalLm<'m> {
+    /// The target decoder.
+    pub model: &'m CausalLm,
+    /// The 0-based decoder layer indices whose outputs the draft reads.
+    pub layers: Vec<usize>,
+    /// The most rows a forward returns (`None`: all).
+    pub keep: Option<usize>,
+}
+
+impl<'m> TappedCausalLm<'m> {
+    /// `model` tapped for `draft`.
+    pub fn for_draft(model: &'m CausalLm, draft: &BlockDraft) -> Self {
+        Self {
+            model,
+            layers: draft.config().target_layer_ids.clone(),
+            keep: draft.config().context_rows(),
+        }
+    }
+}
+
+impl SpeculativeTarget for TappedCausalLm<'_> {
+    type Cache = ContiguousKvCache;
+    type Rollback = TruncateRollback;
+
+    fn new_cache(&self) -> ContiguousKvCache {
+        CausalLm::new_cache(self.model)
+    }
+
+    fn cache_len(&self, cache: &ContiguousKvCache) -> i32 {
+        SpeculativeTarget::cache_len(self.model, cache)
+    }
+
+    fn rollback(&self, width: usize) -> TruncateRollback {
+        SpeculativeTarget::rollback(self.model, width)
+    }
+
+    fn forward(
+        &self,
+        cache: &mut ContiguousKvCache,
+        ids: &Array,
+        rope_offset: i32,
+        scope: LogitsScope,
+        want_hidden: bool,
+    ) -> Result<TargetOutput> {
+        if !want_hidden {
+            return SpeculativeTarget::forward(self.model, cache, ids, rope_offset, scope, false);
+        }
+        let (hidden, logits) = self.model.forward_tapped(
+            ids,
+            cache,
+            rope_offset,
+            &self.layers,
+            self.keep,
+            scope == LogitsScope::All,
+        )?;
+        Ok(TargetOutput {
+            logits,
+            hidden: Some(hidden),
+        })
+    }
+
+    fn attention_label(&self) -> &'static str {
+        SpeculativeTarget::attention_label(self.model)
+    }
+
+    fn tree_unsupported(&self, cache: &ContiguousKvCache) -> Option<String> {
+        SpeculativeTarget::tree_unsupported(self.model, cache)
+    }
+
+    fn tree_mask_dtype(&self) -> Dtype {
+        SpeculativeTarget::tree_mask_dtype(self.model)
+    }
+
+    fn forward_tree(
+        &self,
+        cache: &mut ContiguousKvCache,
+        inputs: &TreeInputs,
+        want_hidden: bool,
+    ) -> Result<TargetOutput> {
+        SpeculativeTarget::forward_tree(self.model, cache, inputs, want_hidden)
+    }
+
+    fn commit_tree(&self, cache: &mut ContiguousKvCache, base: i32, path: &[usize]) -> Result<()> {
+        SpeculativeTarget::commit_tree(self.model, cache, base, path)
+    }
+
+    fn abort_tree(&self, cache: &mut ContiguousKvCache, base: i32) -> Result<()> {
+        SpeculativeTarget::abort_tree(self.model, cache, base)
+    }
+
+    fn tree_workspace_bytes(&self, cache: &ContiguousKvCache) -> u64 {
+        SpeculativeTarget::tree_workspace_bytes(self.model, cache)
+    }
+}
+
+impl BlockDraftHost for TappedCausalLm<'_> {
+    fn embed_for_block_draft(&self, ids: &Array) -> Result<Array> {
+        // CRITICAL (SW-7413): RedHatAI DFlash2 consumes RAW unscaled `embed_tokens.weight`.
+        self.model.embed_raw(ids)
+    }
+
+    fn lm_head_for_block_draft(&self, rows: &Array) -> Result<Array> {
+        // CRITICAL (SW-7413): RedHatAI DFlash2 applies NO `final_logit_softcapping`.
+        self.model.lm_head_raw(rows)
+    }
+
+    fn lm_head_rows_for_block_draft(&self, ids: &Array) -> Result<Array> {
+        self.model.lm_head_rows(ids)
+    }
+
+    fn vocab_size_for_block_draft(&self) -> usize {
+        self.model.config().vocab_size as usize
+    }
+}
+
 /// A block draft as the engine's proposer over a [`TappedQwen35`] target, whichever its format:
 /// both yield per-row candidates and a predecessor-conditioned score table
 /// ([`BlockDraft::propose`]) the proposer walks into the linear proposal.
@@ -180,6 +352,7 @@ pub struct BlockDraftProposer<'d> {
     /// Optional quantized draft-only shadow `lm_head` for dense BF16 targets (SW-7353 AC2).
     shadow: Option<&'d Projection>,
     context: Option<BlockDraftContext>,
+    context_complete: bool,
     resume: Option<BlockDraftContext>,
     capture_at: Vec<usize>,
     captured: Vec<BlockDraftPrefixSnapshot>,
@@ -200,6 +373,7 @@ impl<'d> BlockDraftProposer<'d> {
             draft,
             shadow: None,
             context: None,
+            context_complete: false,
             resume: None,
             capture_at: Vec::new(),
             captured: Vec::new(),
@@ -228,12 +402,31 @@ impl<'d> BlockDraftProposer<'d> {
         std::mem::take(&mut self.captured)
     }
 
+    /// Snapshot the live draft context after generation (for `PrefixReuse::AnyPrefix` conversation
+    /// storage), returning `Ok(None)` when the context is absent, empty, or incomplete (missing
+    /// in-window history before its first row).
+    pub fn snapshot_current(&self) -> Result<Option<BlockDraftPrefixSnapshot>> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(None);
+        };
+        let rows = ctx.rows().max(0) as usize;
+        if rows == 0 {
+            return Ok(None);
+        }
+        let keep = self.draft.config().context_rows();
+        let complete = self.context_complete || keep.is_some_and(|w| rows >= w);
+        if !complete {
+            return Ok(None);
+        }
+        self.draft.snapshot_context(ctx).map(Some)
+    }
+
     /// Warm a leading pure-text span `prompt` (with `hidden` covering the newly prefilled tail)
     /// while capturing any inner `self.capture_at` boundaries plus the endpoint snapshot at
     /// `prompt.len()` when complete, returning `(live_context_at_end, captured_snapshots)`.
-    pub(crate) fn warm_prefix_and_capture_end(
+    pub(crate) fn warm_prefix_and_capture_end<T: BlockDraftHost>(
         &mut self,
-        target: &TappedQwen35<'_>,
+        target: &T,
         prompt: &[i32],
         hidden: &Array,
     ) -> Result<(BlockDraftContext, Vec<BlockDraftPrefixSnapshot>)> {
@@ -245,9 +438,9 @@ impl<'d> BlockDraftProposer<'d> {
         Ok((ctx, captured))
     }
 
-    fn warm_inner(
+    fn warm_inner<T: BlockDraftHost>(
         &mut self,
-        _: &TappedQwen35<'_>,
+        _: &T,
         prompt: &[i32],
         prompt_hidden: Option<&Array>,
         capture_end: bool,
@@ -312,6 +505,7 @@ impl<'d> BlockDraftProposer<'d> {
             self.captured.push(self.draft.snapshot_context(&context)?);
         }
         let sync = context.arrays().next().cloned();
+        self.context_complete = can_capture_at(prompt.len());
         self.context = Some(context);
         self.candidates.clear();
         self.table.clear();
@@ -341,9 +535,9 @@ impl<'d> BlockDraftProposer<'d> {
         &self.table[(row * k + sender) * k..(row * k + sender + 1) * k]
     }
 
-    fn draft_block_inputs(
+    fn draft_block_inputs<T: BlockDraftHost>(
         &self,
-        model: &Qwen35Model,
+        target: &T,
         ctx: &ProposeContext<'_>,
     ) -> Result<(usize, Array, &BlockDraftContext)> {
         let draft = self.draft;
@@ -352,7 +546,7 @@ impl<'d> BlockDraftProposer<'d> {
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
-        let embeds = model.embed_input_ids(&input_ids(&block))?;
+        let embeds = target.embed_for_block_draft(&input_ids(&block))?;
         let context = self
             .context
             .as_ref()
@@ -362,10 +556,13 @@ impl<'d> BlockDraftProposer<'d> {
 
     /// One draft block forward for the step `ctx`: stores each scored row's candidates and the
     /// score table, and returns the vocabulary width the rows are drawn over.
-    fn run_draft(&mut self, target: &TappedQwen35<'_>, ctx: &ProposeContext<'_>) -> Result<usize> {
-        let model = target.model;
+    fn run_draft<T: BlockDraftHost>(
+        &mut self,
+        target: &T,
+        ctx: &ProposeContext<'_>,
+    ) -> Result<usize> {
         let shadow = self.shadow;
-        let (depth, embeds, context) = self.draft_block_inputs(model, ctx)?;
+        let (depth, embeds, context) = self.draft_block_inputs(target, ctx)?;
         let (cand, table) = self.draft.propose(
             context,
             &embeds,
@@ -373,11 +570,11 @@ impl<'d> BlockDraftProposer<'d> {
             ctx.cur,
             &|rows| match shadow {
                 Some(s) => s.forward(rows),
-                None => model.lm_head(rows),
+                None => target.lm_head_for_block_draft(rows),
             },
             &|ids| match shadow {
                 Some(s) => s.rows(ids),
-                None => model.lm_head_rows(ids),
+                None => target.lm_head_rows_for_block_draft(ids),
             },
         )?;
         // The candidates are column by column in memory on the CPU device: they are taken from a
@@ -393,19 +590,18 @@ impl<'d> BlockDraftProposer<'d> {
             .map(<[i32]>::to_vec)
             .collect();
         self.table = table.as_slice::<f32>().to_vec();
-        Ok(model.config().vocab_size as usize)
+        Ok(target.vocab_size_for_block_draft())
     }
 
     /// Run one draft proposal completely on the device (`[1, depth]` `Int32`), clearing host
     /// candidates/table so plain greedy proposals issue zero intermediate host sync (SW-7353 AC1).
-    fn run_draft_device(
+    fn run_draft_device<T: BlockDraftHost>(
         &mut self,
-        target: &TappedQwen35<'_>,
+        target: &T,
         ctx: &ProposeContext<'_>,
     ) -> Result<Array> {
-        let model = target.model;
         let shadow = self.shadow;
-        let (depth, embeds, context) = self.draft_block_inputs(model, ctx)?;
+        let (depth, embeds, context) = self.draft_block_inputs(target, ctx)?;
         let drafted = self.draft.propose_device(
             context,
             &embeds,
@@ -413,11 +609,11 @@ impl<'d> BlockDraftProposer<'d> {
             ctx.cur,
             &|rows| match shadow {
                 Some(s) => s.forward(rows),
-                None => model.lm_head(rows),
+                None => target.lm_head_for_block_draft(rows),
             },
             &|ids| match shadow {
                 Some(s) => s.rows(ids),
-                None => model.lm_head_rows(ids),
+                None => target.lm_head_rows_for_block_draft(ids),
             },
         )?;
         self.draft_forwards += 1;
@@ -433,7 +629,7 @@ impl<'d> BlockDraftProposer<'d> {
     }
 }
 
-impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
+impl<T: SpeculativeTarget + BlockDraftHost> Proposer<T> for BlockDraftProposer<'_> {
     fn kind(&self) -> ProposerKind {
         ProposerKind::BlockDraft
     }
@@ -444,7 +640,7 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
 
     fn warm(
         &mut self,
-        target: &TappedQwen35<'_>,
+        target: &T,
         prompt: &[i32],
         prompt_hidden: Option<&Array>,
     ) -> Result<Option<Array>> {
@@ -453,7 +649,7 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
 
     fn propose(
         &mut self,
-        target: &TappedQwen35<'_>,
+        target: &T,
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
@@ -504,7 +700,7 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
     /// [`core_llm::build_lattice_tree`].
     fn propose_tree(
         &mut self,
-        target: &TappedQwen35<'_>,
+        target: &T,
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<DraftTree> {
@@ -519,7 +715,7 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
 
     fn commit(
         &mut self,
-        _: &TappedQwen35<'_>,
+        _: &T,
         _: i32,
         _: &[i32],
         kept_hidden: Option<&Array>,

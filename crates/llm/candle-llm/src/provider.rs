@@ -40,7 +40,8 @@ use crate::decode::{
     CountingDecode, Decode, DecodePath, DecodeRecord, DraftModelProposer, FinishReason,
     Gemma4AssistantProposer, GenerationConfig, GraphRunner, GraphTally, MtpProposer, NgramProposer,
     NoProposer, PrefixCache, PrefixRestoreOutcome, PrefixStats, Proposer, RequestSpan,
-    RewindableConstraintMask, SpeculativePrompt, StepModel, StreamEvent, TappedQwen35,
+    RewindableConstraintMask, SpeculativePrompt, StepModel, StreamEvent, TappedCausalLm,
+    TappedQwen35,
 };
 use crate::device::select_device;
 use crate::error::to_core;
@@ -516,9 +517,11 @@ impl Decoder {
 
     /// How a block draft reads this decoder.
     fn block_draft_family(&self) -> core_llm::BlockDraftFamily {
-        match self.qwen4() {
-            Some(_) => core_llm::BlockDraftFamily::Qwen4,
-            None => core_llm::BlockDraftFamily::Qwen35,
+        match self {
+            Decoder::Qwen35(m) if m.config().qwen4.is_some() => core_llm::BlockDraftFamily::Qwen4,
+            Decoder::Qwen35(_) => core_llm::BlockDraftFamily::Qwen35,
+            Decoder::Causal(m) if m.config().is_gemma4() => core_llm::BlockDraftFamily::Gemma4,
+            Decoder::Causal(_) => core_llm::BlockDraftFamily::Qwen35,
         }
     }
 
@@ -1266,6 +1269,9 @@ pub struct LlamaProvider {
     /// What became of the load's named draft (resident, or refused with the reason), reported in
     /// [`TextLlm::load_report`]. `None` when no draft was named.
     draft_report: Option<DraftReport>,
+    /// What became of a load's dedicated `block_draft_source` (SW-7413), reported in
+    /// [`TextLlm::load_report`]. `None` when no separate `block_draft_source` was named.
+    block_draft_report: Option<DraftReport>,
     /// Defaults-table prefix-checkpoint mode (`off` | `auto`) used when a request leaves it unset.
     prefix_checkpoints_default: PrefixCheckpointMode,
     /// The speculative option a request that leaves it unset runs with (E5, sc-24446): the
@@ -1621,6 +1627,7 @@ impl LoadRecord {
             fallbacks: self.fallbacks.clone(),
             prefix_cache_bytes: self.prefix_cache_bytes,
             draft: None,
+            block_draft: None,
             adapter: None,
         }
     }
@@ -1987,7 +1994,8 @@ impl LlamaProvider {
             }
             Decoder::Causal(_) => self.prefix_snapshot_bytes(boundary.position, None, false)?,
         };
-        let draft = if block_draft && matches!(&self.model, Decoder::Qwen35(_)) {
+        let draft = if block_draft && matches!(&self.model, Decoder::Qwen35(_) | Decoder::Causal(_))
+        {
             self.block_draft
                 .as_ref()
                 .and_then(|bd| bd.model.snapshot_bytes_for_len(boundary.position))
@@ -2223,6 +2231,21 @@ impl LlamaProvider {
                     .unwrap_or(0),
             )
         });
+        // An optional dedicated block draft (SW-7413 AC2) is admitted on top of the target and any
+        // admitted draft_source so both assistant and DFlash2 can be resident simultaneously.
+        let block_draft_plan = Self::admit_draft_source(
+            spec,
+            spec.block_draft_source.as_deref(),
+            device.is_cuda(),
+            (host_admitted, host_optional),
+            device_admitted.zip(device_optional),
+            Some(&device),
+        )?;
+        if let Some((_, Ok(est))) = &block_draft_plan {
+            host_admitted = host_admitted.saturating_add(est.host_required_bytes);
+            device_admitted = device_admitted
+                .map(|bytes| bytes.saturating_add(est.device_required_bytes.unwrap_or(0)));
+        }
         // E7: a companion head is resident weights; it is admitted on top of the target and any
         // admitted draft, and a head that does not fit is refused by name while the target still
         // loads (E2).
@@ -2342,6 +2365,38 @@ impl LlamaProvider {
                 provider.attach_draft(&draft_spec, &device, requested.as_ref())
             }
         }
+        match block_draft_plan {
+            None => {}
+            Some((block_spec, Err(refusal))) => {
+                provider.block_draft_report = Some(
+                    DraftReport::refused(
+                        block_spec.source_path().to_string_lossy().into_owned(),
+                        refusal,
+                    )
+                    .named_in(&mut provider.load_record.fallbacks),
+                );
+            }
+            Some((block_spec, Ok(_))) => {
+                let path = block_spec.source_path();
+                match core_llm::BlockDraftFormat::of_dir(path) {
+                    Some(format) => provider.attach_block_draft_recorded(&block_spec, format, true),
+                    None => {
+                        provider.block_draft_report = Some(
+                            DraftReport::refused(
+                                path.to_string_lossy().into_owned(),
+                                core_llm::BlockDraftRefusal::Format(
+                                    "block_draft_source does not declare a supported block-draft \
+                                     architecture"
+                                        .into(),
+                                )
+                                .to_string(),
+                            )
+                            .named_in(&mut provider.load_record.fallbacks),
+                        );
+                    }
+                }
+            }
+        }
         provider.note_graph_refusal(cuda_graphs, &device);
         spec.verify_source_pins()?;
         failed_load_fence.disarm();
@@ -2360,7 +2415,25 @@ impl LlamaProvider {
         device: Option<(u64, u64)>,
         load_device: Option<&Device>,
     ) -> CoreResult<Option<(LoadSpec, std::result::Result<LoadMemoryEstimate, String>)>> {
-        let Some(source) = spec.draft_source.as_deref() else {
+        Self::admit_draft_source(
+            spec,
+            spec.draft_source.as_deref(),
+            cuda,
+            host,
+            device,
+            load_device,
+        )
+    }
+
+    fn admit_draft_source(
+        spec: &LoadSpec,
+        source: Option<&str>,
+        cuda: bool,
+        host: (u64, u64),
+        device: Option<(u64, u64)>,
+        load_device: Option<&Device>,
+    ) -> CoreResult<Option<(LoadSpec, std::result::Result<LoadMemoryEstimate, String>)>> {
+        let Some(source) = source else {
             return Ok(None);
         };
         let draft_spec = draft_load_spec(spec, source);
@@ -2414,25 +2487,75 @@ impl LlamaProvider {
     /// `block_draft` advertised — or refused with every typed reason named in the load report,
     /// the target unaffected either way (E1, AC2).
     fn attach_block_draft(&mut self, spec: &LoadSpec, format: core_llm::BlockDraftFormat) {
+        self.attach_block_draft_recorded(spec, format, false);
+    }
+
+    fn attach_block_draft_recorded(
+        &mut self,
+        spec: &LoadSpec,
+        format: core_llm::BlockDraftFormat,
+        dedicated_block_draft: bool,
+    ) {
         let source_path = spec.source_path();
         let source = source_path.to_string_lossy().into_owned();
         let outcome = (|| -> std::result::Result<ResidentBlockDraft, String> {
             let refused = |e: core_llm::BlockDraftRefusal| e.to_string();
-            let Decoder::Qwen35(target) = &self.model else {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) and Qwen4 targets only".into(),
-                )
-                .to_string());
+            let (target_spec, target_device, target_dtype, is_causal_gemma4): (
+                core_llm::BlockDraftTarget,
+                &Device,
+                DType,
+                bool,
+            ) = match &self.model {
+                Decoder::Qwen35(target) => {
+                    // The MLX rule (`is_prism`), kept so both backends accept the same drafts:
+                    // DSpine's refinement scores candidates against the LM head's dense rows, and
+                    // MLX refuses any Prism load — a Prism snapshot with a dense or tied head
+                    // included.
+                    if target.is_prism() && format == core_llm::BlockDraftFormat::DSpine {
+                        return Err(core_llm::BlockDraftRefusal::TargetFamily(
+                            "a Prism target's packed LM head has no dense rows for the refinement"
+                                .into(),
+                        )
+                        .to_string());
+                    }
+                    let tcfg = target.config();
+                    (
+                        core_llm::BlockDraftTarget {
+                            family: self.model.block_draft_family(),
+                            hidden_size: tcfg.hidden_size as usize,
+                            num_layers: target.num_layers(),
+                            vocab_size: tcfg.vocab_size as usize,
+                            tokenizer_vocab: self.tokenizer.vocab_size(),
+                        },
+                        target.device(),
+                        target.compute_dtype(),
+                        false,
+                    )
+                }
+                Decoder::Causal(target) if target.config().is_gemma4() => {
+                    let tcfg = target.config();
+                    (
+                        core_llm::BlockDraftTarget {
+                            family: core_llm::BlockDraftFamily::Gemma4,
+                            hidden_size: tcfg.hidden_size as usize,
+                            num_layers: tcfg.num_layers,
+                            vocab_size: tcfg.vocab_size as usize,
+                            tokenizer_vocab: self.tokenizer.vocab_size(),
+                        },
+                        StepModel::device(target),
+                        target.compute_dtype(),
+                        true,
+                    )
+                }
+                Decoder::Causal(_) => {
+                    return Err(core_llm::BlockDraftRefusal::TargetFamily(
+                        "block drafts read Qwen3.5/3.8 hybrid (qwen3_5), Qwen4, and Gemma 4 \
+                         targets only"
+                            .into(),
+                    )
+                    .to_string());
+                }
             };
-            // The MLX rule (`is_prism`), kept so both backends accept the same drafts: DSpine's
-            // refinement scores candidates against the LM head's dense rows, and MLX refuses any
-            // Prism load — a Prism snapshot with a dense or tied head included.
-            if target.is_prism() && format == core_llm::BlockDraftFormat::DSpine {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "a Prism target's packed LM head has no dense rows for the refinement".into(),
-                )
-                .to_string());
-            }
             let cfg = core_llm::BlockDraftConfig::read(source_path).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
@@ -2440,41 +2563,44 @@ impl LlamaProvider {
                 spec.draft_lm_head_quantize,
             )
             .map_err(refused)?;
-            let tcfg = target.config();
-            let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
-                family: self.model.block_draft_family(),
-                hidden_size: tcfg.hidden_size as usize,
-                num_layers: target.num_layers(),
-                vocab_size: tcfg.vocab_size as usize,
-                tokenizer_vocab: self.tokenizer.vocab_size(),
-            });
+            let mismatches = cfg.mismatches(&target_spec);
             if !mismatches.is_empty() {
                 return Err(core_llm::block_draft_refusal_reason(&mismatches));
             }
             let label = cfg.format.label();
-            let shadow_head = match shadow_precision {
-                Some(sp) => target.build_draft_shadow_lm_head(sp).map_err(|e| {
-                    core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
-                        .to_string()
-                })?,
-                None => None,
+            let shadow_head = match (shadow_precision, is_causal_gemma4, &self.model) {
+                (Some(sp), false, Decoder::Qwen35(target)) => {
+                    target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                        core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                            .to_string()
+                    })?
+                }
+                (Some(sp), true, Decoder::Causal(target)) => {
+                    target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                        core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                            .to_string()
+                    })?
+                }
+                _ => None,
             };
             if format == core_llm::BlockDraftFormat::DSpine && shadow_head.is_none() {
-                // The refinement's row access to the target's head (its CUDA address table), built
-                // now so a request never builds it; priced with the draft's load.
-                target.head_rows().map_err(|e| {
-                    core_llm::BlockDraftRefusal::TargetFamily(format!(
-                        "the target's LM head rows cannot be addressed: {e}"
-                    ))
-                    .to_string()
-                })?;
+                if let Decoder::Qwen35(target) = &self.model {
+                    // The refinement's row access to the target's head (its CUDA address table),
+                    // built now so a request never builds it; priced with the draft's load.
+                    target.head_rows().map_err(|e| {
+                        core_llm::BlockDraftRefusal::TargetFamily(format!(
+                            "the target's LM head rows cannot be addressed: {e}"
+                        ))
+                        .to_string()
+                    })?;
+                }
             }
             let model = crate::models::BlockDraft::load(
                 source_path,
                 cfg,
                 precision,
-                target.device(),
-                target.compute_dtype(),
+                target_device,
+                target_dtype,
             )
             .map_err(refused)?;
             Ok(ResidentBlockDraft {
@@ -2499,6 +2625,10 @@ impl LlamaProvider {
                 } else {
                     base_bound
                 };
+                self.descriptor
+                    .capabilities
+                    .speculative
+                    .retain(|c| c.proposer != SpeculativeProposer::BlockDraft);
                 self.descriptor.capabilities.speculative.push(
                     core_llm::measured_block_draft_capabilities(
                         verify_bound,
@@ -2515,7 +2645,11 @@ impl LlamaProvider {
             }
             Err(why) => DraftReport::refused(source, why).named_in(&mut self.load_record.fallbacks),
         };
-        self.draft_report = Some(report);
+        if dedicated_block_draft {
+            self.block_draft_report = Some(report);
+        } else {
+            self.draft_report = Some(report);
+        }
     }
 
     /// Load the draft `spec` names on the target's `device` and keep it only if it can propose
@@ -2679,13 +2813,18 @@ impl LlamaProvider {
         prompt: usize,
         max_new_tokens: u32,
     ) -> Option<u64> {
-        let hidden_row = (route.proposer() == ProposerKind::DraftModel
-            && self.gemma4_assistant.is_some())
-        .then(|| {
-            self.model
-                .step_memory_geometry(route.drafts() as usize)
-                .hidden_size
-        });
+        let hidden_row = match route.proposer() {
+            ProposerKind::DraftModel if self.gemma4_assistant.is_some() => Some(
+                self.model
+                    .step_memory_geometry(route.drafts() as usize)
+                    .hidden_size,
+            ),
+            ProposerKind::BlockDraft => self
+                .block_draft
+                .as_ref()
+                .map(|d| d.model.config().tap_width() as u64),
+            _ => None,
+        };
         spliced_prompt_bytes_with_hidden_row(
             &self.model,
             prompt.checked_add(usize::try_from(max_new_tokens).ok()?)?,
@@ -2724,22 +2863,27 @@ impl LlamaProvider {
                 _,
                 _,
             ) => {
-                let Decoder::Qwen35(target) = &self.model else {
-                    return None;
-                };
                 let block = self.block_draft.as_ref()?;
                 let draft = &block.model;
-                // Built at the DSpine attach; a DFlash2 draft never reads it.
-                let head = if draft.config().format == core_llm::BlockDraftFormat::DSpine {
-                    block
-                        .shadow_head
-                        .as_ref()
-                        .map(|s| s.head_rows())
-                        .or_else(|| target.head_rows().ok())
-                } else {
-                    None
+                let (head, act) = match &self.model {
+                    Decoder::Qwen35(target) => {
+                        // Built at the DSpine attach; a DFlash2 draft never reads it.
+                        let head = if draft.config().format == core_llm::BlockDraftFormat::DSpine {
+                            block
+                                .shadow_head
+                                .as_ref()
+                                .map(|s| s.head_rows())
+                                .or_else(|| target.head_rows().ok())
+                        } else {
+                            None
+                        };
+                        (head, target.compute_dtype().size_in_bytes() as u64)
+                    }
+                    Decoder::Causal(target) if target.config().is_gemma4() => {
+                        (None, target.compute_dtype().size_in_bytes() as u64)
+                    }
+                    Decoder::Causal(_) => return None,
                 };
-                let act = target.compute_dtype().size_in_bytes() as u64;
                 // Qwen4 joins the rows of a long prompt's pieces, which copies them.
                 let joined = match self.model.qwen4() {
                     Some(_) => draft.config().prompt_rows_bytes(prompt, act)?,
@@ -3019,7 +3163,11 @@ impl LlamaProvider {
             || spec.draft_source.as_deref().is_some_and(|d| {
                 core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some()
                     || is_gemma4_assistant_dir(Path::new(d))
-            });
+            })
+            || spec
+                .block_draft_source
+                .as_deref()
+                .is_some_and(|d| core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some());
         let mut working = if crate::gguf::is_gguf_file_path(source) {
             if crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).map_err(to_core)? {
                 // Prism GGUF: packed blocks the loader wraps, never re-quantized.
@@ -3624,6 +3772,7 @@ impl LlamaProvider {
             gemma4_assistant: None,
             block_draft: None,
             draft_report: None,
+            block_draft_report: None,
             kv_family: kv_family_of(arch, &cfg_value),
             adapter_identity: None,
             vision,
@@ -3756,6 +3905,7 @@ impl LlamaProvider {
                 gemma4_assistant: None,
                 block_draft: None,
                 draft_report: None,
+                block_draft_report: None,
                 // The Prism/Bonsai hybrid has no table family.
                 kv_family: None,
                 adapter_identity: None,
@@ -3825,6 +3975,7 @@ impl LlamaProvider {
             gemma4_assistant: None,
             block_draft: None,
             draft_report: None,
+            block_draft_report: None,
             // No table family: the HF identity is reconstructed from `general.architecture`, and
             // llama.cpp labels Mistral and other llama-shaped fine-tunes `"llama"` too, so a GGUF
             // cannot be told to be the Llama family the evidence measured (as `from_parts`).
@@ -3987,6 +4138,7 @@ impl LlamaProvider {
             gemma4_assistant: None,
             block_draft: None,
             draft_report: None,
+            block_draft_report: None,
             constraint_table: OnceCell::new(),
             vision: None,
             gemma4: None,

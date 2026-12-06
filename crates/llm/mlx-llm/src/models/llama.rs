@@ -1525,14 +1525,51 @@ impl CausalLm {
 
     /// Embed token ids `[batch, seq]` → `[batch, seq, hidden]` (bf16). Gemma scales by √hidden.
     pub fn embed(&self, input_ids: &Array) -> Result<Array> {
-        let e = self
-            .embed_tokens
-            .forward(input_ids)?
-            .as_dtype(self.compute_dtype)?;
+        let e = self.embed_raw(input_ids)?;
         match self.embed_scale {
             Some(s) => Ok(multiply(&e, &Array::from_f32(s).as_dtype(e.dtype())?)?),
             None => Ok(e),
         }
+    }
+
+    /// Raw unscaled token embeddings `[batch, seq]` → `[batch, seq, hidden]` (no Gemma `√hidden`
+    /// scaling). RedHat's Gemma 4 DFlash2 block draft consumes raw `embed_tokens.weight`.
+    pub fn embed_raw(&self, input_ids: &Array) -> Result<Array> {
+        Ok(self
+            .embed_tokens
+            .forward(input_ids)?
+            .as_dtype(self.compute_dtype)?)
+    }
+
+    /// Project already-normalized hidden rows `[.., hidden]` through `lm_head` WITHOUT applying
+    /// `final_logit_softcapping`. RedHat's Gemma 4 DFlash2 draft computes unary logits from the
+    /// raw linear projection.
+    pub fn lm_head_raw(&self, normed_rows: &Array) -> Result<Array> {
+        let lm_head = self.require_lm_head()?;
+        if self.upcast_projections {
+            lm_head.forward_upcast(normed_rows)
+        } else {
+            lm_head.forward(normed_rows)
+        }
+    }
+
+    /// Gather dense rows of `lm_head` by token id (used by DSpine if ever attached; DFlash2 only
+    /// calls [`Self::lm_head_raw`]).
+    pub fn lm_head_rows(&self, ids: &Array) -> Result<Array> {
+        self.require_lm_head()?.rows(ids)
+    }
+
+    /// Build a quantized draft-only shadow `lm_head` over a dense BF16 `CausalLm` head (respecting
+    /// `tie_word_embeddings`), returning `Ok(None)` when the decoder is already quantized. Target
+    /// verification continues to use the unmodified dense `lm_head` (SW-7353 AC2 / SW-7413).
+    pub(crate) fn build_draft_shadow_lm_head(
+        &self,
+        precision: core_llm::BlockDraftPrecision,
+    ) -> Result<Option<Projection>> {
+        if self.is_quantized() || self.native_projections {
+            return Ok(None);
+        }
+        crate::models::block_draft::build_draft_shadow_lm_head(self.require_lm_head()?, precision)
     }
 
     /// Run a forward step over token ids and return logits for the **last** position only,
@@ -1731,6 +1768,80 @@ impl CausalLm {
         Ok((full_mask, sliding_mask))
     }
 
+    /// Multimodal Gemma 4 prefill returning `(taps: [1, kept, layers*H], last_logits: [1, vocab])`
+    /// where `taps` concatenates the pre-final-norm decoder layer outputs at `layers` (0-based),
+    /// keeping at most the last `keep` rows along axis 1 (SW-7413).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_tapped_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        layers: &[usize],
+        keep: Option<usize>,
+    ) -> Result<(Array, Array)> {
+        let s = input_embeds.shape()[1];
+        let (h, taps) = self.gemma4_mm_stack_hidden_tapped(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+            Some((layers, keep)),
+        )?;
+        let taps = taps.ok_or_else(|| {
+            Error::Msg("prefill_tapped_from_embeds_mm: missing tapped rows".into())
+        })?;
+        let last_h = take_last(&h, s)?;
+        let logits = self
+            .project_logits(&last_h)?
+            .reshape(&[1, self.cfg.vocab_size])?;
+        Ok((taps, logits))
+    }
+
+    /// Forward `input_ids` `[batch, seq]` returning `(taps, logits)` where `taps` concatenates
+    /// the pre-final-norm outputs of `layers` (0-based), keeping at most the last `keep` rows
+    /// along axis 1 (SW-7413).
+    pub fn forward_tapped(
+        &self,
+        input_ids: &Array,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        layers: &[usize],
+        keep: Option<usize>,
+        all_logits: bool,
+    ) -> Result<(Array, Array)> {
+        self.require_causal_capable("forward_tapped")?;
+        let embeds = self.embed(input_ids)?;
+        let sh = embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        let ropes = self.stack_rope(s, offset)?;
+        let (h, taps) = self.run_decoder_stack_tapped_with_policy(
+            &embeds,
+            cache,
+            &ropes,
+            StackMaskPolicy::Uniform {
+                mask: AttnMask::Causal,
+                narrowing: MaskNarrowing::Causal,
+            },
+            None,
+            Some((layers, keep)),
+        )?;
+        let taps = taps.ok_or_else(|| Error::Msg("forward_tapped: missing tapped rows".into()))?;
+        let logits = if all_logits {
+            self.project_logits(&h)?
+        } else {
+            let last_h = take_last(&h, s)?;
+            self.project_logits(&last_h)?
+                .reshape(&[b, self.cfg.vocab_size])?
+        };
+        Ok((taps, logits))
+    }
+
     fn gemma4_mm_stack_hidden(
         &self,
         input_embeds: &Array,
@@ -1740,6 +1851,29 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         offset: i32,
     ) -> Result<Array> {
+        self.gemma4_mm_stack_hidden_tapped(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+            None,
+        )
+        .map(|(h, _)| h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemma4_mm_stack_hidden_tapped(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        taps: Option<(&[usize], Option<usize>)>,
+    ) -> Result<(Array, Option<Array>)> {
         self.require_causal_capable("decode_logits_from_embeds_mm")?;
         let sh = input_embeds.shape();
         let (b, s) = (sh[0], sh[1]);
@@ -1771,7 +1905,7 @@ impl CausalLm {
                 ));
             }
             let sliding_mask = self.build_gemma4_vision_sliding_mask(&block_ids)?;
-            return self.run_decoder_stack_with_policy(
+            return self.run_decoder_stack_tapped_with_policy(
                 input_embeds,
                 cache,
                 &ropes,
@@ -1781,9 +1915,21 @@ impl CausalLm {
                     sliding: AttnMask::Additive(&sliding_mask),
                     sliding_narrowing: MaskNarrowing::Explicit,
                 },
+                None,
+                taps,
             );
         }
-        self.run_decoder_stack(input_embeds, cache, &ropes, AttnMask::Causal)
+        self.run_decoder_stack_tapped_with_policy(
+            input_embeds,
+            cache,
+            &ropes,
+            StackMaskPolicy::Uniform {
+                mask: AttnMask::Causal,
+                narrowing: MaskNarrowing::Causal,
+            },
+            None,
+            taps,
+        )
     }
 
     /// Multimodal Gemma 4 prefill over spliced `input_embeds` `[1, S, hidden]`: keeps
@@ -2833,12 +2979,49 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         ropes: &RopeTables,
         masks: StackMaskPolicy<'_>,
-        mut collect: Option<&mut Vec<Array>>,
+        collect: Option<&mut Vec<Array>>,
     ) -> Result<Array> {
+        self.run_decoder_stack_tapped_with_policy(input_embeds, cache, ropes, masks, collect, None)
+            .map(|(h, _)| h)
+    }
+
+    fn run_decoder_stack_tapped_with_policy(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        ropes: &RopeTables,
+        masks: StackMaskPolicy<'_>,
+        mut collect: Option<&mut Vec<Array>>,
+        taps: Option<(&[usize], Option<usize>)>,
+    ) -> Result<(Array, Option<Array>)> {
         let mut h = input_embeds.clone();
         if let Some(sink) = collect.as_deref_mut() {
             sink.push(h.clone());
         }
+        let mut tapped_slots: Vec<Option<Array>> =
+            taps.map_or_else(Vec::new, |(l, _)| vec![None; l.len()]);
+        let record_tap = |layer_idx: usize, h: &Array, slots: &mut [Option<Array>]| -> Result<()> {
+            let Some((layers, keep)) = taps else {
+                return Ok(());
+            };
+            if !layers.contains(&layer_idx) {
+                return Ok(());
+            }
+            let s = h.shape()[1];
+            let slice = match keep {
+                Some(k) if s > k as i32 => {
+                    let idx = Array::arange::<i32, i32>(s - k as i32, s, None)?;
+                    h.take_axis(&idx, 1)?
+                }
+                _ => h.clone(),
+            };
+            for (slot_idx, &want) in layers.iter().enumerate() {
+                if want == layer_idx {
+                    slots[slot_idx] = Some(slice.clone());
+                }
+            }
+            Ok(())
+        };
         let mask_for = |i: usize| -> (AttnMask<'_>, MaskNarrowing) {
             match masks {
                 StackMaskPolicy::Uniform { mask, narrowing } => (mask, narrowing),
@@ -2883,6 +3066,7 @@ impl CausalLm {
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
                     }
+                    record_tap(i, &h, &mut tapped_slots)?;
                 }
             }
             Stack::Sequential(stream) => {
@@ -2911,11 +3095,27 @@ impl CausalLm {
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
                     }
+                    record_tap(i, &h, &mut tapped_slots)?;
                 }
                 stream.observation().record_pass(n_layers);
             }
         }
-        Ok(h)
+        let tapped = if let Some((layers, _)) = taps {
+            let mut picked = Vec::with_capacity(layers.len());
+            for (slot_idx, slot) in tapped_slots.into_iter().enumerate() {
+                picked.push(slot.ok_or_else(|| {
+                    Error::Config(format!(
+                        "tapped layer {} out of range for {}-layer CausalLm",
+                        layers[slot_idx], self.cfg.num_layers
+                    ))
+                })?);
+            }
+            let refs: Vec<&Array> = picked.iter().collect();
+            Some(concatenate_axis(&refs, -1)?)
+        } else {
+            None
+        };
+        Ok((h, tapped))
     }
 
     /// Run a single resident decoder layer `layer_idx` cache-free over `hidden`

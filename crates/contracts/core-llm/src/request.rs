@@ -1294,7 +1294,15 @@ pub struct LoadSpec {
     /// [`TextLlmCapabilities::speculative`](crate::TextLlmCapabilities::speculative) only while a
     /// compatible draft is resident.
     pub draft_source: Option<String>,
+    /// An optional dedicated **block draft** source (e.g. `RedHatAI/gemma-4-31B-it-speculator.dflash2`)
+    /// loaded alongside [`draft_source`](Self::draft_source) so a model with both a separate
+    /// assistant (`draft_model`) and a block draft (`block_draft`) can advertise both proposers
+    /// simultaneously and let [`Speculative::Auto`] select the faster one per backend and tier
+    /// (SW-7413 AC2). When `None`, [`draft_source`](Self::draft_source) continues to accept either
+    /// an ordinary draft/assistant model or a block draft.
+    pub block_draft_source: Option<String>,
     /// The load-time precision of a **block draft** named by [`draft_source`](Self::draft_source)
+    /// or [`block_draft_source`](Self::block_draft_source)
     /// (SW-F360 E8): `None` or [`Quantize::Q8`] quantizes its projections to 8-bit (the default),
     /// [`Quantize::Q4`] to 4-bit. Independent of the target's [`quantize`](Self::quantize) tier,
     /// which a prequantized target snapshot leaves unset. Any other value refuses the draft by
@@ -1444,6 +1452,7 @@ impl LoadSpec {
             self.projector_source.as_deref(),
             self.mtp_head_source.as_deref(),
             self.draft_source.as_deref(),
+            self.block_draft_source.as_deref(),
             self.adapter.as_ref().map(|a| a.source.as_str()),
         ]
         .into_iter()
@@ -1539,6 +1548,14 @@ impl LoadSpec {
     /// ([`draft_source`](Self::draft_source)).
     pub fn with_draft(mut self, source: impl Into<String>) -> Self {
         self.draft_source = Some(source.into());
+        self
+    }
+
+    /// Name a block draft (e.g. DFlash2) to load beside the target for `block_draft` speculation,
+    /// optionally alongside [`draft_source`](Self::draft_source)
+    /// ([`block_draft_source`](Self::block_draft_source)).
+    pub fn with_block_draft(mut self, source: impl Into<String>) -> Self {
+        self.block_draft_source = Some(source.into());
         self
     }
 

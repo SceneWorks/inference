@@ -1600,7 +1600,7 @@ fn tiny_26b_assistant_speculative_greedy_sampled_batch_and_auto() {
     };
     let pen_plain_req = TextLlmRequest {
         sampling: pen_sampling,
-        ..greedy_26b_request(vec![Content::text("moe moe route moe experts")], 10)
+        ..greedy_26b_request(vec![Content::text("dense sparse dense sparse")], 10)
     };
     let mut pen_auto_req = pen_plain_req.clone();
     pen_auto_req.speculative = Some(Speculative::Auto);

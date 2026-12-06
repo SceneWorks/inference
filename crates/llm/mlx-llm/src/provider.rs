@@ -50,7 +50,7 @@ use crate::decode::{
     Gemma4AssistantProposer, Gemma4AssistantTarget, GenerationConfig, MtpBoundary, MtpProposer,
     NgramProposer, NoProposer, PrefixCache, PrefixPrefill, PrefixRestoreOutcome, PrefixStats,
     Proposer, Qwen35MtpMultimodalPrompt, RewindableConstraintMask, SpeculativePrompt,
-    SpeculativeRun, SpeculativeTarget, StreamEvent, TappedQwen35,
+    SpeculativeRun, SpeculativeTarget, StreamEvent, TappedCausalLm, TappedQwen35,
 };
 use crate::error::to_core;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
@@ -507,9 +507,11 @@ impl Decoder {
 
     /// How a block draft reads this decoder.
     fn block_draft_family(&self) -> core_llm::BlockDraftFamily {
-        match self.qwen4() {
-            Some(_) => core_llm::BlockDraftFamily::Qwen4,
-            None => core_llm::BlockDraftFamily::Qwen35,
+        match self {
+            Decoder::Qwen35(m) if m.config().qwen4.is_some() => core_llm::BlockDraftFamily::Qwen4,
+            Decoder::Qwen35(_) => core_llm::BlockDraftFamily::Qwen35,
+            Decoder::Causal(m) if m.config().is_gemma4() => core_llm::BlockDraftFamily::Gemma4,
+            Decoder::Causal(_) => core_llm::BlockDraftFamily::Qwen35,
         }
     }
 
@@ -1580,7 +1582,21 @@ impl DraftPlan {
     /// the target's. `Err` only when the target alone does not fit — a draft never fails the load
     /// (E2); a draft that cannot be priced or does not fit beside the target is refused by name.
     fn admit(spec: &LoadSpec, target_required: u64, available: u64) -> CoreResult<Self> {
-        let Some(source) = spec.draft_source.as_deref() else {
+        Self::admit_source(
+            spec,
+            spec.draft_source.as_deref(),
+            target_required,
+            available,
+        )
+    }
+
+    fn admit_source(
+        spec: &LoadSpec,
+        source: Option<&str>,
+        target_required: u64,
+        available: u64,
+    ) -> CoreResult<Self> {
+        let Some(source) = source else {
             core_llm::admit_load_memory(target_required, available)?;
             return Ok(DraftPlan::None);
         };
@@ -2372,7 +2388,7 @@ impl LlamaProvider {
                 _ => return Err(refusal),
             }
         }
-        // A draft and a companion head are optional too.
+        // A draft (and optional dedicated block draft) and a companion head are optional too.
         let for_optional = available - working_room.min(available - required);
         let draft = DraftPlan::admit(spec, required, for_optional)?;
         let mut admitted = match &draft {
@@ -2381,6 +2397,15 @@ impl LlamaProvider {
             }
             DraftPlan::None | DraftPlan::Refused(_) => required,
         };
+        let block_draft_plan = DraftPlan::admit_source(
+            spec,
+            spec.block_draft_source.as_deref(),
+            admitted,
+            for_optional,
+        )?;
+        if let DraftPlan::Load(block_spec) = &block_draft_plan {
+            admitted = admitted.saturating_add(draft_required_bytes(block_spec)?);
+        }
         // E7: a companion head is resident weights; it is admitted on top of the target and any
         // admitted draft, and a head that does not fit is refused by name while the target still
         // loads (E2).
@@ -2430,6 +2455,24 @@ impl LlamaProvider {
             DraftPlan::None => {}
             DraftPlan::Refused(report) => provider.load_report.record_draft(report),
             DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
+        }
+        match block_draft_plan {
+            DraftPlan::None => {}
+            DraftPlan::Refused(report) => provider.load_report.record_block_draft(report),
+            DraftPlan::Load(block_spec) => {
+                let path = block_spec.source_path();
+                match core_llm::BlockDraftFormat::of_dir(path) {
+                    Some(format) => provider.attach_block_draft_recorded(&block_spec, format, true),
+                    None => provider.load_report.record_block_draft(DraftReport::refused(
+                        path.to_string_lossy().into_owned(),
+                        core_llm::BlockDraftRefusal::Format(
+                            "block_draft_source does not declare a supported block-draft architecture"
+                                .into(),
+                        )
+                        .to_string(),
+                    )),
+                }
+            }
         }
         spec.verify_source_pins()?;
         failed_load_fence.disarm();
@@ -2553,31 +2596,74 @@ impl LlamaProvider {
         self.load_report.draft = Some(report);
     }
 
-    /// Load the block draft `spec` names (SW-F360) and keep it only if it fits this target: its
-    /// config is checked against the target (hidden size, vocabulary, mask token, target layers,
-    /// attention geometry — the shared [`core_llm::BlockDraftConfig::mismatches`]) and its stored
-    /// tensors before any weight is built, then it is loaded at the requested precision (E8).
-    /// Resident — `block_draft` advertised — or refused with every typed reason named in the load
-    /// report, the target unaffected either way (E1, AC2).
+    /// Load the block draft `spec` names (SW-F360, SW-7413) and keep it only if it fits this
+    /// target: its config is checked against the target (hidden size, vocabulary, mask token,
+    /// target layers, attention geometry — the shared [`core_llm::BlockDraftConfig::mismatches`])
+    /// and its stored tensors before any weight is built, then it is loaded at the requested
+    /// precision (E8). Resident — `block_draft` advertised — or refused with every typed reason
+    /// named in the load report, the target unaffected either way (E1, AC2).
     fn attach_block_draft(&mut self, spec: &LoadSpec, format: core_llm::BlockDraftFormat) {
+        self.attach_block_draft_recorded(spec, format, false);
+    }
+
+    fn attach_block_draft_recorded(
+        &mut self,
+        spec: &LoadSpec,
+        format: core_llm::BlockDraftFormat,
+        dedicated_block_draft: bool,
+    ) {
         let source_path = spec.source_path();
         let source = source_path.to_string_lossy().into_owned();
         let outcome = (|| -> std::result::Result<ResidentBlockDraft, String> {
             let refused = |e: core_llm::BlockDraftRefusal| e.to_string();
-            let Decoder::Qwen35(target) = &self.model else {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) and Qwen4 targets only".into(),
-                )
-                .to_string());
-            };
-            // DSpine's refinement scores candidates against the LM head's dense rows; DFlash2's
-            // selector reads only the head's logits, which a Prism head computes as any other.
-            if target.is_prism() && format == core_llm::BlockDraftFormat::DSpine {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "a Prism target's packed LM head has no dense rows for the refinement".into(),
-                )
-                .to_string());
-            }
+            let (target_spec, shadow_builder): (core_llm::BlockDraftTarget, bool) =
+                match &self.model {
+                    Decoder::Qwen35(target) => {
+                        // DSpine's refinement scores candidates against the LM head's dense rows;
+                        // DFlash2's selector reads only the head's logits, which a Prism head
+                        // computes as any other.
+                        if target.is_prism() && format == core_llm::BlockDraftFormat::DSpine {
+                            return Err(core_llm::BlockDraftRefusal::TargetFamily(
+                                "a Prism target's packed LM head has no dense rows for the \
+                                 refinement"
+                                    .into(),
+                            )
+                            .to_string());
+                        }
+                        let tcfg = target.config();
+                        (
+                            core_llm::BlockDraftTarget {
+                                family: self.model.block_draft_family(),
+                                hidden_size: tcfg.hidden_size as usize,
+                                num_layers: target.num_layers(),
+                                vocab_size: tcfg.vocab_size as usize,
+                                tokenizer_vocab: self.tokenizer.vocab_size(),
+                            },
+                            false,
+                        )
+                    }
+                    Decoder::Causal(target) if target.config().is_gemma4() => {
+                        let tcfg = target.config();
+                        (
+                            core_llm::BlockDraftTarget {
+                                family: core_llm::BlockDraftFamily::Gemma4,
+                                hidden_size: tcfg.hidden_size as usize,
+                                num_layers: tcfg.num_layers,
+                                vocab_size: tcfg.vocab_size as usize,
+                                tokenizer_vocab: self.tokenizer.vocab_size(),
+                            },
+                            true,
+                        )
+                    }
+                    Decoder::Causal(_) => {
+                        return Err(core_llm::BlockDraftRefusal::TargetFamily(
+                            "block drafts read Qwen3.5/3.8 hybrid (qwen3_5), Qwen4, and Gemma 4 \
+                             targets only"
+                                .into(),
+                        )
+                        .to_string());
+                    }
+                };
             let cfg = core_llm::BlockDraftConfig::read(source_path).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
@@ -2585,23 +2671,24 @@ impl LlamaProvider {
                 spec.draft_lm_head_quantize,
             )
             .map_err(refused)?;
-            let tcfg = target.config();
-            let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
-                family: self.model.block_draft_family(),
-                hidden_size: tcfg.hidden_size as usize,
-                num_layers: target.num_layers(),
-                vocab_size: tcfg.vocab_size as usize,
-                tokenizer_vocab: self.tokenizer.vocab_size(),
-            });
+            let mismatches = cfg.mismatches(&target_spec);
             if !mismatches.is_empty() {
                 return Err(core_llm::block_draft_refusal_reason(&mismatches));
             }
-            let shadow_head = match shadow_precision {
-                Some(sp) => target.build_draft_shadow_lm_head(sp).map_err(|e| {
-                    core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
-                        .to_string()
-                })?,
-                None => None,
+            let shadow_head = match (shadow_precision, shadow_builder, &self.model) {
+                (Some(sp), false, Decoder::Qwen35(target)) => {
+                    target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                        core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                            .to_string()
+                    })?
+                }
+                (Some(sp), true, Decoder::Causal(target)) => {
+                    target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                        core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                            .to_string()
+                    })?
+                }
+                _ => None,
             };
             let label = cfg.format.label();
             let model =
@@ -2620,13 +2707,21 @@ impl LlamaProvider {
             Ok(draft) => {
                 let config = draft.model.config();
                 let capabilities = self.block_draft_capabilities(config.format, config.max_depth());
+                self.descriptor
+                    .capabilities
+                    .speculative
+                    .retain(|c| c.proposer != SpeculativeProposer::BlockDraft);
                 self.descriptor.capabilities.speculative.push(capabilities);
                 self.block_draft = Some(draft);
                 DraftReport::resident(source)
             }
             Err(why) => DraftReport::refused(source, why).named_in(&mut self.load_report.fallbacks),
         };
-        self.load_report.draft = Some(report);
+        if dedicated_block_draft {
+            self.load_report.block_draft = Some(report);
+        } else {
+            self.load_report.draft = Some(report);
+        }
     }
 
     /// What [`load`](Self::load) admits the snapshot `spec` names against, read from its headers.
@@ -6589,13 +6684,27 @@ impl LlamaProvider {
         ))
     }
 
+    /// Whether `auto` prefers this provider's resident Gemma 4 assistant (`DraftModel`) over a
+    /// co-resident block draft on MLX at the target's resident tier (SW-7413 AC2).
+    pub(crate) fn auto_prefers_draft_model(&self) -> bool {
+        if self.assistant_draft.is_none()
+            || self.model.block_draft_family() != core_llm::BlockDraftFamily::Gemma4
+        {
+            return false;
+        }
+        core_llm::gemma4_31b_preferred_proposer(
+            core_llm::DecodeBackend::Mlx,
+            self.model.resident_quantization(),
+        ) == SpeculativeProposer::DraftModel
+    }
+
     /// Filter an [`core_llm::AutoSpeculativePlan`] to candidates runnable on this loaded provider
-    /// and prompt shape (e.g. excluding `mtp`/`block_draft` on Gemma 4 multimodal prompts or when
-    /// the corresponding weights are absent).
+    /// and prompt shape (e.g. excluding `mtp`/`block_draft` on legacy `Gemma4Unified` multimodal
+    /// prompts or when the corresponding weights are absent).
     fn filter_auto_plan(
         &self,
         mut plan: core_llm::AutoSpeculativePlan,
-        gemma4_mm_request: bool,
+        gemma4_unified_mm_request: bool,
         flags: AutoResolveFlags,
     ) -> core_llm::AutoSpeculativePlan {
         if flags.mtp_withheld {
@@ -6607,11 +6716,12 @@ impl LlamaProvider {
         }
         let has_mtp =
             !flags.mtp_withheld && matches!(&self.model, Decoder::Qwen35(m) if m.has_mtp());
-        let has_block = self.block_draft.is_some() && matches!(&self.model, Decoder::Qwen35(_));
+        let has_block = self.block_draft.is_some()
+            && matches!(&self.model, Decoder::Qwen35(_) | Decoder::Causal(_));
         let has_draft = self.draft.is_some() || self.assistant_draft.is_some();
         plan.candidates.retain(|c| match c.proposer {
-            ProposerKind::Mtp => has_mtp && !gemma4_mm_request,
-            ProposerKind::BlockDraft => has_block && !gemma4_mm_request,
+            ProposerKind::Mtp => has_mtp && !gemma4_unified_mm_request,
+            ProposerKind::BlockDraft => has_block && !gemma4_unified_mm_request,
             ProposerKind::DraftModel => has_draft,
             ProposerKind::PromptLookup => !flags.prompt_lookup_withheld,
             ProposerKind::None => true,
@@ -6767,6 +6877,8 @@ impl LlamaProvider {
                     core_llm::AutoCandidateContext {
                         auto_prefers_block_draft: !flags.block_draft_withheld
                             && self.auto_prefers_block_draft(),
+                        auto_prefers_draft_model: !flags.draft_model_withheld
+                            && self.auto_prefers_draft_model(),
                         block_draft_withheld: flags.block_draft_withheld,
                         draft_model_withheld: flags.draft_model_withheld,
                         draft_context: self.draft_context(),
@@ -6774,7 +6886,7 @@ impl LlamaProvider {
                         max_new_tokens: req.max_new_tokens,
                     },
                 );
-                let filtered = self.filter_auto_plan(raw_plan, any_gemma4_mm, flags);
+                let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
                 let primary = filtered.primary();
                 let plan = match primary.proposer {
                     ProposerKind::None => core_llm::SpeculativePlan::Off,
@@ -6826,14 +6938,14 @@ impl LlamaProvider {
             }
             plan => plan,
         };
-        let route = self.speculative_route(plan, any_gemma4_mm, &mut fallbacks);
+        let route = self.speculative_route(plan, gemma4_mm_request, &mut fallbacks);
         // A `draft_model` request reaching past the draft's own context window runs `auto`
         // instead, by name (sc-24436, E2).
         let route = self.fit_draft_route(
             route,
             admitted_prompt,
             req.max_new_tokens,
-            any_gemma4_mm,
+            gemma4_mm_request,
             &mut fallbacks,
         );
         let adaptive_ceiling = if let Some(ref ap) = adaptive_plan {
@@ -7427,7 +7539,7 @@ impl LlamaProvider {
             route,
             prompt_len,
             req.max_new_tokens,
-            any_gemma4_mm,
+            gemma4_mm_request,
             &mut fallbacks,
         );
         let provisioned_width = if route == SpeculativeRoute::Plain {
@@ -7879,7 +7991,45 @@ impl LlamaProvider {
                         plain_reason: plain_reason.clone(),
                         ..EngineOptions::default()
                     };
-                    if let (ProposerKind::DraftModel, Some((assistant, _))) =
+                    if let (ProposerKind::BlockDraft, Some(block)) =
+                        (route.proposer_kind(), self.block_draft.as_ref())
+                    {
+                        let target = TappedCausalLm::for_draft(model, &block.model);
+                        let (hidden, logits) = model
+                            .prefill_tapped_from_embeds_mm(
+                                &m.embeds,
+                                &m.expanded_ids,
+                                vis_img,
+                                vis_vid,
+                                &mut cache,
+                                0,
+                                &target.layers,
+                                target.keep,
+                            )
+                            .map_err(to_core)?;
+                        let mut proposer = BlockDraftProposer::new(&block.model)
+                            .with_shadow_head(block.shadow_head.as_ref());
+                        generate_speculative(
+                            &target,
+                            &mut proposer,
+                            SpeculativePrompt::Prefilled {
+                                cache: &mut cache,
+                                logits,
+                                hidden: Some(hidden),
+                                history: &m.expanded_ids,
+                                position_delta: 0,
+                            },
+                            &config,
+                            width,
+                            &req.cancel,
+                            &mut sink,
+                            options,
+                        )
+                        .map(|mut run| {
+                            run.report.draft = Some(block.report.clone());
+                            run
+                        })
+                    } else if let (ProposerKind::DraftModel, Some((assistant, _))) =
                         (route.proposer_kind(), self.gemma4_assistant_draft())
                     {
                         let (hidden, logits) = model
@@ -8150,164 +8300,190 @@ impl LlamaProvider {
                         }
                         Decoder::Causal(model) => {
                             let model: &CausalLm = model;
-                            let use_assistant = route.proposer_kind() == ProposerKind::DraftModel
-                                && self.gemma4_assistant_draft().is_some();
-                            let restore_outcome = if prefix_route {
-                                self.prefix
-                                    .borrow_mut()
-                                    .restore_with_diagnostic::<ContiguousKvCache>(
-                                        &prompt_ids,
-                                        false,
-                                    )
-                                    .map_err(to_core)?
-                            } else {
-                                PrefixRestoreOutcome {
-                                    restored: None,
-                                    proposer_skipped_longer: false,
-                                    restore_time: Duration::ZERO,
-                                }
-                            };
-                            let (
-                                mut cache,
-                                logits,
-                                hidden,
-                                fed_tokens,
-                                matched_kind,
-                                proposer_skipped_longer,
-                                restore_time,
-                                capture_time,
-                            ) = if use_assistant {
-                                let target = Gemma4AssistantTarget::new(model).map_err(to_core)?;
-                                let prefill = prefill_restored_with_plan(
-                                    &target,
-                                    restore_outcome,
-                                    &prompt_ids,
-                                    &kept_boundaries,
-                                    true,
-                                    &req.cancel,
-                                )
-                                .map_err(to_core)?;
-                                (
-                                    prefill.cache,
-                                    prefill.logits,
-                                    prefill.hidden,
-                                    prefill.fed_tokens,
-                                    prefill.matched_kind,
-                                    prefill.proposer_skipped_longer,
-                                    prefill.restore_time,
-                                    prefill.capture_time,
-                                )
-                            } else {
-                                let prefill = prefill_restored_with_plan(
-                                    model,
-                                    restore_outcome,
-                                    &prompt_ids,
-                                    &kept_boundaries,
-                                    false,
-                                    &req.cancel,
-                                )
-                                .map_err(to_core)?;
-                                (
-                                    prefill.cache,
-                                    prefill.logits,
-                                    prefill.hidden,
-                                    prefill.fed_tokens,
-                                    prefill.matched_kind,
-                                    prefill.proposer_skipped_longer,
-                                    prefill.restore_time,
-                                    prefill.capture_time,
-                                )
-                            };
-                            checkpoint_telemetry.restore_time = restore_time;
-                            checkpoint_telemetry.capture_time = capture_time;
-                            checkpoint_telemetry.matched_kind =
-                                matched_kind.map(|k| k.label().to_string());
-                            if proposer_skipped_longer {
-                                checkpoint_telemetry
-                                    .fallbacks
-                                    .push(PREFIX_PROPOSER_INCOMPATIBLE.to_string());
-                            }
-                            // Measured, not looked up: the positions the prefill did not feed.
-                            prefix_hit = prompt_ids.len() - fed_tokens;
-                            if prefix_hit > 0 {
-                                prefix_path = "hit";
-                            }
-                            let run = if let (true, Some((assistant, _))) =
-                                (use_assistant, self.gemma4_assistant_draft())
+                            if let (SpeculativeRoute::BlockDraft { .. }, Some(block)) =
+                                (route, self.block_draft.as_ref())
                             {
-                                let target = Gemma4AssistantTarget::new(model).map_err(to_core)?;
-                                target.capture_shared_kv(&cache).map_err(to_core)?;
-                                let mut proposer =
-                                    Gemma4AssistantProposer::new(assistant, provisioned_width);
-                                generate_speculative(
-                                    &target,
-                                    &mut proposer,
-                                    SpeculativePrompt::Prefilled {
-                                        cache: &mut cache,
-                                        logits,
-                                        hidden,
-                                        history: &prompt_ids,
-                                        position_delta: 0,
-                                    },
+                                self.run_causal_block_draft(
+                                    model,
+                                    block,
+                                    &prompt_ids,
+                                    prefix_route,
+                                    &kept_boundaries,
+                                    boundary_plan.promote_reused,
+                                    keep_prefix,
                                     &config,
                                     width,
                                     &req.cancel,
                                     &mut sink,
                                     options,
+                                    &mut prefix_hit,
+                                    &mut prefix_path,
+                                    &mut checkpoint_telemetry,
                                 )
                             } else {
-                                generate_speculative(
-                                    model,
-                                    &mut *route
-                                        .with_width(provisioned_width)
-                                        .plain_proposer(self.draft.as_ref()),
-                                    SpeculativePrompt::Prefilled {
-                                        cache: &mut cache,
-                                        logits,
-                                        hidden: None,
-                                        history: &prompt_ids,
-                                        position_delta: 0,
-                                    },
-                                    &config,
-                                    width,
-                                    &req.cancel,
-                                    &mut sink,
-                                    options,
-                                )
-                            };
-                            if let (Ok(run), true) = (&run, keep_prefix) {
-                                let store_out = self
-                                    .prefix
-                                    .borrow_mut()
-                                    .store_run_with_checkpoints(
+                                let use_assistant = route.proposer_kind()
+                                    == ProposerKind::DraftModel
+                                    && self.gemma4_assistant_draft().is_some();
+                                let restore_outcome = if prefix_route {
+                                    self.prefix
+                                        .borrow_mut()
+                                        .restore_with_diagnostic::<ContiguousKvCache>(
+                                            &prompt_ids,
+                                            false,
+                                        )
+                                        .map_err(to_core)?
+                                } else {
+                                    PrefixRestoreOutcome {
+                                        restored: None,
+                                        proposer_skipped_longer: false,
+                                        restore_time: Duration::ZERO,
+                                    }
+                                };
+                                let (
+                                    mut cache,
+                                    logits,
+                                    hidden,
+                                    fed_tokens,
+                                    matched_kind,
+                                    proposer_skipped_longer,
+                                    restore_time,
+                                    capture_time,
+                                ) = if use_assistant {
+                                    let target =
+                                        Gemma4AssistantTarget::new(model).map_err(to_core)?;
+                                    let prefill = prefill_restored_with_plan(
+                                        &target,
+                                        restore_outcome,
                                         &prompt_ids,
-                                        run,
-                                        cache,
                                         &kept_boundaries,
-                                        Vec::new(),
-                                        &[],
-                                        boundary_plan.promote_reused,
+                                        true,
+                                        &req.cancel,
                                     )
                                     .map_err(to_core)?;
-                                checkpoint_telemetry.record_store(store_out);
-                            } else if let (Ok(run), Some(pb)) = (&run, boundary_plan.promote_reused)
-                            {
-                                if prefix_store
-                                    && run.output.finish_reason
-                                        != crate::decode::FinishReason::Cancelled
-                                    && pb.position <= prompt_ids.len()
+                                    (
+                                        prefill.cache,
+                                        prefill.logits,
+                                        prefill.hidden,
+                                        prefill.fed_tokens,
+                                        prefill.matched_kind,
+                                        prefill.proposer_skipped_longer,
+                                        prefill.restore_time,
+                                        prefill.capture_time,
+                                    )
+                                } else {
+                                    let prefill = prefill_restored_with_plan(
+                                        model,
+                                        restore_outcome,
+                                        &prompt_ids,
+                                        &kept_boundaries,
+                                        false,
+                                        &req.cancel,
+                                    )
+                                    .map_err(to_core)?;
+                                    (
+                                        prefill.cache,
+                                        prefill.logits,
+                                        prefill.hidden,
+                                        prefill.fed_tokens,
+                                        prefill.matched_kind,
+                                        prefill.proposer_skipped_longer,
+                                        prefill.restore_time,
+                                        prefill.capture_time,
+                                    )
+                                };
+                                checkpoint_telemetry.restore_time = restore_time;
+                                checkpoint_telemetry.capture_time = capture_time;
+                                checkpoint_telemetry.matched_kind =
+                                    matched_kind.map(|k| k.label().to_string());
+                                if proposer_skipped_longer {
+                                    checkpoint_telemetry
+                                        .fallbacks
+                                        .push(PREFIX_PROPOSER_INCOMPATIBLE.to_string());
+                                }
+                                // Measured, not looked up: the positions the prefill did not feed.
+                                prefix_hit = prompt_ids.len() - fed_tokens;
+                                if prefix_hit > 0 {
+                                    prefix_path = "hit";
+                                }
+                                let run = if let (true, Some((assistant, _))) =
+                                    (use_assistant, self.gemma4_assistant_draft())
                                 {
-                                    let _ = self
+                                    let target =
+                                        Gemma4AssistantTarget::new(model).map_err(to_core)?;
+                                    target.capture_shared_kv(&cache).map_err(to_core)?;
+                                    let mut proposer =
+                                        Gemma4AssistantProposer::new(assistant, provisioned_width);
+                                    generate_speculative(
+                                        &target,
+                                        &mut proposer,
+                                        SpeculativePrompt::Prefilled {
+                                            cache: &mut cache,
+                                            logits,
+                                            hidden,
+                                            history: &prompt_ids,
+                                            position_delta: 0,
+                                        },
+                                        &config,
+                                        width,
+                                        &req.cancel,
+                                        &mut sink,
+                                        options,
+                                    )
+                                } else {
+                                    generate_speculative(
+                                        model,
+                                        &mut *route
+                                            .with_width(provisioned_width)
+                                            .plain_proposer(self.draft.as_ref()),
+                                        SpeculativePrompt::Prefilled {
+                                            cache: &mut cache,
+                                            logits,
+                                            hidden: None,
+                                            history: &prompt_ids,
+                                            position_delta: 0,
+                                        },
+                                        &config,
+                                        width,
+                                        &req.cancel,
+                                        &mut sink,
+                                        options,
+                                    )
+                                };
+                                if let (Ok(run), true) = (&run, keep_prefix) {
+                                    let store_out = self
                                         .prefix
                                         .borrow_mut()
-                                        .promote_protected_counting_evictions(
-                                            &prompt_ids[..pb.position],
-                                            pb.kind,
-                                            &mut checkpoint_telemetry.evicted_entries,
-                                        );
+                                        .store_run_with_checkpoints(
+                                            &prompt_ids,
+                                            run,
+                                            cache,
+                                            &kept_boundaries,
+                                            Vec::new(),
+                                            &[],
+                                            boundary_plan.promote_reused,
+                                        )
+                                        .map_err(to_core)?;
+                                    checkpoint_telemetry.record_store(store_out);
+                                } else if let (Ok(run), Some(pb)) =
+                                    (&run, boundary_plan.promote_reused)
+                                {
+                                    if prefix_store
+                                        && run.output.finish_reason
+                                            != crate::decode::FinishReason::Cancelled
+                                        && pb.position <= prompt_ids.len()
+                                    {
+                                        let _ = self
+                                            .prefix
+                                            .borrow_mut()
+                                            .promote_protected_counting_evictions(
+                                                &prompt_ids[..pb.position],
+                                                pb.kind,
+                                                &mut checkpoint_telemetry.evicted_entries,
+                                            );
+                                    }
                                 }
+                                run
                             }
-                            run
                         }
                         Decoder::Qwen35(model) => {
                             let model: &Qwen35Model = model;
@@ -9354,6 +9530,146 @@ impl LlamaProvider {
                     );
             }
         }
+    }
+
+    /// Run a text prompt with the resident block draft (SW-7413) on a Gemma 4 `CausalLm` target:
+    /// the target tapped at the draft's 0-based layers ([`TappedCausalLm`]), prefilled through the
+    /// cross-turn prefix cache (co-caching the draft KV snapshot), the proposer warmed on the
+    /// tapped prompt rows, and the report naming the draft.
+    #[allow(clippy::too_many_arguments)]
+    fn run_causal_block_draft(
+        &self,
+        model: &CausalLm,
+        block: &ResidentBlockDraft,
+        prompt_ids: &[i32],
+        prefix_route: bool,
+        kept_boundaries: &[PlannedBoundary],
+        promote_reused: Option<PlannedBoundary>,
+        keep_prefix: bool,
+        config: &GenerationConfig,
+        width: usize,
+        cancel: &crate::decode::CancelFlag,
+        sink: &mut dyn FnMut(StreamEvent),
+        options: EngineOptions<'_, '_>,
+        prefix_hit: &mut usize,
+        prefix_path: &mut &'static str,
+        checkpoint_telemetry: &mut CheckpointTelemetry,
+    ) -> crate::error::Result<SpeculativeRun> {
+        let target = TappedCausalLm::for_draft(model, &block.model);
+        let restore_outcome = if prefix_route {
+            self.prefix
+                .borrow_mut()
+                .restore_with_diagnostic_with_draft::<ContiguousKvCache>(
+                    prompt_ids,
+                    false,
+                    Some(block.model.identity()),
+                )?
+        } else {
+            PrefixRestoreOutcome {
+                restored: None,
+                proposer_skipped_longer: false,
+                restore_time: Duration::ZERO,
+            }
+        };
+        let PrefixPrefill {
+            mut cache,
+            logits,
+            hidden,
+            fed_tokens,
+            block_draft,
+            boundaries,
+            matched_kind,
+            proposer_skipped_longer,
+            restore_time,
+            capture_time,
+            ..
+        } = prefill_restored_with_plan(
+            &target,
+            restore_outcome,
+            prompt_ids,
+            kept_boundaries,
+            true,
+            cancel,
+        )?;
+        checkpoint_telemetry.restore_time = restore_time;
+        checkpoint_telemetry.capture_time = capture_time;
+        checkpoint_telemetry.matched_kind = matched_kind.map(|k| k.label().to_string());
+        if proposer_skipped_longer {
+            checkpoint_telemetry
+                .fallbacks
+                .push(PREFIX_PROPOSER_INCOMPATIBLE.to_string());
+        }
+        *prefix_hit = prompt_ids.len() - fed_tokens;
+        if *prefix_hit > 0 {
+            *prefix_path = "hit";
+        }
+        let resumed_draft = block_draft
+            .as_ref()
+            .map(|snap| block.model.restore_context(snap))
+            .transpose()?;
+        let capture_lens: Vec<usize> = kept_boundaries.iter().map(|b| b.position).collect();
+        let mut proposer = BlockDraftProposer::new(&block.model)
+            .with_shadow_head(block.shadow_head.as_ref())
+            .resume_from(resumed_draft)
+            .capture_at_many(&capture_lens);
+        let mut run = generate_speculative(
+            &target,
+            &mut proposer,
+            SpeculativePrompt::Prefilled {
+                cache: &mut cache,
+                logits,
+                hidden,
+                history: prompt_ids,
+                position_delta: 0,
+            },
+            config,
+            width,
+            cancel,
+            sink,
+            options,
+        )?;
+        if keep_prefix {
+            let mut captured_draft = proposer.take_captured_all();
+            if let Ok(Some(cur)) = proposer.snapshot_current() {
+                if !captured_draft
+                    .iter()
+                    .any(|s| s.next_position() == cur.next_position())
+                {
+                    captured_draft.push(cur);
+                }
+            }
+            let active = self.prefix.borrow().active_adapter().map(str::to_owned);
+            let store_out = self
+                .prefix
+                .borrow_mut()
+                .store_run_with_checkpoints_for_adapter_with_draft(
+                    active.as_deref(),
+                    prompt_ids,
+                    &run,
+                    cache,
+                    kept_boundaries,
+                    boundaries,
+                    &[],
+                    &captured_draft,
+                    promote_reused,
+                )?;
+            checkpoint_telemetry.record_store(store_out);
+        } else if let Some(pb) = promote_reused {
+            if run.output.finish_reason != crate::decode::FinishReason::Cancelled
+                && pb.position <= prompt_ids.len()
+            {
+                let _ = self
+                    .prefix
+                    .borrow_mut()
+                    .promote_protected_counting_evictions(
+                        &prompt_ids[..pb.position],
+                        pb.kind,
+                        &mut checkpoint_telemetry.evicted_entries,
+                    );
+            }
+        }
+        run.report.draft = Some(block.report.clone());
+        Ok(run)
     }
 
     /// Run a text prompt with the resident block draft (SW-F360) on the Qwen35 target: the

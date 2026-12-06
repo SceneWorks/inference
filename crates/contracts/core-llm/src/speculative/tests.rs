@@ -1889,3 +1889,201 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
         );
     }
 }
+
+#[test]
+fn gemma4_31b_dual_draft_preference_table_and_auto_fallback() {
+    use crate::{
+        gemma4_31b_draft_preference, gemma4_31b_preferred_proposer, resolve_auto_candidates,
+        AutoCandidateContext, DecodeBackend, ProposerCapabilities, ProposerKind,
+        ResidentQuantization as R, SpeculativeProposer, TextLlmCapabilities,
+    };
+
+    // Backend + tier lookup table covers MLX, CandleCuda, CandleCpu and agrees with
+    // AUTO_BLOCK_DRAFT_DECISIONS on every shared tier.
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, R::Dense),
+        SpeculativeProposer::BlockDraft
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, R::Bits(8)),
+        SpeculativeProposer::BlockDraft
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, R::Bits(4)),
+        SpeculativeProposer::DraftModel
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, R::Nvfp4),
+        SpeculativeProposer::DraftModel
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::Mlx, R::Dense),
+        SpeculativeProposer::BlockDraft
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::Mlx, R::Bits(8)),
+        SpeculativeProposer::DraftModel
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::Mlx, R::Bits(4)),
+        SpeculativeProposer::DraftModel
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCpu, R::Dense),
+        SpeculativeProposer::DraftModel
+    );
+    assert!(gemma4_31b_draft_preference(DecodeBackend::Mlx, "bf16").is_some());
+    assert!(gemma4_31b_draft_preference(DecodeBackend::CandleCuda, "bf16").is_some());
+    assert!(gemma4_31b_draft_preference(DecodeBackend::CandleCpu, "f32").is_some());
+
+    let dual_caps = TextLlmCapabilities {
+        speculative: vec![
+            ProposerCapabilities {
+                proposer: SpeculativeProposer::DraftModel,
+                max_depth: 8,
+                recommended_depth: 4,
+            },
+            ProposerCapabilities {
+                proposer: SpeculativeProposer::BlockDraft,
+                max_depth: 7,
+                recommended_depth: 7,
+            },
+            ProposerCapabilities {
+                proposer: SpeculativeProposer::PromptLookup,
+                max_depth: 4,
+                recommended_depth: 4,
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Prefer BlockDraft (e.g. MLX bf16 / CUDA bf16): BlockDraft > DraftModel > PromptLookup > None
+    let prefer_block = resolve_auto_candidates(
+        &dual_caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: true,
+            auto_prefers_draft_model: false,
+            draft_context: 4096,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        prefer_block.kinds(),
+        vec![
+            ProposerKind::BlockDraft,
+            ProposerKind::DraftModel,
+            ProposerKind::PromptLookup,
+            ProposerKind::None,
+        ]
+    );
+
+    // If preferred BlockDraft is withheld by admission, automatically falls back to DraftModel.
+    let block_withheld = resolve_auto_candidates(
+        &dual_caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: true,
+            block_draft_withheld: true,
+            draft_context: 4096,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        block_withheld.kinds(),
+        vec![
+            ProposerKind::DraftModel,
+            ProposerKind::PromptLookup,
+            ProposerKind::None,
+        ]
+    );
+
+    // Prefer DraftModel (e.g. MLX q4/q8, CUDA q4/nvfp4, CPU): DraftModel > BlockDraft > PromptLookup > None
+    let prefer_assistant = resolve_auto_candidates(
+        &dual_caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            auto_prefers_draft_model: true,
+            draft_context: 4096,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        prefer_assistant.kinds(),
+        vec![
+            ProposerKind::DraftModel,
+            ProposerKind::BlockDraft,
+            ProposerKind::PromptLookup,
+            ProposerKind::None,
+        ]
+    );
+
+    // If preferred DraftModel is withheld (or exceeds draft context), falls back to BlockDraft.
+    let draft_withheld = resolve_auto_candidates(
+        &dual_caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            auto_prefers_draft_model: true,
+            draft_model_withheld: true,
+            draft_context: 4096,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        draft_withheld.kinds(),
+        vec![
+            ProposerKind::BlockDraft,
+            ProposerKind::PromptLookup,
+            ProposerKind::None,
+        ]
+    );
+
+    let draft_oom_context = resolve_auto_candidates(
+        &dual_caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            auto_prefers_draft_model: true,
+            draft_context: 64,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        draft_oom_context.kinds(),
+        vec![
+            ProposerKind::BlockDraft,
+            ProposerKind::PromptLookup,
+            ProposerKind::None,
+        ]
+    );
+
+    // Regression check: when `auto_prefers_block_draft`, `auto_prefers_draft_model`, and
+    // `block_draft_withheld` are all true, `DraftModel` must appear exactly once (never duplicated).
+    let all_three = resolve_auto_candidates(
+        &dual_caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: true,
+            auto_prefers_draft_model: true,
+            block_draft_withheld: true,
+            draft_context: 4096,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        all_three.kinds(),
+        vec![
+            ProposerKind::DraftModel,
+            ProposerKind::PromptLookup,
+            ProposerKind::None,
+        ]
+    );
+}
