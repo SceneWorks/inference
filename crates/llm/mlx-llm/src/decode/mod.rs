@@ -15,6 +15,7 @@ pub mod block_draft;
 pub mod cancel;
 pub mod continuous;
 pub mod engine;
+pub mod gemma4_assistant;
 pub mod image_encoding;
 pub mod observe;
 pub mod prefix;
@@ -36,6 +37,12 @@ pub use engine::{
     Pipelining, Proposal, ProposeContext, Proposer, RewindableConstraintMask, Rollback,
     SampledToken, SnapshotRollback, SpeculativePrompt, SpeculativeRun, SpeculativeTarget,
     StepTarget, TargetOutput, TokenSampler, TruncateRollback,
+};
+pub use gemma4_assistant::{
+    generate_gemma4_assistant_batch, generate_gemma4_assistant_batch_prefilled,
+    prefill_gemma4_assistant_batch, AssistantBatchOutput, AssistantBatchSlot,
+    Gemma4AssistantProposer, Gemma4AssistantRollback, Gemma4AssistantTarget,
+    PrefilledAssistantBatch,
 };
 pub use prefix::{
     generate_cached, generate_cached_with, prefill_restored, prefill_restored_with_plan,

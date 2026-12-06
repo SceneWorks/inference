@@ -46,6 +46,9 @@ mod contract_roundtrip;
 #[path = "draft_model.rs"]
 mod draft_model;
 
+#[path = "gemma4_assistant.rs"]
+mod gemma4_assistant;
+
 #[path = "gemma4_decoder.rs"]
 mod gemma4_decoder;
 

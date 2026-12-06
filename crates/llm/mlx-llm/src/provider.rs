@@ -38,25 +38,28 @@ use core_llm::DraftReport;
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 
-use crate::config::{Architecture, ModelConfig};
+use crate::config::{Architecture, BidirectionalAttention, ModelConfig};
 #[cfg(any(test, feature = "campaign"))]
 use crate::decode::CancelFlag;
 #[cfg(feature = "campaign")]
-use crate::decode::{generate_batch, BatchRequest, GenerationOutput};
+use crate::decode::{generate_batch, GenerationOutput};
 use crate::decode::{
-    generate_speculative, generate_with_observer, prefill_restored_with_plan, BlockDraftProposer,
-    Boundary, ConstraintMask, Decode, DraftModelProposer, DynCacheTarget, EngineOptions,
-    FinishReason, GenerationConfig, MtpBoundary, MtpProposer, NgramProposer, NoProposer,
-    PrefixCache, PrefixPrefill, PrefixRestoreOutcome, PrefixStats, Proposer,
-    Qwen35MtpMultimodalPrompt, RewindableConstraintMask, SpeculativePrompt, SpeculativeRun,
-    SpeculativeTarget, StreamEvent, TappedQwen35,
+    generate_gemma4_assistant_batch, generate_speculative, generate_with_observer,
+    prefill_restored_with_plan, AssistantBatchSlot, BatchRequest, BlockDraftProposer, Boundary,
+    ConstraintMask, Decode, DraftModelProposer, DynCacheTarget, EngineOptions, FinishReason,
+    Gemma4AssistantProposer, Gemma4AssistantTarget, GenerationConfig, MtpBoundary, MtpProposer,
+    NgramProposer, NoProposer, PrefixCache, PrefixPrefill, PrefixRestoreOutcome, PrefixStats,
+    Proposer, Qwen35MtpMultimodalPrompt, RewindableConstraintMask, SpeculativePrompt,
+    SpeculativeRun, SpeculativeTarget, StreamEvent, TappedQwen35,
 };
 use crate::error::to_core;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
 use crate::models::{
-    BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Qwen35Cache,
-    Qwen35Config, Qwen35Model, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
+    is_gemma4_assistant_dir, read_num_assistant_tokens, BlockDraftPrefixSnapshot, CausalLm,
+    Gemma4AssistantConfig, Gemma4AssistantDraft, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
+    Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
+    DEFAULT_NUM_ASSISTANT_TOKENS,
 };
 use crate::primitives::attention::{prefill_attention_tile_bytes, SDPA_MAX_FUSED_QLEN};
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
@@ -1449,6 +1452,8 @@ pub struct LlamaProvider {
     /// named a compatible one ([`LoadSpec::draft_source`]); `draft_model` is advertised exactly
     /// then. A second decoder with its own cache per request, driven as a proposer by the engine.
     draft: Option<ResidentDraft>,
+    /// The resident Google Gemma 4 assistant draft (SW-7411), sharing the target's KV cache.
+    assistant_draft: Option<ResidentGemma4Assistant>,
     /// The resident block draft for `block_draft` speculation (SW-F360), present iff the load's
     /// [`LoadSpec::draft_source`] names a block-draft checkpoint (its `architectures`) that fits
     /// this target; `block_draft` is advertised exactly then.
@@ -1492,6 +1497,13 @@ impl<F: FnOnce() -> CoreResult<()>> Drop for LoadFailureFence<F> {
     }
 }
 
+/// A resident Gemma 4 assistant draft (`Gemma4AssistantForCausalLM`, SW-7411).
+struct ResidentGemma4Assistant {
+    draft: Gemma4AssistantDraft,
+    report: core_llm::DecodeDraft,
+    context: usize,
+}
+
 /// A draft model resident beside its target (sc-24436).
 struct ResidentDraft {
     /// The draft decoder.
@@ -1515,13 +1527,19 @@ struct ResidentBlockDraft {
     report: core_llm::DecodeDraft,
 }
 
-/// A named draft's load bytes: a block draft (its `architectures`, SW-F360) priced by the shared
+/// A named draft's load bytes: a Gemma 4 assistant (`gemma4_assistant`, SW-7411), a block draft
+/// (its `architectures`, SW-F360) priced by the shared
 /// [`core_llm::BlockDraftConfig::load_bytes_with_shadow_head`] at its requested precision (plus
 /// any dense-target quantized shadow `lm_head`) — its group-by-group load
 /// ([`crate::models::BlockDraft::load`]) plus that load's pacing slack — any other draft by the
 /// ordinary load estimate.
 fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
     let dir = spec.source_path();
+    if is_gemma4_assistant_dir(dir) {
+        let bytes = Gemma4AssistantConfig::required_bytes_for_dir(dir)
+            .map_err(|e| CoreError::Load(e.to_string()))?;
+        return Ok(bytes.saturating_add(MATERIALIZE_PACE_SLACK_BYTES));
+    }
     if core_llm::BlockDraftFormat::of_dir(dir).is_none() {
         return crate::load_memory::required_bytes(spec);
     }
@@ -2423,6 +2441,9 @@ impl LlamaProvider {
     /// with the reason in the load report, the target unaffected either way (sc-24436, E2).
     fn attach_draft(&mut self, spec: &LoadSpec) {
         let source_path = spec.source_path();
+        if is_gemma4_assistant_dir(source_path) {
+            return self.attach_gemma4_assistant(spec);
+        }
         if let Some(format) = core_llm::BlockDraftFormat::of_dir(source_path) {
             return self.attach_block_draft(spec, format);
         }
@@ -2465,6 +2486,70 @@ impl LlamaProvider {
             recommended_depths(),
         );
         self.draft = draft;
+        self.load_report.draft = Some(report);
+    }
+
+    fn has_gemma4_assistant(&self) -> bool {
+        self.assistant_draft.is_some()
+    }
+
+    fn gemma4_assistant_draft(&self) -> Option<(&Gemma4AssistantDraft, &core_llm::DecodeDraft)> {
+        self.assistant_draft.as_ref().map(|a| (&a.draft, &a.report))
+    }
+
+    /// Load a `Gemma4AssistantForCausalLM` draft beside a Gemma 4 `CausalLm` target (SW-7411),
+    /// validating backbone hidden size, vocabulary, and shared KV head/dim compatibility
+    /// independently of vendor/org build (E9).
+    fn attach_gemma4_assistant(&mut self, spec: &LoadSpec) {
+        let source_path = spec.source_path();
+        let source = source_path.to_string_lossy().into_owned();
+        let mut assistant_depth =
+            read_num_assistant_tokens(source_path).unwrap_or(DEFAULT_NUM_ASSISTANT_TOKENS);
+        let outcome = (|| -> std::result::Result<ResidentGemma4Assistant, String> {
+            let Decoder::Causal(target) = &self.model else {
+                return Err(core_llm::draft_refusal(
+                    "gemma4_assistant requires a Gemma 4 causal decoder target",
+                ));
+            };
+            if target.gemma4_shared_kv_layers().is_none() {
+                return Err(core_llm::draft_refusal(
+                    "gemma4_assistant requires a Gemma 4 target model",
+                ));
+            }
+            let cfg =
+                Gemma4AssistantConfig::from_dir(source_path).map_err(core_llm::draft_refusal)?;
+            if let Some(mismatch) =
+                cfg.target_mismatches(target.config(), Some(self.tokenizer.vocab_size()))
+            {
+                return Err(core_llm::draft_refusal(mismatch));
+            }
+            let draft = Gemma4AssistantDraft::from_dir(source_path)
+                .map_err(core_llm::draft_load_refusal)?;
+            let context = draft.config().text_config.max_position_embeddings;
+            Ok(ResidentGemma4Assistant {
+                draft,
+                report: core_llm::DecodeDraft {
+                    source: source.clone(),
+                    format: "gemma4_assistant".into(),
+                    precision: "bf16".into(),
+                },
+                context,
+            })
+        })();
+        let max_depth = core_llm::verify_depth_bound(&self.descriptor.capabilities).max(1) as usize;
+        assistant_depth = assistant_depth.clamp(1, max_depth);
+        let depths = core_llm::RecommendedDepths {
+            draft_model: assistant_depth as u32,
+            ..*recommended_depths()
+        };
+        let (assistant, report) = core_llm::settle_draft(
+            source,
+            outcome,
+            &mut self.descriptor.capabilities,
+            &mut self.load_report.fallbacks,
+            &depths,
+        );
+        self.assistant_draft = assistant;
         self.load_report.draft = Some(report);
     }
 
@@ -2856,6 +2941,7 @@ impl LlamaProvider {
             prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
             speculative_default: core_llm::defaults::MLX.speculative,
             draft: None,
+            assistant_draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport {
                 fallbacks: load_fallbacks,
@@ -2993,6 +3079,7 @@ impl LlamaProvider {
             prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
             speculative_default: core_llm::defaults::MLX.speculative,
             draft: None,
+            assistant_draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
@@ -3139,6 +3226,7 @@ impl LlamaProvider {
             prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
             speculative_default: core_llm::defaults::MLX.speculative,
             draft: None,
+            assistant_draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
@@ -4538,15 +4626,24 @@ impl LlamaProvider {
         }
         match &self.model {
             Decoder::Causal(_) => {
+                let spec = req.speculative_or(self.speculative_default);
+                let spec_ok = spec == core_llm::Speculative::Off
+                    || (self.has_gemma4_assistant()
+                        && matches!(
+                            spec,
+                            core_llm::Speculative::Auto
+                                | core_llm::Speculative::Proposer {
+                                    proposer: SpeculativeProposer::DraftModel,
+                                    ..
+                                }
+                        ));
                 (self.gemma4_vision.is_some()
                     || (collect_images(&req.messages).is_empty()
                         && collect_videos(&req.messages).is_empty()))
                     && req.constraint.is_none()
                     && req.tools.is_empty()
                     && req.stop.is_empty()
-                    // The batched decode has no proposer: a request that resolves to speculation runs on
-                    // its own through the engine, never a silent plain decode (epic sc-24432 E2).
-                    && req.speculative_or(self.speculative_default) == core_llm::Speculative::Off
+                    && spec_ok
             }
             Decoder::Qwen35(model) => {
                 model.is_continuous_capable()
@@ -4650,13 +4747,464 @@ impl LlamaProvider {
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         match &self.model {
-            Decoder::Causal(model) => self.generate_causal_batch(model, reqs, indices, on_event),
+            Decoder::Causal(model) => {
+                if !self.has_gemma4_assistant() {
+                    return self.generate_causal_batch(model, reqs, indices, on_event);
+                }
+                let mut plain_indices = Vec::new();
+                let mut assistant_indices = Vec::new();
+                for &i in indices {
+                    if reqs[i].speculative_or(self.speculative_default)
+                        == core_llm::Speculative::Off
+                    {
+                        plain_indices.push(i);
+                    } else {
+                        assistant_indices.push(i);
+                    }
+                }
+                let mut results = Vec::new();
+                if plain_indices.len() >= 2 {
+                    results.extend(self.generate_causal_batch(
+                        model,
+                        reqs,
+                        &plain_indices,
+                        on_event,
+                    ));
+                }
+                if assistant_indices.len() >= 2 {
+                    results.extend(self.generate_gemma4_assistant_batch_for_provider(
+                        model,
+                        reqs,
+                        &assistant_indices,
+                        on_event,
+                    ));
+                }
+                results
+            }
             Decoder::Qwen35(model) => {
                 let results = self.generate_qwen35_batch(model, reqs, indices, on_event);
                 self.release_qwen4_request();
                 results
             }
         }
+    }
+
+    /// Decode a batch of Gemma 4 text/multimodal requests together through Google's assistant
+    /// draft (`generate_gemma4_assistant_batch`, SW-7411 AC1/E6).
+    fn generate_gemma4_assistant_batch_for_provider(
+        &self,
+        model: &CausalLm,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let Some((assistant, draft_report)) = self.gemma4_assistant_draft() else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        struct PreparedAssistantBatchSlot {
+            orig_index: usize,
+            opens_thinking: bool,
+            prompt_ids: Vec<i32>,
+            multimodal: Option<(mlx_rs::Array, Vec<i32>, Option<Vec<i32>>)>,
+            depth: usize,
+            max_depth: usize,
+            speculative_mode: core_llm::Speculative,
+            adaptive_plan: Option<core_llm::AutoSpeculativePlan>,
+            seed: u64,
+        }
+        let available = core_llm::operational_memory_override().and_then(|operational| {
+            core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), operational)
+        });
+        let available = match available {
+            Ok(avail) => avail,
+            Err(error) => {
+                for &i in indices {
+                    results.push((i, Err(CoreError::InvalidRequest(error.to_string()))));
+                }
+                return results;
+            }
+        };
+        let draft_context = self.draft_context();
+        let default_depth = self
+            .descriptor
+            .capabilities
+            .proposer(SpeculativeProposer::DraftModel)
+            .map_or(DEFAULT_NUM_ASSISTANT_TOKENS as u32, |c| c.recommended_depth);
+        let max_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities).max(1);
+        let uses_bidir = model
+            .config()
+            .gemma4
+            .as_ref()
+            .is_some_and(|g| g.bidirectional == Some(BidirectionalAttention::Vision));
+        let (vis_img, vis_vid) = self.gemma4_vision.as_ref().map_or((None, None), |v| {
+            (Some(v.tokens.image_token_id), v.tokens.video_token_id)
+        });
+
+        let mut admitted: Vec<PreparedAssistantBatchSlot> = Vec::new();
+        let mut required_total = 0_u64;
+
+        for &i in indices {
+            let req = &reqs[i];
+            let prep = (|| -> CoreResult<Option<PreparedAssistantBatchSlot>> {
+                self.validate(req)?;
+                if req.cancel.is_cancelled() {
+                    return Err(CoreError::Canceled);
+                }
+                let requested = req.speculative_or(self.speculative_default);
+                let (depth, mut max_depth, mut adaptive_plan) = match requested {
+                    core_llm::Speculative::Auto => {
+                        let cap_max = self
+                            .descriptor
+                            .capabilities
+                            .proposer(SpeculativeProposer::DraftModel)
+                            .map_or(max_bound, |c| c.max_depth.clamp(default_depth, max_bound));
+                        let rec = default_depth.clamp(1, cap_max);
+                        let plan = core_llm::AutoSpeculativePlan {
+                            candidates: vec![
+                                core_llm::AutoCandidate {
+                                    proposer: ProposerKind::DraftModel,
+                                    recommended_depth: rec,
+                                    max_depth: cap_max,
+                                },
+                                core_llm::AutoCandidate::plain(),
+                            ],
+                            fallbacks: Vec::new(),
+                        };
+                        (rec as usize, cap_max as usize, Some(plan))
+                    }
+                    core_llm::Speculative::Proposer {
+                        proposer: SpeculativeProposer::DraftModel,
+                        depth,
+                    } => {
+                        let resolved = if depth == 0 {
+                            default_depth
+                        } else {
+                            depth.clamp(1, max_bound)
+                        } as usize;
+                        (resolved, resolved, None)
+                    }
+                    _ => return Ok(None),
+                };
+
+                let _progress = req.install_progress();
+                let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
+                    if self.gemma4_vision.is_some() {
+                        (collect_images(&req.messages), collect_videos(&req.messages))
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                let has_media =
+                    self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
+                let msgs = self.vision_messages(&req.messages, &videos, false)?;
+                let (_prompt, prompt_ids, opens_thinking) =
+                    self.render_prompt_with_segments(req, &msgs)?;
+                let (admitted_prompt, vision_ws) = if has_media {
+                    self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
+                } else {
+                    (prompt_ids.len(), 0)
+                };
+                let vision_workspace = vision_ws
+                    .checked_add(request_media_workspace_bytes(&req.messages)?)
+                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
+                let max_context = self.descriptor.capabilities.max_context_tokens;
+                validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
+
+                if draft_context > 0 {
+                    let base_len = admitted_prompt
+                        .saturating_add(req.max_new_tokens as usize)
+                        .saturating_add(1);
+                    if base_len.saturating_add(depth) > draft_context {
+                        return Ok(None);
+                    }
+                    let ctx_cap = draft_context.saturating_sub(base_len);
+                    if max_depth > ctx_cap {
+                        max_depth = ctx_cap.max(depth);
+                        if let Some(plan) = adaptive_plan.as_mut() {
+                            *plan = plan.clone().clamped_to(max_depth as u32);
+                        }
+                    }
+                }
+                let check_mem = |width: usize| -> CoreResult<Option<u64>> {
+                    let route = SpeculativeRoute::DraftModel { width };
+                    let req_bytes = self
+                        .speculative_request_bytes(
+                            route,
+                            None,
+                            admitted_prompt,
+                            req.max_new_tokens,
+                            vision_workspace,
+                        )
+                        .ok_or_else(|| {
+                            CoreError::InvalidRequest("request memory estimate overflow".into())
+                        })?;
+                    let total = required_total.saturating_add(req_bytes);
+                    if core_llm::admit_request_memory_with_geometry(
+                        admitted_prompt,
+                        req.max_new_tokens,
+                        max_context,
+                        total,
+                        available,
+                    )
+                    .is_ok()
+                    {
+                        Ok(Some(total))
+                    } else {
+                        Ok(None)
+                    }
+                };
+                let total = if let Some(total) = check_mem(max_depth)? {
+                    total
+                } else if max_depth > depth {
+                    max_depth = depth;
+                    if let Some(plan) = adaptive_plan.as_mut() {
+                        *plan = plan.clone().clamped_to(max_depth as u32);
+                    }
+                    match check_mem(depth)? {
+                        Some(total) => total,
+                        None => return Ok(None),
+                    }
+                } else {
+                    return Ok(None);
+                };
+
+                let multimodal = if has_media {
+                    let g4 = self.prepare_gemma4_vision(&prompt_ids, req)?;
+                    validate_context_window(
+                        max_context,
+                        g4.expanded_ids.len(),
+                        req.max_new_tokens,
+                    )?;
+                    let blocks = uses_bidir
+                        .then(|| {
+                            crate::models::llama::gemma4_vision_block_ids(
+                                &g4.expanded_ids,
+                                vis_img,
+                                vis_vid,
+                            )
+                        })
+                        .flatten();
+                    Some((g4.embeds, g4.expanded_ids, blocks))
+                } else {
+                    None
+                };
+
+                required_total = total;
+                let seed = req.seed.unwrap_or_else(crate::decode::stream::default_seed);
+                Ok(Some(PreparedAssistantBatchSlot {
+                    orig_index: i,
+                    opens_thinking,
+                    prompt_ids,
+                    multimodal,
+                    depth,
+                    max_depth,
+                    speculative_mode: requested,
+                    adaptive_plan,
+                    seed,
+                }))
+            })();
+            match prep {
+                Ok(Some(slot)) => admitted.push(slot),
+                Ok(None) => {}
+                Err(error) => results.push((i, Err(error))),
+            }
+        }
+        if admitted.len() < 2 {
+            return results;
+        }
+        if let Err(error) = self.note_execution_stream() {
+            let msg = error.to_string();
+            results.extend(
+                admitted
+                    .into_iter()
+                    .map(|s| (s.orig_index, Err(to_core(crate::Error::Msg(msg.clone()))))),
+            );
+            return results;
+        }
+
+        let fused_start = crate::primitives::fused::fused_tally();
+        let thinking_active = self.descriptor.capabilities.supports_thinking;
+        let halts = admitted
+            .iter()
+            .map(|_| std::cell::Cell::new(false))
+            .collect::<Vec<_>>();
+        let mut pipelines = admitted
+            .iter()
+            .map(|s| {
+                TextPipeline::new(
+                    &self.tokenizer,
+                    self.thinking_segmenter(s.opens_thinking),
+                    None,
+                    StopMatcher::new(Vec::new()),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let batch_slots: Vec<AssistantBatchSlot> = admitted
+            .iter()
+            .map(|s| {
+                let req = &reqs[s.orig_index];
+                AssistantBatchSlot {
+                    request: BatchRequest {
+                        prompt_ids: s.prompt_ids.clone(),
+                        sampling: SamplingParams::from(&req.sampling),
+                        seed: Some(s.seed),
+                        max_new_tokens: req.max_new_tokens as usize,
+                        stop_tokens: self.stop_tokens.clone(),
+                    },
+                    draft_depth: s.depth,
+                    max_draft_depth: s.max_depth,
+                    speculative_mode: s.speculative_mode,
+                    adaptive_plan: s.adaptive_plan.clone(),
+                    multimodal: s.multimodal.clone(),
+                    cancel: req.cancel.clone(),
+                }
+            })
+            .collect();
+
+        let _progress = core_llm::install_generation_batch_progress(
+            admitted.iter().map(|s| reqs[s.orig_index].progress.clone()),
+        );
+        let cancel_flag = crate::decode::CancelFlag::new();
+        let outcomes = generate_gemma4_assistant_batch(
+            model,
+            assistant,
+            &batch_slots,
+            &cancel_flag,
+            &mut |b, event| {
+                if let StreamEvent::Token { id, .. } = event {
+                    let index = admitted[b].orig_index;
+                    pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
+                }
+            },
+        )
+        .map_err(to_core);
+
+        let outputs = match outcomes {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                let msg = error.to_string();
+                let mut err_opt = Some(error);
+                for s in &admitted {
+                    let err = err_opt
+                        .take()
+                        .unwrap_or_else(|| CoreError::Msg(msg.clone()));
+                    results.push((s.orig_index, Err(err)));
+                }
+                return results;
+            }
+        };
+
+        let fused_path = crate::primitives::fused::fused_tally()
+            .since(&fused_start)
+            .path_report();
+        for ((s, (pipeline, halt)), out) in admitted
+            .iter()
+            .zip(pipelines.into_iter().zip(&halts))
+            .zip(outputs)
+        {
+            let (streamed, thinking_buf, _) =
+                pipeline.finish(halt, false, &mut |e| on_event(s.orig_index, e));
+            let text = if thinking_active {
+                Ok(streamed)
+            } else {
+                let ids: Vec<u32> = out.output.tokens.iter().map(|&t| t as u32).collect();
+                self.tokenizer.decode(&ids, true)
+            };
+            let text = match text {
+                Ok(text) => text,
+                Err(error) => {
+                    results.push((s.orig_index, Err(error)));
+                    continue;
+                }
+            };
+            let finish = if halt.get() {
+                CoreFinish::Stop
+            } else {
+                map_finish(out.output.finish_reason)
+            };
+            let usage = Usage {
+                prompt_tokens: out.prompt_len as u32,
+                generated_tokens: out.output.tokens.len() as u32,
+            };
+            let sampler_label = out
+                .sampler_path
+                .map_or_else(|| "none".to_string(), |p| p.to_string());
+            let (prefix_path, prefix_reason) = prefix_path_for(
+                self.prefix.borrow().budget_bytes() > 0,
+                out.multimodal,
+                false,
+            );
+            let initial_proposer = out.adaptive_speculative.initial_proposer;
+            let decode_report = core_llm::DecodeReport {
+                path: "continuous".into(),
+                proposer: initial_proposer,
+                draft_tokens: (initial_proposer != ProposerKind::None).then_some(s.depth as u32),
+                draft: Some(draft_report.clone()),
+                sampler: sampler_label,
+                kv_cache: "growing".into(),
+                attention: "gqa".into(),
+                cuda_graphs: core_llm::CudaGraphsReport {
+                    enabled: false,
+                    path: "none".into(),
+                    ..core_llm::CudaGraphsReport::default()
+                },
+                graph_path: "none".into(),
+                nvfp4_projections: core_llm::PathReport {
+                    path: "none".into(),
+                    reason: None,
+                },
+                fused_primitives: fused_path.clone(),
+                target_forwards: out.target_forwards,
+                prefill_forwards: out.prefill_forwards,
+                proposed_tokens: out.proposed_tokens,
+                accepted_tokens: out.accepted_tokens,
+                verify_steps: out.verify_steps,
+                replay_forwards: 0,
+                discarded_forwards: 0,
+                speculative_demoted_at: out.speculative_demoted_at,
+                speculative_monitor: out.speculative_monitor,
+                prefix_hit_tokens: 0,
+                prefix_cache: core_llm::PathReport {
+                    path: prefix_path.into(),
+                    reason: prefix_reason.map(str::to_string),
+                },
+                prefix_checkpoints: None,
+                adaptive_speculative: Some(out.adaptive_speculative),
+                fallbacks: Vec::new(),
+                tree_verify: None,
+                draft_time: out.draft_time,
+                phase_timings: out.phase_timings,
+            };
+            on_event(
+                s.orig_index,
+                CoreEvent::Done {
+                    finish_reason: finish,
+                    usage,
+                },
+            );
+            results.push((
+                s.orig_index,
+                Ok((
+                    TextLlmOutput {
+                        text,
+                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                        tool_calls: Vec::new(),
+                        usage,
+                        mtp: None,
+                        timings: None,
+                        decode: Some(decode_report),
+                        kv_cache: None,
+                        finish_reason: Some(finish),
+                    },
+                    BatchExecutionMeta {
+                        resolved_seed: s.seed,
+                        prompt_len: out.prompt_len,
+                    },
+                )),
+            ));
+        }
+        results
     }
 
     fn generate_causal_batch(
@@ -6060,7 +6608,7 @@ impl LlamaProvider {
         let has_mtp =
             !flags.mtp_withheld && matches!(&self.model, Decoder::Qwen35(m) if m.has_mtp());
         let has_block = self.block_draft.is_some() && matches!(&self.model, Decoder::Qwen35(_));
-        let has_draft = self.draft.is_some();
+        let has_draft = self.draft.is_some() || self.assistant_draft.is_some();
         plan.candidates.retain(|c| match c.proposer {
             ProposerKind::Mtp => has_mtp && !gemma4_mm_request,
             ProposerKind::BlockDraft => has_block && !gemma4_mm_request,
@@ -6797,7 +7345,7 @@ impl LlamaProvider {
                     },
                 );
             }
-            if qwen4 && auto_exhausted && route.proposer_kind() == ProposerKind::PromptLookup {
+            if auto_exhausted && route.proposer_kind() == ProposerKind::PromptLookup {
                 drop(compressed_outcome);
                 drop(_progress);
                 return self.generate_resolving(
@@ -7317,47 +7865,83 @@ impl LlamaProvider {
                         self.gemma4_vision.as_ref().map_or((None, None), |v| {
                             (Some(v.tokens.image_token_id), v.tokens.video_token_id)
                         });
-                    let logits = model
-                        .decode_logits_from_embeds_mm(
-                            &m.embeds,
-                            &m.expanded_ids,
-                            vis_img,
-                            vis_vid,
-                            &mut cache,
-                            0,
+                    let options = EngineOptions {
+                        constraint: json_mask
+                            .as_mut()
+                            .map(|m| m as &mut dyn RewindableConstraintMask),
+                        should_stop: should_stop_opt,
+                        delivered: Some(&delivered),
+                        prefill_clock: None,
+                        speculative_mode,
+                        tree_rows,
+                        adaptive_plan: engine_adaptive_plan.clone(),
+                        provisioned_max_depth: Some(provisioned_width),
+                        plain_reason: plain_reason.clone(),
+                        ..EngineOptions::default()
+                    };
+                    if let (ProposerKind::DraftModel, Some((assistant, _))) =
+                        (route.proposer_kind(), self.gemma4_assistant_draft())
+                    {
+                        let (hidden, logits) = model
+                            .decode_hidden_and_last_logits_from_embeds_mm(
+                                &m.embeds,
+                                &m.expanded_ids,
+                                vis_img,
+                                vis_vid,
+                                &mut cache,
+                                0,
+                            )
+                            .map_err(to_core)?;
+                        let target = Gemma4AssistantTarget::new(model).map_err(to_core)?;
+                        target.capture_shared_kv(&cache).map_err(to_core)?;
+                        let mut proposer =
+                            Gemma4AssistantProposer::new(assistant, provisioned_width);
+                        generate_speculative(
+                            &target,
+                            &mut proposer,
+                            SpeculativePrompt::Prefilled {
+                                cache: &mut cache,
+                                logits,
+                                hidden: Some(hidden),
+                                history: &m.expanded_ids,
+                                position_delta: 0,
+                            },
+                            &config,
+                            width,
+                            &req.cancel,
+                            &mut sink,
+                            options,
                         )
-                        .map_err(to_core)?;
-                    generate_speculative(
-                        model,
-                        &mut *route
-                            .with_width(provisioned_width)
-                            .plain_proposer(self.draft.as_ref()),
-                        SpeculativePrompt::Prefilled {
-                            cache: &mut cache,
-                            logits,
-                            hidden: None,
-                            history: &m.expanded_ids,
-                            position_delta: 0,
-                        },
-                        &config,
-                        width,
-                        &req.cancel,
-                        &mut sink,
-                        EngineOptions {
-                            constraint: json_mask
-                                .as_mut()
-                                .map(|m| m as &mut dyn RewindableConstraintMask),
-                            should_stop: should_stop_opt,
-                            delivered: Some(&delivered),
-                            prefill_clock: None,
-                            speculative_mode,
-                            tree_rows,
-                            adaptive_plan: engine_adaptive_plan.clone(),
-                            provisioned_max_depth: Some(provisioned_width),
-                            plain_reason: plain_reason.clone(),
-                            ..EngineOptions::default()
-                        },
-                    )
+                    } else {
+                        let logits = model
+                            .decode_logits_from_embeds_mm(
+                                &m.embeds,
+                                &m.expanded_ids,
+                                vis_img,
+                                vis_vid,
+                                &mut cache,
+                                0,
+                            )
+                            .map_err(to_core)?;
+                        generate_speculative(
+                            model,
+                            &mut *route
+                                .with_width(provisioned_width)
+                                .plain_proposer(self.draft.as_ref()),
+                            SpeculativePrompt::Prefilled {
+                                cache: &mut cache,
+                                logits,
+                                hidden: None,
+                                history: &m.expanded_ids,
+                                position_delta: 0,
+                            },
+                            &config,
+                            width,
+                            &req.cancel,
+                            &mut sink,
+                            options,
+                        )
+                    }
                 }
                 // The campaign receipt producer (epic sc-20669): the observed plain decode — the
                 // measurement's own loop, on a dense or compressed (`packed`) cache, through the
@@ -7566,6 +8150,8 @@ impl LlamaProvider {
                         }
                         Decoder::Causal(model) => {
                             let model: &CausalLm = model;
+                            let use_assistant = route.proposer_kind() == ProposerKind::DraftModel
+                                && self.gemma4_assistant_draft().is_some();
                             let restore_outcome = if prefix_route {
                                 self.prefix
                                     .borrow_mut()
@@ -7581,24 +8167,57 @@ impl LlamaProvider {
                                     restore_time: Duration::ZERO,
                                 }
                             };
-                            let PrefixPrefill {
+                            let (
                                 mut cache,
                                 logits,
+                                hidden,
                                 fed_tokens,
                                 matched_kind,
                                 proposer_skipped_longer,
                                 restore_time,
                                 capture_time,
-                                ..
-                            } = prefill_restored_with_plan(
-                                model,
-                                restore_outcome,
-                                &prompt_ids,
-                                &kept_boundaries,
-                                false,
-                                &req.cancel,
-                            )
-                            .map_err(to_core)?;
+                            ) = if use_assistant {
+                                let target = Gemma4AssistantTarget::new(model).map_err(to_core)?;
+                                let prefill = prefill_restored_with_plan(
+                                    &target,
+                                    restore_outcome,
+                                    &prompt_ids,
+                                    &kept_boundaries,
+                                    true,
+                                    &req.cancel,
+                                )
+                                .map_err(to_core)?;
+                                (
+                                    prefill.cache,
+                                    prefill.logits,
+                                    prefill.hidden,
+                                    prefill.fed_tokens,
+                                    prefill.matched_kind,
+                                    prefill.proposer_skipped_longer,
+                                    prefill.restore_time,
+                                    prefill.capture_time,
+                                )
+                            } else {
+                                let prefill = prefill_restored_with_plan(
+                                    model,
+                                    restore_outcome,
+                                    &prompt_ids,
+                                    &kept_boundaries,
+                                    false,
+                                    &req.cancel,
+                                )
+                                .map_err(to_core)?;
+                                (
+                                    prefill.cache,
+                                    prefill.logits,
+                                    prefill.hidden,
+                                    prefill.fed_tokens,
+                                    prefill.matched_kind,
+                                    prefill.proposer_skipped_longer,
+                                    prefill.restore_time,
+                                    prefill.capture_time,
+                                )
+                            };
                             checkpoint_telemetry.restore_time = restore_time;
                             checkpoint_telemetry.capture_time = capture_time;
                             checkpoint_telemetry.matched_kind =
@@ -7613,24 +8232,49 @@ impl LlamaProvider {
                             if prefix_hit > 0 {
                                 prefix_path = "hit";
                             }
-                            let run = generate_speculative(
-                                model,
-                                &mut *route
-                                    .with_width(provisioned_width)
-                                    .plain_proposer(self.draft.as_ref()),
-                                SpeculativePrompt::Prefilled {
-                                    cache: &mut cache,
-                                    logits,
-                                    hidden: None,
-                                    history: &prompt_ids,
-                                    position_delta: 0,
-                                },
-                                &config,
-                                width,
-                                &req.cancel,
-                                &mut sink,
-                                options,
-                            );
+                            let run = if let (true, Some((assistant, _))) =
+                                (use_assistant, self.gemma4_assistant_draft())
+                            {
+                                let target = Gemma4AssistantTarget::new(model).map_err(to_core)?;
+                                target.capture_shared_kv(&cache).map_err(to_core)?;
+                                let mut proposer =
+                                    Gemma4AssistantProposer::new(assistant, provisioned_width);
+                                generate_speculative(
+                                    &target,
+                                    &mut proposer,
+                                    SpeculativePrompt::Prefilled {
+                                        cache: &mut cache,
+                                        logits,
+                                        hidden,
+                                        history: &prompt_ids,
+                                        position_delta: 0,
+                                    },
+                                    &config,
+                                    width,
+                                    &req.cancel,
+                                    &mut sink,
+                                    options,
+                                )
+                            } else {
+                                generate_speculative(
+                                    model,
+                                    &mut *route
+                                        .with_width(provisioned_width)
+                                        .plain_proposer(self.draft.as_ref()),
+                                    SpeculativePrompt::Prefilled {
+                                        cache: &mut cache,
+                                        logits,
+                                        hidden: None,
+                                        history: &prompt_ids,
+                                        position_delta: 0,
+                                    },
+                                    &config,
+                                    width,
+                                    &req.cancel,
+                                    &mut sink,
+                                    options,
+                                )
+                            };
                             if let (Ok(run), true) = (&run, keep_prefix) {
                                 let store_out = self
                                     .prefix
@@ -7814,6 +8458,11 @@ impl LlamaProvider {
         let out = run.output;
         let stats = run.stats;
         let mut report = run.report;
+        if report.proposer == ProposerKind::DraftModel {
+            if let Some((_, draft_meta)) = self.gemma4_assistant_draft() {
+                report.draft = Some(draft_meta.clone());
+            }
+        }
         // The request's resolution fallbacks join the engine's measured report (E2/E3), and so
         // does what the prefix cache restored. The engine counts a caller's prefill as its one
         // prefill forward: the boundary snapshot is taken inside it (sc-24446).
@@ -8341,8 +8990,15 @@ impl LlamaProvider {
         // cache that grows over the whole run plus the provisional drafts a step writes past the
         // committed tokens — and, when the draft is the hybrid, the checkpoint ring its proposal
         // window holds (sc-24435), armed for the same `width`: no snapshot, no replay.
-        let draft = match (route, self.draft.as_ref().map(|d| &d.model)) {
-            (SpeculativeRoute::DraftModel { width }, Some(draft)) => {
+        let draft = match (
+            route,
+            self.assistant_draft.as_ref(),
+            self.draft.as_ref().map(|d| &d.model),
+        ) {
+            (SpeculativeRoute::DraftModel { width }, Some(assistant), _) => {
+                assistant.draft.request_bytes(width)?
+            }
+            (SpeculativeRoute::DraftModel { width }, None, Some(draft)) => {
                 let mut geometry = draft.memory_geometry();
                 if let Decoder::Qwen35(m) = draft {
                     geometry.recurrent_bytes = geometry
@@ -8362,7 +9018,7 @@ impl LlamaProvider {
             // A block draft's request (SW-F360 E8): the tapped target rows it reads, its
             // window-bounded context and a step's transients — the shared pricing, its
             // activations at the target's priced compute element.
-            (SpeculativeRoute::BlockDraft { width }, _) => {
+            (SpeculativeRoute::BlockDraft { width }, _, _) => {
                 let cfg = self.block_draft.as_ref()?.model.config();
                 let element = self.model.memory_geometry().element_bytes;
                 // Qwen4 joins the rows of a long prompt's pieces, which copies them.
@@ -8441,7 +9097,11 @@ impl LlamaProvider {
 
     /// The resident draft's context window (`0`: no draft, or an unbounded one).
     fn draft_context(&self) -> usize {
-        self.draft.as_ref().map_or(0, |draft| draft.context)
+        self.assistant_draft
+            .as_ref()
+            .map(|assistant| assistant.context)
+            .or_else(|| self.draft.as_ref().map(|draft| draft.context))
+            .unwrap_or(0)
     }
 
     /// A `draft_model` route whose request — `prompt_tokens` + `max_new_tokens` and a step's
@@ -8524,9 +9184,11 @@ impl LlamaProvider {
             SpeculativePlan::Run {
                 proposer: SpeculativeProposer::DraftModel,
                 depth,
-            } if self.draft.is_some() => SpeculativeRoute::DraftModel {
-                width: depth as usize,
-            },
+            } if self.draft.is_some() || self.assistant_draft.is_some() => {
+                SpeculativeRoute::DraftModel {
+                    width: depth as usize,
+                }
+            }
             SpeculativePlan::Run {
                 proposer: SpeculativeProposer::DraftModel,
                 ..

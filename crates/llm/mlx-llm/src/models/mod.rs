@@ -9,6 +9,7 @@ pub mod block_draft;
 pub mod deepstack;
 pub mod dflash2;
 pub mod dspine;
+pub mod gemma4_assistant;
 pub mod gemma4_mm;
 pub mod gemma4_vision;
 pub mod gpt_bigcode;
@@ -25,6 +26,11 @@ pub use block_draft::{
 };
 pub use dflash2::DFlash2Draft;
 pub use dspine::{DSpineBlock, DSpineDraft};
+pub use gemma4_assistant::{
+    is_gemma4_assistant_dir, read_num_assistant_tokens, Gemma4AssistantConfig,
+    Gemma4AssistantDraft, Gemma4AssistantMaskedEmbedder, Gemma4AssistantSharedKv,
+    Gemma4AssistantTextConfig, DEFAULT_NUM_ASSISTANT_TOKENS,
+};
 pub use gemma4_mm::{
     Gemma4AudioConfig, Gemma4AudioEmbedder, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
     Gemma4VisionConfig, Gemma4VisionEmbedder,

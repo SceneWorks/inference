@@ -1075,6 +1075,7 @@ fn qwen35_provider(model: Qwen35Model) -> LlamaProvider {
         prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
         speculative_default: core_llm::defaults::MLX.speculative,
         draft: None,
+        assistant_draft: None,
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
         adapter_identity: None,
@@ -1114,6 +1115,7 @@ fn qwen35_moe_provider() -> LlamaProvider {
         prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
         speculative_default: core_llm::defaults::MLX.speculative,
         draft: None,
+        assistant_draft: None,
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
         adapter_identity: None,
@@ -9792,4 +9794,94 @@ fn gemma4_admission_prices_tiers_working_memory_and_refuses_before_work() {
             "tight request memory must refuse before inference: {err}"
         );
     }
+}
+
+#[test]
+fn gemma4_assistant_load_admission_and_auto_fallback_without_brand_bias() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/gemma4");
+    let asst_dir = testdata.join("tiny_31b_assistant");
+    let spec = LoadSpec {
+        source: testdata.join("tiny_31b").to_string_lossy().into_owned(),
+        draft_source: Some(asst_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let draft_spec = draft_load_spec(&spec, spec.draft_source.as_deref().unwrap());
+    let draft_bytes = draft_required_bytes(&draft_spec).unwrap();
+    let expected = crate::models::Gemma4AssistantConfig::required_bytes_for_dir(&asst_dir)
+        .unwrap()
+        .saturating_add(MATERIALIZE_PACE_SLACK_BYTES);
+    assert_eq!(draft_bytes, expected);
+
+    // Budget fitting target + assistant admits load; tight budget fitting target only refuses
+    // the draft cleanly without rejecting the target (AC2).
+    let target_bytes = 2 * 1024 * 1024;
+    match DraftPlan::admit(&spec, target_bytes, target_bytes + draft_bytes).unwrap() {
+        DraftPlan::Load(_) => {}
+        other => panic!(
+            "expected admitted assistant draft plan, got {}",
+            matches!(other, DraftPlan::Refused(_))
+        ),
+    }
+    match DraftPlan::admit(&spec, target_bytes, target_bytes + 1).unwrap() {
+        DraftPlan::Refused(report) => assert!(report.refusal.is_some()),
+        DraftPlan::Load(_) | DraftPlan::None => panic!("expected refused draft under tight budget"),
+    }
+
+    // Speculative::Auto prefers DraftModel on Gemma 4 when advertised, and withdraws cleanly to
+    // PromptLookup / Plain when no draft is installed or draft_model_withheld = true (AC2).
+    let mut caps = provider_descriptor().capabilities;
+    caps.speculative = vec![prompt_lookup_capabilities(8)];
+    let no_draft_plan = core_llm::resolve_auto_candidates(
+        &caps,
+        core_llm::AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            block_draft_withheld: false,
+            draft_model_withheld: false,
+            draft_context: 0,
+            prompt_tokens: 32,
+            max_new_tokens: 32,
+        },
+    );
+    assert_ne!(no_draft_plan.primary().proposer, ProposerKind::DraftModel);
+
+    let depths = core_llm::RecommendedDepths {
+        draft_model: 6,
+        ..*recommended_depths()
+    };
+    let mut fallbacks = Vec::new();
+    let (_kept, report) = core_llm::settle_draft(
+        "huihui-ai/Huihui-gemma-4-31B-it-assistant-draft".to_string(),
+        Ok(()),
+        &mut caps,
+        &mut fallbacks,
+        &depths,
+    );
+    assert!(report.refusal.is_none() && fallbacks.is_empty());
+
+    let auto_plan = core_llm::resolve_auto_candidates(
+        &caps,
+        core_llm::AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            block_draft_withheld: false,
+            draft_model_withheld: false,
+            draft_context: 262_144,
+            prompt_tokens: 32,
+            max_new_tokens: 32,
+        },
+    );
+    assert_eq!(auto_plan.primary().proposer, ProposerKind::DraftModel);
+    assert_eq!(auto_plan.primary().recommended_depth, 6);
+
+    let withheld_plan = core_llm::resolve_auto_candidates(
+        &caps,
+        core_llm::AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            block_draft_withheld: false,
+            draft_model_withheld: true,
+            draft_context: 262_144,
+            prompt_tokens: 32,
+            max_new_tokens: 32,
+        },
+    );
+    assert_ne!(withheld_plan.primary().proposer, ProposerKind::DraftModel);
 }
