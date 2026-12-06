@@ -1305,8 +1305,8 @@ impl<B: Flux3Backend> Flux3Dit<B> {
             };
             let mut x = x;
             if blocks.is_empty() && self.cfg.depth > 0 {
-                if let Some(streamed_x) =
-                    b.run_streamed_early_blocks(&self.state, mode, x.clone(), |idx, parts, cur| {
+                let Some(streamed_x) =
+                    b.run_streamed_early_blocks(&self.state, mode, x, |idx, parts, cur| {
                         let pag_placements = (mode == 0)
                             .then(|| {
                                 pag_layers.and_then(|layers| {
@@ -1343,9 +1343,14 @@ impl<B: Flux3Backend> Flux3Dit<B> {
                             pag_placements,
                         )
                     })?
-                {
-                    x = streamed_x;
-                }
+                else {
+                    return Err(CoreError::Msg(format!(
+                        "flux3: early blocks (mode {mode}) are not resident (depth={}) and backend returned no streamed execution",
+                        self.cfg.depth
+                    ))
+                    .into());
+                };
+                x = streamed_x;
             } else {
                 for (idx, block) in blocks.iter().enumerate() {
                     let pag_placements = (mode == 0)
@@ -1421,8 +1426,8 @@ impl<B: Flux3Backend> Flux3Dit<B> {
         let m = [expand(&mods[0])?, expand(&mods[1])?, expand(&mods[2])?];
         let depth = self.cfg.depth;
         if self.single_blocks.is_empty() && self.cfg.depth_single > 0 {
-            if let Some(streamed_h) =
-                b.run_streamed_single_blocks(&self.state, h.clone(), |idx, parts, cur| {
+            let Some(streamed_h) =
+                b.run_streamed_single_blocks(&self.state, h, |idx, parts, cur| {
                     let pag_placements = pag_layers.and_then(|layers| {
                         layers
                             .binary_search(&((depth + idx) as u32))
@@ -1455,9 +1460,14 @@ impl<B: Flux3Backend> Flux3Dit<B> {
                         pag_placements,
                     )
                 })?
-            {
-                h = streamed_h;
-            }
+            else {
+                return Err(CoreError::Msg(format!(
+                    "flux3: single blocks are not resident (depth_single={}) and backend returned no streamed execution",
+                    self.cfg.depth_single
+                ))
+                .into());
+            };
+            h = streamed_h;
         } else {
             for (idx, block) in self.single_blocks.iter().enumerate() {
                 let pag_placements = pag_layers.and_then(|layers| {

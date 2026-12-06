@@ -314,8 +314,12 @@ impl IrisRestorer {
         req: &TransformRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, RestorationPlan)> {
-        let attention_plan =
-            crate::memory_strategy::downstream_attention_plan(MODEL_ID, req.memory, &req.cancel)?;
+        let attention_plan = crate::memory_strategy::downstream_attention_plan(
+            MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+            &req.cancel,
+        )?;
         let plan = self.plan(req)?;
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
         // The driver's host planes (f32 canvases on the CPU heap, which count toward the iOS
@@ -571,6 +575,13 @@ impl Transform for IrisRestorer {
     }
 
     fn validate(&self, req: &TransformRequest) -> gen_core::Result<()> {
+        crate::memory_strategy::downstream_attention_plan(
+            MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+            &req.cancel,
+        )
+        .map_err(gen_core::Error::from)?;
         plan_request_metadata(req, self.geometry(), MODEL_ID).map(|_| ())
     }
 

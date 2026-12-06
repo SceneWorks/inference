@@ -558,6 +558,22 @@ impl InstantId {
                 value.quantize(bits)?;
             }
         }
+        if self.active_stream_window.is_some() {
+            // Arm ladder rung 4 LAST — after adapters, IP-Adapter K/V projections, and load-time
+            // quantization — so each streamed block captures the finished resident state.
+            let unet_file = mlx_gen_sdxl::resolve_unet_weight_file(root, DTYPE)?;
+            unet.arm_block_streams(
+                &WeightsSource::File(unet_file),
+                DTYPE,
+                self.reload.quant_bits,
+            );
+            if !unet.can_stream_blocks() {
+                return Err(Error::Msg(
+                    "instantid: arming ladder rung 4 left at least one Transformer2D without a re-openable block stream"
+                        .into(),
+                ));
+            }
+        }
         self.unet = Some(unet);
         self.identitynet = Some(identitynet);
         self.openpose = openpose;
@@ -1468,7 +1484,7 @@ impl InstantId {
                 mlx_rs::random::seed(req.seed)?;
                 let noise = mlx_rs::random::normal::<f32>(&latent_shape, None, None, None)?;
                 let init = multiply(&noise, scalar(sigmas[0]))?;
-                let spans = [0..sigmas.len().saturating_sub(1)];
+                let span = 0..sigmas.len().saturating_sub(1);
                 let preview = mlx_gen::PreviewSink::default();
                 mlx_gen::image_execution::with_primary_seed(req.seed, || {
                     mlx_gen_sdxl::pipeline::denoise_curated_planned(
@@ -1476,7 +1492,7 @@ impl InstantId {
                         Some(sampler_name),
                         &ms,
                         &sigmas,
-                        &spans,
+                        std::slice::from_ref(&span),
                         None,
                         init,
                         conditioning,
@@ -2328,6 +2344,10 @@ mod tests {
         )
         .unwrap();
         streamed.arm_block_streams(&mlx_gen::WeightsSource::File(path), Dtype::Float32, None);
+        assert!(
+            streamed.can_stream_blocks(),
+            "mlx instantid streamed UNet must arm every Transformer2D block stream"
+        );
 
         let x = Array::ones::<f32>(&[1, 8, 8, 4]).unwrap();
         let ctx_dim = cfg.cross_attention_dim[0];
@@ -2336,12 +2356,19 @@ mod tests {
             - 6 * cfg.addition_time_embed_dim.unwrap();
         let pooled = Array::ones::<f32>(&[1, pooled_dim]).unwrap();
         let time_ids = Array::from_slice(&[512.0f32, 512.0, 0.0, 0.0, 512.0, 512.0], &[1, 6]);
+        let cancel = CancelFlag::new();
+        let plan = mlx_gen_sdxl::plan::SdxlForwardPlan::UNBOUNDED.with_window(Some(
+            mlx_gen_sdxl::plan::SdxlBlockWindow {
+                size: 1,
+                cancel: &cancel,
+            },
+        ));
 
         let want = resident
             .forward(&x, 500.0, &ctx, &pooled, &time_ids)
             .unwrap();
         let got = streamed
-            .forward(&x, 500.0, &ctx, &pooled, &time_ids)
+            .forward_planned(&x, 500.0, &ctx, &pooled, &time_ids, None, None, plan)
             .unwrap();
         let max_diff = want
             .subtract(&got)

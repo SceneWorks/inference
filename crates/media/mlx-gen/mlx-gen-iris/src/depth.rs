@@ -568,6 +568,7 @@ impl IrisDepth {
         let attention_plan = crate::memory_strategy::downstream_attention_plan(
             DEPTH_MODEL_ID,
             req.memory,
+            self.dit.is_streamed(),
             &req.cancel,
         )
         .map_err(gen_core::Error::from)?;

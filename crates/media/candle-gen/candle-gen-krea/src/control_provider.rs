@@ -538,11 +538,18 @@ impl Krea2Control {
                 &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
             )?;
         }
+        struct ArmedStreamBlocksGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ArmedStreamBlocksGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         self.armed_stream_blocks.store(
             req.stream_transformer_blocks,
             std::sync::atomic::Ordering::SeqCst,
         );
-        let result = read_with_prepared_spec(self.prepared_spec.as_ref(), || {
+        let _armed_guard = ArmedStreamBlocksGuard(&self.armed_stream_blocks);
+        read_with_prepared_spec(self.prepared_spec.as_ref(), || {
             self.staged_cache.run(
                 &self.residency,
                 req,
@@ -559,10 +566,7 @@ impl Krea2Control {
                     candle_gen::synchronize_result(&self.device, result)
                 },
             )
-        });
-        self.armed_stream_blocks
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        result
+        })
     }
 }
 

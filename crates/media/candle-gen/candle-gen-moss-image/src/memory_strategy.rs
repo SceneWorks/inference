@@ -509,12 +509,9 @@ pub(crate) fn resolve_request_memory_options(
                 "MOSS stream_transformer_blocks requires stage_residency = true".into(),
             ));
         }
-        if spec.offload_policy != OffloadPolicy::Sequential
-            || spec.load_shape != LoadShape::DeferredMaterialization
-        {
+        if spec.load_shape != LoadShape::DeferredMaterialization {
             return Err(gen_core::Error::Unsupported(
-                "MOSS stream_transformer_blocks requires Sequential offload and DeferredMaterialization"
-                    .into(),
+                "MOSS stream_transformer_blocks requires DeferredMaterialization".into(),
             ));
         }
         if !spec.adapters.is_empty() {
@@ -556,9 +553,7 @@ pub(crate) fn resolve_request_memory_options(
     };
 
     Ok(MossMemoryOptions {
-        stage_residency: memory.stage_residency
-            || spec.offload_policy == OffloadPolicy::Sequential
-            || stream_window_size.is_some(),
+        stage_residency: memory.stage_residency || spec.offload_policy == OffloadPolicy::Sequential,
         decode_tiling,
         attn_scores_budget,
         stream_window_size,
@@ -1178,5 +1173,61 @@ mod tests {
             footprint.dit + footprint.text_encoder + footprint.vae,
             "adapter must be charged exactly once in the public memory contract"
         );
+    }
+
+    #[test]
+    fn resident_deferred_load_and_memory_options_align_with_surface() {
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-moss".into()))
+            .with_offload_policy(OffloadPolicy::Resident)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        // Loader must not reject (Resident, DeferredMaterialization) with an offload-policy error.
+        let load_err = crate::MossImageGenerator::load_on_device(
+            MossImageVariant::Sft,
+            &spec,
+            candle_gen::candle_core::Device::Cpu,
+        )
+        .err()
+        .expect("nonexistent dir still fails source resolution");
+        assert!(
+            !load_err.to_string().contains("OffloadPolicy::Sequential"),
+            "unexpected offload-policy rejection: {load_err}"
+        );
+
+        let req = GenerationRequest::default();
+        let default_opts = resolve_request_memory_options(&spec, &req).unwrap();
+        assert!(!default_opts.stage_residency);
+        assert_eq!(
+            default_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let mut non_staged = req.clone();
+        non_staged.memory = Some(GenerationMemory::default());
+        let non_staged_opts = resolve_request_memory_options(&spec, &non_staged).unwrap();
+        assert!(!non_staged_opts.stage_residency);
+        assert_eq!(
+            non_staged_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let mut streamed = req.clone();
+        streamed.memory = Some(GenerationMemory {
+            stage_residency: true,
+            stream_transformer_blocks: true,
+            transformer_window_size: Some(TRANSFORMER_WINDOW_SIZE),
+            transformer_window_component: Some(TransformerComponent::Dit),
+            ..Default::default()
+        });
+        let streamed_opts = resolve_request_memory_options(&spec, &streamed).unwrap();
+        assert!(streamed_opts.stage_residency);
+        assert_eq!(
+            streamed_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let eager_spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-moss".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::EagerMaterialization);
+        assert!(resolve_request_memory_options(&eager_spec, &streamed).is_err());
     }
 }

@@ -954,7 +954,12 @@ impl InstantId {
         let shared = Rc::new(SharedMemoryObserver {
             inner: RefCell::new(Box::new(
                 PreparedExecutionObserver::owned(plan.execution.clone()).with_decode_validator(
-                    |_use_pid, edge, overlap| {
+                    |use_pid, edge, overlap| {
+                        if use_pid {
+                            return Err(candle_gen::gen_core::Error::Unsupported(
+                                "instantid: PiD decode is not supported on the Candle route".into(),
+                            ));
+                        }
                         if !crate::memory_strategy::DECODE_TILE_EDGES.contains(&edge)
                             || overlap != crate::memory_strategy::DECODE_OVERLAP
                         {

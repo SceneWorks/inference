@@ -137,17 +137,10 @@ impl MossImageGenerator {
         spec: &LoadSpec,
         device: Device,
     ) -> gen_core::Result<Self> {
-        if spec.load_shape == LoadShape::DeferredMaterialization {
-            if spec.offload_policy != OffloadPolicy::Sequential {
-                return Err(gen_core::Error::Unsupported(
-                    "MOSS DeferredMaterialization requires OffloadPolicy::Sequential".into(),
-                ));
-            }
-            if !spec.adapters.is_empty() {
-                return Err(gen_core::Error::Unsupported(
-                    "MOSS DeferredMaterialization does not support runtime adapters".into(),
-                ));
-            }
+        if spec.load_shape == LoadShape::DeferredMaterialization && !spec.adapters.is_empty() {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS DeferredMaterialization does not support runtime adapters".into(),
+            ));
         }
         let sources = Sources::new(variant, spec)?;
         Self::from_sources(variant, sources, device)

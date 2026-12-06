@@ -309,8 +309,11 @@ impl IrisDepthEstimator for IrisDepth {
         req: &DepthRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<DepthOutput> {
-        let attention_budget =
-            crate::memory_strategy::downstream_attention_budget(DEPTH_MODEL_ID, req.memory)?;
+        let attention_budget = crate::memory_strategy::downstream_attention_budget(
+            DEPTH_MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+        )?;
         let compute = match self.compute_dtype() {
             DType::F32 => "float32",
             _ => "bfloat16",

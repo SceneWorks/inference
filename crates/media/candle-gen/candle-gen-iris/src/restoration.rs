@@ -192,8 +192,11 @@ impl IrisRestorer {
         req: &TransformRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, RestorationPlan)> {
-        let attention_budget =
-            crate::memory_strategy::downstream_attention_budget(MODEL_ID, req.memory)?;
+        let attention_budget = crate::memory_strategy::downstream_attention_budget(
+            MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+        )?;
         let plan = self.plan(req)?;
         let image = restore(
             &req.image,
@@ -218,6 +221,11 @@ impl Transform for IrisRestorer {
     }
 
     fn validate(&self, req: &TransformRequest) -> gen_core::Result<()> {
+        crate::memory_strategy::downstream_attention_budget(
+            MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+        )?;
         plan_request(req, self.geometry(), MODEL_ID).map(|_| ())
     }
 

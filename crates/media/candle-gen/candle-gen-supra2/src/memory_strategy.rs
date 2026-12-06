@@ -323,11 +323,9 @@ pub(crate) fn resolve_request_memory_options(
                 "{PROVIDER_ID}: stream_transformer_blocks requires stage_residency = true"
             )));
         }
-        if spec.offload_policy != OffloadPolicy::Sequential
-            || spec.load_shape != LoadShape::DeferredMaterialization
-        {
+        if spec.load_shape != LoadShape::DeferredMaterialization {
             return Err(Error::Unsupported(format!(
-                "{PROVIDER_ID}: stream_transformer_blocks requires Sequential offload and DeferredMaterialization"
+                "{PROVIDER_ID}: stream_transformer_blocks requires DeferredMaterialization"
             )));
         }
         if let Some(component) = memory.transformer_window_component {
@@ -359,9 +357,7 @@ pub(crate) fn resolve_request_memory_options(
     };
 
     Ok(Supra2MemoryOptions {
-        stage_residency: memory.stage_residency
-            || spec.offload_policy == OffloadPolicy::Sequential
-            || stream_window_size.is_some(),
+        stage_residency: memory.stage_residency || spec.offload_policy == OffloadPolicy::Sequential,
         decode_tiling,
         attn_scores_budget,
         stream_window_size,
@@ -432,5 +428,57 @@ mod tests {
         assert!(specs
             .iter()
             .all(|s| s.selector.tier == MemoryContractSurfaceTier::Bf16));
+    }
+
+    #[test]
+    fn resident_deferred_load_and_memory_options_align_with_surface() {
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-supra2".into()))
+            .with_offload_policy(OffloadPolicy::Resident)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let load_err =
+            crate::Supra2Image::load_on_device(&spec, candle_gen::candle_core::Device::Cpu)
+                .err()
+                .expect("nonexistent dir still fails source resolution");
+        assert!(
+            !load_err.to_string().contains("OffloadPolicy::Sequential"),
+            "unexpected offload-policy rejection: {load_err}"
+        );
+
+        let req = GenerationRequest::default();
+        let default_opts = resolve_request_memory_options(&spec, &req).unwrap();
+        assert!(!default_opts.stage_residency);
+        assert_eq!(
+            default_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let mut non_staged = req.clone();
+        non_staged.memory = Some(GenerationMemory::default());
+        let non_staged_opts = resolve_request_memory_options(&spec, &non_staged).unwrap();
+        assert!(!non_staged_opts.stage_residency);
+        assert_eq!(
+            non_staged_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let mut streamed = req.clone();
+        streamed.memory = Some(GenerationMemory {
+            stage_residency: true,
+            stream_transformer_blocks: true,
+            transformer_window_size: Some(TRANSFORMER_WINDOW_SIZE),
+            transformer_window_component: Some(TransformerComponent::Dit),
+            ..Default::default()
+        });
+        let streamed_opts = resolve_request_memory_options(&spec, &streamed).unwrap();
+        assert!(streamed_opts.stage_residency);
+        assert_eq!(
+            streamed_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let eager_spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-supra2".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::EagerMaterialization);
+        assert!(resolve_request_memory_options(&eager_spec, &streamed).is_err());
     }
 }

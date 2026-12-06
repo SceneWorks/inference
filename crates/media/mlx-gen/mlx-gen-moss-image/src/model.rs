@@ -315,17 +315,10 @@ impl MossImage {
         if spec.precision != Precision::Bf16 {
             return Err(Error::Unsupported("MOSS supports BF16 official loading; select full-FP32 DMD through explicit MOSS controls".into()));
         }
-        if spec.load_shape == LoadShape::DeferredMaterialization {
-            if spec.offload_policy != OffloadPolicy::Sequential {
-                return Err(Error::Unsupported(
-                    "MOSS DeferredMaterialization requires OffloadPolicy::Sequential".into(),
-                ));
-            }
-            if !spec.adapters.is_empty() {
-                return Err(Error::Unsupported(
-                    "MOSS DeferredMaterialization does not support runtime adapters".into(),
-                ));
-            }
+        if spec.load_shape == LoadShape::DeferredMaterialization && !spec.adapters.is_empty() {
+            return Err(Error::Unsupported(
+                "MOSS DeferredMaterialization does not support runtime adapters".into(),
+            ));
         }
         Ok(())
     }

@@ -1051,11 +1051,13 @@ pub(crate) fn generation_prepare_execution(
 }
 
 /// Validate and resolve the optional request-scoped attention budget for `iris_3b_depth` and
-/// `iris_3b_restore` (`SW-7439` / OPT-12). Rejects stray parameters when `chunk_attention` is
-/// false, and refuses structurally inapplicable staged/decode flags.
+/// `iris_3b_restore` (`SW-7439` / OPT-12). Enforces rung-4 transformer-window checks against
+/// `is_streamed`, rejects stray parameters when `chunk_attention` / `stream_transformer_blocks`
+/// are false, and refuses structurally inapplicable staged/decode flags.
 pub(crate) fn downstream_attention_budget(
     provider_id: &str,
     memory: Option<gen_core::GenerationMemory>,
+    is_streamed: bool,
 ) -> gen_core::Result<Option<usize>> {
     let Some(memory) = memory else {
         return Ok(None);
@@ -1072,6 +1074,36 @@ pub(crate) fn downstream_attention_budget(
         return Err(unsupported(format!(
             "{provider_id}: bounded decode is structurally not applicable on this pixel-space route"
         )));
+    }
+    if !memory.stream_transformer_blocks {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(unsupported(format!(
+                "{provider_id}: transformer window parameters were provided with stream_transformer_blocks=false"
+            )));
+        }
+    } else {
+        if !is_streamed {
+            return Err(unsupported(format!(
+                "{provider_id}: bounded transformer residency requires LoadShape::DeferredMaterialization"
+            )));
+        }
+        if let Some(size) = memory.transformer_window_size {
+            if !TRANSFORMER_WINDOW_SIZES.contains(&size) {
+                return Err(unsupported(format!(
+                    "{provider_id}: transformer_window_size={size} is outside {:?}",
+                    TRANSFORMER_WINDOW_SIZES
+                )));
+            }
+        }
+        if let Some(comp) = memory.transformer_window_component {
+            if !IRIS_WINDOW_COMPONENTS.contains(&comp) {
+                return Err(unsupported(format!(
+                    "{provider_id}: transformer_window_component={comp:?} is unsupported (expected {:?})",
+                    IRIS_WINDOW_COMPONENTS
+                )));
+            }
+        }
     }
     if !memory.chunk_attention {
         if memory.attention_chunk_size.is_some() {
@@ -2985,6 +3017,73 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn downstream_attention_budget_validates_rung4_window_controls() {
+        for provider_id in [DEPTH_MODEL_ID, RESTORATION_MODEL_ID] {
+            let valid_stream = gen_core::GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(1),
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+                ..Default::default()
+            };
+            // Refused on an eager (non-streamed) backbone.
+            let err = downstream_attention_budget(provider_id, Some(valid_stream), false)
+                .expect_err("eager load must refuse stream_transformer_blocks");
+            assert!(
+                err.to_string().contains("DeferredMaterialization"),
+                "{provider_id}: {err}"
+            );
+
+            // Accepted on a deferred (streamed) backbone, both with and without chunk_attention.
+            assert_eq!(
+                downstream_attention_budget(provider_id, Some(valid_stream), true).unwrap(),
+                None
+            );
+            let mut valid_with_attn = valid_stream;
+            valid_with_attn.chunk_attention = true;
+            assert_eq!(
+                downstream_attention_budget(provider_id, Some(valid_with_attn), true).unwrap(),
+                Some(ATTENTION_CHUNK_SIZE as usize)
+            );
+
+            // Invalid window size refused.
+            let bad_size = gen_core::GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(2),
+                ..Default::default()
+            };
+            assert!(downstream_attention_budget(provider_id, Some(bad_size), true).is_err());
+
+            // Unsupported component refused on encoder-free routes.
+            for bad_comp in [
+                gen_core::TransformerComponent::TextEncoder,
+                gen_core::TransformerComponent::Both,
+            ] {
+                let mem = gen_core::GenerationMemory {
+                    stream_transformer_blocks: true,
+                    transformer_window_component: Some(bad_comp),
+                    ..Default::default()
+                };
+                assert!(
+                    downstream_attention_budget(provider_id, Some(mem), true).is_err(),
+                    "{provider_id}: {bad_comp:?} must be rejected"
+                );
+            }
+
+            // Stray window params with stream_transformer_blocks=false refused.
+            let stray_size = gen_core::GenerationMemory {
+                transformer_window_size: Some(1),
+                ..Default::default()
+            };
+            assert!(downstream_attention_budget(provider_id, Some(stray_size), true).is_err());
+            let stray_comp = gen_core::GenerationMemory {
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+                ..Default::default()
+            };
+            assert!(downstream_attention_budget(provider_id, Some(stray_comp), true).is_err());
         }
     }
 }

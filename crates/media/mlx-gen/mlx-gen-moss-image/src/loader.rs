@@ -546,17 +546,12 @@ impl Sources {
         if spec.precision != mlx_gen::Precision::Bf16 {
             return Err(Error::Unsupported("MOSS supports the official BF16 load surface; full-FP32 DMD is selected explicitly through MOSS request controls".into()));
         }
-        if spec.load_shape == mlx_gen::gen_core::LoadShape::DeferredMaterialization {
-            if spec.offload_policy != mlx_gen::OffloadPolicy::Sequential {
-                return Err(Error::Unsupported(
-                    "MOSS DeferredMaterialization requires OffloadPolicy::Sequential".into(),
-                ));
-            }
-            if !spec.adapters.is_empty() {
-                return Err(Error::Unsupported(
-                    "MOSS DeferredMaterialization does not support runtime adapters".into(),
-                ));
-            }
+        if spec.load_shape == mlx_gen::gen_core::LoadShape::DeferredMaterialization
+            && !spec.adapters.is_empty()
+        {
+            return Err(Error::Unsupported(
+                "MOSS DeferredMaterialization does not support runtime adapters".into(),
+            ));
         }
         if spec.quantize.is_some()
             || spec.control.is_some()

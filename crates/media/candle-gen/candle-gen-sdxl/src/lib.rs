@@ -476,6 +476,12 @@ impl SdxlGenerator {
                         self.descriptor.id
                     )));
                 }
+                if self.file_pin_spec.load_shape != gen_core::LoadShape::DeferredMaterialization {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{}: stream_transformer_blocks requires LoadShape::DeferredMaterialization",
+                        self.descriptor.id
+                    )));
+                }
                 if !self.adapters.is_empty() || self.ldm.is_some() {
                     return Err(gen_core::Error::Unsupported(format!(
                         "{}: stream_transformer_blocks requires a clean directory snapshot without runtime adapters",

@@ -378,13 +378,6 @@ impl Supra2Image {
                  adapters, controls, or PiD)"
             )));
         }
-        if spec.load_shape == LoadShape::DeferredMaterialization
-            && spec.offload_policy != OffloadPolicy::Sequential
-        {
-            return Err(Error::Unsupported(format!(
-                "{PROVIDER_ID}: DeferredMaterialization requires OffloadPolicy::Sequential"
-            )));
-        }
         let sources = Supra2Sources::resolve(spec)?;
         let memory = memory_strategy::contract_for(spec, &sources)?;
         let tokenizer = Supra2Tokenizer::from_dir(&sources.text_encoder)?;
@@ -483,7 +476,15 @@ impl Supra2Image {
                 Error::Unsupported("supra2: resident components unavailable without sources".into())
             })?;
             let text_encoder = load_text_encoder(&sources.text_encoder)?;
-            let dit = load_denoiser(&sources.bundle)?;
+            let dit = if self.spec.load_shape == LoadShape::DeferredMaterialization {
+                SupraDit::load_streamed(
+                    &sources.bundle.denoiser_path(),
+                    &self.config,
+                    memory_strategy::TRANSFORMER_WINDOW_SIZE as usize,
+                )?
+            } else {
+                load_denoiser(&sources.bundle)?
+            };
             let vae = load_vae(&sources.vae)?;
             *guard = Some(ResidentSupra2 {
                 text_encoder,
