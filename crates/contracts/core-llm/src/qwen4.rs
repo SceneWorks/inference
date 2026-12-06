@@ -9,7 +9,7 @@
 //! - [`Qwen4Moe`]: the settings of its sparse attention, residual streams, n-gram lookup table and
 //!   MTP head, refused by name when a config asks for something the reference does not define.
 //! - [`NgramHasher`] and [`NgramHistory`]: which table rows a token reads.
-//! - [`NgramTable`]: those rows, read from the checkpoint's own files through a memory map.
+//! - [`NgramTable`]: those rows, read from the checkpoint's own files with positioned reads.
 //! - [`Qwen4ChatTemplate`] and [`load_tokenizer`]: the chat format, whose control tokens can only
 //!   come from the format itself and never from a message.
 

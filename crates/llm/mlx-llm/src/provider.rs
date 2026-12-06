@@ -4098,6 +4098,7 @@ fn clone_core_error(error: &CoreError) -> CoreError {
         CoreError::Unsupported(s) => CoreError::Unsupported(s.clone()),
         CoreError::Canceled => CoreError::Canceled,
         CoreError::Io(e) => CoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        CoreError::FileUnreadable(e) => CoreError::FileUnreadable(e.clone()),
         CoreError::Msg(s) => CoreError::Msg(s.clone()),
     }
 }

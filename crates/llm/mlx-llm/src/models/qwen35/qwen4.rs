@@ -283,10 +283,10 @@ impl Lookup {
             rows.extend(self.hasher.rows(&mut history, new));
         }
         let part = step_profile::part("table: read");
-        let values = self
-            .table
-            .read(&rows)
-            .map_err(|e| Error::Msg(e.to_string()))?;
+        let values = self.table.read(&rows).map_err(|e| match e {
+            core_llm::Error::FileUnreadable(e) => Error::FileUnreadable(e),
+            e => Error::Msg(e.to_string()),
+        })?;
         drop(part);
         let shape = [states.len() as i32, len as i32, self.embed_dim];
         Ok(Array::from_slice(&values, &shape).as_dtype(compute())?)

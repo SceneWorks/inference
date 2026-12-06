@@ -6,13 +6,16 @@
 //! cargo run --release --features cuda --example run_conversations -- estimate <snapshot>
 //! cargo run --release --features cuda --example run_conversations -- run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
 //! cargo run --release --features cuda --example run_conversations -- profile <snapshot> <profile.json>
+//! cargo run --release --features cuda --example run_conversations -- table-failure <snapshot> <second snapshot> <record.json>
 //! ```
 //!
 //! `estimate` prints what a load would have to find free, read from the headers alone. With a
 //! reference directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
 //! a decode step ([`candle_llm::decode::step_profile`]), what short replies spend their time on, and how
-//! long a conversation's next turns take to their first token.
+//! long a conversation's next turns take to their first token. `table-failure` truncates the Qwen4
+//! lookup table of a snapshot the run owns in the middle of a reply, and then loads and serves the
+//! second snapshot ([`core_llm_testkit::run_table_failure`], SW-7389).
 
 use candle_llm::decode::step_profile::{self, Event, StepTiming};
 use candle_llm::primitives::moe::with_grouped_dispatch;
@@ -138,7 +141,18 @@ fn main() -> Result<(), String> {
             )
         }
         ["profile", snapshot, output] => profile(&LoadSpec::dense(snapshot), output.as_ref()),
-        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
+        ["table-failure", snapshot, second, output] => core_llm_testkit::run_table_failure(
+            &|path| {
+                LlamaProvider::load(&LoadSpec::dense(path.to_string_lossy()))
+                    .map(|provider| Box::new(provider) as Box<dyn TextLlm>)
+                    .map_err(|e| e.to_string())
+            },
+            &|| (),
+            snapshot.as_ref(),
+            second.as_ref(),
+            output.as_ref(),
+        ),
+        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
     }
 }
 

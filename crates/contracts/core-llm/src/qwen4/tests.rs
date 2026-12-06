@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 use super::*;
 use crate::model_config::Architecture;
 use crate::{
-    Channel, ChatTemplate, Content, ImageRef, IncrementalDetok, Message, ReasoningEffort,
-    RenderOptions, Role, ThinkingSegmenter, Tokenizer, ToolCall, ToolCallSegmenter, ToolSpec,
-    VideoRef,
+    Channel, ChatTemplate, Content, Error, FileUnreadable, ImageRef, IncrementalDetok, Message,
+    ReasoningEffort, RenderOptions, Role, ThinkingSegmenter, Tokenizer, ToolCall,
+    ToolCallSegmenter, ToolSpec, VideoRef,
 };
 
 fn testdata() -> PathBuf {
@@ -479,6 +479,289 @@ fn a_prepared_table_reads_as_the_source_rounded_to_its_format() {
             assert!(error.to_string().contains("published BF16"), "{error}");
         }
     }
+}
+
+/// One shard of a table as its file stores it.
+struct StoredShard {
+    path: PathBuf,
+    /// Where its bytes start in the file.
+    start: u64,
+    shape: Vec<u64>,
+}
+
+impl StoredShard {
+    fn row_bytes(&self) -> u64 {
+        match self.shape[..] {
+            [_, width] => width * 2,
+            [_, blocks, block] => blocks * block,
+            _ => panic!("{:?}", self.shape),
+        }
+    }
+}
+
+/// The shards of `dir`'s table in order, read from the files' headers.
+fn stored_shards(dir: &Path) -> Vec<StoredShard> {
+    let mut shards = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "safetensors") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let header: Value = serde_json::from_slice(&bytes[8..8 + header_len as usize]).unwrap();
+        for (name, tensor) in header.as_object().unwrap() {
+            let Some(index) = name
+                .strip_suffix(".weight")
+                .and_then(|name| name.split(".ngram_embedding.shard_").nth(1))
+            else {
+                continue;
+            };
+            let shard = StoredShard {
+                path: path.clone(),
+                start: 8 + header_len + tensor["data_offsets"][0].as_u64().unwrap(),
+                shape: serde_json::from_value(tensor["shape"].clone()).unwrap(),
+            };
+            shards.push((index.parse::<usize>().unwrap(), shard));
+        }
+    }
+    shards.sort_by_key(|(index, _)| *index);
+    shards.into_iter().map(|(_, shard)| shard).collect()
+}
+
+/// The rows of `dir`'s table as the memory-mapped reader before SW-7389 took them: each shard's
+/// bytes sliced at `row * row bytes` and decoded with the GGML block layout written out here, not
+/// with the reader's own decoder.
+fn mapped_rows(dir: &Path, config: &Qwen4Moe, rows: &[u64]) -> Vec<f32> {
+    let width = config.ngram.row_width();
+    let shards = stored_shards(dir);
+    let files: std::collections::BTreeMap<&PathBuf, Vec<u8>> = shards
+        .iter()
+        .map(|shard| (&shard.path, std::fs::read(&shard.path).unwrap()))
+        .collect();
+    let mut out = Vec::new();
+    for &row in rows {
+        let mut row = row;
+        let shard = shards
+            .iter()
+            .find(|shard| {
+                let fits = row < shard.shape[0];
+                if !fits {
+                    row -= shard.shape[0];
+                }
+                fits
+            })
+            .unwrap();
+        let len = shard.row_bytes() as usize;
+        let bytes = &files[&shard.path][(shard.start + row * len as u64) as usize..][..len];
+        if shard.shape.len() == 2 {
+            out.extend(
+                bytes
+                    .chunks_exact(2)
+                    .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)),
+            );
+            continue;
+        }
+        let mut values = Vec::new();
+        for block in bytes.chunks_exact(shard.shape[2] as usize) {
+            let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+            let codes = &block[2..];
+            for at in 0..32 {
+                let code = match codes.len() {
+                    16 if at < 16 => i32::from(codes[at] & 15) - 8,
+                    16 => i32::from(codes[at - 16] >> 4) - 8,
+                    _ => i32::from(codes[at] as i8),
+                };
+                values.push(code as f32 * scale);
+            }
+        }
+        out.extend(&values[..width]);
+    }
+    out
+}
+
+/// Rows asked for out of order, twice, side by side and across shards, a few and many at once.
+fn mixed_rows(table_rows: u64) -> [Vec<u64>; 2] {
+    let quarter = table_rows / 4;
+    let few = vec![
+        table_rows - 1,
+        3,
+        quarter,
+        quarter - 1,
+        3,
+        4,
+        5,
+        0,
+        quarter * 2 + 7,
+        table_rows - 1,
+    ];
+    let many = (0..table_rows * 2)
+        .map(|at| at.wrapping_mul(2_654_435_761) % table_rows)
+        .collect();
+    [few, many]
+}
+
+/// SW-7389 AC2: reading with positioned reads gives the rows the mapped reader gave, in BF16 and in
+/// prepared Q4 and Q8, whatever the order, repeats and neighbours of the rows asked for.
+#[test]
+fn positioned_reads_give_the_rows_the_mapped_table_gave() {
+    let mut config = tiny_config();
+    // Rows that fill their last block, and rows that do not.
+    for width in [32, 40] {
+        config.ngram.embed_dim = width * config.ngram.rows_per_token();
+        let source = tempfile::tempdir().unwrap();
+        write_single_file(source.path(), &config, |shard, at| {
+            ((at * 37 + shard * 11) % 101) as f32 * 0.013 - 0.6
+        });
+        let table_rows = NgramHasher::new(&config, 0).table_rows();
+        let (q4, _) = prepared_table(source.path(), RowBlocks::Q4);
+        let (q8, _) = prepared_table(source.path(), RowBlocks::Q8);
+        for dir in [source.path(), q4.path(), q8.path()] {
+            let table = NgramTable::open(dir, &config, 0).unwrap();
+            for rows in mixed_rows(table_rows) {
+                assert_eq!(
+                    table.read(&rows).unwrap(),
+                    mapped_rows(dir, &config, &rows),
+                    "{} rows of {width} values in {}",
+                    rows.len(),
+                    dir.display()
+                );
+            }
+        }
+    }
+    let table = NgramTable::open(&testdata().join("tiny"), &tiny_config(), 0).unwrap();
+    assert!(table.read(&[]).unwrap().is_empty());
+}
+
+/// A copy of the tiny checkpoint and its table, open.
+fn opened_copy() -> (tempfile::TempDir, NgramTable) {
+    let dir = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(testdata().join("tiny")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), dir.path().join(file.file_name())).unwrap();
+    }
+    let table = NgramTable::open(dir.path(), &tiny_config(), 0).unwrap();
+    (dir, table)
+}
+
+fn unreadable(error: Error) -> FileUnreadable {
+    match error {
+        Error::FileUnreadable(unreadable) => unreadable,
+        other => panic!("expected FileUnreadable, got {other:?}"),
+    }
+}
+
+/// SW-7389 AC1: a table file cut short after the model loaded fails the read that needs a missing
+/// row, naming the file, and never gives zeros in its place: on one thread and on many. The rows
+/// that file still holds read as before.
+#[test]
+fn a_truncated_table_file_fails_the_read_by_name() {
+    let (dir, table) = opened_copy();
+    let table_rows = NgramHasher::new(&tiny_config(), 0).table_rows();
+    let all: Vec<u64> = (0..table_rows).collect();
+    let before = table.read(&all).unwrap();
+    let width = table.row_width();
+
+    // The shard whose bytes end last in their file, and the table row of its first and last rows.
+    let shards = stored_shards(dir.path());
+    let (at, shard) = shards
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, shard)| shard.start + shard.shape[0] * shard.row_bytes())
+        .unwrap();
+    let first: u64 = shards[..at].iter().map(|shard| shard.shape[0]).sum();
+    let last = first + shard.shape[0] - 1;
+    assert!(table.files().any(|file| file == shard.path));
+
+    // Cut the file inside that last row, so that only its last bytes are missing.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&shard.path)
+        .unwrap();
+    file.set_len(shard.start + shard.shape[0] * shard.row_bytes() - 1)
+        .unwrap();
+    for rows in [vec![last], vec![0, last, first], all.clone()] {
+        let error = unreadable(table.read(&rows).unwrap_err());
+        assert_eq!(error.path, shard.path);
+        assert_eq!(error.kind, std::io::ErrorKind::UnexpectedEof);
+        let message = Error::FileUnreadable(error).to_string();
+        assert!(
+            message.starts_with("model file unreadable: cannot read ")
+                && message.contains(&shard.path.display().to_string())
+                && message.contains("truncated"),
+            "{message}"
+        );
+    }
+    // A row the file still holds.
+    let row = first as usize;
+    assert_eq!(
+        table.read(&[first]).unwrap(),
+        before[row * width..][..width]
+    );
+
+    // Cut to nothing, as a file being replaced is.
+    file.set_len(0).unwrap();
+    for rows in [vec![first], all] {
+        assert_eq!(unreadable(table.read(&rows).unwrap_err()).path, shard.path);
+    }
+}
+
+/// SW-7389 AC1: a table file removed after the model loaded fails the next read that needs it,
+/// naming it, although the handle the table holds could still read it; so does a file replaced by
+/// another of the same name. Once the file the table opened is back at its path, reads succeed again,
+/// and a table opened anew names a missing file.
+#[test]
+fn a_removed_or_replaced_table_file_fails_the_read_by_name() {
+    let (dir, table) = opened_copy();
+    let table_rows = NgramHasher::new(&tiny_config(), 0).table_rows();
+    let all: Vec<u64> = (0..table_rows).collect();
+    let before = table.read(&all).unwrap();
+    let shards = stored_shards(dir.path());
+    let removed = shards[0].path.clone();
+    let row_in = |path: &Path| {
+        let mut first = 0;
+        for shard in &shards {
+            if shard.path == path {
+                return first;
+            }
+            first += shard.shape[0];
+        }
+        unreachable!()
+    };
+    let row = row_in(&removed);
+    let kept = removed.with_extension("kept");
+    std::fs::hard_link(&removed, &kept).unwrap();
+
+    std::fs::remove_file(&removed).unwrap();
+    for rows in [vec![row], all.clone()] {
+        let error = unreadable(table.read(&rows).unwrap_err());
+        assert_eq!(error, FileUnreadable::removed(&removed));
+        let message = Error::FileUnreadable(error).to_string();
+        assert!(
+            message.contains(&removed.display().to_string()) && message.contains("removed"),
+            "{message}"
+        );
+    }
+    // A file the read does not touch is not checked.
+    if let Some(other) = shards.iter().find(|shard| shard.path != removed) {
+        let row = row_in(&other.path);
+        assert!(table.read(&[row]).is_ok());
+    }
+    let error = NgramTable::open(dir.path(), &tiny_config(), 0)
+        .unwrap_err()
+        .to_string();
+    let name = removed.file_name().unwrap().to_str().unwrap();
+    assert!(error.contains(name), "{error}");
+
+    // Another file at the path is not the one the table opened.
+    std::fs::copy(&kept, &removed).unwrap();
+    let error = unreadable(table.read(&[row]).unwrap_err());
+    assert_eq!(error, FileUnreadable::removed(&removed));
+
+    // The file the table opened, back at its path, reads as before.
+    std::fs::remove_file(&removed).unwrap();
+    std::fs::rename(&kept, &removed).unwrap();
+    assert_eq!(table.read(&all).unwrap(), before);
 }
 
 // ---- the chat format ---------------------------------------------------------------------------

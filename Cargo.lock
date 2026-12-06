@@ -1455,7 +1455,6 @@ version = "0.0.0"
 dependencies = [
  "half",
  "libc",
- "memmap2",
  "minijinja",
  "minijinja-contrib",
  "sceneworks-load-progress",

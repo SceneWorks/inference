@@ -4,6 +4,9 @@ name: Real-weight validation (Qwen4-35B-A3B)
 # job after its `validate-selection` barrier. Dispatch-only, on its own profile, never `all`: it
 # reads a 114 GB checkpoint and needs about 86 GiB of one card for the official bf16 weights.
 # `scripts/release/qwen4_acceptance.py` documents the request, the conversations and the checks.
+# With `"table_read_failure": true` (and `prepare` or `local_copy`) a run plays no conversation: it removes,
+# then truncates, the n-gram table in the middle of a reply and checks that each reply ends with the error
+# that names the file and that the same process then loads and serves another model (SW-7389).
 #
 # The `qwen4-tiers-*` profiles build the q4, q8 and bf16 tiers of a checkpoint and, when the request says
 # `"publish": true`, publish them (SW-7383). `scripts/release/qwen4_tiers.py` documents that request. One
