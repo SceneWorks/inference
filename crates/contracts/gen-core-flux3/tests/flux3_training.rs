@@ -350,11 +350,8 @@ fn gradient_checkpointing_toggle_is_accepted_and_bound_in_resume_identity() {
     )
     .unwrap();
     assert_eq!(
-        resident_id
-            .configuration
-            .get("gradient_checkpointing")
-            .map(String::as_str),
-        Some("false")
+        resident_id.configuration.get("gradient_checkpointing"),
+        None
     );
     assert_eq!(
         ckpt_id
@@ -368,5 +365,111 @@ fn gradient_checkpointing_toggle_is_accepted_and_bound_in_resume_identity() {
         ckpt_id.configuration.get("config_sha256")
     );
     assert_ne!(resident_id.preprocessing, ckpt_id.preprocessing);
+    assert_ne!(
+        resident_id.configuration.get("recipe_sha256"),
+        ckpt_id.configuration.get("recipe_sha256")
+    );
     assert!(resident_id.ensure_matches(&ckpt_id).is_err());
+    assert!(ckpt_id.ensure_matches(&resident_id).is_err());
+
+    // Backward compatibility: gradient_checkpointing=false must reproduce the exact pre-SW-7434
+    // recipe digest (`preprocessing`/`recipe_sha256`), `config_sha256`, and `configuration` map
+    // (no `"gradient_checkpointing"` entry and pre-SW-7434 `TrainingOptions` Debug string).
+    use sha2::{Digest, Sha256};
+    let pre_sw7434_source_options = "TrainingOptions { precision: F32, workflow: Captioned, caption_dropout: 0.0, max_sequence_length: 512, center_crop: false, random_flip: false, weighting: None, logit_mean: 0.0, logit_std: 1.0, mode_scale: 1.29, max_grad_norm: 1.0, scheduler: Constant, cycles: 1, power: 1.0 }";
+    let pre_sw7434_recipe = serde_json::json!({
+        "native_algorithm": "flux3-source-training-v1",
+        "training_reference": TRAINING_REFERENCE_REVISION,
+        "forward_reference": gen_core_flux3::UPSTREAM_CODE_REVISION,
+        "intake": "S3 dataset-oriented RGB/RGBA boundary; datasets4.4.1 source audit, not publisher dependency pin/universal raw PIL",
+        "reference_prepass": "source >1MP Lanczos; effective16 pure center crop; conditional inverse and truncating byte roundtrip",
+        "pair_transform": "target-derived ties-even cover resize, PIL bilinear, shared crop/flip",
+        "geometry": Vec::<serde_json::Value>::new(),
+        "precision": "f32",
+        "vae": "selected precision frozen encoder; deterministic mean; patch2; ORIGINAL F32 BN stats exactly once; normalized F32 cache",
+        "teacher": "selected compute/output; Module.to frequency-round then F32 phase/trig; text-only",
+        "max_sequence_length": 512usize,
+        "pad_multiple": cfg.text_encoder.pad_multiple,
+        "layers": cfg.text_encoder.layers,
+        "batch_window": "dataset-wide largest window for batch>1, per-caption for batch1; empty prompt matches dropped window",
+        "sampler": "within-bucket membership shuffle once, per-bucket drop-last; epoch batch-order shuffle; configured-N loss scale before backward incl epoch/final tails",
+        "noise": "native standard normal F32, NOT inference bf16-rounded noise",
+        "rng": rng::RNG_ALGORITHM,
+        "source_options": pre_sw7434_source_options,
+    });
+    let expected_pre_sw7434_preprocessing = format!(
+        "{:x}",
+        Sha256::digest(pre_sw7434_recipe.to_string().as_bytes())
+    );
+    let mut pre_sw7434_cfg = resident_req.config.clone();
+    pre_sw7434_cfg.resume = false;
+    let expected_pre_sw7434_config_sha256 = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "{pre_sw7434_cfg:?}|trigger_words={:?}",
+                resident_req.trigger_words
+            )
+            .as_bytes()
+        )
+    );
+    assert_eq!(resident_id.preprocessing, expected_pre_sw7434_preprocessing);
+    assert_eq!(
+        resident_id.configuration.get("recipe_sha256"),
+        Some(&expected_pre_sw7434_preprocessing)
+    );
+    assert_eq!(
+        resident_id.configuration.get("config_sha256"),
+        Some(&expected_pre_sw7434_config_sha256)
+    );
+    let pre_sw7434_id = ResumeIdentity {
+        preprocessing: expected_pre_sw7434_preprocessing.clone(),
+        configuration: BTreeMap::from([
+            ("optimizer".into(), "adamw".into()),
+            (
+                "learning_rate".into(),
+                format!("{:?}", resident_req.config.learning_rate),
+            ),
+            ("rank".into(), resident_req.config.rank.to_string()),
+            (
+                "alpha".into(),
+                format!("{:?}", resident_req.config.alpha as f64),
+            ),
+            ("scaling".into(), "alpha/rank".into()),
+            ("precision".into(), "f32".into()),
+            (
+                "backend".into(),
+                format!(
+                    "candle;os={};arch={}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            ),
+            (
+                "scheduler".into(),
+                format!(
+                    "{:?};warmup={};cycles={};power={}",
+                    resident_opts.scheduler,
+                    resident_req.config.lr_warmup_steps,
+                    resident_opts.cycles,
+                    resident_opts.power
+                ),
+            ),
+            (
+                "accumulation".into(),
+                resident_req.config.gradient_accumulation.to_string(),
+            ),
+            (
+                "accumulation_scaling".into(),
+                "loss/configured_N_before_backward; epoch-tail flush".into(),
+            ),
+            ("rng".into(), rng::RNG_ALGORITHM.into()),
+            ("config_sha256".into(), expected_pre_sw7434_config_sha256),
+            ("recipe_sha256".into(), expected_pre_sw7434_preprocessing),
+        ]),
+        ..resident_id.clone()
+    };
+    assert_eq!(resident_id, pre_sw7434_id);
+    pre_sw7434_id.ensure_matches(&resident_id).unwrap();
+    assert!(pre_sw7434_id.ensure_matches(&ckpt_id).is_err());
 }

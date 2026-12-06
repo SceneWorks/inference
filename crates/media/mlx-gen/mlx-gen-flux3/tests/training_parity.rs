@@ -391,6 +391,8 @@ fn gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows() {
                         opt_ckpt.step(&mut params_ckpt, &step_ckpt).unwrap();
                     }
                 }
+                #[cfg(feature = "model-inference-proof")]
+                println!("\nMODEL_INFERENCE_BODY_COMPLETED training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows");
             })
         },
     );

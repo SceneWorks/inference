@@ -148942,6 +148942,54 @@
     }
   },
   {
+    "package": "mlx-gen-flux3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+    "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "cpu_child",
+    "backend": "cpu",
+    "expected_devices": [
+      "mlx-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed FLUX3 miniature source/golden fixtures; crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs::training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs::training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+    "required_environment": [],
+    "device_observation": "Actual selected/task-local execution stream device; source scope preserved; default device is not counted as used",
+    "device_environment": "MODEL_INFERENCE_CASE_FQN",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+    "output_contract": "Exactly two successful libtest summaries (CPU child + waiting root), exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set (mlx-cpu)",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs::training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+      "requirements": [
+        {
+          "slot": "flux3-source-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
     "package": "mlx-gen-ideogram",
     "target": "integration",
     "target_kind": "test",
@@ -274035,6 +274083,74 @@
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::all_six_projection_families_and_earlier_blocks_match_two_adamw_steps",
+      "requirements": [
+        {
+          "slot": "flux3-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new",
+            "candle-core::safetensors::load"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-flux3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+    "source": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed FLUX3 miniature source/golden fixtures; crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Linear/DiT/autoencoder/text/VLM output before host copying; feature-off observer preserves original expression",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_kind": "feature-only",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions, all original loop cases, plus unchanged prerequisite and cancellation/error controls; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
       "requirements": [
         {
           "slot": "flux3-source-tensors",

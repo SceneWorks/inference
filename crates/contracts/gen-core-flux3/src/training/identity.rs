@@ -166,8 +166,33 @@ pub fn build(
         "{:x}",
         Sha256::digest(format!("{normalized:?}|trigger_words={:?}", req.trigger_words).as_bytes())
     );
+    /// Preserve the exact pre-SW-7434 `Debug` layout of `TrainingOptions` in `recipe`
+    /// so checkpoints saved before `gradient_checkpointing` existed remain byte-identical
+    /// when `gradient_checkpointing == false`.
+    struct SourceOptionsFormat<'a>(&'a TrainingOptions);
+    impl std::fmt::Debug for SourceOptionsFormat<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let o = self.0;
+            f.debug_struct("TrainingOptions")
+                .field("precision", &o.precision)
+                .field("workflow", &o.workflow)
+                .field("caption_dropout", &o.caption_dropout)
+                .field("max_sequence_length", &o.max_sequence_length)
+                .field("center_crop", &o.center_crop)
+                .field("random_flip", &o.random_flip)
+                .field("weighting", &o.weighting)
+                .field("logit_mean", &o.logit_mean)
+                .field("logit_std", &o.logit_std)
+                .field("mode_scale", &o.mode_scale)
+                .field("max_grad_norm", &o.max_grad_norm)
+                .field("scheduler", &o.scheduler)
+                .field("cycles", &o.cycles)
+                .field("power", &o.power)
+                .finish()
+        }
+    }
     let geometry=geometry.iter().map(|g|serde_json::json!({"resize":[g.resized_height,g.resized_width],"crop":[g.crop_y,g.crop_x],"flip":g.flip,"reference_prepass":g.reference_prepass})).collect::<Vec<_>>();
-    let recipe = serde_json::json!({
+    let mut recipe = serde_json::json!({
         "native_algorithm":"flux3-source-training-v1", "training_reference":super::TRAINING_REFERENCE_REVISION,
         "forward_reference":UPSTREAM_CODE_REVISION,
         "intake":"S3 dataset-oriented RGB/RGBA boundary; datasets4.4.1 source audit, not publisher dependency pin/universal raw PIL",
@@ -180,8 +205,17 @@ pub fn build(
         "batch_window":"dataset-wide largest window for batch>1, per-caption for batch1; empty prompt matches dropped window",
         "sampler":"within-bucket membership shuffle once, per-bucket drop-last; epoch batch-order shuffle; configured-N loss scale before backward incl epoch/final tails",
         "noise":"native standard normal F32, NOT inference bf16-rounded noise",
-        "rng":RNG_ALGORITHM,"source_options":format!("{opts:?}"),
+        "rng":RNG_ALGORITHM,"source_options":format!("{:?}", SourceOptionsFormat(opts)),
     });
+    if opts.gradient_checkpointing {
+        recipe
+            .as_object_mut()
+            .expect("flux3 recipe is a JSON object")
+            .insert(
+                "gradient_checkpointing".into(),
+                serde_json::Value::Bool(true),
+            );
+    }
     let preprocessing = format!("{:x}", Sha256::digest(recipe.to_string().as_bytes()));
     let mut factors = BTreeMap::new();
     for target in targets {
@@ -194,54 +228,54 @@ pub fn build(
             vec![target.output, req.config.rank as usize],
         );
     }
+    let mut configuration = BTreeMap::from([
+        ("optimizer".into(), "adamw".into()),
+        (
+            "learning_rate".into(),
+            format!("{:?}", req.config.learning_rate),
+        ),
+        ("rank".into(), req.config.rank.to_string()),
+        ("alpha".into(), format!("{:?}", req.config.alpha as f64)),
+        ("scaling".into(), "alpha/rank".into()),
+        ("precision".into(), opts.precision.name().into()),
+        (
+            "backend".into(),
+            format!(
+                "{backend};os={};arch={}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        ),
+        (
+            "scheduler".into(),
+            format!(
+                "{:?};warmup={};cycles={};power={}",
+                opts.scheduler, req.config.lr_warmup_steps, opts.cycles, opts.power
+            ),
+        ),
+        (
+            "accumulation".into(),
+            req.config.gradient_accumulation.to_string(),
+        ),
+        (
+            "accumulation_scaling".into(),
+            "loss/configured_N_before_backward; epoch-tail flush".into(),
+        ),
+        ("rng".into(), RNG_ALGORITHM.into()),
+        ("config_sha256".into(), config_digest),
+        ("recipe_sha256".into(), preprocessing.clone()),
+    ]);
+    if opts.gradient_checkpointing {
+        configuration.insert("gradient_checkpointing".into(), "true".into());
+    }
     let identity = ResumeIdentity {
         base_repo: BASE_WEIGHTS_REPO.into(),
         base_revision: BASE_WEIGHTS_REVISION.into(),
         artifacts,
         dataset: request_fingerprint(req)?,
-        preprocessing: preprocessing.clone(),
+        preprocessing,
         factors,
-        configuration: BTreeMap::from([
-            ("optimizer".into(), "adamw".into()),
-            (
-                "learning_rate".into(),
-                format!("{:?}", req.config.learning_rate),
-            ),
-            ("rank".into(), req.config.rank.to_string()),
-            ("alpha".into(), format!("{:?}", req.config.alpha as f64)),
-            ("scaling".into(), "alpha/rank".into()),
-            ("precision".into(), opts.precision.name().into()),
-            (
-                "backend".into(),
-                format!(
-                    "{backend};os={};arch={}",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                ),
-            ),
-            (
-                "scheduler".into(),
-                format!(
-                    "{:?};warmup={};cycles={};power={}",
-                    opts.scheduler, req.config.lr_warmup_steps, opts.cycles, opts.power
-                ),
-            ),
-            (
-                "accumulation".into(),
-                req.config.gradient_accumulation.to_string(),
-            ),
-            (
-                "gradient_checkpointing".into(),
-                opts.gradient_checkpointing.to_string(),
-            ),
-            (
-                "accumulation_scaling".into(),
-                "loss/configured_N_before_backward; epoch-tail flush".into(),
-            ),
-            ("rng".into(), RNG_ALGORITHM.into()),
-            ("config_sha256".into(), config_digest),
-            ("recipe_sha256".into(), preprocessing),
-        ]),
+        configuration,
     };
     identity.validate()?;
     Ok(identity)
