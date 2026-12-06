@@ -69,11 +69,20 @@ export async function prepareDevHost(env, { run = execute, nonce = randomUUID() 
   const { stdout } = await run(binary, ['env', '--format', 'github', '--project', env.GITHUB_REPOSITORY.split('/').pop(), '--worktree', env.GITHUB_WORKSPACE, '--session', session], options);
   const values = Object.fromEntries(stdout.trim().split(/\r?\n/).map(line => { const i = line.indexOf('='); return [line.slice(0, i), line.slice(i + 1)]; }));
   const work = await realpath(values.TMPDIR);
-  if (!devHostFolder(root, work)) throw Error('dev-host returned an unexpected job temp directory');
+  const hostRoot = devHostFolder(root, work);
+  if (!hostRoot) throw Error('dev-host returned an unexpected job temp directory');
   if ((await readdir(work)).length) throw Error('dev-host temp entry already contains work; refusing to claim it');
   const owner = { repository: env.GITHUB_REPOSITORY, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, job: env.GITHUB_JOB, runner: env.RUNNER_NAME, nonce };
   await writeFile(resolve(work, '.actions-owner.json'), JSON.stringify(owner), { flag: 'wx' });
   const exports = { DEV_HOST_JOB_ROOT: work, TMPDIR: work, TEMP: work, TMP: work, HF_HOME: 'E:\\huggingface', HF_HUB_CACHE: 'E:\\huggingface\\hub', HUGGINGFACE_HUB_CACHE: 'E:\\huggingface\\hub' };
+  if (env['INPUT_BUILD-SLOT'] === 'true') {
+    const buildRoot = resolve(hostRoot, 'build');
+    const slot = await realpath(values.CARGO_TARGET_DIR);
+    if (!inside(slot, buildRoot) || slot === buildRoot || !/^slot-[0-9]+$/.test(basename(slot))) {
+      throw Error('dev-host returned an unexpected managed build slot');
+    }
+    exports.DEV_HOST_BUILD_SLOT = slot;
+  }
   // Existing workflows still own their build output consumers; do not silently redirect Cargo.
   await appendFile(env.GITHUB_ENV, Object.entries(exports).map(([k, v]) => `${k}=${v}\n`).join(''));
   await appendFile(env.GITHUB_STATE, `dev_host_root=${work}\ndev_host_nonce=${nonce}\n`);
