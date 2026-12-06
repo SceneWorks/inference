@@ -269,16 +269,32 @@ fn identity_at(path: &Path) -> io::Result<Identity> {
 /// Issue every read at once as an overlapped read, then wait for each.
 #[cfg(windows)]
 pub(super) fn read_all(reads: &mut [Read<'_>]) -> Result<()> {
-    use std::os::windows::io::AsRawHandle;
+    use std::cell::RefCell;
+    use std::os::windows::io::OwnedHandle;
+
+    // The caller limits each batch to READ_AHEAD_RUNS. Keep those events on the
+    // issuing thread so concurrent batches never share an event.
+    thread_local! {
+        static EVENTS: RefCell<Vec<OwnedHandle>> = const { RefCell::new(Vec::new()) };
+    }
+    EVENTS.with_borrow_mut(|events| read_with_events(reads, events))
+}
+
+#[cfg(windows)]
+fn read_with_events(
+    reads: &mut [Read<'_>],
+    events: &mut Vec<std::os::windows::io::OwnedHandle>,
+) -> Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE,
+        GetLastError, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE,
     };
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
     use windows_sys::Win32::System::Threading::CreateEventW;
     use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
     /// The reads issued so far. Dropping it waits for each one not yet waited for, so no buffer is
-    /// given back while the system may still write it, and closes their events.
+    /// given back while the system may still write it. Only then may a later batch reuse the events.
     struct InFlight {
         ops: Vec<OVERLAPPED>,
         handles: Vec<HANDLE>,
@@ -290,12 +306,6 @@ pub(super) fn read_all(reads: &mut [Read<'_>]) -> Result<()> {
                 let mut done = 0;
                 // SAFETY: read `at` was issued on `handles[at]` with `ops[at]`, which has not moved.
                 unsafe { GetOverlappedResult(self.handles[at], &self.ops[at], &mut done, 1) };
-            }
-            for op in &self.ops {
-                if !op.hEvent.is_null() {
-                    // SAFETY: an event this function created, closed once.
-                    unsafe { CloseHandle(op.hEvent) };
-                }
             }
         }
     }
@@ -319,13 +329,18 @@ pub(super) fn read_all(reads: &mut [Read<'_>]) -> Result<()> {
         let file = read.file;
         let len = u32::try_from(read.out.len())
             .map_err(|_| file.unreadable(&io::Error::other("a read of 4 GiB or more at once")))?;
-        // SAFETY: no attributes and no name; a manual-reset event, not signalled.
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if event.is_null() {
-            return Err(file.unreadable(&io::Error::last_os_error()));
+        if at == events.len() {
+            // SAFETY: no attributes and no name; a manual-reset event, not signalled.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                return Err(file.unreadable(&io::Error::last_os_error()));
+            }
+            // SAFETY: CreateEventW returned a new owned handle.
+            events.push(unsafe { OwnedHandle::from_raw_handle(event) });
         }
         let op = &mut flight.ops[at];
-        op.hEvent = event;
+        // ReadFile resets the event when it issues the next operation.
+        op.hEvent = events[at].as_raw_handle();
         op.Anonymous.Anonymous.Offset = read.offset as u32;
         op.Anonymous.Anonymous.OffsetHigh = (read.offset >> 32) as u32;
         let handle = file.file.as_raw_handle();
