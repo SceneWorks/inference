@@ -68,8 +68,23 @@ TIERS = {
     "bf16": "the source's weight files, unchanged",
 }
 STORAGE = {
-    "mlx": "MLX affine groups of 64, read by mlx-llm",
-    "candle": "GGML blocks (Q8_0 and Q4_K), read by candle-llm",
+    "mlx": "MLX affine groups of 64, with the lookup table in GGML blocks, read by mlx-llm",
+    "candle": "GGML blocks (Q8_0, Q4_K and Q4_0), read by candle-llm",
+}
+#: How each quantized tier stores its tensors, as `stored` writes them, and the formats that are in its files.
+TIER_STORAGE = {
+    ("mlx", "q4"): ("MLX affine groups of 64: 4-bit projections, experts and MTP head, 8-bit token embedding and "
+                    "output head; GGML Q4_0 blocks for the lookup table; bf16 for the rest",
+                    {"mlx-affine-4bit-g64", "mlx-affine-8bit-g64", "Q4_0", "BF16", "I64"}),
+    ("mlx", "q8"): ("MLX affine groups of 64, 8-bit: projections, experts, MTP head, token embedding and output "
+                    "head; GGML Q8_0 blocks for the lookup table; bf16 for the rest",
+                    {"mlx-affine-8bit-g64", "Q8_0", "BF16", "I64"}),
+    ("candle", "q4"): ("GGML blocks: Q4_K projections, experts and MTP head, Q8_0 token embedding and output head, "
+                       "Q4_0 lookup table; bf16 for the rest",
+                       {"Q4_K", "Q4_0", "Q8_0", "BF16", "I64"}),
+    ("candle", "q8"): ("GGML Q8_0 blocks: projections, experts, MTP head, lookup table, token embedding and output "
+                       "head; bf16 for the rest",
+                       {"Q8_0", "BF16", "I64"}),
 }
 #: The licence both checkpoints declare.
 LICENSE = "Apache-2.0"
@@ -107,6 +122,8 @@ def plan(environ: dict[str, str]) -> dict[str, Any]:
         raise RequestError("publish must be true or false")
     if publish and not SOURCES[source]["targets"]:
         raise RequestError(f"no repository is approved for the tiers of {source!r}: they are not published")
+    if publish and source == "official" and "bf16" in tiers:
+        raise RequestError("Qwen's bf16 files stay in Qwen's repository: publish only q4 and q8 of the official source")
     if "differences_run" in request and source == "official":
         raise RequestError("Qwen's release has no differences from itself")
     earlier = {"differences_run": run_id(request, "differences_run")} if "differences_run" in request else {}
@@ -298,7 +315,7 @@ def documents(folder: Path, tier: str, backend: str, source: dict[str, str]) -> 
     record = {
         "source_repo": source["repository"], "source_revision": source["revision"], "license": LICENSE,
         "tier": tier, "content": TIERS[tier], "recipe": recipe,
-        "storage": "bf16" if tier == "bf16" else STORAGE[backend],
+        "storage": "bf16" if tier == "bf16" else TIER_STORAGE[backend, tier][0],
         "producer": "SceneWorks/inference", "producer_revision": commit,
         "workflow_run": f"{os.environ.get('GITHUB_SERVER_URL', '')}/{os.environ.get('GITHUB_REPOSITORY', '')}"
                         f"/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}",

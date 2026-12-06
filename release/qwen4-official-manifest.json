@@ -11,7 +11,10 @@
     "model_type": "qwen4_moe"
   },
   "generated_by": "python3 scripts/release/qwen4_official_manifest.py write --tier-revision q4:candle=c599884130e74b5364ed4195c4f05e24fcb6fcb7 --tier-revision q4:mlx=f2c70e1bbee8be41d1f41aba40670bc0ec0c392f --tier-revision q8:candle=343d973f308f04268999432889c3ef205972ae81 --tier-revision q8:mlx=d32c0dc7ad8b6d5111e9ad4100f8307c82535725 --run bf16:mlx=47657686917 --run q4:mlx=47663059467 --run q8:mlx=47665533867 --run bf16:candle=47659212289 --run q4:candle=47660819930 --run q8:candle=47662424247",
-  "efforts_note": "efforts are the loaded model's reasoning_efforts, and off when it supports thinking",
+  "path_convention": "Every file path is relative to the repository root at the build's revision; a tier's paths already begin with its subfolder, so do not join subfolder and path.",
+  "efforts_note": "reasoning_efforts are those the loaded model offers (its capabilities.reasoning_efforts). Thinking off is not an effort: thinking_can_be_disabled (capabilities.supports_thinking) says a request may turn it off. default_effort is what a request without an effort gets.",
+  "default_effort_source": "crates/contracts/core-llm/src/qwen4/chat.rs:134 (DEFAULT_REASONING_EFFORT)",
+  "capabilities_note": "capabilities is the loaded model's record, unchanged. max_new_tokens 0 means unspecified (TextLlmCapabilities::max_new_tokens): the model declares no cap on a request's max_new_tokens, so request validation applies none.",
   "builds": [
     {
       "build": "bf16",
@@ -20,7 +23,7 @@
       "revision": "849378c8db0d4537b7c6731738147378729d8920",
       "subfolder": "",
       "content": "the source's weight files, unchanged",
-      "storage": "bf16",
+      "storage": "Qwen's safetensors, unchanged",
       "files": [
         {
           "path": ".gitattributes",
@@ -304,12 +307,13 @@
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
       "total_bytes": 113675734287,
-      "efforts": [
+      "reasoning_efforts": [
         "xhigh",
         "high",
-        "low",
-        "off"
+        "low"
       ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
       "capabilities": {
         "max_context_tokens": 1048576,
         "max_new_tokens": 0,
@@ -369,9 +373,19 @@
       "revision": "f2c70e1bbee8be41d1f41aba40670bc0ec0c392f",
       "subfolder": "q4",
       "content": "4-bit projections, experts, MTP head and lookup table; 8-bit token embedding and output head; bf16 for the rest, vision encoder included",
-      "storage": "MLX affine groups of 64, read by mlx-llm",
+      "storage": "MLX affine groups of 64: 4-bit projections, experts and MTP head, 8-bit token embedding and output head; GGML Q4_0 blocks for the lookup table; bf16 for the rest",
+      "tensor_formats": {
+        "BF16": 992,
+        "I64": 3,
+        "Q4_0": 128,
+        "mlx-affine-4bit-g64": 341,
+        "mlx-affine-8bit-g64": 2
+      },
       "recipe": "mlx-llm's `prepare_snapshot <source> <folder> q4`",
-      "published_by": "https://github.com/SceneWorks/inference/actions/runs/47658930818",
+      "published_by": {
+        "workflow_run": 47658930818,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47658930818"
+      },
       "files": [
         {
           "path": "q4/LICENSE",
@@ -480,12 +494,13 @@
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
       "total_bytes": 33727807075,
-      "efforts": [
+      "reasoning_efforts": [
         "xhigh",
         "high",
-        "low",
-        "off"
+        "low"
       ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
       "capabilities": {
         "max_context_tokens": 1048576,
         "max_new_tokens": 0,
@@ -545,9 +560,18 @@
       "revision": "d32c0dc7ad8b6d5111e9ad4100f8307c82535725",
       "subfolder": "q8",
       "content": "8-bit projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest, vision encoder included",
-      "storage": "MLX affine groups of 64, read by mlx-llm",
+      "storage": "MLX affine groups of 64, 8-bit: projections, experts, MTP head, token embedding and output head; GGML Q8_0 blocks for the lookup table; bf16 for the rest",
+      "tensor_formats": {
+        "BF16": 992,
+        "I64": 3,
+        "Q8_0": 128,
+        "mlx-affine-8bit-g64": 343
+      },
       "recipe": "mlx-llm's `prepare_snapshot <source> <folder> q8`",
-      "published_by": "https://github.com/SceneWorks/inference/actions/runs/47658930818",
+      "published_by": {
+        "workflow_run": 47658930818,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47658930818"
+      },
       "files": [
         {
           "path": "q8/LICENSE",
@@ -686,12 +710,13 @@
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
       "total_bytes": 61198761814,
-      "efforts": [
+      "reasoning_efforts": [
         "xhigh",
         "high",
-        "low",
-        "off"
+        "low"
       ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
       "capabilities": {
         "max_context_tokens": 1048576,
         "max_new_tokens": 0,
@@ -751,7 +776,7 @@
       "revision": "849378c8db0d4537b7c6731738147378729d8920",
       "subfolder": "",
       "content": "the source's weight files, unchanged",
-      "storage": "bf16",
+      "storage": "Qwen's safetensors, unchanged",
       "files": [
         {
           "path": ".gitattributes",
@@ -1035,12 +1060,13 @@
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
       "total_bytes": 113675734287,
-      "efforts": [
+      "reasoning_efforts": [
         "xhigh",
         "high",
-        "low",
-        "off"
+        "low"
       ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
       "capabilities": {
         "max_context_tokens": 1048576,
         "max_new_tokens": 0,
@@ -1100,9 +1126,19 @@
       "revision": "c599884130e74b5364ed4195c4f05e24fcb6fcb7",
       "subfolder": "q4",
       "content": "4-bit projections, experts, MTP head and lookup table; 8-bit token embedding and output head; bf16 for the rest, vision encoder included",
-      "storage": "GGML blocks (Q8_0 and Q4_K), read by candle-llm",
+      "storage": "GGML blocks: Q4_K projections, experts and MTP head, Q8_0 token embedding and output head, Q4_0 lookup table; bf16 for the rest",
+      "tensor_formats": {
+        "BF16": 992,
+        "I64": 3,
+        "Q4_0": 128,
+        "Q4_K": 341,
+        "Q8_0": 2
+      },
       "recipe": "candle-llm's `prepare_snapshot <source> <folder> q4`",
-      "published_by": "https://github.com/SceneWorks/inference/actions/runs/47657576113",
+      "published_by": {
+        "workflow_run": 47657576113,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47657576113"
+      },
       "files": [
         {
           "path": "q4/LICENSE",
@@ -1286,12 +1322,13 @@
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
       "total_bytes": 33727656711,
-      "efforts": [
+      "reasoning_efforts": [
         "xhigh",
         "high",
-        "low",
-        "off"
+        "low"
       ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
       "capabilities": {
         "max_context_tokens": 1048576,
         "max_new_tokens": 0,
@@ -1351,9 +1388,17 @@
       "revision": "343d973f308f04268999432889c3ef205972ae81",
       "subfolder": "q8",
       "content": "8-bit projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest, vision encoder included",
-      "storage": "GGML blocks (Q8_0 and Q4_K), read by candle-llm",
+      "storage": "GGML Q8_0 blocks: projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest",
+      "tensor_formats": {
+        "BF16": 992,
+        "I64": 3,
+        "Q8_0": 471
+      },
       "recipe": "candle-llm's `prepare_snapshot <source> <folder> q8`",
-      "published_by": "https://github.com/SceneWorks/inference/actions/runs/47657576113",
+      "published_by": {
+        "workflow_run": 47657576113,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47657576113"
+      },
       "files": [
         {
           "path": "q8/LICENSE",
@@ -1547,12 +1592,13 @@
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
       "total_bytes": 61198611307,
-      "efforts": [
+      "reasoning_efforts": [
         "xhigh",
         "high",
-        "low",
-        "off"
+        "low"
       ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
       "capabilities": {
         "max_context_tokens": 1048576,
         "max_new_tokens": 0,

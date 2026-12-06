@@ -24,6 +24,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,7 +37,7 @@ from typing import Any
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
 from scripts.release.qwen4_acceptance import OFFICIAL  # noqa: E402
-from scripts.release.qwen4_tiers import LICENSE, SOURCES, STORAGE, TIERS  # noqa: E402
+from scripts.release.qwen4_tiers import LICENSE, SOURCES, TIER_STORAGE, TIERS  # noqa: E402
 
 MANIFEST = REPOSITORY / "release/qwen4-official-manifest.json"
 SOURCE_REPOSITORY, SOURCE_REVISION = OFFICIAL.removeprefix("hub:").split("@")
@@ -45,10 +47,64 @@ BACKENDS = ("mlx", "candle")
 PROFILES = {"mlx": "qwen4-mlx", "candle": "qwen4-cuda"}
 HUB = "https://huggingface.co"
 GITHUB_REPOSITORY = "SceneWorks/inference"
+#: Where the engine names the effort a Qwen4 request without one gets, and how `ReasoningEffort` spells it.
+DEFAULT_EFFORT_SOURCE = "crates/contracts/core-llm/src/qwen4/chat.rs"
+EFFORT_SPELLING_SOURCE = "crates/contracts/core-llm/src/request.rs"
+SHA256 = re.compile(r"[0-9a-f]{64}")
+#: GGML block sizes in bytes, by the values per block: what a U8 tensor's last dimension says it holds.
+GGML_BLOCKS = {34: "Q8_0", 18: "Q4_0", 144: "Q4_K"}
 
 
-def fetch(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=120) as response:  # noqa: S310 - fixed Hub host
+def default_effort() -> tuple[str, str]:
+    """The `reasoning_effort` a Qwen4 request without one renders (`DEFAULT_REASONING_EFFORT`), and where."""
+    chat = (REPOSITORY / DEFAULT_EFFORT_SOURCE).read_text(encoding="utf-8")
+    pattern = r"pub const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::(\w+);"
+    found = re.search(pattern, chat)
+    spelled = found and re.search(rf"Self::{found.group(1)} => \"(\w+)\"",
+                                  (REPOSITORY / EFFORT_SPELLING_SOURCE).read_text(encoding="utf-8"))
+    if not spelled:
+        raise SystemExit(f"{DEFAULT_EFFORT_SOURCE} no longer names DEFAULT_REASONING_EFFORT")
+    line = chat[:found.start()].count("\n") + 1
+    return spelled.group(1), f"{DEFAULT_EFFORT_SOURCE}:{line} (DEFAULT_REASONING_EFFORT)"
+
+
+def run_id(url: str) -> int:
+    """The run id at the end of a GitHub Actions run URL."""
+    found = re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/(\d+)", url)
+    if not found:
+        raise SystemExit(f"{url!r} is not a workflow run URL")
+    return int(found.group(1))
+
+
+def tensor_formats(repository: str, revision: str, files: list[dict[str, Any]]) -> dict[str, int]:
+    """How many tensors of each storage format the safetensors files hold, read from their headers alone."""
+    counts: dict[str, int] = {}
+    for row in files:
+        if not row["path"].endswith(".safetensors"):
+            continue
+        url = f"{HUB}/{repository}/resolve/{revision}/{urllib.parse.quote(row['path'])}"
+        size = struct.unpack("<Q", fetch(url, "0-7"))[0]
+        header = json.loads(fetch(url, f"8-{7 + size}"))
+        header.pop("__metadata__", None)
+        groups = {name.removesuffix(".scales"): entry["shape"][-1] for name, entry in header.items()
+                  if name.endswith(".scales")}
+        for name, entry in header.items():
+            if name.endswith((".scales", ".biases")):
+                continue
+            stem, width = name.removesuffix(".weight"), entry["shape"][-1]
+            if entry["dtype"] == "U32" and stem in groups:
+                form = f"mlx-affine-{width * 32 // (groups[stem] * 64)}bit-g64"
+            elif entry["dtype"] == "U8":
+                form = GGML_BLOCKS.get(width, f"U8 rows of {width} bytes")
+            else:
+                form = entry["dtype"]
+            counts[form] = counts.get(form, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def fetch(url: str, byte_range: str | None = None) -> bytes:
+    request = urllib.request.Request(url, headers={"Range": f"bytes={byte_range}"} if byte_range else {})
+    with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310 - fixed Hub host
         return response.read()
 
 
@@ -74,8 +130,9 @@ def source_revision(repository: str, revision: str, tier: str) -> dict[str, Any]
     return json.loads(fetch(f"{HUB}/{repository}/resolve/{revision}/{tier}/SOURCE_REVISION.json"))
 
 
-def loaded(run: str, build: dict[str, Any]) -> dict[str, Any]:
-    """The capabilities of the model run `run` loaded, which must be `build`."""
+def loaded(run: str, build: dict[str, Any], default: str) -> dict[str, Any]:
+    """The efforts and capabilities of the model run `run` loaded, which must be `build`. `default` is the
+    effort a request without one gets (`default_effort`)."""
     with tempfile.TemporaryDirectory() as folder:
         subprocess.run(["gh", "run", "download", run, "--repo", GITHUB_REPOSITORY, "--dir", folder],
                        check=True, capture_output=True)
@@ -95,9 +152,13 @@ def loaded(run: str, build: dict[str, Any]) -> dict[str, Any]:
     finished = [c["id"] for c in record.get("conversations", []) if c.get("error") is None and c.get("replies")]
     if not finished:
         raise SystemExit(f"run {run}: no conversation finished")
-    efforts = list(capabilities["reasoning_efforts"]) + (["off"] if capabilities["supports_thinking"] else [])
+    efforts = list(capabilities["reasoning_efforts"])
+    if default not in efforts:
+        raise SystemExit(f"run {run}: the default effort {default!r} is not one the model offers, {efforts}")
     return {
-        "efforts": efforts,
+        "reasoning_efforts": efforts,
+        "default_effort": default,
+        "thinking_can_be_disabled": capabilities["supports_thinking"],
         "capabilities": capabilities,
         "evidence": {"workflow_run": int(run), "url": f"https://github.com/{GITHUB_REPOSITORY}/actions/runs/{run}",
                      "profile": PROFILES[build["backend"]], "provider": record.get("provider"),
@@ -107,28 +168,35 @@ def loaded(run: str, build: dict[str, Any]) -> dict[str, Any]:
 
 def build_entries(tier_revisions: dict[tuple[str, str], str], runs: dict[tuple[str, str], str]) -> list[dict[str, Any]]:
     entries = []
+    default, _ = default_effort()
     bf16 = tree(SOURCE_REPOSITORY, SOURCE_REVISION, "")
     for backend in BACKENDS:
         target = SOURCES["official"]["targets"][backend]
         for name in BUILDS:
             if name == "bf16":
                 entry = {"build": name, "backend": backend, "repository": SOURCE_REPOSITORY,
-                         "revision": SOURCE_REVISION, "subfolder": "", "content": TIERS[name], "storage": "bf16",
-                         "files": bf16}
+                         "revision": SOURCE_REVISION, "subfolder": "", "content": TIERS[name],
+                         "storage": "Qwen's safetensors, unchanged", "files": bf16}
             else:
                 revision = tier_revisions[name, backend]
                 record = source_revision(target, revision, name)
                 if (record["source_repo"], record["source_revision"], record["tier"]) != (
                         SOURCE_REPOSITORY, SOURCE_REVISION, name):
                     raise SystemExit(f"{target}@{revision}/{name}/SOURCE_REVISION.json names another source: {record}")
+                storage, expected = TIER_STORAGE[backend, name]
+                files = tree(target, revision, name)
+                formats = tensor_formats(target, revision, files)
+                if set(formats) != expected:
+                    raise SystemExit(f"{target}@{revision}/{name} holds {formats}, not the formats {sorted(expected)}")
                 entry = {"build": name, "backend": backend, "repository": target, "revision": revision,
-                         "subfolder": name, "content": TIERS[name], "storage": STORAGE[backend],
-                         "recipe": record["recipe"], "published_by": record["workflow_run"],
-                         "files": tree(target, revision, name)}
+                         "subfolder": name, "content": TIERS[name], "storage": storage, "tensor_formats": formats,
+                         "recipe": record["recipe"],
+                         "published_by": {"workflow_run": run_id(record["workflow_run"]), "url": record["workflow_run"]},
+                         "files": files}
             entry["license"] = LICENSE
             entry["source"] = {"repository": SOURCE_REPOSITORY, "revision": SOURCE_REVISION}
             entry["total_bytes"] = sum(row["size"] for row in entry["files"])
-            entry |= loaded(runs[name, backend], entry)
+            entry |= loaded(runs[name, backend], entry, default)
             entries.append(entry)
     return entries
 
@@ -141,15 +209,22 @@ def check(document: dict[str, Any]) -> None:
         raise SystemExit(f"the manifest has no {sorted(missing)}")
     for entry in document["builds"]:
         where = f"{entry['build']}:{entry['backend']}"
-        for key in ("repository", "revision", "license", "source", "efforts", "capabilities", "evidence"):
+        for key in ("repository", "revision", "license", "source", "reasoning_efforts", "default_effort",
+                    "capabilities", "evidence"):
             if not entry.get(key):
                 raise SystemExit(f"{where} has no {key}")
+        if entry["default_effort"] not in entry["reasoning_efforts"]:
+            raise SystemExit(f"{where}: the default effort is not one of its reasoning efforts")
+        if type(entry.get("thinking_can_be_disabled")) is not bool:
+            raise SystemExit(f"{where} has no thinking_can_be_disabled")
         if not entry["files"]:
             raise SystemExit(f"{where} lists no file")
         for row in entry["files"]:
-            if not (isinstance(row.get("size"), int) and row["size"] >= 0 and isinstance(row.get("sha256"), str)
-                    and len(row["sha256"]) == 64 and int(row["sha256"], 16) >= 0 and row.get("path")):
-                raise SystemExit(f"{where}: {row} needs a path, a size and a SHA-256")
+            if not (isinstance(row.get("path"), str) and row["path"] and type(row.get("size")) is int
+                    and row["size"] >= 0 and isinstance(row.get("sha256"), str) and SHA256.fullmatch(row["sha256"])):
+                raise SystemExit(f"{where}: the file row {row} needs a path, a size and a lower-case hex SHA-256")
+            if entry["subfolder"] and not row["path"].startswith(f"{entry['subfolder']}/"):
+                raise SystemExit(f"{where}: {row['path']} is not under {entry['subfolder']}/ (paths are from the root)")
 
 
 def pairs(values: list[str], what: str) -> dict[str, str]:
@@ -158,6 +233,8 @@ def pairs(values: list[str], what: str) -> dict[str, str]:
         key, sep, item = value.partition("=")
         if not sep or not item:
             raise SystemExit(f"--{what} takes <key>=<value>, got {value!r}")
+        if key in found:
+            raise SystemExit(f"--{what} {key} is given twice")
         found[key] = item
     return found
 
@@ -194,7 +271,15 @@ def main() -> int:
                   "model_type": json.loads(fetch(f"{HUB}/{SOURCE_REPOSITORY}/resolve/{SOURCE_REVISION}/config.json"))
                   .get("model_type")},
         "generated_by": " ".join(command),
-        "efforts_note": "efforts are the loaded model's reasoning_efforts, and off when it supports thinking",
+        "path_convention": "Every file path is relative to the repository root at the build's revision; a tier's "
+                           "paths already begin with its subfolder, so do not join subfolder and path.",
+        "efforts_note": "reasoning_efforts are those the loaded model offers (its capabilities.reasoning_efforts). "
+                        "Thinking off is not an effort: thinking_can_be_disabled (capabilities.supports_thinking) "
+                        "says a request may turn it off. default_effort is what a request without an effort gets.",
+        "default_effort_source": default_effort()[1],
+        "capabilities_note": "capabilities is the loaded model's record, unchanged. max_new_tokens 0 means unspecified "
+                             "(TextLlmCapabilities::max_new_tokens): the model declares no cap on a request's "
+                             "max_new_tokens, so request validation applies none.",
         "builds": build_entries(tier_revisions, runs),
     }
     check(document)

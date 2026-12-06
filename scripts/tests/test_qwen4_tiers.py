@@ -175,7 +175,8 @@ class PlanTests(unittest.TestCase):
         document = plan(source="official", publish=True, tiers=["q4", "q8"])
         self.assertEqual(document["hub_snapshots"]["QWEN4_SNAPSHOT"]["repository"], "Qwen/Qwen4-35B-A3B")
         self.assertEqual((document["tiers"], document["publish"]), (["q4", "q8"], True))
-        for request in ({"source": "other"}, {"tiers": []},
+        for request in ({"source": "official", "publish": True}, {"source": "official", "publish": True, "tiers": ["bf16"]},
+                        {"source": "other"}, {"tiers": []},
                         {"tiers": ["q5"]}, {"publish": "yes"}, {"repository": "a/b"}, {"differences_run": "1; x"},
                         {"source": "official", "differences_run": 1}):
             with self.subTest(request=request), self.assertRaises(acceptance.RequestError):

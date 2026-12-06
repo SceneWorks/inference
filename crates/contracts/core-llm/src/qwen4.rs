@@ -19,7 +19,7 @@ mod chat;
 mod ngram;
 mod table;
 
-pub use chat::{load_tokenizer, Qwen4ChatTemplate};
+pub use chat::{load_tokenizer, Qwen4ChatTemplate, DEFAULT_REASONING_EFFORT};
 pub use ngram::{NgramHasher, NgramHistory};
 pub use table::{is_table_tensor, weight_shards, write_table, NgramTable, RowBlocks, WrittenTable};
 
