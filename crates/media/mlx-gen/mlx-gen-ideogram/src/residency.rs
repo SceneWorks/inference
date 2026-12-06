@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, LinearFacts};
+use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, AdapterStack, LinearFacts};
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::{Error, Result, WeightsSource};
 #[cfg(test)]
@@ -47,6 +47,13 @@ fn block_leaf_shape(cfg: &Ideogram4DitConfig, leaf: &str) -> Option<[i32; 2]> {
     }
 }
 
+#[derive(Clone)]
+struct CapturedSlot {
+    stack: AdapterStack,
+    has_live_adapters: bool,
+    adapter_count: usize,
+}
+
 /// Re-openable description of an Ideogram 4 DiT's `layers.{i}` stack.
 #[derive(Clone)]
 pub(crate) struct IdeogramBlockStream {
@@ -55,6 +62,11 @@ pub(crate) struct IdeogramBlockStream {
     cfg: Ideogram4DitConfig,
     quant_bits: Option<i32>,
     on_disk_quantized: bool,
+    /// Compacted per-target adapter stacks (residuals + ordered folds) without retained
+    /// placeholder base weights.
+    adapters: BTreeMap<(usize, String), CapturedSlot>,
+    /// Temporary staging slots created during `AdaptableHost::adaptable_mut` and drained into
+    /// `adapters` by [`Self::compact_adapters`].
     adapter_slots: BTreeMap<(usize, String), AdaptableLinear>,
 }
 
@@ -71,6 +83,7 @@ impl IdeogramBlockStream {
             cfg,
             quant_bits: None,
             on_disk_quantized,
+            adapters: BTreeMap::new(),
             adapter_slots: BTreeMap::new(),
         }
     }
@@ -80,11 +93,31 @@ impl IdeogramBlockStream {
     }
 
     pub(crate) fn set_quant_bits(&mut self, bits: i32) {
+        self.compact_adapters();
         self.quant_bits = Some(bits);
     }
 
     pub(crate) fn is_quantized(&self) -> bool {
         self.on_disk_quantized || self.quant_bits.is_some()
+    }
+
+    /// Snapshot any staged adapter stacks (both forward-time residuals and ordered dense folds)
+    /// into [`Self::adapters`] and drop all placeholder `AdaptableLinear` base weights.
+    pub(crate) fn compact_adapters(&mut self) {
+        for (key, slot) in std::mem::take(&mut self.adapter_slots) {
+            let adapter_count = slot.adapters().len() + slot.ordered_folds().len();
+            if adapter_count == 0 {
+                continue;
+            }
+            self.adapters.insert(
+                key,
+                CapturedSlot {
+                    stack: slot.snapshot_adapter_stack(),
+                    has_live_adapters: slot.has_live_adapters(),
+                    adapter_count,
+                },
+            );
+        }
     }
 
     pub(crate) fn open(&self) -> Result<Weights> {
@@ -113,15 +146,31 @@ impl IdeogramBlockStream {
         )?;
         // Drain every accessed handle so dropping a finished window frees its materialized buffers.
         view.remove_accessed();
+        // Match `load_heavy_owned`'s quantize-before-adapters order: dense BF16 replays ordered
+        // folds (DoRA/BoRA) onto real weights, and quantized loads fail closed consistently with
+        // the resident path.
         if let Some(bits) = self.quant_bits {
             block.quantize(bits)?;
+        }
+        for ((slot_idx, leaf), captured) in self
+            .adapters
+            .range((index, String::new())..(index + 1, String::new()))
+        {
+            debug_assert_eq!(*slot_idx, index);
+            let segments: Vec<&str> = leaf.split('.').collect();
+            let target = block.adaptable_mut(&segments).ok_or_else(|| {
+                Error::Msg(format!(
+                    "ideogram block stream: adapter target `layers.{index}.{leaf}` missing on rebuilt block"
+                ))
+            })?;
+            target.try_restore_adapter_stack(&captured.stack)?;
         }
         for ((slot_idx, leaf), slot) in self
             .adapter_slots
             .range((index, String::new())..(index + 1, String::new()))
         {
             debug_assert_eq!(*slot_idx, index);
-            if slot.adapters().is_empty() {
+            if slot.adapters().is_empty() && slot.ordered_folds().is_empty() {
                 continue;
             }
             let segments: Vec<&str> = leaf.split('.').collect();
@@ -130,9 +179,28 @@ impl IdeogramBlockStream {
                     "ideogram block stream: adapter target `layers.{index}.{leaf}` missing on rebuilt block"
                 ))
             })?;
-            target.set_adapters(slot.adapters().to_vec());
+            target.try_restore_adapter_stack(&slot.snapshot_adapter_stack())?;
         }
         Ok(block)
+    }
+
+    fn placeholder_slot(&self, shape: [i32; 2]) -> AdaptableLinear {
+        let group_size = crate::quant::GROUP_SIZE;
+        if self.is_quantized() && shape[1] > 0 && shape[1] % group_size == 0 {
+            let bits = self.quant_bits.unwrap_or(4);
+            let packed_in = (shape[1] * bits) / 32;
+            let groups = shape[1] / group_size;
+            let weight =
+                mlx_rs::ops::zeros::<u32>(&[shape[0], packed_in]).expect("zero packed placeholder");
+            let scales =
+                mlx_rs::ops::zeros::<f32>(&[shape[0], groups]).expect("zero scales placeholder");
+            let biases =
+                mlx_rs::ops::zeros::<f32>(&[shape[0], groups]).expect("zero biases placeholder");
+            AdaptableLinear::from_quantized_parts(weight, scales, biases, None, group_size, bits)
+        } else {
+            let weight = mlx_rs::ops::zeros::<f32>(&shape).expect("zero placeholder shape");
+            AdaptableLinear::dense(weight, None)
+        }
     }
 
     fn adapter_slot_mut(&mut self, index: usize, rest: &[&str]) -> Option<&mut AdaptableLinear> {
@@ -141,21 +209,20 @@ impl IdeogramBlockStream {
         }
         let leaf = rest.join(".");
         let shape = block_leaf_shape(&self.cfg, &leaf)?;
-        let entry = self.adapter_slots.entry((index, leaf)).or_insert_with(|| {
-            let weight = mlx_rs::ops::zeros::<f32>(&shape).expect("zero placeholder shape");
-            AdaptableLinear::dense(weight, None)
-        });
-        Some(entry)
-    }
-
-    /// Materialize any lazy adapter tensors held across streamed block slots so per-block evals
-    /// never pull lazy adapter-file reads into the block stream.
-    #[allow(dead_code)]
-    pub(crate) fn materialize_adapters(&self) -> Result<()> {
-        for slot in self.adapter_slots.values() {
-            slot.materialize_adapters()?;
+        let key = (index, leaf);
+        if !self.adapter_slots.contains_key(&key) {
+            let mut slot = self.placeholder_slot(shape);
+            if let Some(captured) = self.adapters.remove(&key) {
+                if slot.try_restore_adapter_stack(&captured.stack).is_err() {
+                    // Preserve captured ordered folds on a quantized stream rather than silently
+                    // dropping them; `materialize` will also fail closed on the quantized block.
+                    self.adapters.insert(key, captured);
+                    return None;
+                }
+            }
+            self.adapter_slots.insert(key.clone(), slot);
         }
-        Ok(())
+        self.adapter_slots.get_mut(&key)
     }
 
     /// Build the prefix for layer 0 used to probe on-disk `.scales` packing.
@@ -181,14 +248,29 @@ impl AdaptableHost for IdeogramBlockStream {
             return None;
         };
         let index = idx.parse::<usize>().ok()?;
-        let is_quantized = self.is_quantized();
-        let source_packed = self.on_disk_quantized;
-        let slot = self.adapter_slot_mut(index, rest)?;
-        let facts = LinearFacts::of(slot);
+        if index >= self.num_layers() {
+            return None;
+        }
+        let leaf = rest.join(".");
+        let shape = block_leaf_shape(&self.cfg, &leaf)?;
+        let key = (index, leaf);
+        let (has_live_adapters, adapter_count) = if let Some(slot) = self.adapter_slots.get(&key) {
+            (
+                slot.has_live_adapters(),
+                slot.adapters().len() + slot.ordered_folds().len(),
+            )
+        } else if let Some(captured) = self.adapters.get(&key) {
+            (captured.has_live_adapters, captured.adapter_count)
+        } else {
+            (false, 0)
+        };
         Some(LinearFacts {
-            is_quantized,
-            source_packed,
-            ..facts
+            base_shape: shape.to_vec(),
+            is_quantized: self.is_quantized(),
+            source_packed: self.on_disk_quantized,
+            has_live_adapters,
+            adapter_count,
+            bias_shape: None,
         })
     }
 
@@ -224,7 +306,36 @@ pub(crate) fn save_test_safetensors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlx_gen::adapters::Adapter;
+    use mlx_gen::adapters::{Adapter, OrderedFoldOp};
+
+    fn det_matrix(rows: i32, cols: i32, seed: u32) -> Array {
+        let len = (rows * cols) as usize;
+        let data: Vec<f32> = (0..len)
+            .map(|i| {
+                let x = (i as u32)
+                    .wrapping_mul(1664525)
+                    .wrapping_add(seed.wrapping_mul(1013904223));
+                ((x >> 8) as f32 / ((1u32 << 24) as f32) - 0.5) * 0.4 + 0.1
+            })
+            .collect();
+        Array::from_slice(&data, &[rows, cols])
+    }
+
+    fn quant_aligned_cfg(num_layers: i32) -> Ideogram4DitConfig {
+        Ideogram4DitConfig {
+            emb_dim: crate::quant::GROUP_SIZE,
+            num_layers,
+            num_heads: 2,
+            head_dim: crate::quant::GROUP_SIZE / 2,
+            mlp_dim: crate::quant::GROUP_SIZE,
+            adaln_dim: crate::quant::GROUP_SIZE,
+            in_channels: 8,
+            llm_features_dim: crate::quant::GROUP_SIZE,
+            mrope_section: [2, 1, 1],
+            rope_theta: 1000.0,
+            norm_eps: 1e-5,
+        }
+    }
 
     fn tiny_cfg(num_layers: i32) -> Ideogram4DitConfig {
         Ideogram4DitConfig {
@@ -326,5 +437,195 @@ mod tests {
         let _block1 = stream.materialize(&mut view, 1).unwrap();
         assert_eq!(view.keys().count(), 0, "block 1 drained all remaining keys");
         assert!(stream.materialize(&mut view, 2).is_err());
+    }
+
+    #[test]
+    fn block_stream_replays_ordered_dense_folds_matching_resident_and_compacts_placeholders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = quant_aligned_cfg(1);
+        let e = cfg.emb_dim;
+        let hd = cfg.emb_dim / cfg.num_heads;
+        let m = cfg.mlp_dim;
+        let a = cfg.adaln_dim;
+        let o = |shape: &[i32]| mlx_rs::ops::ones::<f32>(shape).unwrap();
+        let z = |shape: &[i32]| mlx_rs::ops::zeros::<f32>(shape).unwrap();
+        let path = tmp.path().join("ideogram_dora_fixture.safetensors");
+        let tensors = vec![
+            (
+                "layers.0.attention.qkv.weight".to_owned(),
+                det_matrix(3 * e, e, 1),
+            ),
+            (
+                "layers.0.attention.o.weight".to_owned(),
+                det_matrix(e, e, 2),
+            ),
+            ("layers.0.attention.norm_q.weight".to_owned(), o(&[hd])),
+            ("layers.0.attention.norm_k.weight".to_owned(), o(&[hd])),
+            (
+                "layers.0.feed_forward.w1.weight".to_owned(),
+                det_matrix(m, e, 3),
+            ),
+            (
+                "layers.0.feed_forward.w2.weight".to_owned(),
+                det_matrix(e, m, 4),
+            ),
+            (
+                "layers.0.feed_forward.w3.weight".to_owned(),
+                det_matrix(m, e, 5),
+            ),
+            ("layers.0.attention_norm1.weight".to_owned(), o(&[e])),
+            ("layers.0.attention_norm2.weight".to_owned(), o(&[e])),
+            ("layers.0.ffn_norm1.weight".to_owned(), o(&[e])),
+            ("layers.0.ffn_norm2.weight".to_owned(), o(&[e])),
+            (
+                "layers.0.adaln_modulation.weight".to_owned(),
+                det_matrix(4 * e, a, 6),
+            ),
+            ("layers.0.adaln_modulation.bias".to_owned(), z(&[4 * e])),
+        ];
+        save_test_safetensors(&path, &tensors).unwrap();
+
+        let dora_op = OrderedFoldOp::Dora {
+            down: det_matrix(2, e, 10),
+            up: det_matrix(e, 2, 11),
+            magnitude: mlx_rs::ops::ones::<f32>(&[e]).unwrap(),
+            alpha: 2.0,
+            scale: 0.75,
+            eps: 1e-6,
+        };
+        let lora_residual = Adapter::Lora {
+            a: det_matrix(e, 2, 12),
+            b: det_matrix(2, e, 13),
+            scale: 0.5,
+        };
+
+        // Resident reference block: fold DoRA + attach residual onto real base weights.
+        let res_view = Weights::from_file(&path).unwrap();
+        let mut resident =
+            Ideogram4Block::from_weights(&res_view, "layers.0", cfg.num_heads, hd, cfg.norm_eps)
+                .unwrap();
+        let res_lin = resident.adaptable_mut(&["attention", "o"]).unwrap();
+        let orig_weight = res_lin.dense_weight().unwrap().0.clone();
+        res_lin
+            .fold_dense_ordered(std::slice::from_ref(&dora_op))
+            .unwrap();
+        res_lin.push(lora_residual.clone());
+
+        // Streamed block: apply the same DoRA + LoRA onto the stream, compact placeholders,
+        // and verify rebuilt block weights match resident identically.
+        let mut stream = IdeogramBlockStream::new(WeightsSource::File(path), "", cfg, false);
+        let slot = stream
+            .adaptable_mut(&["layers", "0", "attention", "o"])
+            .expect("layer 0 slot");
+        slot.fold_dense_ordered(std::slice::from_ref(&dora_op))
+            .unwrap();
+        slot.push(lora_residual);
+        stream.compact_adapters();
+        assert!(
+            stream.adapter_slots.is_empty(),
+            "compaction must drop temporary mutated dense zero-placeholder weights"
+        );
+        let facts = stream
+            .adaptable_facts(&["layers", "0", "attention", "o"])
+            .expect("compacted facts");
+        assert_eq!(facts.adapter_count, 2);
+        assert!(facts.has_live_adapters);
+
+        let mut view = stream.open().unwrap();
+        let mut rebuilt = stream.materialize(&mut view, 0).unwrap();
+        let rebuilt_lin = rebuilt.adaptable_mut(&["attention", "o"]).unwrap();
+        assert_eq!(rebuilt_lin.adapters().len(), 1);
+        assert_eq!(rebuilt_lin.ordered_folds().len(), 1);
+
+        let res_w = resident
+            .adaptable_mut(&["attention", "o"])
+            .unwrap()
+            .dense_weight()
+            .unwrap()
+            .0
+            .clone();
+        let reb_w = rebuilt_lin.dense_weight().unwrap().0.clone();
+        let diff = mlx_rs::ops::abs(mlx_rs::ops::subtract(&res_w, &reb_w).unwrap())
+            .unwrap()
+            .max(None)
+            .unwrap();
+        let delta_from_orig =
+            mlx_rs::ops::abs(mlx_rs::ops::subtract(&orig_weight, &reb_w).unwrap())
+                .unwrap()
+                .max(None)
+                .unwrap();
+        mlx_rs::transforms::eval([&diff, &delta_from_orig]).unwrap();
+        assert!(
+            diff.item::<f32>() < 1e-6,
+            "streamed DoRA replay must match resident dense fold identically: max|delta|={}",
+            diff.item::<f32>()
+        );
+        assert!(
+            delta_from_orig.item::<f32>() > 1e-3,
+            "DoRA fold must materially modify the rebuilt dense weight"
+        );
+    }
+
+    #[test]
+    fn block_stream_rejects_ordered_dense_folds_on_quantized_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = quant_aligned_cfg(1);
+        let e = cfg.emb_dim;
+        let path = write_block_fixture(&tmp, &cfg);
+        let dora_op = OrderedFoldOp::Dora {
+            down: det_matrix(2, e, 20),
+            up: det_matrix(e, 2, 21),
+            magnitude: mlx_rs::ops::ones::<f32>(&[e]).unwrap(),
+            alpha: 2.0,
+            scale: 1.0,
+            eps: 1e-6,
+        };
+
+        // 1. Runtime-quantized stream (matching `load_heavy_owned`'s quantize-before-adapters
+        //    order): ordered dense folds fail closed immediately at apply time.
+        let mut runtime_q =
+            IdeogramBlockStream::new(WeightsSource::File(path.clone()), "", cfg, false);
+        runtime_q.set_quant_bits(8);
+        let err = runtime_q
+            .adaptable_mut(&["layers", "0", "attention", "o"])
+            .expect("quantized placeholder slot")
+            .fold_dense_ordered(std::slice::from_ref(&dora_op))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("quantized/packed"),
+            "runtime-quantized stream must reject DoRA at apply time: {err}"
+        );
+
+        // 2. On-disk pre-quantized stream: fails closed immediately at apply time as well.
+        let mut on_disk_q =
+            IdeogramBlockStream::new(WeightsSource::File(path.clone()), "", cfg, true);
+        let err = on_disk_q
+            .adaptable_mut(&["layers", "0", "attention", "o"])
+            .expect("on-disk quantized placeholder slot")
+            .fold_dense_ordered(std::slice::from_ref(&dora_op))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("quantized/packed"),
+            "on-disk quantized stream must reject DoRA at apply time: {err}"
+        );
+
+        // 3. Even if an ordered fold was recorded before `set_quant_bits`, `materialize` quantizes
+        //    before replaying the adapter stack and fails closed consistently with resident.
+        let mut deferred_q = IdeogramBlockStream::new(WeightsSource::File(path), "", cfg, false);
+        deferred_q
+            .adaptable_mut(&["layers", "0", "attention", "o"])
+            .expect("dense slot")
+            .fold_dense_ordered(&[dora_op])
+            .unwrap();
+        deferred_q.set_quant_bits(8);
+        let mut view = deferred_q.open().unwrap();
+        let err = deferred_q
+            .materialize(&mut view, 0)
+            .err()
+            .expect("must fail");
+        assert!(
+            err.to_string().contains("quantized/packed"),
+            "quantize-before-restore must fail closed on materialize: {err}"
+        );
     }
 }

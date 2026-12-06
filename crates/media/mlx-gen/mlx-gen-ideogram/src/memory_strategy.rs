@@ -744,10 +744,16 @@ pub(crate) fn transformer_window(
             )
         },
     )?;
-    if window.is_some() && !ideogram_streamable(spec) {
+    if window.is_some()
+        && (!ideogram_streamable(spec)
+            || !mlx_gen::request_scope::requested_stage_residency(
+                req.memory,
+                stages_residency(spec),
+            ))
+    {
         return Err(mlx_gen::Error::Unsupported(format!(
-            "{provider_id}: transformer block streaming requires Sequential offload and \
-             DeferredMaterialization load shape"
+            "{provider_id}: transformer block streaming requires Sequential offload, \
+             DeferredMaterialization load shape, and StagedResidency"
         )));
     }
     Ok(window)
@@ -1200,6 +1206,55 @@ mod tests {
                 "{provider}"
             );
             assert!(production_calibration_fingerprint(provider, None).is_none());
+        }
+    }
+
+    #[test]
+    fn transformer_window_rejects_unstaged_requests_and_non_streamable_specs() {
+        let streamable = LoadSpec::new(WeightsSource::Dir("/nonexistent/ideogram".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let eager = LoadSpec::new(WeightsSource::Dir("/nonexistent/ideogram".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::EagerMaterialization);
+        let resident = LoadSpec::new(WeightsSource::Dir("/nonexistent/ideogram".into()))
+            .with_offload_policy(OffloadPolicy::Resident)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+
+        let staged_req = GenerationRequest {
+            memory: Some(mlx_gen::gen_core::GenerationMemory {
+                stage_residency: true,
+                stream_transformer_blocks: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let unstaged_req = GenerationRequest {
+            memory: Some(mlx_gen::gen_core::GenerationMemory {
+                stage_residency: false,
+                stream_transformer_blocks: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        for provider in PROVIDERS {
+            assert_eq!(
+                transformer_window(provider, &streamable, &staged_req).unwrap(),
+                Some(TRANSFORMER_WINDOW_SIZE as usize)
+            );
+            assert!(matches!(
+                transformer_window(provider, &streamable, &unstaged_req),
+                Err(mlx_gen::Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                transformer_window(provider, &eager, &staged_req),
+                Err(mlx_gen::Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                transformer_window(provider, &resident, &staged_req),
+                Err(mlx_gen::Error::Unsupported(_))
+            ));
         }
     }
 }

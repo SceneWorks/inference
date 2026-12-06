@@ -1688,7 +1688,7 @@ impl Flux2 {
 
     /// Decode one image's final packed latent (after returning the denoise's freed transients to
     /// the OS): through the PiD student when one was minted, else the native VAE (tiled when the
-    /// request's decode rung asks, never on dev).
+    /// request's decode rung asks).
     fn decode_image(
         &self,
         vae: &Flux2Vae,
@@ -3182,14 +3182,27 @@ mod tests {
             Flux2Variant::Klein9b,
             Flux2Variant::Klein9bEdit,
             Flux2Variant::Klein9bKvEdit,
+            Flux2Variant::Dev,
+            Flux2Variant::DevEdit,
         ] {
             assert_eq!(
                 request_transformer_window(variant, &spec, &req).unwrap(),
                 Some(1)
             );
         }
+        let eager_dev = spec
+            .clone()
+            .with_load_shape(mlx_gen::gen_core::LoadShape::EagerMaterialization);
+        let resident_dev = spec.clone().with_offload_policy(OffloadPolicy::Resident);
+        let overlaid_dev = spec.clone().with_adapters(vec![mlx_gen::AdapterSpec::new(
+            "/nonexistent/lora.safetensors".into(),
+            1.0,
+            mlx_gen::AdapterKind::Lora,
+        )]);
         for variant in [Flux2Variant::Dev, Flux2Variant::DevEdit] {
-            assert!(request_transformer_window(variant, &spec, &req).is_err());
+            for incompatible in [&eager_dev, &resident_dev, &overlaid_dev] {
+                assert!(request_transformer_window(variant, incompatible, &req).is_err());
+            }
         }
         let mut model = Flux2::new_for_tests(Flux2Variant::Klein9b);
         for axis in [

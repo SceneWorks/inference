@@ -556,7 +556,9 @@ impl Ideogram4Heavy {
     /// quantized base, fork-faithfully). No-op for an empty spec list.
     pub fn apply_adapters(&mut self, specs: &[AdapterSpec]) -> Result<()> {
         if !specs.is_empty() {
-            apply_ideogram_adapters(&mut self.cond, specs)?;
+            let result = apply_ideogram_adapters(&mut self.cond, specs);
+            self.cond.compact_streamed_adapters();
+            result?;
         }
         Ok(())
     }

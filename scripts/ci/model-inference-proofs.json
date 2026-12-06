@@ -148783,7 +148783,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::generate_without_weights_errors_not_loaded@fd11ff7490b683cb5df98070eb95f88afca3ceed49004de1c7336f7eee13ce87",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::generate_without_weights_errors_not_loaded@92d00ae3275640f839834abdd43e821e0559e6dc0472a6de3457f93066f0d169",
       "requirements": []
     }
   },
@@ -148813,7 +148813,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::klein_request_residency_preserves_warm_and_staged_materialization@fd11ff7490b683cb5df98070eb95f88afca3ceed49004de1c7336f7eee13ce87",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::klein_request_residency_preserves_warm_and_staged_materialization@92d00ae3275640f839834abdd43e821e0559e6dc0472a6de3457f93066f0d169",
       "requirements": []
     }
   },
@@ -148843,7 +148843,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::klein_request_windows_reject_incompatible_loads_before_component_work@fd11ff7490b683cb5df98070eb95f88afca3ceed49004de1c7336f7eee13ce87",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::klein_request_windows_reject_incompatible_loads_before_component_work@92d00ae3275640f839834abdd43e821e0559e6dc0472a6de3457f93066f0d169",
       "requirements": []
     }
   },
@@ -150229,7 +150229,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs::transformer::model::tests::ideogram_4_quality_optimized_parity@e6b6c02ff075a817f662e58a61edf13f2488977530760c758bb4b93faa4010a5",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs::transformer::model::tests::ideogram_4_quality_optimized_parity@33b15bdc9979ac1d7c6aa57afae50700eefad88deda8885bfa861e70eaab569f",
       "requirements": []
     }
   },
@@ -150259,7 +150259,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs::transformer::model::tests::ideogram_4_turbo_lora_optimized_parity@e6b6c02ff075a817f662e58a61edf13f2488977530760c758bb4b93faa4010a5",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs::transformer::model::tests::ideogram_4_turbo_lora_optimized_parity@33b15bdc9979ac1d7c6aa57afae50700eefad88deda8885bfa861e70eaab569f",
       "requirements": []
     }
   },

@@ -157,6 +157,14 @@ impl Ideogram4Transformer {
         Self::block_stack_layout_for(self.num_layers, self.block_stream.is_some())
     }
 
+    /// Compact any staged streamed block adapter slots into lightweight [`AdapterStack`]s,
+    /// dropping temporary placeholder base weights.
+    pub(crate) fn compact_streamed_adapters(&mut self) {
+        if let Some(stream) = self.block_stream.as_mut() {
+            stream.compact_adapters();
+        }
+    }
+
     /// Quantize every projection in place (group-wise affine Q4/Q8). The norms, the sinusoidal
     /// `t` table, and the tiny `embed_image_indicator` lookup stay dense (negligible memory,
     /// quality-sensitive); `AdaptableLinear::quantize`'s shape guard leaves any group-size-indivisible

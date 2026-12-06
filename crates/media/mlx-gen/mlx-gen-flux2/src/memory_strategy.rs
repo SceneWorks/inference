@@ -308,6 +308,9 @@ pub(crate) fn dev_control_memory_contract_spec() -> mlx_gen::gen_core::RouteMemo
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
+        // Kept independent of `spec.control` so weights-free surface derivation and registry
+        // conformance can inspect the route ladder before a control checkpoint is bound;
+        // `registered_dev_control_safety_check` unconditionally enforces `spec.control.is_some()`.
         staged_residency: mlx_gen::gen_core::RouteStagedResidencyMode::FromResidencySurface,
         synchronized_phase_release:
             mlx_gen::gen_core::RouteSynchronizedPhaseRelease::WhenSequentialOffload,
@@ -396,15 +399,29 @@ pub(crate) fn dev_runtime_facts(
 }
 
 fn build_contract_for_spec(spec: &LoadSpec) -> MemoryProviderContract {
-    crate::model::route_dev_edit()
-        .derive_memory_contract(spec, RouteMemoryDerivationMode::Production)
-        .expect("flux2_dev_edit route contract derivation should succeed")
+    let mut derive_spec = spec.clone();
+    if klein_overlay(spec).is_none() {
+        derive_spec.pid = None;
+    }
+    let mut contract = crate::model::route_dev_edit()
+        .derive_memory_contract(&derive_spec, RouteMemoryDerivationMode::Production)
+        .expect("flux2_dev_edit route contract derivation should succeed");
+    apply_klein_pid_routes(&mut contract, FLUX2_DEV_EDIT_ID, spec)
+        .expect("flux2_dev_edit PiD decode route derivation should succeed");
+    contract
 }
 
 fn build_dev_t2i_contract_for_spec(spec: &LoadSpec) -> MemoryProviderContract {
-    crate::model::route_dev()
-        .derive_memory_contract(spec, RouteMemoryDerivationMode::Production)
-        .expect("flux2_dev route contract derivation should succeed")
+    let mut derive_spec = spec.clone();
+    if klein_overlay(spec).is_none() {
+        derive_spec.pid = None;
+    }
+    let mut contract = crate::model::route_dev()
+        .derive_memory_contract(&derive_spec, RouteMemoryDerivationMode::Production)
+        .expect("flux2_dev route contract derivation should succeed");
+    apply_klein_pid_routes(&mut contract, FLUX2_DEV_ID, spec)
+        .expect("flux2_dev PiD decode route derivation should succeed");
+    contract
 }
 
 #[cfg(test)]
@@ -541,6 +558,15 @@ pub fn safety_check(
                 "{FLUX2_DEV_EDIT_ID}: NVFP4 is not implemented by the MLX provider"
             )));
         }
+        if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+            klein_decode_routes(&contract.provider_id)?
+                .validate(
+                    context.use_pid,
+                    context.selection.parameters.decode_tile_edge,
+                    context.selection.parameters.decode_overlap,
+                )
+                .map_err(CoreError::Unsupported)?;
+        }
         route_accepted.set(true);
         Ok(())
     };
@@ -676,14 +702,12 @@ pub fn registered_dev_control_safety_check(
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
 ) -> MemorySafetyDecision {
-    if matches!(&spec.weights, WeightsSource::Dir(path) if path.is_dir()) {
-        if let Err(error) = mlx_gen::require_control(
-            spec,
-            FLUX2_DEV_CONTROL_ID,
-            "Fun-Controlnet-Union safetensors",
-        ) {
-            return MemorySafetyDecision::rejected(error);
-        }
+    if let Err(error) = mlx_gen::require_control(
+        spec,
+        FLUX2_DEV_CONTROL_ID,
+        "Fun-Controlnet-Union safetensors",
+    ) {
+        return MemorySafetyDecision::rejected(error);
     }
     match crate::model::effective_dev_memory_numeric_tier(spec, FLUX2_DEV_CONTROL_ID) {
         Ok(tier) => dev_control_safety_check(contract, context, tier),
@@ -713,23 +737,11 @@ pub(crate) fn registered_dev_fixture(
     }
 
     let tier = crate::model::effective_dev_memory_numeric_tier(spec, &contract.provider_id)?;
-    let route = match contract.provider_id.as_str() {
-        FLUX2_DEV_ID => MemoryBehaviorRoute {
-            mode: MemoryMode::TextToImage,
-            reference_count: 0,
-            use_pid: false,
-            has_phases: true,
-            overlay: None,
-        },
-        FLUX2_DEV_EDIT_ID => MemoryBehaviorRoute {
-            mode: MemoryMode::Edit,
-            reference_count: 2,
-            use_pid: false,
-            has_phases: true,
-            overlay: None,
-        },
+    let (mode, reference_count) = match contract.provider_id.as_str() {
+        FLUX2_DEV_ID => (MemoryMode::TextToImage, 0),
+        FLUX2_DEV_EDIT_ID => (MemoryMode::Edit, 2),
         FLUX2_DEV_CONTROL_ID => {
-            return Ok(vec![dev_control_fixture(contract, strategy, tier)?]);
+            return Ok(vec![dev_control_fixture(spec, contract, strategy, tier)?]);
         }
         provider_id => {
             return Err(CoreError::Unsupported(format!(
@@ -737,9 +749,26 @@ pub(crate) fn registered_dev_fixture(
             )))
         }
     };
-    let context =
-        mlx_gen::gen_core::standard_memory_behavior_context(contract, strategy, tier, route)?;
-    Ok(vec![executable_dev_fixture(context)])
+    let permits_pid = spec.pid.is_some()
+        && contract.pid_decode_routes.is_some()
+        && contract.engages(strategy, MemoryStrategy::BoundedDecode);
+    let mut fixtures = Vec::new();
+    for use_pid in [false, true]
+        .into_iter()
+        .filter(|use_pid| !*use_pid || permits_pid)
+    {
+        let route = MemoryBehaviorRoute {
+            mode: mode.clone(),
+            reference_count,
+            use_pid,
+            has_phases: true,
+            overlay: None,
+        };
+        let context =
+            mlx_gen::gen_core::standard_memory_behavior_context(contract, strategy, tier, route)?;
+        fixtures.push(executable_dev_fixture(context));
+    }
+    Ok(fixtures)
 }
 
 fn executable_dev_fixture(context: MemoryRunContext) -> MemoryBehaviorFixture {
@@ -760,6 +789,7 @@ fn executable_dev_fixture(context: MemoryRunContext) -> MemoryBehaviorFixture {
 }
 
 fn dev_control_fixture(
+    spec: &LoadSpec,
     contract: &MemoryProviderContract,
     strategy: MemoryStrategy,
     tier: MemoryNumericTier,
@@ -812,6 +842,11 @@ fn dev_control_fixture(
         kind: mlx_gen::ControlKind::Pose,
         scale: None,
     }];
+    if spec.control.is_none() {
+        fixture = fixture.with_load_spec(spec.clone().with_control(WeightsSource::File(
+            "/nonexistent/flux2-dev-fun-controlnet-union.safetensors".into(),
+        )));
+    }
     Ok(fixture)
 }
 
@@ -3056,6 +3091,153 @@ mod tests {
             registered_klein_fixture(&pid_spec, &pid, MemoryStrategy::BoundedDecode).unwrap();
         assert!(fixtures.iter().any(|fixture| !fixture.context.use_pid));
         assert!(fixtures.iter().any(|fixture| fixture.context.use_pid));
+    }
+
+    #[test]
+    fn dev_and_dev_edit_contracts_and_safety_checks_enforce_pid_decode_routes() {
+        let base = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let pid_spec = base.clone().with_pid(
+            WeightsSource::File("/nonexistent/pid.safetensors".into()),
+            WeightsSource::Dir("/nonexistent/gemma".into()),
+        );
+
+        let pid_overlap = mlx_gen_pid::DecodeRoutes::pid_overlap();
+        let pid_edge = mlx_gen_pid::DecodeRoutes::pid_edges()[0];
+        assert_eq!(pid_overlap, 256);
+        assert_eq!(DECODE_OVERLAP, 128);
+        assert_ne!(pid_overlap, DECODE_OVERLAP);
+
+        for (provider_id, build, check) in [
+            (
+                FLUX2_DEV_ID,
+                build_dev_t2i_contract_for_spec as fn(&LoadSpec) -> MemoryProviderContract,
+                registered_dev_t2i_safety_check
+                    as fn(
+                        &LoadSpec,
+                        &MemoryProviderContract,
+                        &MemoryRunContext,
+                    ) -> MemorySafetyDecision,
+            ),
+            (
+                FLUX2_DEV_EDIT_ID,
+                build_contract_for_spec as fn(&LoadSpec) -> MemoryProviderContract,
+                registered_dev_safety_check
+                    as fn(
+                        &LoadSpec,
+                        &MemoryProviderContract,
+                        &MemoryRunContext,
+                    ) -> MemorySafetyDecision,
+            ),
+        ] {
+            let native_contract = build(&base);
+            assert!(native_contract.pid_decode_routes.is_none(), "{provider_id}");
+            assert_eq!(
+                native_contract
+                    .capability(MemoryStrategy::BoundedDecode)
+                    .unwrap()
+                    .parameters
+                    .decode_overlaps,
+                vec![DECODE_OVERLAP],
+                "{provider_id}"
+            );
+
+            let pid_contract = build(&pid_spec);
+            assert!(
+                pid_contract.conformance_errors().is_empty(),
+                "{provider_id}"
+            );
+            let routes = pid_contract
+                .pid_decode_routes
+                .as_ref()
+                .expect("PiD-loaded Dev contract must publish pid_decode_routes");
+            assert_eq!(routes.native.tile_overlap, DECODE_OVERLAP);
+            assert_eq!(routes.pid.tile_overlap, pid_overlap);
+
+            let fixtures =
+                registered_dev_fixture(&pid_spec, &pid_contract, MemoryStrategy::BoundedDecode)
+                    .unwrap();
+            let native_ctx = fixtures
+                .iter()
+                .find(|fixture| !fixture.context.use_pid)
+                .expect("native BoundedDecode fixture")
+                .context
+                .clone();
+            let pid_ctx = fixtures
+                .iter()
+                .find(|fixture| fixture.context.use_pid)
+                .expect("PiD BoundedDecode fixture")
+                .context
+                .clone();
+
+            // PiD route accepts its own overlap (256) and rejects cross-route native overlap (128).
+            let mut pid_ok = pid_ctx.clone();
+            pid_ok.selection.parameters.decode_tile_edge = Some(pid_edge);
+            pid_ok.selection.parameters.decode_overlap = Some(pid_overlap);
+            assert_eq!(
+                check(&pid_spec, &pid_contract, &pid_ok),
+                MemorySafetyDecision::Accept,
+                "{provider_id}: PiD route must accept PiD overlap {pid_overlap}"
+            );
+
+            let mut pid_cross_overlap = pid_ok.clone();
+            pid_cross_overlap.selection.parameters.decode_overlap = Some(DECODE_OVERLAP);
+            assert!(
+                matches!(
+                    check(&pid_spec, &pid_contract, &pid_cross_overlap),
+                    MemorySafetyDecision::Reject { .. }
+                ),
+                "{provider_id}: PiD route must reject cross-route overlap {DECODE_OVERLAP}"
+            );
+
+            // Native route accepts native overlap (128) and rejects cross-route PiD overlap (256).
+            let mut native_ok = native_ctx.clone();
+            native_ok.selection.parameters.decode_tile_edge = Some(DECODE_TILE_EDGE);
+            native_ok.selection.parameters.decode_overlap = Some(DECODE_OVERLAP);
+            assert_eq!(
+                check(&pid_spec, &pid_contract, &native_ok),
+                MemorySafetyDecision::Accept,
+                "{provider_id}: native route must accept overlap {DECODE_OVERLAP}"
+            );
+
+            let mut native_cross_overlap = native_ok.clone();
+            native_cross_overlap.selection.parameters.decode_overlap = Some(pid_overlap);
+            assert!(
+                matches!(
+                    check(&pid_spec, &pid_contract, &native_cross_overlap),
+                    MemorySafetyDecision::Reject { .. }
+                ),
+                "{provider_id}: native route must reject cross-route PiD overlap {pid_overlap}"
+            );
+        }
+    }
+
+    #[test]
+    fn registered_dev_control_safety_check_always_requires_control_overlay() {
+        let missing_control = LoadSpec::new(WeightsSource::Dir("/nonexistent/flux2".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let contract = build_dev_control_contract(&missing_control);
+        let fixture =
+            registered_dev_fixture(&missing_control, &contract, MemoryStrategy::StagedResidency)
+                .unwrap()
+                .pop()
+                .expect("control fixture");
+        // The fixture's own LoadSpec carries a control checkpoint and passes safety_check,
+        // whereas calling safety_check with a control-less LoadSpec rejects unconditionally.
+        let fixture_spec = fixture
+            .load_spec
+            .as_ref()
+            .expect("control fixture attaches a control LoadSpec");
+        assert_eq!(
+            registered_dev_control_safety_check(fixture_spec, &contract, &fixture.context),
+            MemorySafetyDecision::Accept
+        );
+        assert!(matches!(
+            registered_dev_control_safety_check(&missing_control, &contract, &fixture.context),
+            MemorySafetyDecision::Reject { .. }
+        ));
     }
 
     #[test]
