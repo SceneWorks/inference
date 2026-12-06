@@ -932,8 +932,9 @@ fn media_tensor(name: &str) -> bool {
 /// the MoE router and shared-expert gate, Qwen3.5's per-head decay / delta-strength inputs, and the
 /// small matrices Qwen4 adds (stream mixers, attention index, lookup projections).
 /// (Embeddings and the LM head are excluded by name below; conv kernels by their width.)
-const NEVER_QUANTIZED: [&str; 10] = [
+const NEVER_QUANTIZED: [&str; 11] = [
     ".mlp.gate.weight",
+    ".router.proj.weight",
     "shared_expert_gate.weight",
     "linear_attn.in_proj_a.weight",
     "linear_attn.in_proj_b.weight",

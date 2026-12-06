@@ -313688,5 +313688,104 @@
       "source_identity": "crates/llm/candle-llm/src/provider/tests/gemma4_26b.rs::provider::tests::gemma4_26b::quantized_experts_stay_quantized_in_memory_and_match_dense_outputs",
       "requirements": []
     }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_moe::moe_image_and_stepwise_decode_match_transformers",
+    "source": "crates/llm/mlx-llm/tests/gemma4_moe.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::moe_image_and_stepwise_decode_match_transformers; checked-in tiny random MoE checkpoint and transformers reference in crates/llm/testdata/gemma4/tiny_26b_moe",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::moe_image_and_stepwise_decode_match_transformers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::moe_image_and_stepwise_decode_match_transformers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_moe::moe_routing_batch_intermediates_and_logits_match_transformers",
+    "source": "crates/llm/mlx-llm/tests/gemma4_moe.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::moe_routing_batch_intermediates_and_logits_match_transformers; checked-in tiny random MoE checkpoint and transformers reference in crates/llm/testdata/gemma4/tiny_26b_moe",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::moe_routing_batch_intermediates_and_logits_match_transformers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::moe_routing_batch_intermediates_and_logits_match_transformers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_moe::quantized_experts_stay_quantized_and_match_outputs",
+    "source": "crates/llm/mlx-llm/tests/gemma4_moe.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::quantized_experts_stay_quantized_and_match_outputs; deterministic synthetic Q4/Q8 Gemma4 MoE snapshot",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::quantized_experts_stay_quantized_and_match_outputs",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::quantized_experts_stay_quantized_and_match_outputs",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
   }
 ]

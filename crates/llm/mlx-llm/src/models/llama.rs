@@ -63,7 +63,10 @@ use crate::primitives::attention::{
     sdpa_capped, sliding_bidirectional_mask, sliding_causal_mask, AttnMask, SDPA_EVAL_GROUP_QLEN,
 };
 use crate::primitives::kv_cache::{KvCache, PackedAttentionMask, PackedCacheEvidence};
-use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
+use crate::primitives::moe::{
+    GateUp as MoeGateUp, GateUpActivation, Gemma4Moe, Gemma4RouterTrace, MoeRouting, SparseMoe,
+    SwiGlu, SwitchLinear,
+};
 use crate::primitives::nn::{embed, gelu_tanh, rms_norm, rms_norm_unscaled, silu, soft_cap};
 use crate::primitives::paged_packed_kv::paged_attention_batch;
 use crate::primitives::projection::{
@@ -1315,7 +1318,24 @@ impl CausalLm {
 
     /// Whether the decoder holds native or affine quantized projections.
     pub fn is_quantized(&self) -> bool {
-        self.native_projections || self.resident_quant().is_some()
+        self.native_projections
+            || self.resident_quant().is_some()
+            || match &self.stack {
+                Stack::Resident(layers) => layers.iter().any(LlamaLayer::has_quantized_projections),
+                Stack::Sequential(_) => false,
+            }
+    }
+
+    /// Inspect each resident Gemma 4 MoE layer's routed expert banks (`(&GateUp, &SwitchLinear)`).
+    pub fn gemma4_moe_banks(&self) -> Result<Vec<(&MoeGateUp, &SwitchLinear)>> {
+        let layers = self.resident_layers()?;
+        Ok(layers
+            .iter()
+            .filter_map(|layer| match &layer.ffn {
+                Ffn::Gemma4Moe(g4) => Some((g4.moe.gate_up(), g4.moe.down())),
+                _ => None,
+            })
+            .collect())
     }
 
     /// The affine spec the quantized projections hold — the snapshot's stored one, which its
@@ -2822,6 +2842,46 @@ impl CausalLm {
         rms_norm(hidden, norm, self.cfg.rms_norm_eps)
     }
 
+    /// Cache-free forward pass capturing layer-0 Gemma 4 MoE routing & branch intermediates
+    /// alongside final logits `[batch, seq, vocab]` for parity verification.
+    pub fn trace_gemma4_layer0_and_logits(
+        &self,
+        input_ids: &Array,
+    ) -> Result<(Gemma4LayerTrace, Array)> {
+        self.require_causal_capable("trace_gemma4_layer0_and_logits")?;
+        let layers = self.resident_layers()?;
+        if layers.is_empty() {
+            return Err(Error::Config(
+                "trace_gemma4_layer0_and_logits requires at least one decoder layer".into(),
+            ));
+        }
+        let embeds = self.embed(input_ids)?;
+        let s = embeds.shape()[1];
+        let ropes = self.stack_rope(s, 0)?;
+        let mut shared = SharedKv::default();
+        let (mut h, trace) = layers[0].forward_with_gemma4_probe(
+            &embeds,
+            &ropes,
+            AttnMask::Causal,
+            MaskNarrowing::Causal,
+            0,
+            &mut shared,
+        )?;
+        for (i, layer) in layers.iter().enumerate().skip(1) {
+            h = layer.forward(
+                &h,
+                &ropes,
+                AttnMask::Causal,
+                MaskNarrowing::Causal,
+                None,
+                i,
+                &mut shared,
+            )?;
+        }
+        let logits = self.project_logits(&h)?;
+        Ok((trace, logits))
+    }
+
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`.
     fn project_logits(&self, h: &Array) -> Result<Array> {
         let norm = self.require_norm()?;
@@ -3312,13 +3372,33 @@ impl LlamaLayer {
                 }
                 q_proj(&mut m.down)?;
             }
-            Ffn::Moe(_) => {
+            Ffn::Moe(_) | Ffn::Gemma4Moe(_) => {
                 return Err(Error::Unsupported(
                     "quantize_in_place is not supported for MoE layers".into(),
                 ));
             }
         }
         Ok(())
+    }
+
+    fn has_quantized_projections(&self) -> bool {
+        let proj_quant = |p: &Projection| {
+            matches!(
+                p,
+                Projection::Quantized(_) | Projection::Native(_) | Projection::Prism(_)
+            )
+        };
+        let mut any = false;
+        self.for_each_projection(&mut |p| {
+            if proj_quant(p) {
+                any = true;
+            }
+        });
+        any || match &self.ffn {
+            Ffn::Dense(_) => false,
+            Ffn::Moe(m) => m.is_quantized(),
+            Ffn::Gemma4Moe(g4) => g4.moe.is_quantized(),
+        }
     }
 
     /// Every projection of the layer (attention and FFN; a sparse-MoE block's shared expert).
@@ -3349,17 +3429,9 @@ impl LlamaLayer {
             }
         }
         match &self.ffn {
-            Ffn::Dense(m) => {
-                match &m.gate_up {
-                    GateUp::Separate { gate, up } => {
-                        f(gate);
-                        f(up);
-                    }
-                    GateUp::Fused(gu) => f(gu),
-                }
-                f(&m.down);
-            }
+            Ffn::Dense(m) => m.for_each_projection(f),
             Ffn::Moe(m) => m.for_each_shared_projection(f),
+            Ffn::Gemma4Moe(m) => m.for_each_projection(f),
         }
     }
 
@@ -3396,17 +3468,9 @@ impl LlamaLayer {
             }
         }
         match &self.ffn {
-            Ffn::Dense(m) => {
-                match &m.gate_up {
-                    GateUp::Separate { gate, up } => {
-                        gate.push_arrays(&mut out);
-                        up.push_arrays(&mut out);
-                    }
-                    GateUp::Fused(gu) => gu.push_arrays(&mut out),
-                }
-                m.down.push_arrays(&mut out);
-            }
+            Ffn::Dense(m) => m.push_arrays(&mut out),
             Ffn::Moe(m) => m.push_arrays(&mut out),
+            Ffn::Gemma4Moe(m) => m.push_arrays(&mut out),
         }
         out
     }
@@ -3422,12 +3486,50 @@ impl LlamaLayer {
         layer_idx: usize,
         shared: &mut SharedKv,
     ) -> Result<Array> {
+        let (out, _) =
+            self.forward_inner(x, ropes, mask, narrowing, cache, layer_idx, shared, false)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_gemma4_probe(
+        &self,
+        x: &Array,
+        ropes: &RopeTables,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+        layer_idx: usize,
+        shared: &mut SharedKv,
+    ) -> Result<(Array, Gemma4LayerTrace)> {
+        if !matches!(self.ffn, Ffn::Gemma4Moe(_)) {
+            return Err(Error::Config(
+                "trace_gemma4_layer0_and_logits requires a Gemma 4 MoE layer (`enable_moe_block: true`)"
+                    .into(),
+            ));
+        }
+        let (out, trace) =
+            self.forward_inner(x, ropes, mask, narrowing, None, layer_idx, shared, true)?;
+        Ok((out, trace.expect("gemma4 probe captured")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(
+        &self,
+        x: &Array,
+        ropes: &RopeTables,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+        cache: Option<&mut dyn KvCache>,
+        layer_idx: usize,
+        shared: &mut SharedKv,
+        capture_gemma4: bool,
+    ) -> Result<(Array, Option<Gemma4LayerTrace>)> {
         let (cos, sin) = ropes.get(self.rope_slot);
         let normed = rms_norm(x, &self.input_ln, self.eps)?;
         let attn = self
             .attn
             .forward(&normed, cos, sin, mask, narrowing, cache, layer_idx, shared)?;
-        self.combine_ffn(x, &attn)
+        self.combine_ffn_inner(x, &attn, capture_gemma4)
     }
 
     fn forward_per_seq(
@@ -3442,7 +3544,8 @@ impl LlamaLayer {
         let attn = self
             .attn
             .forward_per_seq(&normed, cos, sin, caches, layer_idx)?;
-        self.combine_ffn(x, &attn)
+        let (out, _) = self.combine_ffn_inner(x, &attn, false)?;
+        Ok(out)
     }
 
     /// The residual + MLP half shared by both forwards: the Llama pre-norm, or the 4-norm sandwich
@@ -3450,11 +3553,49 @@ impl LlamaLayer {
     ///
     /// Gemma 4's `layer_scalar` multiplies the result of *whichever* shape ran, after the final
     /// residual add — it scales the block's whole contribution, residual stream included.
-    fn combine_ffn(&self, x: &Array, attn: &Array) -> Result<Array> {
-        let out = match (&self.pre_ff_ln, &self.post_ff_ln) {
-            // Sandwich (Gemma-2 / GLM-4 / Gemma 4): post-norm the attention and MLP outputs before
-            // each add.
-            (Some(pre_ff), Some(post_ff)) => {
+    fn combine_ffn_inner(
+        &self,
+        x: &Array,
+        attn: &Array,
+        capture_gemma4: bool,
+    ) -> Result<(Array, Option<Gemma4LayerTrace>)> {
+        let mut trace: Option<Gemma4LayerTrace> = None;
+        let out = match (&self.pre_ff_ln, &self.post_ff_ln, &self.ffn) {
+            (Some(pre_ff), Some(post_ff), Ffn::Gemma4Moe(g4)) => {
+                let attn = rms_norm(attn, &self.post_ln, self.eps)?;
+                let r = add(x, &attn)?;
+                let h1 = rms_norm(
+                    &g4.dense.forward(&rms_norm(&r, pre_ff, self.eps)?)?,
+                    &g4.post_ff_ln_1,
+                    self.eps,
+                )?;
+                let sh = r.shape();
+                let r_flat = r.reshape(&[sh[0] * sh[1], sh[2]])?;
+                let x_e = rms_norm(&r_flat, &g4.pre_ff_ln_2, self.eps)?.reshape(sh)?;
+                let (moe_raw, router_trace) = if capture_gemma4 {
+                    let (raw, rt) = g4.moe.forward_with_trace(&r, &x_e, self.eps)?;
+                    (raw, Some(rt))
+                } else {
+                    (g4.moe.forward(&r, &x_e, self.eps)?, None)
+                };
+                let h2 = rms_norm(&moe_raw, &g4.post_ff_ln_2, self.eps)?;
+                let ffn = rms_norm(&add(&h1, &h2)?, post_ff, self.eps)?;
+                let out = add(&r, &ffn)?;
+                if let Some(router) = router_trace {
+                    trace = Some(Gemma4LayerTrace {
+                        layer_input: x.clone(),
+                        residual_before_ffn: r,
+                        router,
+                        mlp_branch_out: h1,
+                        moe_branch_out: h2,
+                        layer_output: out.clone(),
+                    });
+                }
+                out
+            }
+            // Sandwich (Gemma-2 / GLM-4 / Gemma 4 dense): post-norm the attention and MLP outputs
+            // before each add.
+            (Some(pre_ff), Some(post_ff), _) => {
                 let attn = rms_norm(attn, &self.post_ln, self.eps)?;
                 let h = add(x, &attn)?;
                 let ffn = self.ffn.forward(&rms_norm(&h, pre_ff, self.eps)?)?;
@@ -3468,10 +3609,14 @@ impl LlamaLayer {
                 add(&h, &ffn)?
             }
         };
-        match &self.layer_scalar {
-            Some(s) => Ok(multiply(&out, &s.as_dtype(out.dtype())?)?),
-            None => Ok(out),
+        let out = match &self.layer_scalar {
+            Some(s) => multiply(&out, &s.as_dtype(out.dtype())?)?,
+            None => out,
+        };
+        if let Some(ref mut t) = trace {
+            t.layer_output = out.clone();
         }
+        Ok((out, trace))
     }
 }
 
@@ -4195,12 +4340,51 @@ fn row_axis0(a: &Array, i: i32) -> Result<Array> {
     Ok(a.take_axis(&idx, 0)?)
 }
 
-/// A layer's feed-forward network: a dense gated MLP, or a sparse Mixture-of-Experts bank (the shared
-/// [`SparseMoe`] block — Qwen2-MoE, DeepSeek-V2).
+/// Layer-0 intermediates captured by [`CausalLm::trace_gemma4_layer0_and_logits`].
+#[derive(Debug, Clone)]
+pub struct Gemma4LayerTrace {
+    pub layer_input: Array,
+    pub residual_before_ffn: Array,
+    pub router: Gemma4RouterTrace,
+    pub mlp_branch_out: Array,
+    pub moe_branch_out: Array,
+    pub layer_output: Array,
+}
+
+/// Gemma 4 `enable_moe_block: true` combined feed-forward block: always-on dense GeGLU branch
+/// (`post_feedforward_layernorm_1`) in parallel with routed GeGLU experts
+/// (`pre_feedforward_layernorm_2` → `experts` → `post_feedforward_layernorm_2`).
+#[derive(Debug)]
+struct Gemma4MoeBlock {
+    dense: LlamaMlp,
+    post_ff_ln_1: Array,
+    pre_ff_ln_2: Array,
+    post_ff_ln_2: Array,
+    moe: Gemma4Moe,
+}
+
+impl Gemma4MoeBlock {
+    fn for_each_projection(&self, f: &mut dyn FnMut(&Projection)) {
+        self.dense.for_each_projection(f);
+        f(self.moe.router_proj());
+    }
+
+    fn push_arrays(&self, out: &mut Vec<Array>) {
+        self.dense.push_arrays(out);
+        out.push(self.post_ff_ln_1.clone());
+        out.push(self.pre_ff_ln_2.clone());
+        out.push(self.post_ff_ln_2.clone());
+        self.moe.push_arrays(out);
+    }
+}
+
+/// A layer's feed-forward network: a dense gated MLP, a sparse Mixture-of-Experts bank (the shared
+/// [`SparseMoe`] block — Qwen2-MoE, DeepSeek-V2), or Gemma 4's parallel dense+MoE block.
 #[derive(Debug)]
 enum Ffn {
     Dense(LlamaMlp),
     Moe(SparseMoe),
+    Gemma4Moe(Box<Gemma4MoeBlock>),
 }
 
 impl Ffn {
@@ -4208,6 +4392,10 @@ impl Ffn {
         match self {
             Ffn::Dense(m) => m.forward(x),
             Ffn::Moe(m) => m.forward(x),
+            Ffn::Gemma4Moe(_) => Err(Error::Config(
+                "Gemma 4 MoE block requires pre-normed residual routing inside `LlamaLayer::combine_ffn_inner`"
+                    .into(),
+            )),
         }
     }
 }
@@ -4232,6 +4420,28 @@ struct LlamaMlp {
 }
 
 impl LlamaMlp {
+    fn for_each_projection(&self, f: &mut dyn FnMut(&Projection)) {
+        match &self.gate_up {
+            GateUp::Separate { gate, up } => {
+                f(gate);
+                f(up);
+            }
+            GateUp::Fused(gu) => f(gu),
+        }
+        f(&self.down);
+    }
+
+    fn push_arrays(&self, out: &mut Vec<Array>) {
+        match &self.gate_up {
+            GateUp::Separate { gate, up } => {
+                gate.push_arrays(out);
+                up.push_arrays(out);
+            }
+            GateUp::Fused(gu) => gu.push_arrays(out),
+        }
+        self.down.push_arrays(out);
+    }
+
     fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
         if self.upcast {
             p.forward_upcast(x)
@@ -4384,10 +4594,11 @@ impl LayerPlan {
         // A snapshot may store pre-quantized projections (MLX affine packed triples); those are
         // loaded from `weight`/`scales`/`biases` as-is (inferring `(bits, group_size)` from tensor
         // shapes whenever `config.json` omits `quantization`). Otherwise the dense weight is loaded
-        // in `weight_dtype` (and quantized on the fly if a load-time `quant` was requested).
-        let load_proj = |key: &str,
-                         bias: Option<Array>,
-                         expected_in_dim: Option<i32>|
+        // in `weight_dtype` (and quantized on the fly if `quantize_on_load` is `Some`).
+        let load_proj_opt = |key: &str,
+                             bias: Option<Array>,
+                             expected_in_dim: Option<i32>,
+                             quantize_on_load: Option<QuantSpec>|
          -> Result<Projection> {
             if let Some(native) = Projection::native(w, key, bias.is_some())? {
                 return Ok(native);
@@ -4416,12 +4627,24 @@ impl LayerPlan {
                     weight_dtype,
                 )?))
             } else {
-                Projection::load_with_bias(cast_if_needed(req(key)?, weight_dtype)?, bias, quant)
+                Projection::load_with_bias(
+                    cast_if_needed(req(key)?, weight_dtype)?,
+                    bias,
+                    quantize_on_load,
+                )
             }
         };
+        let load_proj =
+            |key: &str, bias: Option<Array>, expected_in_dim: Option<i32>| -> Result<Projection> {
+                load_proj_opt(key, bias, expected_in_dim, quant)
+            };
         let proj = |key: String, expected_in_dim: Option<i32>| -> Result<Projection> {
             load_proj(&key, None, expected_in_dim)
         };
+        let proj_dense_or_stored =
+            |key: String, expected_in_dim: Option<i32>| -> Result<Projection> {
+                load_proj_opt(&key, None, expected_in_dim, None)
+            };
         // Like `proj`, but also loads a sibling `.bias` when present (Qwen2 / Qwen2.5-VL / GLM-4 /
         // ChatGLM3 attention).
         let proj_b = |wkey: String, expected_in_dim: Option<i32>| -> Result<Projection> {
@@ -4569,7 +4792,50 @@ impl LayerPlan {
             })
         };
 
-        // Feed-forward: a sparse Mixture-of-Experts bank, ChatGLM3 fused SwiGLU, or a dense MLP.
+        let build_dense_mlp = || -> Result<LlamaMlp> {
+            // Dense MLP; Phi-3 fuses gate‖up into one weight, split along axis 0.
+            let gate_up = {
+                let packed = lp("mlp.gate_up_proj.weight");
+                if w.peek(&packed).is_some() {
+                    let parts = Projection::load_split_with_stored(
+                        w,
+                        &packed,
+                        &[inter],
+                        weight_dtype,
+                        quant,
+                        stored_quant,
+                        Some(cfg.hidden_size),
+                    )?;
+                    let [gate, up]: [Projection; 2] = parts
+                        .try_into()
+                        .map_err(|_| Error::Config("expected two gate/up projections".into()))?;
+                    GateUp::Separate { gate, up }
+                } else {
+                    GateUp::Separate {
+                        gate: proj(lp("mlp.gate_proj.weight"), Some(cfg.hidden_size))?,
+                        up: proj(lp("mlp.up_proj.weight"), Some(cfg.hidden_size))?,
+                    }
+                }
+            };
+            let down_in = if cfg
+                .gemma4
+                .as_ref()
+                .is_some_and(|g| g.use_double_wide_mlp && kv_shared)
+            {
+                inter * 2
+            } else {
+                inter
+            };
+            Ok(LlamaMlp {
+                gate_up,
+                down: proj(lp("mlp.down_proj.weight"), Some(down_in))?,
+                gelu: gemma.then_some(cfg.activation_role),
+                upcast,
+            })
+        };
+
+        // Feed-forward: a sparse Mixture-of-Experts bank, Gemma 4 MoE + parallel dense MLP,
+        // ChatGLM3 fused SwiGLU, or a dense MLP.
         let moe_layer = cfg.moe.filter(|m| i >= m.first_k_dense_replace);
         let ffn = if let Some(moe) = moe_layer {
             let (mut gate, mut up, mut down) = (Vec::new(), Vec::new(), Vec::new());
@@ -4612,6 +4878,52 @@ impl LayerPlan {
                     routed_scaling_factor: moe.routed_scaling_factor,
                 },
             )?)
+        } else if let Some(g4_moe) = cfg.gemma4_moe() {
+            let e = i32::try_from(g4_moe.num_experts)
+                .map_err(|_| Error::Config("gemma4 num_experts exceeds i32".into()))?;
+            let mi = g4_moe.moe_intermediate_size;
+            let h = cfg.hidden_size;
+            let dense = build_dense_mlp()?;
+            let post_ff_ln_1 = norm_w(lp("post_feedforward_layernorm_1.weight"))?;
+            let pre_ff_ln_2 = norm_w(lp("pre_feedforward_layernorm_2.weight"))?;
+            let post_ff_ln_2 = norm_w(lp("post_feedforward_layernorm_2.weight"))?;
+            let router_proj = proj_dense_or_stored(lp("router.proj.weight"), Some(h))?;
+            let router_scale = req_compute(lp("router.scale"))?;
+            let per_expert_scale = req_compute(lp("router.per_expert_scale"))?;
+            let gate_up_bank = SwitchLinear::from_bank(
+                w,
+                &lp("experts.gate_up_proj"),
+                [e, 2 * mi, h],
+                weight_dtype,
+                quant,
+                stored_quant,
+            )?;
+            let down_bank = SwitchLinear::from_bank(
+                w,
+                &lp("experts.down_proj"),
+                [e, h, mi],
+                weight_dtype,
+                quant,
+                stored_quant,
+            )?;
+            let moe = Gemma4Moe::new(
+                router_proj,
+                router_scale,
+                per_expert_scale,
+                MoeGateUp::Fused(gate_up_bank),
+                down_bank,
+                h,
+                g4_moe.top_k_experts,
+                GateUpActivation::GeluApprox(cfg.activation_role),
+                upcast,
+            )?;
+            Ffn::Gemma4Moe(Box::new(Gemma4MoeBlock {
+                dense,
+                post_ff_ln_1,
+                pre_ff_ln_2,
+                post_ff_ln_2,
+                moe,
+            }))
         } else if cfg.architecture.is_chatglm3() {
             let gate_up = GateUp::Fused(proj_b(
                 lp("mlp.dense_h_to_4h.weight"),
@@ -4625,45 +4937,7 @@ impl LayerPlan {
                 upcast,
             })
         } else {
-            // Dense MLP; Phi-3 fuses gate‖up into one weight, split along axis 0.
-            let gate_up = {
-                let packed = lp("mlp.gate_up_proj.weight");
-                if w.peek(&packed).is_some() {
-                    let parts = Projection::load_split_with_stored(
-                        w,
-                        &packed,
-                        &[inter],
-                        weight_dtype,
-                        quant,
-                        stored_quant,
-                        Some(cfg.hidden_size),
-                    )?;
-                    let [gate, up]: [Projection; 2] = parts
-                        .try_into()
-                        .map_err(|_| Error::Config("expected two gate/up projections".into()))?;
-                    GateUp::Separate { gate, up }
-                } else {
-                    GateUp::Separate {
-                        gate: proj(lp("mlp.gate_proj.weight"), Some(cfg.hidden_size))?,
-                        up: proj(lp("mlp.up_proj.weight"), Some(cfg.hidden_size))?,
-                    }
-                }
-            };
-            let down_in = if cfg
-                .gemma4
-                .as_ref()
-                .is_some_and(|g| g.use_double_wide_mlp && kv_shared)
-            {
-                inter * 2
-            } else {
-                inter
-            };
-            Ffn::Dense(LlamaMlp {
-                gate_up,
-                down: proj(lp("mlp.down_proj.weight"), Some(down_in))?,
-                gelu: gemma.then_some(cfg.activation_role),
-                upcast,
-            })
+            Ffn::Dense(build_dense_mlp()?)
         };
 
         // Gemma-2 / Gemma-3 / GLM-4 / Gemma 4 wrap the block in a 4-norm "sandwich" (pre+post for
