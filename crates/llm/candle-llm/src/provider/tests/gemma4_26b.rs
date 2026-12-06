@@ -1164,7 +1164,10 @@ fn prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image() {
             let prep = PrepareSpec::quantized(src_dir, &tier_dir, quant);
             crate::prepare::prepare(&prep).unwrap();
 
-            let provider = LlamaProvider::load(&spec_at(&tier_dir, None)).unwrap();
+            // Load with default `LoadSpec::dense` (`cuda_graphs: None`) so CUDA exercises
+            // default graph capture cleanly over device-resident `Q8RowEmbedding`.
+            let load_spec = core_llm::LoadSpec::dense(tier_dir.display().to_string());
+            let provider = LlamaProvider::load(&load_spec).unwrap();
             assert!(provider.gemma4_vision.is_some());
             assert_eq!(
                 provider.load_record().target_quantization(),
@@ -1173,6 +1176,19 @@ fn prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image() {
             let Decoder::Causal(model) = &provider.model else {
                 panic!("expected CausalLm");
             };
+            assert!(model.embedding_on_device());
+            if model.device().is_cuda() {
+                assert_eq!(model.graph_support(), Ok(()));
+                assert!(
+                    !provider
+                        .load_record()
+                        .fallbacks
+                        .iter()
+                        .any(|f| f.starts_with("cuda_graphs:")),
+                    "unexpected cuda_graphs fallback: {:?}",
+                    provider.load_record().fallbacks
+                );
+            }
             assert!(model.is_quantized());
             assert_eq!(
                 model.resident_quantization(),

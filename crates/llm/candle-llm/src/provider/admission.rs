@@ -391,18 +391,44 @@ pub(super) fn host_embedding_bytes(
                 (rows as u64).checked_mul(cols as u64)?.checked_mul(2)
             }
         }
-        PricedDecoder::Causal(_) => {
+        PricedDecoder::Causal(cfg) => {
             if let Some((dt, rows, cols)) = stored {
+                if dt == candle_core::quantized::GgmlDType::Q8_0 {
+                    // Stored `Q8_0` embeddings load into device-resident `Q8RowEmbedding`.
+                    return Some(0);
+                }
                 return ggml_device_bytes((rows as u64).checked_mul(cols as u64)?, dt);
             }
             let embed_stem = embed_key.strip_suffix(".weight").unwrap_or(&embed_key);
-            if let Some(scales) = tensors.get(&format!("{embed_stem}.scales")) {
-                return affine_q8_repack_bytes(
-                    CopyFormat::Ggml(QuantSpec::q8()),
-                    embedding,
-                    scales,
-                    tensors.get(&format!("{embed_stem}.biases")),
-                );
+            if let (Some(scales), Some(biases)) = (
+                tensors.get(&format!("{embed_stem}.scales")),
+                tensors.get(&format!("{embed_stem}.biases")),
+            ) {
+                if let (Some(codes), Some(sc), Some(bi)) =
+                    (embedding.dims2(), scales.dims2(), biases.dims2())
+                {
+                    let hint = match format {
+                        Some(CopyFormat::Ggml(q)) => Some((q.bits() as usize, q.group_size())),
+                        _ => None,
+                    };
+                    if let Some((bits, group_size)) =
+                        crate::primitives::quant::infer_mlx_affine_geometry(
+                            embedding.dtype == "U32",
+                            codes,
+                            sc,
+                            bi,
+                            usize::try_from(cfg.hidden_size).ok(),
+                            hint,
+                        )
+                    {
+                        let in_dim = sc.1.checked_mul(group_size)?;
+                        let dt = match bits {
+                            4 => candle_core::quantized::GgmlDType::Q4_0,
+                            _ => candle_core::quantized::GgmlDType::Q8_0,
+                        };
+                        return ggml_device_bytes((codes.0 as u64).checked_mul(in_dim as u64)?, dt);
+                    }
+                }
             }
             Some(0)
         }
@@ -888,8 +914,22 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                     add(format.projection_bytes(part, cols)?)?;
                 }
             }
-            // `CausalLm` quantizes a dense head only under NVFP4, and repacks one stored as an
-            // affine triple or as GGML blocks; a tied head is built from the embedding.
+            // Stored `Q8_0` embeddings load into device-resident `Q8RowEmbedding`; `CausalLm`
+            // quantizes a dense head only under NVFP4, and repacks an affine triple or stored GGML
+            // head (tied heads are built from the embedding).
+            let embed = llama::embed_source_key(cfg, |key| tensors.contains_key(key));
+            if let Some(tensor) = tensors.get(&embed) {
+                if let Some((candle_core::quantized::GgmlDType::Q8_0, rows, cols)) =
+                    crate::primitives::quant::ggml_block_storage(
+                        tensor.dtype == "U8",
+                        &tensor.shape,
+                    )
+                {
+                    add(crate::primitives::quant::Q8RowEmbedding::device_bytes(
+                        rows, cols,
+                    )?)?;
+                }
+            }
             let head = llama::head_source_key(cfg, |key| tensors.contains_key(key));
             if let Some((head, tensor)) = tensors.get_key_value(&head) {
                 let stem = head.strip_suffix(".weight").unwrap_or(head);

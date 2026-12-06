@@ -9673,30 +9673,56 @@ fn gemma4_admission_prices_tiers_working_memory_and_refuses_before_work() {
         "prepared q4 admission ({q4_req_bytes}) must be strictly below q8 ({q8_req_bytes})"
     );
 
-    // 2. Refusal BEFORE reading weights: poison weights file with an invalid/truncated blob? Even
-    // simpler, under `MemoryOverride::set(q4_req_bytes - 1)`, `LlamaProvider::load` refuses at admission
-    // BEFORE reading any tensor in `Weights::from_dir`! Verify missing safetensors error would fire
-    // when budget fits, whereas tight budget fires ResourceExhausted/Load BEFORE opening weights.
+    // 2. Refusal BEFORE reading weights: copy `q4_dir` config + tokenizer and write a truncated
+    //    `model.safetensors` containing only the valid header (corrupt/missing tensor payload).
+    //    With ample memory it fails opening weights, while under `MemoryOverride::set(sentinel_req - 1)`
+    //    admission refuses BEFORE touching the corrupt weight payload.
     let sentinel = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        q4_dir.join("config.json"),
-        sentinel.path().join("config.json"),
+    for name in [
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "generation_config.json",
+        "processor_config.json",
+    ] {
+        let p = q4_dir.join(name);
+        if p.is_file() {
+            std::fs::copy(&p, sentinel.path().join(name)).unwrap();
+        }
+    }
+    let raw_bytes = std::fs::read(q4_dir.join("model.safetensors")).unwrap();
+    let hdr_len = u64::from_le_bytes(raw_bytes[..8].try_into().unwrap()) as usize;
+    std::fs::write(
+        sentinel.path().join("model.safetensors"),
+        &raw_bytes[..8 + hdr_len],
     )
     .unwrap();
-    // Keep same small safetensors header so `SnapshotFacts::read` succeeds, while cutting tight budget:
+    let sentinel_spec = LoadSpec::dense(sentinel.path().to_string_lossy());
+    let sentinel_req = crate::load_memory::required_bytes(&sentinel_spec).unwrap();
+    assert!(sentinel_req > 0);
     {
-        let _tight = MemoryOverride::set(q4_req_bytes - 1);
-        let Err(err) = LlamaProvider::load(&LoadSpec::dense(q4_dir.to_string_lossy())) else {
+        let Err(unthrottled) = LlamaProvider::load(&sentinel_spec) else {
+            panic!("corrupt/truncated weights must fail when memory admits");
+        };
+        assert!(
+            matches!(
+                unthrottled,
+                core_llm::Error::Load(_) | core_llm::Error::Backend(_)
+            ),
+            "expected weight-read failure reading corrupt sentinel weights, got: {unthrottled}"
+        );
+    }
+    {
+        let _tight = MemoryOverride::set(sentinel_req - 1);
+        let Err(err) = LlamaProvider::load(&sentinel_spec) else {
             panic!("tight budget must refuse before reading weights");
         };
         assert!(
             matches!(
                 err,
-                core_llm::Error::InvalidRequest(_)
-                    | core_llm::Error::RequestResourceExhausted(_)
-                    | core_llm::Error::Load(_)
-            ),
-            "tight budget must refuse before reading weights: {err}"
+                core_llm::Error::InvalidRequest(_) | core_llm::Error::RequestResourceExhausted(_)
+            ) && err.to_string().contains("load admission"),
+            "tight budget must refuse at load admission before reading corrupt weights: {err}"
         );
     }
 

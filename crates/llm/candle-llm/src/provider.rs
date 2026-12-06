@@ -420,7 +420,7 @@ fn engine_graph_workspace(
     cuda_graphs: bool,
     hidden_row: Option<u64>,
 ) -> Option<u64> {
-    if !cuda_graphs {
+    if !cuda_graphs || matches!(model, Decoder::Causal(m) if !m.embedding_on_device()) {
         return Some(0);
     }
     let geometry = model.step_memory_geometry(drafts as usize);
@@ -2891,6 +2891,7 @@ impl LlamaProvider {
         let mut moe_tables = 0u64;
         // The token embedding a CUDA load keeps in system memory.
         let mut host_embedding = 0u64;
+        let mut causal_host_embedding = false;
         // Whether the load can run steps that ask for hidden rows — an MTP head, native (a
         // Qwen3.5 snapshot configuring one) or a companion — which the graph runner captures as
         // shapes of their own (sc-24446).
@@ -2956,6 +2957,8 @@ impl LlamaProvider {
                     host_embedding =
                         host_embedding_bytes(&decoder, decoder_root.as_deref(), format, &tensors)
                             .ok_or_else(overflow)?;
+                    causal_host_embedding =
+                        matches!(decoder, PricedDecoder::Causal(_)) && host_embedding > 0;
                 }
                 let (copy, consumed) = match format {
                     Some(format) => snapshot_quantized_copy_bytes(
@@ -3048,6 +3051,7 @@ impl LlamaProvider {
             .ok_or_else(overflow)?;
         let on_device = |bytes: u64| if cuda { bytes } else { 0 };
         let graphs = target
+            && !causal_host_embedding
             && spec
                 .cuda_graphs
                 .unwrap_or_else(|| crate::decode::graph::cuda_graphs_default_for(cuda));

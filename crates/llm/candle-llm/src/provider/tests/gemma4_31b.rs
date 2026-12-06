@@ -386,8 +386,9 @@ fn gemma4_31b_and_26b_admission_prices_prepared_tiers_and_refuses_before_work() 
             kv_attention_geometry(&h_cfg),
             "{label} KV geometry"
         );
-        // Stored Q8_0 `embed_tokens` `[262144, hidden / 32, 34]` keeps host embedding bytes
-        // identical across Google and huihui-ai builds and strictly positive.
+        // Stored `Q8_0` `embed_tokens` `[262144, hidden / 32, 34]` loads into device-resident
+        // `Q8RowEmbedding`, so `host_embedding_bytes` is 0 while device copy prices `Q8RowEmbedding`
+        // + tied `Q8_0` `lm_head` identically across Google and huihui-ai builds.
         let hdrs = std::collections::HashMap::from([(
             "model.language_model.embed_tokens.weight".to_string(),
             TensorHeader {
@@ -395,22 +396,41 @@ fn gemma4_31b_and_26b_admission_prices_prepared_tiers_and_refuses_before_work() 
                 shape: vec![262_144, hidden / 32, 34],
             },
         )]);
-        let host_g = super::super::admission::host_embedding_bytes(
+        for (dec, build) in [(&g_dec, "google"), (&h_dec, "huihui")] {
+            assert_eq!(
+                super::super::admission::host_embedding_bytes(
+                    dec,
+                    Some("model.language_model"),
+                    Some(CopyFormat::Ggml(QuantSpec::q4())),
+                    &hdrs,
+                ),
+                Some(0),
+                "{label} {build} stored Q8_0 embed_tokens must stay device-resident (0 host)"
+            );
+        }
+        let (copy_g, _) = super::super::admission::snapshot_quantized_copy_bytes(
             &g_dec,
             Some("model.language_model"),
-            Some(CopyFormat::Ggml(QuantSpec::q4())),
+            CopyFormat::Ggml(QuantSpec::q4()),
             &hdrs,
         )
         .unwrap();
-        let host_h = super::super::admission::host_embedding_bytes(
+        let (copy_h, _) = super::super::admission::snapshot_quantized_copy_bytes(
             &h_dec,
             Some("model.language_model"),
-            Some(CopyFormat::Ggml(QuantSpec::q4())),
+            CopyFormat::Ggml(QuantSpec::q4()),
             &hdrs,
         )
         .unwrap();
-        assert_eq!(host_g, host_h, "{label} host embedding bytes");
-        assert!(host_g > 0, "{label} host embedding must be priced");
+        assert_eq!(copy_g, copy_h, "{label} device Q8RowEmbedding + head copy");
+        let expected_embed_dev =
+            crate::primitives::quant::Q8RowEmbedding::device_bytes(262_144, hidden).unwrap();
+        let expected_head_dev = crate::primitives::projection::ggml_device_bytes(
+            262_144 * hidden as u64,
+            candle_core::quantized::GgmlDType::Q8_0,
+        )
+        .unwrap();
+        assert_eq!(copy_g, expected_embed_dev + expected_head_dev);
     }
 
     // 2. Prepared Q4 / Q8 / BF16 resident load estimates + tight-budget refusal before loading.
@@ -615,6 +635,119 @@ fn gemma4_31b_and_26b_admission_prices_prepared_tiers_and_refuses_before_work() 
             "refused request must never invoke vision encoder"
         );
     }
+
+    // 4. Prepared Q4 Gemma 4 keeps `embed_tokens` device-resident (`embedding_on_device == true`)
+    //    and default `cuda_graphs: None` prices `graph_param_cache_bytes` on CUDA; whereas a
+    //    host-resident `QEmbedding` (e.g., MLX-affine `embed_tokens`) refuses CUDA graph capture
+    //    and zeros `graph_param_cache_bytes` / `engine_graph_workspace` (never captures a DtoH copy).
+    let default_est = LlamaProvider::load_memory_estimate(
+        &LoadSpec::dense(q4_31b_dir.display().to_string()),
+        true,
+    )
+    .unwrap();
+    if core_llm::defaults::CANDLE_CUDA.cuda_graphs {
+        assert!(
+            default_est.graph_param_cache_bytes > 0,
+            "prepared Q4 Gemma 4 must retain CUDA graph param cache admission"
+        );
+    }
+    let host_qemb_dir = tempfile::tempdir().unwrap();
+    let host_cfg = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "vocab_size": 8,
+        "tie_word_embeddings": false,
+        "quantization": {"bits": 4, "group_size": 64}
+    });
+    std::fs::write(
+        host_qemb_dir.path().join("config.json"),
+        host_cfg.to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        host_qemb_dir.path().join("tokenizer.json"),
+        std::fs::read(tiny_31b.join("tokenizer.json")).unwrap(),
+    )
+    .unwrap();
+    let ones = Tensor::ones((8, 1), DType::BF16, &Device::Cpu).unwrap();
+    let bf16 =
+        |rows: usize, cols: usize| Tensor::zeros((rows, cols), DType::BF16, &Device::Cpu).unwrap();
+    let norm = Tensor::ones(64, DType::BF16, &Device::Cpu).unwrap();
+    let host_tensors = std::collections::HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            Tensor::zeros((8, 8), DType::U32, &Device::Cpu).unwrap(),
+        ),
+        ("model.embed_tokens.scales".to_string(), ones.clone()),
+        ("model.embed_tokens.biases".to_string(), ones),
+        ("lm_head.weight".to_string(), bf16(8, 64)),
+        ("model.norm.weight".to_string(), norm.clone()),
+        (
+            "model.layers.0.input_layernorm.weight".to_string(),
+            norm.clone(),
+        ),
+        (
+            "model.layers.0.post_attention_layernorm.weight".to_string(),
+            norm,
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            bf16(64, 64),
+        ),
+        (
+            "model.layers.0.self_attn.k_proj.weight".to_string(),
+            bf16(32, 64),
+        ),
+        (
+            "model.layers.0.self_attn.v_proj.weight".to_string(),
+            bf16(32, 64),
+        ),
+        (
+            "model.layers.0.self_attn.o_proj.weight".to_string(),
+            bf16(64, 64),
+        ),
+        (
+            "model.layers.0.mlp.gate_proj.weight".to_string(),
+            bf16(128, 64),
+        ),
+        (
+            "model.layers.0.mlp.up_proj.weight".to_string(),
+            bf16(128, 64),
+        ),
+        (
+            "model.layers.0.mlp.down_proj.weight".to_string(),
+            bf16(64, 128),
+        ),
+    ]);
+    candle_core::safetensors::save(
+        &host_tensors,
+        host_qemb_dir.path().join("model.safetensors"),
+    )
+    .unwrap();
+    let host_spec = core_llm::LoadSpec {
+        cuda_graphs: Some(true),
+        ..core_llm::LoadSpec::dense(host_qemb_dir.path().display().to_string())
+    };
+    let host_est = LlamaProvider::load_memory_estimate(&host_spec, true).unwrap();
+    assert_eq!(
+        host_est.graph_param_cache_bytes, 0,
+        "host-resident QEmbedding must not reserve CUDA graph param cache"
+    );
+    let host_loaded = LlamaProvider::load(&host_spec).unwrap();
+    let Decoder::Causal(ref host_lm) = host_loaded.model else {
+        panic!("expected CausalLm");
+    };
+    assert!(!host_lm.embedding_on_device());
+    assert_eq!(host_lm.graph_support(), Err("embedding_not_on_device"));
+    assert_eq!(
+        super::super::engine_graph_workspace(&host_loaded.model, 0, 16, true, None),
+        Some(0)
+    );
 }
 
 /// AC1 + E1/E2: Non-square image (`160x240` at budget `70` -> `288x480`, `60` soft tokens)
