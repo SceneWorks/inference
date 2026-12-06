@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -266,27 +267,37 @@ def check_chat(record: dict) -> dict:
     cases = [row for row in record["conversations"] if row["id"] == "adapted-chat"]
     demand(len(cases) == 1 and cases[0]["error"] is None, "adapted chat did not finish")
     replies = cases[0]["replies"]
-    groups = [[r for r in replies if r["turn"] == turn] for turn in range(3)]
+    rounds = [(reply["turn"], reply["round"]) for reply in replies]
+    demand(rounds == [(0, 0), (0, 1), (1, 0), (2, 0)]
+           and all(type(turn) is int and type(round_) is int for turn, round_ in rounds),
+           "chat did not complete the expected turns and rounds in order")
+    call, continuation, image, structured_reply = replies
     # Native sampling counts tool-call markup even when the parser omits it from the visible stream.
-    generated = [reply["sample"].get("generated_tokens") for reply in replies]
-    demand(all(groups) and all(type(count) is int and count > 0 for count in generated),
-           "chat did not generate every turn")
-    # The frozen scenario enables thinking on the tool and image turns.
-    demand(any((reply["thinking"] or "").strip() for group in groups[:2] for reply in group),
-           "thinking-enabled turns emitted no reasoning")
+    for reply in replies:
+        count, tokens = reply["sample"].get("generated_tokens"), reply["token_ids"]
+        demand(type(count) is int and count > 0, "chat did not generate every turn")
+        demand(isinstance(tokens, list) and len(tokens) <= count
+               and all(type(token) is int and 0 <= token < VOCAB_SIZE for token in tokens),
+               "chat reported invalid streamed token IDs")
     tool = {"name": "get_part_price", "arguments": {"part_number": PART}}
-    continuation = groups[0][-1]
-    demand(any(tool in reply["tool_calls"] and reply["round"] < continuation["round"]
-               for reply in groups[0][:-1]), "first turn did not invoke the expected tool before its continuation")
+    demand(call["tool_calls"] == [tool], "first turn did not invoke exactly the expected tool")
+    demand(call["token_ids"] or not (call["text"] or call["thinking"]),
+           "first reply without streamed token IDs must contain only the expected tool call")
+    demand(all(reply["token_ids"] for reply in replies[1:]),
+           "continuation, image and constrained replies must have streamed token IDs")
+    # The frozen scenario enables thinking on the tool and image turns.
+    demand(any((reply["thinking"] or "").strip() for reply in replies[:3]),
+           "thinking-enabled turns emitted no reasoning")
     demand(CODE in continuation["text"] and not continuation["tool_calls"], "tool result was not consumed")
-    image_reply = groups[1][-1]["text"]
+    demand(image["tool_calls"] == structured_reply["tool_calls"] == [], "tool calls appeared on a tools-disabled turn")
+    image_reply = image["text"]
     demand(CODE in image_reply and re.search(r"\bfox\b", image_reply, re.I),
            "image turn did not identify the fox and recall the tool result")
-    structured = json.loads(groups[2][-1]["text"])
+    structured = json.loads(structured_reply["text"])
     demand(isinstance(structured, dict) and set(structured) == {"animal", "inventory_code", "status"}
            and type(structured["inventory_code"]) is int and structured["inventory_code"] == int(CODE)
            and structured["status"] == "verified" and isinstance(structured["animal"], str)
-           and re.search(r"\bfox\b", structured["animal"], re.I) and not groups[2][-1]["thinking"],
+           and re.search(r"\bfox\b", structured["animal"], re.I) and not structured_reply["thinking"],
            "third turn did not meet its schema or continue the same chat")
     return {"thinking_tokens_observed": True, "tool_call": tool, "tool_result": int(CODE),
             "image_reply": image_reply, "constrained_reply": structured}
@@ -674,13 +685,15 @@ def github_api(resource: str) -> dict:
     return json.loads(subprocess.check_output(
         ["gh", "api", f"repos/SceneWorks/inference/{resource}"], cwd=ROOT, timeout=30))
 
-# These observations come from the frozen SW-F395 dispatch. Only the model-free
-# verifier repair, its tests and the consumer guide can differ at publication.
+# These observations come from the frozen SW-F395 dispatch. Only the verifier
+# and release-side guide and consumer checks can differ at publication.
 VERIFIER_REPLAY_SOURCE = "fa2eebcdd158fd58be3432f826e79021974b9f19"
 VERIFIER_REPLAY_PATHS = {
     "docs/guide/qwen4-lora-serving.md",
     "scripts/release/qwen4_lora.py",
+    "scripts/release/qwen4_runtime_consumer.py",
     "scripts/tests/test_qwen4_lora.py",
+    "scripts/tests/test_resolve_snapshot_paths.py",
 }
 VERIFIER_REPLAY_SCOPE = "qwen4-verifier-only"
 QWEN4_PROFILES = {"mlx": "qwen4-mlx", "candle": "qwen4-cuda"}
@@ -700,6 +713,60 @@ def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").rstrip("\n")
 
 
+def matrix_decisions(node: ast.FunctionDef) -> list[ast.AST]:
+    # Ingress changes to authenticate and replay the raw native archives. Keep
+    # the subsequent row, numerical and registered-proof decisions unchanged.
+    replay_metadata = {ast.dump(statement) for statement in ast.parse(
+        'verifier.source(source_sha)\nclosure = verifier.source(source_sha)\n'
+        'verifier_replay = closure["scope"] == VERIFIER_REPLAY_SCOPE\n').body}
+    loop_index = next(index for index, statement in enumerate(node.body) if isinstance(statement, ast.For))
+    preflight = [statement for statement in node.body[:loop_index] if ast.dump(statement) not in replay_metadata]
+    native_loop = node.body[loop_index]
+    first_check = next(index for index, statement in enumerate(native_loop.body) if isinstance(statement, ast.If))
+    result = node.body[-1]
+    demand(isinstance(result, ast.Return) and isinstance(result.value, ast.Dict), "invalid matrix output contract")
+    fields = ast.Dict(keys=[], values=[])
+    for key, value in zip(result.value.keys, result.value.values):
+        if not (isinstance(key, ast.Constant) and key.value == "source_closure"):
+            fields.keys.append(key)
+            fields.values.append(value)
+    return [*preflight, *native_loop.body[first_check:], *node.body[loop_index + 1:-1], fields]
+
+
+def producer_contract(source_code: str) -> list[str]:
+    # Preserve all frozen module declarations except the reviewed receipt and
+    # publication verifier edits. Comparing parsed source ignores formatting.
+    verifier_functions = {
+        "check_chat", "observed_memory", "receipt_inputs", "require_bound_native", "check_published_source",
+        "check_cuda_placements", "git", "source_closure", "matrix_decisions", "producer_contract", "actions_jobs",
+        "actions_job_errors", "failed_verifier_job", "legacy_chat_error", "matches_legacy_receipt",
+    }
+    verifier_constants = {
+        "CUDA_PLACEMENT_FIELDS", "VERIFIER_REPLAY_SOURCE", "VERIFIER_REPLAY_PATHS", "VERIFIER_REPLAY_SCOPE",
+        "QWEN4_PROFILES", "QWEN4_JOBS", "QWEN4_BUILD_STEP", "QWEN4_UPLOAD_STEP", "VISIBLE_TOKEN_ERROR",
+        "FIRST_TURN_THINKING_ERROR", "CUDA_PLACEMENT_ERROR", "VERIFIER_REPLAY_ERRORS",
+    }
+    nodes = []
+    seen = set()
+    for node in ast.parse(source_code).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "matrix":
+            nodes.extend(matrix_decisions(node))
+        elif isinstance(node, ast.FunctionDef) and node.name in verifier_functions:
+            demand(node.name not in seen, f"duplicate verifier declaration: {node.name}")
+            seen.add(node.name)
+        elif isinstance(node, ast.ClassDef) and node.name == "LiveProofs":
+            demand(node.name not in seen, f"duplicate verifier declaration: {node.name}")
+            seen.add(node.name)
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+              and node.targets[0].id in verifier_constants):
+            name = node.targets[0].id
+            demand(name not in seen, f"duplicate verifier declaration: {name}")
+            seen.add(name)
+        elif ast.dump(node) != ast.dump(ast.Import(names=[ast.alias(name="ast")])):
+            nodes.append(node)
+    return [ast.dump(node) for node in nodes]
+
+
 def source_closure(observed: str, candidate: str) -> dict:
     demand(SHA.fullmatch(observed) and SHA.fullmatch(candidate), "invalid qualification or candidate source")
     observed_tree, publication_tree = git("rev-parse", f"{observed}^{{tree}}", f"{candidate}^{{tree}}").splitlines()
@@ -711,6 +778,11 @@ def source_closure(observed: str, candidate: str) -> dict:
         changed = sorted(filter(None, git("diff", "--name-only", "--no-renames", "-z", observed, candidate, "--").split("\0")))
         demand(changed and set(changed) <= VERIFIER_REPLAY_PATHS,
                f"candidate source differs from what was measured outside the approved verifier paths: {changed}")
+        verifier = "scripts/release/qwen4_lora.py"
+        if verifier in changed:
+            demand(producer_contract(git("show", f"{observed}:{verifier}"))
+                   == producer_contract(git("show", f"{candidate}:{verifier}")),
+                   "candidate source changed the frozen Qwen 4 producer or numerical contract")
         scope = VERIFIER_REPLAY_SCOPE
     return {"scope": scope, "observed_source_sha": observed, "observed_tree": observed_tree,
             "candidate_source_sha": candidate, "publication_tree": publication_tree, "changed_paths": changed}

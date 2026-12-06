@@ -200,7 +200,9 @@ class Qwen4LoRATest(unittest.TestCase):
             ({"sample": {"generated_tokens": 0}}, "did not generate"),
             ({"sample": {"generated_tokens": True}}, "did not generate"),
             ({"tool_calls": []}, "did not invoke"),
-            ({"round": 1}, "did not invoke"),
+            ({"tool_calls": replies[0]["tool_calls"] * 2}, "did not invoke"),
+            ({"text": "Unwitnessed generated text."}, "only the expected tool call"),
+            ({"round": 1}, "in order"),
         ):
             with self.subTest(fields=fields):
                 changed = deepcopy(record)
@@ -210,6 +212,21 @@ class Qwen4LoRATest(unittest.TestCase):
         changed = deepcopy(record)
         changed["conversations"][0]["replies"][1]["text"] = "I do not have the result."
         with self.assertRaisesRegex(ValueError, "result was not consumed"):
+            lora.check_chat(changed)
+        for index in (1, 2, 3):
+            changed = deepcopy(record)
+            changed["conversations"][0]["replies"][index]["token_ids"] = []
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "must have streamed token IDs"):
+                lora.check_chat(changed)
+        for index in (2, 3):
+            changed = deepcopy(record)
+            changed["conversations"][0]["replies"][index]["tool_calls"] = replies[0]["tool_calls"]
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "tools-disabled turn"):
+                lora.check_chat(changed)
+        changed = deepcopy(record)
+        changed_replies = changed["conversations"][0]["replies"]
+        changed_replies[1], changed_replies[2] = changed_replies[2], changed_replies[1]
+        with self.assertRaisesRegex(ValueError, "in order"):
             lora.check_chat(changed)
         replies[2]["thinking"] = None
         replies[3]["thinking"] = "Out-of-scope reasoning on the disabled turn."
@@ -392,7 +409,7 @@ class Qwen4LoRATest(unittest.TestCase):
     def test_verifier_replay_source_allows_only_frozen_ancestor_and_reviewed_verifier_files(self):
         observed, candidate = lora.VERIFIER_REPLAY_SOURCE, "b" * 40
         paths = sorted(lora.VERIFIER_REPLAY_PATHS)
-        valid = ["observed\nrelease", observed, "\0".join(paths) + "\0"]
+        valid = ["observed\nrelease", observed, "\0".join(paths) + "\0", "PIN = 'observed'", "PIN = 'observed'"]
         with patch.object(lora, "git", side_effect=valid):
             closure = lora.source_closure(observed, candidate)
         self.assertEqual(closure["scope"], lora.VERIFIER_REPLAY_SCOPE)
@@ -409,6 +426,24 @@ class Qwen4LoRATest(unittest.TestCase):
                     lora.source_closure(source, candidate)
         with patch.object(lora, "git", return_value="same\nsame"):
             self.assertEqual(lora.source_closure(SOURCE, candidate)["scope"], "exact-tree")
+
+    def test_verifier_replay_source_rejects_same_file_producer_and_numerical_changes(self):
+        path = Path(lora.__file__)
+        source_code = path.read_text(encoding="utf-8")
+        observed, candidate = lora.VERIFIER_REPLAY_SOURCE, "b" * 40
+        git_result = ["observed\nrelease", observed, "scripts/release/qwen4_lora.py\0", source_code]
+        for original, mutation in (
+            (lora.REVISION, "a" * 40),
+            ('"sampling": "greedy"', '"sampling": "random"'),
+            (lora.TINY_CASES["mlx-tiny"], "another-registered-proof"),
+            ('rules["multiplier"]', "500"),
+            ('differences["delta_cosine_to_bf16"]', 'differences["unrelated_value"]'),
+        ):
+            self.assertIn(original, source_code)
+            changed = source_code.replace(original, mutation, 1)
+            with self.subTest(mutation=mutation), patch.object(lora, "git", side_effect=git_result + [changed]):
+                with self.assertRaisesRegex(ValueError, "frozen Qwen 4 producer or numerical contract"):
+                    lora.source_closure(observed, candidate)
 
     def test_workflow_failure_must_be_the_known_chat_verifier_step(self):
         profile = "qwen4-mlx"

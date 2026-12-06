@@ -116,6 +116,8 @@ Publish `qwen4-lora-matrix.json` as an asset of the release named in the matrix.
 Run `scripts/release/qwen4_lora.py --check-published-source <matrix>` to verify the
 asset's SHA-256 and the actual published Git tag's tree. The matrix records the
 observed commit and tree and the exact tree to publish. For verifier-only replay,
-the publication candidate must descend from the frozen measurement commit and
-may differ only in the verifier, its tests and this guide. The runtime and
-workflows are identical to the measured source.
+the publication candidate must descend from the frozen measurement commit.
+Only the qualification verifier, this guide, the final-tag consumer script and
+the associated tests may differ. The verifier checks that the producer's pins,
+scenario and numerical contract are unchanged. The runtime and workflows are
+identical to the measured source.
