@@ -1979,6 +1979,14 @@ mod tests {
                     report.counters
                 );
             }
+            assert!(
+                !report
+                    .counters
+                    .iter()
+                    .any(|c| matches!(c, DiagnosticCounter::Compile { .. })),
+                "expected zero Compile counters when compile_glue is disabled, got {:?}",
+                report.counters
+            );
         }
 
         // 3. One-shot arm (RetainedCompilation opted out): records OneShot.

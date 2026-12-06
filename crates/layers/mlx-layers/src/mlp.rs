@@ -264,7 +264,7 @@ pub fn geglu_exact(gate: &Array, up: &Array) -> Result<Array> {
 
 /// Eager exact erf-GeGLU elementwise gate: `gelu_exact(gate) · up`.
 pub fn geglu_exact_eager(gate: &Array, up: &Array) -> Result<Array> {
-    Ok(multiply(&gelu_exact(gate)?, up)?)
+    Ok(geglu_exact_impl((gate, up))?)
 }
 
 /// Logit soft-cap `cap · tanh(x / cap)` (Gemma-2/Gemma-4), dtype-preserving.

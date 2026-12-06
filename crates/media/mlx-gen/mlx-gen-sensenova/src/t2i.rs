@@ -2259,6 +2259,7 @@ impl T2iModel {
         driver_state: &mut DriverRunState,
         hooks: &mut StepHooks<'_, Array>,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let attention = attention_plan(opts, Some(cancel));
         let has_img = cache_img.is_some();
         let has_uncond = cache_uncond.is_some();
