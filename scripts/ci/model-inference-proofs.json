@@ -149153,7 +149153,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::generate_without_weights_errors_not_loaded@fd11ff7490b683cb5df98070eb95f88afca3ceed49004de1c7336f7eee13ce87",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::generate_without_weights_errors_not_loaded@92d00ae3275640f839834abdd43e821e0559e6dc0472a6de3457f93066f0d169",
       "requirements": []
     }
   },
@@ -149183,7 +149183,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::klein_request_residency_preserves_warm_and_staged_materialization@fd11ff7490b683cb5df98070eb95f88afca3ceed49004de1c7336f7eee13ce87",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::klein_request_residency_preserves_warm_and_staged_materialization@92d00ae3275640f839834abdd43e821e0559e6dc0472a6de3457f93066f0d169",
       "requirements": []
     }
   },
@@ -149213,7 +149213,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::klein_request_windows_reject_incompatible_loads_before_component_work@fd11ff7490b683cb5df98070eb95f88afca3ceed49004de1c7336f7eee13ce87",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs::model::tests::klein_request_windows_reject_incompatible_loads_before_component_work@92d00ae3275640f839834abdd43e821e0559e6dc0472a6de3457f93066f0d169",
       "requirements": []
     }
   },
@@ -149257,6 +149257,66 @@
           "scope": "case"
         }
       ]
+    }
+  },
+  {
+    "package": "mlx-gen-flux2",
+    "target": "mlx_gen_flux2",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::flux2_dev_control_optimized_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic dev+control safetensors snapshot",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_flux2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs::transformer::tests::flux2_dev_control_optimized_parity@59502e43b39b818ce2e4a88bd1715f709b4880a77c4175b3467a576b63087958",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-flux2",
+    "target": "mlx_gen_flux2",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::flux2_dev_t2i_and_edit_optimized_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic dev transformer safetensors snapshot",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_flux2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs::transformer::tests::flux2_dev_t2i_and_edit_optimized_parity@59502e43b39b818ce2e4a88bd1715f709b4880a77c4175b3467a576b63087958",
+      "requirements": []
     }
   },
   {
@@ -149316,6 +149376,36 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/vae.rs::vae::tiled_decode_tests::tiled_decode_honors_a_pretripped_cancel@4f6d9c7caf29f20f74691a8a3ed986b8d1586bde136b0ad65561c82052d96e9f",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-flux2",
+    "target": "mlx_gen_flux2",
+    "target_kind": "lib",
+    "fqn": "vae::tiled_decode_tests::tiled_nhwc_decode_tracks_dense_with_global_group_norm",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic 32-ch NHWC VAE fixture",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_flux2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux2/src/vae.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/vae.rs::vae::tiled_decode_tests::tiled_nhwc_decode_tracks_dense_with_global_group_norm@d668742cdca4561a6f4abdab68c86f7813d0aa178c80ecad3ba60a42188bb5d4",
       "requirements": []
     }
   },
@@ -150481,6 +150571,66 @@
           "scope": "case"
         }
       ]
+    }
+  },
+  {
+    "package": "mlx-gen-ideogram",
+    "target": "mlx_gen_ideogram",
+    "target_kind": "lib",
+    "fqn": "transformer::model::tests::ideogram_4_quality_optimized_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic asymmetric 2-DiT ideogram_4 safetensors snapshot",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_ideogram",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs::transformer::model::tests::ideogram_4_quality_optimized_parity@33b15bdc9979ac1d7c6aa57afae50700eefad88deda8885bfa861e70eaab569f",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-ideogram",
+    "target": "mlx_gen_ideogram",
+    "target_kind": "lib",
+    "fqn": "transformer::model::tests::ideogram_4_turbo_lora_optimized_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic ideogram_4_turbo DiT + TurboTime LoRA snapshot",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_ideogram",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs::transformer::model::tests::ideogram_4_turbo_lora_optimized_parity@33b15bdc9979ac1d7c6aa57afae50700eefad88deda8885bfa861e70eaab569f",
+      "requirements": []
     }
   },
   {

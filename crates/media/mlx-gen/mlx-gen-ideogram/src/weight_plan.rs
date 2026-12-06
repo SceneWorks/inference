@@ -84,9 +84,9 @@ fn dit_component(component_id: &str) -> ComponentPlan {
         },
         tier: ComponentTier::follow_selected(),
         block_layout: BlockLayout::IndexedBlocks {
-            prefix: "transformer_blocks.".into(),
+            prefix: "layers.".into(),
             count: 34,
-            streamable: false,
+            streamable: true,
         },
         expectations: WeightExpectation {
             required_keys: Vec::new(),

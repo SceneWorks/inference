@@ -25,6 +25,7 @@ use mlx_gen::exec_policy::materialize;
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, split_sections, subtract};
 use mlx_rs::{random, Array, Dtype};
 
+use mlx_gen::attention::AttentionPlan;
 use mlx_gen::driver::{
     run_mlx_driver_slices, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
@@ -34,6 +35,7 @@ use mlx_gen::gen_core::sampling::init_time_step;
 use mlx_gen::image::{resize_lanczos_u8, resize_nearest_u8};
 use mlx_gen::media::Image;
 use mlx_gen::runtime::AdapterSpec;
+use mlx_gen::tiling::TilingConfig;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{flow_capture_plan, CancelFlag, Error, LatentDecoder, PreviewSink, Progress, Result};
 use mlx_gen_flux2::{patchify_latents, Flux2Vae};
@@ -41,7 +43,8 @@ use mlx_gen_flux2::{patchify_latents, Flux2Vae};
 use crate::adapters::apply_ideogram_adapters;
 use crate::config::{Ideogram4DitConfig, MAX_TEXT_TOKENS};
 use crate::loader::{
-    load_text_encoder, load_tokenizer, load_transformer, load_unconditional_transformer, load_vae,
+    load_text_encoder, load_tokenizer, load_transformer_with, load_unconditional_transformer_with,
+    load_vae,
 };
 use crate::scheduler::{make_step_intervals, preset_mu_std, LogitNormalSchedule};
 use crate::text_encoder::Ideogram4TextEncoder;
@@ -252,6 +255,24 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Array> for IdeogramEulerDriver<F> 
     }
 }
 
+/// Per-request bounded-memory execution options for Ideogram 4 denoise and decode (OPT-10).
+#[derive(Clone, Copy)]
+pub struct IdeogramRunOptions<'a> {
+    pub attention_plan: AttentionPlan<'a>,
+    pub decode_tiling: Option<&'a TilingConfig>,
+    pub block_window: Option<usize>,
+}
+
+impl Default for IdeogramRunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            attention_plan: AttentionPlan::UNBOUNDED,
+            decode_tiling: None,
+            block_window: None,
+        }
+    }
+}
+
 struct ProductionIdeogramForward<'a> {
     cond: &'a Ideogram4Transformer,
     cond_prep: &'a crate::transformer::model::PreparedConditioning,
@@ -261,15 +282,22 @@ struct ProductionIdeogramForward<'a> {
     )>,
     text_z_padding: &'a Array,
     num_text: i32,
+    attention_plan: AttentionPlan<'a>,
+    block_window: Option<(usize, &'a CancelFlag)>,
 }
 
 impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
     fn predict_cond(&self, z: &Array, t_val: f32, _schedule_step: usize) -> Result<Array> {
         let t = Array::from_slice(&[t_val], &[1]);
         let pos_z = concatenate_axis(&[self.text_z_padding, z], 1)?;
-        let pos_out = self
-            .cond
-            .forward_prepared(&pos_z, &t, self.cond_prep, None)?;
+        let pos_out = self.cond.forward_prepared_with_options(
+            &pos_z,
+            &t,
+            self.cond_prep,
+            None,
+            self.attention_plan,
+            self.block_window,
+        )?;
         // Image-token velocities = the `[num_text..seq)` suffix — a zero-copy strided split at the
         // fixed text/image boundary, vs. an arange `take_axis` gather rebuilt every step (F-152).
         Ok(split_sections(&pos_out, &[self.num_text], 1)?.swap_remove(1))
@@ -284,7 +312,14 @@ impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
         match self.neg {
             Some((uncond, neg_prep)) => {
                 let t = Array::from_slice(&[t_val], &[1]);
-                Ok(Some(uncond.forward_prepared(z, &t, neg_prep, None)?))
+                Ok(Some(uncond.forward_prepared_with_options(
+                    z,
+                    &t,
+                    neg_prep,
+                    None,
+                    self.attention_plan,
+                    self.block_window,
+                )?))
             }
             None => Ok(None),
         }
@@ -477,9 +512,15 @@ impl Ideogram4Heavy {
     /// Load the heavy render phase (2 DiTs + VAE) from a converted snapshot dir — the quality
     /// (asymmetric-CFG) mode.
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_with(root, false)
+    }
+
+    /// Load the quality heavy render phase, optionally deferring both DiT layer stacks to
+    /// window-by-window streaming through [`mlx_gen::block_stack::MlxBlockStack`] (OPT-10).
+    pub(crate) fn load_with(root: &Path, streamed: bool) -> Result<Self> {
         Ok(Self {
-            cond: load_transformer(root)?,
-            uncond: Some(load_unconditional_transformer(root)?),
+            cond: load_transformer_with(root, streamed)?,
+            uncond: Some(load_unconditional_transformer_with(root, streamed)?),
             vae: load_vae(root)?,
             dit: Ideogram4DitConfig::v4(),
         })
@@ -490,8 +531,14 @@ impl Ideogram4Heavy {
     /// [`apply_adapters`](Self::apply_adapters) and runs the CFG-free path (single forward per step,
     /// guidance off). Skips loading the ~half-of-weights uncond DiT.
     pub fn load_turbo(root: &Path) -> Result<Self> {
+        Self::load_turbo_with(root, false)
+    }
+
+    /// Load the turbo heavy render phase, optionally deferring the conditional DiT layer stack to
+    /// window-by-window streaming (OPT-10).
+    pub(crate) fn load_turbo_with(root: &Path, streamed: bool) -> Result<Self> {
         Ok(Self {
-            cond: load_transformer(root)?,
+            cond: load_transformer_with(root, streamed)?,
             uncond: None,
             vae: load_vae(root)?,
             dit: Ideogram4DitConfig::v4(),
@@ -509,7 +556,9 @@ impl Ideogram4Heavy {
     /// quantized base, fork-faithfully). No-op for an empty spec list.
     pub fn apply_adapters(&mut self, specs: &[AdapterSpec]) -> Result<()> {
         if !specs.is_empty() {
-            apply_ideogram_adapters(&mut self.cond, specs)?;
+            let result = apply_ideogram_adapters(&mut self.cond, specs);
+            self.cond.compact_streamed_adapters();
+            result?;
         }
         Ok(())
     }
@@ -674,6 +723,42 @@ impl Ideogram4Heavy {
         on_progress: &mut dyn FnMut(Progress),
         preview: &PreviewSink,
     ) -> Result<Array> {
+        self.run_denoise_from_embeds_with_options(
+            te_out,
+            height,
+            width,
+            num_steps,
+            guidance,
+            seed,
+            edit,
+            run_from,
+            pid,
+            cancel,
+            on_progress,
+            preview,
+            IdeogramRunOptions::default(),
+        )
+    }
+
+    /// Bounded-memory sibling of [`Self::run_denoise_from_embeds_with_preview`], threading
+    /// bounded attention, block-window streaming, and tiled VAE decode (OPT-10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_denoise_from_embeds_with_options(
+        &self,
+        te_out: &Array,
+        height: u32,
+        width: u32,
+        num_steps: usize,
+        guidance: f32,
+        seed: u64,
+        edit: Option<&EditInit>,
+        run_from: usize,
+        pid: Option<&dyn LatentDecoder>,
+        cancel: &CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+        preview: &PreviewSink,
+        options: IdeogramRunOptions<'_>,
+    ) -> Result<Array> {
         let patch = PATCH * AE_SCALE;
         // Request-derived: reject as a typed error rather than abort the worker (F-020/L-A). The
         // RES_MIN/RES_MAX (256–2048) range is a Generator-layer guarantee (enforced by the shared
@@ -782,6 +867,8 @@ impl Ideogram4Heavy {
                 neg: neg.as_ref().map(|(u, p)| (*u, p)),
                 text_z_padding: &text_z_padding,
                 num_text,
+                attention_plan: options.attention_plan,
+                block_window: options.block_window.map(|size| (size, cancel)),
             },
         )?;
         let mut driver_state = DriverRunState::new();
@@ -882,19 +969,24 @@ impl Ideogram4Heavy {
             "ideogram.mask_blend",
             &edit.is_some_and(|edit| edit.mask.is_some()),
         );
+        materialize(&z)?;
+        mlx_gen::memory_probe::clear_cache();
         on_progress(Progress::Decoding);
-        self.decode(&z, grid_h, grid_w, pid)
+        self.decode_with_tiling(&z, grid_h, grid_w, pid, options.decode_tiling, cancel)
     }
 
-    /// De-normalize → unpatchify → VAE decode → RGB u8 `[H, W, 3]`. With a PiD overlay (`pid = Some`,
-    /// epic 7840 sc-7847) the order-canonical raw 32-ch latent is re-packed into the FLUX-canonical
-    /// space and 4×-super-resolved instead (returning a `4H × 4W` image).
-    fn decode(
+    /// De-normalize → unpatchify → VAE decode (dense or spatially tiled) → RGB u8 `[H, W, 3]`.
+    /// With a PiD overlay (`pid = Some`, epic 7840 sc-7847) the order-canonical raw 32-ch latent is
+    /// re-packed into the FLUX-canonical space and 4×-super-resolved instead (returning a `4H × 4W`
+    /// image).
+    fn decode_with_tiling(
         &self,
         z: &Array,
         grid_h: i32,
         grid_w: i32,
         pid: Option<&dyn LatentDecoder>,
+        decode_tiling: Option<&TilingConfig>,
+        cancel: &CancelFlag,
     ) -> Result<Array> {
         // The shared VAE owns both the BatchNorm de-normalization and Ideogram's distinct
         // `(ph,pw,c)` unpatch order. The result is the order-canonical raw 32-channel VAE latent.
@@ -916,7 +1008,10 @@ impl Ideogram4Heavy {
                 let normed = self.vae.bn_normalize_nchw(&patched)?; // BN-normalize (FLUX order)
                 d.decode(&normed)?.transpose_axes(&[0, 2, 3, 1])? // [1,3,4H,4W] → [1,4H,4W,3]
             }
-            None => self.vae.decode(&latent)?, // [1, H, W, 3] f32, ~[-1,1]
+            None => match decode_tiling {
+                Some(tiling) => self.vae.decode_tiled_nhwc(&latent, tiling, Some(cancel))?,
+                None => self.vae.decode(&latent)?, // [1, H, W, 3] f32, ~[-1,1]
+            },
         };
         let sh = decoded.shape();
         let (h, w) = (sh[1], sh[2]);

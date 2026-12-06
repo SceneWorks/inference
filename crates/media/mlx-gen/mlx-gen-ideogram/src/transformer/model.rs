@@ -9,13 +9,18 @@
 use mlx_rs::ops::{add, multiply};
 use mlx_rs::Array;
 
-use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
+use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, LinearFacts};
 use mlx_gen::array::host_i32;
+use mlx_gen::attention::AttentionPlan;
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
+    NoopBlockHooks,
+};
 use mlx_gen::nn::{silu, TokenEmbedding};
 use mlx_gen::norm::{layer_norm_no_affine, rms_norm};
 use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
-use mlx_gen::Result;
+use mlx_gen::{CancelFlag, Error, Result, WeightsSource};
 
 use super::block::Ideogram4Block;
 use super::mrope::Ideogram4MRoPE;
@@ -36,6 +41,8 @@ pub struct Ideogram4Transformer {
     embed_image_indicator: TokenEmbedding,
     rotary_emb: Ideogram4MRoPE,
     layers: Vec<Ideogram4Block>,
+    num_layers: usize,
+    block_stream: Option<crate::residency::IdeogramBlockStream>,
     final_norm_eps: f32,
     final_adaln: mlx_gen::adapters::AdaptableLinear,
     final_linear: mlx_gen::adapters::AdaptableLinear,
@@ -68,12 +75,94 @@ impl Ideogram4Transformer {
                 w.require(&p("embed_image_indicator.weight"))?.clone(),
             ),
             rotary_emb: Ideogram4MRoPE::new(head_dim, cfg.rope_theta, cfg.mrope_section),
+            num_layers: layers.len(),
             layers,
+            block_stream: None,
             final_norm_eps: 1e-6,
             final_adaln: lin(w, &p("final_layer.adaln_modulation"), true)?,
             final_linear: lin(w, &p("final_layer.linear"), true)?,
             t_emb_dim: cfg.emb_dim as usize,
         })
+    }
+
+    /// Construct a deferred/streamed [`Ideogram4Transformer`] whose non-block trunk is loaded from
+    /// `w` while `layers.{0..cfg.num_layers}` remain un-materialized and are reopened window by
+    /// window from `source` through [`MlxBlockStack`] (OPT-10).
+    pub fn from_weights_streamed(
+        w: &Weights,
+        source: WeightsSource,
+        prefix: &str,
+        cfg: &Ideogram4DitConfig,
+    ) -> Result<Self> {
+        let p = |n: &str| join(prefix, n);
+        let head_dim = cfg.emb_dim / cfg.num_heads;
+        let on_disk_quantized = crate::residency::has_packed_layer_weights(w, prefix);
+        let stream =
+            crate::residency::IdeogramBlockStream::new(source, prefix, *cfg, on_disk_quantized);
+        Ok(Self {
+            input_proj: lin(w, &p("input_proj"), true)?,
+            llm_cond_norm: w.require(&p("llm_cond_norm.weight"))?.clone(),
+            llm_cond_proj: lin(w, &p("llm_cond_proj"), true)?,
+            t_mlp_in: lin(w, &p("t_embedding.mlp_in"), true)?,
+            t_mlp_out: lin(w, &p("t_embedding.mlp_out"), true)?,
+            adaln_proj: lin(w, &p("adaln_proj"), true)?,
+            embed_image_indicator: TokenEmbedding::Dense(
+                w.require(&p("embed_image_indicator.weight"))?.clone(),
+            ),
+            rotary_emb: Ideogram4MRoPE::new(head_dim, cfg.rope_theta, cfg.mrope_section),
+            num_layers: stream.num_layers(),
+            layers: Vec::new(),
+            block_stream: Some(stream),
+            final_norm_eps: 1e-6,
+            final_adaln: lin(w, &p("final_layer.adaln_modulation"), true)?,
+            final_linear: lin(w, &p("final_layer.linear"), true)?,
+            t_emb_dim: cfg.emb_dim as usize,
+        })
+    }
+
+    /// Whether this transformer streams its `layers.{i}` stack through [`MlxBlockStack`].
+    pub fn has_block_stream(&self) -> bool {
+        self.block_stream.is_some()
+    }
+
+    /// Whether this transformer runs quantized projections (resident or streamed).
+    pub fn is_quantized(&self) -> bool {
+        self.input_proj.is_quantized()
+            || self
+                .layers
+                .first()
+                .is_some_and(Ideogram4Block::is_quantized)
+            || self
+                .block_stream
+                .as_ref()
+                .is_some_and(crate::residency::IdeogramBlockStream::is_quantized)
+    }
+
+    /// Declarative [`BlockStackLayout`] for Ideogram 4 given layer count and streamability.
+    pub fn block_stack_layout_for(num_layers: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "ideogram_4",
+            BlockGroupLayout::new(
+                "layers",
+                "layers.",
+                BlockGroupKind::SingleStream,
+                num_layers,
+            )
+            .with_streamable(streamable),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] for this loaded transformer instance.
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(self.num_layers, self.block_stream.is_some())
+    }
+
+    /// Compact any staged streamed block adapter slots into lightweight [`AdapterStack`]s,
+    /// dropping temporary placeholder base weights.
+    pub(crate) fn compact_streamed_adapters(&mut self) {
+        if let Some(stream) = self.block_stream.as_mut() {
+            stream.compact_adapters();
+        }
     }
 
     /// Quantize every projection in place (group-wise affine Q4/Q8). The norms, the sinusoidal
@@ -88,6 +177,9 @@ impl Ideogram4Transformer {
         self.adaln_proj.quantize(bits, None)?;
         for layer in &mut self.layers {
             layer.quantize(bits)?;
+        }
+        if let Some(stream) = self.block_stream.as_mut() {
+            stream.set_quant_bits(bits);
         }
         self.final_adaln.quantize(bits, None)?;
         self.final_linear.quantize(bits, None)?;
@@ -181,6 +273,20 @@ impl Ideogram4Transformer {
         prep: &PreparedConditioning,
         mask: Option<&Array>,
     ) -> Result<Array> {
+        self.forward_prepared_with_options(x, t, prep, mask, AttentionPlan::UNBOUNDED, None)
+    }
+
+    /// As [`Self::forward_prepared`] with explicit bounded attention and transformer block-window
+    /// streaming options executed through the single-owner [`MlxBlockStack`] (OPT-10).
+    pub fn forward_prepared_with_options(
+        &self,
+        x: &Array,
+        t: &Array,
+        prep: &PreparedConditioning,
+        mask: Option<&Array>,
+        attention_plan: AttentionPlan<'_>,
+        block_window: Option<(usize, &CancelFlag)>,
+    ) -> Result<Array> {
         let x = multiply(x, &prep.img_mask)?;
         let x = multiply(&self.input_proj.forward(&x)?, &prep.img_mask)?;
 
@@ -192,8 +298,75 @@ impl Ideogram4Transformer {
         let mut h = add(&x, &prep.llm_stream)?;
         h = add(&h, &prep.indicator_emb)?;
 
-        for layer in &self.layers {
-            h = layer.forward(&h, &prep.cos, &prep.sin, mask, &adaln_input)?;
+        let stack_layout = self.block_stack_layout();
+        if stack_layout.total_blocks() > 0 {
+            let stack = MlxBlockStack::new(stack_layout)?;
+            let default_cancel = CancelFlag::default();
+            // A deferred/streamed transformer whose caller passes `block_window = None` defaults
+            // to streaming rather than attempting resident execution over an empty/evicted stack.
+            let effective_window = match block_window {
+                Some(window) => Some(window),
+                None if self.block_stream.is_some() => Some((
+                    crate::memory_strategy::TRANSFORMER_WINDOW_SIZE as usize,
+                    &default_cancel,
+                )),
+                None => None,
+            };
+            h = match effective_window {
+                None => {
+                    let (out, _) = stack.run_resident(
+                        0,
+                        &self.layers,
+                        &BlockStackConfig::resident_default(),
+                        &default_cancel,
+                        h,
+                        &mut NoopBlockHooks,
+                        |layer, hidden, _kv, _ctx| {
+                            layer.forward_with_attention(
+                                &hidden,
+                                &prep.cos,
+                                &prep.sin,
+                                mask,
+                                &adaln_input,
+                                attention_plan,
+                            )
+                        },
+                    )?;
+                    out
+                }
+                Some((size, cancel)) => {
+                    let stream = self.block_stream.as_ref().ok_or_else(|| {
+                        Error::Unsupported(
+                            "ideogram: bounded transformer residency requires a deferred/streamed transformer"
+                                .to_owned(),
+                        )
+                    })?;
+                    let streamed_cfg = BlockStackConfig::resident_default()
+                        .with_window(Some(size))
+                        .with_cancel_per_block(false);
+                    let (out, _) = stack.run_streamed(
+                        0,
+                        &streamed_cfg,
+                        cancel,
+                        h,
+                        &mut NoopBlockHooks,
+                        || stream.open(),
+                        |view, idx| stream.materialize(view, idx),
+                        mlx_gen::exec_policy::materialize,
+                        |layer, hidden, _kv, _ctx| {
+                            layer.forward_with_attention(
+                                &hidden,
+                                &prep.cos,
+                                &prep.sin,
+                                mask,
+                                &adaln_input,
+                                attention_plan,
+                            )
+                        },
+                    )?;
+                    out
+                }
+            };
         }
 
         // Final layer: scale = 1 + adaln(silu(c)); linear(layernorm_no_affine(h) · scale).
@@ -227,11 +400,16 @@ pub struct PreparedConditioning {
 impl AdaptableHost for Ideogram4Transformer {
     fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
         match path {
-            // Per-block targets: `layers.{i}.…` → delegate to the indexed block's host map.
-            ["layers", idx, rest @ ..] => self
-                .layers
-                .get_mut(idx.parse::<usize>().ok()?)?
-                .adaptable_mut(rest),
+            // Per-block targets: `layers.{i}.…` → delegate to the indexed resident block or
+            // deferred block stream slot.
+            ["layers", idx, rest @ ..] => {
+                if self.layers.is_empty() {
+                    return self.block_stream.as_mut()?.adaptable_mut(path);
+                }
+                self.layers
+                    .get_mut(idx.parse::<usize>().ok()?)?
+                    .adaptable_mut(rest)
+            }
             // Globals (not TurboTime targets; covered for a full-surface Ideogram LoRA).
             ["input_proj"] => Some(&mut self.input_proj),
             ["llm_cond_proj"] => Some(&mut self.llm_cond_proj),
@@ -244,10 +422,23 @@ impl AdaptableHost for Ideogram4Transformer {
         }
     }
 
+    fn adaptable_facts(&mut self, path: &[&str]) -> Option<LinearFacts> {
+        if matches!(path, ["layers", ..]) && self.layers.is_empty() {
+            return self.block_stream.as_mut()?.adaptable_facts(path);
+        }
+        self.adaptable_mut(path).map(|lin| LinearFacts::of(lin))
+    }
+
     fn adaptable_paths(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for (i, layer) in self.layers.iter().enumerate() {
-            out.extend(prefixed_paths(&format!("layers.{i}"), layer));
+        if self.layers.is_empty() {
+            if let Some(stream) = &self.block_stream {
+                out.extend(stream.adaptable_paths());
+            }
+        } else {
+            for (i, layer) in self.layers.iter().enumerate() {
+                out.extend(prefixed_paths(&format!("layers.{i}"), layer));
+            }
         }
         out.extend(
             [
@@ -306,4 +497,550 @@ fn segment_mask(segment_ids: &Array, b: i32, l: i32) -> Result<Array> {
         }
     }
     Ok(Array::from_slice(&data, &[b, 1, l, l]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlx_gen::adapters::Adapter;
+    use mlx_gen::attention::AttentionBudget;
+
+    fn tiny_dit_cfg(num_layers: i32) -> Ideogram4DitConfig {
+        Ideogram4DitConfig {
+            emb_dim: 64,
+            num_layers,
+            num_heads: 2,
+            head_dim: 32,
+            mlp_dim: 128,
+            adaln_dim: 64,
+            in_channels: 64,
+            llm_features_dim: 64,
+            mrope_section: [4, 6, 6],
+            rope_theta: 10_000.0,
+            norm_eps: 1e-5,
+        }
+    }
+
+    fn det_tensor(shape: &[i32], seed: u32, scale: f32) -> Array {
+        let len: usize = shape.iter().map(|&d| d as usize).product();
+        let data: Vec<f32> = (0..len)
+            .map(|i| {
+                let x = (i as u32)
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(seed.wrapping_mul(1_597_334_677));
+                let unit = ((x >> 8) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                unit * scale
+            })
+            .collect();
+        Array::from_slice(&data, shape)
+    }
+
+    fn det_ones(shape: &[i32]) -> Array {
+        mlx_rs::ops::ones::<f32>(shape).unwrap()
+    }
+
+    fn write_tiny_dit_safetensors(
+        path: &std::path::Path,
+        cfg: &Ideogram4DitConfig,
+        seed_offset: u32,
+    ) {
+        let e = cfg.emb_dim;
+        let m = cfg.mlp_dim;
+        let a = cfg.adaln_dim;
+        let hd = cfg.head_dim;
+        let in_ch = cfg.in_channels;
+        let llm = cfg.llm_features_dim;
+        // Xavier-scale (~1/sqrt(64) = 0.125) so sandwich RMSNorm outputs stay O(1) rather than
+        // amplifying 1e-6 SDPA kernel rounding noise.
+        let s = 0.125_f32;
+        let mut tensors: Vec<(String, Array)> = vec![
+            (
+                "input_proj.weight".into(),
+                det_tensor(&[e, in_ch], seed_offset + 1, s),
+            ),
+            (
+                "input_proj.bias".into(),
+                det_tensor(&[e], seed_offset + 2, s),
+            ),
+            ("llm_cond_norm.weight".into(), det_ones(&[llm])),
+            (
+                "llm_cond_proj.weight".into(),
+                det_tensor(&[e, llm], seed_offset + 3, s),
+            ),
+            (
+                "llm_cond_proj.bias".into(),
+                det_tensor(&[e], seed_offset + 4, s),
+            ),
+            (
+                "t_embedding.mlp_in.weight".into(),
+                det_tensor(&[e, e], seed_offset + 5, s),
+            ),
+            (
+                "t_embedding.mlp_in.bias".into(),
+                det_tensor(&[e], seed_offset + 6, s),
+            ),
+            (
+                "t_embedding.mlp_out.weight".into(),
+                det_tensor(&[e, e], seed_offset + 7, s),
+            ),
+            (
+                "t_embedding.mlp_out.bias".into(),
+                det_tensor(&[e], seed_offset + 8, s),
+            ),
+            (
+                "adaln_proj.weight".into(),
+                det_tensor(&[a, e], seed_offset + 9, s),
+            ),
+            (
+                "adaln_proj.bias".into(),
+                det_tensor(&[a], seed_offset + 10, s),
+            ),
+            (
+                "embed_image_indicator.weight".into(),
+                det_tensor(&[2, e], seed_offset + 11, s),
+            ),
+            (
+                "final_layer.adaln_modulation.weight".into(),
+                det_tensor(&[e, a], seed_offset + 12, s),
+            ),
+            (
+                "final_layer.adaln_modulation.bias".into(),
+                det_tensor(&[e], seed_offset + 13, s),
+            ),
+            (
+                "final_layer.linear.weight".into(),
+                det_tensor(&[in_ch, e], seed_offset + 14, s),
+            ),
+            (
+                "final_layer.linear.bias".into(),
+                det_tensor(&[in_ch], seed_offset + 15, s),
+            ),
+        ];
+
+        for i in 0..cfg.num_layers {
+            let p = format!("layers.{i}");
+            let b = seed_offset + 100 + (i as u32) * 20;
+            tensors.push((
+                format!("{p}.attention.qkv.weight"),
+                det_tensor(&[3 * e, e], b, s),
+            ));
+            tensors.push((
+                format!("{p}.attention.o.weight"),
+                det_tensor(&[e, e], b + 1, s),
+            ));
+            tensors.push((format!("{p}.attention.norm_q.weight"), det_ones(&[hd])));
+            tensors.push((format!("{p}.attention.norm_k.weight"), det_ones(&[hd])));
+            tensors.push((
+                format!("{p}.feed_forward.w1.weight"),
+                det_tensor(&[m, e], b + 2, s),
+            ));
+            tensors.push((
+                format!("{p}.feed_forward.w2.weight"),
+                det_tensor(&[e, m], b + 3, s),
+            ));
+            tensors.push((
+                format!("{p}.feed_forward.w3.weight"),
+                det_tensor(&[m, e], b + 4, s),
+            ));
+            tensors.push((format!("{p}.attention_norm1.weight"), det_ones(&[e])));
+            tensors.push((format!("{p}.attention_norm2.weight"), det_ones(&[e])));
+            tensors.push((format!("{p}.ffn_norm1.weight"), det_ones(&[e])));
+            tensors.push((format!("{p}.ffn_norm2.weight"), det_ones(&[e])));
+            tensors.push((
+                format!("{p}.adaln_modulation.weight"),
+                det_tensor(&[4 * e, a], b + 5, s),
+            ));
+            tensors.push((
+                format!("{p}.adaln_modulation.bias"),
+                det_tensor(&[4 * e], b + 6, s),
+            ));
+        }
+
+        crate::residency::save_test_safetensors(path, &tensors).unwrap();
+    }
+
+    fn max_abs_diff(a: &Array, b: &Array) -> f32 {
+        a.subtract(b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>()
+    }
+
+    struct SyntheticInputs {
+        llm: Array,
+        x: Array,
+        t: Array,
+        pos_ids: Array,
+        indicator: Array,
+    }
+
+    fn make_inputs(cfg: &Ideogram4DitConfig) -> SyntheticInputs {
+        let txt_len = 4;
+        let img_len = 8;
+        let seq = txt_len + img_len;
+        let llm = det_tensor(&[1, seq, cfg.llm_features_dim], 71, 0.25);
+        let x = det_tensor(&[1, seq, cfg.in_channels], 72, 0.25);
+        let t = Array::from_slice(&[0.5_f32], &[1]);
+        let mut pos = Vec::with_capacity((seq * 3) as usize);
+        let mut ind = Vec::with_capacity(seq as usize);
+        for i in 0..txt_len {
+            pos.extend_from_slice(&[i, i, i]);
+            ind.push(LLM_TOKEN_INDICATOR);
+        }
+        for i in 0..img_len {
+            pos.extend_from_slice(&[txt_len, i / 4, i % 4]);
+            ind.push(OUTPUT_IMAGE_INDICATOR);
+        }
+        SyntheticInputs {
+            llm,
+            x,
+            t,
+            pos_ids: Array::from_slice(&pos, &[1, seq, 3]),
+            indicator: Array::from_slice(&ind, &[1, seq]),
+        }
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn ideogram_4_quality_optimized_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tiny_dit_cfg(4);
+        let cond_path = tmp.path().join("cond.safetensors");
+        let uncond_path = tmp.path().join("uncond.safetensors");
+        write_tiny_dit_safetensors(&cond_path, &cfg, 0);
+        write_tiny_dit_safetensors(&uncond_path, &cfg, 1000);
+
+        let load_pair = |streamed: bool| -> (Ideogram4Transformer, Ideogram4Transformer) {
+            let cw = Weights::from_file(&cond_path).unwrap();
+            let uw = Weights::from_file(&uncond_path).unwrap();
+            if streamed {
+                (
+                    Ideogram4Transformer::from_weights_streamed(
+                        &cw,
+                        WeightsSource::File(cond_path.clone()),
+                        "",
+                        &cfg,
+                    )
+                    .unwrap(),
+                    Ideogram4Transformer::from_weights_streamed(
+                        &uw,
+                        WeightsSource::File(uncond_path.clone()),
+                        "",
+                        &cfg,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                (
+                    Ideogram4Transformer::from_weights(&cw, "", &cfg).unwrap(),
+                    Ideogram4Transformer::from_weights(&uw, "", &cfg).unwrap(),
+                )
+            }
+        };
+
+        let (mut cond_res, mut uncond_res) = load_pair(false);
+        let (mut cond_str, mut uncond_str) = load_pair(true);
+        assert!(!cond_res.has_block_stream());
+        assert!(cond_str.has_block_stream());
+        assert!(uncond_str.has_block_stream());
+        assert!(!cond_str.is_quantized());
+
+        let inp = make_inputs(&cfg);
+        let prep = |m: &Ideogram4Transformer| {
+            m.prepare(&inp.llm, &inp.pos_ids, &inp.indicator, 1, 12)
+                .unwrap()
+        };
+        let prep_c_res = prep(&cond_res);
+        let prep_u_res = prep(&uncond_res);
+        let prep_c_str = prep(&cond_str);
+        let prep_u_str = prep(&uncond_str);
+
+        let guidance = 7.0_f32;
+        let run_cfg = |c: &Ideogram4Transformer,
+                       u: &Ideogram4Transformer,
+                       pc: &PreparedConditioning,
+                       pu: &PreparedConditioning,
+                       attn: AttentionPlan<'_>,
+                       win: Option<(usize, &CancelFlag)>|
+         -> Array {
+            let vc = c
+                .forward_prepared_with_options(&inp.x, &inp.t, pc, None, attn, win)
+                .unwrap();
+            let vu = u
+                .forward_prepared_with_options(&inp.x, &inp.t, pu, None, attn, win)
+                .unwrap();
+            let diff = vc.subtract(&vu).unwrap();
+            add(&vu, multiply(&diff, Array::from_f32(guidance)).unwrap()).unwrap()
+        };
+
+        let cancel = CancelFlag::default();
+        // Score budget 96 over (B=1, H=2, Sq=12, Sk=12) => 4 query rows per chunk (3 real chunks).
+        let budget = AttentionBudget::from_score_elements(96, true);
+        assert_eq!(budget.query_block(1, cfg.num_heads, 12, 12), 4);
+        let chunked = AttentionPlan::budgeted(budget).with_cancel(&cancel);
+
+        let res_v = run_cfg(
+            &cond_res,
+            &uncond_res,
+            &prep_c_res,
+            &prep_u_res,
+            AttentionPlan::UNBOUNDED,
+            None,
+        );
+        let str_unbounded_v = run_cfg(
+            &cond_str,
+            &uncond_str,
+            &prep_c_str,
+            &prep_u_str,
+            AttentionPlan::UNBOUNDED,
+            Some((1, &cancel)),
+        );
+        let stream_only_diff = max_abs_diff(&res_v, &str_unbounded_v);
+        assert!(
+            stream_only_diff < 1e-4,
+            "ideogram_4 quality resident vs streamed-only (unbounded attn) diverged: max|delta|={stream_only_diff:.3e}"
+        );
+        for window_size in [
+            1usize,
+            crate::memory_strategy::TRANSFORMER_WINDOW_SIZE as usize,
+        ] {
+            let opt_v = run_cfg(
+                &cond_str,
+                &uncond_str,
+                &prep_c_str,
+                &prep_u_str,
+                chunked,
+                Some((window_size, &cancel)),
+            );
+            let diff = max_abs_diff(&res_v, &opt_v);
+            assert!(
+                diff < 1e-4,
+                "ideogram_4 quality resident vs optimized (window={window_size}) diverged: max|delta|={diff:.3e}"
+            );
+        }
+
+        // `block_window = None` on a streamed Ideogram4Transformer must default to streaming
+        // (never eager-materialize or skip blocks).
+        let default_win_v = run_cfg(
+            &cond_str,
+            &uncond_str,
+            &prep_c_str,
+            &prep_u_str,
+            chunked,
+            None,
+        );
+        let default_diff = max_abs_diff(&res_v, &default_win_v);
+        assert!(
+            default_diff < 1e-4,
+            "ideogram_4 streamed block_window=None diverged: max|delta|={default_diff:.3e}"
+        );
+
+        // Quantized streamed parity & `is_quantized()`
+        cond_res.quantize(8).unwrap();
+        uncond_res.quantize(8).unwrap();
+        cond_str.quantize(8).unwrap();
+        uncond_str.quantize(8).unwrap();
+        assert!(cond_res.is_quantized());
+        assert!(
+            cond_str.is_quantized() && uncond_str.is_quantized(),
+            "streamed Ideogram4Transformer must report is_quantized() after quantize(8)"
+        );
+        let prep_c_res_q = prep(&cond_res);
+        let prep_u_res_q = prep(&uncond_res);
+        let prep_c_str_q = prep(&cond_str);
+        let prep_u_str_q = prep(&uncond_str);
+        let res_q8 = run_cfg(
+            &cond_res,
+            &uncond_res,
+            &prep_c_res_q,
+            &prep_u_res_q,
+            AttentionPlan::UNBOUNDED,
+            None,
+        );
+        let opt_q8 = run_cfg(
+            &cond_str,
+            &uncond_str,
+            &prep_c_str_q,
+            &prep_u_str_q,
+            chunked,
+            Some((1, &cancel)),
+        );
+        let q8_diff = max_abs_diff(&res_q8, &opt_q8);
+        assert!(
+            q8_diff < 1e-3,
+            "ideogram_4 quality Q8 resident vs optimized diverged: max|delta|={q8_diff:.3e}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::model::tests::ideogram_4_quality_optimized_parity"
+        );
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn ideogram_4_turbo_lora_optimized_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tiny_dit_cfg(4);
+        let cond_path = tmp.path().join("turbo_cond.safetensors");
+        write_tiny_dit_safetensors(&cond_path, &cfg, 2000);
+
+        let w_res = Weights::from_file(&cond_path).unwrap();
+        let w_str = Weights::from_file(&cond_path).unwrap();
+        let mut res = Ideogram4Transformer::from_weights(&w_res, "", &cfg).unwrap();
+        let mut streamed = Ideogram4Transformer::from_weights_streamed(
+            &w_str,
+            WeightsSource::File(cond_path.clone()),
+            "",
+            &cfg,
+        )
+        .unwrap();
+
+        let inp = make_inputs(&cfg);
+        let cancel = CancelFlag::default();
+        // Score budget 96 over (B=1, H=2, Sq=12, Sk=12) => 4 query rows per chunk (3 real chunks).
+        let budget = AttentionBudget::from_score_elements(96, true);
+        assert_eq!(budget.query_block(1, cfg.num_heads, 12, 12), 4);
+        let chunked = AttentionPlan::budgeted(budget).with_cancel(&cancel);
+
+        // Baseline output before installing synthetic TurboTime LoRA.
+        let prep = |m: &Ideogram4Transformer| {
+            m.prepare(&inp.llm, &inp.pos_ids, &inp.indicator, 1, 12)
+                .unwrap()
+        };
+        let prep_base = prep(&streamed);
+        let base_out = streamed
+            .forward_prepared_with_options(
+                &inp.x,
+                &inp.t,
+                &prep_base,
+                None,
+                chunked,
+                Some((1, &cancel)),
+            )
+            .unwrap();
+
+        // Install synthetic TurboTime LoRA across all 4 layers (attention + FFN + AdaLN) on BOTH
+        // resident and streamed hosts.
+        let install_turbo_lora = |host: &mut Ideogram4Transformer| {
+            let e = cfg.emb_dim;
+            let m = cfg.mlp_dim;
+            let a = cfg.adaln_dim;
+            let rank = 2;
+            let specs: [(&[&str], i32, i32, u32); 6] = [
+                (&["attention", "qkv"], 3 * e, e, 1),
+                (&["attention", "o"], e, e, 2),
+                (&["feed_forward", "w1"], m, e, 3),
+                (&["feed_forward", "w2"], e, m, 4),
+                (&["feed_forward", "w3"], m, e, 5),
+                (&["adaln_modulation"], 4 * e, a, 6),
+            ];
+            for layer in 0..cfg.num_layers as usize {
+                let idx_str = layer.to_string();
+                for (leaf, out_dim, in_dim, tag) in specs {
+                    let mut path = vec!["layers", idx_str.as_str()];
+                    path.extend_from_slice(leaf);
+                    let lora_a = det_tensor(&[in_dim, rank], 5000 + layer as u32 * 30 + tag, 0.12);
+                    let lora_b = det_tensor(&[rank, out_dim], 6000 + layer as u32 * 30 + tag, 0.12);
+                    host.adaptable_mut(&path)
+                        .unwrap_or_else(|| panic!("missing adapter slot {:?}", path))
+                        .set_adapters(vec![Adapter::Lora {
+                            a: lora_a,
+                            b: lora_b,
+                            scale: crate::config::TURBO_LORA_SCALE,
+                        }]);
+                }
+            }
+        };
+
+        install_turbo_lora(&mut res);
+        install_turbo_lora(&mut streamed);
+
+        let prep_res = prep(&res);
+        let prep_str = prep(&streamed);
+        let res_lora = res
+            .forward_prepared_with_options(
+                &inp.x,
+                &inp.t,
+                &prep_res,
+                None,
+                AttentionPlan::UNBOUNDED,
+                None,
+            )
+            .unwrap();
+        let opt_lora = streamed
+            .forward_prepared_with_options(
+                &inp.x,
+                &inp.t,
+                &prep_str,
+                None,
+                chunked,
+                Some((1, &cancel)),
+            )
+            .unwrap();
+        let diff = max_abs_diff(&res_lora, &opt_lora);
+        assert!(
+            diff < 1e-4,
+            "ideogram_4_turbo resident+LoRA vs streamed+LoRA diverged: max|delta|={diff:.3e}"
+        );
+        assert!(
+            max_abs_diff(&base_out, &opt_lora) > 1e-4,
+            "TurboTime LoRA residuals must visibly affect streamed block outputs"
+        );
+
+        // Production load order: quantize(8) BEFORE installing TurboTime LoRA.
+        let w_res_q = Weights::from_file(&cond_path).unwrap();
+        let w_str_q = Weights::from_file(&cond_path).unwrap();
+        let mut res_q = Ideogram4Transformer::from_weights(&w_res_q, "", &cfg).unwrap();
+        let mut str_q = Ideogram4Transformer::from_weights_streamed(
+            &w_str_q,
+            WeightsSource::File(cond_path),
+            "",
+            &cfg,
+        )
+        .unwrap();
+        res_q.quantize(8).unwrap();
+        str_q.quantize(8).unwrap();
+        assert!(res_q.is_quantized() && str_q.is_quantized());
+        install_turbo_lora(&mut res_q);
+        install_turbo_lora(&mut str_q);
+
+        let prep_res_q = prep(&res_q);
+        let prep_str_q = prep(&str_q);
+        let res_q_out = res_q
+            .forward_prepared_with_options(
+                &inp.x,
+                &inp.t,
+                &prep_res_q,
+                None,
+                AttentionPlan::UNBOUNDED,
+                None,
+            )
+            .unwrap();
+        let opt_q_out = str_q
+            .forward_prepared_with_options(
+                &inp.x,
+                &inp.t,
+                &prep_str_q,
+                None,
+                chunked,
+                Some((1, &cancel)),
+            )
+            .unwrap();
+        let q_diff = max_abs_diff(&res_q_out, &opt_q_out);
+        assert!(
+            q_diff < 1e-3,
+            "ideogram_4_turbo Q8+LoRA resident vs streamed diverged: max|delta|={q_diff:.3e}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::model::tests::ideogram_4_turbo_lora_optimized_parity"
+        );
+    }
 }
