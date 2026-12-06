@@ -321,13 +321,21 @@ def documents(folder: Path, tier: str, backend: str, source: dict[str, str]) -> 
                         f"/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}",
     }
     write_json(folder / "SOURCE_REVISION.json", record)
-    text = (f"# `{tier}/`\n\n"
-            f"SceneWorks made this folder from `{source['repository']}` at revision `{source['revision']}` "
-            f"with SceneWorks/inference at `{commit}`.\n\n"
-            f"- Content: {TIERS[tier]}.\n- Recipe: {recipe}.\n- Storage: {record['storage']}.\n\n"
+    (folder / "README.md").write_text(tier_readme(record), encoding="utf-8", newline="\n")
+
+
+def tier_readme(record: dict[str, Any]) -> str:
+    """A tier folder's README, from its SOURCE_REVISION.json `record`."""
+    formats = record.get("tensor_formats")
+    counted = ("- Tensor formats in the weight files: "
+               + ", ".join(f"{form} ({count})" for form, count in formats.items()) + ".\n") if formats else ""
+    return (f"# `{record['tier']}/`\n\n"
+            f"SceneWorks made this folder from `{record['source_repo']}` at revision `{record['source_revision']}` "
+            f"with SceneWorks/inference at `{record['producer_revision']}`.\n\n"
+            f"- Content: {record['content']}.\n- Recipe: {record['recipe']}.\n- Storage: {record['storage']}.\n"
+            f"{counted}\n"
             "The folder is a whole snapshot: config, tokenizer, weights and lookup table.\n\n"
-            f"License: {LICENSE}, see `LICENSE`.\n")
-    (folder / "README.md").write_text(text, encoding="utf-8", newline="\n")
+            f"License: {record['license']}, see `LICENSE`.\n")
 
 
 def repository_readme(backend: str, source: dict[str, str], present: set[str]) -> str:

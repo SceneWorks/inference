@@ -38,6 +38,7 @@ class ManifestTests(unittest.TestCase):
                 self.assertIsInstance(entry["evidence"]["workflow_run"], int)
                 if entry["build"] != "bf16":
                     self.assertIsInstance(entry["published_by"]["workflow_run"], int)
+                    self.assertRegex(entry["evidence_revision"], "^[0-9a-f]{40}$")
                     self.assertEqual(set(entry["tensor_formats"]),
                                      manifest.TIER_STORAGE[entry["backend"], entry["build"]][1])
                     paths = {row["path"] for row in entry["files"]}
@@ -58,6 +59,7 @@ class ManifestTests(unittest.TestCase):
             (lambda d: d["builds"][0].update(reasoning_efforts=[]), "has no reasoning_efforts"),
             (lambda d: d["builds"][0].update(default_effort="medium"), "default effort"),
             (lambda d: d["builds"][1]["files"][0].update(path="LICENSE"), "is not under"),
+            (lambda d: d["builds"][1].pop("evidence_revision"), "evidence_revision"),
         ):
             document = copy.deepcopy(self.document)
             change(document)
@@ -95,6 +97,28 @@ class LoadedTests(unittest.TestCase):
                          (["xhigh", "high", "low"], "high", True))
         self.assertEqual((entry["evidence"]["workflow_run"], entry["evidence"]["conversations_finished"]),
                          (123, ["describe"]))
+
+    def listings(self, weight_sha="1" * 64):
+        """The Hub's listings of BUILD at its evidence revision ("b"*40) and its revision ("a"*40)."""
+        earlier = {"q4/model.safetensors": (10, "1" * 64), "q4/README.md": (5, "git:old"),
+                   "q4/SOURCE_REVISION.json": (6, "git:old")}
+        later = {**earlier, "q4/model.safetensors": (10, weight_sha), "q4/README.md": (7, "git:new"),
+                 "q4/SOURCE_REVISION.json": (8, "git:new")}
+        return lambda repository, revision, subfolder: {"b" * 40: earlier, "a" * 40: later}[revision]
+
+    def test_a_run_of_an_earlier_revision_with_the_same_weights_stands_for_the_build(self):
+        build = {**BUILD, "evidence_revision": "b" * 40}
+        with mock.patch.object(manifest, "listing", self.listings()):
+            entry = self.loaded({"model": PIN.replace("a" * 40, "b" * 40)}, build=build)
+        self.assertEqual(entry["capabilities"], CAPABILITIES)
+        with mock.patch.object(manifest, "listing", self.listings()), self.assertRaisesRegex(SystemExit, "not hub:"):
+            self.loaded(build=build)  # a run of the new revision is not the evidence the build names
+
+    def test_a_run_of_an_earlier_revision_with_other_weights_is_refused(self):
+        build = {**BUILD, "evidence_revision": "b" * 40}
+        with mock.patch.object(manifest, "listing", self.listings(weight_sha="2" * 64)), \
+                self.assertRaisesRegex(SystemExit, "more than its metadata.*q4/model.safetensors"):
+            self.loaded({"model": PIN.replace("a" * 40, "b" * 40)}, build=build)
 
     def test_a_run_of_another_build_is_refused(self):
         for plan, record, message in (

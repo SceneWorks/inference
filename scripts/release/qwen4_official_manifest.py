@@ -13,8 +13,16 @@ reply. ``--run <build>:<backend>=<run id>`` names that run; its artifact is fetc
 ``plan.json`` must have loaded exactly that build.
 
     python3 scripts/release/qwen4_official_manifest.py write \\
-        --tier-revision q4:mlx=<sha> --tier-revision q8:mlx=<sha> .. \\
+        --tier-revision q4:mlx=<sha> .. --evidence-revision q4:mlx=<sha> .. \\
         --run bf16:mlx=<id> --run q4:mlx=<id> .. [--output release/qwen4-official-manifest.json]
+
+A tier's ``revision`` is the repository's commit the manifest lists; its ``evidence_revision`` is the one
+the capability run loaded. They may differ only in README.md and SOURCE_REVISION.json files: the generator,
+``loaded`` and ``check --hub`` refuse a pair in which any other file differs in size or digest.
+
+``correct --backend mlx|candle`` commits the q4 and q8 README.md and SOURCE_REVISION.json, and the
+repository card, with each tier's storage and the tensor formats its published headers hold, as one commit
+(``HF_TOKEN`` must be a write token). It changes no weight file.
 
 The exact command of the current manifest is its ``generated_by``. ``check`` reads a manifest and refuses one without every build, or with a file that has no size or SHA-256.
 """
@@ -51,6 +59,9 @@ GITHUB_REPOSITORY = "SceneWorks/inference"
 DEFAULT_EFFORT_SOURCE = "crates/contracts/core-llm/src/qwen4/chat.rs"
 EFFORT_SPELLING_SOURCE = "crates/contracts/core-llm/src/request.rs"
 SHA256 = re.compile(r"[0-9a-f]{64}")
+REVISION = re.compile(r"[0-9a-f]{40}")
+#: The files a tier's metadata correction may change; every other file must be the same at both revisions.
+METADATA = {"README.md", "SOURCE_REVISION.json"}
 #: GGML block sizes in bytes, by the values per block: what a U8 tensor's last dimension says it holds.
 GGML_BLOCKS = {34: "Q8_0", 18: "Q4_0", 144: "Q4_K"}
 
@@ -126,6 +137,25 @@ def tree(repository: str, revision: str, subfolder: str) -> list[dict[str, Any]]
     return files
 
 
+def listing(repository: str, revision: str, subfolder: str) -> dict[str, tuple[int, str]]:
+    """Every file of `repository` at `revision` under `subfolder` ('' for all): its size and the Hub's digest,
+    the SHA-256 of a large-file-storage file and the git blob id of another. Nothing is downloaded."""
+    path = f"/{urllib.parse.quote(subfolder)}" if subfolder else ""
+    rows = json.loads(fetch(f"{HUB}/api/models/{repository}/tree/{revision}{path}?recursive=true"))
+    return {row["path"]: (row["size"], (row.get("lfs") or {}).get("oid") or f"git:{row['oid']}")
+            for row in rows if row["type"] == "file"}
+
+
+def same_weights(repository: str, revisions: tuple[str, str], subfolder: str) -> None:
+    """Refuse two revisions of `repository` whose files under `subfolder` differ in anything but METADATA."""
+    first, second = (listing(repository, revision, subfolder) for revision in revisions)
+    differ = sorted(path for path in first.keys() | second.keys()
+                    if path.rsplit("/", 1)[-1] not in METADATA and first.get(path) != second.get(path))
+    if differ:
+        raise SystemExit(f"{repository}/{subfolder} differs between {revisions[0]} and {revisions[1]} "
+                         f"in more than its metadata: {differ[:5]}")
+
+
 def source_revision(repository: str, revision: str, tier: str) -> dict[str, Any]:
     return json.loads(fetch(f"{HUB}/{repository}/resolve/{revision}/{tier}/SOURCE_REVISION.json"))
 
@@ -141,9 +171,13 @@ def loaded(run: str, build: dict[str, Any], default: str) -> dict[str, Any]:
             raise SystemExit(f"run {run}: expected one plan.json and one record.json, found {len(plans)} and {len(records)}")
         plan = json.loads(plans[0].read_text(encoding="utf-8"))
         record = json.loads(records[0].read_text(encoding="utf-8"))
-    pin = f"hub:{build['repository']}@{build['revision']}" + (f"/{build['subfolder']}" if build["subfolder"] else "")
+    revision = build.get("evidence_revision") or build["revision"]
+    pin = f"hub:{build['repository']}@{revision}" + (f"/{build['subfolder']}" if build["subfolder"] else "")
     if plan.get("model") != pin or "prepare" in plan:
         raise SystemExit(f"run {run} loaded {plan.get('model')} (prepare {plan.get('prepare')}), not {pin}")
+    if revision != build["revision"]:
+        # The run loaded an earlier commit: it stands for this one only if the weights are the same.
+        same_weights(build["repository"], (revision, build["revision"]), build["subfolder"])
     if record.get("backend") != build["backend"]:
         raise SystemExit(f"run {run} is of {record.get('backend')}, not {build['backend']}")
     capabilities = record.get("capabilities")
@@ -166,7 +200,8 @@ def loaded(run: str, build: dict[str, Any], default: str) -> dict[str, Any]:
     }
 
 
-def build_entries(tier_revisions: dict[tuple[str, str], str], runs: dict[tuple[str, str], str]) -> list[dict[str, Any]]:
+def build_entries(tier_revisions: dict[tuple[str, str], str], evidence_revisions: dict[tuple[str, str], str],
+                  runs: dict[tuple[str, str], str]) -> list[dict[str, Any]]:
     entries = []
     default, _ = default_effort()
     bf16 = tree(SOURCE_REPOSITORY, SOURCE_REVISION, "")
@@ -188,8 +223,11 @@ def build_entries(tier_revisions: dict[tuple[str, str], str], runs: dict[tuple[s
                 formats = tensor_formats(target, revision, files)
                 if set(formats) != expected:
                     raise SystemExit(f"{target}@{revision}/{name} holds {formats}, not the formats {sorted(expected)}")
+                if (record.get("storage"), record.get("tensor_formats")) != (storage, formats):
+                    raise SystemExit(f"{target}@{revision}/{name}/SOURCE_REVISION.json does not state its storage and "
+                                     f"tensor formats; run `correct --backend {backend}`")
                 entry = {"build": name, "backend": backend, "repository": target, "revision": revision,
-                         "subfolder": name, "content": TIERS[name], "storage": storage, "tensor_formats": formats,
+                         "evidence_revision": evidence_revisions[name, backend], "subfolder": name, "content": TIERS[name], "storage": storage, "tensor_formats": formats,
                          "recipe": record["recipe"],
                          "published_by": {"workflow_run": run_id(record["workflow_run"]), "url": record["workflow_run"]},
                          "files": files}
@@ -201,8 +239,9 @@ def build_entries(tier_revisions: dict[tuple[str, str], str], runs: dict[tuple[s
     return entries
 
 
-def check(document: dict[str, Any]) -> None:
-    """Refuse a manifest without each build on each backend, or with a file that lacks a size or SHA-256."""
+def check(document: dict[str, Any], hub: bool = False) -> None:
+    """Refuse a manifest without each build on each backend, or with a file that lacks a size or SHA-256. With
+    `hub`, also refuse a tier whose evidence revision has other weights than its revision (the Hub's tree API)."""
     seen = {(entry["build"], entry["backend"]) for entry in document["builds"]}
     missing = {(name, backend) for name in BUILDS for backend in BACKENDS} - seen
     if missing:
@@ -217,6 +256,11 @@ def check(document: dict[str, Any]) -> None:
             raise SystemExit(f"{where}: the default effort is not one of its reasoning efforts")
         if type(entry.get("thinking_can_be_disabled")) is not bool:
             raise SystemExit(f"{where} has no thinking_can_be_disabled")
+        if entry["build"] != "bf16" and not all(
+                REVISION.fullmatch(str(entry.get(key))) for key in ("revision", "evidence_revision")):
+            raise SystemExit(f"{where} needs a revision and an evidence_revision of 40 hex digits")
+        if hub and entry.get("evidence_revision", entry["revision"]) != entry["revision"]:
+            same_weights(entry["repository"], (entry["evidence_revision"], entry["revision"]), entry["subfolder"])
         if not entry["files"]:
             raise SystemExit(f"{where} lists no file")
         for row in entry["files"]:
@@ -225,6 +269,41 @@ def check(document: dict[str, Any]) -> None:
                 raise SystemExit(f"{where}: the file row {row} needs a path, a size and a lower-case hex SHA-256")
             if entry["subfolder"] and not row["path"].startswith(f"{entry['subfolder']}/"):
                 raise SystemExit(f"{where}: {row['path']} is not under {entry['subfolder']}/ (paths are from the root)")
+
+
+def correct(backend: str) -> str:
+    """Commit the q4 and q8 metadata of `backend`'s repository with each tier's storage and tensor formats, and
+    the repository card, as one commit on its head. Return the new revision."""
+    from huggingface_hub import HfApi
+
+    from scripts.ci import publish_hf_tiers
+    from scripts.release.qwen4_acceptance import write_json
+    from scripts.release.qwen4_tiers import repository_readme, tier_readme
+
+    target = SOURCES["official"]["targets"][backend]
+    head = publish_hf_tiers.repository_head(HfApi(), target)
+    present = {row.rfilename.split("/")[0] for row in head.siblings or []} & set(TIERS)
+    with tempfile.TemporaryDirectory() as scratch:
+        local = {}
+        for tier in ("q4", "q8"):
+            record = source_revision(target, head.sha, tier)
+            if (record["source_repo"], record["source_revision"], record["tier"]) != (SOURCE_REPOSITORY, SOURCE_REVISION, tier):
+                raise SystemExit(f"{target}@{head.sha}/{tier} is not of {SOURCE_REPOSITORY}@{SOURCE_REVISION}")
+            record["storage"] = TIER_STORAGE[backend, tier][0]
+            record["tensor_formats"] = tensor_formats(target, head.sha, tree(target, head.sha, tier))
+            folder = Path(scratch, tier)
+            folder.mkdir()
+            write_json(folder / "SOURCE_REVISION.json", record)
+            (folder / "README.md").write_text(tier_readme(record), encoding="utf-8", newline="\n")
+            local |= {f"{tier}/{name}": folder / name for name in METADATA}
+        card = Path(scratch, "README.md")
+        card.write_text(repository_readme(backend, {"repository": SOURCE_REPOSITORY, "revision": SOURCE_REVISION},
+                                          present), encoding="utf-8", newline="\n")
+        local["README.md"] = card
+        report = publish_hf_tiers.publish(
+            target, local, [], "SW-7388: state each tier's storage and tensor formats (metadata only)", head=head)
+    same_weights(target, (head.sha, report["revision"]), "")
+    return report["revision"]
 
 
 def pairs(values: list[str], what: str) -> dict[str, str]:
@@ -244,22 +323,36 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     write = commands.add_parser("write")
     write.add_argument("--tier-revision", action="append", default=[], help="<q4|q8>:<backend>=<the commit that published it>")
+    write.add_argument("--evidence-revision", action="append", default=[],
+                       help="<q4|q8>:<backend>=<the commit the capability run loaded>")
     write.add_argument("--run", action="append", default=[], help="<build>:<backend>=<workflow run id>")
     write.add_argument("--output", type=Path, default=MANIFEST)
     verify = commands.add_parser("check")
     verify.add_argument("--manifest", type=Path, default=MANIFEST)
+    verify.add_argument("--hub", action="store_true", help="also compare each tier's two revisions on the Hub")
+    fix = commands.add_parser("correct")
+    fix.add_argument("--backend", choices=BACKENDS, required=True)
     args = parser.parse_args()
     if args.command == "check":
-        check(json.loads(args.manifest.read_text(encoding="utf-8")))
-        print(f"{args.manifest} is whole")
+        check(json.loads(args.manifest.read_text(encoding="utf-8")), hub=args.hub)
+        print(f"{args.manifest} is whole" + (", and each tier's two revisions hold the same weights" if args.hub else ""))
         return 0
-    tier_revisions = {tuple(key.split(":")): sha for key, sha in pairs(args.tier_revision, "tier-revision").items()}
-    runs = {tuple(key.split(":")): run for key, run in pairs(args.run, "run").items()}
+    if args.command == "correct":
+        print(f"{SOURCES['official']['targets'][args.backend]} is now at {correct(args.backend)}")
+        return 0
+    keyed = lambda values, what: {tuple(key.split(":")): item for key, item in pairs(values, what).items()}  # noqa: E731
+    tier_revisions = keyed(args.tier_revision, "tier-revision")
+    evidence_revisions = keyed(args.evidence_revision, "evidence-revision")
+    runs = keyed(args.run, "run")
     tiers = {(n, b) for n in BUILDS if n != "bf16" for b in BACKENDS}
-    if set(tier_revisions) != tiers or set(runs) != {(n, b) for n in BUILDS for b in BACKENDS}:
-        raise SystemExit("give --tier-revision for q4 and q8 on each backend and --run for each build on each backend")
+    if set(tier_revisions) != tiers or set(evidence_revisions) != tiers \
+            or set(runs) != {(n, b) for n in BUILDS for b in BACKENDS}:
+        raise SystemExit("give --tier-revision and --evidence-revision for q4 and q8 on each backend, and --run for "
+                         "each build on each backend")
     command = ["python3", "scripts/release/qwen4_official_manifest.py", "write"]
     command += [f"--tier-revision {name}:{backend}={tier_revisions[name, backend]}" for name, backend in sorted(tiers)]
+    command += [f"--evidence-revision {name}:{backend}={evidence_revisions[name, backend]}"
+                for name, backend in sorted(tiers)]
     command += [f"--run {name}:{backend}={runs[name, backend]}" for backend in BACKENDS for name in BUILDS]
     document = {
         "schema_version": 1,
@@ -280,7 +373,10 @@ def main() -> int:
         "capabilities_note": "capabilities is the loaded model's record, unchanged. max_new_tokens 0 means unspecified "
                              "(TextLlmCapabilities::max_new_tokens): the model declares no cap on a request's "
                              "max_new_tokens, so request validation applies none.",
-        "builds": build_entries(tier_revisions, runs),
+        "revision_note": "A tier's revision is the commit to download; evidence_revision is the commit its capability "
+                         "run loaded. The two differ at most in README.md and SOURCE_REVISION.json files (checked "
+                         "through the Hub's tree API by the generator and by `check --hub`).",
+        "builds": build_entries(tier_revisions, evidence_revisions, runs),
     }
     check(document)
     args.output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")

@@ -10,11 +10,12 @@
     "license": "Apache-2.0",
     "model_type": "qwen4_moe"
   },
-  "generated_by": "python3 scripts/release/qwen4_official_manifest.py write --tier-revision q4:candle=c599884130e74b5364ed4195c4f05e24fcb6fcb7 --tier-revision q4:mlx=f2c70e1bbee8be41d1f41aba40670bc0ec0c392f --tier-revision q8:candle=343d973f308f04268999432889c3ef205972ae81 --tier-revision q8:mlx=d32c0dc7ad8b6d5111e9ad4100f8307c82535725 --run bf16:mlx=47657686917 --run q4:mlx=47663059467 --run q8:mlx=47665533867 --run bf16:candle=47659212289 --run q4:candle=47660819930 --run q8:candle=47662424247",
+  "generated_by": "python3 scripts/release/qwen4_official_manifest.py write --tier-revision q4:candle=951fbb7ac3744ecb7edc421227c4320d4157d40f --tier-revision q4:mlx=9530cfc25e8cfa80771f262bbc91dd48a8e23d4f --tier-revision q8:candle=951fbb7ac3744ecb7edc421227c4320d4157d40f --tier-revision q8:mlx=9530cfc25e8cfa80771f262bbc91dd48a8e23d4f --evidence-revision q4:candle=c599884130e74b5364ed4195c4f05e24fcb6fcb7 --evidence-revision q4:mlx=f2c70e1bbee8be41d1f41aba40670bc0ec0c392f --evidence-revision q8:candle=343d973f308f04268999432889c3ef205972ae81 --evidence-revision q8:mlx=d32c0dc7ad8b6d5111e9ad4100f8307c82535725 --run bf16:mlx=47657686917 --run q4:mlx=47663059467 --run q8:mlx=47665533867 --run bf16:candle=47659212289 --run q4:candle=47660819930 --run q8:candle=47662424247",
   "path_convention": "Every file path is relative to the repository root at the build's revision; a tier's paths already begin with its subfolder, so do not join subfolder and path.",
   "efforts_note": "reasoning_efforts are those the loaded model offers (its capabilities.reasoning_efforts). Thinking off is not an effort: thinking_can_be_disabled (capabilities.supports_thinking) says a request may turn it off. default_effort is what a request without an effort gets.",
   "default_effort_source": "crates/contracts/core-llm/src/qwen4/chat.rs:134 (DEFAULT_REASONING_EFFORT)",
   "capabilities_note": "capabilities is the loaded model's record, unchanged. max_new_tokens 0 means unspecified (TextLlmCapabilities::max_new_tokens): the model declares no cap on a request's max_new_tokens, so request validation applies none.",
+  "revision_note": "A tier's revision is the commit to download; evidence_revision is the commit its capability run loaded. The two differ at most in README.md and SOURCE_REVISION.json files (checked through the Hub's tree API by the generator and by `check --hub`).",
   "builds": [
     {
       "build": "bf16",
@@ -370,7 +371,8 @@
       "build": "q4",
       "backend": "mlx",
       "repository": "SceneWorks/qwen4-35b-a3b-mlx",
-      "revision": "f2c70e1bbee8be41d1f41aba40670bc0ec0c392f",
+      "revision": "9530cfc25e8cfa80771f262bbc91dd48a8e23d4f",
+      "evidence_revision": "f2c70e1bbee8be41d1f41aba40670bc0ec0c392f",
       "subfolder": "q4",
       "content": "4-bit projections, experts, MTP head and lookup table; 8-bit token embedding and output head; bf16 for the rest, vision encoder included",
       "storage": "MLX affine groups of 64: 4-bit projections, experts and MTP head, 8-bit token embedding and output head; GGML Q4_0 blocks for the lookup table; bf16 for the rest",
@@ -394,13 +396,13 @@
         },
         {
           "path": "q4/README.md",
-          "size": 570,
-          "sha256": "796beda4bb45699713eae907ef9fe85b1953e2ca62942c501d4220514c4132f2"
+          "size": 814,
+          "sha256": "4c0fd86b55625af78663e8011422e4758200fa578ccd2cb08296417924e97b5d"
         },
         {
           "path": "q4/SOURCE_REVISION.json",
-          "size": 616,
-          "sha256": "896072b5b61a61da10b8f081727a044b67bed0c081e604486a84b1a4336d7f6e"
+          "size": 873,
+          "sha256": "225b01ec839f97b6d6ddbdf9d07abf9a27c90b848e65c20e8e5e3b7ba732aed7"
         },
         {
           "path": "q4/config.json",
@@ -493,7 +495,7 @@
         "repository": "Qwen/Qwen4-35B-A3B",
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
-      "total_bytes": 33727807075,
+      "total_bytes": 33727807576,
       "reasoning_efforts": [
         "xhigh",
         "high",
@@ -557,7 +559,8 @@
       "build": "q8",
       "backend": "mlx",
       "repository": "SceneWorks/qwen4-35b-a3b-mlx",
-      "revision": "d32c0dc7ad8b6d5111e9ad4100f8307c82535725",
+      "revision": "9530cfc25e8cfa80771f262bbc91dd48a8e23d4f",
+      "evidence_revision": "d32c0dc7ad8b6d5111e9ad4100f8307c82535725",
       "subfolder": "q8",
       "content": "8-bit projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest, vision encoder included",
       "storage": "MLX affine groups of 64, 8-bit: projections, experts, MTP head, token embedding and output head; GGML Q8_0 blocks for the lookup table; bf16 for the rest",
@@ -580,13 +583,13 @@
         },
         {
           "path": "q8/README.md",
-          "size": 561,
-          "sha256": "143315a016be860f0b93106827cce9a5428c835fe9ad80919b8ec106ebc37860"
+          "size": 772,
+          "sha256": "06bb6c573ee8bb36d86ade7903aa8236e9c108f40e5486c63586ef4e9ab398bf"
         },
         {
           "path": "q8/SOURCE_REVISION.json",
-          "size": 607,
-          "sha256": "2f3debf4ceae1fed9dbc7f9c75fcf1fe1dbb2e4f07b877283f967678fa519fdb"
+          "size": 826,
+          "sha256": "819b1e382ae8235ac354041c0a8c34e1cebd50ea544cd5c7ef9174b47d2549fe"
         },
         {
           "path": "q8/config.json",
@@ -709,7 +712,7 @@
         "repository": "Qwen/Qwen4-35B-A3B",
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
-      "total_bytes": 61198761814,
+      "total_bytes": 61198762244,
       "reasoning_efforts": [
         "xhigh",
         "high",
@@ -1123,7 +1126,8 @@
       "build": "q4",
       "backend": "candle",
       "repository": "SceneWorks/qwen4-35b-a3b-candle",
-      "revision": "c599884130e74b5364ed4195c4f05e24fcb6fcb7",
+      "revision": "951fbb7ac3744ecb7edc421227c4320d4157d40f",
+      "evidence_revision": "c599884130e74b5364ed4195c4f05e24fcb6fcb7",
       "subfolder": "q4",
       "content": "4-bit projections, experts, MTP head and lookup table; 8-bit token embedding and output head; bf16 for the rest, vision encoder included",
       "storage": "GGML blocks: Q4_K projections, experts and MTP head, Q8_0 token embedding and output head, Q4_0 lookup table; bf16 for the rest",
@@ -1147,13 +1151,13 @@
         },
         {
           "path": "q4/README.md",
-          "size": 580,
-          "sha256": "4c0000782f87f83cf8f9dad09e0a4cf8f4bac421aeccf8c8174b2a88754cb05c"
+          "size": 753,
+          "sha256": "93740081a465693ce00e135a461cb20f99016d4baf55dc8c25a36241062ea0ac"
         },
         {
           "path": "q4/SOURCE_REVISION.json",
-          "size": 626,
-          "sha256": "0dc2a80fc90faf7f543047250248dc86d73dc766e755f7aff7ef58d2af18b663"
+          "size": 812,
+          "sha256": "0db9f6b58342522c03a37d12f7f9798aa092f732b63e008f88fea83b4bbdc242"
         },
         {
           "path": "q4/config.json",
@@ -1321,7 +1325,7 @@
         "repository": "Qwen/Qwen4-35B-A3B",
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
-      "total_bytes": 33727656711,
+      "total_bytes": 33727657070,
       "reasoning_efforts": [
         "xhigh",
         "high",
@@ -1385,7 +1389,8 @@
       "build": "q8",
       "backend": "candle",
       "repository": "SceneWorks/qwen4-35b-a3b-candle",
-      "revision": "343d973f308f04268999432889c3ef205972ae81",
+      "revision": "951fbb7ac3744ecb7edc421227c4320d4157d40f",
+      "evidence_revision": "343d973f308f04268999432889c3ef205972ae81",
       "subfolder": "q8",
       "content": "8-bit projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest, vision encoder included",
       "storage": "GGML Q8_0 blocks: projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest",
@@ -1407,13 +1412,13 @@
         },
         {
           "path": "q8/README.md",
-          "size": 571,
-          "sha256": "f46bb62c4aa6072b572f83b66b8d268dc4520d1b8c6bcb6acbe183038e50394c"
+          "size": 709,
+          "sha256": "f4c8820f13bac835cce83caf2df1c980e16e1836d26cbd119284ff3357d41bc0"
         },
         {
           "path": "q8/SOURCE_REVISION.json",
-          "size": 617,
-          "sha256": "3130face0c26b1fe79a80418cc3aa1a38fffc4af5a354c3155afeea6f3cf1780"
+          "size": 758,
+          "sha256": "9aec75a3233255f89a81aa9334f701cdd8d7aac05b05db7420e31c6d52472d5a"
         },
         {
           "path": "q8/config.json",
@@ -1591,7 +1596,7 @@
         "repository": "Qwen/Qwen4-35B-A3B",
         "revision": "849378c8db0d4537b7c6731738147378729d8920"
       },
-      "total_bytes": 61198611307,
+      "total_bytes": 61198611586,
       "reasoning_efforts": [
         "xhigh",
         "high",
