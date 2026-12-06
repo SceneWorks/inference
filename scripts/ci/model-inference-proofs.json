@@ -313787,5 +313787,170 @@
     "expected_devices": [
       "mlx-metal"
     ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_assistant::assistant_31b_draft_logits_and_ordered_head_match_transformers",
+    "source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_draft_logits_and_ordered_head_match_transformers; checked-in tiny_31b + tiny_31b_assistant + transformers reference in crates/llm/testdata/gemma4",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_draft_logits_and_ordered_head_match_transformers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_draft_logits_and_ordered_head_match_transformers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_assistant::assistant_26b_moe_draft_logits_and_batch_match_transformers",
+    "source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_26b_moe_draft_logits_and_batch_match_transformers; checked-in tiny_26b_moe + tiny_26b_assistant + transformers reference in crates/llm/testdata/gemma4",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_26b_moe_draft_logits_and_batch_match_transformers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_26b_moe_draft_logits_and_batch_match_transformers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_assistant::assistant_31b_and_26b_greedy_matches_plain_single_image_and_batch",
+    "source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_and_26b_greedy_matches_plain_single_image_and_batch; checked-in tiny_31b/tiny_26b_moe and assistant checkpoints",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_and_26b_greedy_matches_plain_single_image_and_batch",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_and_26b_greedy_matches_plain_single_image_and_batch",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_assistant::assistant_31b_and_26b_sampled_preserves_target_distribution_single_and_batch",
+    "source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_and_26b_sampled_preserves_target_distribution_single_and_batch; stochastic acceptance chi-square distribution parity proof on tiny_31b and tiny_26b_moe",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_and_26b_sampled_preserves_target_distribution_single_and_batch",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_31b_and_26b_sampled_preserves_target_distribution_single_and_batch",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_assistant::assistant_auto_uses_installed_draft_and_cleanly_falls_back_when_absent_or_oom",
+    "source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_auto_uses_installed_draft_and_cleanly_falls_back_when_absent_or_oom; checked-in tiny_31b/tiny_26b_moe + assistant + OOM budget guards",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_auto_uses_installed_draft_and_cleanly_falls_back_when_absent_or_oom",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_assistant.rs::gemma4_assistant::assistant_auto_uses_installed_draft_and_cleanly_falls_back_when_absent_or_oom",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
   }
 ]

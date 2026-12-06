@@ -1560,6 +1560,36 @@ impl CausalLm {
         self.forward_to_last_logits(input_embeds, cache, &ropes, AttnMask::Causal)
     }
 
+    /// Last non-KV-shared `(sliding_attention, full_attention)` decoder layer indices whose cached
+    /// `(K, V)` states form Gemma 4's `shared_kv_states` for an assistant draft, or `None` when
+    /// this decoder is not a Gemma 4 model.
+    pub fn gemma4_shared_kv_layers(&self) -> Option<(Option<usize>, Option<usize>)> {
+        let g = self.cfg.gemma4.as_ref()?;
+        let first = g.first_kv_shared_layer().unwrap_or(self.cfg.num_layers);
+        let mut sliding = None;
+        let mut full = None;
+        for i in 0..first {
+            match g.layer_type(i) {
+                LayerAttentionType::Sliding => sliding = Some(i),
+                LayerAttentionType::Full => full = Some(i),
+            }
+        }
+        Some((sliding, full))
+    }
+
+    /// Forward `input_ids` and return `(last_normed_hidden: [B, 1, H], last_logits: [B, vocab])`.
+    pub fn decode_hidden_and_last_logits(
+        &self,
+        input_ids: &Array,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<(Array, Array)> {
+        let embeds = self.embed(input_ids)?;
+        let s = embeds.shape()[1];
+        let ropes = self.stack_rope(s, offset)?;
+        self.forward_to_last_hidden_and_logits(&embeds, cache, &ropes, AttnMask::Causal)
+    }
+
     fn gemma4_sliding_window(&self, fallback: usize) -> isize {
         self.cfg
             .gemma4
@@ -1768,6 +1798,27 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         offset: i32,
     ) -> Result<Array> {
+        self.decode_hidden_and_last_logits_from_embeds_mm(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+        )
+        .map(|(_, logits)| logits)
+    }
+
+    /// Multimodal Gemma 4 prefill returning `(last_normed_hidden: [1, 1, H], last_logits: [1, vocab])`.
+    pub fn decode_hidden_and_last_logits_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<(Array, Array)> {
         let s = input_embeds.shape()[1];
         let h = self.gemma4_mm_stack_hidden(
             input_embeds,
@@ -1778,8 +1829,8 @@ impl CausalLm {
             offset,
         )?;
         let last_h = take_last(&h, s)?;
-        let logits = self.project_logits(&last_h)?;
-        Ok(logits.reshape(&[1, self.cfg.vocab_size])?)
+        let (normed, logits) = self.project_hidden_and_logits(&last_h)?;
+        Ok((normed, logits.reshape(&[1, self.cfg.vocab_size])?))
     }
 
     /// All-position counterpart of [`CausalLm::decode_logits_from_embeds_mm`] (`[1, S, vocab]`).
@@ -1803,6 +1854,37 @@ impl CausalLm {
         self.project_logits(&h)
     }
 
+    fn forward_embeds_masked_split_hidden(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: &Array,
+        sliding_mask: &Array,
+    ) -> Result<Array> {
+        self.require_causal_capable("forward_embeds_masked_split_hidden")?;
+        let sh = input_embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        if positions.len() != (b * s) as usize {
+            return Err(Error::Msg(format!(
+                "forward_embeds_masked_split_hidden: {} positions for a {b}x{s} step",
+                positions.len()
+            )));
+        }
+        let ropes = self.stack_rope_at(positions, b, s)?;
+        self.run_decoder_stack_with_policy(
+            input_embeds,
+            cache,
+            &ropes,
+            StackMaskPolicy::PerLayerType {
+                full: AttnMask::Additive(full_mask),
+                full_narrowing: MaskNarrowing::Explicit,
+                sliding: AttnMask::Additive(sliding_mask),
+                sliding_narrowing: MaskNarrowing::Explicit,
+            },
+        )
+    }
+
     /// Batched masked prefill / decode over precomputed `input_embeds` `[batch, seq, hidden]`
     /// with per-sequence RoPE `positions` and separate `full_attention` / `sliding_attention`
     /// additive masks (both using [`MaskNarrowing::Explicit`] so `LlamaAttention::windowed` keeps
@@ -1815,30 +1897,57 @@ impl CausalLm {
         full_mask: &Array,
         sliding_mask: &Array,
     ) -> Result<Array> {
-        self.require_causal_capable("decode_logits_from_embeds_masked_split")?;
-        let sh = input_embeds.shape();
-        let (b, s) = (sh[0], sh[1]);
-        if positions.len() != (b * s) as usize {
-            return Err(Error::Msg(format!(
-                "decode_logits_from_embeds_masked_split: {} positions for a {b}x{s} step",
-                positions.len()
-            )));
-        }
-        let ropes = self.stack_rope_at(positions, b, s)?;
-        let h = self.run_decoder_stack_with_policy(
+        self.decode_hidden_and_last_logits_from_embeds_masked_split(
             input_embeds,
             cache,
-            &ropes,
-            StackMaskPolicy::PerLayerType {
-                full: AttnMask::Additive(full_mask),
-                full_narrowing: MaskNarrowing::Explicit,
-                sliding: AttnMask::Additive(sliding_mask),
-                sliding_narrowing: MaskNarrowing::Explicit,
-            },
+            positions,
+            full_mask,
+            sliding_mask,
+        )
+        .map(|(_, logits)| logits)
+    }
+
+    /// Batched masked prefill / decode over precomputed `input_embeds`, returning
+    /// `(last_normed_hidden: [B, 1, H], last_logits: [B, vocab])`.
+    pub fn decode_hidden_and_last_logits_from_embeds_masked_split(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: &Array,
+        sliding_mask: &Array,
+    ) -> Result<(Array, Array)> {
+        let sh = input_embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        let h = self.forward_embeds_masked_split_hidden(
+            input_embeds,
+            cache,
+            positions,
+            full_mask,
+            sliding_mask,
         )?;
         let last_h = take_last(&h, s)?;
-        let logits = self.project_logits(&last_h)?;
-        Ok(logits.reshape(&[b, self.cfg.vocab_size])?)
+        let (normed, logits) = self.project_hidden_and_logits(&last_h)?;
+        Ok((normed, logits.reshape(&[b, self.cfg.vocab_size])?))
+    }
+
+    /// All-position batched masked forward returning `(normed_hidden: [B, S, H], logits: [B, S, vocab])`.
+    pub fn decode_hidden_and_logits_all_masked_split(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: &Array,
+        sliding_mask: &Array,
+    ) -> Result<(Array, Array)> {
+        let h = self.forward_embeds_masked_split_hidden(
+            input_embeds,
+            cache,
+            positions,
+            full_mask,
+            sliding_mask,
+        )?;
+        self.project_hidden_and_logits(&h)
     }
 
     /// Embed token ids `[1, S]` → `[1, S, hidden]` in the compute dtype — the Qwen3-VL multimodal
@@ -1991,12 +2100,23 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         offset: i32,
     ) -> Result<Array> {
-        self.require_causal_capable("decode_logits_all")?;
+        self.decode_hidden_and_logits_all(input_ids, cache, offset)
+            .map(|(_, logits)| logits)
+    }
+
+    /// All-position forward returning `(normed_hidden: [B, S, H], logits: [B, S, vocab])`.
+    pub fn decode_hidden_and_logits_all(
+        &self,
+        input_ids: &Array,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<(Array, Array)> {
+        self.require_causal_capable("decode_hidden_and_logits_all")?;
         let embeds = self.embed(input_ids)?;
         let s = embeds.shape()[1];
         let ropes = self.stack_rope(s, offset)?;
         let h = self.run_decoder_stack(&embeds, cache, &ropes, AttnMask::Causal)?;
-        self.project_logits(&h) // [batch, seq, vocab]
+        self.project_hidden_and_logits(&h)
     }
 
     /// Verify a candidate tree in one forward (feature SW-F328): `input_ids` `[1, rows]` are the
@@ -2632,13 +2752,24 @@ impl CausalLm {
         ropes: &RopeTables,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
-        self.require_causal_capable("forward_to_last_logits")?;
+        self.forward_to_last_hidden_and_logits(input_embeds, cache, ropes, mask)
+            .map(|(_, logits)| logits)
+    }
+
+    fn forward_to_last_hidden_and_logits(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        ropes: &RopeTables,
+        mask: AttnMask<'_>,
+    ) -> Result<(Array, Array)> {
+        self.require_causal_capable("forward_to_last_hidden_and_logits")?;
         let sh = input_embeds.shape();
         let (b, s) = (sh[0], sh[1]);
         let h = self.run_decoder_stack(input_embeds, cache, ropes, mask)?;
         let last_h = take_last(&h, s)?; // [b, 1, hidden]
-        let logits = self.project_logits(&last_h)?; // [b, 1, vocab]
-        Ok(logits.reshape(&[b, self.cfg.vocab_size])?)
+        let (normed, logits) = self.project_hidden_and_logits(&last_h)?;
+        Ok((normed, logits.reshape(&[b, self.cfg.vocab_size])?))
     }
 
     /// Run every decoder layer, returning the final hidden states `[batch, seq, hidden]`.
@@ -2883,7 +3014,7 @@ impl CausalLm {
     }
 
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`.
-    fn project_logits(&self, h: &Array) -> Result<Array> {
+    fn project_hidden_and_logits(&self, h: &Array) -> Result<(Array, Array)> {
         let norm = self.require_norm()?;
         let lm_head = self.require_lm_head()?;
         let normed = rms_norm(h, norm, self.cfg.rms_norm_eps)?;
@@ -2892,11 +3023,16 @@ impl CausalLm {
         } else {
             lm_head.forward(&normed)?
         };
-        match self.final_softcap {
+        let logits = match self.final_softcap {
             // Soft-cap in f32 for precision (the cap denominator matters near the extremes).
-            Some(c) => soft_cap(&logits.as_dtype(Dtype::Float32)?, c),
-            None => Ok(logits),
-        }
+            Some(c) => soft_cap(&logits.as_dtype(Dtype::Float32)?, c)?,
+            None => logits,
+        };
+        Ok((normed, logits))
+    }
+
+    fn project_logits(&self, h: &Array) -> Result<Array> {
+        self.project_hidden_and_logits(h).map(|(_, logits)| logits)
     }
 }
 
@@ -2905,7 +3041,7 @@ impl CausalLm {
 /// `ComputePrecision::F32` preserves compact BF16 (or packed Q4/Q8) weight storage and runs
 /// activations, norms, RoPE, and SDPA in F32 with per-matmul projection upcasting
 /// (`Projection::forward_upcast`).
-fn resolve_mlx_dtypes(precision: ComputePrecision) -> (Dtype, Dtype) {
+pub(crate) fn resolve_mlx_dtypes(precision: ComputePrecision) -> (Dtype, Dtype) {
     match precision {
         ComputePrecision::Default => (COMPUTE_DTYPE, COMPUTE_DTYPE),
         ComputePrecision::F32 => (COMPUTE_DTYPE, Dtype::Float32),
