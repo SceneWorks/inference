@@ -145,6 +145,6 @@ fn host_values(encoded: Array, expected: &[usize], modality: &str) -> mlx_gen::R
         )));
     }
     let encoded = crate::contiguous(&to_dtype(&encoded, Dtype::Float32)?)?;
-    encoded.eval()?;
+    mlx_gen::exec_policy::materialize(&encoded)?;
     Ok(encoded.as_slice::<f32>().to_vec())
 }
