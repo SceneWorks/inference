@@ -15,15 +15,18 @@
 //! 3B (default) + 7B (pixel-mode RoPE — sc-5197) are wired; `spec.quantize` Q4/Q8 quantizes the DiT
 //! Linears at load (sc-5198).
 
+use std::path::PathBuf;
+
 use mlx_rs::Dtype;
 
+use mlx_gen::gen_core::{LoadShape, OffloadPolicy};
 use mlx_gen::{
     Conditioning, ConditioningKind, Error, GenerationOutput, GenerationRequest, Generator, Image,
     LoadSpec, Modality, ModelDescriptor, Precision, Progress, Quant, Result, WeightsSource,
 };
 
 use crate::config::DitConfig;
-use crate::pipeline::Seedvr2Pipeline;
+use crate::pipeline::{Seedvr2Pipeline, Seedvr2ResidencyConfig, Seedvr2StagedPipeline};
 
 pub const MODEL_ID: &str = "seedvr2";
 pub const MODEL_ID_3B: &str = "seedvr2_3b";
@@ -99,6 +102,11 @@ fn route_for(
             residency: mlx_gen::gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
+                        mlx_gen::gen_core::ResidencyPhaseKind::ConditioningEncode,
+                        ["seedvr2_vae"],
+                        false,
+                    ),
+                    mlx_gen::gen_core::ResidencyPhaseNode::new(
                         mlx_gen::gen_core::ResidencyPhaseKind::Denoise,
                         [model_id],
                         false,
@@ -109,7 +117,7 @@ fn route_for(
                         false,
                     ),
                 ],
-                supports_sequential_offload: false,
+                supports_sequential_offload: true,
                 ..Default::default()
             },
             weight_plan: mlx_gen::gen_core::WeightPlanDeclaration {
@@ -195,9 +203,21 @@ pub fn descriptor_7b() -> ModelDescriptor {
     descriptor_for(MODEL_ID_7B)
 }
 
+enum Seedvr2Backend {
+    Resident(Box<Seedvr2Pipeline>),
+    Staged(Box<Seedvr2StagedPipeline>),
+}
+
 pub struct Seedvr2Generator {
     descriptor: ModelDescriptor,
-    pipe: Seedvr2Pipeline,
+    root: PathBuf,
+    dit_file: &'static str,
+    cfg: DitConfig,
+    dtype: Dtype,
+    quant_bits: Option<i32>,
+    offload_policy: OffloadPolicy,
+    load_shape: LoadShape,
+    backend: Seedvr2Backend,
 }
 
 fn load_with(spec: &LoadSpec, id: &'static str) -> Result<Box<dyn Generator>> {
@@ -215,14 +235,40 @@ fn load_with(spec: &LoadSpec, id: &'static str) -> Result<Box<dyn Generator>> {
         }
     };
     let (dit_file, cfg) = variant(id);
-    let mut pipe = Seedvr2Pipeline::load(&dir, dit_file, &cfg, dtype)?;
-    // sc-5198: Q4/Q8 quantize the DiT Linears at load (the VAE stays dense).
-    if let Some(q) = spec.quantize {
-        pipe.quantize(q.bits())?;
-    }
+    let quant_bits = spec.quantize.map(|q| q.bits());
+    let load_residency = Seedvr2ResidencyConfig {
+        stage_residency: matches!(spec.offload_policy, OffloadPolicy::Sequential),
+        dit_block_window: matches!(spec.load_shape, LoadShape::DeferredMaterialization)
+            .then_some(1),
+        vae_tiling: None,
+    };
+    let backend = if load_residency.uses_staged_or_streamed() {
+        Seedvr2Backend::Staged(Box::new(Seedvr2StagedPipeline::from_checkpoint_dir(
+            &dir,
+            dit_file,
+            &cfg,
+            dtype,
+            quant_bits,
+            load_residency,
+        )?))
+    } else {
+        let mut pipe = Seedvr2Pipeline::load(&dir, dit_file, &cfg, dtype)?;
+        // sc-5198: Q4/Q8 quantize the DiT Linears at load (the VAE stays dense).
+        if let Some(bits) = quant_bits {
+            pipe.quantize(bits)?;
+        }
+        Seedvr2Backend::Resident(Box::new(pipe))
+    };
     Ok(Box::new(Seedvr2Generator {
         descriptor: descriptor_for(id),
-        pipe,
+        root: dir,
+        dit_file,
+        cfg,
+        dtype,
+        quant_bits,
+        offload_policy: spec.offload_policy,
+        load_shape: spec.load_shape,
+        backend,
     }))
 }
 
@@ -322,21 +368,56 @@ fn reference_image(req: &GenerationRequest) -> Option<&Image> {
 }
 
 impl Seedvr2Generator {
+    fn resolve_residency(&self, req: &GenerationRequest) -> Result<Seedvr2ResidencyConfig> {
+        Seedvr2ResidencyConfig::from_load_and_request(
+            self.descriptor.id,
+            self.offload_policy,
+            self.load_shape,
+            req,
+        )
+        .map_err(Into::into)
+    }
+
+    fn effective_weights_bytes(&self, residency: &Seedvr2ResidencyConfig) -> usize {
+        match &self.backend {
+            Seedvr2Backend::Resident(pipe) if !residency.uses_staged_or_streamed() => {
+                pipe.weights_bytes()
+            }
+            Seedvr2Backend::Staged(staged) if staged.residency() == residency => {
+                staged.weights_bytes()
+            }
+            _ => {
+                let total = crate::video::estimated_weights_bytes(self.descriptor.id);
+                let vae_est = 500_000_000usize.min(total / 4);
+                let dit_est = total.saturating_sub(vae_est);
+                residency.effective_weights_bytes(
+                    vae_est,
+                    dit_est,
+                    self.cfg.num_layers.max(1) as usize,
+                )
+            }
+        }
+    }
+
     fn compile_render_plan(
         &self,
         req: &GenerationRequest,
+        residency: &Seedvr2ResidencyConfig,
     ) -> Result<crate::video::Seedvr2RenderPlan> {
         crate::video::Seedvr2RenderPlan::compile(
             &self.descriptor,
             req,
-            self.pipe.weights_bytes(),
+            self.effective_weights_bytes(residency),
             crate::video::safe_budget_gib(),
             None,
         )
         .map_err(Into::into)
     }
 
-    fn validate_impl(&self, req: &GenerationRequest) -> Result<crate::video::Seedvr2RenderPlan> {
+    fn validate_impl(
+        &self,
+        req: &GenerationRequest,
+    ) -> Result<(crate::video::Seedvr2RenderPlan, Seedvr2ResidencyConfig)> {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
@@ -355,7 +436,9 @@ impl Seedvr2Generator {
             )));
         }
         reject_unimplemented_video_clip_knobs(self.descriptor.id, req)?;
-        self.compile_render_plan(req)
+        let residency = self.resolve_residency(req)?;
+        let plan = self.compile_render_plan(req, &residency)?;
+        Ok((plan, residency))
     }
 
     fn generate_impl(
@@ -363,24 +446,58 @@ impl Seedvr2Generator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
-        let plan = self.validate_impl(req)?;
+        let (plan, residency) = self.validate_impl(req)?;
         let base_seed = plan.base_seed;
         let softness = plan.softness;
+
+        let ephemeral_staged = match &self.backend {
+            Seedvr2Backend::Staged(staged) if staged.residency() == &residency => None,
+            _ if residency.uses_staged_or_streamed() || residency.vae_tiling.is_some() => {
+                Some(Seedvr2StagedPipeline::from_checkpoint_dir(
+                    &self.root,
+                    self.dit_file,
+                    &self.cfg,
+                    self.dtype,
+                    self.quant_bits,
+                    residency,
+                )?)
+            }
+            _ => None,
+        };
+        let active_staged = ephemeral_staged.as_ref().or(match &self.backend {
+            Seedvr2Backend::Staged(staged) => Some(staged.as_ref()),
+            Seedvr2Backend::Resident(_) => None,
+        });
 
         if let Some(clip) = req.video_clips().into_iter().find(|c| !c.frames.is_empty()) {
             if req.cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
-            let frames = self.pipe.generate_video_for_route(
-                clip.frames,
-                req.width as i32,
-                req.height as i32,
-                base_seed,
-                softness,
-                &plan.route,
-                &req.cancel,
-                on_progress,
-            )?;
+            let frames = if let Some(staged) = active_staged {
+                staged.generate_video_for_route(
+                    clip.frames,
+                    req.width as i32,
+                    req.height as i32,
+                    base_seed,
+                    softness,
+                    &plan.route,
+                    &req.cancel,
+                    on_progress,
+                )?
+            } else if let Seedvr2Backend::Resident(pipe) = &self.backend {
+                pipe.generate_video_for_route(
+                    clip.frames,
+                    req.width as i32,
+                    req.height as i32,
+                    base_seed,
+                    softness,
+                    &plan.route,
+                    &req.cancel,
+                    on_progress,
+                )?
+            } else {
+                unreachable!("staged backend resolved above");
+            };
             on_progress(Progress::Decoding);
             let output = GenerationOutput::Video {
                 frames,
@@ -400,19 +517,35 @@ impl Seedvr2Generator {
             let seed = base_seed.wrapping_add(i as u64);
             mlx_gen::video_execution::output_index(i as usize);
             let idx = i as usize;
-            let img = self.pipe.generate_still_for_route(
-                image,
-                req.width as i32,
-                req.height as i32,
-                seed,
-                softness,
-                &plan.route,
-                &req.cancel,
-                &mut |tile_idx, n_tiles| {
-                    let (current, total) = fold_tile_progress(idx, tile_idx, n_tiles, count);
-                    on_progress(Progress::Step { current, total });
-                },
-            )?;
+            let mut tile_cb = |tile_idx: usize, n_tiles: usize| {
+                let (current, total) = fold_tile_progress(idx, tile_idx, n_tiles, count);
+                on_progress(Progress::Step { current, total });
+            };
+            let img = if let Some(staged) = active_staged {
+                staged.generate_still_for_route(
+                    image,
+                    req.width as i32,
+                    req.height as i32,
+                    seed,
+                    softness,
+                    &plan.route,
+                    &req.cancel,
+                    &mut tile_cb,
+                )?
+            } else if let Seedvr2Backend::Resident(pipe) = &self.backend {
+                pipe.generate_still_for_route(
+                    image,
+                    req.width as i32,
+                    req.height as i32,
+                    seed,
+                    softness,
+                    &plan.route,
+                    &req.cancel,
+                    &mut tile_cb,
+                )?
+            } else {
+                unreachable!("staged backend resolved above");
+            };
             out.push(img);
         }
         on_progress(Progress::Decoding);
@@ -778,5 +911,45 @@ mod tests {
             p_vid_tiled.route,
             Seedvr2Route::VideoSpatialTiled { frame_count: 4, .. }
         ));
+    }
+
+    #[test]
+    fn seedvr2_routes_advertise_sequential_offload_and_streamable_blocks() {
+        for (route, expected_layers) in [
+            (route_base(), 32usize),
+            (route_3b(), 32usize),
+            (route_7b(), 36usize),
+        ] {
+            assert!(
+                route.structure.residency.supports_sequential_offload,
+                "{}: must advertise sequential offload for staged VAE/DiT residency",
+                route.route_id
+            );
+            assert_eq!(route.structure.residency.lifetime_graph.len(), 3);
+            let plan = route
+                .structure
+                .weight_plan
+                .plan
+                .as_ref()
+                .expect("weight plan");
+            let dit = plan
+                .components
+                .iter()
+                .find(|c| c.component_id == "transformer")
+                .expect("transformer component");
+            assert!(
+                matches!(
+                    &dit.block_layout,
+                    mlx_gen::gen_core::weight_plan::BlockLayout::IndexedBlocks {
+                        prefix,
+                        count,
+                        streamable: true,
+                    } if prefix == "blocks." && *count == expected_layers
+                ),
+                "{}: expected streamable {expected_layers}-block layout, got {:?}",
+                route.route_id,
+                dit.block_layout
+            );
+        }
     }
 }

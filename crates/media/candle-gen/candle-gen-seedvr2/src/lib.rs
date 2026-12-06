@@ -45,11 +45,15 @@ use std::sync::Mutex;
 use candle_gen::candle_core::{DType, Device};
 use candle_gen::gen_core::{
     self, Conditioning, ConditioningKind, GenerationOutput, GenerationRequest, Generator, Image,
-    LoadSpec, Modality, ModelDescriptor, Precision, Progress, Quant, WeightsSource,
+    LoadShape, LoadSpec, Modality, ModelDescriptor, OffloadPolicy, Precision, Progress, Quant,
+    WeightsSource,
 };
 
 pub use config::{DitConfig, TIMESTEP, VAE_SCALE};
-pub use pipeline::{Seedvr2Driver, Seedvr2Forward, Seedvr2Pipeline};
+pub use pipeline::{
+    Seedvr2Driver, Seedvr2Forward, Seedvr2Pipeline, Seedvr2ResidencyConfig,
+    Seedvr2StageStatsSnapshot, Seedvr2StagedPipeline,
+};
 pub use video::{Seedvr2OutputLifecycle, Seedvr2RenderPlan, Seedvr2Route};
 
 pub const MODEL_ID: &str = "seedvr2";
@@ -129,6 +133,7 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
                         false,
                     ),
                 ],
+                supports_sequential_offload: true,
                 ..Default::default()
             },
             weight_plan: gen_core::WeightPlanDeclaration {
@@ -181,7 +186,9 @@ pub fn descriptor_7b() -> ModelDescriptor {
 
 /// The lazy candle SeedVR2 generator (one-step image/video upscaler). The pipeline is loaded on first
 /// `generate` and cached behind a `Mutex` for the worker's `Arc<dyn Generator>` reuse. `dit_file`/`cfg`
-/// select the 3B (default) or 7B variant; `quant` applies int8/int4 DiT quantization at load (sc-5927).
+/// select the 3B (default) or 7B variant; `quant` applies int8/int4 DiT quantization at load (sc-5927);
+/// `offload_policy` / `load_shape` (plus per-request `req.memory`) select staged VAE/DiT residency,
+/// 1-block `CandleBlockStack` DiT streaming, and bounded VAE decode tiling (`SW-7450` / `OPT-23`).
 pub struct Seedvr2Generator {
     descriptor: ModelDescriptor,
     root: PathBuf,
@@ -190,6 +197,8 @@ pub struct Seedvr2Generator {
     dit_file: &'static str,
     cfg: DitConfig,
     quant: Option<Quant>,
+    offload_policy: OffloadPolicy,
+    load_shape: LoadShape,
     pipe: Mutex<Option<std::sync::Arc<Seedvr2Pipeline>>>,
 }
 
@@ -232,12 +241,33 @@ impl Seedvr2Generator {
         })
     }
 
-    fn current_weights_bytes(&self) -> usize {
-        self.pipe
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|pipe| pipe.weights_bytes()))
-            .unwrap_or_else(|| video::estimated_weights_bytes(self.descriptor.id))
+    fn resolve_residency(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Seedvr2ResidencyConfig> {
+        Seedvr2ResidencyConfig::from_load_and_request(
+            self.descriptor.id,
+            self.offload_policy,
+            self.load_shape,
+            req,
+        )
+    }
+
+    fn current_weights_bytes(&self, residency: &Seedvr2ResidencyConfig) -> usize {
+        if !residency.uses_staged_or_streamed() {
+            if let Some(bytes) = self
+                .pipe
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|pipe| pipe.weights_bytes()))
+            {
+                return bytes;
+            }
+        }
+        let total = video::estimated_weights_bytes(self.descriptor.id);
+        let vae_est = 500_000_000usize.min(total / 4);
+        let dit_est = total.saturating_sub(vae_est);
+        residency.effective_weights_bytes(vae_est, dit_est, self.cfg.num_layers)
     }
 
     fn compile_render_plan(
@@ -254,8 +284,19 @@ impl Seedvr2Generator {
         )
     }
 
-    fn validate_and_plan(&self, req: &GenerationRequest) -> gen_core::Result<Seedvr2RenderPlan> {
-        self.compile_render_plan(req, self.current_weights_bytes())
+    fn validate_and_plan(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<(Seedvr2RenderPlan, Seedvr2ResidencyConfig)> {
+        let residency = self.resolve_residency(req)?;
+        let plan = self.compile_render_plan(req, self.current_weights_bytes(&residency))?;
+        Ok((plan, residency))
+    }
+
+    fn evict_resident_cache(&self) {
+        if let Ok(mut guard) = self.pipe.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -282,7 +323,93 @@ impl Generator for Seedvr2Generator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        let pre_plan = self.validate_and_plan(req)?;
+        let (pre_plan, residency) = self.validate_and_plan(req)?;
+        if residency.uses_staged_or_streamed() || residency.vae_tiling.is_some() {
+            // Release any warm resident pipeline before opening a staged/streamed run so full
+            // resident weights never coexist with staged phases.
+            if residency.uses_staged_or_streamed() {
+                self.evict_resident_cache();
+            }
+            let staged = Seedvr2StagedPipeline::from_checkpoint_dir(
+                &self.root,
+                self.dit_file,
+                &self.cfg,
+                self.dtype,
+                &self.device,
+                self.quant,
+                residency,
+            )?;
+            let plan = pre_plan.with_live_budget(
+                &self.descriptor,
+                req,
+                staged.weights_bytes(),
+                video::safe_budget_gib(),
+                None,
+            )?;
+            let base_seed = plan.base_seed;
+            let softness = plan.softness;
+
+            if let Some(clip) = req.video_clips().into_iter().find(|c| !c.frames.is_empty()) {
+                if req.cancel.is_cancelled() {
+                    return Err(gen_core::Error::Canceled);
+                }
+                let mut on_step = |done: usize, total: usize| {
+                    on_progress(Progress::Step {
+                        current: done as u32,
+                        total: total as u32,
+                    });
+                };
+                let frames = staged.generate_video_for_route(
+                    clip.frames,
+                    req.width as usize,
+                    req.height as usize,
+                    base_seed,
+                    softness,
+                    &plan.route,
+                    Some(&req.cancel),
+                    Some(&mut on_step),
+                )?;
+                on_progress(Progress::Decoding);
+                return plan.finish_output(GenerationOutput::Video {
+                    frames,
+                    fps: req.fps.unwrap_or(DEFAULT_FPS),
+                    audio: None,
+                });
+            }
+
+            let image = reference_image(req).ok_or_else(|| {
+                gen_core::Error::Msg(format!(
+                    "{}: requires a Reference image (image upscale)",
+                    self.descriptor.id
+                ))
+            })?;
+            let count = req.count as usize;
+            let mut idx = 0usize;
+            let out = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
+                if req.cancel.is_cancelled() {
+                    return Err(gen_core::Error::Canceled);
+                }
+                let image_idx = idx;
+                idx += 1;
+                let mut step_cb = |tile_idx: usize, n_tiles: usize| {
+                    let (current, total) = fold_tile_progress(image_idx, tile_idx, n_tiles, count);
+                    on_progress(Progress::Step { current, total });
+                };
+                Ok(staged.generate_still_for_route(
+                    image,
+                    req.width as usize,
+                    req.height as usize,
+                    seed,
+                    softness,
+                    &plan.route,
+                    Some(&req.cancel),
+                    Some(&mut step_cb),
+                )?)
+            })?;
+            on_progress(Progress::Decoding);
+            return plan.finish_output(GenerationOutput::Images(out));
+        }
+
         let pipe = self.pipeline()?;
         let plan = pre_plan.with_live_budget(
             &self.descriptor,
@@ -384,6 +511,8 @@ fn load_with(spec: &LoadSpec, id: &'static str) -> gen_core::Result<Box<dyn Gene
         dit_file,
         cfg,
         quant: spec.quantize,
+        offload_policy: spec.offload_policy,
+        load_shape: spec.load_shape,
         pipe: Mutex::new(None),
     }))
 }
@@ -700,5 +829,64 @@ mod tests {
             p_vid_tiled.route,
             Seedvr2Route::VideoSpatialTiled { frame_count: 4, .. }
         ));
+    }
+
+    #[test]
+    fn seedvr2_routes_advertise_sequential_offload_and_streamable_blocks() {
+        for (id, expected_layers) in [(MODEL_ID, 32usize), (MODEL_ID_3B, 32), (MODEL_ID_7B, 36)] {
+            let route = route_for(id);
+            assert!(
+                route.structure.residency.supports_sequential_offload,
+                "{id}: must advertise sequential offload for staged VAE/DiT residency"
+            );
+            assert_eq!(route.structure.residency.lifetime_graph.len(), 3);
+            let plan = route
+                .structure
+                .weight_plan
+                .plan
+                .as_ref()
+                .expect("weight plan");
+            let dit = plan
+                .components
+                .iter()
+                .find(|c| c.component_id == "transformer")
+                .expect("transformer component");
+            assert!(
+                matches!(
+                    &dit.block_layout,
+                    gen_core::weight_plan::BlockLayout::IndexedBlocks {
+                        prefix,
+                        count,
+                        streamable: true,
+                    } if prefix == "blocks." && *count == expected_layers
+                ),
+                "{id}: expected streamable {expected_layers}-block layout, got {:?}",
+                dit.block_layout
+            );
+        }
+    }
+
+    #[test]
+    fn generator_validate_refuses_invalid_memory_knobs_pre_load() {
+        let g = unloaded();
+        let bad_window = GenerationRequest {
+            width: 32,
+            height: 32,
+            count: 1,
+            conditioning: vec![Conditioning::Reference {
+                image: frame(),
+                strength: None,
+            }],
+            memory: Some(gen_core::GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = g
+            .validate(&bad_window)
+            .expect_err("transformer_window_size=0 must be refused pre-load");
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
     }
 }

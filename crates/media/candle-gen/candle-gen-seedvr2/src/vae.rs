@@ -433,10 +433,15 @@ pub struct Seedvr2Vae {
 
 impl Seedvr2Vae {
     pub fn from_weights(w: &impl ModelWeights) -> CResult<Self> {
-        let cfg = VaeConfig::seedvr2();
+        Self::from_weights_with_config(w, &VaeConfig::seedvr2())
+    }
+
+    /// Build a SeedVR2 3D causal video VAE with an explicit [`VaeConfig`] (also used by tiny
+    /// synthetic parity fixtures).
+    pub fn from_weights_with_config(w: &impl ModelWeights, cfg: &VaeConfig) -> CResult<Self> {
         Ok(Self {
-            encoder: Encoder3d::load(w, &cfg)?,
-            decoder: Decoder3d::load(w, &cfg)?,
+            encoder: Encoder3d::load(w, cfg)?,
+            decoder: Decoder3d::load(w, cfg)?,
             scaling_factor: cfg.scaling_factor,
             latent_channels: cfg.latent_channels,
             spatial_scale: cfg.spatial_scale,
@@ -505,10 +510,17 @@ impl LatentCodec for Seedvr2Vae {
         } else {
             latents.clone()
         };
-        let vae_tiling = self
+        let (_b, _c, f, _h, _w) = z5.dims5()?;
+        let mut vae_tiling = self
             .tiling_law()
             .to_vae_tiling()
             .expect("seedvr2 tiling law exposes VaeTiling");
+        // SeedVR2's causal 3D decoder outputs 1 frame for f=1 and f*4 frames for f>=2
+        // (not 1 + (f-1)*4); temporal chunking handles inter-chunk causal overlap outside the VAE.
+        vae_tiling.causal_temporal = false;
+        if f == 1 {
+            vae_tiling.temporal_scale = 1;
+        }
         let out = vae_tiling::decode_tiled(
             vae_tiling,
             "seedvr2 vae",
