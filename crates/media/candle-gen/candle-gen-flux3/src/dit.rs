@@ -58,11 +58,25 @@ pub(crate) fn validate_source_checkpoint(
         .map_err(|e| Error::Unsupported(e.to_string()))
 }
 
-/// Candle backend-owned state: precomputed `[1, 128]` F32 timestep frequencies + training caches.
+/// Candle backend-owned state: precomputed `[1, 128]` F32 timestep frequencies, optional streamed
+/// block-stack residency, and training caches.
+pub(crate) struct StreamedFlux3Blocks {
+    stack: candle_gen::block_stack::CandleBlockStack,
+    path: std::path::PathBuf,
+    cfg: DitConfig,
+    compute: DType,
+    device: Device,
+    expected: std::collections::BTreeMap<String, gen_core_flux3::quantization::TensorSpec>,
+    packed: Option<PackedSource>,
+    publisher: Option<PublisherSource>,
+    window_size: usize,
+}
+
 pub(crate) struct CandleFlux3State {
     freqs: Tensor,
     training_rope: HashMap<Vec<[u32; 4]>, Rope>,
     training_text_prepared: bool,
+    streamed: Option<StreamedFlux3Blocks>,
 }
 
 /// Candle backend realization of [`Flux3Backend`].
@@ -212,6 +226,97 @@ impl Flux3Backend for CandleFlux3Backend {
     #[inline]
     fn expand_modulation_row(&self, row: &Tensor, len: usize, hidden: usize) -> Result<Tensor> {
         Ok(row.broadcast_as((len, hidden))?.contiguous()?)
+    }
+
+    fn run_streamed_early_blocks(
+        &self,
+        state: &CandleFlux3State,
+        mode: usize,
+        x: Tensor,
+        mut run_block: impl FnMut(usize, &BlockParts<Linear, Tensor>, Tensor) -> Result<Tensor>,
+    ) -> Result<Option<Tensor>> {
+        let Some(streamed) = &state.streamed else {
+            return Ok(None);
+        };
+        let (group_idx, prefix) = match mode {
+            0 => (0, "content_mode_blocks.image"),
+            1 => (1, "content_mode_blocks.image_cond"),
+            2 => (2, "txt_mode_blocks"),
+            _ => return Err(Error::Msg(format!("flux3: invalid streamed mode {mode}"))),
+        };
+        let cancel = candle_gen::gen_core::CancelFlag::new();
+        let config = candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
+        let (out, _diag) = candle_gen::block_stack::run_streamed(
+            &streamed.stack,
+            &streamed.device,
+            group_idx,
+            &config,
+            &cancel,
+            x,
+            &mut candle_gen::block_stack::NoopBlockHooks,
+            || {
+                candle_gen::mmap_var_builder(
+                    std::slice::from_ref(&streamed.path),
+                    streamed.compute,
+                    &streamed.device,
+                )
+            },
+            |vb, idx| {
+                let l = Loader {
+                    expected: &streamed.expected,
+                    vb,
+                    compute: streamed.compute,
+                    device: &streamed.device,
+                    packed: streamed.packed.as_ref(),
+                    publisher: streamed.publisher.as_ref(),
+                };
+                load_block(&l, &format!("{prefix}.{idx}"), &streamed.cfg)
+            },
+            |block, cur_x, _kv, ctx| run_block(ctx.local_index, block, cur_x),
+        )?;
+        Ok(Some(out))
+    }
+
+    fn run_streamed_single_blocks(
+        &self,
+        state: &CandleFlux3State,
+        x: Tensor,
+        mut run_block: impl FnMut(usize, &BlockParts<Linear, Tensor>, Tensor) -> Result<Tensor>,
+    ) -> Result<Option<Tensor>> {
+        let Some(streamed) = &state.streamed else {
+            return Ok(None);
+        };
+        let cancel = candle_gen::gen_core::CancelFlag::new();
+        let config = candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
+        let (out, _diag) = candle_gen::block_stack::run_streamed(
+            &streamed.stack,
+            &streamed.device,
+            3,
+            &config,
+            &cancel,
+            x,
+            &mut candle_gen::block_stack::NoopBlockHooks,
+            || {
+                candle_gen::mmap_var_builder(
+                    std::slice::from_ref(&streamed.path),
+                    streamed.compute,
+                    &streamed.device,
+                )
+            },
+            |vb, idx| {
+                let l = Loader {
+                    expected: &streamed.expected,
+                    vb,
+                    compute: streamed.compute,
+                    device: &streamed.device,
+                    packed: streamed.packed.as_ref(),
+                    publisher: streamed.publisher.as_ref(),
+                };
+                load_block(&l, &format!("single_blocks.{idx}"), &streamed.cfg)
+            },
+            |block, cur_x, _kv, ctx| run_block(ctx.local_index, block, cur_x),
+        )?;
+        Ok(Some(out))
     }
 }
 
@@ -376,6 +481,210 @@ impl Flux3Dit {
         )
     }
 
+    /// Streamed counterpart of [`Self::load_with_storage`]: loads only the stem, modulations, and
+    /// final head resident on `device`, deferring all `content_mode_blocks.*`, `txt_mode_blocks`,
+    /// and `single_blocks` to [`candle_gen::block_stack::CandleBlockStack`] with `window_size`.
+    pub fn load_with_storage_streamed(
+        path: &Path,
+        cfg: &DitConfig,
+        compute: DType,
+        device: &Device,
+        storage: gen_core_flux3::artifacts::NativeDitStorage,
+        window_size: usize,
+    ) -> Result<Self> {
+        use gen_core_flux3::artifacts::NativeDitStorage;
+        use gen_core_flux3::quantization::DitFormat;
+        if !path.is_file() {
+            return Err(Error::Msg(format!(
+                "flux3: the DiT weights file {} does not exist",
+                path.display()
+            )));
+        }
+        let headers = candle_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(path)
+            .map_err(|e| Error::Msg(format!("flux3: {}: {e}", path.display())))?;
+        validate_source_checkpoint(cfg, storage, path, &headers)?;
+        let targets = || {
+            storage
+                .packed_targets(cfg)
+                .map_err(|e| Error::Unsupported(e.to_string()))
+        };
+        let (packed, publisher) = match storage {
+            NativeDitStorage::Publisher(DitFormat::Dense) => (None, None),
+            NativeDitStorage::GgmlQ4_1 | NativeDitStorage::GgmlQ8_0 => {
+                (Some(PackedSource::new(path, storage, targets()?)?), None)
+            }
+            NativeDitStorage::Publisher(DitFormat::Fp8Rowwise | DitFormat::Nvfp4) => (
+                None,
+                Some(PublisherSource::new(path, storage, targets()?, device)?),
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "flux3: {} DiT storage has no Candle loader; install the native GGML tier \
+                     for Candle or the dense package",
+                    other.key().map_err(|e| Error::Unsupported(e.to_string()))?
+                )))
+            }
+        };
+        let dit_source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+        let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::dit_load_plan(),
+            "transformer",
+            &dit_source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| {
+                candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
+                    .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))
+            },
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
+        let expected = gen_core_flux3::quantization::expected_tensors(
+            cfg,
+            gen_core_flux3::quantization::DitFormat::Dense,
+        )
+        .map_err(|e| Error::Unsupported(e.to_string()))?;
+        let l = Loader {
+            expected: &expected,
+            vb: &vb,
+            compute,
+            device,
+            packed: packed.as_ref(),
+            publisher: publisher.as_ref(),
+        };
+        let has_ref = check_ref_time_pair(cfg, |key| l.contains(key))?;
+        let hidden = cfg.hidden;
+        let emb_in_image = l.linear("emb_in.image")?;
+        let emb_in_image_cond = l.linear("emb_in.image_cond")?;
+        let txt_in = l.linear("txt_in")?;
+        for (name, lin, want) in [
+            (
+                "emb_in.image",
+                &emb_in_image,
+                (hidden, cfg.image_in_channels),
+            ),
+            (
+                "emb_in.image_cond",
+                &emb_in_image_cond,
+                (hidden, cfg.image_cond_in_channels),
+            ),
+            ("txt_in", &txt_in, (hidden, cfg.text_in_channels)),
+        ] {
+            let got = lin.out_in()?;
+            if got != want {
+                return Err(Error::Msg(format!(
+                    "flux3: {name}.weight is {got:?}, the config implies {want:?}"
+                )));
+            }
+        }
+        let mods = |prefix: &str| -> Result<[Linear; 3]> {
+            Ok([
+                l.linear(&format!("{prefix}.image.lin"))?,
+                l.linear(&format!("{prefix}.image_cond.lin"))?,
+                l.linear(&format!("{prefix}.txt.lin"))?,
+            ])
+        };
+        let final_linear = l.linear("final_layer.image.linear")?;
+        let (out, _) = final_linear.out_in()?;
+        if out != cfg.image_in_channels {
+            return Err(Error::Msg(format!(
+                "flux3: final_layer.image.linear emits {out} channels, the config implies {}",
+                cfg.image_in_channels
+            )));
+        }
+        let final_adaln = l.linear("final_layer.image.adaLN_modulation.1")?;
+        let time_in = load_mlp(&l, "time_in")?;
+        let ref_time_in = if has_ref {
+            Some(load_mlp(&l, "ref_time_in")?)
+        } else {
+            None
+        };
+        let early_mod = mods("early_stream_modulations")?;
+        let single_mod = mods("single_stream_modulations")?;
+        let layout = candle_gen::block_stack::BlockStackLayout::new(
+            "flux3_dit",
+            vec![
+                candle_gen::block_stack::BlockGroupLayout::new(
+                    "image_blocks",
+                    "content_mode_blocks.image.",
+                    candle_gen::block_stack::BlockGroupKind::SingleStream,
+                    cfg.depth,
+                )
+                .with_streamable(true),
+                candle_gen::block_stack::BlockGroupLayout::new(
+                    "image_cond_blocks",
+                    "content_mode_blocks.image_cond.",
+                    candle_gen::block_stack::BlockGroupKind::SingleStream,
+                    cfg.depth,
+                )
+                .with_streamable(true),
+                candle_gen::block_stack::BlockGroupLayout::new(
+                    "txt_blocks",
+                    "txt_mode_blocks.",
+                    candle_gen::block_stack::BlockGroupKind::SingleStream,
+                    cfg.depth,
+                )
+                .with_streamable(true),
+                candle_gen::block_stack::BlockGroupLayout::new(
+                    "single_blocks",
+                    "single_blocks.",
+                    candle_gen::block_stack::BlockGroupKind::SingleStream,
+                    cfg.depth_single,
+                )
+                .with_streamable(true),
+            ],
+        );
+        let stack = candle_gen::block_stack::CandleBlockStack::new(layout)?;
+        let freqs = timestep_freqs(TIMESTEP_EMBED_DIM, TIMESTEP_MAX_PERIOD);
+        let half = freqs.len();
+        let state = CandleFlux3State {
+            freqs: Tensor::from_vec(freqs, (1, half), device)?,
+            training_rope: HashMap::new(),
+            training_text_prepared: false,
+            streamed: Some(StreamedFlux3Blocks {
+                stack,
+                path: path.to_path_buf(),
+                cfg: cfg.clone(),
+                compute,
+                device: device.clone(),
+                expected,
+                packed,
+                publisher,
+                window_size: window_size.max(1),
+            }),
+        };
+        let parts = Flux3DitParts {
+            cfg: cfg.clone(),
+            compute: from_candle_dtype(compute)?,
+            device: device.clone(),
+            state,
+            emb_in_image,
+            emb_in_image_cond,
+            txt_in,
+            time_in,
+            ref_time_in,
+            early_mod,
+            single_mod,
+            image_blocks: Vec::new(),
+            image_cond_blocks: Vec::new(),
+            txt_blocks: Vec::new(),
+            single_blocks: Vec::new(),
+            final_linear,
+            final_adaln,
+        };
+        gen_model_flux3::Flux3Dit::from_parts_streamed(
+            CandleFlux3Backend(CandleLayerBackend),
+            parts,
+        )
+        .map(Self)
+    }
+
     /// Build from an already-mapped checkpoint at `compute` dtype.
     pub fn from_var_builder(
         vb: &VarBuilder<'static>,
@@ -460,6 +769,7 @@ impl Flux3Dit {
             freqs: Tensor::from_vec(freqs, (1, half), device)?,
             training_rope: HashMap::new(),
             training_text_prepared: false,
+            streamed: None,
         };
         let parts = Flux3DitParts {
             cfg: cfg.clone(),
@@ -653,5 +963,79 @@ mod tests {
             Err(Error::Unsupported(m)) => assert!(m.contains("txt_in.weight"), "{m}"),
             other => panic!("expected a typed inventory refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity() {
+        let dev = Device::Cpu;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-flux3/tests/fixtures/tiny-snapshot");
+        let cfg = gen_core_flux3::resolve_checkpoint(&root).unwrap();
+        let dit_path = root.join(gen_core_flux3::DIT_WEIGHTS_FILE);
+        let dense = gen_core_flux3::artifacts::NativeDitStorage::Publisher(
+            gen_core_flux3::quantization::DitFormat::Dense,
+        );
+        let resident = Flux3Dit::load(&dit_path, &cfg.dit, DType::F32, &dev).unwrap();
+        let streamed =
+            Flux3Dit::load_with_storage_streamed(&dit_path, &cfg.dit, DType::F32, &dev, dense, 1)
+                .unwrap();
+
+        let text = Tensor::randn(0f32, 0.5f32, (4, cfg.dit.text_in_channels), &dev).unwrap();
+        let text_ids: Vec<[f32; 4]> = (0..4).map(|i| [0.0, 0.0, 0.0, i as f32]).collect();
+        let image = Tensor::randn(0f32, 0.5f32, (4, cfg.dit.image_in_channels), &dev).unwrap();
+        let image_ids: Vec<[f32; 4]> = (0..2)
+            .flat_map(|r| (0..2).map(move |c| [0.0, r as f32 * 0.5, c as f32 * 0.5, 0.0]))
+            .collect();
+        let sample = SampleTokens {
+            text: &text,
+            text_ids: &text_ids,
+            image: &image,
+            image_ids: &image_ids,
+            image_cond: None,
+            timestep: 0.5,
+            target_timestep: cfg.dit.flow_map.then_some(0.25),
+        };
+        let want = resident.forward(std::slice::from_ref(&sample)).unwrap();
+        let got = crate::nn::with_attention_budget(Some(16), || {
+            streamed.forward(std::slice::from_ref(&sample))
+        })
+        .unwrap();
+        let dit_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            dit_diff < 1e-5,
+            "flux3 DiT resident vs streamed+chunked max_diff={dit_diff}"
+        );
+
+        let ae_path = root.join(&cfg.vae.path);
+        let ae = crate::autoencoder::Flux3AutoEncoder::load(&ae_path, &dev).unwrap();
+        let tokens = Tensor::randn(0f32, 0.25f32, (16, ae.latent_channels()), &dev).unwrap();
+        let img_full = ae.decode(&tokens, 4, 4).unwrap();
+        let tiling = candle_gen::gen_core::tiling::TilingConfig::spatial_only(32, 0);
+        let img_tiled = ae
+            .decode_with_tiling(&tokens, 4, 4, Some(&tiling), None)
+            .unwrap();
+        let ae_diff = (&img_full - &img_tiled)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            ae_diff < 1e-4,
+            "flux3 AE full vs tiled decode max_diff={ae_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity");
     }
 }

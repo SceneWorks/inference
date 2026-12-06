@@ -78,9 +78,15 @@ use mlx_gen::request_scope::loaded_tier;
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, LoadShape, LoadSpec, OffloadPolicy, WeightsSource};
 
-/// The decode tile edge a rung-2 request would have defaulted to, kept as the sweep's anchor.
-///
-/// Retained as evidence, not as a published domain — see `DECODE_SUPPORT`.
+pub const DECODE_SUPPORT: bool = true;
+/// The native VAE tile edges published by Kolors/MLX (`SW-7439` / OPT-12 graduation).
+/// Every native edge must be strictly greater than [`DECODE_OVERLAP`] (256 px).
+pub const DECODE_TILE_EDGES: &[u32] = &[896, 768, 640, 512, 448, 384, 320];
+const KOLORS_PID_TILE_EDGES: &[u32] = &[2048];
+const KOLORS_PUBLISHED_DECODE_EDGES: &[u32] = &[2048, 896, 768, 640, 512, 448, 384, 320];
+const KOLORS_PUBLISHED_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+
+/// The decode tile edge a rung-2 request defaults to, kept as the sweep's anchor.
 pub const DECODE_TILE_EDGE: u32 = 768;
 
 /// The decode overlap paired with every swept edge, in output pixels.
@@ -956,11 +962,21 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
         },
         staged_residency: RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
-        codec: RouteCodecMemorySpec::DecodeGeometryPolicyOnly {
-            family: "kolors",
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: KOLORS_PUBLISHED_DECODE_EDGES,
+            overlaps: KOLORS_PUBLISHED_DECODE_OVERLAPS,
             clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: Some("kolors"),
+            absent_when_component: None,
         },
-        pid_decode: None,
+        pid_decode: Some(mlx_gen::gen_core::RoutePidDecodeSpec {
+            native_tile_edges: DECODE_TILE_EDGES,
+            native_overlap: DECODE_OVERLAP,
+            pid_tile_edges: KOLORS_PID_TILE_EDGES,
+            pid_overlap: mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32,
+        }),
         attention: RouteAttentionMemorySpec::Missing,
         block_stack: RouteBlockStackMemorySpec::Streamable {
             window_sizes: TRANSFORMER_WINDOW_SIZES,
@@ -1166,7 +1182,8 @@ const MEMORY_PROFILE: ProviderMemoryProfile = ProviderMemoryProfile {
     fixtures: MemoryProfileFixtures::routes(&[
         MemoryFixtureRoute::TEXT_TO_IMAGE.with_phases(MemoryFixturePhases::Always)
     ])
-    .implemented_only(),
+    .implemented_only()
+    .with_pid(mlx_gen::gen_core::MemoryFixturePid::WhenPidDecodeRoutes),
     fingerprint: Some(MemoryFingerprintTable {
         template: "{route}-{tier}-mlx-shared-ladder-v1",
         routes: &[(crate::MODEL_ID, "kolors")],
@@ -1179,6 +1196,36 @@ const MEMORY_PROFILE: ProviderMemoryProfile = ProviderMemoryProfile {
     ..ProviderMemoryProfile::STANDARD
 };
 
+fn resolve_decode_geometry(
+    use_pid: bool,
+    edge: Option<u32>,
+    overlap: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    if use_pid {
+        (edge, overlap)
+    } else {
+        (
+            Some(edge.unwrap_or(DECODE_TILE_EDGE)),
+            Some(overlap.unwrap_or(DECODE_OVERLAP)),
+        )
+    }
+}
+
+fn validate_route_blind_decode(
+    provider_id: &str,
+    use_pid: bool,
+    edge: Option<u32>,
+    overlap: Option<u32>,
+) -> CoreResult<()> {
+    mlx_gen_pid::DecodeRoutes::new_core(
+        provider_id,
+        DECODE_TILE_EDGES.iter().copied(),
+        DECODE_OVERLAP,
+    )?
+    .validate(use_pid, edge, overlap)
+    .map_err(CoreError::Unsupported)
+}
+
 fn route_gate(
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
@@ -1187,16 +1234,30 @@ fn route_gate(
     // Kolors advertises txt2img, img2img, ControlNet-pose, IP-Adapter and the combined
     // strict-pose tier, so the mode axis is deliberately permissive. What is NOT permissive is
     // the geometry.
-    if contract.engages_selection(&context.selection, MemoryStrategy::BoundedDecode)
-        && contract
-            .capability(MemoryStrategy::BoundedDecode)
-            .is_none_or(|capability| capability.parameters.decode_geometry_policies.is_empty())
-    {
-        return Err(refuse_decode(
-            &contract.provider_id,
-            context.selection.parameters.decode_tile_edge,
-            context.selection.parameters.decode_overlap,
-        ));
+    if contract.engages_selection(&context.selection, MemoryStrategy::BoundedDecode) {
+        let capability = contract.capability(MemoryStrategy::BoundedDecode);
+        let sealed = capability
+            .is_some_and(|capability| !capability.parameters.decode_geometry_policies.is_empty());
+        if !sealed {
+            if !capability.is_some_and(|capability| {
+                matches!(
+                    capability.support,
+                    mlx_gen::gen_core::MemoryStrategySupport::Implemented
+                )
+            }) {
+                return Err(refuse_decode(
+                    &contract.provider_id,
+                    context.selection.parameters.decode_tile_edge,
+                    context.selection.parameters.decode_overlap,
+                ));
+            }
+            let (edge, overlap) = resolve_decode_geometry(
+                context.use_pid,
+                context.selection.parameters.decode_tile_edge,
+                context.selection.parameters.decode_overlap,
+            );
+            validate_route_blind_decode(&contract.provider_id, context.use_pid, edge, overlap)?;
+        }
     }
     mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
         contract,
@@ -1436,14 +1497,35 @@ fn decode_tiling_with_contract(
         )
         .map(Some);
     }
-    Err(mlx_gen::Error::Unsupported(
-        refuse_decode(
-            crate::MODEL_ID,
-            memory.decode_tile_edge,
-            memory.decode_overlap,
-        )
-        .to_string(),
-    ))
+    if !DECODE_SUPPORT {
+        return Err(mlx_gen::Error::Unsupported(
+            refuse_decode(
+                crate::MODEL_ID,
+                memory.decode_tile_edge,
+                memory.decode_overlap,
+            )
+            .to_string(),
+        ));
+    }
+    let (edge, overlap) = resolve_decode_geometry(
+        req.use_pid(),
+        memory.decode_tile_edge,
+        memory.decode_overlap,
+    );
+    validate_route_blind_decode(crate::MODEL_ID, req.use_pid(), edge, overlap)
+        .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))?;
+    let (Some(edge), Some(overlap)) = (edge, overlap) else {
+        unreachable!("DecodeRoutes::validate rejects an unnamed geometry");
+    };
+    mlx_gen::diagnostics::record_geometry_decode_decision(
+        mlx_gen::diagnostics::DecodePolicyDisposition::Unchanged,
+        mlx_gen::diagnostics::DecodePathDisposition::Tiled,
+        None,
+    );
+    Ok(Some(TilingConfig::spatial_only(
+        edge as i32,
+        overlap as i32,
+    )))
 }
 
 /// Rung 3: **always the unbounded plan.** Bounded attention is `Missing` on this provider
@@ -1481,9 +1563,9 @@ pub(crate) fn default_stage_residency(spec: &LoadSpec) -> bool {
 pub fn declared_parameters() -> mlx_gen::gen_core::MemoryStrategyParameters {
     mlx_gen::gen_core::MemoryStrategyParameters {
         stage_residency: None,
-        decode_tile_edge: None,
-        decode_overlap: None,
-        // Rungs 2 and 3 are `Missing`, so this provider declares no decode or attention parameter.
+        decode_tile_edge: Some(DECODE_TILE_EDGE),
+        decode_overlap: Some(DECODE_OVERLAP),
+        // Rung 3 is `Missing` (measured 0.00% Metal movement), so no attention chunk size is published.
         attention_chunk_size: None,
         transformer_window_size: Some(TRANSFORMER_WINDOW_SIZE),
         transformer_window_component: Some(TRANSFORMER_WINDOW_COMPONENT),
@@ -2508,30 +2590,36 @@ mod tests {
     #[test]
     fn the_rejected_rungs_are_refused_on_every_layer() {
         let contract = contract(LoadShape::DeferredMaterialization);
-        for strategy in [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-        ] {
-            assert_eq!(
-                contract.capability(strategy).unwrap().support,
-                MemoryStrategySupport::Missing,
-                "{strategy:?} was measured and rejected; it must declare Missing"
-            );
-            // A `Missing` rung is never engaged, so the cost-order default cannot drag it in behind
-            // a rung-4 selection either.
-            assert!(
-                !contract.engages(MemoryStrategy::BoundedTransformerResidency, strategy),
-                "{strategy:?} must not be engaged by the rung-4 cost-order default"
-            );
-        }
-        assert!(!contract.lifecycle.decode_tiling);
-        assert!(!contract.lifecycle.attention_chunking);
-        assert!(
-            contract.pid_decode_routes.is_none(),
-            "the PiD route split exists to parameterize rung 2, which is not selectable here"
+        assert_eq!(
+            contract
+                .capability(MemoryStrategy::BoundedDecode)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Implemented,
+            "BoundedDecode graduated to unconditional TilingSupported (OPT-12)"
         );
+        assert!(contract.lifecycle.decode_tiling);
+        assert!(contract.pid_decode_routes.is_some());
 
-        // Layer two: the request-side resolvers, which a calibration harness reaches directly.
+        assert_eq!(
+            contract
+                .capability(MemoryStrategy::BoundedAttention)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Missing,
+            "BoundedAttention was measured and rejected; it must declare Missing"
+        );
+        assert!(
+            !contract.engages(
+                MemoryStrategy::BoundedTransformerResidency,
+                MemoryStrategy::BoundedAttention
+            ),
+            "BoundedAttention must not be engaged by the rung-4 cost-order default"
+        );
+        assert!(!contract.lifecycle.attention_chunking);
+
+        // Layer two: the request-side resolvers. Bounded decode accepts native geometry and
+        // rejects cross-route / out-of-domain geometry.
         let tiled = GenerationRequest {
             memory: Some(GenerationMemory {
                 tile_vae_decode: true,
@@ -2541,11 +2629,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        let err = decode_tiling(&tiled).expect_err("a bounded-decode request must be refused");
-        assert!(
-            err.to_string().contains("no applicable admitted row"),
-            "got: {err}"
-        );
+        let plan = decode_tiling(&tiled)
+            .expect("graduated bounded decode must accept published geometry")
+            .expect("tile_vae_decode=true must resolve a tiling plan");
+        assert_eq!(plan.spatial.unwrap().tile_px, DECODE_TILE_EDGE as i32);
 
         let chunked = GenerationRequest {
             memory: Some(GenerationMemory {

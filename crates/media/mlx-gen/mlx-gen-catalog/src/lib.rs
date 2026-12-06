@@ -1112,17 +1112,15 @@ mod tests {
         // one dense tier. Epic 16774's Iris rung 4 (streamed blocks) adds the deferred load shape
         // to all three routes: `iris_3b` 3 tiers x 2 policies x 2 shapes — 12, depth and restore
         // 1 x 2 x 2 — 4 apiece.
-        // sc-26234's `flux3_klein` and sc-26239's `flux3_klein_base` each witness the dense tier
-        // plus sc-26241's MLX affine q4/q8 tiers, eagerly materialized (no deferred FLUX3 load
-        // shape), under both offload policies — 3 tiers x 2 policies = 6 apiece.
-        // sc-24213's `supra2_img` publishes exactly one surface: the dense tier, resident, eager
-        // (its loader refuses quantization, sequential offload and deferred materialization) — +1.
-        // MOSS Base and SFT each witness bf16 + resident + eager — one surface apiece.
+        // SW-7439 graduates `flux3_klein` and `flux3_klein_base` to R4 deferred block streaming
+        // across bf16/q4/q8 x resident/sequential x eager/deferred — 12 apiece (up from 6 + 6).
+        // SW-7439 graduates `supra2_img`, `moss_image_base`, and `moss_image_sft` from bf16
+        // resident-only eager (+1, +2) to full bf16 x resident/sequential x eager/deferred (+4, +8).
         // SW-7090's `minimax_h3_image` publishes the dense tier, resident, at both materialization
         // shapes — eager, and SW-7094's deferred (rung 4) load — +2.
         assert_eq!(
             surfaces.len(),
-            45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2
+            45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 12 + 12 + 8 + 4 + 2
         );
         // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
         // and Iris restoration (a transform): real routes with no gen-core generator registration.

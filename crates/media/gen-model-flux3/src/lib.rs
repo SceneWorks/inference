@@ -228,6 +228,38 @@ pub trait Flux3Backend: LayerBackend {
         };
         self.to_dtype(&self.add(&uncond_f32, &scaled_f32)?, compute)
     }
+
+    /// Stream early per-mode blocks (`mode`: `0=image`, `1=image_cond`, `2=text`) via backend
+    /// block-stack residency (`CandleBlockStack` / `MlxBlockStack`). Returns `Ok(None)` when the
+    /// DiT holds resident blocks.
+    fn run_streamed_early_blocks(
+        &self,
+        _state: &Self::State,
+        _mode: usize,
+        _x: Self::Tensor,
+        _run_block: impl FnMut(
+            usize,
+            &BlockParts<Self::Flux3Linear, Self::Tensor>,
+            Self::Tensor,
+        ) -> Result<Self::Tensor, Self::Error>,
+    ) -> Result<Option<Self::Tensor>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Stream shared single-stream blocks via backend block-stack residency. Returns `Ok(None)`
+    /// when the DiT holds resident blocks.
+    fn run_streamed_single_blocks(
+        &self,
+        _state: &Self::State,
+        _x: Self::Tensor,
+        _run_block: impl FnMut(
+            usize,
+            &BlockParts<Self::Flux3Linear, Self::Tensor>,
+            Self::Tensor,
+        ) -> Result<Self::Tensor, Self::Error>,
+    ) -> Result<Option<Self::Tensor>, Self::Error> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

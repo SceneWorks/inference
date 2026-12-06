@@ -337,7 +337,18 @@ pub fn generate_one(
 /// `to_pil(autoencoder.decode(tokens, ids))`: decode the packed tokens and convert the `[−1, 1]`
 /// float image to RGB8 (`clamp(−1, 1)`, `(x + 1) · 127.5`, truncated to u8).
 pub fn decode_tokens(ae: &Flux3AutoEncoder, tokens: &Array, h: usize, w: usize) -> Result<Image> {
-    let image = ae.decode(tokens, h as i32, w as i32)?;
+    decode_tokens_with_tiling(ae, tokens, h, w, None, None)
+}
+
+pub fn decode_tokens_with_tiling(
+    ae: &Flux3AutoEncoder,
+    tokens: &Array,
+    h: usize,
+    w: usize,
+    tiling: Option<&mlx_gen::tiling::TilingConfig>,
+    cancel: Option<&CancelFlag>,
+) -> Result<Image> {
+    let image = ae.decode_with_tiling(tokens, h as i32, w as i32, tiling, cancel)?;
     float_image_to_rgb8(&image)
 }
 

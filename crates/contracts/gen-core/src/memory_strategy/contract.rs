@@ -316,6 +316,7 @@ impl MemoryProviderContract {
         capability.parameters.decode_tile_edges = edges;
         capability.parameters.decode_overlaps = overlaps;
         capability.parameters.decode_geometry_policies = policies;
+        self.pid_decode_routes = None;
         self.lifecycle.decode_tiling = admitted;
 
         let mut errors = Vec::new();

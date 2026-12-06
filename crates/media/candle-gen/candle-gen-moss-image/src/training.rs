@@ -1220,6 +1220,7 @@ impl MossImageTrainer {
                                 vae.as_ref().expect("preview retains VAE"),
                                 &sampled.latents,
                                 &request,
+                                None,
                                 &mut |_| {},
                             )?;
                             Ok(images.remove(0))

@@ -193,6 +193,66 @@ impl Renderer {
             dmd_report,
         })
     }
+
+    /// Load the renderer with `CandleBlockStack`-streamed transformer layers (clean base only).
+    pub fn load_streamed(
+        sources: &Sources,
+        mode: MossImageAcceleration,
+        device: &Device,
+        window_size: usize,
+    ) -> Result<Self> {
+        if !sources.spec.adapters.is_empty() {
+            return Err(CandleError::Unsupported(
+                "MOSS block-streamed execution does not support runtime adapters".into(),
+            ));
+        }
+        if mode.unmerged_lora().is_some()
+            || mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)
+        {
+            return Err(CandleError::Unsupported(
+                "MOSS block-streamed execution does not support unmerged DMD overlays".into(),
+            ));
+        }
+        let assets = sources.assets(mode)?;
+        let mut paths = Vec::new();
+        for a in assets.iter().filter(|a| {
+            a.role == MossImageAssetRole::Transformer && a.relative.ends_with(".safetensors")
+        }) {
+            a.pin.verify_unchanged()?;
+            paths.push(a.pin.loader_path().to_path_buf());
+        }
+        let transformer = Transformer::load_streamed(
+            paths,
+            Geometry::from(&sources.config),
+            device,
+            base_dtype(mode),
+            window_size,
+        )?;
+        let dataspace = if matches!(mode, MossImageAcceleration::Dmd(_)) {
+            let w = load_weights(
+                &assets,
+                MossImageAssetRole::DmdDataspace,
+                device,
+                DType::F32,
+                &[""],
+            )?;
+            Some((
+                w.require("latent_mix.Q")?,
+                tensor_f32(&w.require("step_codes")?)?,
+            ))
+        } else {
+            None
+        };
+        sources.ensure_unchanged()?;
+        Ok(Self {
+            mode,
+            transformer,
+            backbone: None,
+            dataspace,
+            adapter_reports: Vec::new(),
+            dmd_report: None,
+        })
+    }
 }
 pub(crate) struct Sampling {
     pub latents: Tensor,
@@ -681,6 +741,7 @@ pub(crate) fn decode(
     vae: &Flux2Vae,
     latents: &Tensor,
     req: &GenerationRequest,
+    decode_tiling: Option<(u32, u32)>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
     check_cancel(&req.cancel)?;
@@ -688,9 +749,13 @@ pub(crate) fn decode(
     let mut images = Vec::new();
     for i in 0..latents.dim(0)? {
         check_cancel(&req.cancel)?;
-        let pixels = vae
-            .decode_packed(&latents.narrow(0, i, 1)?.to_dtype(DType::F32)?)?
-            .clamp(-1.0, 1.0)?;
+        let sample = latents.narrow(0, i, 1)?.to_dtype(DType::F32)?;
+        let pixels = if let Some((tile_edge, overlap)) = decode_tiling {
+            vae.decode_packed_tiled(&sample, tile_edge, overlap)?
+        } else {
+            vae.decode_packed(&sample)?
+        }
+        .clamp(-1.0, 1.0)?;
         let pixels = pixels
             .squeeze(0)?
             .permute((1, 2, 0))?

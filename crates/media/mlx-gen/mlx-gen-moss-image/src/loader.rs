@@ -543,11 +543,20 @@ impl Sources {
                 "MOSS unfinalized prepared source".into(),
             ));
         }
-        if spec.precision != mlx_gen::Precision::Bf16
-            || spec.offload_policy != mlx_gen::OffloadPolicy::Resident
-            || spec.load_shape != mlx_gen::gen_core::LoadShape::EagerMaterialization
-        {
-            return Err(Error::Unsupported("MOSS supports the resident/eager official BF16 load surface; full-FP32 DMD is selected explicitly through MOSS request controls".into()));
+        if spec.precision != mlx_gen::Precision::Bf16 {
+            return Err(Error::Unsupported("MOSS supports the official BF16 load surface; full-FP32 DMD is selected explicitly through MOSS request controls".into()));
+        }
+        if spec.load_shape == mlx_gen::gen_core::LoadShape::DeferredMaterialization {
+            if spec.offload_policy != mlx_gen::OffloadPolicy::Sequential {
+                return Err(Error::Unsupported(
+                    "MOSS DeferredMaterialization requires OffloadPolicy::Sequential".into(),
+                ));
+            }
+            if !spec.adapters.is_empty() {
+                return Err(Error::Unsupported(
+                    "MOSS DeferredMaterialization does not support runtime adapters".into(),
+                ));
+            }
         }
         if spec.quantize.is_some()
             || spec.control.is_some()
@@ -992,6 +1001,77 @@ impl Sources {
         model.materialize_owned(cancel)?;
         self.ensure_unchanged()?;
         Ok(model)
+    }
+
+    pub(crate) fn transformer_streamed(
+        &self,
+        mode: MossImageAcceleration,
+        window_size: usize,
+        cancel: &CancelFlag,
+    ) -> Result<Transformer> {
+        if mode.unmerged_lora().is_some()
+            || mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)
+        {
+            return Err(Error::Unsupported(
+                "MOSS block-streamed execution does not support unmerged DMD overlays".into(),
+            ));
+        }
+        let assets = self.mode_assets(mode)?;
+        let mut paths = Vec::new();
+        for a in assets.iter().copied().filter(|a| {
+            a.role == MossImageAssetRole::Transformer && a.relative.ends_with(".safetensors")
+        }) {
+            a.pin.verify_unchanged()?;
+            paths.push(a.pin.loader_path().to_path_buf());
+        }
+        let dtype =
+            if mode.uses_replacement_transformer() || mode == MossImageAcceleration::Turbo8Fp32 {
+                Dtype::Float32
+            } else {
+                Dtype::Bfloat16
+            };
+        let model = Transformer::load_streamed(
+            paths,
+            Geometry::from(&self.config),
+            dtype,
+            window_size,
+            cancel,
+        )?;
+        self.ensure_unchanged()?;
+        Ok(model)
+    }
+
+    pub(crate) fn load_vae(&self, cancel: &CancelFlag) -> Result<mlx_gen_flux2::vae::Flux2Vae> {
+        let vae_weights = read_weights(
+            self.ordinary
+                .iter()
+                .filter(|a| a.relative == "vae/diffusion_pytorch_model.safetensors"),
+            |k| {
+                k.starts_with("decoder.")
+                    || k.starts_with("post_quant_conv.")
+                    || k == "bn.running_mean"
+                    || k == "bn.running_var"
+            },
+            cancel,
+        )?;
+        let vae = mlx_gen_flux2::vae::Flux2Vae::from_weights_decode_only(
+            &vae_weights,
+            &mlx_gen_flux2::vae::Flux2VaeDecoderConfig {
+                block_out_channels: if self.is_fixture() {
+                    [32; 4]
+                } else {
+                    [96, 192, 384, 384]
+                },
+            },
+        )?;
+        vae_weights.materialize_accessed()?;
+        if !vae_weights.unused_keys().is_empty() {
+            return Err(Error::Unsupported(format!(
+                "unconsumed MOSS VAE tensors {:?}",
+                vae_weights.unused_keys()
+            )));
+        }
+        Ok(vae)
     }
 }
 pub(crate) fn read_weights<'a>(

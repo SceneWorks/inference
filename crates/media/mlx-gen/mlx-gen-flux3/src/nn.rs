@@ -273,6 +273,33 @@ pub fn rmsnorm_rope(x: &Array, scale: &Array, cos: &Array, sin: &Array) -> Resul
     Ok(out.as_dtype(x.dtype())?)
 }
 
+thread_local! {
+    static REQUEST_ATTN_BUDGET: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope an explicit attention score-element budget for MLX FLUX 3 packed attention.
+pub fn with_attention_budget<T>(budget: Option<u64>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<u64>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REQUEST_ATTN_BUDGET.set(self.0);
+        }
+    }
+    let previous = REQUEST_ATTN_BUDGET.replace(budget);
+    let _guard = Guard(previous);
+    f()
+}
+
+fn active_attn_policy() -> AttnPolicy<'static> {
+    match REQUEST_ATTN_BUDGET.get() {
+        Some(budget) => AttnPolicy::dense().with_plan(mlx_gen::AttentionPlan::budgeted(
+            mlx_gen::gen_core::attention::AttentionBudget::from_score_elements(budget, true),
+        )),
+        None => AttnPolicy::dense(),
+    }
+}
+
 /// `packed_attention(q, k, v, bounds)`: per-sample SDPA over `[1, H, L, D]` (samples never attend
 /// each other), in the compute dtype; returns `[L, H·D]` in token order. An empty bound
 /// contributes nothing (upstream skips it and leaves zeros, which the single stream never reads).
@@ -301,7 +328,7 @@ pub fn packed_attention(
             };
             (slice(&q)?, slice(&k)?, slice(&v)?)
         };
-        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, active_attn_policy())?;
         Ok(o.transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[end - start, h * d])?)
     };
@@ -371,7 +398,7 @@ pub fn packed_attention_pag(
                 &v_sample,
                 scale,
                 AttnMask::None,
-                AttnPolicy::dense(),
+                active_attn_policy(),
             )?
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[end - img_end, h * d])?;

@@ -1080,6 +1080,54 @@ impl Pipeline {
         Ok(unet)
     }
 
+    /// Load the SDXL UNet with `SpatialTransformer` blocks streamed through `CandleBlockStack`.
+    pub(crate) fn load_unet_streamed(&self, window_size: usize) -> Result<SdxlUnet> {
+        if self.ldm.is_some() {
+            return Err(CandleError::Msg(
+                "sdxl: block streaming is unsupported on fused single-file checkpoints".into(),
+            ));
+        }
+        if !self.adapters.is_empty() {
+            return Err(CandleError::Msg(
+                "sdxl: block streaming is unsupported with runtime adapters".into(),
+            ));
+        }
+        match self.detect_packed_unet()? {
+            Some((packed_file, group_size)) => {
+                let source =
+                    std::sync::Arc::new(crate::unet::attention::SpatialTransformerStreamSource {
+                        files: vec![packed_file.clone()],
+                        dtype: self.dtype,
+                        device: self.device.clone(),
+                        group_size,
+                        window_size: window_size.max(1),
+                    });
+                let vendored = crate::unet::attention::with_spatial_transformer_stream_source(
+                    Some(source),
+                    || self.load_vendored_unet(&packed_file),
+                )?;
+                Ok(SdxlUnet::Packed(Arc::new(vendored)))
+            }
+            None => {
+                let unet_file =
+                    snapshot_file(&self.root, "unet/diffusion_pytorch_model.fp16.safetensors")?;
+                let source =
+                    std::sync::Arc::new(crate::unet::attention::SpatialTransformerStreamSource {
+                        files: vec![unet_file.clone()],
+                        dtype: self.dtype,
+                        device: self.device.clone(),
+                        group_size: candle_gen::quant::MLX_GROUP_SIZE,
+                        window_size: window_size.max(1),
+                    });
+                let vendored = crate::unet::attention::with_spatial_transformer_stream_source(
+                    Some(source),
+                    || self.load_vendored_unet(&unet_file),
+                )?;
+                Ok(SdxlUnet::Vendored(Arc::new(vendored)))
+            }
+        }
+    }
+
     pub(crate) fn load_decoders(&self) -> Result<(Arc<SdxlVaeDecoder>, Option<Arc<PidEngine>>)> {
         let vae = if let Some(ldm) = &self.ldm {
             // A generic fused A1111 checkpoint may carry the original SDXL VAE, whose fp16 decode is

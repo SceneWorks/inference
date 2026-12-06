@@ -1939,4 +1939,40 @@ mod tests {
             "expected an eager-load failure, not the up-front guard: {msg}"
         );
     }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_tiled_vae_decode_parity() {
+        use mlx_gen::codecs::LatentDecoder;
+        use mlx_gen::tiling::TilingConfig;
+        use mlx_gen_z_image::vae::{Vae, VaeDecoderConfig};
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../mlx-gen-z-image/tests/fixtures/vae_decoder.safetensors");
+        let w = mlx_gen::weights::Weights::from_file(&fixture).unwrap();
+        let cfg = VaeDecoderConfig {
+            up_blocks: vec![(3, true), (3, false)],
+        };
+        let vae = Vae::from_weights(&w, "", &cfg).unwrap();
+        let latent = w.require("in.latent").unwrap().clone();
+
+        let full = LatentDecoder::decode(&vae, &latent).unwrap();
+        let tiling = TilingConfig::spatial_only(8, 0);
+        let tiled = LatentDecoder::decode_tiled(&vae, &latent, &tiling, None).unwrap();
+        let max_diff = full
+            .subtract(&tiled)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        assert!(
+            max_diff < 1e-4,
+            "mlx chroma full vs tiled VAE decode max_diff={max_diff}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::resident_vs_optimized_tiled_vae_decode_parity");
+    }
 }

@@ -445,7 +445,11 @@ fn encoder_free_memory_contract_spec(
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
         codec: RouteCodecMemorySpec::StructurallyNotApplicable(decode_reason),
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
         block_stack: RouteBlockStackMemorySpec::Streamable {
             window_sizes: crate::stream::TRANSFORMER_WINDOW_SIZES,
             components: ENCODER_FREE_WINDOW_COMPONENTS,
@@ -1355,8 +1359,8 @@ fn admitted_execution(
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
 ) -> CoreResult<Option<MemoryRunHandle<'static>>> {
     let task = task_of(&contract.provider_id)?;
-    let windowed = context.selection.strategy == MemoryStrategy::BoundedTransformerResidency;
-    if !task.uses_text_encoder() && !windowed {
+    let optimized = context.selection.strategy.is_optimized();
+    if !task.uses_text_encoder() && !optimized {
         return Ok(None);
     }
     let id = provider_id(task);
@@ -1373,6 +1377,47 @@ fn admitted_execution(
         plan = plan.with_request_validator(generation_request_validator(context.geometry.batch));
     }
     Ok(Some(plan.into_handle(cleanup)))
+}
+
+/// Resolve the request-scoped attention plan for encoder-free Iris routes (`iris_3b_depth` and
+/// `iris_3b_restore`, `SW-7439` / OPT-12). Rejects stray `attention_chunk_size` when
+/// `chunk_attention` is false, and refuses out-of-domain chunk sizes when enabled.
+pub(crate) fn downstream_attention_plan<'a>(
+    provider_id: &str,
+    memory: Option<gen_core::GenerationMemory>,
+    cancel: &'a gen_core::CancelFlag,
+) -> mlx_gen::Result<mlx_gen::AttentionPlan<'a>> {
+    let Some(memory) = memory else {
+        return Ok(mlx_gen::AttentionPlan::UNBOUNDED);
+    };
+    if memory.stage_residency {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{provider_id}: staged residency is structurally not applicable on this encoder-free route"
+        )));
+    }
+    if memory.tile_vae_decode
+        || memory.decode_tile_edge.is_some()
+        || memory.decode_overlap.is_some()
+    {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{provider_id}: bounded decode is structurally not applicable on this pixel-space route"
+        )));
+    }
+    if !memory.chunk_attention {
+        if memory.attention_chunk_size.is_some() {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{provider_id}: attention_chunk_size was provided with chunk_attention=false"
+            )));
+        }
+        return Ok(mlx_gen::AttentionPlan::UNBOUNDED);
+    }
+    let chunk = memory.attention_chunk_size.unwrap_or(ATTENTION_CHUNK_SIZE);
+    if chunk != ATTENTION_CHUNK_SIZE {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{provider_id}: attention chunk size {chunk} is outside the published domain [{ATTENTION_CHUNK_SIZE}]"
+        )));
+    }
+    Ok(mlx_gen::AttentionPlan::budgeted(mlx_gen::AttentionBudget::CONSTRAINED).with_cancel(cancel))
 }
 
 /// The registry-load surface the two encoder-free routes witness: the one dense tier (their
@@ -1650,11 +1695,7 @@ mod tests {
                         "implemented",
                         staged,
                         "not-applicable",
-                        if task == IrisTask::Generation {
-                            "implemented"
-                        } else {
-                            "missing"
-                        },
+                        "implemented",
                         if streamed { "implemented" } else { "missing" },
                     ],
                     "{} [{}]",
@@ -1663,10 +1704,7 @@ mod tests {
                 );
                 // No hook is declared for a rung that is not implemented.
                 assert!(!contract.lifecycle.decode_tiling);
-                assert_eq!(
-                    contract.lifecycle.attention_chunking,
-                    task == IrisTask::Generation
-                );
+                assert!(contract.lifecycle.attention_chunking);
                 assert_eq!(
                     contract.lifecycle.transformer_window_materialization,
                     streamed
@@ -2265,9 +2303,12 @@ mod tests {
         for task in [IrisTask::Depth, IrisTask::Restoration] {
             let contract = weights_free(task);
             for strategy in MemoryStrategy::ALL {
-                assert!(registered_valid_fixture(&spec, &contract, strategy)
-                    .unwrap()
-                    .is_empty());
+                let fixtures = registered_valid_fixture(&spec, &contract, strategy).unwrap();
+                if strategy == MemoryStrategy::BoundedAttention {
+                    assert!(!fixtures.is_empty(), "{task:?} supports BoundedAttention");
+                } else {
+                    assert!(fixtures.is_empty(), "{task:?}: {strategy:?}");
+                }
             }
             let own = context(task, &contract, MemoryStrategy::Resident);
             assert!(registered_prepare_execution(&spec, &contract, &own)

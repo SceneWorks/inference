@@ -7,8 +7,13 @@
 //! the MLX twin `mlx_gen_iris::dit` op for op), so the released `model.safetensors` loads unchanged.
 //! Precision: see [`crate::nn`].
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, CandleBlockStack,
+    NoopBlockHooks,
+};
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::ops::sigmoid;
 use candle_gen::{CandleError as Error, Result};
@@ -289,6 +294,25 @@ impl TrainingGeometry {
     }
 }
 
+/// Streamed block-stack configuration retained when [`IrisDiT`] loads under
+/// `LoadShape::DeferredMaterialization` / `stream_transformer_blocks` (`SW-7439` / OPT-12).
+struct StreamedIrisBlocks {
+    path: PathBuf,
+    prefix: String,
+    quant: Option<BackboneQuant>,
+    window_size: usize,
+    trunk_depth: usize,
+    pixel_depth: usize,
+}
+
+enum IrisBlocks {
+    Resident {
+        blocks: Vec<Block>,
+        pixel_blocks: Vec<PitBlock>,
+    },
+    Streamed(StreamedIrisBlocks),
+}
+
 /// The loaded Iris backbone.
 pub struct IrisDiT {
     cfg: ModelConfig,
@@ -303,9 +327,8 @@ pub struct IrisDiT {
     y_pos_embedding: Tensor,
     core_img: Linear,
     core_txt: Option<Linear>,
-    blocks: Vec<Block>,
+    blocks: IrisBlocks,
     pixel_proj: Linear,
-    pixel_blocks: Vec<PitBlock>,
     final_norm: RmsNorm,
     final_linear: Linear,
     geometry: TrainingGeometry,
@@ -415,13 +438,15 @@ impl IrisDiT {
                 *pack = packs.get(key).cloned().map(Box::new);
             }
         };
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            match block {
-                Block::Dual(block) => {
-                    set(&mut block.qkv_x, &format!("blocks.{i}.attn.q_proj_x"));
-                    set(&mut block.qkv_y, &format!("blocks.{i}.attn.q_proj_y"));
+        if let IrisBlocks::Resident { blocks, .. } = &mut self.blocks {
+            for (i, block) in blocks.iter_mut().enumerate() {
+                match block {
+                    Block::Dual(block) => {
+                        set(&mut block.qkv_x, &format!("blocks.{i}.attn.q_proj_x"));
+                        set(&mut block.qkv_y, &format!("blocks.{i}.attn.q_proj_y"));
+                    }
+                    Block::Single(block) => set(&mut block.qkv, &format!("blocks.{i}.q_proj")),
                 }
-                Block::Single(block) => set(&mut block.qkv, &format!("blocks.{i}.q_proj")),
             }
         }
     }
@@ -447,7 +472,38 @@ impl IrisDiT {
         device: &Device,
         quant: Option<BackboneQuant>,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, device, cfg.in_channels, quant)
+        Self::build(w, cfg, compute, device, cfg.in_channels, quant, None)
+    }
+
+    /// Build a block-streamed [`IrisDiT`] that retains only the trunk front/tail and pixel head
+    /// resident while streaming `blocks.*` and `pixel_blocks.*` per window through
+    /// [`CandleBlockStack`] (`SW-7439` / OPT-12).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_checkpoint_streamed(
+        path: &Path,
+        prefix: &str,
+        cfg: &ModelConfig,
+        compute: DType,
+        device: &Device,
+        input_channels: usize,
+        quant: Option<BackboneQuant>,
+        window_size: usize,
+    ) -> Result<Self> {
+        let w = if prefix.is_empty() {
+            Checkpoint::open(path, device)
+        } else {
+            Checkpoint::open_prefixed(path, device, prefix)
+        }
+        .map_err(|e| Error::Msg(format!("iris: loading {}: {e}", path.display())))?;
+        Self::build(
+            &w,
+            cfg,
+            compute,
+            device,
+            input_channels,
+            quant,
+            Some((path.to_path_buf(), prefix.to_owned(), window_size.max(1))),
+        )
     }
 
     /// [`Self::from_checkpoint`] for a backbone whose input projections were widened to
@@ -460,7 +516,99 @@ impl IrisDiT {
         device: &Device,
         input_channels: usize,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, device, input_channels, None)
+        Self::build(w, cfg, compute, device, input_channels, None, None)
+    }
+
+    fn load_trunk_block(
+        l: &Loader<'_>,
+        cfg: &ModelConfig,
+        i: usize,
+        eps: f32,
+        gqa: bool,
+    ) -> Result<Block> {
+        let p = |name: &str| format!("blocks.{i}.{name}");
+        let text_out = cfg.final_block_text == "keep" || i + 1 < cfg.depth;
+        let bias = |name: &str| -> Result<Modulation> {
+            Ok(Modulation {
+                bias: l.f32(&p(name))?,
+            })
+        };
+        if i < cfg.dual_depth {
+            let text = if text_out {
+                Some(DualText {
+                    norm2: l.norm(&p("norm_y2"), eps)?,
+                    proj: l.linear(&p("attn.proj_y"), true)?,
+                    gate: l.linear(&p("attn_gate_y"), false)?,
+                    attn_post_norm: l.norm(&p("attn_post_norm_y"), eps)?,
+                    mlp: SwiGlu::load(l, &p("mlp_y"))?,
+                    mlp_post_norm: l.norm(&p("mlp_post_norm_y"), eps)?,
+                })
+            } else {
+                None
+            };
+            Ok(Block::Dual(Box::new(DualBlock {
+                norm_x1: l.norm(&p("norm_x1"), eps)?,
+                norm_x2: l.norm(&p("norm_x2"), eps)?,
+                norm_y1: l.norm(&p("norm_y1"), eps)?,
+                qkv_x: Qkv::load(
+                    l,
+                    &p("attn.qkv_x"),
+                    &p("attn.q_proj_x"),
+                    &p("attn.k_proj_x"),
+                    &p("attn.v_proj_x"),
+                    gqa,
+                )?,
+                qkv_y: Qkv::load(
+                    l,
+                    &p("attn.qkv_y"),
+                    &p("attn.q_proj_y"),
+                    &p("attn.k_proj_y"),
+                    &p("attn.v_proj_y"),
+                    gqa,
+                )?,
+                q_norm_x: l.norm(&p("attn.q_norm_x"), eps)?,
+                k_norm_x: l.norm(&p("attn.k_norm_x"), eps)?,
+                q_norm_y: l.norm(&p("attn.q_norm_y"), eps)?,
+                k_norm_y: l.norm(&p("attn.k_norm_y"), eps)?,
+                proj_x: l.linear(&p("attn.proj_x"), true)?,
+                gate_x: l.linear(&p("attn_gate_x"), false)?,
+                attn_post_norm_x: l.norm(&p("attn_post_norm_x"), eps)?,
+                mlp_x: SwiGlu::load(l, &p("mlp_x"))?,
+                mlp_post_norm_x: l.norm(&p("mlp_post_norm_x"), eps)?,
+                text,
+                mod_img: bias("adaln_img.bias")?,
+                mod_txt: bias("adaln_txt.bias")?,
+            })))
+        } else {
+            Ok(Block::Single(Box::new(SingleBlock {
+                norm1: l.norm(&p("norm1"), eps)?,
+                norm2: l.norm(&p("norm2"), eps)?,
+                qkv: Qkv::load(l, &p("qkv"), &p("q_proj"), &p("k_proj"), &p("v_proj"), gqa)?,
+                q_norm: l.norm(&p("q_norm"), eps)?,
+                k_norm: l.norm(&p("k_norm"), eps)?,
+                attn_gate: l.linear(&p("attn_gate"), false)?,
+                attn_proj: l.linear(&p("attn_proj"), true)?,
+                attn_post_norm: l.norm(&p("attn_post_norm"), eps)?,
+                mlp: SwiGlu::load(l, &p("mlp"))?,
+                mlp_post_norm: l.norm(&p("mlp_post_norm"), eps)?,
+                modulation: bias("adaln.bias")?,
+                text_out,
+            })))
+        }
+    }
+
+    fn load_pixel_block(l: &Loader<'_>, cfg: &ModelConfig, i: usize, eps: f32) -> Result<PitBlock> {
+        let p = |name: &str| format!("pixel_blocks.{i}.{name}");
+        Ok(PitBlock {
+            norm1: l.norm(&p("norm1"), eps)?,
+            norm2: l.norm(&p("norm2"), eps)?,
+            adaln: l.linear(&p("adaln"), true)?,
+            compress: l.linear(&p("compress"), true)?,
+            expand: l.linear(&p("expand"), true)?,
+            attn: SelfAttention::load(l, &p("attn"), cfg.pixel.num_heads, cfg.qk_norm, eps)?,
+            fc1: l.linear(&p("mlp.fc1"), true)?,
+            fc2: l.linear(&p("mlp.fc2"), true)?,
+        })
     }
 
     fn build(
@@ -470,6 +618,7 @@ impl IrisDiT {
         device: &Device,
         input_channels: usize,
         quant: Option<BackboneQuant>,
+        streamed: Option<(PathBuf, String, usize)>,
     ) -> Result<Self> {
         let held_before = w.resident_bytes();
         let l = Loader {
@@ -485,78 +634,6 @@ impl IrisDiT {
         } else {
             None
         };
-        let mut blocks = Vec::with_capacity(cfg.depth);
-        for i in 0..cfg.depth {
-            let p = |name: &str| format!("blocks.{i}.{name}");
-            let text_out = cfg.final_block_text == "keep" || i + 1 < cfg.depth;
-            let bias = |name: &str| -> Result<Modulation> {
-                Ok(Modulation {
-                    bias: l.f32(&p(name))?,
-                })
-            };
-            if i < cfg.dual_depth {
-                let text = if text_out {
-                    Some(DualText {
-                        norm2: l.norm(&p("norm_y2"), eps)?,
-                        proj: l.linear(&p("attn.proj_y"), true)?,
-                        gate: l.linear(&p("attn_gate_y"), false)?,
-                        attn_post_norm: l.norm(&p("attn_post_norm_y"), eps)?,
-                        mlp: SwiGlu::load(&l, &p("mlp_y"))?,
-                        mlp_post_norm: l.norm(&p("mlp_post_norm_y"), eps)?,
-                    })
-                } else {
-                    None
-                };
-                blocks.push(Block::Dual(Box::new(DualBlock {
-                    norm_x1: l.norm(&p("norm_x1"), eps)?,
-                    norm_x2: l.norm(&p("norm_x2"), eps)?,
-                    norm_y1: l.norm(&p("norm_y1"), eps)?,
-                    qkv_x: Qkv::load(
-                        &l,
-                        &p("attn.qkv_x"),
-                        &p("attn.q_proj_x"),
-                        &p("attn.k_proj_x"),
-                        &p("attn.v_proj_x"),
-                        gqa,
-                    )?,
-                    qkv_y: Qkv::load(
-                        &l,
-                        &p("attn.qkv_y"),
-                        &p("attn.q_proj_y"),
-                        &p("attn.k_proj_y"),
-                        &p("attn.v_proj_y"),
-                        gqa,
-                    )?,
-                    q_norm_x: l.norm(&p("attn.q_norm_x"), eps)?,
-                    k_norm_x: l.norm(&p("attn.k_norm_x"), eps)?,
-                    q_norm_y: l.norm(&p("attn.q_norm_y"), eps)?,
-                    k_norm_y: l.norm(&p("attn.k_norm_y"), eps)?,
-                    proj_x: l.linear(&p("attn.proj_x"), true)?,
-                    gate_x: l.linear(&p("attn_gate_x"), false)?,
-                    attn_post_norm_x: l.norm(&p("attn_post_norm_x"), eps)?,
-                    mlp_x: SwiGlu::load(&l, &p("mlp_x"))?,
-                    mlp_post_norm_x: l.norm(&p("mlp_post_norm_x"), eps)?,
-                    text,
-                    mod_img: bias("adaln_img.bias")?,
-                    mod_txt: bias("adaln_txt.bias")?,
-                })));
-            } else {
-                blocks.push(Block::Single(Box::new(SingleBlock {
-                    norm1: l.norm(&p("norm1"), eps)?,
-                    norm2: l.norm(&p("norm2"), eps)?,
-                    qkv: Qkv::load(&l, &p("qkv"), &p("q_proj"), &p("k_proj"), &p("v_proj"), gqa)?,
-                    q_norm: l.norm(&p("q_norm"), eps)?,
-                    k_norm: l.norm(&p("k_norm"), eps)?,
-                    attn_gate: l.linear(&p("attn_gate"), false)?,
-                    attn_proj: l.linear(&p("attn_proj"), true)?,
-                    attn_post_norm: l.norm(&p("attn_post_norm"), eps)?,
-                    mlp: SwiGlu::load(&l, &p("mlp"))?,
-                    mlp_post_norm: l.norm(&p("mlp_post_norm"), eps)?,
-                    modulation: bias("adaln.bias")?,
-                    text_out,
-                })));
-            }
-        }
         let mut layer_blocks = Vec::with_capacity(2);
         for i in 0..2 {
             let p = |name: &str| format!("y_embedder.layer_blocks.{i}.{name}");
@@ -586,20 +663,30 @@ impl IrisDiT {
             norm: l.norm("y_embedder.refiner.norm", eps)?,
         };
 
-        let mut pixel_blocks = Vec::with_capacity(cfg.pixel.depth);
-        for i in 0..cfg.pixel.depth {
-            let p = |name: &str| format!("pixel_blocks.{i}.{name}");
-            pixel_blocks.push(PitBlock {
-                norm1: l.norm(&p("norm1"), eps)?,
-                norm2: l.norm(&p("norm2"), eps)?,
-                adaln: l.linear(&p("adaln"), true)?,
-                compress: l.linear(&p("compress"), true)?,
-                expand: l.linear(&p("expand"), true)?,
-                attn: SelfAttention::load(&l, &p("attn"), cfg.pixel.num_heads, cfg.qk_norm, eps)?,
-                fc1: l.linear(&p("mlp.fc1"), true)?,
-                fc2: l.linear(&p("mlp.fc2"), true)?,
-            });
-        }
+        let is_streamed = streamed.is_some();
+        let blocks = if let Some((path, prefix, window_size)) = streamed {
+            IrisBlocks::Streamed(StreamedIrisBlocks {
+                path,
+                prefix,
+                quant,
+                window_size,
+                trunk_depth: cfg.depth,
+                pixel_depth: cfg.pixel.depth,
+            })
+        } else {
+            let mut trunk = Vec::with_capacity(cfg.depth);
+            for i in 0..cfg.depth {
+                trunk.push(Self::load_trunk_block(&l, cfg, i, eps, gqa)?);
+            }
+            let mut pixel_blocks = Vec::with_capacity(cfg.pixel.depth);
+            for i in 0..cfg.pixel.depth {
+                pixel_blocks.push(Self::load_pixel_block(&l, cfg, i, eps)?);
+            }
+            IrisBlocks::Resident {
+                blocks: trunk,
+                pixel_blocks,
+            }
+        };
 
         let dit = Self {
             cfg: cfg.clone(),
@@ -615,14 +702,19 @@ impl IrisDiT {
             core_txt,
             blocks,
             pixel_proj: l.linear("pixel_embedder.proj", true)?,
-            pixel_blocks,
             final_norm: l.norm("final_layer.norm", eps)?,
             final_linear: l.linear("final_layer.linear", true)?,
             geometry: TrainingGeometry::default(),
             training_geometry_admission: false,
             resident_weight_bytes: w.resident_bytes() - held_before,
         };
-        let unused = w.unused_keys();
+        let unused: Vec<_> = w
+            .unused_keys()
+            .into_iter()
+            .filter(|key| {
+                !is_streamed || (!key.starts_with("blocks.") && !key.starts_with("pixel_blocks."))
+            })
+            .collect();
         if !unused.is_empty() {
             return Err(Error::Msg(format!(
                 "iris: the backbone checkpoint carries {} key(s) the configured architecture does \
@@ -669,10 +761,41 @@ impl IrisDiT {
     /// Whether any projection is GGML-packed (a quantized tier).
     pub fn is_quantized(&self) -> bool {
         self.s_embedder.quant_dtype().is_some()
-            || self.blocks.iter().any(|block| match block {
-                Block::Dual(b) => b.proj_x.quant_dtype().is_some(),
-                Block::Single(b) => b.attn_proj.quant_dtype().is_some(),
-            })
+            || match &self.blocks {
+                IrisBlocks::Resident { blocks, .. } => blocks.iter().any(|block| match block {
+                    Block::Dual(b) => b.proj_x.quant_dtype().is_some(),
+                    Block::Single(b) => b.attn_proj.quant_dtype().is_some(),
+                }),
+                IrisBlocks::Streamed(streamed) => streamed.quant.is_some(),
+            }
+    }
+
+    /// Whether trunk and pixel blocks stream per window via [`CandleBlockStack`].
+    pub fn is_streamed(&self) -> bool {
+        matches!(self.blocks, IrisBlocks::Streamed(_))
+    }
+
+    fn block_stack_layout(&self) -> BlockStackLayout {
+        let streamable = self.is_streamed();
+        BlockStackLayout::new(
+            "iris_3b",
+            vec![
+                BlockGroupLayout::new(
+                    "blocks",
+                    "blocks.",
+                    BlockGroupKind::DoubleStream,
+                    self.trunk_depth(),
+                )
+                .with_streamable(streamable),
+                BlockGroupLayout::new(
+                    "pixel_blocks",
+                    "pixel_blocks.",
+                    BlockGroupKind::SingleStream,
+                    self.pixel_depth(),
+                )
+                .with_streamable(streamable),
+            ],
+        )
     }
 
     pub fn device(&self) -> &Device {
@@ -883,8 +1006,60 @@ impl IrisDiT {
             heads: cfg.num_heads,
             kv_heads: cfg.num_kv_heads.unwrap_or(cfg.num_heads),
         };
-        for i in 0..self.blocks.len() {
-            (s, y) = hooks.trunk_block(self, i, &ctx, &s, &y, &core_img, core_txt.as_ref())?;
+        match &self.blocks {
+            IrisBlocks::Resident { blocks, .. } => {
+                for i in 0..blocks.len() {
+                    (s, y) =
+                        hooks.trunk_block(self, i, &ctx, &s, &y, &core_img, core_txt.as_ref())?;
+                }
+            }
+            IrisBlocks::Streamed(streamed) => {
+                let stack = CandleBlockStack::new(self.block_stack_layout())?;
+                let stack_cfg =
+                    BlockStackConfig::windowed(streamed.window_size).with_cancel_per_block(true);
+                let cancel = candle_gen::gen_core::CancelFlag::default();
+                let eps = cfg.norm_eps as f32;
+                let gqa = cfg.num_kv_heads.is_some_and(|kv| kv != cfg.num_heads);
+                let ((next_s, _next_y), _) = candle_gen::block_stack::run_streamed(
+                    &stack,
+                    &self.device,
+                    0,
+                    &stack_cfg,
+                    &cancel,
+                    (s, y),
+                    &mut NoopBlockHooks,
+                    || {
+                        if streamed.prefix.is_empty() {
+                            Checkpoint::open(&streamed.path, &self.device)
+                        } else {
+                            Checkpoint::open_prefixed(
+                                &streamed.path,
+                                &self.device,
+                                &streamed.prefix,
+                            )
+                        }
+                    },
+                    |view, index| {
+                        let loader = Loader {
+                            weights: view,
+                            compute: self.compute,
+                            quant: streamed.quant,
+                        };
+                        Self::load_trunk_block(&loader, cfg, index, eps, gqa)
+                    },
+                    |blk, (s_state, y_state), _kv, _bctx| {
+                        self.run_trunk_block_ref(
+                            blk,
+                            &ctx,
+                            &s_state,
+                            &y_state,
+                            &core_img,
+                            core_txt.as_ref(),
+                        )
+                    },
+                )?;
+                s = next_s;
+            }
         }
 
         // timestep re-fused into every patch token
@@ -918,8 +1093,58 @@ impl IrisDiT {
             batch: b,
             n_patches,
         };
-        for i in 0..self.pixel_blocks.len() {
-            pixels = hooks.pixel_block(self, i, &pctx, &pixels, &s_cond)?;
+        match &self.blocks {
+            IrisBlocks::Resident { pixel_blocks, .. } => {
+                for i in 0..pixel_blocks.len() {
+                    pixels = hooks.pixel_block(self, i, &pctx, &pixels, &s_cond)?;
+                }
+            }
+            IrisBlocks::Streamed(streamed) => {
+                let stack = CandleBlockStack::new(self.block_stack_layout())?;
+                let stack_cfg =
+                    BlockStackConfig::windowed(streamed.window_size).with_cancel_per_block(true);
+                let cancel = candle_gen::gen_core::CancelFlag::default();
+                let eps = cfg.norm_eps as f32;
+                let (next_pixels, _) = candle_gen::block_stack::run_streamed(
+                    &stack,
+                    &self.device,
+                    1,
+                    &stack_cfg,
+                    &cancel,
+                    pixels,
+                    &mut NoopBlockHooks,
+                    || {
+                        if streamed.prefix.is_empty() {
+                            Checkpoint::open(&streamed.path, &self.device)
+                        } else {
+                            Checkpoint::open_prefixed(
+                                &streamed.path,
+                                &self.device,
+                                &streamed.prefix,
+                            )
+                        }
+                    },
+                    |view, index| {
+                        let loader = Loader {
+                            weights: view,
+                            compute: self.compute,
+                            quant: streamed.quant,
+                        };
+                        Self::load_pixel_block(&loader, cfg, index, eps)
+                    },
+                    |blk, state, _kv, _bctx| {
+                        self.pit(
+                            blk,
+                            &state,
+                            &s_cond,
+                            &pctx.rope_pix,
+                            pctx.batch,
+                            pctx.n_patches,
+                        )
+                    },
+                )?;
+                pixels = next_pixels;
+            }
         }
         let out = self
             .final_linear
@@ -1144,25 +1369,31 @@ impl ForwardHooks for NoHooks {}
 impl IrisDiT {
     /// Trunk blocks.
     pub fn trunk_depth(&self) -> usize {
-        self.blocks.len()
+        match &self.blocks {
+            IrisBlocks::Resident { blocks, .. } => blocks.len(),
+            IrisBlocks::Streamed(streamed) => streamed.trunk_depth,
+        }
     }
 
     /// PiT blocks.
     pub fn pixel_depth(&self) -> usize {
-        self.pixel_blocks.len()
+        match &self.blocks {
+            IrisBlocks::Resident { pixel_blocks, .. } => pixel_blocks.len(),
+            IrisBlocks::Streamed(streamed) => streamed.pixel_depth,
+        }
     }
 
-    /// Run this backbone's trunk block `i` on `(s, y)`.
-    pub fn run_trunk_block(
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_block_ref(
         &self,
-        i: usize,
+        blk: &Block,
         ctx: &TrunkCtx,
         s: &Tensor,
         y: &Tensor,
         core_img: &Tensor,
         core_txt: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
-        match &self.blocks[i] {
+        match blk {
             Block::Dual(blk) => {
                 let core_txt = core_txt.ok_or_else(|| {
                     Error::Msg("iris: a dual-stream block needs the text modulation core".into())
@@ -1192,6 +1423,24 @@ impl IrisDiT {
         }
     }
 
+    /// Run this backbone's trunk block `i` on `(s, y)`.
+    pub fn run_trunk_block(
+        &self,
+        i: usize,
+        ctx: &TrunkCtx,
+        s: &Tensor,
+        y: &Tensor,
+        core_img: &Tensor,
+        core_txt: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        let IrisBlocks::Resident { blocks, .. } = &self.blocks else {
+            return Err(Error::Msg(
+                "iris: run_trunk_block requires a resident IrisDiT".into(),
+            ));
+        };
+        self.run_trunk_block_ref(&blocks[i], ctx, s, y, core_img, core_txt)
+    }
+
     /// Run this backbone's PiT block `i`.
     pub fn run_pixel_block(
         &self,
@@ -1200,13 +1449,91 @@ impl IrisDiT {
         pixels: &Tensor,
         s_cond: &Tensor,
     ) -> Result<Tensor> {
+        let IrisBlocks::Resident { pixel_blocks, .. } = &self.blocks else {
+            return Err(Error::Msg(
+                "iris: run_pixel_block requires a resident IrisDiT".into(),
+            ));
+        };
         self.pit(
-            &self.pixel_blocks[i],
+            &pixel_blocks[i],
             pixels,
             s_cond,
             &ctx.rope_pix,
             ctx.batch,
             ctx.n_patches,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_backbone_and_chunked_attention_parity() {
+        let dev = Device::Cpu;
+        let backbone_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-iris/tests/fixtures/tiny-snapshot/iris");
+        let cfg = gen_core_iris::IrisConfig::from_dir(&backbone_dir).unwrap();
+        let weights_path = backbone_dir.join(gen_core_iris::BACKBONE_WEIGHTS_FILE);
+        let ckpt = Checkpoint::open(&weights_path, &dev).unwrap();
+        let resident = IrisDiT::from_checkpoint(&ckpt, &cfg.model, DType::F32, &dev).unwrap();
+        let streamed = IrisDiT::from_checkpoint_streamed(
+            &weights_path,
+            "",
+            &cfg.model,
+            DType::F32,
+            &dev,
+            cfg.model.in_channels,
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(!resident.is_streamed());
+        assert!(streamed.is_streamed());
+
+        let side = cfg.model.patch_size * 2;
+        let x = Tensor::randn(0f32, 0.5f32, (1, cfg.model.in_channels, side, side), &dev).unwrap();
+        let t = Tensor::full(0.5f32, 1, &dev).unwrap();
+        let text_len = cfg.model.text_len;
+        let states = Tensor::randn(
+            0f32,
+            0.5f32,
+            (
+                1,
+                text_len,
+                cfg.text_encoder.hidden_layers.len(),
+                cfg.model.text_dim,
+            ),
+            &dev,
+        )
+        .unwrap();
+        let mask = vec![vec![1i32; text_len]];
+        let text = TextBatch {
+            states: &states,
+            mask: &mask,
+        };
+
+        let want = resident.forward(&x, &t, &text).unwrap();
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let got =
+            crate::nn::with_attention_budget(Some(16), &cancel, || streamed.forward(&x, &t, &text))
+                .unwrap();
+        let max_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "iris resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::tests::resident_vs_optimized_streamed_backbone_and_chunked_attention_parity");
     }
 }

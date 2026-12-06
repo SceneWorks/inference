@@ -21,6 +21,9 @@ pub mod text;
 pub mod transformer;
 pub mod weight_plan;
 
+#[cfg(test)]
+pub(crate) mod model_inference_device;
+
 pub use adapters::apply_chroma_adapters;
 pub use config::{
     ChromaTransformerConfig, ChromaVariant, CHROMA1_BASE_ID, CHROMA1_FLASH_ID, CHROMA1_HD_ID,

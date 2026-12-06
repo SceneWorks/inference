@@ -56,6 +56,33 @@ pub(crate) fn check(cancel: &CancelFlag) -> Result<()> {
     }
 }
 
+thread_local! {
+    static REQUEST_ATTN_BUDGET: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope an explicit attention score-element budget for MLX MOSS-Image DiT attention.
+pub(crate) fn with_attention_budget<T>(budget: Option<u64>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<u64>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REQUEST_ATTN_BUDGET.set(self.0);
+        }
+    }
+    let previous = REQUEST_ATTN_BUDGET.replace(budget);
+    let _guard = Guard(previous);
+    f()
+}
+
+fn active_attn_policy() -> AttnPolicy<'static> {
+    match REQUEST_ATTN_BUDGET.get() {
+        Some(budget) => AttnPolicy::dense().with_plan(mlx_gen::AttentionPlan::budgeted(
+            mlx_gen::gen_core::attention::AttentionBudget::from_score_elements(budget, true),
+        )),
+        None => AttnPolicy::dense(),
+    }
+}
+
 pub(crate) fn situ(hidden: &Array, gate: &Array) -> Result<Array> {
     let a = multiply(
         scale(&tanh(&divide(gate, constant(4.0, gate.dtype())?)?)?, 4.0)?,
@@ -365,7 +392,7 @@ pub(crate) fn attention(
         } else if v.dtype() == Dtype::Float32 {
             attention_fp32(query, &k, &v, scale, cancel)
         } else {
-            AttentionOp::attend_bhsd(query, &k, &v, scale, AttnMask::None, AttnPolicy::dense())
+            AttentionOp::attend_bhsd(query, &k, &v, scale, AttnMask::None, active_attn_policy())
         }
     };
     let out = if let Some(video_len) = perturbed_video_len {
@@ -612,6 +639,56 @@ impl Block {
         )?)
     }
 }
+struct StreamedMossBlocks {
+    stack: mlx_gen::block_stack::MlxBlockStack,
+    paths: Vec<std::path::PathBuf>,
+    dtype: Dtype,
+    g: Geometry,
+    window_size: usize,
+}
+
+fn open_streamed_shards(paths: &[std::path::PathBuf], cancel: &CancelFlag) -> Result<Weights> {
+    let source_dir = paths
+        .first()
+        .and_then(|p| p.parent())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    Weights::from_paths_cancelable(paths, source_dir, cancel)
+}
+
+fn load_streamed_block(w: &mut Weights, idx: usize, g: &Geometry, dtype: Dtype) -> Result<Block> {
+    let key = format!("layers.{idx}.proj.qkv.weight");
+    if w.peek(&key).is_some() {
+        let targets = ["q", "k", "v"].map(|part| format!("layers.{idx}.proj.{part}.weight"));
+        if let Some(projection) = w.source_projection(&key)? {
+            w.insert_split_projection(&key, projection, &targets)?;
+        } else {
+            use mlx_rs::ops::indexing::IndexOp;
+            let fused = w.require(&key)?.clone();
+            let width = g.dim;
+            for (part, target) in targets.iter().enumerate() {
+                let start = part as i32 * width;
+                w.insert(target, fused.index((start..start + width, ..)));
+            }
+        }
+        let base = key.trim_end_matches(".weight");
+        for suffix in [".weight", ".weight_scale", ".comfy_quant", ".input_scale"] {
+            w.remove(&format!("{base}{suffix}"));
+        }
+    }
+    let mut block = Block::load(w, idx, g)?;
+    if dtype == Dtype::Float32 {
+        block.n1.weight = block.n1.weight.as_dtype(Dtype::Float32)?;
+        block.n2.weight = block.n2.weight.as_dtype(Dtype::Float32)?;
+        block.qn.weight = block.qn.weight.as_dtype(Dtype::Float32)?;
+        block.kn.weight = block.kn.weight.as_dtype(Dtype::Float32)?;
+        for proj in &mut block.projections {
+            proj.cast(Dtype::Float32)?;
+        }
+    }
+    w.remove_accessed();
+    Ok(block)
+}
+
 #[derive(Clone)]
 pub(crate) struct Transformer {
     pub(crate) training: bool,
@@ -628,6 +705,7 @@ pub(crate) struct Transformer {
     modulation: Projection,
     head: Projection,
     blocks: Vec<Block>,
+    streamed: Option<std::sync::Arc<StreamedMossBlocks>>,
     norm: Norm,
     output: Projection,
 }
@@ -655,8 +733,99 @@ impl Transformer {
             norm: Norm::load(w, "final_norm_video.weight", g.dim)?,
             output: Projection::load(w, "final_linear_video", g.dim, g.channels, false)?,
             blocks,
+            streamed: None,
             g,
         })
+    }
+
+    /// Load stem/head resident and stream `layers.0..g.layers` through `MlxBlockStack`
+    /// (R4 bounded transformer residency, clean base only).
+    pub(crate) fn load_streamed(
+        paths: Vec<std::path::PathBuf>,
+        g: Geometry,
+        dtype: Dtype,
+        window_size: usize,
+        cancel: &CancelFlag,
+    ) -> Result<Self> {
+        let mut w = open_streamed_shards(&paths, cancel)?;
+        let _ = shaped(&w, "rope.bands", &[g.dim / g.heads / 8])?;
+        let mut video = Projection::load(&w, "video_embedder", g.channels, g.dim, true)?;
+        let mut text = Projection::load(&w, "text_embedder.proj", g.text, g.dim, true)?;
+        let mut text_blocks = (0..2)
+            .map(|i| TextBlock::load(&w, &format!("text_embedder.blocks.{i}"), &g))
+            .collect::<Result<Vec<_>>>()?;
+        let mut time1 = Projection::load(&w, "time_embedding.0", g.freq, g.dim, true)?;
+        let mut time2 = Projection::load(&w, "time_embedding.2", g.dim, g.dim, true)?;
+        let mut modulation =
+            Projection::load(&w, "shared_block_modulation", g.dim, 6 * g.dim, true)?;
+        let mut head = Projection::load(&w, "video_head_modulation", g.dim, 2 * g.dim, true)?;
+        let mut norm = Norm::load(&w, "final_norm_video.weight", g.dim)?;
+        let mut output = Projection::load(&w, "final_linear_video", g.dim, g.channels, false)?;
+        if dtype == Dtype::Float32 {
+            video.cast(Dtype::Float32)?;
+            text.cast(Dtype::Float32)?;
+            for tb in &mut text_blocks {
+                tb.n1.weight = tb.n1.weight.as_dtype(Dtype::Float32)?;
+                tb.n2.weight = tb.n2.weight.as_dtype(Dtype::Float32)?;
+                tb.qn.weight = tb.qn.weight.as_dtype(Dtype::Float32)?;
+                tb.kn.weight = tb.kn.weight.as_dtype(Dtype::Float32)?;
+                tb.qkv.cast(Dtype::Float32)?;
+                tb.proj.cast(Dtype::Float32)?;
+                tb.up.cast(Dtype::Float32)?;
+                tb.gate.cast(Dtype::Float32)?;
+                tb.down.cast(Dtype::Float32)?;
+            }
+            time1.cast(Dtype::Float32)?;
+            time2.cast(Dtype::Float32)?;
+            modulation.cast(Dtype::Float32)?;
+            head.cast(Dtype::Float32)?;
+            norm.weight = norm.weight.as_dtype(Dtype::Float32)?;
+            output.cast(Dtype::Float32)?;
+        }
+        w.materialize_accessed()?;
+        w.remove_accessed();
+        let layout = mlx_gen::block_stack::BlockStackLayout::single_group(
+            "moss_image_dit",
+            mlx_gen::block_stack::BlockGroupLayout::new(
+                "layers",
+                "layers.",
+                mlx_gen::block_stack::BlockGroupKind::SingleStream,
+                g.layers,
+            )
+            .with_streamable(true),
+        );
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(layout)?;
+        let streamed = std::sync::Arc::new(StreamedMossBlocks {
+            stack,
+            paths,
+            dtype,
+            g: g.clone(),
+            window_size: window_size.max(1),
+        });
+        Ok(Self {
+            training: false,
+            training_checkpoint: false,
+            custom_reports: Vec::new(),
+            custom_owned_bytes: 0,
+            owned_weight_bytes: 0,
+            video,
+            text,
+            text_blocks,
+            time1,
+            time2,
+            modulation,
+            head,
+            norm,
+            output,
+            blocks: Vec::new(),
+            streamed: Some(streamed),
+            g,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_streamed(&self) -> bool {
+        self.streamed.is_some()
     }
     fn projection_mut(&mut self, path: &[&str]) -> Option<&mut Projection> {
         match path {
@@ -1036,25 +1205,62 @@ impl Transformer {
                 check(cancel)?;
             }
             let mut x = concatenate_axis(&[&video, &text], 1)?;
-            for (i, block) in self.blocks.iter().enumerate() {
-                check(cancel)?;
-                if !skip.contains(&(i as u32)) {
-                    let perturbed = pag_layers.contains(&(i as u32)).then_some(video_len);
-                    x = if self.training_checkpoint && perturbed.is_none() {
-                        block.forward_checkpointed(&x, &rope, &modulation, g, cancel)?
-                    } else {
-                        block.forward(
-                            &x,
-                            &rope,
-                            &modulation,
-                            g,
-                            cancel,
-                            self.training,
-                            perturbed,
-                        )?
-                    };
-                    if !self.training {
-                        mlx_gen::exec_policy::materialize(&x)?;
+            if let Some(streamed) = &self.streamed {
+                let stack_cfg =
+                    mlx_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
+                let paths = &streamed.paths;
+                let s_g = &streamed.g;
+                let s_dtype = streamed.dtype;
+                let (out, _diag) = mlx_gen::block_stack::run_weights_streamed(
+                    &streamed.stack,
+                    0,
+                    &stack_cfg,
+                    cancel,
+                    x,
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    || open_streamed_shards(paths, cancel),
+                    |w, idx| {
+                        if skip.contains(&(idx as u32)) {
+                            Ok(None)
+                        } else {
+                            load_streamed_block(w, idx, s_g, s_dtype).map(Some)
+                        }
+                    },
+                    mlx_gen::exec_policy::materialize,
+                    |block, cur_x, _kv, ctx| {
+                        check(cancel)?;
+                        if let Some(block) = block {
+                            let perturbed = pag_layers
+                                .contains(&(ctx.local_index as u32))
+                                .then_some(video_len);
+                            block.forward(&cur_x, &rope, &modulation, g, cancel, false, perturbed)
+                        } else {
+                            Ok(cur_x)
+                        }
+                    },
+                )?;
+                x = out;
+            } else {
+                for (i, block) in self.blocks.iter().enumerate() {
+                    check(cancel)?;
+                    if !skip.contains(&(i as u32)) {
+                        let perturbed = pag_layers.contains(&(i as u32)).then_some(video_len);
+                        x = if self.training_checkpoint && perturbed.is_none() {
+                            block.forward_checkpointed(&x, &rope, &modulation, g, cancel)?
+                        } else {
+                            block.forward(
+                                &x,
+                                &rope,
+                                &modulation,
+                                g,
+                                cancel,
+                                self.training,
+                                perturbed,
+                            )?
+                        };
+                        if !self.training {
+                            mlx_gen::exec_policy::materialize(&x)?;
+                        }
                     }
                 }
             }

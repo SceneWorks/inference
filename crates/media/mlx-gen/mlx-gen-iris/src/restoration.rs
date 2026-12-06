@@ -265,8 +265,18 @@ impl IrisRestorer {
     /// One tile's velocity: `[3, h, w]` CHW f32 in `[-1, 1]` → `v` (same layout, f32), the backbone
     /// run once at `sigma · num_train_timesteps` on the empty-prompt states.
     pub fn velocity(&self, tile: &[f32], height: usize, width: usize) -> Result<Vec<f32>> {
+        self.velocity_with_plan(tile, height, width, mlx_gen::AttentionPlan::UNBOUNDED)
+    }
+
+    pub fn velocity_with_plan(
+        &self,
+        tile: &[f32],
+        height: usize,
+        width: usize,
+        plan: mlx_gen::AttentionPlan<'_>,
+    ) -> Result<Vec<f32>> {
         mlx_gen::ios_quantum::before(quanta::TILE, tile_scratch(tile.len() as u64))?;
-        let v = self.velocity_body(tile, height, width)?;
+        let v = self.velocity_body_with_plan(tile, height, width, plan)?;
         materialize(&v)?;
         mlx_gen::ios_quantum::finish(quanta::TILE, &[&v])?;
         let n = v.shape().iter().product::<i32>();
@@ -275,14 +285,28 @@ impl IrisRestorer {
 
     /// The body of one tile quantum: the tile's upload and the backbone forward (whose own blocks
     /// are checked inside it) to the f32 velocity.
+    #[allow(dead_code)]
     pub(crate) fn velocity_body(&self, tile: &[f32], height: usize, width: usize) -> Result<Array> {
+        self.velocity_body_with_plan(tile, height, width, mlx_gen::AttentionPlan::UNBOUNDED)
+    }
+
+    pub(crate) fn velocity_body_with_plan(
+        &self,
+        tile: &[f32],
+        height: usize,
+        width: usize,
+        plan: mlx_gen::AttentionPlan<'_>,
+    ) -> Result<Array> {
         let x = Array::from_slice(tile, &[1, 3, height as i32, width as i32]);
         let t = Array::from_slice(&[self.settings.model_time(&self.config)], &[1]);
         let text = TextBatch {
             states: &self.states,
             mask: &self.mask,
         };
-        Ok(self.dit.forward(&x, &t, &text)?.as_dtype(Dtype::Float32)?)
+        Ok(self
+            .dit
+            .forward_plan(&x, &t, &text, plan)?
+            .as_dtype(Dtype::Float32)?)
     }
 
     fn apply_impl(
@@ -290,6 +314,8 @@ impl IrisRestorer {
         req: &TransformRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, RestorationPlan)> {
+        let attention_plan =
+            crate::memory_strategy::downstream_attention_plan(MODEL_ID, req.memory, &req.cancel)?;
         let plan = self.plan(req)?;
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
         // The driver's host planes (f32 canvases on the CPU heap, which count toward the iOS
@@ -342,7 +368,7 @@ impl IrisRestorer {
                         ("last", u64::from(done + 1 == tiles)),
                     ],
                 );
-                let v = self.velocity(tile, h, w)?;
+                let v = self.velocity_with_plan(tile, h, w, attention_plan)?;
                 done += 1;
                 if done == tiles {
                     mlx_gen::ios_quantum::before(quanta::POST_TILE, host.post_tile_new())?;

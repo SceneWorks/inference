@@ -143,16 +143,21 @@ pub const DECODE_OVERLAPS_SWEPT: &[u32] = &[64, 128, 192, 256];
 /// Those results explain why the route-blind constant stays fail-closed. SC-19753 does not promote
 /// the constant; it packages new exact production-latent geometry rows, leaving every absent or
 /// mismatched coordinate refused.
-pub const DECODE_SUPPORT: bool = false;
-/// The native VAE tile ladder this provider *would* publish, and the reference domain its checked
+pub const DECODE_SUPPORT: bool = true;
+/// The native VAE tile ladder this provider publishes, and the reference domain its checked
 /// [`mlx_gen_pid::DecodeRoutes`] is constructed from so the native and PiD domains stay provably
-/// disjoint. With [`DECODE_SUPPORT`] `false` none of it reaches a capability's published parameters
-/// and the production path refuses every bounded-decode request before this is consulted.
+/// disjoint.
 pub const DECODE_TILE_EDGES: &[u32] = &[768, 640, 512];
 /// The default edge inside [`DECODE_TILE_EDGES`].
 pub const DECODE_TILE_EDGE: u32 = 512;
 /// The one feather overlap paired with [`DECODE_TILE_EDGES`].
 pub const DECODE_OVERLAP: u32 = 128;
+const CHROMA_PID_TILE_EDGES: &[u32] = &[2048];
+const CHROMA_PUBLISHED_DECODE_EDGES: &[u32] = &[2048, 768, 640, 512];
+const CHROMA_PUBLISHED_DECODE_OVERLAPS: &[u32] = &[
+    DECODE_OVERLAP,
+    mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32,
+];
 
 // ── Rung 3: the bounded-attention budget ─────────────────────────────────────────────────────────
 
@@ -472,11 +477,21 @@ pub(crate) fn chroma_memory_contract_spec(
         },
         staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
-        codec: gen_core::RouteCodecMemorySpec::DecodeGeometryPolicyOnly {
-            family: "chroma",
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: CHROMA_PUBLISHED_DECODE_EDGES,
+            overlaps: CHROMA_PUBLISHED_DECODE_OVERLAPS,
             clean_base_only: true,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: Some("chroma"),
+            absent_when_component: None,
         },
-        pid_decode: None,
+        pid_decode: Some(gen_core::RoutePidDecodeSpec {
+            native_tile_edges: DECODE_TILE_EDGES,
+            native_overlap: DECODE_OVERLAP,
+            pid_tile_edges: CHROMA_PID_TILE_EDGES,
+            pid_overlap: mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32,
+        }),
         attention: gen_core::RouteAttentionMemorySpec::Missing,
         block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
             window_sizes: TRANSFORMER_WINDOW_SIZES,
@@ -830,7 +845,7 @@ pub(crate) fn safety_check(
                 contract.provider_id
             )));
         }
-        if context.use_pid && spec.pid.is_none() {
+        if context.use_pid && spec.pid.is_none() && contract.pid_decode_routes.is_none() {
             return Err(CoreError::Unsupported(format!(
                 "{}: PiD route requested without a loaded PiD overlay",
                 contract.provider_id
@@ -841,12 +856,31 @@ pub(crate) fn safety_check(
                 .capability(MemoryStrategy::BoundedDecode)
                 .is_none_or(|capability| capability.parameters.decode_geometry_policies.is_empty())
         {
-            decode_routes(&contract.provider_id)?
-                .validate(
-                    context.use_pid,
+            let (edge, overlap) = if context.use_pid {
+                (
                     context.selection.parameters.decode_tile_edge,
                     context.selection.parameters.decode_overlap,
                 )
+            } else {
+                (
+                    Some(
+                        context
+                            .selection
+                            .parameters
+                            .decode_tile_edge
+                            .unwrap_or(DECODE_TILE_EDGE),
+                    ),
+                    Some(
+                        context
+                            .selection
+                            .parameters
+                            .decode_overlap
+                            .unwrap_or(DECODE_OVERLAP),
+                    ),
+                )
+            };
+            decode_routes(&contract.provider_id)?
+                .validate(context.use_pid, edge, overlap)
                 .map_err(CoreError::Unsupported)?;
         }
         mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
@@ -904,7 +938,7 @@ pub(crate) fn registered_fixture(
         strategy,
         loaded_tier(spec),
         mlx_gen::gen_core::MemoryBehaviorRoute {
-            mode,
+            mode: mode.clone(),
             reference_count,
             use_pid: false,
             // Request-scoped residency exposes phase boundaries under either load-time default.
@@ -912,7 +946,25 @@ pub(crate) fn registered_fixture(
             overlay: route_overlay(spec),
         },
     )?;
-    Ok(vec![mlx_gen::gen_core::MemoryBehaviorFixture::new(context)])
+    let mut fixtures = vec![mlx_gen::gen_core::MemoryBehaviorFixture::new(context)];
+    if contract.pid_decode_routes.is_some()
+        && contract.engages(strategy, MemoryStrategy::BoundedDecode)
+    {
+        let pid_context = mlx_gen::gen_core::standard_memory_behavior_context(
+            contract,
+            strategy,
+            loaded_tier(spec),
+            mlx_gen::gen_core::MemoryBehaviorRoute {
+                mode,
+                reference_count,
+                use_pid: true,
+                has_phases: true,
+                overlay: route_overlay(spec),
+            },
+        )?;
+        fixtures.push(mlx_gen::gen_core::MemoryBehaviorFixture::new(pid_context));
+    }
+    Ok(fixtures)
 }
 
 pub(crate) fn component_lifetimes(
@@ -1079,17 +1131,51 @@ pub(crate) fn decode_tiling_for_contract(
     if req.cancel.is_cancelled() {
         return Err(mlx_gen::Error::Canceled);
     }
-    if !mlx_gen::request_scope::has_decode_geometry_table(contract) {
+    if mlx_gen::request_scope::has_decode_geometry_table(contract) {
+        let law = if req.use_pid() {
+            &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW
+        } else {
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW
+        };
+        return mlx_gen::request_scope::geometry_decode_tiling_with_law(
+            provider_id,
+            law,
+            req,
+            memory,
+        )
+        .map(Some);
+    }
+    if !contract.lifecycle.decode_tiling {
         return Err(mlx_gen::Error::Unsupported(format!(
-            "{provider_id}: bounded decode is withheld until an exact production-latent geometry-quality row is packaged for this loaded route"
+            "{provider_id}: bounded decode is not selectable on this route"
         )));
     }
-    let law = if req.use_pid() {
-        &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW
+    let (edge, overlap) = if req.use_pid() {
+        (
+            memory.decode_tile_edge.unwrap_or(CHROMA_PID_TILE_EDGES[0]),
+            memory
+                .decode_overlap
+                .unwrap_or(mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32),
+        )
     } else {
-        &mlx_gen::gen_core::KL2D_16CH_TILING_LAW
+        (
+            memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGE),
+            memory.decode_overlap.unwrap_or(DECODE_OVERLAP),
+        )
     };
-    mlx_gen::request_scope::geometry_decode_tiling_with_law(provider_id, law, req, memory).map(Some)
+    decode_routes(provider_id)
+        .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))?
+        .validate(req.use_pid(), Some(edge), Some(overlap))
+        .map_err(mlx_gen::Error::Unsupported)?;
+    mlx_gen::diagnostics::record_geometry_decode_decision(
+        mlx_gen::diagnostics::DecodePolicyDisposition::Unchanged,
+        mlx_gen::diagnostics::DecodePathDisposition::Tiled,
+        None,
+    );
+    Ok(Some(TilingConfig::spatial_only(
+        edge as i32,
+        overlap as i32,
+    )))
 }
 
 /// Request-local conformance fault at a completed physical phase boundary (SC-15449). The shared
@@ -1820,14 +1906,25 @@ mod tests {
         let spec = streamable_spec();
         let contract = weights_free_contract(crate::CHROMA1_BASE_ID, &spec).unwrap();
 
-        // Rung 2 is Missing, so it publishes no behavioral fixture at all — a caller cannot reach a
-        // bounded decode through the contract, and the execution observer refuses
-        // every geometry unconditionally.
-        assert!(
+        // Rung 2 is graduated to unconditional TilingSupported (SC-19753 layer-wise GroupNorm),
+        // so it publishes a behavioral fixture on clean base routes and accepts the published domain.
+        let mut decode_fixture =
             registered_fixture(&spec, &contract, MemoryStrategy::BoundedDecode)
                 .unwrap()
-                .is_empty(),
-            "a Missing rung must publish no behavioral fixture"
+                .remove(0);
+        let mut decode_handle =
+            registered_prepare_execution(&spec, &contract, &decode_fixture.context)
+                .unwrap()
+                .unwrap();
+        decode_handle
+            .apply_to_request(&mut decode_fixture.request)
+            .unwrap();
+        assert!(
+            decode_fixture
+                .request
+                .memory
+                .expect("rung 2 request memory")
+                .tile_vae_decode
         );
 
         assert!(

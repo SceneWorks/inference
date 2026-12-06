@@ -642,7 +642,7 @@ fn default_path_cases(
             &DepthRequest {
                 image: rgb(20, 14),
                 resolution: DepthResolution::Native,
-                cancel: Default::default(),
+                ..Default::default()
             },
             &mut |_| {},
         )

@@ -918,6 +918,31 @@ pub fn rmsnorm_rope(x: &Tensor, scale: &Tensor, rope: &Rope) -> Result<Tensor> {
 /// FLUX.3's q/k RoPE convention: adjacent pairs on `[B, H, L, D]`, rotated in f32.
 const FLUX3_ROPE: RopeSpec = RopeSpec::interleaved(RopeLayout::Bhsd);
 
+thread_local! {
+    static REQUEST_ATTN_SCORES_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope an explicit attention score-element budget for FLUX 3 packed attention.
+pub fn with_attention_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<usize>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REQUEST_ATTN_SCORES_BUDGET.set(self.0);
+        }
+    }
+    let clamped = budget.map(|b| b.min(candle_gen::ATTN_SCORES_BUDGET));
+    let previous = REQUEST_ATTN_SCORES_BUDGET.replace(clamped);
+    let _guard = Guard(previous);
+    f()
+}
+
+fn active_attention_budget() -> usize {
+    REQUEST_ATTN_SCORES_BUDGET
+        .get()
+        .unwrap_or(candle_gen::ATTN_SCORES_BUDGET)
+}
+
 /// `packed_attention(q, k, v, bounds)`: per-sample SDPA over `[1, H, L, D]` (samples never attend
 /// each other); returns `[L, H·D]` in token order and the compute dtype. An empty bound
 /// contributes nothing (upstream skips it and leaves zeros, which the single stream never reads).
@@ -956,6 +981,7 @@ pub fn packed_attention(
                 v.narrow(2, start, end - start)?.contiguous()?,
             )
         };
+        let budget = active_attention_budget();
         let o = if composable {
             // Pinned to the materialized path (SW-6130; the fused kernel has no backward).
             candle_gen::fused_attention::with_materialized_attention(|| {
@@ -966,19 +992,11 @@ pub fn packed_attention(
                     scale,
                     None,
                     |scores| candle_gen::candle_nn::ops::softmax(scores, D::Minus1),
-                    candle_gen::ATTN_SCORES_BUDGET,
+                    budget,
                 )
             })?
         } else {
-            candle_gen::sdpa_budgeted_bhsd(
-                &q,
-                &k,
-                &v,
-                scale,
-                None,
-                softmax_last_dim,
-                candle_gen::ATTN_SCORES_BUDGET,
-            )?
+            candle_gen::sdpa_budgeted_bhsd(&q, &k, &v, scale, None, softmax_last_dim, budget)?
         };
         Ok(to(&o, compute)?
             .transpose(1, 2)?
@@ -1045,7 +1063,7 @@ pub fn packed_attention_pag(
                 scale,
                 None,
                 softmax_last_dim,
-                candle_gen::ATTN_SCORES_BUDGET,
+                active_attention_budget(),
             )?;
             let out_suffix = to(&out_suffix, compute)?
                 .transpose(1, 2)?

@@ -322,3 +322,59 @@ fn frozen_reference_unmerged_fp32_projection_and_three_step_dmd() {
     );
     assert!(step > 0. && step < 4e-3, "{step}");
 }
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn resident_vs_optimized_streamed_dit_and_chunked_attention_parity() {
+    let d = fixture("ordinary");
+    let g = geometry(&d);
+    let w = weights(&d["weights"], Dtype::Float32);
+    let resident = Transformer::load(&w, g.clone()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moss_tiny.safetensors");
+    let owned: Vec<(String, Array)> = w
+        .keys()
+        .map(|k| (k.to_string(), w.require(k).unwrap().clone()))
+        .collect();
+    let refs: Vec<(&str, &Array)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    Array::save_safetensors(refs, None, &path).unwrap();
+
+    let cancel = CancelFlag::new();
+    let streamed =
+        Transformer::load_streamed(vec![path], g.clone(), Dtype::Float32, 1, &cancel).unwrap();
+
+    let x = array(&d["inputs"]["hidden_states"]);
+    let ctx = contexts(
+        &d["inputs"]["encoder_hidden_states"],
+        &d["inputs"]["encoder_attention_mask"],
+        g.text,
+    );
+    let times: Vec<f32> = d["inputs"]["timestep"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
+
+    let want = resident.forward(&x, &times, &ctx, &[], &cancel).unwrap();
+    let got = with_attention_budget(Some(16), || {
+        streamed.forward(&x, &times, &ctx, &[], &cancel)
+    })
+    .unwrap();
+    let max_diff = subtract(&want, &got)
+        .unwrap()
+        .abs()
+        .unwrap()
+        .max(None)
+        .unwrap()
+        .item::<f32>();
+    assert!(
+        max_diff < 1e-5,
+        "mlx moss_image resident vs streamed+chunked max_diff={max_diff}"
+    );
+
+    crate::model_inference_device::record_model_inference_device();
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::author_fixture_tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity");
+}

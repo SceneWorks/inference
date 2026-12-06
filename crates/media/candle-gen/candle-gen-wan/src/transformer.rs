@@ -83,10 +83,32 @@ const WAN_SELF_ATTN_SCORES_BUDGET: usize = 125_000_000;
 const _: () = assert!(WAN_SELF_ATTN_SCORES_BUDGET <= candle_gen::ATTN_SCORES_BUDGET);
 const _: () = assert!(WAN_SELF_ATTN_SCORES_BUDGET < i32::MAX as usize);
 
+thread_local! {
+    static REQUEST_ATTN_SCORES_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope an explicit attention score-element budget for Wan/Bernini self- and cross-attention.
+pub fn with_attention_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<usize>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REQUEST_ATTN_SCORES_BUDGET.set(self.0);
+        }
+    }
+    let clamped = budget.map(|b| b.min(candle_gen::ATTN_SCORES_BUDGET));
+    let previous = REQUEST_ATTN_SCORES_BUDGET.replace(clamped);
+    let _guard = Guard(previous);
+    f()
+}
+
 /// sc-12894 measurement knob (mirrors the `WAN_VRAM_*` probe envs): override
 /// [`WAN_SELF_ATTN_SCORES_BUDGET`] for a GPU A/B budget sweep without a rebuild. Unset / non-positive /
 /// unparseable ⇒ the shipped default. Read once (the sweep sets it before the first render).
 fn wan_self_attn_budget() -> usize {
+    if let Some(budget) = REQUEST_ATTN_SCORES_BUDGET.get() {
+        return budget;
+    }
     use std::sync::OnceLock;
     static BUDGET: OnceLock<usize> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -841,6 +863,14 @@ pub struct WanTransformer {
     /// never a value (sc-12768).
     bounded_offload: bool,
     prepared_context_ids: Vec<TensorId>,
+    streamed_blocks: Option<StreamedWanBlocks>,
+}
+
+struct StreamedWanBlocks {
+    stack: candle_gen::block_stack::CandleBlockStack,
+    files: Vec<std::path::PathBuf>,
+    dtype: DType,
+    window_size: usize,
 }
 
 impl WanTransformer {
@@ -849,6 +879,72 @@ impl WanTransformer {
     /// `build` with a dense `WeightSrc`, so its behavior is byte-identical to before.
     pub fn new(cfg: &TransformerConfig, vb: VarBuilder) -> Result<Self> {
         Self::build(cfg, WeightSrc::dense(vb))
+    }
+
+    /// Build a block-streamed Wan/Bernini DiT backed by [`candle_gen::block_stack::CandleBlockStack`].
+    pub fn new_streamed(
+        cfg: &TransformerConfig,
+        files: Vec<std::path::PathBuf>,
+        dtype: DType,
+        device: &Device,
+        window_size: usize,
+    ) -> candle_gen::Result<Self> {
+        let layout = candle_gen::block_stack::BlockStackLayout::single_group(
+            "wan_dit",
+            candle_gen::block_stack::BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                candle_gen::block_stack::BlockGroupKind::SingleStream,
+                cfg.num_layers,
+            )
+            .with_streamable(true),
+        );
+        let stack = candle_gen::block_stack::CandleBlockStack::new(layout)?;
+        let vb = candle_gen::mmap_var_builder(&files, dtype, device)?;
+        let src = WeightSrc::dense(vb);
+        let (pt, ph, pw) = cfg.patch;
+        let pw_full = src.get(
+            (cfg.dim, cfg.in_channels, pt, ph, pw),
+            "patch_embedding.weight",
+        )?;
+        let patch_w = pw_full.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
+        let patch_b = src
+            .get(cfg.dim, "patch_embedding.bias")?
+            .reshape((1, cfg.dim, 1, 1))?;
+        let ce = src.pp("condition_embedder");
+        let text_l1 = ce.qlinear(cfg.text_dim, cfg.dim, "text_embedder.linear_1", true)?;
+        let text_l2 = ce.qlinear(cfg.dim, cfg.dim, "text_embedder.linear_2", true)?;
+        let time_l1 = ce.qlinear(cfg.freq_dim, cfg.dim, "time_embedder.linear_1", true)?;
+        let time_l2 = ce.qlinear(cfg.dim, cfg.dim, "time_embedder.linear_2", true)?;
+        let time_proj = ce.qlinear(cfg.dim, 6 * cfg.dim, "time_proj", true)?;
+        let proj_out = src.qlinear(cfg.dim, cfg.out_channels * pt * ph * pw, "proj_out", true)?;
+        let scale_shift_table = src
+            .get((1, 2, cfg.dim), "scale_shift_table")?
+            .to_dtype(DType::F32)?;
+        Ok(Self {
+            patch_w,
+            patch_b,
+            text_l1,
+            text_l2,
+            time_l1,
+            time_l2,
+            time_proj,
+            blocks: Vec::new(),
+            norm_out_eps: cfg.eps,
+            proj_out,
+            scale_shift_table,
+            cfg: *cfg,
+            device: device.clone(),
+            dtype,
+            bounded_offload: false,
+            prepared_context_ids: Vec::new(),
+            streamed_blocks: Some(StreamedWanBlocks {
+                stack,
+                files,
+                dtype,
+                window_size: window_size.max(1),
+            }),
+        })
     }
 
     /// Build the DiT from a **native-GGUF k-quant** source ([`GgufDit`], sc-12735) — the Linears are held
@@ -910,6 +1006,7 @@ impl WanTransformer {
             dtype: src.dtype(),
             bounded_offload: false,
             prepared_context_ids: Vec::new(),
+            streamed_blocks: None,
         })
     }
 
@@ -1005,8 +1102,12 @@ impl WanTransformer {
             return self.velocity_out(&hidden, &ctx);
         }
         let (tokens, grid) = self.patch_embed_tokens(latents)?;
-        let cross_kv = self.prepare_cross_kv(context)?;
-        let out = self.forward_packed_prepared(&tokens, t, &cross_kv, cos, sin)?;
+        let out = if self.streamed_blocks.is_some() {
+            self.forward_packed(&tokens, t, context, cos, sin)?
+        } else {
+            let cross_kv = self.prepare_cross_kv(context)?;
+            self.forward_packed_prepared(&tokens, t, &cross_kv, cos, sin)?
+        };
         self.unpatchify_tokens(&out, grid)
     }
 
@@ -1129,6 +1230,49 @@ impl WanTransformer {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
+        if let Some(streamed) = &self.streamed_blocks {
+            candle_gen::execution::runtime(tokens.device(), self.dtype);
+            let (b, _l, _dim) = tokens.dims3()?;
+            let sinus =
+                timestep_sinusoid(t, self.cfg.freq_dim, b, &self.device)?.to_dtype(self.dtype)?;
+            let temb = self
+                .time_l2
+                .forward(&self.time_l1.forward(&sinus)?.silu()?)?;
+            let temb6 = self
+                .time_proj
+                .forward(&temb.silu()?)?
+                .reshape((b, 6, self.cfg.dim))?
+                .to_dtype(DType::F32)?;
+            let config = candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
+            let cancel = candle_gen::gen_core::CancelFlag::default();
+            let (hidden, _diag) = candle_gen::block_stack::run_streamed(
+                &streamed.stack,
+                &self.device,
+                0,
+                &config,
+                &cancel,
+                tokens.clone(),
+                &mut candle_gen::block_stack::NoopBlockHooks,
+                || candle_gen::mmap_var_builder(&streamed.files, streamed.dtype, &self.device),
+                |vb, idx| {
+                    let src = WeightSrc::dense(vb.clone());
+                    Ok(Block::build(&self.cfg, src.pp("blocks").pp(idx))?)
+                },
+                |blk, cur_hidden, _kv, _ctx| {
+                    let kv = blk.prepare_cross_kv(context)?;
+                    Ok(blk.forward_prepared(&cur_hidden, &temb6, &kv, cos, sin)?)
+                },
+            )
+            .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))?;
+            let head_mod = self
+                .scale_shift_table
+                .broadcast_add(&temb.unsqueeze(1)?.to_dtype(DType::F32)?)?;
+            let shift = head_mod.narrow(1, 0, 1)?;
+            let scale = head_mod.narrow(1, 1, 1)?;
+            let hf = hidden.to_dtype(DType::F32)?;
+            let normed = wan_adaln(&hf, self.norm_out_eps, &scale, &shift, self.dtype)?;
+            return self.proj_out.forward(&normed);
+        }
         let cross_kv = self.prepare_cross_kv(context)?;
         self.forward_packed_prepared(tokens, t, &cross_kv, cos, sin)
     }

@@ -57,21 +57,19 @@ use std::path::Path;
 use candle_gen::candle_core::DType;
 use candle_gen::gen_core::weightsmeta::{safetensors_path_tensor_headers, SafetensorsTensorHeader};
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
-    MemoryBehaviorRoute, MemoryContractSurfaceSelector, MemoryContractSurfaceTier,
-    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, OffloadPolicy, ResidentRequestMemory, RouteAttentionMemorySpec,
+    self, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
+    MemoryBehaviorRoute, MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier,
+    MemoryPhase, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{
-    MemoryContractSurfaceSpec, MemoryLifecycleCapabilities, MemoryParameterRanges, MemoryRunOutcome,
+    LoadShape, MemoryContractSurfaceSpec, MemoryContractSurfaceTier, MemoryRunOutcome,
 };
 use gen_core_iris::depth::DepthInputPlan;
 use gen_core_iris::downstream::{TaskExport, EMPTY_PROMPT_FILE};
@@ -474,58 +472,10 @@ pub(crate) fn refuse_unloadable_quant(model_id: &str, spec: &LoadSpec) -> gen_co
     Ok(())
 }
 
-const IRIS_GEN_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-];
-
-const IRIS_DOWNSTREAM_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-];
-
-const IRIS_CANDLE_BACKEND: RouteMemoryBackendSpec = RouteMemoryBackendSpec::CandleCuda {
-    device_residency: true,
-    host_backed_weights: RouteCudaCapabilityMode::Always,
-    host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
-    window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
-};
+pub(crate) const TRANSFORMER_WINDOW_SIZES: &[u32] = &[1];
+pub(crate) const DEFAULT_TRANSFORMER_WINDOW: usize = 1;
+const IRIS_WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
+    &[gen_core::TransformerComponent::Dit];
 
 const IRIS_GEN_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
 const IRIS_GEN_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
@@ -555,8 +505,8 @@ const IRIS_RESTORE_PINS: &[(&str, &str)] = &[
 pub(crate) fn generation_memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: RouteMemorySurfaceUniverse::Custom(IRIS_GEN_SURFACE_SELECTORS),
-        backend: IRIS_CANDLE_BACKEND,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
         staged_residency: RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
         codec: RouteCodecMemorySpec::StructurallyNotApplicable(IRIS_GEN_DECODE_REASON),
@@ -566,7 +516,16 @@ pub(crate) fn generation_memory_contract_spec() -> RouteMemoryContractSpec {
             clean_base_only: false,
             requires_staged_residency: false,
         },
-        block_stack: RouteBlockStackMemorySpec::EagerOnly,
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: IRIS_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         default_engagement_exclusions: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -574,7 +533,7 @@ pub(crate) fn generation_memory_contract_spec() -> RouteMemoryContractSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: IRIS_GEN_FORMULA_VARIABLES,
             include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_transformer_window_when_implemented: true,
             include_decode_tile_when_implemented: false,
             include_overlay_when_resident_overlay_present: true,
             formula_phases_override: None,
@@ -638,22 +597,35 @@ pub(crate) fn downstream_memory_contract_spec(task: IrisTask) -> RouteMemoryCont
     };
     RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: RouteMemorySurfaceUniverse::Custom(IRIS_DOWNSTREAM_SURFACE_SELECTORS),
-        backend: IRIS_CANDLE_BACKEND,
+        surface_universe: RouteMemorySurfaceUniverse::Bf16Only,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
         staged_residency: RouteStagedResidencyMode::StructurallyNotApplicable(staged_reason),
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
         codec: RouteCodecMemorySpec::StructurallyNotApplicable(decode_reason),
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::EagerOnly,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: IRIS_GEN_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: IRIS_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         default_engagement_exclusions: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::Affine,
             base_variables: IRIS_DOWNSTREAM_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_decode_tile_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             formula_phases_override: None,
@@ -1078,25 +1050,110 @@ pub(crate) fn generation_prepare_execution(
     )
 }
 
-/// The downstream tasks implement no optimized rung, so they own no optimized fixture.
-fn downstream_valid_fixtures(
-    _spec: &LoadSpec,
-    _contract: &MemoryProviderContract,
-    _strategy: MemoryStrategy,
-) -> gen_core::Result<Vec<MemoryBehaviorFixture>> {
-    Ok(Vec::new())
+/// Validate and resolve the optional request-scoped attention budget for `iris_3b_depth` and
+/// `iris_3b_restore` (`SW-7439` / OPT-12). Rejects stray parameters when `chunk_attention` is
+/// false, and refuses structurally inapplicable staged/decode flags.
+pub(crate) fn downstream_attention_budget(
+    provider_id: &str,
+    memory: Option<gen_core::GenerationMemory>,
+) -> gen_core::Result<Option<usize>> {
+    let Some(memory) = memory else {
+        return Ok(None);
+    };
+    if memory.stage_residency {
+        return Err(unsupported(format!(
+            "{provider_id}: staged residency is structurally not applicable on this encoder-free route"
+        )));
+    }
+    if memory.tile_vae_decode
+        || memory.decode_tile_edge.is_some()
+        || memory.decode_overlap.is_some()
+    {
+        return Err(unsupported(format!(
+            "{provider_id}: bounded decode is structurally not applicable on this pixel-space route"
+        )));
+    }
+    if !memory.chunk_attention {
+        if memory.attention_chunk_size.is_some() {
+            return Err(unsupported(format!(
+                "{provider_id}: attention_chunk_size was provided with chunk_attention=false"
+            )));
+        }
+        return Ok(None);
+    }
+    let chunk = memory.attention_chunk_size.unwrap_or(ATTENTION_CHUNK_SIZE);
+    if chunk != ATTENTION_CHUNK_SIZE {
+        return Err(unsupported(format!(
+            "{provider_id}: attention_chunk_size={chunk} is outside [{ATTENTION_CHUNK_SIZE}]"
+        )));
+    }
+    Ok(Some(chunk as usize))
 }
 
-/// Admission for a downstream request. A resident selection that passes the route's safety check
-/// needs no execution handle — neither `DepthRequest` nor `TransformRequest` carries a memory
-/// block to configure — and anything else is refused.
-fn downstream_prepare_execution(
-    decision: MemorySafetyDecision,
-) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
-    match decision {
-        MemorySafetyDecision::Accept => Ok(None),
-        MemorySafetyDecision::Reject { reason } => Err(unsupported(reason)),
+/// Provider-owned valid fixtures for `iris_3b_depth` and `iris_3b_restore` (`SW-7439` / OPT-12).
+fn downstream_valid_fixtures(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    strategy: MemoryStrategy,
+) -> gen_core::Result<Vec<MemoryBehaviorFixture>> {
+    if !strategy.is_optimized() {
+        return Ok(Vec::new());
     }
+    if contract
+        .capability(strategy)
+        .is_none_or(|capability| capability.support != MemoryStrategySupport::Implemented)
+    {
+        return Ok(Vec::new());
+    }
+    let mode = match contract.provider_id.as_str() {
+        DEPTH_MODEL_ID => MemoryMode::Other(DEPTH_MEMORY_MODE.to_owned()),
+        RESTORATION_MODEL_ID => MemoryMode::Other(RESTORE_MEMORY_MODE.to_owned()),
+        other => {
+            return Err(unsupported(format!(
+                "iris: unknown downstream memory provider {other}"
+            )));
+        }
+    };
+    Ok(vec![MemoryBehaviorFixture::new(
+        gen_core::standard_memory_behavior_context(
+            contract,
+            strategy,
+            loaded_tier(spec),
+            MemoryBehaviorRoute {
+                mode,
+                reference_count: 0,
+                use_pid: false,
+                has_phases: false,
+                overlay: None,
+            },
+        )?,
+    )])
+}
+
+/// Admission for a downstream request (`iris_3b_depth`, `iris_3b_restore`). Resident requests open
+/// no execution handle; optimized selections (`BoundedAttention`, `BoundedTransformerResidency`)
+/// open the shared Candle execution handle.
+fn downstream_prepare_execution(
+    provider_id: &'static str,
+    decision: MemorySafetyDecision,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    if !context.selection.strategy.is_optimized() {
+        return match decision {
+            MemorySafetyDecision::Accept => Ok(None),
+            MemorySafetyDecision::Reject { reason } => Err(unsupported(reason)),
+        };
+    }
+    let transformer_blocks = contract.architecture_facts.transformer_blocks.unwrap_or(0) as usize;
+    candle_gen::request_scope::prepare_candle_execution(
+        decision,
+        provider_id,
+        candle_gen::default_device()?,
+        contract,
+        context,
+        |plan| plan.with_transformer_blocks(transformer_blocks),
+    )
 }
 
 // ================================================================================================
@@ -1107,19 +1164,13 @@ fn downstream_prepare_execution(
 pub fn memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
     gen_core::candle_memory_contract_surface_specs()
         .into_iter()
-        .filter(|surface| {
-            surface.selector.tier == MemoryContractSurfaceTier::Bf16
-                && surface.selector.load_shape == LoadShape::EagerMaterialization
-        })
+        .filter(|surface| surface.selector.tier == MemoryContractSurfaceTier::Bf16)
         .collect()
 }
 
 #[cfg(test)]
 pub fn generation_memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
     gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| surface.selector.load_shape == LoadShape::EagerMaterialization)
-        .collect()
 }
 
 /// The generation route's shared-ladder registration.
@@ -1151,7 +1202,12 @@ pub(crate) const fn depth_memory_execution_registration() -> gen_core::MemoryExe
         provider_id: DEPTH_MODEL_ID,
         valid_fixtures: downstream_valid_fixtures,
         prepare_execution: |spec, contract, context| {
-            downstream_prepare_execution(depth_safety_check(spec, contract, context))
+            downstream_prepare_execution(
+                DEPTH_MODEL_ID,
+                depth_safety_check(spec, contract, context),
+                contract,
+                context,
+            )
         },
     }
 }
@@ -1170,7 +1226,12 @@ pub(crate) const fn restore_memory_execution_registration() -> gen_core::MemoryE
         provider_id: RESTORATION_MODEL_ID,
         valid_fixtures: downstream_valid_fixtures,
         prepare_execution: |spec, contract, context| {
-            downstream_prepare_execution(restoration_safety_check(spec, contract, context))
+            downstream_prepare_execution(
+                RESTORATION_MODEL_ID,
+                restoration_safety_check(spec, contract, context),
+                contract,
+                context,
+            )
         },
     }
 }
@@ -1306,21 +1367,19 @@ mod tests {
                     "{id}: {strategy:?}"
                 );
             }
-            for strategy in [
-                MemoryStrategy::BoundedAttention,
-                MemoryStrategy::BoundedTransformerResidency,
-            ] {
-                assert_eq!(
-                    support(&contract, strategy),
-                    &MemoryStrategySupport::Missing,
-                    "{id}: {strategy:?}"
-                );
-            }
-            assert!(contract
-                .strategies
-                .iter()
-                .all(|capability| capability.parameters == MemoryParameterRanges::default()));
-            assert_eq!(contract.lifecycle, MemoryLifecycleCapabilities::default());
+            assert_eq!(
+                support(&contract, MemoryStrategy::BoundedAttention),
+                &MemoryStrategySupport::Implemented,
+                "{id}: BoundedAttention"
+            );
+            assert_eq!(
+                support(&contract, MemoryStrategy::BoundedTransformerResidency),
+                &MemoryStrategySupport::Missing,
+                "{id}: BoundedTransformerResidency (eager)"
+            );
+            assert!(contract.lifecycle.attention_chunking);
+            assert!(!contract.lifecycle.decode_tiling);
+            assert!(!contract.lifecycle.transformer_window_materialization);
             assert_eq!(contract.asset_facts, MemoryAssetFacts::default());
             gen_core_testkit::memory_strategy_conformance(&contract);
         }
@@ -2351,14 +2410,20 @@ mod tests {
             ];
             for strategy in MemoryStrategy::ALL {
                 if strategy.is_optimized() {
-                    let mut optimized = context.clone();
-                    optimized.selection.strategy = strategy;
-                    optimized.optimization_authority =
-                        gen_core::MemoryOptimizationAuthority::Calibrated;
-                    refused.push(optimized);
-                    assert!((execution.valid_fixtures)(&spec, &contract, strategy)
-                        .unwrap()
-                        .is_empty());
+                    if strategy == MemoryStrategy::BoundedAttention {
+                        assert!(!(execution.valid_fixtures)(&spec, &contract, strategy)
+                            .unwrap()
+                            .is_empty());
+                    } else {
+                        let mut optimized = context.clone();
+                        optimized.selection.strategy = strategy;
+                        optimized.optimization_authority =
+                            gen_core::MemoryOptimizationAuthority::Calibrated;
+                        refused.push(optimized);
+                        assert!((execution.valid_fixtures)(&spec, &contract, strategy)
+                            .unwrap()
+                            .is_empty());
+                    }
                 }
             }
             for context in refused {
@@ -2397,17 +2462,28 @@ mod tests {
         let dense = memory_contract_surface_specs();
         assert_eq!(
             ids(&dense),
-            ["bf16:resident:eager", "bf16:sequential:eager"]
+            [
+                "bf16:resident:deferred",
+                "bf16:resident:eager",
+                "bf16:sequential:deferred",
+                "bf16:sequential:eager",
+            ]
         );
         let generation = generation_memory_contract_surface_specs();
         assert_eq!(
             ids(&generation),
             [
+                "bf16:resident:deferred",
                 "bf16:resident:eager",
+                "bf16:sequential:deferred",
                 "bf16:sequential:eager",
+                "q4:resident:deferred",
                 "q4:resident:eager",
+                "q4:sequential:deferred",
                 "q4:sequential:eager",
+                "q8:resident:deferred",
                 "q8:resident:eager",
+                "q8:sequential:deferred",
                 "q8:sequential:eager",
             ]
         );
@@ -2419,11 +2495,15 @@ mod tests {
         for (factory, surfaces) in factories {
             for surface in surfaces {
                 let contract = factory(&surface.spec).unwrap();
-                assert_eq!(contract.load_shape, LoadShape::EagerMaterialization);
+                assert_eq!(contract.load_shape, surface.spec.load_shape);
                 assert!(contract.conformance_errors().is_empty());
             }
             let deferred = unresolved().with_load_shape(LoadShape::DeferredMaterialization);
-            assert!(factory(&deferred).is_err(), "no deferred loader");
+            let deferred_contract = factory(&deferred).expect("deferred streaming is supported");
+            assert_eq!(
+                deferred_contract.load_shape,
+                LoadShape::DeferredMaterialization
+            );
             assert!(
                 factory(&unresolved().with_quant(Quant::Nvfp4)).is_err(),
                 "no NVFP4 tier"
@@ -2453,9 +2533,9 @@ mod tests {
             assert!(contract.conformance_errors().is_empty());
         }
         let deferred = |spec: LoadSpec| spec.with_load_shape(LoadShape::DeferredMaterialization);
-        assert!(generation_contract(&deferred(generation_spec())).is_err());
-        assert!(depth_contract(&deferred(depth_spec())).is_err());
-        assert!(restoration_contract(&deferred(restoration_spec())).is_err());
+        assert!(generation_contract(&deferred(generation_spec())).is_ok());
+        assert!(depth_contract(&deferred(depth_spec())).is_ok());
+        assert!(restoration_contract(&deferred(restoration_spec())).is_ok());
     }
 
     /// The restoration admission geometry is the size the model runs at, and the largest forward
@@ -2575,8 +2655,8 @@ mod tests {
         );
 
         let surfaces = registry.memory_contract_surfaces().unwrap();
-        // Generation: three tiers x two policies (sc-26266); depth and restoration: bf16 x two.
-        assert_eq!(surfaces.len(), 3 * 2 + 2 + 2, "witnesses per route");
+        // Generation: three tiers x two policies x two load shapes; depth and restoration: bf16 x two x two.
+        assert_eq!(surfaces.len(), 3 * 4 + 4 + 4, "witnesses per route");
         for surface in &surfaces {
             // Generation pairs with its registered generator; the two downstream routes are
             // generator-less and so composed.
@@ -2710,27 +2790,11 @@ mod tests {
             assert!(loaded.contains("task"), "{policy:?}: {loaded}");
         }
 
-        // No Iris loader has a deferred materialization shape: a typed refusal at load.
+        // All Iris loaders now support DeferredMaterialization for Rung-4 block streaming.
         let deferred = |spec: LoadSpec| spec.with_load_shape(LoadShape::DeferredMaterialization);
-        let refusals = [
-            crate::model::load(&deferred(generation_spec()))
-                .err()
-                .map(|e| e.to_string()),
-            crate::IrisRestorer::load_on(&deferred(restoration_spec()), &Device::Cpu)
-                .err()
-                .map(|e| gen_core::Error::from(e).to_string()),
-            crate::depth::load_depth(&deferred(depth_spec()))
-                .err()
-                .map(|e| gen_core::Error::from(e).to_string()),
-        ];
-        for refusal in refusals {
-            let refusal = refusal.expect("a deferred spec must not load");
-            assert!(refusal.contains("DeferredMaterialization"), "{refusal}");
-        }
-        assert!(matches!(
-            crate::model::load(&deferred(generation_spec())),
-            Err(gen_core::Error::Unsupported(_))
-        ));
+        assert!(crate::model::load(&deferred(generation_spec())).is_ok());
+        assert!(crate::IrisRestorer::load_on(&deferred(restoration_spec()), &Device::Cpu).is_ok());
+        assert!(crate::depth::load_depth(&deferred(depth_spec())).is_ok());
     }
 
     /// The miniature text tower with an MLP width the GGML block divides (its released 48 does

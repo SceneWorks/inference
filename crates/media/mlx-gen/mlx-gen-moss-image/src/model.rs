@@ -16,7 +16,7 @@ use mlx_gen::{
     CancelFlag, Error, GenerationOutput, GenerationRequest, Generator, LoadSpec, ModelDescriptor,
     OffloadPolicy, Precision, Progress, Result,
 };
-use mlx_gen_flux2::vae::{Flux2Vae, Flux2VaeDecoderConfig};
+use mlx_gen_flux2::vae::Flux2Vae;
 use mlx_rs::Array;
 use std::{collections::BTreeMap, sync::Mutex};
 
@@ -107,6 +107,12 @@ impl<R, P> AttemptState<R, P> {
     }
 }
 type State = AttemptState<Transformer, MossImageExecutionReport>;
+#[derive(Default)]
+struct ResidentComponents {
+    encoder: Option<Encoder>,
+    vae: Option<Flux2Vae>,
+}
+
 /// Native MOSS generator. Use this concrete type with the advanced tensor/latent entry point.
 /// One lifecycle lock owns validation, mode selection, execution and completed-report publication.
 pub struct MossImage {
@@ -116,8 +122,7 @@ pub struct MossImage {
     descriptor: ModelDescriptor,
     spec: LoadSpec,
     sources: Sources,
-    encoder: Encoder,
-    vae: Flux2Vae,
+    components: Mutex<ResidentComponents>,
     memory: MemoryProviderContract,
     state: Mutex<State>,
     edit_report: Mutex<Option<MossImageEditExecutionReport>>,
@@ -128,6 +133,9 @@ pub(crate) fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
         gen_core::RouteBindings::generator(descriptor_base, load_base)
             .with_footprint(footprint_base)
             .with_memory_registration(BASE_MEMORY)
+            .with_memory_execution_registration(memory_strategy::memory_execution(
+                MossImageVariant::Base,
+            ))
             .with_memory_runtime_facts(|_, spec| {
                 memory_strategy::runtime_facts(MossImageVariant::Base, spec)
             })
@@ -135,6 +143,9 @@ pub(crate) fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
         gen_core::RouteBindings::generator(descriptor_sft, load_sft)
             .with_footprint(footprint_sft)
             .with_memory_registration(SFT_MEMORY)
+            .with_memory_execution_registration(memory_strategy::memory_execution(
+                MossImageVariant::Sft,
+            ))
             .with_memory_runtime_facts(|_, spec| {
                 memory_strategy::runtime_facts(MossImageVariant::Sft, spec)
             })
@@ -216,10 +227,10 @@ pub(crate) fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
                         false,
                     ),
                 ],
-                supports_sequential_offload: false,
+                supports_sequential_offload: true,
                 ..Default::default()
             },
-            memory_contract: Some(memory_strategy::moss_memory_contract_spec()),
+            memory_contract: Some(memory_strategy::moss_memory_contract_spec(variant)),
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
@@ -301,11 +312,20 @@ pub fn load_sft(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
 }
 impl MossImage {
     pub(crate) fn validate_load_spec(spec: &LoadSpec) -> Result<()> {
-        if spec.precision != Precision::Bf16
-            || spec.offload_policy != OffloadPolicy::Resident
-            || spec.load_shape != LoadShape::EagerMaterialization
-        {
-            return Err(Error::Unsupported("MOSS supports resident BF16 official loading; select full-FP32 DMD through explicit MOSS controls. Staging/deferred loading is not implemented".into()));
+        if spec.precision != Precision::Bf16 {
+            return Err(Error::Unsupported("MOSS supports BF16 official loading; select full-FP32 DMD through explicit MOSS controls".into()));
+        }
+        if spec.load_shape == LoadShape::DeferredMaterialization {
+            if spec.offload_policy != OffloadPolicy::Sequential {
+                return Err(Error::Unsupported(
+                    "MOSS DeferredMaterialization requires OffloadPolicy::Sequential".into(),
+                ));
+            }
+            if !spec.adapters.is_empty() {
+                return Err(Error::Unsupported(
+                    "MOSS DeferredMaterialization does not support runtime adapters".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -325,6 +345,7 @@ impl MossImage {
             crate::adapters::estimated_bytes(&spec.adapters, &sources.config)?;
         let (memory, load_peak) = memory_strategy::loaded_admission(
             variant,
+            spec,
             facts,
             custom_adapter_bytes,
             sources.load_staging_bytes()?,
@@ -334,44 +355,26 @@ impl MossImage {
             .iter()
             .map(|adapter| spec.file_pin_for(&adapter.path))
             .collect::<gen_core::Result<Vec<_>>>()?;
-        if sources
-            .working_set_budget()?
-            .is_some_and(|cap| load_peak > cap)
+        let eager_resident = spec.offload_policy == OffloadPolicy::Resident
+            && spec.load_shape == LoadShape::EagerMaterialization;
+        if eager_resident
+            && sources
+                .working_set_budget()?
+                .is_some_and(|cap| load_peak > cap)
         {
             return Err(Error::Unsupported(format!("MOSS resident load requires approximately {load_peak} bytes including source staging, beyond the admitted MLX working set")));
         }
-        let cancel = CancelFlag::new();
-        let encoder = Encoder::load(&sources, &cancel)?;
-        let vae_weights = read_weights(
-            sources
-                .ordinary
-                .iter()
-                .filter(|a| a.relative == "vae/diffusion_pytorch_model.safetensors"),
-            |k| {
-                k.starts_with("decoder.")
-                    || k.starts_with("post_quant_conv.")
-                    || k == "bn.running_mean"
-                    || k == "bn.running_var"
-            },
-            &cancel,
-        )?;
-        let vae = Flux2Vae::from_weights_decode_only(
-            &vae_weights,
-            &Flux2VaeDecoderConfig {
-                block_out_channels: if sources.is_fixture() {
-                    [32; 4]
-                } else {
-                    [96, 192, 384, 384]
-                },
-            },
-        )?;
-        vae_weights.materialize_accessed()?;
-        if !vae_weights.unused_keys().is_empty() {
-            return Err(Error::Unsupported(format!(
-                "unconsumed MOSS VAE tensors {:?}",
-                vae_weights.unused_keys()
-            )));
-        }
+        let components = if eager_resident {
+            let cancel = CancelFlag::new();
+            let encoder = Encoder::load(&sources, &cancel)?;
+            let vae = sources.load_vae(&cancel)?;
+            ResidentComponents {
+                encoder: Some(encoder),
+                vae: Some(vae),
+            }
+        } else {
+            ResidentComponents::default()
+        };
         sources.ensure_unchanged()?;
         Ok(Self {
             variant,
@@ -380,8 +383,7 @@ impl MossImage {
             descriptor: descriptor(variant),
             spec: spec.clone(),
             sources,
-            encoder,
-            vae,
+            components: Mutex::new(components),
             memory,
             edit_report: Mutex::new(None),
             state: Mutex::new(State {
@@ -483,7 +485,7 @@ impl MossImage {
     }
     fn resolve_request_inputs(
         variant: MossImageVariant,
-        _spec: &LoadSpec,
+        spec: &LoadSpec,
         request: &GenerationRequest,
         inputs: MossImageAdvancedInputs<'_>,
     ) -> Result<(MossImageResolved, usize)> {
@@ -496,12 +498,7 @@ impl MossImage {
         if count > 64 {
             return Err(Error::Unsupported("MOSS expanded prompt-batch × image-count exceeds the native 64-output resource limit".into()));
         }
-        if request
-            .memory
-            .is_some_and(|m| m != gen_core::GenerationMemory::default())
-        {
-            return Err(Error::Unsupported("MOSS currently implements resident execution; staging, tiling, chunking, windows and alternate execution policies are unavailable".into()));
-        }
+        let _ = memory_strategy::resolve_request_memory_options(spec, request)?;
         Ok((resolved, count))
     }
     /// Structural request peak for admission, including expanded batches, context, precision assets
@@ -561,15 +558,21 @@ impl MossImage {
         ))
     }
     fn cached_owned_weight_bytes(&self, state: &State) -> u64 {
-        self.encoder
-            .resident_bytes()
-            .saturating_add(self.memory.asset_facts.decoder_bytes)
-            .saturating_add(
-                state
-                    .renderer
-                    .as_ref()
-                    .map_or(0, |(_, renderer)| renderer.resident_bytes()),
-            )
+        let components = self.components.lock().ok();
+        let encoder_bytes = components
+            .as_ref()
+            .and_then(|c| c.encoder.as_ref())
+            .map_or(0, Encoder::resident_bytes);
+        let vae_bytes = components
+            .as_ref()
+            .and_then(|c| c.vae.as_ref())
+            .map_or(0, |_| self.memory.asset_facts.decoder_bytes);
+        encoder_bytes.saturating_add(vae_bytes).saturating_add(
+            state
+                .renderer
+                .as_ref()
+                .map_or(0, |(_, renderer)| renderer.resident_bytes()),
+        )
     }
     fn execute(
         &self,
@@ -674,31 +677,111 @@ impl MossImage {
         check(&request.cancel)?;
         let device_before = selected_stream_device();
         self.sources.ensure_unchanged()?;
+        let mem_opts = memory_strategy::resolve_request_memory_options(&self.spec, request)?;
+        if mem_opts.stream_window_size.is_some() && edit.is_some() {
+            return Err(Error::Unsupported(
+                "MOSS edit requests do not support block-streamed transformer execution".into(),
+            ));
+        }
         let (resolved, count, sources, edit_assets) = self.admit(request, inputs, edit)?;
-        // Only the selected immutable renderer may overlap conditioning activations.
-        if state.release_for_request(resolved.acceleration, edit.is_some()) {
+        if mem_opts.stage_residency {
+            // Warm-cache eviction + Metal cache clear BEFORE loading Phase 1 weights.
+            let evicted_renderer = state.renderer.take();
+            let evicted_components = {
+                let mut components = self
+                    .components
+                    .lock()
+                    .map_err(|_| Error::Msg("MOSS components lock poisoned".into()))?;
+                (components.encoder.take(), components.vae.take())
+            };
+            drop(evicted_renderer);
+            drop(evicted_components);
+            mlx_rs::memory::clear_cache();
+        } else if state.release_for_request(resolved.acceleration, edit.is_some()) {
             self.sources.drain_cache()?;
         }
-        let encode = || self.encode_conditioning(request, inputs, &resolved);
-        let (positive, negative, conditioning) =
-            if needs_prompt_encoding(inputs, resolved.acceleration, resolved.guidance) {
+
+        // Phase 1: Conditioning.
+        let need_text = needs_prompt_encoding(inputs, resolved.acceleration, resolved.guidance);
+        let (positive, negative, conditioning) = if mem_opts.stage_residency {
+            if need_text {
+                progress(Progress::Loading(gen_core::LoadPhase::TextEncoder));
+            }
+            let encode = || -> Result<_> {
+                let staged_encoder = if need_text {
+                    Some(Encoder::load(&self.sources, &request.cancel)?)
+                } else {
+                    None
+                };
+                let out = self.encode_conditioning_with(
+                    staged_encoder.as_ref(),
+                    request,
+                    inputs,
+                    &resolved,
+                )?;
+                drop(staged_encoder);
+                mlx_rs::memory::clear_cache();
+                Ok(out)
+            };
+            if need_text {
                 mlx_gen::gen_core::with_prompt_encoding(progress, encode)?
             } else {
                 encode()?
-            };
+            }
+        } else {
+            let mut components = self
+                .components
+                .lock()
+                .map_err(|_| Error::Msg("MOSS components lock poisoned".into()))?;
+            if need_text && components.encoder.is_none() {
+                components.encoder = Some(Encoder::load(&self.sources, &request.cancel)?);
+            }
+            let encoder_ref = components.encoder.as_ref();
+            let encode = || self.encode_conditioning_with(encoder_ref, request, inputs, &resolved);
+            if need_text {
+                mlx_gen::gen_core::with_prompt_encoding(progress, encode)?
+            } else {
+                encode()?
+            }
+        };
         check(&request.cancel)?;
-        let (edit_renderer, edit_references) = self.prepare_renderer(
-            state,
-            &sources,
-            &resolved,
-            edit.zip(edit_assets.as_ref()),
-            &request.cancel,
-            progress,
-        )?;
+
+        // Phase 2: Denoise (resident or MlxBlockStack streamed, optional attention budget).
+        let (streamed_or_edit_renderer, edit_references) =
+            if let Some(window) = mem_opts.stream_window_size {
+                if mem_opts.stage_residency {
+                    progress(Progress::Loading(gen_core::LoadPhase::Renderer));
+                }
+                let renderer =
+                    sources.transformer_streamed(resolved.acceleration, window, &request.cancel)?;
+                progress(Progress::ConditioningComplete);
+                (Some(renderer), None)
+            } else if mem_opts.stage_residency && edit.is_none() {
+                progress(Progress::Loading(gen_core::LoadPhase::Renderer));
+                let mut renderer = sources.transformer(resolved.acceleration, &request.cancel)?;
+                let custom_reports = crate::adapters::apply_pinned(
+                    &mut renderer,
+                    self.variant,
+                    &self.spec.adapters,
+                    &self.custom_pins,
+                )?;
+                renderer.custom_reports = custom_reports;
+                progress(Progress::ConditioningComplete);
+                (Some(renderer), None)
+            } else {
+                self.prepare_renderer(
+                    state,
+                    &sources,
+                    &resolved,
+                    edit.zip(edit_assets.as_ref()),
+                    &request.cancel,
+                    progress,
+                )?
+            };
         let (noise, samples) = draw_noise(request, inputs, count)?;
         let assets = sources.mode_assets(resolved.acceleration)?;
         let dataspace = load_dataspace(&assets, &resolved, &request.cancel)?;
-        let renderer = match edit_renderer.as_ref() {
+        let renderer = match streamed_or_edit_renderer.as_ref() {
             Some(renderer) => renderer,
             None => {
                 &state
@@ -708,38 +791,77 @@ impl MossImage {
                     .1
             }
         };
-        let latents = if let (Some(edit), Some((references, _))) = (edit, edit_references.as_ref())
-        {
-            crate::edit::EditSampling {
-                transformer: renderer,
-                resolved: &resolved,
-                positive: &positive,
-                negative: &negative,
-                references,
-                use_cache: edit.use_kv_cache,
+        let latents = crate::transformer::with_attention_budget(mem_opts.attn_budget, || {
+            if let (Some(edit), Some((references, _))) = (edit, edit_references.as_ref()) {
+                crate::edit::EditSampling {
+                    transformer: renderer,
+                    resolved: &resolved,
+                    positive: &positive,
+                    negative: &negative,
+                    references,
+                    use_cache: edit.use_kv_cache,
+                }
+                .run(&noise, &request.cancel, progress)
+            } else {
+                Sampling {
+                    transformer: renderer,
+                    resolved: &resolved,
+                    positive: &positive,
+                    negative: &negative,
+                    dataspace: dataspace
+                        .as_ref()
+                        .map(|(q, codes, _)| (q, codes.as_slice())),
+                }
+                .run_with_seed(
+                    &noise,
+                    samples.first().and_then(|s| s.seed).unwrap_or(0),
+                    &request.cancel,
+                    progress,
+                )
             }
-            .run(&noise, &request.cancel, progress)?
+        })?;
+        check(&request.cancel)?;
+        mlx_gen::exec_policy::materialize(&latents)?;
+        let receipts = execution_receipts(&assets, &resolved, dataspace.as_ref(), renderer)?;
+        if mem_opts.stage_residency {
+            drop(streamed_or_edit_renderer);
+            drop(state.renderer.take());
+            mlx_rs::memory::clear_cache();
+        }
+
+        // Phase 3: Decode (optional tiled VAE decode).
+        let output = if mem_opts.stage_residency && inputs.output == MossImageOutputKind::Images {
+            let vae = self.sources.load_vae(&request.cancel)?;
+            let out = self.render_output_with(
+                Some(&vae),
+                &latents,
+                inputs.output,
+                count,
+                request,
+                mem_opts.decode_tiling.as_ref(),
+                progress,
+            )?;
+            drop(vae);
+            mlx_rs::memory::clear_cache();
+            out
         } else {
-            Sampling {
-                transformer: renderer,
-                resolved: &resolved,
-                positive: &positive,
-                negative: &negative,
-                dataspace: dataspace
-                    .as_ref()
-                    .map(|(q, codes, _)| (q, codes.as_slice())),
+            let mut components = self
+                .components
+                .lock()
+                .map_err(|_| Error::Msg("MOSS components lock poisoned".into()))?;
+            if inputs.output == MossImageOutputKind::Images && components.vae.is_none() {
+                components.vae = Some(self.sources.load_vae(&request.cancel)?);
             }
-            .run_with_seed(
-                &noise,
-                samples.first().and_then(|s| s.seed).unwrap_or(0),
-                &request.cancel,
+            self.render_output_with(
+                components.vae.as_ref(),
+                &latents,
+                inputs.output,
+                count,
+                request,
+                mem_opts.decode_tiling.as_ref(),
                 progress,
             )?
         };
-        check(&request.cancel)?;
-        mlx_gen::exec_policy::materialize(&latents)?;
-        let output = self.render_output(&latents, inputs.output, count, request, progress)?;
-        let receipts = execution_receipts(&assets, &resolved, dataspace.as_ref(), renderer)?;
         sources.ensure_unchanged()?;
         check(&request.cancel)?;
         let ExecutionReceipts {
@@ -849,8 +971,9 @@ impl MossImage {
     /// Encode (or take the supplied) positive and CFG-negative conditioning per prompt row,
     /// repeated `count` times per row, with each row's receipt.
     #[allow(clippy::type_complexity)]
-    fn encode_conditioning(
+    fn encode_conditioning_with(
         &self,
+        encoder: Option<&Encoder>,
         request: &GenerationRequest,
         inputs: MossImageAdvancedInputs<'_>,
         resolved: &MossImageResolved,
@@ -871,7 +994,8 @@ impl MossImage {
                 } else {
                     &request.prompt_batch[row]
                 };
-                self.encoder
+                encoder
+                    .ok_or_else(|| Error::Msg("MOSS text encoder not loaded".into()))?
                     .encode(text, resolved.max_sequence_length, &request.cancel)?
             };
             let neg = if resolved.acceleration == MossImageAcceleration::Off
@@ -884,7 +1008,8 @@ impl MossImage {
                         .negative_prompts
                         .map(|p| p[row].as_str())
                         .unwrap_or(request.negative_prompt.as_deref().unwrap_or(""));
-                    self.encoder
+                    encoder
+                        .ok_or_else(|| Error::Msg("MOSS text encoder not loaded".into()))?
                         .encode(text, resolved.max_sequence_length, &request.cancel)?
                 })
             } else {
@@ -953,12 +1078,15 @@ impl MossImage {
     }
 
     /// The requested output: the finite latents read back, or each image decoded through the VAE.
-    fn render_output(
+    #[allow(clippy::too_many_arguments)]
+    fn render_output_with(
         &self,
+        vae: Option<&Flux2Vae>,
         latents: &Array,
         kind: MossImageOutputKind,
         count: usize,
         request: &GenerationRequest,
+        decode_tiling: Option<&mlx_gen::tiling::TilingConfig>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<MossImageAdvancedOutput> {
         Ok(match kind {
@@ -978,13 +1106,18 @@ impl MossImage {
                 }
             }
             MossImageOutputKind::Images => {
+                let vae = vae.ok_or_else(|| Error::Msg("MOSS VAE not loaded".into()))?;
                 progress(Progress::Decoding);
                 let mut images = Vec::new();
                 for i in 0..count {
                     check(&request.cancel)?;
                     let packed = mlx_gen::attention::slice_axis(latents, 0, i as i32, 1)?
                         .transpose_axes(&[0, 2, 3, 1])?;
-                    let decoded = self.vae.decode_packed_latents(&packed)?;
+                    let decoded = if let Some(cfg) = decode_tiling {
+                        vae.decode_packed_latents_tiled(&packed, cfg, Some(&request.cancel))?
+                    } else {
+                        vae.decode_packed_latents(&packed)?
+                    };
                     mlx_gen::exec_policy::materialize(&decoded)?;
                     check(&request.cancel)?;
                     let values = decoded
@@ -1312,6 +1445,19 @@ impl Generator for MossImage {
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         memory_strategy::safety(&self.spec, &self.memory, context)
     }
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        memory_strategy::prepare_execution_with_cleanup(
+            &self.spec,
+            &self.memory,
+            context,
+            mlx_gen::request_scope::MlxScopeCleanup::Device,
+        )
+    }
     fn supports_adapter_reconfiguration(&self) -> bool {
         self.spec.prepared_file_pins().is_finalized()
     }
@@ -1352,6 +1498,7 @@ impl Generator for MossImage {
             let facts = memory_strategy::facts(&self.sources)?;
             let (memory, _) = memory_strategy::loaded_admission(
                 self.variant,
+                &next_spec,
                 facts,
                 bytes,
                 self.sources.load_staging_bytes()?,

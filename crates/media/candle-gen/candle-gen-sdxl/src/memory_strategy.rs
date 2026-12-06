@@ -1009,6 +1009,17 @@ pub(crate) fn snapshot_architecture_facts(
 
 const SDXL_DEFAULT_CALIBRATION_FINGERPRINT: &str = "sdxl-candle-sdxl-staged-decode-attention-v3";
 const SDXL_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+pub const TRANSFORMER_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const SDXL_WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
+    &[gen_core::TransformerComponent::Dit];
+const SDXL_ADDITIONAL_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] =
+    &[gen_core::RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::WhenStrategyImplemented,
+    }];
 const SDXL_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::AssetBytes,
     MemoryFormulaVariable::PixelCount,
@@ -1023,7 +1034,7 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
         resident_only: false,
         surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
-        backend: RouteMemoryBackendSpec::CANDLE_STREAMABLE,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
         staged_residency: RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
         codec: RouteCodecMemorySpec::TilingSupported {
@@ -1041,14 +1052,23 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             clean_base_only: false,
             requires_staged_residency: false,
         },
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
-        additional_prerequisites: &[],
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: SDXL_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: SDXL_ADDITIONAL_PREREQUISITES,
         resident_request_memory: gen_core::ResidentRequestMemory::ExplicitResident,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
             base_variables: SDXL_FORMULA_VARIABLES,
             include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
             include_decode_tile_when_implemented: false,
@@ -1113,6 +1133,7 @@ fn build_contract(
     if surface == SdxlSurface::Bespoke {
         if let Some(mem) = route.structure.memory_contract.as_mut() {
             mem.staged_residency = RouteStagedResidencyMode::Unsupported;
+            mem.block_stack = RouteBlockStackMemorySpec::Unsupported;
         }
     }
     route
@@ -1442,7 +1463,7 @@ pub(crate) fn prepare_admitted_execution(
         device,
         contract,
         context,
-        |plan| plan.with_transformer_blocks(0),
+        |plan| plan.with_transformer_blocks(70),
     )
 }
 
@@ -1511,22 +1532,24 @@ fn advertised_behavior_routes(
         plain(MemoryMode::TextToImage, 0, false),
         plain(MemoryMode::Other("hires".to_owned()), 0, true),
     ];
-    // A control render carries a real ControlNet source, so its overlay identity is `control:1`
-    // on both sides of the comparison rather than absent.
-    let control_spec = spec.clone().with_control(WeightsSource::Dir(PathBuf::from(
-        "/__weights_free__/control",
-    )));
-    let control_overlay = load_overlay_identity(&control_spec);
-    routes.push((
-        gen_core::MemoryBehaviorRoute {
-            mode: MemoryMode::TextToImage,
-            reference_count: 1,
-            use_pid: false,
-            has_phases: false,
-            overlay: control_overlay,
-        },
-        control_spec,
-    ));
+    if strategy != MemoryStrategy::BoundedTransformerResidency {
+        // A control render carries a real ControlNet source, so its overlay identity is `control:1`
+        // on both sides of the comparison rather than absent.
+        let control_spec = spec.clone().with_control(WeightsSource::Dir(PathBuf::from(
+            "/__weights_free__/control",
+        )));
+        let control_overlay = load_overlay_identity(&control_spec);
+        routes.push((
+            gen_core::MemoryBehaviorRoute {
+                mode: MemoryMode::TextToImage,
+                reference_count: 1,
+                use_pid: false,
+                has_phases: false,
+                overlay: control_overlay,
+            },
+            control_spec,
+        ));
+    }
     if route.edit {
         routes.push(plain(MemoryMode::ImageToImage, 1, false));
         routes.push(plain(MemoryMode::Edit, 1, false));
@@ -1534,7 +1557,10 @@ fn advertised_behavior_routes(
         // refuse staged residency (`validate_bespoke_context`) and publish a
         // [`SdxlSurface::Bespoke`] contract that declares that rung `Missing`. Witnessing them
         // under `StagedResidency` would advertise a rung their executor rejects.
-        if strategy != MemoryStrategy::StagedResidency {
+        if !matches!(
+            strategy,
+            MemoryStrategy::StagedResidency | MemoryStrategy::BoundedTransformerResidency
+        ) {
             for mode in [
                 "image_inpaint",
                 "image_detail",

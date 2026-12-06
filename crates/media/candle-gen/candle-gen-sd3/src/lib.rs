@@ -328,12 +328,11 @@ impl Sd3Generator {
             .and_then(|exec| exec.effective_memory_for(req))
             .or(req.memory)
             .unwrap_or_default();
-        if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode, attention chunking, and transformer windowing are Missing",
-                self.model_id()
-            )));
-        }
+        let resolved_memory = memory_strategy::resolve_request_memory_options(
+            self.model_id(),
+            &memory,
+            !self.adapters.is_empty(),
+        )?;
         let pipe = Pipeline::load(
             &self.root,
             &self.device,
@@ -370,7 +369,16 @@ impl Sd3Generator {
                     .ensure_unchanged()
                     .map_err(|error| candle_gen::CandleError::Msg(error.to_string()))
             };
-            pipe.render_staged_planned(req, &run, start_step, on_progress, &verify)?
+            pipe.render_staged_planned(
+                req,
+                &run,
+                start_step,
+                resolved_memory.decode_tiling.as_ref(),
+                resolved_memory.attn_scores_budget,
+                resolved_memory.stream_window_size,
+                on_progress,
+                &verify,
+            )?
         } else {
             let components = self.components(&pipe)?;
             let encoder = if start_step > 0 {
@@ -378,7 +386,15 @@ impl Sd3Generator {
             } else {
                 None
             };
-            pipe.render_planned(req, &run, &components, encoder.as_deref(), on_progress)?
+            pipe.render_planned(
+                req,
+                &run,
+                &components,
+                encoder.as_deref(),
+                resolved_memory.decode_tiling.as_ref(),
+                resolved_memory.attn_scores_budget,
+                on_progress,
+            )?
         };
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
         report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_mmdit")?;

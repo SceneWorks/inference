@@ -771,31 +771,68 @@ pub(crate) fn forward_with_prepared_control(
     prepared: &PreparedControlConditioning,
     control_scale: f64,
 ) -> Result<Tensor> {
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    forward_with_prepared_control_windowed(
+        dit,
+        branch,
+        latent,
+        timestep,
+        prepared,
+        control_scale,
+        crate::transformer::DEFAULT_TRANSFORMER_WINDOW,
+        &cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_with_prepared_control_windowed(
+    dit: &Krea2Transformer,
+    branch: &ControlBranch,
+    latent: &Tensor,
+    timestep: &Tensor,
+    prepared: &PreparedControlConditioning,
+    control_scale: f64,
+    transformer_window: usize,
+    cancel: &candle_gen::gen_core::CancelFlag,
+) -> Result<Tensor> {
     if control_scale == 0.0 {
-        let (mut x, ctx) = dit.forward_pre_main_prepared(latent, timestep, prepared)?;
-        for blk in dit.blocks()? {
-            x = blk.forward(&x, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
-        }
+        let (combined, ctx) = dit.forward_pre_main_prepared(latent, timestep, prepared)?;
+        let x = dit.run_main_blocks_with_hook(
+            combined,
+            &ctx.tvec,
+            &ctx.rcos,
+            &ctx.rsin,
+            transformer_window,
+            cancel,
+            |_j, state| Ok(state),
+        )?;
         return Ok(dit.velocity_out(&x, &ctx)?);
     }
     let (combined, ctx) = dit.forward_pre_main_prepared(latent, timestep, prepared)?;
     let residuals = branch.residuals(&combined, &prepared.ctrl_tokens, &ctx)?;
 
-    let mut x = combined;
-    for (j, blk) in dit.blocks()?.iter().enumerate() {
-        if let Some(r) = branch
-            .residual_index_for_main_block(j)
-            .and_then(|k| residuals.get(k))
-        {
-            let txt = x.narrow(1, 0, ctx.cap_len)?;
-            let img = x.narrow(1, ctx.cap_len, ctx.img_len)?;
-            let scaled = (r * control_scale)?.to_dtype(x.dtype())?;
-            let scaled = branch.apply_clamp(&scaled, &img)?;
-            let img = (img + scaled)?;
-            x = Tensor::cat(&[&txt, &img], 1)?;
-        }
-        x = blk.forward(&x, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
-    }
+    let x = dit.run_main_blocks_with_hook(
+        combined,
+        &ctx.tvec,
+        &ctx.rcos,
+        &ctx.rsin,
+        transformer_window,
+        cancel,
+        |j, state| {
+            if let Some(r) = branch
+                .residual_index_for_main_block(j)
+                .and_then(|k| residuals.get(k))
+            {
+                let txt = state.narrow(1, 0, ctx.cap_len)?;
+                let img = state.narrow(1, ctx.cap_len, ctx.img_len)?;
+                let scaled = (r * control_scale)?.to_dtype(state.dtype())?;
+                let scaled = branch.apply_clamp(&scaled, &img)?;
+                let img = (img + scaled)?;
+                return Ok(Tensor::cat(&[&txt, &img], 1)?);
+            }
+            Ok(state)
+        },
+    )?;
     Ok(dit.velocity_out(&x, &ctx)?)
 }
 
