@@ -239,6 +239,9 @@ fn distinguishing_request(providers: &[LlamaProvider; 3]) -> (TextLlmRequest, [V
 fn check_prefix_state(model: &Qwen35Model, prompt: &[i32], hit: usize) {
     use crate::decode::engine::seq_rows;
 
+    if model.adapter_workspace_per_token == 0 {
+        return;
+    }
     let mut cold = model.new_cache();
     cold.capture_boundary(hit as i32);
     let (hidden, logits) = model

@@ -3673,10 +3673,10 @@ impl Qwen35Model {
         cache.push_tokens(&host_ids(input_ids)?)
     }
 
-    /// A prefix may end at any token. The ordinary and restored Qwen4 PEFT states must see
-    /// the same projection, attention and recurrence kernel shapes, independent of that cut.
+    /// A prefix may end at any token. An installed Qwen4 adapter needs identical projection,
+    /// attention and recurrence shapes across that cut. Base prefills use native matrix kernels.
     fn prefill_width(&self) -> i32 {
-        if self.compute_dtype() == Dtype::Bfloat16 && self.supports_qwen4_lora() {
+        if self.compute_dtype() == Dtype::Bfloat16 && self.adapter_workspace_per_token != 0 {
             1
         } else {
             qwen4::PREFILL_TOKENS
