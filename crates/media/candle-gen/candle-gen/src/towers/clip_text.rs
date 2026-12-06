@@ -266,7 +266,11 @@ fn qembedding_bytes(emb: &QEmbedding) -> usize {
 }
 
 fn adapt_linear_bytes(lin: &AdaptLinear) -> usize {
-    lin.base_qlinear().map_or(0, QLinear::resident_weight_bytes)
+    if let Some(dense) = lin.dense_base() {
+        tensor_storage_bytes(dense.weight()) + dense.bias().map_or(0, tensor_storage_bytes)
+    } else {
+        lin.base_qlinear().map_or(0, QLinear::resident_weight_bytes)
+    }
 }
 
 fn clip_linear_forward(lin: &AdaptLinear, x: &Tensor) -> Result<Tensor> {
@@ -1150,5 +1154,33 @@ mod tests {
             adapted.base_qlinear().and_then(|q| q.native_format_id()),
             Some("fp8-e4m3-scalar-v1")
         );
+    }
+
+    #[test]
+    fn resident_weight_bytes_counts_dense_var_builder_linears() {
+        let cfg = ClipTextConfig {
+            vocab_size: 16,
+            embed_dim: 8,
+            activation: ClipActivation::QuickGelu,
+            intermediate_size: 16,
+            max_position_embeddings: 4,
+            pad_with: None,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            projection_dim: 8,
+            layer_norm_eps: CLIP_LN_EPS,
+        };
+        let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+        let tower = ClipTextTower::from_var_builder(&cfg, vb, ClipStorage::Dense).unwrap();
+
+        let elem = DType::F32.size_in_bytes();
+        let emb_bytes = (cfg.vocab_size + cfg.max_position_embeddings) * cfg.embed_dim * elem;
+        let ln_bytes = 2 * cfg.embed_dim * elem;
+        let attn_bytes = 4 * (cfg.embed_dim * cfg.embed_dim + cfg.embed_dim) * elem;
+        let mlp_bytes = ((cfg.embed_dim * cfg.intermediate_size + cfg.intermediate_size)
+            + (cfg.intermediate_size * cfg.embed_dim + cfg.embed_dim))
+            * elem;
+        let expected = emb_bytes + 3 * ln_bytes + attn_bytes + mlp_bytes;
+        assert_eq!(tower.resident_weight_bytes(), expected);
     }
 }

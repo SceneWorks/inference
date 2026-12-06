@@ -142,26 +142,51 @@ impl Sam3VideoModel {
     }
 
     /// Load the video model with an explicit [`Sam3Precision`] policy (OPT-24 / SW-7451): verifies
-    /// `w.dtype()` matches `precision.compute_dtype()`, builds the shared-backbone model, and
-    /// selectively folds non-backbone heads (segmenter + tracker heads) to `Q8_0` when `precision`
-    /// requests selective Q8 (never quantizing the `sc-6361` PE ViT vision backbone).
+    /// `w.dtype()` matches either `precision.effective_for_device(dev).compute_dtype()` (paired
+    /// `Weights::from_*_with_precision` fallback on CPU/Metal) or `precision.compute_dtype()`
+    /// (explicit CPU BF16 weights), builds the shared-backbone model, and selectively folds
+    /// non-backbone heads (segmenter + tracker heads) to `Q8_0` when `precision` requests
+    /// selective Q8 (never quantizing the `sc-6361` PE ViT vision backbone).
     pub fn from_weights_with_precision(
         w: &crate::Weights,
         precision: Sam3Precision,
     ) -> Result<Self> {
-        if w.dtype() != precision.compute_dtype() {
-            return Err(CandleError::Msg(format!(
-                "sam3 video model precision {:?} expects weights in {:?}, got {:?}",
-                precision,
-                precision.compute_dtype(),
-                w.dtype()
-            )));
-        }
+        let effective =
+            crate::common::validate_weights_for_precision(w, precision, "sam3 video model")?;
         let mut model = Self::from_weights(w)?;
-        if let Some(quant) = precision.heads_quant() {
+        if let Some(quant) = effective.heads_quant() {
             model.quantize_selective(quant)?;
         }
         Ok(model)
+    }
+
+    /// Load the video model with explicit per-module configs sharing one PE [`Backbone`] (used by
+    /// synthetic tiny-architecture parity proofs).
+    #[cfg(test)]
+    pub(crate) fn from_weights_with_configs(
+        w: &crate::Weights,
+        vision_cfg: &Sam3VisionConfig,
+        text_cfg: &crate::config::Sam3TextConfig,
+        geo_cfg: &crate::config::Sam3GeometryConfig,
+        detr_cfg: &crate::config::Sam3DetrConfig,
+    ) -> Result<Self> {
+        let backbone = Arc::new(Backbone::from_weights(
+            w,
+            "detector_model.vision_encoder.backbone",
+            vision_cfg,
+        )?);
+        Ok(Self {
+            segmenter: Sam3ImageSegmenter::from_weights_with_backbone_and_configs(
+                w,
+                backbone.clone(),
+                vision_cfg,
+                text_cfg,
+                geo_cfg,
+                detr_cfg,
+            )?,
+            tracker: Sam3Tracker::from_weights_with_backbone_and_config(w, backbone, vision_cfg)?,
+            session: SessionState::default(),
+        })
     }
 
     /// Affine-quantize the whole video model to Q4/Q8. The PE backbone is shared (one `Arc`) between

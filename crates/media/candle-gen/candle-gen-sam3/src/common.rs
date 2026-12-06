@@ -44,6 +44,7 @@ fn sam3_sensitive_f32_key(key: &str) -> bool {
     key.contains("layer_norm")
         || key.contains(".norms.")
         || key.contains("out_norm")
+        || key.contains("prompt_cross_attn_norm")
         || key.contains("reference_points")
         || key.contains(".box_head.")
         || key.contains(".presence_head.")
@@ -140,6 +141,11 @@ impl Weights {
         self.1
     }
 
+    /// Device this weight map is resident on (`None` only for an empty map).
+    pub fn device(&self) -> Option<&Device> {
+        self.0.device()
+    }
+
     /// Fetch `key` coerced to this weight map's compute [`Self::dtype`].
     pub fn require(&self, key: &str) -> Result<Tensor> {
         let tensor = self.0.require(key)?;
@@ -163,6 +169,32 @@ impl Weights {
     pub(crate) fn inner(&self) -> &candle_gen::Weights {
         &self.0
     }
+}
+
+/// Validate that `w` satisfies `precision` (accounting for device fallback via
+/// [`Sam3Precision::effective_for_device`]) and return the resolved effective precision.
+///
+/// Accepts either `effective.compute_dtype()` (the paired [`Weights::from_file_with_precision`] /
+/// [`Weights::from_dir_with_precision`] CPU/Metal fallback) or `precision.compute_dtype()`
+/// (explicit CPU BF16 weights loaded via [`Weights::from_file_dtype`] for deterministic parity
+/// proofs), while rejecting genuine mismatches such as BF16 weights with `Sam3Precision::F32` or
+/// F32 weights with `Sam3Precision::Bf16` on CUDA.
+pub(crate) fn validate_weights_for_precision(
+    w: &Weights,
+    precision: Sam3Precision,
+    component: &str,
+) -> Result<Sam3Precision> {
+    let effective = w
+        .device()
+        .map_or(precision, |d| precision.effective_for_device(d));
+    if w.dtype() != effective.compute_dtype() && w.dtype() != precision.compute_dtype() {
+        return Err(CandleError::Msg(format!(
+            "{component} precision {precision:?} expects weights in {:?}, got {:?}",
+            effective.compute_dtype(),
+            w.dtype()
+        )));
+    }
+    Ok(effective)
 }
 
 /// Exact storage bytes for a single dense tensor.
@@ -661,12 +693,15 @@ mod tests {
         let fallback_w =
             Weights::from_file_with_precision(&path, &Device::Cpu, Sam3Precision::Bf16).unwrap();
         assert_eq!(fallback_w.dtype(), DType::F32);
+        assert!(matches!(fallback_w.device(), Some(Device::Cpu)));
         assert_eq!(fallback_w.require("w.weight").unwrap().dtype(), DType::F32);
 
         // Explicit `from_file_dtype(..., BF16)` loads BF16 directly while `require_f32` upcasts,
-        // and sensitive F32 keys (e.g. DETR `reference_points`) stay full unrounded F32 on load.
+        // and sensitive F32 keys (e.g. DETR `reference_points` and mask `prompt_cross_attn_norm`)
+        // stay full unrounded F32 on load.
         let bf16_w = Weights::from_file_dtype(&path, &Device::Cpu, DType::BF16).unwrap();
         assert_eq!(bf16_w.dtype(), DType::BF16);
+        assert!(matches!(bf16_w.device(), Some(Device::Cpu)));
         assert_eq!(bf16_w.require("w.weight").unwrap().dtype(), DType::BF16);
         assert_eq!(bf16_w.require_f32("w.weight").unwrap().dtype(), DType::F32);
 
@@ -675,6 +710,10 @@ mod tests {
         // -0.6000000 rounds to -0.6015625 if sent through BF16; sensitive keys stay exact F32.
         mixed.insert(
             "detector_model.detr_decoder.reference_points.weight".to_string(),
+            Tensor::new(&[-0.6f32], &Device::Cpu).unwrap(),
+        );
+        mixed.insert(
+            "detector_model.mask_decoder.prompt_cross_attn_norm.weight".to_string(),
             Tensor::new(&[-0.6f32], &Device::Cpu).unwrap(),
         );
         mixed.insert(
@@ -691,6 +730,15 @@ mod tests {
                 .unwrap(),
             vec![-0.6f32],
             "sensitive DETR reference_points must remain unrounded F32 under BF16 load"
+        );
+        assert_eq!(
+            mixed_w
+                .require_f32("detector_model.mask_decoder.prompt_cross_attn_norm.weight")
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            vec![-0.6f32],
+            "sensitive mask prompt_cross_attn_norm must remain unrounded F32 under BF16 load"
         );
         assert_eq!(
             mixed_w

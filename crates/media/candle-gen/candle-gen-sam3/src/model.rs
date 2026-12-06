@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::Quant;
-use candle_gen::{CandleError, Result};
+use candle_gen::Result;
 
 use crate::config::{Sam3DetrConfig, Sam3GeometryConfig, Sam3TextConfig, Sam3VisionConfig};
 use crate::detr::sine_position_embedding_flat;
@@ -59,24 +59,19 @@ impl Sam3ImageSegmenter {
     }
 
     /// Load the segmenter with an explicit [`Sam3Precision`] policy (OPT-24 / SW-7451): verifies
-    /// `w.dtype()` matches `precision.compute_dtype()`, builds the model, and selectively folds
-    /// non-backbone heads (CLIP text tower, DETR detector, geometry encoder, mask head) to `Q8_0`
-    /// when `precision` requests selective Q8 (never quantizing the `sc-6361` PE ViT vision
-    /// backbone).
+    /// `w.dtype()` matches either `precision.effective_for_device(dev).compute_dtype()` (paired
+    /// `Weights::from_*_with_precision` fallback on CPU/Metal) or `precision.compute_dtype()`
+    /// (explicit CPU BF16 weights), builds the model, and selectively folds non-backbone heads
+    /// (CLIP text tower, DETR detector, geometry encoder, mask head) to `Q8_0` when `precision`
+    /// requests selective Q8 (never quantizing the `sc-6361` PE ViT vision backbone).
     pub fn from_weights_with_precision(
         w: &crate::Weights,
         precision: Sam3Precision,
     ) -> Result<Self> {
-        if w.dtype() != precision.compute_dtype() {
-            return Err(CandleError::Msg(format!(
-                "sam3 segmenter precision {:?} expects weights in {:?}, got {:?}",
-                precision,
-                precision.compute_dtype(),
-                w.dtype()
-            )));
-        }
+        let effective =
+            crate::common::validate_weights_for_precision(w, precision, "sam3 segmenter")?;
         let mut seg = Self::from_weights(w)?;
-        if let Some(quant) = precision.heads_quant() {
+        if let Some(quant) = effective.heads_quant() {
             seg.quantize_selective(quant)?;
         }
         Ok(seg)
@@ -122,28 +117,47 @@ impl Sam3ImageSegmenter {
         w: &crate::Weights,
         backbone: Arc<Backbone>,
     ) -> Result<Self> {
-        let detr_cfg = Sam3DetrConfig::sam3();
-        let geo_cfg = Sam3GeometryConfig::sam3();
+        Self::from_weights_with_backbone_and_configs(
+            w,
+            backbone,
+            &Sam3VisionConfig::sam3(),
+            &Sam3TextConfig::sam3(),
+            &Sam3GeometryConfig::sam3(),
+            &Sam3DetrConfig::sam3(),
+        )
+    }
+
+    /// Load the segmenter reusing an already-loaded PE [`Backbone`] with explicit per-module
+    /// configs (used by [`Self::from_weights_with_backbone`] and synthetic tiny-architecture
+    /// video-model parity proofs).
+    pub(crate) fn from_weights_with_backbone_and_configs(
+        w: &crate::Weights,
+        backbone: Arc<Backbone>,
+        vision_cfg: &Sam3VisionConfig,
+        text_cfg: &Sam3TextConfig,
+        geo_cfg: &Sam3GeometryConfig,
+        detr_cfg: &Sam3DetrConfig,
+    ) -> Result<Self> {
         Ok(Self {
             vision: Sam3VisionEncoder::from_weights_with_backbone(
                 w,
                 "detector_model.vision_encoder",
-                &Sam3VisionConfig::sam3(),
+                vision_cfg,
                 backbone,
             )?,
             text: Sam3TextEncoder::from_weights(
                 w,
                 "detector_model.text_encoder.text_model",
                 "detector_model.text_projection",
-                &Sam3TextConfig::sam3(),
+                text_cfg,
             )?,
             geometry: Sam3GeometryEncoder::from_weights(
                 w,
                 "detector_model.geometry_encoder",
-                &geo_cfg,
+                geo_cfg,
             )?,
-            detector: Sam3Detector::from_weights(w, "detector_model", &detr_cfg)?,
-            mask_head: Sam3MaskHead::from_weights(w, "detector_model", &detr_cfg)?,
+            detector: Sam3Detector::from_weights(w, "detector_model", detr_cfg)?,
+            mask_head: Sam3MaskHead::from_weights(w, "detector_model", detr_cfg)?,
             geo_hidden_size: geo_cfg.hidden_size,
         })
     }
@@ -399,6 +413,7 @@ mod tests {
 
     use super::*;
     use crate::Weights;
+    use candle_gen::CandleError;
 
     fn tiny_configs() -> (
         Sam3VisionConfig,
@@ -941,7 +956,310 @@ mod tests {
         }
         ck.put_ln(&format!("{mp}.prompt_cross_attn_norm"), d.hidden_size);
 
+        // --- Tracker neck + tracker model (for Sam3Tracker / Sam3VideoModel parity) ---
+        append_tiny_tracker_weights(&mut ck, v);
+
         safetensors::save(&ck.map, path).unwrap();
+    }
+
+    fn append_tiny_tracker_weights(ck: &mut TinyCkpt, v: &Sam3VisionConfig) {
+        const TRK_HIDDEN: usize = 256;
+        const TRK_MEM_CH: usize = 64;
+
+        // Tracker FPN neck (same scale_factors as detector neck, 256-channel tracker hidden).
+        for (i, &scale) in v.scale_factors.iter().enumerate() {
+            let fp = format!("tracker_neck.fpn_layers.{i}");
+            let code = (scale * 2.0).round() as i32;
+            let in_c = match code {
+                8 => {
+                    ck.put(
+                        format!("{fp}.scale_layers.0.weight"),
+                        &[v.hidden_size, v.hidden_size / 2, 2, 2],
+                        0.08,
+                    );
+                    ck.put_const(
+                        format!("{fp}.scale_layers.0.bias"),
+                        &[v.hidden_size / 2],
+                        0.0,
+                    );
+                    ck.put(
+                        format!("{fp}.scale_layers.2.weight"),
+                        &[v.hidden_size / 2, v.hidden_size / 4, 2, 2],
+                        0.08,
+                    );
+                    ck.put_const(
+                        format!("{fp}.scale_layers.2.bias"),
+                        &[v.hidden_size / 4],
+                        0.0,
+                    );
+                    v.hidden_size / 4
+                }
+                4 => {
+                    ck.put(
+                        format!("{fp}.scale_layers.0.weight"),
+                        &[v.hidden_size, v.hidden_size / 2, 2, 2],
+                        0.08,
+                    );
+                    ck.put_const(
+                        format!("{fp}.scale_layers.0.bias"),
+                        &[v.hidden_size / 2],
+                        0.0,
+                    );
+                    v.hidden_size / 2
+                }
+                _ => v.hidden_size,
+            };
+            ck.put(
+                format!("{fp}.proj1.weight"),
+                &[TRK_HIDDEN, in_c, 1, 1],
+                0.08,
+            );
+            ck.put_const(format!("{fp}.proj1.bias"), &[TRK_HIDDEN], 0.0);
+            ck.put(
+                format!("{fp}.proj2.weight"),
+                &[TRK_HIDDEN, TRK_HIDDEN, 3, 3],
+                0.05,
+            );
+            ck.put_const(format!("{fp}.proj2.bias"), &[TRK_HIDDEN], 0.0);
+        }
+
+        let tm = "tracker_model";
+        let md = format!("{tm}.mask_decoder");
+        ck.put(
+            format!("{md}.conv_s0.weight"),
+            &[32, TRK_HIDDEN, 1, 1],
+            0.05,
+        );
+        ck.put_const(format!("{md}.conv_s0.bias"), &[32], 0.0);
+        ck.put(
+            format!("{md}.conv_s1.weight"),
+            &[64, TRK_HIDDEN, 1, 1],
+            0.05,
+        );
+        ck.put_const(format!("{md}.conv_s1.bias"), &[64], 0.0);
+
+        // Prompt encoder.
+        let pe = format!("{tm}.prompt_encoder");
+        ck.put(
+            format!("{pe}.shared_embedding.positional_embedding"),
+            &[2, TRK_HIDDEN / 2],
+            0.5,
+        );
+        ck.put(format!("{pe}.point_embed.weight"), &[4, TRK_HIDDEN], 0.08);
+        ck.put(
+            format!("{pe}.not_a_point_embed.weight"),
+            &[1, TRK_HIDDEN],
+            0.08,
+        );
+        ck.put(format!("{pe}.no_mask_embed.weight"), &[1, TRK_HIDDEN], 0.08);
+        let me = format!("{pe}.mask_embed");
+        ck.put(format!("{me}.conv1.weight"), &[4, 1, 2, 2], 0.08);
+        ck.put_const(format!("{me}.conv1.bias"), &[4], 0.0);
+        ck.put_ln(&format!("{me}.layer_norm1"), 4);
+        ck.put(format!("{me}.conv2.weight"), &[16, 4, 2, 2], 0.08);
+        ck.put_const(format!("{me}.conv2.bias"), &[16], 0.0);
+        ck.put_ln(&format!("{me}.layer_norm2"), 16);
+        ck.put(format!("{me}.conv3.weight"), &[TRK_HIDDEN, 16, 1, 1], 0.08);
+        ck.put_const(format!("{me}.conv3.bias"), &[TRK_HIDDEN], 0.0);
+
+        // Two-way mask decoder.
+        let tr = format!("{md}.transformer");
+        for i in 0..2 {
+            let lp = format!("{tr}.layers.{i}");
+            for p in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                ck.put_lin(&format!("{lp}.self_attn.{p}"), TRK_HIDDEN, TRK_HIDDEN, 0.05);
+            }
+            for attn in ["cross_attn_token_to_image", "cross_attn_image_to_token"] {
+                for p in ["q_proj", "k_proj", "v_proj"] {
+                    ck.put_lin(&format!("{lp}.{attn}.{p}"), 128, TRK_HIDDEN, 0.05);
+                }
+                ck.put_lin(&format!("{lp}.{attn}.o_proj"), TRK_HIDDEN, 128, 0.05);
+            }
+            ck.put_lin(&format!("{lp}.mlp.proj_in"), 128, TRK_HIDDEN, 0.05);
+            ck.put_lin(&format!("{lp}.mlp.proj_out"), TRK_HIDDEN, 128, 0.05);
+            for n in 1..=4 {
+                ck.put_ln(&format!("{lp}.layer_norm{n}"), TRK_HIDDEN);
+            }
+        }
+        for p in ["q_proj", "k_proj", "v_proj"] {
+            ck.put_lin(
+                &format!("{tr}.final_attn_token_to_image.{p}"),
+                128,
+                TRK_HIDDEN,
+                0.05,
+            );
+        }
+        ck.put_lin(
+            &format!("{tr}.final_attn_token_to_image.o_proj"),
+            TRK_HIDDEN,
+            128,
+            0.05,
+        );
+        ck.put_ln(&format!("{tr}.layer_norm_final_attn"), TRK_HIDDEN);
+
+        ck.put(format!("{md}.iou_token.weight"), &[1, TRK_HIDDEN], 0.08);
+        ck.put(format!("{md}.mask_tokens.weight"), &[4, TRK_HIDDEN], 0.08);
+        ck.put(
+            format!("{md}.obj_score_token.weight"),
+            &[1, TRK_HIDDEN],
+            0.08,
+        );
+        // Transposed convs use IOHW layout [in_c, out_c, kh, kw].
+        ck.put(
+            format!("{md}.upscale_conv1.weight"),
+            &[TRK_HIDDEN, 64, 2, 2],
+            0.05,
+        );
+        ck.put_const(format!("{md}.upscale_conv1.bias"), &[64], 0.0);
+        ck.put_ln(&format!("{md}.upscale_layer_norm"), 64);
+        ck.put(format!("{md}.upscale_conv2.weight"), &[64, 32, 2, 2], 0.05);
+        ck.put_const(format!("{md}.upscale_conv2.bias"), &[32], 0.15);
+
+        for i in 0..4 {
+            let hp = format!("{md}.output_hypernetworks_mlps.{i}");
+            ck.put_lin(&format!("{hp}.proj_in"), 64, TRK_HIDDEN, 0.05);
+            ck.put_lin(&format!("{hp}.layers.0"), 64, 64, 0.05);
+            ck.put(format!("{hp}.proj_out.weight"), &[32, 64], 0.05);
+            // Positive bias keeps foreground mask logits well above zero so binary mask IoU is
+            // non-trivial and away from sign-flip boundaries.
+            ck.put_const(format!("{hp}.proj_out.bias"), &[32], 0.35);
+        }
+        let ip = format!("{md}.iou_prediction_head");
+        ck.put_lin(&format!("{ip}.proj_in"), 64, TRK_HIDDEN, 0.04);
+        ck.put_lin(&format!("{ip}.layers.0"), 64, 64, 0.04);
+        ck.put(format!("{ip}.proj_out.weight"), &[4, 64], 0.02);
+        ck.map.insert(
+            format!("{ip}.proj_out.bias"),
+            Tensor::from_vec(vec![0.1f32, 0.2, 2.5, 0.3], &[4], &Device::Cpu).unwrap(),
+        );
+        let op = format!("{md}.pred_obj_score_head");
+        ck.put_lin(&format!("{op}.proj_in"), 64, TRK_HIDDEN, 0.04);
+        ck.put_lin(&format!("{op}.layers.0"), 64, 64, 0.04);
+        ck.put(format!("{op}.proj_out.weight"), &[1, 64], 0.02);
+        ck.put_const(format!("{op}.proj_out.bias"), &[1], 3.0);
+
+        // Shared image embedding & memory encoder.
+        ck.put(
+            format!("{tm}.shared_image_embedding.positional_embedding"),
+            &[2, TRK_HIDDEN / 2],
+            0.5,
+        );
+        ck.put(
+            format!("{tm}.no_memory_embedding"),
+            &[1, 1, TRK_HIDDEN],
+            0.05,
+        );
+        let menc = format!("{tm}.memory_encoder");
+        let ds_ch = [(1usize, 4usize), (4, 16), (16, 64), (64, TRK_HIDDEN)];
+        for (i, (ic, oc)) in ds_ch.into_iter().enumerate() {
+            let lp = format!("{menc}.mask_downsampler.layers.{i}");
+            ck.put(format!("{lp}.conv.weight"), &[oc, ic, 3, 3], 0.05);
+            ck.put_const(format!("{lp}.conv.bias"), &[oc], 0.0);
+            ck.put_ln(&format!("{lp}.layer_norm"), oc);
+        }
+        ck.put(
+            format!("{menc}.mask_downsampler.final_conv.weight"),
+            &[TRK_HIDDEN, TRK_HIDDEN, 1, 1],
+            0.05,
+        );
+        ck.put_const(
+            format!("{menc}.mask_downsampler.final_conv.bias"),
+            &[TRK_HIDDEN],
+            0.0,
+        );
+        ck.put(
+            format!("{menc}.feature_projection.weight"),
+            &[TRK_HIDDEN, TRK_HIDDEN, 1, 1],
+            0.05,
+        );
+        ck.put_const(
+            format!("{menc}.feature_projection.bias"),
+            &[TRK_HIDDEN],
+            0.0,
+        );
+        for i in 0..2 {
+            let lp = format!("{menc}.memory_fuser.layers.{i}");
+            ck.put(
+                format!("{lp}.depthwise_conv.weight"),
+                &[TRK_HIDDEN, 1, 7, 7],
+                0.04,
+            );
+            ck.put_const(format!("{lp}.depthwise_conv.bias"), &[TRK_HIDDEN], 0.0);
+            ck.put_ln(&format!("{lp}.layer_norm"), TRK_HIDDEN);
+            ck.put_lin(&format!("{lp}.pointwise_conv1"), 64, TRK_HIDDEN, 0.05);
+            ck.put_lin(&format!("{lp}.pointwise_conv2"), TRK_HIDDEN, 64, 0.05);
+            ck.put_const(format!("{lp}.scale"), &[TRK_HIDDEN], 1.0);
+        }
+        ck.put(
+            format!("{menc}.projection.weight"),
+            &[TRK_MEM_CH, TRK_HIDDEN, 1, 1],
+            0.05,
+        );
+        ck.put_const(format!("{menc}.projection.bias"), &[TRK_MEM_CH], 0.0);
+        ck.put(
+            format!("{tm}.occlusion_spatial_embedding_parameter"),
+            &[1, TRK_MEM_CH],
+            0.05,
+        );
+
+        // Memory attention (4 layers, head_dim = 256, kv_in = 64 for cross_attn_image).
+        let ma = format!("{tm}.memory_attention");
+        for i in 0..4 {
+            let lp = format!("{ma}.layers.{i}");
+            for p in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                ck.put_lin(&format!("{lp}.self_attn.{p}"), TRK_HIDDEN, TRK_HIDDEN, 0.05);
+            }
+            ck.put_lin(
+                &format!("{lp}.cross_attn_image.q_proj"),
+                TRK_HIDDEN,
+                TRK_HIDDEN,
+                0.05,
+            );
+            ck.put_lin(
+                &format!("{lp}.cross_attn_image.k_proj"),
+                TRK_HIDDEN,
+                TRK_MEM_CH,
+                0.05,
+            );
+            ck.put_lin(
+                &format!("{lp}.cross_attn_image.v_proj"),
+                TRK_HIDDEN,
+                TRK_MEM_CH,
+                0.05,
+            );
+            ck.put_lin(
+                &format!("{lp}.cross_attn_image.o_proj"),
+                TRK_HIDDEN,
+                TRK_HIDDEN,
+                0.05,
+            );
+            for n in 1..=3 {
+                ck.put_ln(&format!("{lp}.layer_norm{n}"), TRK_HIDDEN);
+            }
+            ck.put_lin(&format!("{lp}.linear1"), 64, TRK_HIDDEN, 0.05);
+            ck.put_lin(&format!("{lp}.linear2"), TRK_HIDDEN, 64, 0.05);
+        }
+        ck.put_ln(&format!("{ma}.layer_norm"), TRK_HIDDEN);
+
+        // Object pointer + temporal pos projections + mask downsample.
+        let opp = format!("{tm}.object_pointer_proj");
+        ck.put_lin(&format!("{opp}.proj_in"), 64, TRK_HIDDEN, 0.05);
+        ck.put_lin(&format!("{opp}.layers.0"), 64, 64, 0.05);
+        ck.put_lin(&format!("{opp}.proj_out"), TRK_HIDDEN, 64, 0.05);
+        ck.put(format!("{tm}.no_object_pointer"), &[1, TRK_HIDDEN], 0.05);
+        ck.put(
+            format!("{tm}.memory_temporal_positional_encoding"),
+            &[7, 1, 1, TRK_MEM_CH],
+            0.05,
+        );
+        ck.put_lin(
+            &format!("{tm}.temporal_positional_encoding_projection_layer"),
+            TRK_MEM_CH,
+            TRK_HIDDEN,
+            0.05,
+        );
+        ck.put(format!("{tm}.mask_downsample.weight"), &[1, 1, 4, 4], 0.05);
+        ck.put_const(format!("{tm}.mask_downsample.bias"), &[1], 0.0);
     }
 
     fn box_iou_xyxy(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -974,6 +1292,20 @@ mod tests {
         seg
     }
 
+    fn build_tiny_video_model(
+        path: &Path,
+        device: &Device,
+        precision: Sam3Precision,
+    ) -> crate::Sam3VideoModel {
+        let (v, t, g, d) = tiny_configs();
+        let w = Weights::from_file_dtype(path, device, precision.compute_dtype()).unwrap();
+        let mut vid = crate::Sam3VideoModel::from_weights_with_configs(&w, &v, &t, &g, &d).unwrap();
+        if let Some(q) = precision.heads_quant() {
+            vid.quantize_selective(q).unwrap();
+        }
+        vid
+    }
+
     fn assert_all_finite(t: &Tensor, label: &str) {
         let vals = t
             .to_dtype(DType::F32)
@@ -989,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn from_weights_with_precision_rejects_dtype_mismatch() {
+    fn from_weights_with_precision_accepts_cpu_fallback_and_rejects_mismatch() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sam3_mismatch.safetensors");
         let mut map = HashMap::new();
@@ -999,30 +1331,74 @@ mod tests {
         );
         safetensors::save(&map, &path).unwrap();
 
-        let w_f32 = Weights::from_file(&path, &Device::Cpu).unwrap();
-        match Sam3ImageSegmenter::from_weights_with_precision(&w_f32, Sam3Precision::Bf16) {
-            Err(CandleError::Msg(msg)) => {
-                assert!(msg.contains("expects weights in BF16"), "got: {msg}");
+        // 1. Genuine mismatch: BF16 weights passed with F32 / F32SelectiveQ8 must be rejected.
+        let w_bf16 = Weights::from_file_dtype(&path, &Device::Cpu, DType::BF16).unwrap();
+        for precision in [Sam3Precision::F32, Sam3Precision::F32SelectiveQ8] {
+            match Sam3ImageSegmenter::from_weights_with_precision(&w_bf16, precision) {
+                Err(CandleError::Msg(msg)) => {
+                    assert!(
+                        msg.contains("expects weights in F32") && msg.contains("got BF16"),
+                        "segmenter {precision:?}: got {msg}"
+                    );
+                }
+                Err(other) => panic!("expected segmenter dtype mismatch Msg, got {other:?}"),
+                Ok(_) => panic!("expected segmenter dtype mismatch error"),
             }
-            Err(other) => panic!("expected dtype mismatch Msg, got {other:?}"),
-            Ok(_) => panic!("expected dtype mismatch error"),
+            match crate::Sam3Tracker::from_weights_with_precision(&w_bf16, precision) {
+                Err(CandleError::Msg(msg)) => {
+                    assert!(
+                        msg.contains("expects weights in F32") && msg.contains("got BF16"),
+                        "tracker {precision:?}: got {msg}"
+                    );
+                }
+                Err(other) => panic!("expected tracker dtype mismatch Msg, got {other:?}"),
+                Ok(_) => panic!("expected tracker dtype mismatch error"),
+            }
+            match crate::Sam3VideoModel::from_weights_with_precision(&w_bf16, precision) {
+                Err(CandleError::Msg(msg)) => {
+                    assert!(
+                        msg.contains("expects weights in F32") && msg.contains("got BF16"),
+                        "video {precision:?}: got {msg}"
+                    );
+                }
+                Err(other) => panic!("expected video dtype mismatch Msg, got {other:?}"),
+                Ok(_) => panic!("expected video dtype mismatch error"),
+            }
         }
-        match crate::Sam3Tracker::from_weights_with_precision(&w_f32, Sam3Precision::Bf16) {
-            Err(CandleError::Msg(msg)) => {
-                assert!(msg.contains("expects weights in BF16"), "got: {msg}");
+
+        // 2. Paired CPU fallback (`Weights::from_file_with_precision` loads F32 on CPU for Bf16 /
+        // Bf16SelectiveQ8) and explicit CPU BF16 weights must both pass the precision gate (failing
+        // later on missing checkpoint keys rather than dtype mismatch).
+        for precision in [Sam3Precision::Bf16, Sam3Precision::Bf16SelectiveQ8] {
+            let w_paired =
+                Weights::from_file_with_precision(&path, &Device::Cpu, precision).unwrap();
+            assert_eq!(w_paired.dtype(), DType::F32);
+            for (tag, w) in [
+                ("paired_cpu_fallback", &w_paired),
+                ("explicit_cpu_bf16", &w_bf16),
+            ] {
+                let seg_err = Sam3ImageSegmenter::from_weights_with_precision(w, precision)
+                    .err()
+                    .expect("dummy 1-key checkpoint fails later on missing keys");
+                assert!(
+                    !seg_err.to_string().contains("expects weights in"),
+                    "segmenter {tag} {precision:?} unexpectedly rejected precision: {seg_err}"
+                );
+                let trk_err = crate::Sam3Tracker::from_weights_with_precision(w, precision)
+                    .err()
+                    .expect("dummy 1-key checkpoint fails later on missing keys");
+                assert!(
+                    !trk_err.to_string().contains("expects weights in"),
+                    "tracker {tag} {precision:?} unexpectedly rejected precision: {trk_err}"
+                );
+                let vid_err = crate::Sam3VideoModel::from_weights_with_precision(w, precision)
+                    .err()
+                    .expect("dummy 1-key checkpoint fails later on missing keys");
+                assert!(
+                    !vid_err.to_string().contains("expects weights in"),
+                    "video {tag} {precision:?} unexpectedly rejected precision: {vid_err}"
+                );
             }
-            Err(other) => panic!("expected tracker dtype mismatch Msg, got {other:?}"),
-            Ok(_) => panic!("expected tracker dtype mismatch error"),
-        }
-        match crate::Sam3VideoModel::from_weights_with_precision(
-            &w_f32,
-            Sam3Precision::Bf16SelectiveQ8,
-        ) {
-            Err(CandleError::Msg(msg)) => {
-                assert!(msg.contains("expects weights in BF16"), "got: {msg}");
-            }
-            Err(other) => panic!("expected video dtype mismatch Msg, got {other:?}"),
-            Ok(_) => panic!("expected video dtype mismatch error"),
         }
     }
 
@@ -1217,6 +1593,10 @@ mod tests {
                 0.5,
             )
             .unwrap();
+        assert!(
+            !f32_massive.is_empty(),
+            "synthetic F32 massive-activation stress test must detect at least one instance"
+        );
         for (label, seg) in [("bf16", &bf16_seg), ("bf16_selective_q8", &bf16_sq8_seg)] {
             let got = seg
                 .segment(
@@ -1237,6 +1617,161 @@ mod tests {
                     "{label} massive-act parity failed: box_iou={b_iou:.5} mask_iou={m_iou:.5}"
                 );
             }
+        }
+
+        // Sam3Tracker & Sam3VideoModel BF16 + Bf16SelectiveQ8 forward parity and shared-backbone
+        // non-double-counting resident_weight_bytes() verification.
+        let f32_vid = build_tiny_video_model(&ckpt, &device, Sam3Precision::F32);
+        let bf16_vid = build_tiny_video_model(&ckpt, &device, Sam3Precision::Bf16);
+        let bf16_sq8_vid = build_tiny_video_model(&ckpt, &device, Sam3Precision::Bf16SelectiveQ8);
+
+        for (label, vid, expected_dtype) in [
+            ("f32", &f32_vid, DType::F32),
+            ("bf16", &bf16_vid, DType::BF16),
+            ("bf16_selective_q8", &bf16_sq8_vid, DType::BF16),
+        ] {
+            assert_eq!(vid.compute_dtype(), expected_dtype, "{label} video dtype");
+            assert_eq!(
+                vid.tracker().compute_dtype(),
+                expected_dtype,
+                "{label} tracker dtype"
+            );
+            let seg_bb = vid.segmenter().vision_backbone_arc();
+            let trk_bb = vid.tracker().backbone_arc();
+            assert!(
+                Arc::ptr_eq(&seg_bb, &trk_bb),
+                "{label} video model must share one PE backbone Arc between segmenter and tracker"
+            );
+            let bb_bytes = seg_bb.resident_weight_bytes() as u64;
+            assert!(bb_bytes > 0, "{label} backbone bytes must be non-zero");
+            assert_eq!(
+                vid.resident_weight_bytes() + bb_bytes,
+                vid.segmenter().resident_weight_bytes() + vid.tracker().resident_weight_bytes(),
+                "{label} video resident_weight_bytes() must count shared backbone exactly once"
+            );
+        }
+
+        let f32_vid_bytes = f32_vid.resident_weight_bytes();
+        let bf16_vid_bytes = bf16_vid.resident_weight_bytes();
+        let bf16_sq8_vid_bytes = bf16_sq8_vid.resident_weight_bytes();
+        assert!(
+            bf16_vid_bytes * 100 <= f32_vid_bytes * 58,
+            "BF16 video weights ({bf16_vid_bytes}) must be ~0.5x of F32 ({f32_vid_bytes})"
+        );
+        assert!(
+            bf16_sq8_vid_bytes < bf16_vid_bytes,
+            "Bf16SelectiveQ8 video weights ({bf16_sq8_vid_bytes}) must shrink vs dense BF16 ({bf16_vid_bytes})"
+        );
+        assert!(
+            bf16_vid.tracker().resident_weight_bytes() * 100
+                <= f32_vid.tracker().resident_weight_bytes() * 58,
+            "BF16 tracker weights must be ~0.5x of F32"
+        );
+        assert!(
+            bf16_sq8_vid.tracker().resident_weight_bytes()
+                < bf16_vid.tracker().resident_weight_bytes(),
+            "Bf16SelectiveQ8 tracker weights must shrink vs dense BF16"
+        );
+        assert!(
+            !bf16_sq8_vid.segmenter().vision_backbone_any_quantized(),
+            "sc-6361: video Bf16SelectiveQ8 must NOT quantize the shared PE ViT backbone"
+        );
+        assert!(
+            bf16_sq8_vid.tracker().heads_quantized(),
+            "video Bf16SelectiveQ8 must quantize tracker head projections"
+        );
+
+        let trk_box = [252.0f32, 252.0, 756.0, 756.0];
+        let f32_trk_mask = f32_vid.tracker().segment(&pixels, trk_box).unwrap();
+        assert_all_finite(&f32_trk_mask.low_res, "f32_tracker");
+        let f32_trk_bin = f32_trk_mask
+            .low_res
+            .gt(0f64)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap();
+        let f32_trk_fg = f32_trk_bin.sum_all().unwrap().to_scalar::<f32>().unwrap();
+        assert!(
+            f32_trk_fg > 0.0,
+            "synthetic F32 tracker mask must have non-empty foreground"
+        );
+
+        let (f32_emb, _) = f32_vid.tracker().encode_frame(&pixels).unwrap();
+        let g_sz = f32_emb.dim(1).unwrap();
+        let seq = g_sz * g_sz;
+        let mem_feat_f32 = det_tensor(&[seq, 1, 64], 901, 0.2)
+            .to_device(&device)
+            .unwrap();
+        let mem_pos_f32 = det_tensor(&[seq, 1, 64], 902, 0.2)
+            .to_device(&device)
+            .unwrap();
+        let obj_ptr_f32 = det_tensor(&[1, 256], 903, 0.2).to_device(&device).unwrap();
+        let f32_pos = f32_vid.tracker().frame_position_encoding(g_sz).unwrap();
+        let f32_cond = f32_vid
+            .tracker()
+            .prepare_memory_conditioned_features(
+                &f32_emb.reshape((seq, 1, 256)).unwrap(),
+                &f32_pos,
+                &[(0, mem_feat_f32.clone(), mem_pos_f32.clone())],
+                &[(1, obj_ptr_f32.clone())],
+                16,
+            )
+            .unwrap();
+        let f32_ptr = f32_vid
+            .tracker()
+            .compute_object_pointer(&obj_ptr_f32, 1.0)
+            .unwrap();
+        assert_all_finite(&f32_cond, "f32_tracker_mem_attn");
+        assert_all_finite(&f32_ptr, "f32_tracker_obj_ptr");
+
+        for (label, vid) in [("bf16", &bf16_vid), ("bf16_selective_q8", &bf16_sq8_vid)] {
+            let trk = vid.tracker();
+            let got_mask = trk.segment(&pixels, trk_box).unwrap();
+            assert_all_finite(&got_mask.low_res, label);
+            assert!(
+                got_mask.iou.is_finite() && got_mask.object_score.is_finite(),
+                "{label} tracker scalar outputs must be finite"
+            );
+            let trk_cos = tensor_cosine(&f32_trk_mask.low_res, &got_mask.low_res);
+            let got_bin = got_mask
+                .low_res
+                .gt(0f64)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap();
+            let trk_iou = tensor_iou(&f32_trk_bin, &got_bin);
+            assert!(
+                trk_cos >= 0.999 && trk_iou >= 0.998,
+                "{label} tracker segment parity failed: cos={trk_cos:.5} iou={trk_iou:.5}"
+            );
+
+            let (emb, _) = trk.encode_frame(&pixels).unwrap();
+            let pos = trk.frame_position_encoding(g_sz).unwrap();
+            let dtype = trk.compute_dtype();
+            let cond = trk
+                .prepare_memory_conditioned_features(
+                    &emb.reshape((seq, 1, 256)).unwrap(),
+                    &pos,
+                    &[(
+                        0,
+                        mem_feat_f32.to_dtype(dtype).unwrap(),
+                        mem_pos_f32.to_dtype(dtype).unwrap(),
+                    )],
+                    &[(1, obj_ptr_f32.to_dtype(dtype).unwrap())],
+                    16,
+                )
+                .unwrap();
+            let ptr = trk
+                .compute_object_pointer(&obj_ptr_f32.to_dtype(dtype).unwrap(), 1.0)
+                .unwrap();
+            assert_all_finite(&cond, label);
+            assert_all_finite(&ptr, label);
+            let cond_cos = tensor_cosine(&f32_cond, &cond.to_dtype(DType::F32).unwrap());
+            let ptr_cos = tensor_cosine(&f32_ptr, &ptr.to_dtype(DType::F32).unwrap());
+            assert!(
+                cond_cos >= 0.999 && ptr_cos >= 0.999,
+                "{label} tracker memory/pointer parity failed: cond_cos={cond_cos:.5} ptr_cos={ptr_cos:.5}"
+            );
         }
 
         #[cfg(feature = "model-inference-proof")]

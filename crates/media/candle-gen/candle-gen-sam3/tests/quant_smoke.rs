@@ -230,13 +230,23 @@ fn bf16_and_selective_q8_segmenter_match_f32_oracle() {
         Sam3ImageSegmenter::from_weights_with_precision(&f32_w, Sam3Precision::F32).unwrap();
     let f32_bytes = f32_seg.resident_weight_bytes();
     let dense = segment(&f32_seg, &fx);
+    assert!(
+        !dense.is_empty(),
+        "F32 oracle must detect at least one instance on fixture"
+    );
     drop(f32_seg);
     drop(f32_w);
 
     for precision in [Sam3Precision::Bf16, Sam3Precision::Bf16SelectiveQ8] {
         let effective = precision.effective_for_device(&device);
-        let w = load_weights_with_precision(&weights_path, &device, effective);
-        let seg = Sam3ImageSegmenter::from_weights_with_precision(&w, effective).unwrap();
+        if effective == Sam3Precision::F32 {
+            println!(
+                "skipping {precision:?} on {device:?} (effective precision falls back to F32)"
+            );
+            continue;
+        }
+        let w = load_weights_with_precision(&weights_path, &device, precision);
+        let seg = Sam3ImageSegmenter::from_weights_with_precision(&w, precision).unwrap();
         let bytes = seg.resident_weight_bytes();
         let got = segment(&seg, &fx);
 
@@ -257,6 +267,12 @@ fn bf16_and_selective_q8_segmenter_match_f32_oracle() {
             assert!(
                 bytes * 100 <= f32_bytes * 55,
                 "{effective:?} resident bytes ({bytes}) must be ~0.5x of F32 ({f32_bytes})"
+            );
+        }
+        if effective.heads_quant().is_some() {
+            assert!(
+                bytes < f32_bytes,
+                "{effective:?} resident bytes ({bytes}) must shrink vs F32 ({f32_bytes})"
             );
         }
         assert!(

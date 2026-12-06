@@ -1362,20 +1362,16 @@ impl Sam3Tracker {
     }
 
     /// Load the tracker with an explicit [`Sam3Precision`] policy (OPT-24 / SW-7451): verifies
-    /// `w.dtype()` matches `precision.compute_dtype()`, builds the model, and selectively folds
-    /// non-backbone tracker heads to `Q8_0` when `precision` requests selective Q8 (never
-    /// quantizing the `sc-6361` PE ViT vision backbone).
+    /// `w.dtype()` matches either `precision.effective_for_device(dev).compute_dtype()` (paired
+    /// `Weights::from_*_with_precision` fallback on CPU/Metal) or `precision.compute_dtype()`
+    /// (explicit CPU BF16 weights), builds the model, and selectively folds non-backbone tracker
+    /// heads to `Q8_0` when `precision` requests selective Q8 (never quantizing the `sc-6361` PE
+    /// ViT vision backbone).
     pub fn from_weights_with_precision(w: &Weights, precision: Sam3Precision) -> Result<Self> {
-        if w.dtype() != precision.compute_dtype() {
-            return Err(CandleError::Msg(format!(
-                "sam3 tracker precision {:?} expects weights in {:?}, got {:?}",
-                precision,
-                precision.compute_dtype(),
-                w.dtype()
-            )));
-        }
+        let effective =
+            crate::common::validate_weights_for_precision(w, precision, "sam3 tracker")?;
         let mut tracker = Self::from_weights(w)?;
-        if let Some(quant) = precision.heads_quant() {
+        if let Some(quant) = effective.heads_quant() {
             tracker.quantize_selective(quant)?;
         }
         Ok(tracker)
@@ -1383,14 +1379,24 @@ impl Sam3Tracker {
 
     /// Load the tracker reusing an already-loaded (and possibly shared) PE [`Backbone`] (F-028).
     pub(crate) fn from_weights_with_backbone(w: &Weights, backbone: Arc<Backbone>) -> Result<Self> {
-        let cfg = Sam3VisionConfig::sam3();
+        Self::from_weights_with_backbone_and_config(w, backbone, &Sam3VisionConfig::sam3())
+    }
+
+    /// Load the tracker reusing an already-loaded PE [`Backbone`] with an explicit vision config
+    /// (used by [`Self::from_weights_with_backbone`] with `Sam3VisionConfig::sam3()` and by
+    /// synthetic tiny-architecture parity proofs).
+    pub(crate) fn from_weights_with_backbone_and_config(
+        w: &Weights,
+        backbone: Arc<Backbone>,
+        cfg: &Sam3VisionConfig,
+    ) -> Result<Self> {
         let device = w
             .require("tracker_model.no_memory_embedding")?
             .device()
             .clone();
         Ok(Self {
             backbone,
-            neck: TrackerNeck::from_weights(w, "tracker_neck", "tracker_model.mask_decoder", &cfg)?,
+            neck: TrackerNeck::from_weights(w, "tracker_neck", "tracker_model.mask_decoder", cfg)?,
             prompt: PromptEncoder::from_weights(w, "tracker_model.prompt_encoder")?,
             decoder: MaskDecoder::from_weights(w, "tracker_model.mask_decoder")?,
             image_pe_embed: PositionEmbeddingRandom {
@@ -1404,7 +1410,7 @@ impl Sam3Tracker {
             memory_attention: MemoryAttention::from_weights(
                 w,
                 "tracker_model.memory_attention",
-                (INPUT_SIZE as usize) / 14, // 72² RoPE grid
+                cfg.image_size / cfg.patch_size, // 72² RoPE grid for shipped SAM3
                 &device,
             )?,
             object_pointer_proj: FeedForward::from_weights(
@@ -1431,6 +1437,11 @@ impl Sam3Tracker {
     #[cfg(test)]
     pub(crate) fn backbone_arc(&self) -> Arc<Backbone> {
         self.backbone.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heads_quantized(&self) -> bool {
+        self.tpos_proj.is_quantized()
     }
 
     /// Replace the PE backbone with a (typically once-quantized, shared) one — the video model
