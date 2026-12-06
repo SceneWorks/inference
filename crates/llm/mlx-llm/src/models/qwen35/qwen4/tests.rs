@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::super::{
-    with_compute_dtype, MtpCache, Qwen35Cache, Qwen35Config, Qwen35LayerCache, Qwen35Model,
+    with_compute_dtype, with_unfused_projections, HorizGroup, Mlp, MtpCache, Qwen35Cache,
+    Qwen35Config, Qwen35LayerCache, Qwen35Model,
 };
 use super::*;
 use crate::decode::cancel::watch_prefill;
@@ -445,57 +446,137 @@ fn tiny_moe(experts: i32, chosen: usize, dtype: Dtype) -> SparseMoe {
     .unwrap()
 }
 
-/// No model but Qwen4 asks for a kernel of `decode_kernels`, on any device: some would change its
-/// bf16 outputs. Nothing is computed here.
+/// `PrecisionProfile::{Native, SenseNovaFrozenHf, Qwen4}` dispatch through `decode_kernels`
+/// while `MossFrozenHf` keeps its unfused op-by-op reference path, and `MLX_LLM_GDN_KERNEL=0` /
+/// off-GPU streams fall back cleanly without running any Metal kernel. Nothing is evaluated here.
 #[test]
-fn only_qwen4_asks_for_the_fused_kernels() {
+fn decode_kernels_dispatch_matches_precision_profiles_and_switch_fallback() {
     let asked = |what: &str, f: &dyn Fn() -> Result<()>| {
         let before = decode_kernels::testing::asked();
         f().unwrap_or_else(|e| panic!("{what}: {e}"));
         decode_kernels::testing::asked() - before
     };
+    let qwen4 = PrecisionProfile::Qwen4 {
+        gate: OutputGate::Sigmoid,
+    };
+    assert!(PrecisionProfile::Native.uses_decode_kernels());
+    assert!(PrecisionProfile::SenseNovaFrozenHf.uses_decode_kernels());
+    assert!(qwen4.uses_decode_kernels());
+    assert!(!PrecisionProfile::MossFrozenHf.uses_decode_kernels());
+
+    let runs_before = decode_kernels::testing::runs();
     on_cpu(|| {
         let dtype = Dtype::Bfloat16;
         let x = varied(1, &[1, 3, 4, 32], dtype);
         let weight = varied(2, &[32], dtype);
+        let weight_f32 = varied(2, &[32], Dtype::Float32);
         let linear = Projection::load(varied(3, &[8, 32], dtype), None).unwrap();
         let (taps, past) = (varied(4, &[32, 4], dtype), varied(5, &[1, 3, 32], dtype));
         let tokens = varied(6, &[1, 3, 32], dtype);
-        let qwen4 = PrecisionProfile::Qwen4 {
-            gate: OutputGate::Sigmoid,
+        let fused_mlp = Mlp {
+            gate_up: HorizGroup::from_parts([
+                Projection::load(varied(14, &[64, 32], dtype), None).unwrap(),
+                Projection::load(varied(15, &[64, 32], dtype), None).unwrap(),
+            ])
+            .unwrap(),
+            down: Projection::load(varied(16, &[32, 64], dtype), None).unwrap(),
         };
+        let separate_mlp = with_unfused_projections(|| Mlp {
+            gate_up: HorizGroup::from_parts([
+                Projection::load(varied(14, &[64, 32], dtype), None).unwrap(),
+                Projection::load(varied(15, &[64, 32], dtype), None).unwrap(),
+            ])
+            .unwrap(),
+            down: Projection::load(varied(16, &[32, 64], dtype), None).unwrap(),
+        });
+
         for precision in [
             PrecisionProfile::Native,
             PrecisionProfile::MossFrozenHf,
             PrecisionProfile::SenseNovaFrozenHf,
             qwen4,
         ] {
-            let parts: [(&str, &dyn Fn() -> Result<()>); 4] = [
-                ("norm", &|| precision.norm(&x, &weight, 1e-6).map(drop)),
-                ("gated norm", &|| {
+            let norm_w = if precision == PrecisionProfile::Native {
+                &weight
+            } else {
+                &weight_f32
+            };
+            let fused = precision.uses_decode_kernels();
+            let norm_kernels = usize::from(fused && precision != PrecisionProfile::Native);
+            type KernelAskCase<'a> = (&'a str, usize, &'a dyn Fn() -> Result<()>);
+            let parts: [KernelAskCase<'_>; 6] = [
+                ("norm", norm_kernels, &|| {
+                    precision.norm(&x, norm_w, 1e-6).map(drop)
+                }),
+                ("gated norm", usize::from(fused), &|| {
                     precision.gated_norm(&x, &weight, &x, 1e-6).map(drop)
                 }),
-                ("projection", &|| {
+                ("projection", usize::from(fused), &|| {
                     precision.project(&linear, &tokens).map(drop)
                 }),
-                ("convolution", &|| {
+                ("convolution", usize::from(fused), &|| {
                     precision.convolve(&tokens, &taps, &past).map(drop)
                 }),
+                (
+                    "dense mlp (fused gate_up)",
+                    if fused { 3 } else { 0 },
+                    &|| fused_mlp.forward(&tokens, precision).map(drop),
+                ),
+                (
+                    "dense mlp (separate gate/up)",
+                    if fused { 4 } else { 0 },
+                    &|| separate_mlp.forward(&tokens, precision).map(drop),
+                ),
             ];
-            for (what, part) in parts {
-                let kernels = usize::from(precision == qwen4);
-                assert_eq!(asked(what, part), kernels, "{precision:?}: {what}");
+            for (what, expected, part) in parts {
+                assert_eq!(asked(what, part), expected, "{precision:?}: {what}");
             }
         }
 
-        let x = varied(7, &[1, 3, MOE_WIDTH], dtype);
+        let x_moe = varied(7, &[1, 3, MOE_WIDTH], dtype);
         let other = tiny_moe(8, 2, dtype);
-        assert_eq!(asked("experts", &|| other.forward(&x).map(drop)), 0);
-        let qwen4 = tiny_moe(8, 2, dtype).for_qwen4();
+        assert_eq!(asked("experts", &|| other.forward(&x_moe).map(drop)), 0);
+        let qwen4_moe = tiny_moe(8, 2, dtype).for_qwen4();
         // Routing, two SwiGLUs, joining, and five projections. The bank's SwiGLU asks twice where the
         // kernel does not run.
-        assert_eq!(asked("experts", &|| qwen4.forward(&x).map(drop)), 10);
+        assert_eq!(
+            asked("experts", &|| qwen4_moe.forward(&x_moe).map(drop)),
+            10
+        );
+
+        // With `MLX_LLM_GDN_KERNEL=0`, fallback engages even on a GPU stream: zero kernels run.
+        crate::switches::GDN_KERNEL.scoped(false, || {
+            mlx_rs::with_new_default_stream(mlx_rs::Stream::gpu(), || {
+                let runs = decode_kernels::testing::runs();
+                for precision in [
+                    PrecisionProfile::Native,
+                    PrecisionProfile::SenseNovaFrozenHf,
+                    qwen4,
+                ] {
+                    let norm_w = if precision == PrecisionProfile::Native {
+                        &weight
+                    } else {
+                        &weight_f32
+                    };
+                    let _ = precision.norm(&x, norm_w, 1e-6).unwrap();
+                    let _ = precision.gated_norm(&x, &weight, &x, 1e-6).unwrap();
+                    let _ = precision.project(&linear, &tokens).unwrap();
+                    let _ = precision.convolve(&tokens, &taps, &past).unwrap();
+                    let _ = fused_mlp.forward(&tokens, precision).unwrap();
+                }
+                assert_eq!(
+                    decode_kernels::testing::runs() - runs,
+                    0,
+                    "MLX_LLM_GDN_KERNEL=0 must fall back without launching any fused kernel"
+                );
+            });
+        });
     });
+    assert_eq!(
+        decode_kernels::testing::runs() - runs_before,
+        0,
+        "CPU-only dispatch test must launch zero Metal kernels"
+    );
 }
 
 /// Sequences and tokens of each: a decode step, verify steps, a batch of either, and a prompt, whose
@@ -518,22 +599,30 @@ fn metal_fused_kernels_compute_what_the_operations_do() {
         Projection::load(weight.as_dtype(dtype).unwrap(), None).unwrap()
     };
     // Runs `f` with the kernels, `kernels` of them, and without.
+    let compare_with_limit =
+        |what: String, dtype, kernels, bf16_limit: f32, f: &dyn Fn() -> Result<Vec<Array>>| {
+            let before = decode_kernels::testing::runs();
+            let fused: Vec<_> = f().unwrap().iter().map(host).collect();
+            assert_eq!(
+                decode_kernels::testing::runs() - before,
+                kernels,
+                "{what}: kernels"
+            );
+            let plain = with_unfused_prep(|| f().unwrap().iter().map(host).collect::<Vec<_>>());
+            for (at, (fused, plain)) in fused.iter().zip(&plain).enumerate() {
+                let largest = plain.iter().fold(0f32, |most, v| most.max(v.abs()));
+                let difference = max_difference(fused, plain) / largest;
+                println!("{what}, output {at}, {dtype:?}: {difference:e}");
+                let limit = if dtype == Dtype::Float32 {
+                    1e-5
+                } else {
+                    bf16_limit
+                };
+                assert!(largest > 0.0 && difference < limit, "{what}: {difference}");
+            }
+        };
     let compare = |what: String, dtype, kernels, f: &dyn Fn() -> Result<Vec<Array>>| {
-        let before = decode_kernels::testing::runs();
-        let fused: Vec<_> = f().unwrap().iter().map(host).collect();
-        assert_eq!(
-            decode_kernels::testing::runs() - before,
-            kernels,
-            "{what}: kernels"
-        );
-        let plain = with_unfused_prep(|| f().unwrap().iter().map(host).collect::<Vec<_>>());
-        for (at, (fused, plain)) in fused.iter().zip(&plain).enumerate() {
-            let largest = plain.iter().fold(0f32, |most, v| most.max(v.abs()));
-            let difference = max_difference(fused, plain) / largest;
-            println!("{what}, output {at}, {dtype:?}: {difference:e}");
-            let limit = if dtype == Dtype::Float32 { 1e-5 } else { 8e-3 };
-            assert!(largest > 0.0 && difference < limit, "{what}: {difference}");
-        }
+        compare_with_limit(what, dtype, kernels, 8e-3, f);
     };
     mlx_rs::with_new_default_stream(mlx_rs::Stream::gpu(), || {
         for dtype in [Dtype::Bfloat16, Dtype::Float32] {
@@ -595,16 +684,33 @@ fn metal_fused_kernels_compute_what_the_operations_do() {
                         varied(24, &[b, s, 32, width], dtype),
                     );
                     let norm = varied(25, &[width], dtype);
-                    let what = format!("norm of {width}, {forward}");
-                    compare(what, dtype, 1, &|| {
-                        let weight = norm.as_dtype(Dtype::Float32)?;
-                        Ok(vec![precision.norm(&gate, &weight, 1e-6)?])
-                    });
-                    for kind in [OutputGate::Sigmoid, OutputGate::Silu] {
-                        let precision = PrecisionProfile::Qwen4 { gate: kind };
-                        let what = format!("gated norm of {width}, {forward}, {kind:?}");
+                    for profile in [precision, PrecisionProfile::SenseNovaFrozenHf] {
+                        let what = format!("norm of {width}, {forward}, {profile:?}");
                         compare(what, dtype, 1, &|| {
-                            Ok(vec![precision.gated_norm(&heads, &norm, &gate, 1e-6)?])
+                            let weight = norm.as_dtype(Dtype::Float32)?;
+                            Ok(vec![profile.norm(&gate, &weight, 1e-6)?])
+                        });
+                    }
+                    for profile in [
+                        PrecisionProfile::Native,
+                        PrecisionProfile::SenseNovaFrozenHf,
+                        PrecisionProfile::Qwen4 {
+                            gate: OutputGate::Sigmoid,
+                        },
+                        PrecisionProfile::Qwen4 {
+                            gate: OutputGate::Silu,
+                        },
+                    ] {
+                        let what = format!("gated norm of {width}, {forward}, {profile:?}");
+                        // `Native` keeps `GDN_RMS_NORM_GATED_SOURCE`'s f32 sigmoid (matching
+                        // `gated_delta::tests` 2e-2 bf16 tolerance vs unfused bf16 `silu`).
+                        let bf16_limit = if profile == PrecisionProfile::Native {
+                            2e-2
+                        } else {
+                            8e-3
+                        };
+                        compare_with_limit(what, dtype, 1, bf16_limit, &|| {
+                            Ok(vec![profile.gated_norm(&heads, &norm, &gate, 1e-6)?])
                         });
                     }
                 }
@@ -615,9 +721,53 @@ fn metal_fused_kernels_compute_what_the_operations_do() {
                 );
                 let tokens = varied(28, &[b, s, 8192], dtype);
                 let kernels = usize::from(b == 1 && s <= 16);
-                compare(format!("convolution, {forward}"), dtype, kernels, &|| {
-                    Ok(vec![precision.convolve(&tokens, &weight, &past)?.0])
+                for profile in [
+                    PrecisionProfile::Native,
+                    PrecisionProfile::SenseNovaFrozenHf,
+                    precision,
+                ] {
+                    compare(
+                        format!("convolution, {forward}, {profile:?}"),
+                        dtype,
+                        kernels,
+                        &|| Ok(vec![profile.convolve(&tokens, &weight, &past)?.0]),
+                    );
+                }
+
+                let mlp_in = varied(30, &[b, s, MOE_WIDTH], dtype);
+                let fused_mlp = Mlp {
+                    gate_up: HorizGroup::from_parts([
+                        linear(31, 128, MOE_WIDTH, dtype),
+                        linear(32, 128, MOE_WIDTH, dtype),
+                    ])
+                    .unwrap(),
+                    down: linear(33, MOE_WIDTH, 128, dtype),
+                };
+                let separate_mlp = with_unfused_projections(|| Mlp {
+                    gate_up: HorizGroup::from_parts([
+                        linear(31, 128, MOE_WIDTH, dtype),
+                        linear(32, 128, MOE_WIDTH, dtype),
+                    ])
+                    .unwrap(),
+                    down: linear(33, MOE_WIDTH, 128, dtype),
                 });
+                for profile in [
+                    PrecisionProfile::Native,
+                    PrecisionProfile::SenseNovaFrozenHf,
+                ] {
+                    compare(
+                        format!("dense mlp fused, {forward}, {profile:?}"),
+                        dtype,
+                        1 + dense(2),
+                        &|| Ok(vec![fused_mlp.forward(&mlp_in, profile)?]),
+                    );
+                    compare(
+                        format!("dense mlp separate, {forward}, {profile:?}"),
+                        dtype,
+                        1 + dense(3),
+                        &|| Ok(vec![separate_mlp.forward(&mlp_in, profile)?]),
+                    );
+                }
 
                 for (experts, moe) in &moes {
                     let x = varied(29, &[b, s, MOE_WIDTH], dtype);
@@ -691,6 +841,79 @@ fn metal_fused_kernels_compute_what_the_operations_do() {
     });
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::metal_fused_kernels_compute_what_the_operations_do");
+}
+
+/// Tiny synthetic `Qwen35Model` end-to-end equivalence proof for `PrecisionProfile::Native`
+/// (Qwen3.8-27B / MiniMax-H3-Image-PE) and `PrecisionProfile::SenseNovaFrozenHf` (SenseNova-Loop)
+/// on an MLX GPU stream: prefill (`s=4`), plain decode (`s=1`), and multi-token verify (`s=3`)
+/// with `GDN_KERNEL` enabled vs `MLX_LLM_GDN_KERNEL=0` fallback must match within bf16 tolerance.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn metal_native_and_sensenova_decode_match_unfused() {
+    let cfg = Qwen35Config::from_json(&super::super::tests::cfg_json()).unwrap();
+    let weights = super::super::tests::synthetic_weights(&cfg);
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::gpu(), || {
+        for profile in [
+            PrecisionProfile::Native,
+            PrecisionProfile::SenseNovaFrozenHf,
+        ] {
+            let model = Qwen35Model::from_weights_layout(
+                &weights,
+                PREFIX,
+                cfg.clone(),
+                None,
+                None,
+                true,
+                profile,
+            )
+            .unwrap();
+            let steps: [(&str, &[i32], i32); 3] = [
+                ("prefill", &[1, 7, 3, 12], 0),
+                ("decode", &[5], 4),
+                ("verify", &[9, 2, 11], 5),
+            ];
+            let run_sequence = |enabled: bool| -> Vec<(&'static str, Vec<f32>, usize)> {
+                crate::switches::GDN_KERNEL.scoped(enabled, || {
+                    let mut cache = model.new_cache();
+                    steps
+                        .iter()
+                        .map(|&(label, ids, offset)| {
+                            let before = decode_kernels::testing::runs();
+                            let logits =
+                                model.forward(&input_ids(ids), &mut cache, offset).unwrap();
+                            let values = host(&logits);
+                            (label, values, decode_kernels::testing::runs() - before)
+                        })
+                        .collect()
+                })
+            };
+            let fused = run_sequence(true);
+            let eager = run_sequence(false);
+            for ((label, fused_logits, fused_runs), (_, eager_logits, eager_runs)) in
+                fused.iter().zip(&eager)
+            {
+                assert!(
+                    *fused_runs > 0,
+                    "{profile:?}/{label}: expected fused decode_kernels to run on GPU stream"
+                );
+                assert_eq!(
+                    *eager_runs, 0,
+                    "{profile:?}/{label}: MLX_LLM_GDN_KERNEL=0 must run zero fused kernels"
+                );
+                let largest = eager_logits.iter().fold(0f32, |most, v| most.max(v.abs()));
+                let diff = max_difference(fused_logits, eager_logits);
+                let rel = if largest > 0.0 { diff / largest } else { diff };
+                println!("{profile:?}/{label}: runs={fused_runs}, max_abs={diff:e}, rel={rel:e}");
+                assert!(
+                    largest > 0.0 && rel < 2e-2,
+                    "{profile:?}/{label}: max_abs={diff:e}, rel={rel:e} exceeds bf16 tolerance"
+                );
+            }
+        }
+        crate::model_inference_device::record_model_inference_device();
+    });
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::metal_native_and_sensenova_decode_match_unfused");
 }
 
 const HEADS: i32 = 2;

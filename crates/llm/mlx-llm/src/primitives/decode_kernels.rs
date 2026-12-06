@@ -1,8 +1,10 @@
-//! The chains of small operations between Qwen4's matrix products, each as one Metal kernel
-//! (SW-7395). A step ran about 5,000 kernels, most of them on a few thousand values.
+//! The chains of small operations between the Qwen3.5/Qwen3.8/SenseNova-Loop/Qwen4 matrix
+//! products, each as one Metal kernel (SW-7395, SW-7431). A step ran thousands of tiny kernels,
+//! most of them on a few thousand values.
 //!
-//! Only Qwen4 runs them. They add up a norm, a softmax or a product in another order than MLX does,
-//! which can change a bf16 output, and the other models keep theirs.
+//! `PrecisionProfile::Native` (Qwen3.8-27B, MiniMax-H3-Image-PE), `SenseNovaFrozenHf`
+//! (SenseNova-Loop), and `Qwen4` run these kernels on MLX GPU streams. `MossFrozenHf` keeps its
+//! unfused op-by-op reference path so its bit-exact frozen HF outputs remain unchanged.
 //!
 //! Every function here computes what its caller's operations do, with the same dtype at each
 //! rounding, and returns `None` where the caller must run them instead: off a GPU stream, in
@@ -89,13 +91,23 @@ fn rows_of(x: &Array, width: i32) -> Option<i32> {
     (width > 0 && size > 0 && size % width == 0).then(|| size / width)
 }
 
-/// MLX's `Sigmoid` of an f32.
+/// MLX's `Sigmoid` of an f32, and its native-dtype (`T`) counterpart that rounds each step to `T`
+/// just as MLX's `sigmoid` op does on bfloat16/float16.
 const HEADER: &str = r#"#pragma clang fp contract(off)
 
 inline float sceneworks_sigmoid(float x) {
     const float e = metal::exp(metal::abs(x));
     const float y = 1.0f / (1.0f + e);
     return (x < 0.0f) ? y : 1.0f - y;
+}
+
+template <typename T>
+inline T sceneworks_sigmoid_t(T x) {
+    const T one = static_cast<T>(1.0f);
+    const T e = static_cast<T>(metal::exp(metal::abs(static_cast<float>(x))));
+    const T sum = static_cast<T>(one + e);
+    const T y = static_cast<T>(one / sum);
+    return (x < static_cast<T>(0.0f)) ? y : static_cast<T>(one - y);
 }
 "#;
 
@@ -486,6 +498,75 @@ pub(crate) fn rms_norm_gated_f32(
     Ok(out.pop())
 }
 
+const GATED_NORM_NATIVE: Source = Source {
+    name: "sceneworks_rms_norm_gated_native",
+    inputs: &["x", "weight", "gate", "eps_in"],
+    outputs: &["out"],
+    body: r#"
+    const long at = long(thread_position_in_grid.y) * D;
+    const int lane = int(thread_index_in_simdgroup);
+    float acc = 0.0f;
+    for (int i = lane; i < D; i += 32) {
+        const float v = static_cast<float>(static_cast<T>(x[at + i]));
+        acc += v * v;
+    }
+    const float inv = metal::precise::rsqrt(simd_sum(acc) / float(D) + eps_in);
+    for (int i = lane; i < D; i += 32) {
+        const float v = static_cast<float>(static_cast<T>(x[at + i]));
+        const T normed = static_cast<T>(v * inv * static_cast<float>(weight[i]));
+        const float g = static_cast<float>(gate[at + i]);
+        const T sig = static_cast<T>(sceneworks_sigmoid(g));
+        const T silu_g = static_cast<T>(gate[at + i] * sig);
+        out[at + i] = static_cast<T>(normed * silu_g);
+    }
+"#,
+};
+
+/// The DeltaNet output norm of `PrecisionProfile::Native`: `x` `[.., D]` (typically f32 from the
+/// recurrence) is narrowed to `gate`'s dtype in-kernel, RMS-normalized with `weight` `[D]`
+/// (`mlx_rs::fast::rms_norm` rounding), and gated by `silu(gate)` in `gate`'s dtype.
+pub(crate) fn rms_norm_gated_native(
+    x: &Array,
+    weight: &Array,
+    gate: &Array,
+    eps: f32,
+) -> Result<Option<Array>> {
+    thread_local!(static KERNEL: KernelCell = const { OnceCell::new() });
+    let Some(stream) = kernel_stream() else {
+        return Ok(None);
+    };
+    let Some(&width) = x.shape().last() else {
+        return Ok(None);
+    };
+    let Some(rows) = rows_of(x, width) else {
+        return Ok(None);
+    };
+    if !is_supported_float(gate.dtype())
+        || !is_supported_float(x.dtype())
+        || weight.dtype() != gate.dtype()
+        || weight.shape() != [width]
+        || x.shape() != gate.shape()
+    {
+        return Ok(None);
+    }
+    let mut out = GATED_NORM_NATIVE.with(&KERNEL, |kernel| {
+        Ok(kernel
+            .apply()
+            .inputs([x, weight, gate, &Array::from_f32(eps)])
+            .output_shape(x.shape().to_vec(), gate.dtype())
+            .template_arg("T", gate.dtype())
+            .template_arg("D", width)
+            .launch(
+                GATED_NORM_NATIVE.name,
+                &[x, weight, gate],
+                [32, rows, 1],
+                [32, row_group(rows), 1],
+            )?
+            .run_device(&stream)?)
+    })?;
+    Ok(out.pop())
+}
+
 const SWIGLU: Source = Source {
     name: "sceneworks_silu_times",
     inputs: &["gates", "ups"],
@@ -494,7 +575,9 @@ const SWIGLU: Source = Source {
     const long h = long(thread_position_in_grid.x);
     const long at = long(thread_position_in_grid.y) * (JOINED ? 2 * H : H) + h;
     const float gate = static_cast<float>(gates[at]);
-    const T silu = static_cast<T>(gate * sceneworks_sigmoid(gate));
+    const T silu = FP32
+        ? static_cast<T>(gate * sceneworks_sigmoid(gate))
+        : static_cast<T>(gates[at] * sceneworks_sigmoid_t<T>(gates[at]));
     out[long(thread_position_in_grid.y) * H + h] =
         static_cast<T>(silu * ups[at + (JOINED ? H : 0)]);
 "#,
@@ -504,6 +587,16 @@ const SWIGLU: Source = Source {
 /// Without `up`, `gate` holds both, `[.., 2 * hidden]` with the gates first: halves that a split cuts
 /// out are not contiguous, and MLX would copy each.
 pub(crate) fn silu_times(gate: &Array, up: Option<&Array>) -> Result<Option<Array>> {
+    silu_times_impl(gate, up, true)
+}
+
+/// `silu(gate) * up` with Native (`T`) SiLU rounding.
+/// Without `up`, `gate` holds both, `[.., 2 * hidden]` with the gates first.
+pub(crate) fn silu_times_native(gate: &Array, up: Option<&Array>) -> Result<Option<Array>> {
+    silu_times_impl(gate, up, false)
+}
+
+fn silu_times_impl(gate: &Array, up: Option<&Array>, fp32: bool) -> Result<Option<Array>> {
     thread_local!(static KERNEL: KernelCell = const { OnceCell::new() });
     let Some(stream) = kernel_stream() else {
         return Ok(None);
@@ -537,6 +630,7 @@ pub(crate) fn silu_times(gate: &Array, up: Option<&Array>) -> Result<Option<Arra
             .template_arg("T", gate.dtype())
             .template_arg("H", hidden)
             .template_arg("JOINED", up.is_none())
+            .template_arg("FP32", fp32)
             .launch(
                 SWIGLU.name,
                 &[gate, ups],
