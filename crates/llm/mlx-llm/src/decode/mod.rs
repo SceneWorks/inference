@@ -39,8 +39,10 @@ pub use engine::{
     StepTarget, TargetOutput, TokenSampler, TruncateRollback,
 };
 pub use gemma4_assistant::{
-    generate_gemma4_assistant_batch, AssistantBatchOutput, AssistantBatchSlot,
+    generate_gemma4_assistant_batch, generate_gemma4_assistant_batch_prefilled,
+    prefill_gemma4_assistant_batch, AssistantBatchOutput, AssistantBatchSlot,
     Gemma4AssistantProposer, Gemma4AssistantRollback, Gemma4AssistantTarget,
+    PrefilledAssistantBatch,
 };
 pub use prefix::{
     generate_cached, generate_cached_with, prefill_restored, prefill_restored_with_plan,

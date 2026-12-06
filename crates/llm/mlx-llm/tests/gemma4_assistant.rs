@@ -3,8 +3,11 @@
 //! `speculative: auto` fallback proofs across Gemma 4 31B dense (`tiny_31b` +
 //! `tiny_31b_assistant`) and Gemma 4 26B-A4B MoE (`tiny_26b_moe` + `tiny_26b_assistant`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -13,14 +16,17 @@ use mlx_rs::{Array, Dtype};
 
 use crate::common::Fixture;
 use mlx_llm::core_llm::{
-    ComputePrecision, Content, Gemma4Descriptor, ImageRef, ImageSoftTokenBudget, LoadSpec, Message,
-    ProposerKind, Role, Sampling, Speculative, SpeculativeProposer, TextLlm, TextLlmRequest,
-    ThinkingMode, AVAILABLE_MEMORY_OVERRIDE,
+    with_decode_clock, AdaptiveEventKind, ComputePrecision, Content, DecodeClock,
+    FinishReason as CoreFinish, Gemma4Descriptor, ImageRef, ImageSoftTokenBudget, LoadSpec,
+    Message, ProposerKind, Role, Sampling, Speculative, SpeculativeProposer,
+    StreamEvent as CoreStreamEvent, TextLlm, TextLlmRequest, ThinkingMode,
+    AVAILABLE_MEMORY_OVERRIDE,
 };
 use mlx_llm::decode::{
-    generate_gemma4_assistant_batch, generate_speculative, AssistantBatchSlot, BatchRequest,
-    CancelFlag, EngineOptions, Gemma4AssistantProposer, Gemma4AssistantTarget, GenerationConfig,
-    SpeculativePrompt, SpeculativeTarget,
+    generate_gemma4_assistant_batch, generate_gemma4_assistant_batch_prefilled,
+    generate_speculative, prefill_gemma4_assistant_batch, AssistantBatchSlot, BatchRequest,
+    CancelFlag, EngineOptions, FinishReason, Gemma4AssistantProposer, Gemma4AssistantTarget,
+    GenerationConfig, PrefilledAssistantBatch, SpeculativePrompt, SpeculativeTarget, StreamEvent,
 };
 use mlx_llm::models::gemma4_assistant::{
     Gemma4AssistantConfig, Gemma4AssistantDraft, Gemma4AssistantSharedKv,
@@ -1228,11 +1234,12 @@ fn assistant_31b_and_26b_greedy_matches_plain_single_image_and_batch() {
         assert_eq!(d_mm.proposer, ProposerKind::DraftModel);
         assert!(d_mm.proposed_tokens > 0);
 
-        // 3. Mixed multimodal + differing-length text batch with Speculative::Auto.
+        // 3. Mixed multimodal + differing-length text batch with Speculative::Auto (max_new_tokens
+        //    >= 14 so the adaptive controller completes its plain baseline probe and drafts).
         let mut b_img_req = mm_off.clone();
         b_img_req.speculative = Some(Speculative::Auto);
-        b_img_req.max_new_tokens = 4;
-        let b_txt_req = greedy_req(vec![Message::user("Short")], 4, Speculative::Auto);
+        b_img_req.max_new_tokens = 14;
+        let b_txt_req = greedy_req(vec![Message::user("Short")], 14, Speculative::Auto);
 
         let solo0 = provider
             .generate(
@@ -1268,6 +1275,10 @@ fn assistant_31b_and_26b_greedy_matches_plain_single_image_and_batch() {
             assert_eq!(dr.path, "continuous");
             assert_eq!(dr.proposer, ProposerKind::DraftModel);
             assert!(dr.proposed_tokens > 0 && dr.verify_steps > 0);
+            assert!(dr
+                .adaptive_speculative
+                .as_ref()
+                .is_some_and(|a| a.adaptive && a.cost.is_some()));
             assert_eq!(
                 dr.draft.as_ref().map(|d| d.format.as_str()),
                 Some("gemma4_assistant")
@@ -1323,6 +1334,152 @@ fn assistant_31b_and_26b_greedy_matches_plain_single_image_and_batch() {
             "{label} speculative engine token mismatch vs plain"
         );
         assert!(asst_run.stats.proposed > 0);
+
+        // 5. Per-slot mid-flight cancellation in batched assistant decode: cancelling lane 0
+        //    mid-flight stops lane 0 promptly with `Cancelled` and compacts it out of the KV
+        //    cache while sibling lane 1 completes bit-exact with unbatched plain decode.
+        let prompt_keep = vec![2i32, 15, 25];
+        let plain_keep_cfg = GenerationConfig {
+            max_new_tokens: 12,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..SamplingParams::default()
+            },
+            seed: Some(0),
+            stop_tokens: vec![],
+        };
+        let plain_keep = generate_speculative(
+            &target_lm,
+            &mut plain_prop,
+            SpeculativePrompt::Tokens(&prompt_keep),
+            &plain_keep_cfg,
+            0,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions::default(),
+        )
+        .unwrap();
+        let lane0_cancel = CancelFlag::new();
+        let lane0_cancel_cb = lane0_cancel.clone();
+        let cancel_slots = vec![
+            AssistantBatchSlot {
+                request: BatchRequest {
+                    prompt_ids: prompt.clone(),
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        ..SamplingParams::default()
+                    },
+                    seed: Some(0),
+                    max_new_tokens: 12,
+                    stop_tokens: vec![],
+                },
+                draft_depth: 3,
+                max_draft_depth: 3,
+                speculative_mode: Speculative::Proposer {
+                    proposer: SpeculativeProposer::DraftModel,
+                    depth: 3,
+                },
+                adaptive_plan: None,
+                multimodal: None,
+                cancel: lane0_cancel,
+            },
+            AssistantBatchSlot {
+                request: BatchRequest {
+                    prompt_ids: prompt_keep.clone(),
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        ..SamplingParams::default()
+                    },
+                    seed: Some(0),
+                    max_new_tokens: 12,
+                    stop_tokens: vec![],
+                },
+                draft_depth: 3,
+                max_draft_depth: 3,
+                speculative_mode: Speculative::Proposer {
+                    proposer: SpeculativeProposer::DraftModel,
+                    depth: 3,
+                },
+                adaptive_plan: None,
+                multimodal: None,
+                cancel: CancelFlag::new(),
+            },
+        ];
+        let mut done_events: [Vec<(FinishReason, usize)>; 2] = [Vec::new(), Vec::new()];
+        let cancel_res = generate_gemma4_assistant_batch(
+            &target_lm,
+            &asst_model,
+            &cancel_slots,
+            &CancelFlag::new(),
+            &mut |row, ev| match ev {
+                StreamEvent::Token { step, .. } if row == 0 && step == 1 => {
+                    lane0_cancel_cb.cancel();
+                }
+                StreamEvent::Done { reason, generated } => {
+                    done_events[row].push((reason, generated));
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+        assert_eq!(cancel_res[0].output.finish_reason, FinishReason::Cancelled);
+        assert_eq!(
+            cancel_res[0].output.tokens.len(),
+            2,
+            "{label}: cancelled lane must stop immediately after step 1 token"
+        );
+        assert_eq!(done_events[0], vec![(FinishReason::Cancelled, 2)]);
+        assert_eq!(cancel_res[1].output.finish_reason, FinishReason::MaxTokens);
+        assert_eq!(
+            cancel_res[1].output.tokens, plain_keep.output.tokens,
+            "{label}: sibling lane must stay bit-exact after lane 0 compaction"
+        );
+        assert_eq!(done_events[1], vec![(FinishReason::MaxTokens, 12)]);
+        assert!(cancel_res[1].proposed_tokens > 0);
+
+        // Provider-level `generate_batch` propagates per-request `req.cancel` mid-flight.
+        let explicit_draft = Speculative::Proposer {
+            proposer: SpeculativeProposer::DraftModel,
+            depth: 3,
+        };
+        let req_cancel = greedy_req(
+            vec![Message::user("Cancel this lane mid flight")],
+            14,
+            explicit_draft,
+        );
+        let req_keep = greedy_req(vec![Message::user("Keep sibling")], 14, explicit_draft);
+        let solo_keep = provider
+            .generate(
+                &{
+                    let mut r = req_keep.clone();
+                    r.speculative = Some(Speculative::Off);
+                    r
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        let req_cancel_flag = req_cancel.cancel.clone();
+        let prov_cancel_batch = provider.generate_batch(&[req_cancel, req_keep], &mut |idx, ev| {
+            if idx == 0 && matches!(ev, CoreStreamEvent::Token { index: 1, .. }) {
+                req_cancel_flag.cancel();
+            }
+        });
+        assert_eq!(prov_cancel_batch.len(), 2);
+        let p0 = prov_cancel_batch[0].as_ref().unwrap();
+        let p1 = prov_cancel_batch[1].as_ref().unwrap();
+        assert_eq!(
+            p0.finish_reason,
+            Some(CoreFinish::Cancelled),
+            "{label}: provider batched lane 0 must report Cancelled"
+        );
+        assert!(
+            p0.usage.generated_tokens < 14,
+            "{label}: cancelled lane 0 generated {} tokens",
+            p0.usage.generated_tokens
+        );
+        assert_eq!(p1.text, solo_keep.text, "{label}: sibling text mismatch");
+        assert_eq!(p1.usage, solo_keep.usage);
+        assert!(p1.decode.as_ref().unwrap().proposed_tokens > 0);
     }
 
     crate::model_inference_device::record_model_inference_device();
@@ -1445,95 +1602,151 @@ fn assistant_31b_and_26b_sampled_preserves_target_distribution_single_and_batch(
         );
 
         // 2. Batched speculative sampling distribution check (B = 2 differing-length prompts,
-        // N = 160 batches -> 320 trajectories, checking BOTH lane 0 & lane 1 exact step-0 target
-        // distributions + non-zero speculative acceptance!).
+        // N = 280 batches -> 560 trajectories): pin each lane's step-0 token (`cur_0`, `cur_1`)
+        // via 1-hot prefill logits (matching Part 1) and tally `tokens[1]` against exact
+        // `softmax(target.decode_logits(prompt_bi ++ [cur_i]))`, verifying batched
+        // `Gemma4AssistantDraft` + `decide_with_drafts` + KV rollback preserves the exact
+        // target distribution on BOTH lanes.
         let prompt_b0 = vec![2i32, 12, 34, 56, 78, 90];
         let prompt_b1 = vec![2i32, 15, 27, 45];
+        let cur_0 = 91i32;
+        let cur_1 = 42i32;
+
         let mut c0 = target_lm.new_cache();
-        let p0_target = softmax_probs(&host_f32(
+        let _ = target_lm
+            .decode_logits(&input_ids(&prompt_b0), &mut c0, 0)
+            .unwrap();
+        let p0_step1 = softmax_probs(&host_f32(
             &target_lm
-                .decode_logits(&input_ids(&prompt_b0), &mut c0, 0)
+                .decode_logits(&input_ids(&[cur_0]), &mut c0, prompt_b0.len() as i32)
                 .unwrap(),
         ));
         let mut c1 = target_lm.new_cache();
-        let p1_target = softmax_probs(&host_f32(
+        let _ = target_lm
+            .decode_logits(&input_ids(&prompt_b1), &mut c1, 0)
+            .unwrap();
+        let p1_step1 = softmax_probs(&host_f32(
             &target_lm
-                .decode_logits(&input_ids(&prompt_b1), &mut c1, 0)
+                .decode_logits(&input_ids(&[cur_1]), &mut c1, prompt_b1.len() as i32)
                 .unwrap(),
         ));
 
-        let batch_trials = 200usize;
-        let mut obs_b0 = vec![0usize; vocab];
-        let mut obs_b1 = vec![0usize; vocab];
-        let mut batch_proposed = 0u64;
-        let mut batch_accepted = 0u64;
-        for seed in 0..batch_trials as u64 {
-            let slots = vec![
+        let make_batch_slots = |seed0: u64, seed1: u64| {
+            let explicit_mode = Speculative::Proposer {
+                proposer: SpeculativeProposer::DraftModel,
+                depth: 3,
+            };
+            vec![
                 AssistantBatchSlot {
                     request: BatchRequest {
                         prompt_ids: prompt_b0.clone(),
                         sampling: SamplingParams {
                             temperature: 1.0,
+                            top_p: 1.0,
+                            top_k: 0,
                             ..SamplingParams::default()
                         },
-                        seed: Some(10_000 + seed * 2),
-                        max_new_tokens: 3,
+                        seed: Some(seed0),
+                        max_new_tokens: 4,
                         stop_tokens: vec![],
                     },
                     draft_depth: 3,
+                    max_draft_depth: 3,
+                    speculative_mode: explicit_mode,
+                    adaptive_plan: None,
                     multimodal: None,
+                    cancel: CancelFlag::new(),
                 },
                 AssistantBatchSlot {
                     request: BatchRequest {
                         prompt_ids: prompt_b1.clone(),
                         sampling: SamplingParams {
                             temperature: 1.0,
+                            top_p: 1.0,
+                            top_k: 0,
                             ..SamplingParams::default()
                         },
-                        seed: Some(10_000 + seed * 2 + 1),
-                        max_new_tokens: 3,
+                        seed: Some(seed1),
+                        max_new_tokens: 4,
                         stop_tokens: vec![],
                     },
                     draft_depth: 3,
+                    max_draft_depth: 3,
+                    speculative_mode: explicit_mode,
+                    adaptive_plan: None,
                     multimodal: None,
+                    cancel: CancelFlag::new(),
                 },
-            ];
-            let res = generate_gemma4_assistant_batch(
+            ]
+        };
+
+        let init_batch =
+            prefill_gemma4_assistant_batch(&target_lm, &make_batch_slots(0, 1)).unwrap();
+        let mut pin_batch_data = vec![-1e30f32; 2 * vocab];
+        pin_batch_data[cur_0 as usize] = 100.0;
+        pin_batch_data[vocab + cur_1 as usize] = 100.0;
+        let pin_batch_logits = Array::from_slice(&pin_batch_data, &[2, vocab as i32]);
+
+        let batch_trials = 280usize;
+        let mut obs_b0 = vec![0usize; vocab];
+        let mut obs_b1 = vec![0usize; vocab];
+        let mut batch_proposed = 0u64;
+        let mut batch_accepted = 0u64;
+        for seed in 0..batch_trials as u64 {
+            let slots = make_batch_slots(10_000 + seed * 2, 10_000 + seed * 2 + 1);
+            let prefilled = PrefilledAssistantBatch {
+                cache: init_batch.cache.clone(),
+                prefill_hidden: init_batch.prefill_hidden.clone(),
+                prefill_logits: pin_batch_logits.clone(),
+                seq_lens: init_batch.seq_lens.clone(),
+                effective_prompts: init_batch.effective_prompts.clone(),
+                is_mm: init_batch.is_mm.clone(),
+            };
+            let res = generate_gemma4_assistant_batch_prefilled(
                 &target_lm,
                 &asst,
                 &slots,
+                prefilled,
                 &CancelFlag::new(),
                 &mut |_, _| {},
             )
             .unwrap();
             assert_eq!(res.len(), 2);
-            obs_b0[res[0].output.tokens[0] as usize] += 1;
-            obs_b1[res[1].output.tokens[0] as usize] += 1;
+            assert_eq!(res[0].output.tokens[0], cur_0);
+            assert_eq!(res[1].output.tokens[0], cur_1);
+            obs_b0[res[0].output.tokens[1] as usize] += 1;
+            obs_b1[res[1].output.tokens[1] as usize] += 1;
             for r in res {
                 batch_proposed += r.proposed_tokens;
                 batch_accepted += r.accepted_tokens;
-                assert_eq!(r.output.tokens.len(), 3);
+                assert_eq!(r.output.tokens.len(), 4);
             }
         }
-        assert!(batch_proposed > 0 && batch_accepted > 0);
-        let (chi2_b0, bins_b0) = chi_square_binned(&p0_target, &obs_b0, batch_trials, 5.0);
+        assert!(
+            batch_proposed >= (2 * batch_trials) as u64 && batch_accepted > 0,
+            "{label}: expected batched stochastic proposals and acceptances, got proposed={batch_proposed}, accepted={batch_accepted}"
+        );
+        let (chi2_b0, bins_b0) = chi_square_binned(&p0_step1, &obs_b0, batch_trials, 5.0);
         let crit_b0 = chi_square_critical_0001(bins_b0.saturating_sub(1));
         assert!(
             chi2_b0 <= crit_b0,
-            "{label} batch lane0 chi2={chi2_b0:.2} > crit={crit_b0:.2}"
+            "{label} batch lane0 step-1 chi2={chi2_b0:.2} > crit={crit_b0:.2} (bins={bins_b0})"
         );
-        let (chi2_b1, bins_b1) = chi_square_binned(&p1_target, &obs_b1, batch_trials, 5.0);
+        let (chi2_b1, bins_b1) = chi_square_binned(&p1_step1, &obs_b1, batch_trials, 5.0);
         let crit_b1 = chi_square_critical_0001(bins_b1.saturating_sub(1));
         assert!(
             chi2_b1 <= crit_b1,
-            "{label} batch lane1 chi2={chi2_b1:.2} > crit={crit_b1:.2}"
+            "{label} batch lane1 step-1 chi2={chi2_b1:.2} > crit={crit_b1:.2} (bins={bins_b1})"
         );
 
         // End-to-end provider batched sampled execution completes cleanly with DraftModel telemetry.
+        // Pick a deterministic seed pair where neither random-weight lane hits EOS during the
+        // initial `PLAIN_PROBE_MAX_STEPS` baseline probe, so batched `Speculative::Auto` enters
+        // drafting on both lanes.
         let prov = load_provider_with_assistant(tdir.clone(), adir.clone());
-        let sreq0 = TextLlmRequest {
+        let mut sreq0 = TextLlmRequest {
             messages: vec![Message::user("Sampled zero")],
-            max_new_tokens: 5,
+            max_new_tokens: 16,
             sampling: Sampling {
                 temperature: 0.9,
                 top_p: 0.95,
@@ -1548,16 +1761,37 @@ fn assistant_31b_and_26b_sampled_preserves_target_distribution_single_and_batch(
         let mut sreq1 = sreq0.clone();
         sreq1.messages = vec![Message::user("Sampled longer batch one")];
         sreq1.seed = Some(78);
-        let provider_batched = prov.generate_batch(&[sreq0, sreq1], &mut |_, _| {});
-        assert_eq!(provider_batched.len(), 2);
-        for item in &provider_batched {
-            let out = item.as_ref().unwrap();
-            assert_eq!(
-                out.decode.as_ref().unwrap().proposer,
-                ProposerKind::DraftModel
-            );
-            assert!(out.decode.as_ref().unwrap().proposed_tokens > 0);
+        let mut sampled_verified = false;
+        for attempt in 0..8u64 {
+            sreq0.seed = Some(100 + attempt * 2);
+            sreq1.seed = Some(100 + attempt * 2 + 1);
+            let provider_batched =
+                prov.generate_batch(&[sreq0.clone(), sreq1.clone()], &mut |_, _| {});
+            assert_eq!(provider_batched.len(), 2);
+            let o0 = provider_batched[0].as_ref().unwrap();
+            let o1 = provider_batched[1].as_ref().unwrap();
+            if o0.usage.generated_tokens < 12 || o1.usage.generated_tokens < 12 {
+                continue;
+            }
+            for out in [o0, o1] {
+                let dec = out.decode.as_ref().unwrap();
+                assert_eq!(dec.proposer, ProposerKind::DraftModel);
+                assert!(
+                    dec.proposed_tokens > 0 && dec.verify_steps > 0,
+                    "{label}: expected batched sampled Auto proposals, got {dec:?}"
+                );
+                assert!(dec
+                    .adaptive_speculative
+                    .as_ref()
+                    .is_some_and(|a| a.adaptive));
+            }
+            sampled_verified = true;
+            break;
         }
+        assert!(
+            sampled_verified,
+            "{label}: failed to find a non-early-EOS sampled seed pair"
+        );
     }
 
     crate::model_inference_device::record_model_inference_device();
@@ -1566,7 +1800,42 @@ fn assistant_31b_and_26b_sampled_preserves_target_distribution_single_and_batch(
     );
 }
 
+/// Deterministic decode clock that keeps plain-probe steps fast (`1 ms` per tick) and makes
+/// post-probe draft steps clearly slower (`15 ms` per tick) so `Speculative::Auto` demotion to
+/// plain decode is proven deterministically without wall-clock jitter.
+struct SlowAfterProbeClock {
+    now: Cell<Duration>,
+    calls: Cell<usize>,
+    fast_calls: usize,
+}
+
+impl SlowAfterProbeClock {
+    fn new(fast_calls: usize) -> Rc<Self> {
+        Rc::new(Self {
+            now: Cell::new(Duration::ZERO),
+            calls: Cell::new(0),
+            fast_calls,
+        })
+    }
+}
+
+impl DecodeClock for SlowAfterProbeClock {
+    fn now(&self) -> Duration {
+        let c = self.calls.get() + 1;
+        self.calls.set(c);
+        let delta = if c <= self.fast_calls {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(15)
+        };
+        let next = self.now.get() + delta;
+        self.now.set(next);
+        next
+    }
+}
+
 /// AC2 + E6 + E9: `speculative: auto` uses the assistant draft when installed & fitting,
+/// demotes to plain when the draft fails to beat plain decode (single + batch),
 /// and cleanly falls back to plain/lookup decode (zero error) when absent, incompatible, or
 /// blocked by tight load/request memory budgets.
 #[test]
@@ -1576,8 +1845,8 @@ fn assistant_auto_uses_installed_draft_and_cleanly_falls_back_when_absent_or_oom
         ("31b_dense", tiny_31b_dir(), tiny_31b_asst_dir()),
         ("26b_moe", tiny_26b_dir(), tiny_26b_asst_dir()),
     ] {
-        let req_auto = greedy_req(vec![Message::user("Hello")], 12, Speculative::Auto);
-        let req_plain = greedy_req(vec![Message::user("Hello")], 12, Speculative::Off);
+        let req_auto = greedy_req(vec![Message::user("Hello")], 16, Speculative::Auto);
+        let req_plain = greedy_req(vec![Message::user("Hello")], 16, Speculative::Off);
 
         // 1. No assistant installed (`draft_source: None`) -> Auto cleanly decodes without DraftModel.
         let alone = LlamaProvider::load(&LoadSpec::dense(tdir.display().to_string())).unwrap();
@@ -1592,17 +1861,154 @@ fn assistant_auto_uses_installed_draft_and_cleanly_falls_back_when_absent_or_oom
             ProposerKind::DraftModel
         );
 
-        // 2. Installed assistant under normal budget -> Auto uses DraftModel cleanly.
+        // 2. Installed assistant under normal budget -> Auto uses DraftModel cleanly (single + batch).
         let with_asst = load_provider_with_assistant(tdir.clone(), adir.clone());
         let asst_auto = with_asst.generate(&req_auto, &mut |_| {}).unwrap();
         assert_eq!(
             asst_auto.text, alone_plain.text,
             "{label} installed auto vs plain"
         );
-        assert_eq!(
-            asst_auto.decode.as_ref().unwrap().proposer,
-            ProposerKind::DraftModel
+        let dec_single = asst_auto.decode.as_ref().unwrap();
+        assert_eq!(dec_single.proposer, ProposerKind::DraftModel);
+        assert!(
+            dec_single.proposed_tokens > 0 && dec_single.verify_steps > 0,
+            "{label} single Auto must propose & verify after plain probe, got {:?}",
+            dec_single
         );
+        assert!(dec_single
+            .adaptive_speculative
+            .as_ref()
+            .is_some_and(|a| a.adaptive && a.cost.is_some()));
+
+        let req_auto_b1 = greedy_req(
+            vec![Message::user("Batch auto sibling")],
+            16,
+            Speculative::Auto,
+        );
+        let plain_b1 = alone
+            .generate(
+                &greedy_req(
+                    vec![Message::user("Batch auto sibling")],
+                    16,
+                    Speculative::Off,
+                ),
+                &mut |_| {},
+            )
+            .unwrap();
+        let batch_auto = with_asst.generate_batch(&[req_auto.clone(), req_auto_b1], &mut |_, _| {});
+        assert_eq!(batch_auto.len(), 2);
+        let ba0 = batch_auto[0].as_ref().unwrap();
+        let ba1 = batch_auto[1].as_ref().unwrap();
+        assert_eq!(
+            ba0.text, alone_plain.text,
+            "{label} batch Auto row0 vs plain"
+        );
+        assert_eq!(ba1.text, plain_b1.text, "{label} batch Auto row1 vs plain");
+        for (row, ba) in [ba0, ba1].into_iter().enumerate() {
+            let dec = ba.decode.as_ref().unwrap();
+            assert_eq!(dec.proposer, ProposerKind::DraftModel);
+            assert!(
+                dec.proposed_tokens > 0 && dec.verify_steps > 0,
+                "{label} batch Auto row{row} must propose & verify after plain probe, got {:?}",
+                dec
+            );
+            assert!(dec
+                .adaptive_speculative
+                .as_ref()
+                .is_some_and(|a| a.adaptive && a.cost.is_some()));
+        }
+
+        // 2b. Slow / losing draft under `Speculative::Auto` demotes cleanly to plain decode
+        //     (`final_proposer == None`, `final_depth == 0`, `FallbackToPlain` event) on BOTH
+        //     single-request and batched decode while keeping output bit-exact with plain!
+        //     Pick two prompts whose greedy plain decode runs at least 36 tokens without hitting
+        //     an early EOS on the random-weight tiny fixture so the adaptive controller sees a
+        //     full post-probe window.
+        let pick_long_prompt = |candidates: &[&str]| {
+            for &text in candidates {
+                let plain = alone
+                    .generate(
+                        &greedy_req(vec![Message::user(text)], 40, Speculative::Off),
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                if plain.usage.generated_tokens >= 36 {
+                    return (text.to_string(), plain);
+                }
+            }
+            panic!("{label}: no candidate prompt generated >= 36 tokens without EOS");
+        };
+        let (p_long_0, long_plain) = pick_long_prompt(&[
+            "Long auto demote",
+            "Adaptive speculative check alpha",
+            "Draft demotion probe zero",
+            "Continue generating text steadily",
+        ]);
+        let (p_long_1, long_b1_plain) = pick_long_prompt(&[
+            "Long batch auto two",
+            "Adaptive speculative check beta",
+            "Draft demotion probe one",
+            "Second batch sequence steadily",
+        ]);
+        let req_long_auto = greedy_req(vec![Message::user(p_long_0)], 40, Speculative::Auto);
+        with_asst.clear_prefix_cache();
+        let single_demote = with_decode_clock(Some(SlowAfterProbeClock::new(72)), || {
+            with_asst.generate(&req_long_auto, &mut |_| {}).unwrap()
+        });
+        assert_eq!(
+            single_demote.text, long_plain.text,
+            "{label} single Auto demote vs plain"
+        );
+        let sd_dec = single_demote.decode.as_ref().unwrap();
+        assert!(sd_dec.proposed_tokens > 0 && sd_dec.verify_steps > 0);
+        let sd_adapt = sd_dec.adaptive_speculative.as_ref().unwrap();
+        assert!(sd_adapt.adaptive);
+        assert_eq!(sd_adapt.initial_proposer, ProposerKind::DraftModel);
+        assert_eq!(
+            sd_adapt.final_proposer,
+            ProposerKind::None,
+            "{label} single slow draft must demote to plain, report={sd_adapt:?}"
+        );
+        assert_eq!(sd_adapt.final_depth, 0);
+        assert!(sd_dec.speculative_demoted_at.is_some());
+        assert!(sd_adapt
+            .events
+            .iter()
+            .any(|e| e.kind == AdaptiveEventKind::FallbackToPlain));
+
+        let req_long_b1_auto = greedy_req(vec![Message::user(p_long_1)], 40, Speculative::Auto);
+        let batch_demote = with_decode_clock(Some(SlowAfterProbeClock::new(56)), || {
+            with_asst.generate_batch(&[req_long_auto, req_long_b1_auto], &mut |_, _| {})
+        });
+        assert_eq!(batch_demote.len(), 2);
+        let bd0 = batch_demote[0].as_ref().unwrap();
+        let bd1 = batch_demote[1].as_ref().unwrap();
+        assert_eq!(bd0.text, long_plain.text, "{label} batch Auto demote row0");
+        assert_eq!(
+            bd1.text, long_b1_plain.text,
+            "{label} batch Auto demote row1"
+        );
+        for (row, bd) in [bd0, bd1].into_iter().enumerate() {
+            let dec = bd.decode.as_ref().unwrap();
+            assert!(
+                dec.proposed_tokens > 0 && dec.verify_steps > 0,
+                "{label} batch demote row{row} must have tried drafting before demoting"
+            );
+            let adapt = dec.adaptive_speculative.as_ref().unwrap();
+            assert!(adapt.adaptive);
+            assert_eq!(adapt.initial_proposer, ProposerKind::DraftModel);
+            assert_eq!(
+                adapt.final_proposer,
+                ProposerKind::None,
+                "{label} batch slow draft row{row} must demote to plain, report={adapt:?}"
+            );
+            assert_eq!(adapt.final_depth, 0);
+            assert!(dec.speculative_demoted_at.is_some());
+            assert!(adapt
+                .events
+                .iter()
+                .any(|e| e.kind == AdaptiveEventKind::FallbackToPlain));
+        }
 
         // 3. Incompatible assistant -> refused cleanly at load, target still decodes under Auto.
         let bad_dir = Fixture::new("mlx-gemma4-bad-asst-", None);

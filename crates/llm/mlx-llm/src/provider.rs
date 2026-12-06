@@ -4803,6 +4803,9 @@ impl LlamaProvider {
             prompt_ids: Vec<i32>,
             multimodal: Option<(mlx_rs::Array, Vec<i32>, Option<Vec<i32>>)>,
             depth: usize,
+            max_depth: usize,
+            speculative_mode: core_llm::Speculative,
+            adaptive_plan: Option<core_llm::AutoSpeculativePlan>,
             seed: u64,
         }
         let available = core_llm::operational_memory_override().and_then(|operational| {
@@ -4843,20 +4846,41 @@ impl LlamaProvider {
                 if req.cancel.is_cancelled() {
                     return Err(CoreError::Canceled);
                 }
-                let depth = match req.speculative_or(self.speculative_default) {
-                    core_llm::Speculative::Auto => default_depth,
+                let requested = req.speculative_or(self.speculative_default);
+                let (depth, mut max_depth, mut adaptive_plan) = match requested {
+                    core_llm::Speculative::Auto => {
+                        let cap_max = self
+                            .descriptor
+                            .capabilities
+                            .proposer(SpeculativeProposer::DraftModel)
+                            .map_or(max_bound, |c| c.max_depth.clamp(default_depth, max_bound));
+                        let rec = default_depth.clamp(1, cap_max);
+                        let plan = core_llm::AutoSpeculativePlan {
+                            candidates: vec![
+                                core_llm::AutoCandidate {
+                                    proposer: ProposerKind::DraftModel,
+                                    recommended_depth: rec,
+                                    max_depth: cap_max,
+                                },
+                                core_llm::AutoCandidate::plain(),
+                            ],
+                            fallbacks: Vec::new(),
+                        };
+                        (rec as usize, cap_max as usize, Some(plan))
+                    }
                     core_llm::Speculative::Proposer {
                         proposer: SpeculativeProposer::DraftModel,
                         depth,
                     } => {
-                        if depth == 0 {
+                        let resolved = if depth == 0 {
                             default_depth
                         } else {
                             depth.clamp(1, max_bound)
-                        }
+                        } as usize;
+                        (resolved, resolved, None)
                     }
                     _ => return Ok(None),
-                } as usize;
+                };
 
                 let _progress = req.install_progress();
                 let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
@@ -4881,39 +4905,63 @@ impl LlamaProvider {
                 let max_context = self.descriptor.capabilities.max_context_tokens;
                 validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
 
-                if draft_context > 0
-                    && admitted_prompt
+                if draft_context > 0 {
+                    let base_len = admitted_prompt
                         .saturating_add(req.max_new_tokens as usize)
-                        .saturating_add(depth)
-                        .saturating_add(1)
-                        > draft_context
-                {
-                    return Ok(None);
+                        .saturating_add(1);
+                    if base_len.saturating_add(depth) > draft_context {
+                        return Ok(None);
+                    }
+                    let ctx_cap = draft_context.saturating_sub(base_len);
+                    if max_depth > ctx_cap {
+                        max_depth = ctx_cap.max(depth);
+                        if let Some(plan) = adaptive_plan.as_mut() {
+                            *plan = plan.clone().clamped_to(max_depth as u32);
+                        }
+                    }
                 }
-                let route = SpeculativeRoute::DraftModel { width: depth };
-                let req_bytes = self
-                    .speculative_request_bytes(
-                        route,
-                        None,
+                let check_mem = |width: usize| -> CoreResult<Option<u64>> {
+                    let route = SpeculativeRoute::DraftModel { width };
+                    let req_bytes = self
+                        .speculative_request_bytes(
+                            route,
+                            None,
+                            admitted_prompt,
+                            req.max_new_tokens,
+                            vision_workspace,
+                        )
+                        .ok_or_else(|| {
+                            CoreError::InvalidRequest("request memory estimate overflow".into())
+                        })?;
+                    let total = required_total.saturating_add(req_bytes);
+                    if core_llm::admit_request_memory_with_geometry(
                         admitted_prompt,
                         req.max_new_tokens,
-                        vision_workspace,
+                        max_context,
+                        total,
+                        available,
                     )
-                    .ok_or_else(|| {
-                        CoreError::InvalidRequest("request memory estimate overflow".into())
-                    })?;
-                let total = required_total.saturating_add(req_bytes);
-                if core_llm::admit_request_memory_with_geometry(
-                    admitted_prompt,
-                    req.max_new_tokens,
-                    max_context,
-                    total,
-                    available,
-                )
-                .is_err()
-                {
+                    .is_ok()
+                    {
+                        Ok(Some(total))
+                    } else {
+                        Ok(None)
+                    }
+                };
+                let total = if let Some(total) = check_mem(max_depth)? {
+                    total
+                } else if max_depth > depth {
+                    max_depth = depth;
+                    if let Some(plan) = adaptive_plan.as_mut() {
+                        *plan = plan.clone().clamped_to(max_depth as u32);
+                    }
+                    match check_mem(depth)? {
+                        Some(total) => total,
+                        None => return Ok(None),
+                    }
+                } else {
                     return Ok(None);
-                }
+                };
 
                 let multimodal = if has_media {
                     let g4 = self.prepare_gemma4_vision(&prompt_ids, req)?;
@@ -4944,6 +4992,9 @@ impl LlamaProvider {
                     prompt_ids,
                     multimodal,
                     depth,
+                    max_depth,
+                    speculative_mode: requested,
+                    adaptive_plan,
                     seed,
                 }))
             })();
@@ -4997,7 +5048,11 @@ impl LlamaProvider {
                         stop_tokens: self.stop_tokens.clone(),
                     },
                     draft_depth: s.depth,
+                    max_draft_depth: s.max_depth,
+                    speculative_mode: s.speculative_mode,
+                    adaptive_plan: s.adaptive_plan.clone(),
                     multimodal: s.multimodal.clone(),
+                    cancel: req.cancel.clone(),
                 }
             })
             .collect();
@@ -5043,7 +5098,6 @@ impl LlamaProvider {
             .zip(pipelines.into_iter().zip(&halts))
             .zip(outputs)
         {
-            let req = &reqs[s.orig_index];
             let (streamed, thinking_buf, _) =
                 pipeline.finish(halt, false, &mut |e| on_event(s.orig_index, e));
             let text = if thinking_active {
@@ -5071,17 +5125,16 @@ impl LlamaProvider {
             let sampler_label = out
                 .sampler_path
                 .map_or_else(|| "none".to_string(), |p| p.to_string());
-            let requested = req.speculative_or(self.speculative_default);
-            let is_auto = requested == core_llm::Speculative::Auto;
             let (prefix_path, prefix_reason) = prefix_path_for(
                 self.prefix.borrow().budget_bytes() > 0,
                 out.multimodal,
                 false,
             );
+            let initial_proposer = out.adaptive_speculative.initial_proposer;
             let decode_report = core_llm::DecodeReport {
                 path: "continuous".into(),
-                proposer: ProposerKind::DraftModel,
-                draft_tokens: Some(s.depth as u32),
+                proposer: initial_proposer,
+                draft_tokens: (initial_proposer != ProposerKind::None).then_some(s.depth as u32),
                 draft: Some(draft_report.clone()),
                 sampler: sampler_label,
                 kv_cache: "growing".into(),
@@ -5104,27 +5157,19 @@ impl LlamaProvider {
                 verify_steps: out.verify_steps,
                 replay_forwards: 0,
                 discarded_forwards: 0,
-                speculative_demoted_at: None,
-                speculative_monitor: None,
+                speculative_demoted_at: out.speculative_demoted_at,
+                speculative_monitor: out.speculative_monitor,
                 prefix_hit_tokens: 0,
                 prefix_cache: core_llm::PathReport {
                     path: prefix_path.into(),
                     reason: prefix_reason.map(str::to_string),
                 },
                 prefix_checkpoints: None,
-                adaptive_speculative: Some(core_llm::AdaptiveSpeculativeReport {
-                    adaptive: is_auto,
-                    candidates: vec![ProposerKind::DraftModel, ProposerKind::None],
-                    initial_proposer: ProposerKind::DraftModel,
-                    initial_depth: s.depth as u32,
-                    final_proposer: ProposerKind::DraftModel,
-                    final_depth: s.depth as u32,
-                    ..core_llm::AdaptiveSpeculativeReport::default()
-                }),
+                adaptive_speculative: Some(out.adaptive_speculative),
                 fallbacks: Vec::new(),
                 tree_verify: None,
-                draft_time: Default::default(),
-                phase_timings: Default::default(),
+                draft_time: out.draft_time,
+                phase_timings: out.phase_timings,
             };
             on_event(
                 s.orig_index,

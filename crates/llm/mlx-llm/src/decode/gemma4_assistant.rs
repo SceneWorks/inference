@@ -11,7 +11,11 @@ use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::ops::{concatenate_axis, zeros};
 use mlx_rs::Array;
 
-use core_llm::{ProposerKind, SamplerPath};
+use core_llm::{
+    AdaptiveSpeculativeController, AdaptiveSpeculativeReport, AdaptiveStepInput,
+    AutoSpeculativePlan, DecodeClock, DecodePhaseTimings, DraftTime, MonitorDecision, PlainDecode,
+    ProposerKind, SamplerPath, Speculative, StepCost,
+};
 
 use crate::decode::batch::BatchRequest;
 use crate::decode::cancel::CancelFlag;
@@ -300,11 +304,34 @@ impl<'m> Proposer<Gemma4AssistantTarget<'m>> for Gemma4AssistantProposer<'_> {
 /// One request slot fed to [`generate_gemma4_assistant_batch`].
 pub struct AssistantBatchSlot {
     pub request: BatchRequest,
-    /// Per-request draft depth (`0` falls back to verify-only steps for this lane).
+    /// Per-request starting draft depth (`0` falls back to verify-only steps for this lane).
     pub draft_depth: usize,
+    /// Maximum provisioned draft depth for adaptive depth resizing (`>= draft_depth`; `0`
+    /// defaults to `draft_depth`).
+    pub max_draft_depth: usize,
+    /// Speculative mode (`Speculative::Auto` drives [`AdaptiveSpeculativeController`] with a
+    /// plain baseline probe, per-step timing, depth adaptation, and pause/demotion to plain decode
+    /// when drafting fails to beat plain decode; explicit modes run authoritatively).
+    pub speculative_mode: Speculative,
+    /// Optional resolved [`AutoSpeculativePlan`] for this lane (defaults to a single-candidate
+    /// plan built from `draft_depth` / `max_draft_depth` when `None`).
+    pub adaptive_plan: Option<AutoSpeculativePlan>,
     /// Pre-spliced multimodal `(embeds: [1, prompt_len, H], expanded_ids, vision_block_ids)`
     /// when the prompt carries visual tokens, or `None` for plain text.
     pub multimodal: Option<(Array, Vec<i32>, Option<Vec<i32>>)>,
+    /// Per-request cancellation flag checked across prefill, drafting, verification, and commit.
+    pub cancel: CancelFlag,
+}
+
+/// Pre-computed batched prefill state for [`generate_gemma4_assistant_batch_prefilled`],
+/// analogous to [`SpeculativePrompt::Prefilled`](crate::decode::SpeculativePrompt::Prefilled).
+pub struct PrefilledAssistantBatch {
+    pub cache: ContiguousKvCache,
+    pub prefill_hidden: Array,
+    pub prefill_logits: Array,
+    pub seq_lens: Vec<usize>,
+    pub effective_prompts: Vec<Vec<i32>>,
+    pub is_mm: Vec<bool>,
 }
 
 /// Per-request speculative generation outcome returned by [`generate_gemma4_assistant_batch`].
@@ -319,11 +346,18 @@ pub struct AssistantBatchOutput {
     pub target_forwards: u64,
     pub prefill_forwards: u64,
     pub sampler_path: Option<SamplerPath>,
+    pub adaptive_speculative: AdaptiveSpeculativeReport,
+    pub speculative_monitor: Option<MonitorDecision>,
+    pub speculative_demoted_at: Option<u64>,
+    pub draft_time: Option<DraftTime>,
+    pub phase_timings: Option<DecodePhaseTimings>,
 }
 
 struct ActiveLane {
     orig_index: usize,
-    draft_depth: usize,
+    max_draft_depth: usize,
+    controller: AdaptiveSpeculativeController,
+    cancel: CancelFlag,
     sampler: MlxSampler,
     stop_tokens: Vec<i32>,
     max_new_tokens: usize,
@@ -340,40 +374,145 @@ struct ActiveLane {
     accepted_tokens: u64,
     verify_steps: u64,
     target_forwards: u64,
+    draft_time: Option<DraftTime>,
+    phase_timings: Option<DecodePhaseTimings>,
 }
 
-/// Decode multiple Gemma 4 requests together using `assistant` as a shared batched draft.
-///
-/// Supports arbitrary prompt lengths (left-padded), mixed text + Gemma 4 multimodal prompts,
-/// per-request greedy or stochastic sampling (preserving each request's exact target distribution
-/// via [`decide_with_drafts`]), and dynamic lane compaction when early sequences finish.
-pub fn generate_gemma4_assistant_batch(
-    model: &CausalLm,
-    assistant: &Gemma4AssistantDraft,
-    slots: &[AssistantBatchSlot],
-    cancel: &CancelFlag,
+fn batch_clock_elapsed_ns(
+    clock: Option<&dyn DecodeClock>,
+    started: Option<std::time::Duration>,
+) -> u64 {
+    started.zip(clock).map_or(0, |(s, c)| {
+        u64::try_from(c.now().saturating_sub(s).as_nanos()).unwrap_or(u64::MAX)
+    })
+}
+
+fn build_lane_controller(
+    slot: &AssistantBatchSlot,
+    timed: bool,
+) -> (AdaptiveSpeculativeController, usize) {
+    let kind = if slot.draft_depth == 0 {
+        ProposerKind::None
+    } else {
+        ProposerKind::DraftModel
+    };
+    let max_depth = slot.max_draft_depth.max(slot.draft_depth);
+    let plan = slot.adaptive_plan.clone().unwrap_or_else(|| {
+        let mut fallback = AutoSpeculativePlan::single(
+            kind,
+            u32::try_from(slot.draft_depth).unwrap_or(u32::MAX),
+            u32::try_from(max_depth).unwrap_or(u32::MAX),
+        );
+        if kind != ProposerKind::None
+            && !fallback
+                .candidates
+                .iter()
+                .any(|c| c.proposer == ProposerKind::None)
+        {
+            fallback.candidates.push(core_llm::AutoCandidate::plain());
+        }
+        fallback
+    });
+    let switchable = if kind == ProposerKind::None {
+        vec![ProposerKind::None]
+    } else {
+        vec![kind, ProposerKind::None]
+    };
+    let controller = AdaptiveSpeculativeController::for_request(
+        slot.speculative_mode,
+        plan,
+        switchable,
+        PlainDecode::MlxUnpipelined,
+        timed,
+        u32::try_from(max_depth).unwrap_or(u32::MAX),
+        kind,
+        u32::try_from(slot.draft_depth).unwrap_or(u32::MAX),
+        None,
+    );
+    (controller, max_depth)
+}
+
+fn early_batch_output(
+    tokens: Vec<i32>,
+    finish_reason: FinishReason,
+    prompt_len: usize,
+    multimodal: bool,
+    sampler_path: Option<SamplerPath>,
+    controller: &AdaptiveSpeculativeController,
+) -> AssistantBatchOutput {
+    AssistantBatchOutput {
+        output: GenerationOutput {
+            tokens,
+            finish_reason,
+        },
+        prompt_len,
+        multimodal,
+        proposed_tokens: 0,
+        accepted_tokens: 0,
+        verify_steps: 0,
+        target_forwards: 1,
+        prefill_forwards: 1,
+        sampler_path,
+        adaptive_speculative: controller.report(),
+        speculative_monitor: controller.last_monitor_decision(),
+        speculative_demoted_at: None,
+        draft_time: None,
+        phase_timings: None,
+    }
+}
+
+fn compact_cancelled_lanes(
+    active: &mut Vec<ActiveLane>,
+    cache: &mut ContiguousKvCache,
+    finished_outputs: &mut [Option<AssistantBatchOutput>],
     on_event: &mut dyn FnMut(usize, StreamEvent),
-) -> Result<Vec<AssistantBatchOutput>> {
+) -> Result<()> {
+    if !active.iter().any(|l| l.cancel.is_cancelled()) {
+        return Ok(());
+    }
+    let prev_len = active.len();
+    let mut keep_rows: Vec<i32> = Vec::with_capacity(prev_len);
+    let mut next_active = Vec::with_capacity(prev_len);
+    for (row, lane) in active.drain(..).enumerate() {
+        if lane.cancel.is_cancelled() {
+            let idx = lane.orig_index;
+            on_event(
+                idx,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: lane.generated.len(),
+                },
+            );
+            finished_outputs[idx] = Some(into_batch_output(lane, FinishReason::Cancelled));
+        } else {
+            keep_rows.push(row as i32);
+            next_active.push(lane);
+        }
+    }
+    if !keep_rows.is_empty() && keep_rows.len() < prev_len {
+        cache.retain_sequences(&keep_rows)?;
+    }
+    *active = next_active;
+    Ok(())
+}
+
+/// Run the batched left-padded prefill for [`generate_gemma4_assistant_batch`].
+pub fn prefill_gemma4_assistant_batch(
+    model: &CausalLm,
+    slots: &[AssistantBatchSlot],
+) -> Result<PrefilledAssistantBatch> {
     if slots.is_empty() {
         return Err(Error::Msg(
             "generate_gemma4_assistant_batch: no requests".into(),
         ));
     }
-    if cancel.is_cancelled() {
-        return Err(Error::Canceled);
+    if model.gemma4_shared_kv_layers().is_none() {
+        return Err(Error::Config(
+            "generate_gemma4_assistant_batch requires a Gemma 4 target".into(),
+        ));
     }
-    let shared_layers = model.gemma4_shared_kv_layers().ok_or_else(|| {
-        Error::Config("generate_gemma4_assistant_batch requires a Gemma 4 target".into())
-    })?;
-    let target_window = model
-        .config()
-        .gemma4
-        .as_ref()
-        .and_then(|g| g.sliding.sliding_window)
-        .unwrap_or(1024) as isize;
     let hidden_size = model.config().hidden_size;
     let compute_dtype = model.compute_dtype();
-    let vocab_i32 = model.config().vocab_size;
 
     let n = slots.len();
     let mut seq_lens = Vec::with_capacity(n);
@@ -440,8 +579,85 @@ pub fn generate_gemma4_assistant_batch(
             &sliding_mask,
         )?;
     MlxExecPolicy::new().materialize_all([&prefill_hidden, &prefill_logits])?;
-    drop(batch_embeds);
-    drop(padded_embeds);
+    Ok(PrefilledAssistantBatch {
+        cache,
+        prefill_hidden,
+        prefill_logits,
+        seq_lens,
+        effective_prompts,
+        is_mm,
+    })
+}
+
+/// Decode multiple Gemma 4 requests together using `assistant` as a shared batched draft.
+///
+/// Supports arbitrary prompt lengths (left-padded), mixed text + Gemma 4 multimodal prompts,
+/// per-request greedy or stochastic sampling (preserving each request's exact target distribution
+/// via [`decide_with_drafts`]), per-slot mid-flight cancellation, per-lane adaptive speculative
+/// control under [`Speculative::Auto`], and dynamic lane compaction when early sequences finish.
+pub fn generate_gemma4_assistant_batch(
+    model: &CausalLm,
+    assistant: &Gemma4AssistantDraft,
+    slots: &[AssistantBatchSlot],
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<AssistantBatchOutput>> {
+    if slots.is_empty() {
+        return Err(Error::Msg(
+            "generate_gemma4_assistant_batch: no requests".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
+    let prefilled = prefill_gemma4_assistant_batch(model, slots)?;
+    generate_gemma4_assistant_batch_prefilled(model, assistant, slots, prefilled, cancel, on_event)
+}
+
+/// Continue batched Gemma 4 assistant decoding from an already-computed [`PrefilledAssistantBatch`].
+pub fn generate_gemma4_assistant_batch_prefilled(
+    model: &CausalLm,
+    assistant: &Gemma4AssistantDraft,
+    slots: &[AssistantBatchSlot],
+    prefilled: PrefilledAssistantBatch,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<AssistantBatchOutput>> {
+    if slots.is_empty() {
+        return Err(Error::Msg(
+            "generate_gemma4_assistant_batch: no requests".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
+    let n = slots.len();
+    let PrefilledAssistantBatch {
+        mut cache,
+        prefill_hidden,
+        prefill_logits,
+        seq_lens,
+        effective_prompts,
+        is_mm,
+    } = prefilled;
+    if seq_lens.len() != n || effective_prompts.len() != n || is_mm.len() != n {
+        return Err(Error::Msg(
+            "generate_gemma4_assistant_batch_prefilled: prefill batch size mismatch".into(),
+        ));
+    }
+    let shared_layers = model.gemma4_shared_kv_layers().ok_or_else(|| {
+        Error::Config("generate_gemma4_assistant_batch requires a Gemma 4 target".into())
+    })?;
+    let target_window = model
+        .config()
+        .gemma4
+        .as_ref()
+        .and_then(|g| g.sliding.sliding_window)
+        .unwrap_or(1024) as isize;
+    let compute_dtype = model.compute_dtype();
+    let vocab_i32 = model.config().vocab_size;
+    let width = *seq_lens.iter().max().unwrap_or(&0);
+    let clock = core_llm::decode_clock();
 
     let mut finished_outputs: Vec<Option<AssistantBatchOutput>> = vec![None; n];
     let mut active: Vec<ActiveLane> = Vec::with_capacity(n);
@@ -453,6 +669,7 @@ pub fn generate_gemma4_assistant_batch(
         let seed = slot.request.seed.unwrap_or_else(default_seed);
         let mut sampler = MlxSampler::new(slot.request.sampling, seed);
         sampler.begin_generation(len)?;
+        let (controller, max_draft_depth) = build_lane_controller(slot, clock.is_some());
 
         if slot.request.max_new_tokens == 0 {
             on_event(
@@ -462,20 +679,32 @@ pub fn generate_gemma4_assistant_batch(
                     generated: 0,
                 },
             );
-            finished_outputs[i] = Some(AssistantBatchOutput {
-                output: GenerationOutput {
-                    tokens: Vec::new(),
-                    finish_reason: FinishReason::MaxTokens,
+            finished_outputs[i] = Some(early_batch_output(
+                Vec::new(),
+                FinishReason::MaxTokens,
+                len,
+                is_mm[i],
+                sampler.path(),
+                &controller,
+            ));
+            continue;
+        }
+        if cancel.is_cancelled() || slot.cancel.is_cancelled() {
+            on_event(
+                i,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: 0,
                 },
-                prompt_len: len,
-                multimodal: is_mm[i],
-                proposed_tokens: 0,
-                accepted_tokens: 0,
-                verify_steps: 0,
-                target_forwards: 1,
-                prefill_forwards: 1,
-                sampler_path: sampler.path(),
-            });
+            );
+            finished_outputs[i] = Some(early_batch_output(
+                Vec::new(),
+                FinishReason::Cancelled,
+                len,
+                is_mm[i],
+                sampler.path(),
+                &controller,
+            ));
             continue;
         }
 
@@ -507,20 +736,14 @@ pub fn generate_gemma4_assistant_batch(
                     generated: 0,
                 },
             );
-            finished_outputs[i] = Some(AssistantBatchOutput {
-                output: GenerationOutput {
-                    tokens: Vec::new(),
-                    finish_reason: FinishReason::StopToken,
-                },
-                prompt_len: len,
-                multimodal: is_mm[i],
-                proposed_tokens: 0,
-                accepted_tokens: 0,
-                verify_steps: 0,
-                target_forwards: 1,
-                prefill_forwards: 1,
-                sampler_path: sampler.path(),
-            });
+            finished_outputs[i] = Some(early_batch_output(
+                Vec::new(),
+                FinishReason::StopToken,
+                len,
+                is_mm[i],
+                sampler.path(),
+                &controller,
+            ));
             continue;
         }
 
@@ -535,20 +758,32 @@ pub fn generate_gemma4_assistant_batch(
                     generated: generated.len(),
                 },
             );
-            finished_outputs[i] = Some(AssistantBatchOutput {
-                output: GenerationOutput {
-                    tokens: generated,
-                    finish_reason: FinishReason::MaxTokens,
+            finished_outputs[i] = Some(early_batch_output(
+                generated,
+                FinishReason::MaxTokens,
+                len,
+                is_mm[i],
+                sampler.path(),
+                &controller,
+            ));
+            continue;
+        }
+        if cancel.is_cancelled() || slot.cancel.is_cancelled() {
+            on_event(
+                i,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: generated.len(),
                 },
-                prompt_len: len,
-                multimodal: is_mm[i],
-                proposed_tokens: 0,
-                accepted_tokens: 0,
-                verify_steps: 0,
-                target_forwards: 1,
-                prefill_forwards: 1,
-                sampler_path: sampler.path(),
-            });
+            );
+            finished_outputs[i] = Some(early_batch_output(
+                generated,
+                FinishReason::Cancelled,
+                len,
+                is_mm[i],
+                sampler.path(),
+                &controller,
+            ));
             continue;
         }
 
@@ -560,7 +795,9 @@ pub fn generate_gemma4_assistant_batch(
         retain_prefill_indices.push(i as i32);
         active.push(ActiveLane {
             orig_index: i,
-            draft_depth: slot.draft_depth,
+            max_draft_depth,
+            controller,
+            cancel: slot.cancel.clone(),
             sampler,
             stop_tokens: slot.request.stop_tokens.clone(),
             max_new_tokens: slot.request.max_new_tokens,
@@ -577,6 +814,8 @@ pub fn generate_gemma4_assistant_batch(
             accepted_tokens: 0,
             verify_steps: 0,
             target_forwards: 1,
+            draft_time: None,
+            phase_timings: clock.is_some().then(DecodePhaseTimings::default),
         });
     }
 
@@ -593,6 +832,9 @@ pub fn generate_gemma4_assistant_batch(
         cache.retain_sequences(&retain_prefill_indices)?;
     }
 
+    let elapsed_ns = |start: Option<std::time::Duration>| -> u64 {
+        batch_clock_elapsed_ns(clock.as_deref(), start)
+    };
     let mut release = BufferRelease::new();
     while !active.is_empty() {
         if cancel.is_cancelled() {
@@ -609,15 +851,31 @@ pub fn generate_gemma4_assistant_batch(
             }
             break;
         }
+        compact_cancelled_lanes(&mut active, &mut cache, &mut finished_outputs, on_event)?;
+        if active.is_empty() {
+            break;
+        }
 
         let b = active.len();
         let old_kv_len = cache.offset() as usize;
+        let step_started = clock.as_ref().map(|c| c.now());
 
+        let mut step_plans: Vec<_> = active.iter().map(|l| l.controller.next_step()).collect();
         let lane_draft_caps: Vec<usize> = active
             .iter()
-            .map(|lane| {
+            .zip(&step_plans)
+            .map(|(lane, plan)| {
+                let effective_depth = if plan.demoted_to_plain
+                    || plan.probing_plain
+                    || plan.paused
+                    || plan.proposer == ProposerKind::None
+                {
+                    0
+                } else {
+                    (plan.depth as usize).min(lane.max_draft_depth)
+                };
                 let remaining = lane.max_new_tokens.saturating_sub(lane.generated.len());
-                lane.draft_depth.min(remaining.saturating_sub(1))
+                effective_depth.min(remaining.saturating_sub(1))
             })
             .collect();
         let k_max = lane_draft_caps.iter().copied().max().unwrap_or(0);
@@ -625,8 +883,12 @@ pub fn generate_gemma4_assistant_batch(
         let mut lane_drafts: Vec<Vec<i32>> = vec![Vec::new(); b];
         let mut lane_dists: Vec<Vec<Vec<(i32, f32)>>> = vec![Vec::new(); b];
         let mut lane_dev_logits: Vec<Vec<Array>> = vec![Vec::new(); b];
+        let mut batch_proposal_ns = 0u64;
+        let mut batch_draft_elapsed = std::time::Duration::ZERO;
 
         if k_max > 0 {
+            let prop_started = clock.as_ref().map(|c| c.now());
+            let draft_wall_started = std::time::Instant::now();
             let shared = peek_shared_kv(&cache, shared_layers)?;
             let valid_refs: Vec<Vec<Option<i32>>> = active
                 .iter()
@@ -641,9 +903,16 @@ pub fn generate_gemma4_assistant_batch(
             let mut step_hidden = concatenate_axis(&h_refs, 0)?;
             let mut draft_histories: Vec<Vec<i32>> =
                 active.iter().map(|l| l.history.clone()).collect();
-            let mut stopped: Vec<bool> = lane_draft_caps.iter().map(|&cap| cap == 0).collect();
+            let mut stopped: Vec<bool> = lane_draft_caps
+                .iter()
+                .enumerate()
+                .map(|(row, &cap)| cap == 0 || active[row].cancel.is_cancelled())
+                .collect();
 
             for s in 0..k_max {
+                if cancel.is_cancelled() || stopped.iter().all(|&x| x) {
+                    break;
+                }
                 let tok_arr = Array::from_slice(&step_toks, &[b as i32, 1]);
                 let embeds = model.embed(&tok_arr)?;
                 let (logits, next_hidden) = assistant.step_forward(
@@ -657,7 +926,11 @@ pub fn generate_gemma4_assistant_batch(
                 MlxExecPolicy::new().materialize_all([&logits, &next_hidden])?;
 
                 for row in 0..b {
-                    if stopped[row] || s >= lane_draft_caps[row] {
+                    if stopped[row]
+                        || s >= lane_draft_caps[row]
+                        || active[row].cancel.is_cancelled()
+                    {
+                        stopped[row] = true;
                         continue;
                     }
                     let row_logits = logits.try_index((row as i32..row as i32 + 1, ..))?;
@@ -690,8 +963,75 @@ pub fn generate_gemma4_assistant_batch(
                 }
             }
             drop(shared);
+            batch_proposal_ns = elapsed_ns(prop_started);
+            batch_draft_elapsed = draft_wall_started.elapsed();
         }
 
+        // Check cancellation again before target verify (after `shared` is dropped so
+        // `retain_sequences` keeps in-place KV buffer donation intact).
+        if cancel.is_cancelled() {
+            for lane in active.drain(..) {
+                let idx = lane.orig_index;
+                on_event(
+                    idx,
+                    StreamEvent::Done {
+                        reason: FinishReason::Cancelled,
+                        generated: lane.generated.len(),
+                    },
+                );
+                finished_outputs[idx] = Some(into_batch_output(lane, FinishReason::Cancelled));
+            }
+            break;
+        }
+        if active.iter().any(|l| l.cancel.is_cancelled()) {
+            let prev_len = active.len();
+            let mut keep_rows = Vec::with_capacity(prev_len);
+            let mut next_active = Vec::with_capacity(prev_len);
+            let mut next_plans = Vec::with_capacity(prev_len);
+            let mut next_drafts = Vec::with_capacity(prev_len);
+            let mut next_dists = Vec::with_capacity(prev_len);
+            let mut next_dev_logits = Vec::with_capacity(prev_len);
+            for (row, ((((lane, plan), drafts), dists), dev_logits)) in active
+                .drain(..)
+                .zip(step_plans)
+                .zip(lane_drafts)
+                .zip(lane_dists)
+                .zip(lane_dev_logits)
+                .enumerate()
+            {
+                if lane.cancel.is_cancelled() {
+                    let idx = lane.orig_index;
+                    on_event(
+                        idx,
+                        StreamEvent::Done {
+                            reason: FinishReason::Cancelled,
+                            generated: lane.generated.len(),
+                        },
+                    );
+                    finished_outputs[idx] = Some(into_batch_output(lane, FinishReason::Cancelled));
+                } else {
+                    keep_rows.push(row as i32);
+                    next_active.push(lane);
+                    next_plans.push(plan);
+                    next_drafts.push(drafts);
+                    next_dists.push(dists);
+                    next_dev_logits.push(dev_logits);
+                }
+            }
+            if !keep_rows.is_empty() && keep_rows.len() < prev_len {
+                cache.retain_sequences(&keep_rows)?;
+            }
+            active = next_active;
+            step_plans = next_plans;
+            lane_drafts = next_drafts;
+            lane_dists = next_dists;
+            lane_dev_logits = next_dev_logits;
+            if active.is_empty() {
+                break;
+            }
+        }
+
+        let b = active.len();
         let v_width = 1 + lane_drafts.iter().map(Vec::len).max().unwrap_or(0);
         let total_kv = old_kv_len + v_width;
         let mut verify_ids = vec![PAD_ID; b * v_width];
@@ -738,6 +1078,7 @@ pub fn generate_gemma4_assistant_batch(
         )
         .as_dtype(compute_dtype)?;
 
+        let ver_started = clock.as_ref().map(|c| c.now());
         let (normed_h, all_logits) = model.decode_hidden_and_logits_all_masked_split(
             &verify_embeds,
             &mut cache,
@@ -746,11 +1087,14 @@ pub fn generate_gemma4_assistant_batch(
             &verify_sliding_mask,
         )?;
         MlxExecPolicy::new().materialize_all([&normed_h, &all_logits])?;
+        let verify_ns = elapsed_ns(ver_started);
 
         let mut kept_per_lane = Vec::with_capacity(b);
         let mut lane_old_cur_pos = Vec::with_capacity(b);
+        let mut lane_step_outcomes: Vec<(usize, usize, Vec<i32>)> = Vec::with_capacity(b);
         let mut lane_step_committed = 0usize;
 
+        let sync_started = clock.as_ref().map(|c| c.now());
         for (row, lane) in active.iter_mut().enumerate() {
             lane_old_cur_pos.push(lane.cur_pos);
             let n_drafts = lane_drafts[row].len();
@@ -785,14 +1129,86 @@ pub fn generate_gemma4_assistant_batch(
                 None,
             )?;
 
+            let verified_count = verified_drafts.len();
             lane.verify_steps += 1;
             lane.target_forwards += 1;
-            lane.proposed_tokens += verified_drafts.len() as u64;
+            lane.proposed_tokens += verified_count as u64;
             lane.accepted_tokens += accepted as u64;
             lane_step_committed += committed.len();
 
+            let kept = 1 + accepted;
+            lane.cur_pos += kept as i32;
+            let acc_i32 = accepted as i32;
+            let row_h =
+                normed_h.try_index((row as i32..row as i32 + 1, acc_i32..acc_i32 + 1, ..))?;
+            lane.last_hidden = row_h;
+            kept_per_lane.push(kept);
+            lane_step_outcomes.push((verified_count, accepted, committed));
+        }
+        let sync_ns = elapsed_ns(sync_started);
+
+        let rb_started = clock.as_ref().map(|c| c.now());
+        let max_kept = *kept_per_lane.iter().max().unwrap_or(&1);
+        cache.truncate(old_kv_len as i32 + max_kept as i32)?;
+        drop(normed_h);
+        drop(all_logits);
+        let rollback_ns = elapsed_ns(rb_started);
+        let total_ns = elapsed_ns(step_started);
+        release.advance(lane_step_committed.max(1));
+
+        for (row, (lane, (verified_count, accepted, committed))) in
+            active.iter_mut().zip(lane_step_outcomes).enumerate()
+        {
+            let kept = kept_per_lane[row];
+            let base_p = lane_old_cur_pos[row];
+            for t in 0..max_kept {
+                if t < kept {
+                    lane.kv_valid_positions.push(Some(base_p + t as i32));
+                } else {
+                    lane.kv_valid_positions.push(None);
+                }
+            }
+
+            if verified_count > 0 {
+                lane.draft_time
+                    .get_or_insert_with(DraftTime::default)
+                    .record(batch_draft_elapsed, true);
+            }
+            if let Some(timings) = lane.phase_timings.as_mut() {
+                timings.record_step(verify_ns, sync_ns, rollback_ns);
+            }
+            let proposal_ns = if verified_count > 0 {
+                batch_proposal_ns
+            } else {
+                0
+            };
+            if verified_count == 0 && (k_max > 0 || v_width > 1) {
+                lane.controller.note_step_untimed();
+            }
+            lane.controller.observe_step(AdaptiveStepInput {
+                accepted,
+                drafts: verified_count,
+                committed: committed.len(),
+                generated_tokens: (lane.generated.len() + committed.len()) as u64,
+                cost: StepCost {
+                    proposal_ns,
+                    verify_ns,
+                    rollback_ns,
+                    sync_ns,
+                    switch_overhead_ns: 0,
+                    total_ns,
+                    host_syncs: if verified_count > 0 { 2 } else { 1 },
+                },
+                lookup_peek_len: 0,
+            });
+
             let mut stop_hit = false;
             for &tok in &committed {
+                if cancel.is_cancelled() || lane.cancel.is_cancelled() {
+                    lane.finish = FinishReason::Cancelled;
+                    stop_hit = true;
+                    break;
+                }
                 if lane.stop_tokens.contains(&tok) {
                     lane.finish = FinishReason::StopToken;
                     stop_hit = true;
@@ -814,48 +1230,43 @@ pub fn generate_gemma4_assistant_batch(
                 lane.generated.push(tok);
                 lane.history.push(tok);
                 lane.cur_tok = tok;
+                if (cancel.is_cancelled() || lane.cancel.is_cancelled())
+                    && lane.generated.len() < lane.max_new_tokens
+                {
+                    lane.finish = FinishReason::Cancelled;
+                    stop_hit = true;
+                    break;
+                }
             }
-            let kept = 1 + accepted;
-            lane.cur_pos += kept as i32;
-            let acc_i32 = accepted as i32;
-            let row_h =
-                normed_h.try_index((row as i32..row as i32 + 1, acc_i32..acc_i32 + 1, ..))?;
-            lane.last_hidden = row_h;
-            kept_per_lane.push(kept);
             if stop_hit || lane.generated.len() >= lane.max_new_tokens {
                 lane.finish = if stop_hit {
                     lane.finish
                 } else {
                     FinishReason::MaxTokens
                 };
-            }
-        }
-
-        let max_kept = *kept_per_lane.iter().max().unwrap_or(&1);
-        cache.truncate(old_kv_len as i32 + max_kept as i32)?;
-        drop(normed_h);
-        drop(all_logits);
-        release.advance(lane_step_committed.max(1));
-
-        for (row, lane) in active.iter_mut().enumerate() {
-            let kept = kept_per_lane[row];
-            let base_p = lane_old_cur_pos[row];
-            for t in 0..max_kept {
-                if t < kept {
-                    lane.kv_valid_positions.push(Some(base_p + t as i32));
-                } else {
-                    lane.kv_valid_positions.push(None);
-                }
+            } else if step_plans[row].paused {
+                lane.controller
+                    .observe_plain(&lane.history, lane.generated.len() as u64);
             }
         }
 
         let mut keep_rows: Vec<i32> = Vec::with_capacity(b);
         let mut next_active = Vec::with_capacity(b);
         for (row, lane) in active.into_iter().enumerate() {
+            let cancelled_mid = lane.finish == FinishReason::Cancelled
+                || ((cancel.is_cancelled() || lane.cancel.is_cancelled())
+                    && lane.generated.len() < lane.max_new_tokens);
             let ended = lane.finish == FinishReason::StopToken
+                || cancelled_mid
                 || lane.generated.len() >= lane.max_new_tokens;
             if ended {
-                let reason = lane.finish;
+                let reason = if lane.finish == FinishReason::StopToken {
+                    FinishReason::StopToken
+                } else if cancelled_mid {
+                    FinishReason::Cancelled
+                } else {
+                    FinishReason::MaxTokens
+                };
                 let idx = lane.orig_index;
                 on_event(
                     idx,
@@ -883,6 +1294,13 @@ pub fn generate_gemma4_assistant_batch(
 }
 
 fn into_batch_output(lane: ActiveLane, reason: FinishReason) -> AssistantBatchOutput {
+    let generated_len = lane.generated.len();
+    let adaptive_speculative = lane.controller.report();
+    let speculative_monitor = lane.controller.last_monitor_decision();
+    let speculative_demoted_at = lane
+        .controller
+        .paused_at()
+        .map(|at| (at as usize).min(generated_len) as u64);
     AssistantBatchOutput {
         output: GenerationOutput {
             tokens: lane.generated,
@@ -896,5 +1314,160 @@ fn into_batch_output(lane: ActiveLane, reason: FinishReason) -> AssistantBatchOu
         target_forwards: lane.target_forwards,
         prefill_forwards: 1,
         sampler_path: lane.sampler.path(),
+        adaptive_speculative,
+        speculative_monitor,
+        speculative_demoted_at,
+        draft_time: lane.draft_time,
+        phase_timings: lane.phase_timings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::sampler::SamplingParams;
+    use core_llm::{
+        AdaptiveEventKind, AutoCandidate, SpeculativeProposer, ACCEPTANCE_PROBE_VERIFIES,
+        PLAIN_PROBE_MAX_STEPS, SHAPE_WARMUP_STEPS,
+    };
+
+    fn dummy_slot(
+        mode: Speculative,
+        draft_depth: usize,
+        max_draft_depth: usize,
+    ) -> AssistantBatchSlot {
+        AssistantBatchSlot {
+            request: BatchRequest {
+                prompt_ids: vec![2, 10, 20],
+                sampling: SamplingParams::default(),
+                seed: Some(0),
+                max_new_tokens: 32,
+                stop_tokens: Vec::new(),
+            },
+            draft_depth,
+            max_draft_depth,
+            speculative_mode: mode,
+            adaptive_plan: None,
+            multimodal: None,
+            cancel: CancelFlag::new(),
+        }
+    }
+
+    #[test]
+    fn batched_auto_controller_probes_plain_and_demotes_slow_draft() {
+        let slot = dummy_slot(Speculative::Auto, 4, 5);
+        let (mut controller, max_depth) = build_lane_controller(&slot, true);
+        assert_eq!(max_depth, 5);
+        assert!(controller.is_adaptive());
+
+        // Plain baseline probe runs PLAIN_PROBE_MAX_STEPS steps with depth 0.
+        for step in 0..PLAIN_PROBE_MAX_STEPS {
+            let plan = controller.next_step();
+            assert!(plan.probing_plain, "step {step} should probe plain");
+            assert_eq!(plan.depth, 0);
+            controller.observe_step(AdaptiveStepInput {
+                accepted: 0,
+                drafts: 0,
+                committed: 1,
+                generated_tokens: u64::from(step + 2),
+                cost: StepCost {
+                    verify_ns: 1_000_000,
+                    total_ns: 1_000_000,
+                    host_syncs: 1,
+                    ..StepCost::default()
+                },
+                lookup_peek_len: 0,
+            });
+        }
+
+        // After plain probe, controller drafts at initial depth 4.
+        let draft_plan = controller.next_step();
+        assert!(!draft_plan.probing_plain);
+        assert_eq!(draft_plan.proposer, ProposerKind::DraftModel);
+        assert_eq!(draft_plan.depth, 4);
+
+        // Slow zero-acceptance draft (10ms vs 1ms plain) demotes to plain.
+        let mut demoted = false;
+        for step in 0..(SHAPE_WARMUP_STEPS + ACCEPTANCE_PROBE_VERIFIES) {
+            let plan = controller.next_step();
+            if plan.paused || plan.proposer == ProposerKind::None {
+                demoted = true;
+                break;
+            }
+            controller.observe_step(AdaptiveStepInput {
+                accepted: 0,
+                drafts: plan.depth as usize,
+                committed: 1,
+                generated_tokens: u64::from(PLAIN_PROBE_MAX_STEPS + step + 2),
+                cost: StepCost {
+                    proposal_ns: 7_000_000,
+                    verify_ns: 3_000_000,
+                    total_ns: 10_000_000,
+                    host_syncs: 2,
+                    ..StepCost::default()
+                },
+                lookup_peek_len: 0,
+            });
+        }
+        assert!(demoted, "slow zero-acceptance draft must demote to plain");
+        let report = controller.report();
+        assert!(report.adaptive);
+        assert_eq!(report.initial_proposer, ProposerKind::DraftModel);
+        assert_eq!(report.final_proposer, ProposerKind::None);
+        assert_eq!(report.final_depth, 0);
+        assert!(report
+            .events
+            .iter()
+            .any(|e| e.kind == AdaptiveEventKind::FallbackToPlain));
+    }
+
+    #[test]
+    fn batched_explicit_proposer_does_not_probe_or_demote() {
+        let mut slot = dummy_slot(
+            Speculative::Proposer {
+                proposer: SpeculativeProposer::DraftModel,
+                depth: 3,
+            },
+            3,
+            3,
+        );
+        slot.adaptive_plan = Some(AutoSpeculativePlan {
+            candidates: vec![
+                AutoCandidate {
+                    proposer: ProposerKind::DraftModel,
+                    recommended_depth: 3,
+                    max_depth: 3,
+                },
+                AutoCandidate::plain(),
+            ],
+            fallbacks: Vec::new(),
+        });
+        let (mut controller, _) = build_lane_controller(&slot, true);
+        assert!(!controller.is_adaptive());
+        for step in 0..24u32 {
+            let plan = controller.next_step();
+            assert!(!plan.probing_plain);
+            assert!(!plan.paused);
+            assert_eq!(plan.proposer, ProposerKind::DraftModel);
+            assert_eq!(plan.depth, 3);
+            controller.observe_step(AdaptiveStepInput {
+                accepted: 0,
+                drafts: 3,
+                committed: 1,
+                generated_tokens: u64::from(step + 2),
+                cost: StepCost {
+                    proposal_ns: 7_000_000,
+                    verify_ns: 3_000_000,
+                    total_ns: 10_000_000,
+                    host_syncs: 2,
+                    ..StepCost::default()
+                },
+                lookup_peek_len: 0,
+            });
+        }
+        let report = controller.report();
+        assert!(!report.adaptive);
+        assert_eq!(report.final_proposer, ProposerKind::DraftModel);
+        assert_eq!(report.final_depth, 3);
     }
 }
