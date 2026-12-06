@@ -295,10 +295,14 @@ impl NgramTable {
         self
     }
 
-    /// Check that each file's path still names it at most once per `every`, not once per
-    /// [`file_io::CHECK_EVERY`], so that tests need not wait.
+    /// Check each file's path on every read (`true`), or, after a first check, never again
+    /// (`false`), instead of at most once per [`file_io::CHECK_EVERY`]: tests then read no clock.
     #[cfg(test)]
-    pub(crate) fn checked_every(mut self, every: std::time::Duration) -> Self {
+    pub(crate) fn check_paths_on_every_read(mut self, every_read: bool) -> Self {
+        let every = match every_read {
+            true => std::time::Duration::ZERO,
+            false => std::time::Duration::MAX,
+        };
         for file in &mut self.files {
             file.check_every = every;
         }
