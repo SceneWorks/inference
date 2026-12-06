@@ -382,7 +382,7 @@ enum StarVectorStack {
 }
 
 struct StarVectorSequentialStack {
-    source: crate::residency::StreamedWeightsSource,
+    shard_plan: crate::residency::ShardPlan,
     prefix: String,
     num_layers: usize,
     device: Device,
@@ -646,8 +646,9 @@ impl StarVectorDecoder {
         let (wte, head) = tied_token_embedding(w, p)?;
         let stack = match stream {
             Some((source, window_size)) => {
+                let shard_plan = source.resolve_shard_plan()?;
                 StarVectorStack::Sequential(Box::new(StarVectorSequentialStack {
-                    source,
+                    shard_plan,
                     prefix: p.to_string(),
                     num_layers: geometry.layers,
                     device: w.device().clone(),
@@ -674,7 +675,9 @@ impl StarVectorDecoder {
     }
 
     /// Observation handle when loaded in sequential layer-streaming mode (`SW-7428` / `OPT-1`).
-    pub fn stream_observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
         self.stack.observation()
     }
 
@@ -731,13 +734,15 @@ impl StarVectorDecoder {
                 }
             }
             StarVectorStack::Sequential(stream) => {
-                let window = stream.window_size.load(std::sync::atomic::Ordering::Relaxed);
+                let window = stream
+                    .window_size
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 let sync = crate::residency::PassSyncGuard::new(&stream.device);
                 for index in 0..stream.num_layers {
                     let flush_window = (index + 1) % window == 0 || index + 1 == stream.num_layers;
                     let layer_prefix = format!("{}.h.{index}", stream.prefix);
                     crate::residency::run_streamed_layer(
-                        &stream.source,
+                        &stream.shard_plan,
                         &stream.device,
                         index,
                         &stream.observation,

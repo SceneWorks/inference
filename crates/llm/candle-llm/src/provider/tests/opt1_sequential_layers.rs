@@ -825,7 +825,10 @@ fn candle_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
             1,
         )
         .unwrap();
-        assert_eq!(sequential.graph_support(), Err("sequential_layer_residency"));
+        assert_eq!(
+            sequential.graph_support(),
+            Err("sequential_layer_residency")
+        );
         let obs = sequential
             .stream_observation()
             .expect("sequential StarCoder2 exposes StreamObservation");
@@ -838,7 +841,10 @@ fn candle_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
             .step_prefill_from_embeds(&embeds, &mut c2)
             .unwrap();
         let diff = max_abs_diff(&l1, &l2);
-        assert!(diff < 1e-4, "Candle StarCoder2 Resident vs Sequential diff {diff}");
+        assert!(
+            diff < 1e-4,
+            "Candle StarCoder2 Resident vs Sequential diff {diff}"
+        );
         assert_eq!(obs.passes(), 1);
         assert_eq!(obs.layers_materialized(), 4);
         assert_eq!(obs.view_drains(), 4);
@@ -864,15 +870,25 @@ fn candle_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
             p("wpe.weight"),
             fill_tensor(&mut rng, &[geom.max_positions, geom.hidden], false),
         );
-        map.insert(p("ln_f.weight"), fill_tensor(&mut rng, &[geom.hidden], true));
+        map.insert(
+            p("ln_f.weight"),
+            fill_tensor(&mut rng, &[geom.hidden], true),
+        );
         map.insert(p("ln_f.bias"), fill_tensor(&mut rng, &[geom.hidden], false));
         for i in 0..geom.layers {
             let l = |s: &str| p(&format!("h.{i}.{s}"));
-            map.insert(l("ln_1.weight"), fill_tensor(&mut rng, &[geom.hidden], true));
+            map.insert(
+                l("ln_1.weight"),
+                fill_tensor(&mut rng, &[geom.hidden], true),
+            );
             map.insert(l("ln_1.bias"), fill_tensor(&mut rng, &[geom.hidden], false));
             map.insert(
                 l("attn.c_attn.weight"),
-                fill_tensor(&mut rng, &[geom.hidden + 2 * geom.head_dim, geom.hidden], false),
+                fill_tensor(
+                    &mut rng,
+                    &[geom.hidden + 2 * geom.head_dim, geom.hidden],
+                    false,
+                ),
             );
             map.insert(
                 l("attn.c_attn.bias"),
@@ -886,7 +902,10 @@ fn candle_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
                 l("attn.c_proj.bias"),
                 fill_tensor(&mut rng, &[geom.hidden], false),
             );
-            map.insert(l("ln_2.weight"), fill_tensor(&mut rng, &[geom.hidden], true));
+            map.insert(
+                l("ln_2.weight"),
+                fill_tensor(&mut rng, &[geom.hidden], true),
+            );
             map.insert(l("ln_2.bias"), fill_tensor(&mut rng, &[geom.hidden], false));
             map.insert(
                 l("mlp.c_fc.weight"),
@@ -916,8 +935,12 @@ fn candle_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
         let resident = StarVectorDecoder::from_weights_with_geometry(&w_all, geom).unwrap();
         let source = StreamedWeightsSource::File(file);
         let w_trunk = source.open_non_layer(&device).unwrap();
-        let sequential = StarVectorDecoder::from_source_sequential(&w_trunk, source, geom, 1).unwrap();
-        assert_eq!(sequential.graph_support(), Err("sequential_layer_residency"));
+        let sequential =
+            StarVectorDecoder::from_source_sequential(&w_trunk, source, geom, 1).unwrap();
+        assert_eq!(
+            sequential.graph_support(),
+            Err("sequential_layer_residency")
+        );
         let obs = sequential
             .stream_observation()
             .expect("sequential StarVectorDecoder exposes StreamObservation");

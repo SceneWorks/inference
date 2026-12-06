@@ -37,9 +37,9 @@ use mlx_rs::{Array, Dtype};
 
 use crate::decode::step_profile;
 use crate::error::{Error, Result};
+use crate::models::deepstack;
 #[cfg(test)]
 use crate::models::deepstack::deepstack_fused_decoder_layers;
-use crate::models::deepstack;
 use crate::primitives::attention::{sdpa_capped, AttnMask};
 use crate::primitives::decode_kernels;
 #[cfg(test)]
@@ -3056,7 +3056,7 @@ enum Qwen35Stack {
 }
 
 struct Qwen35SequentialStack {
-    source: crate::residency::StreamedWeightsSource,
+    shard_plan: crate::residency::ShardPlan,
     prefix: String,
     quant: Option<QuantSpec>,
     prism: Option<PrismMlxPack>,
@@ -3068,7 +3068,7 @@ struct Qwen35SequentialStack {
 impl std::fmt::Debug for Qwen35SequentialStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qwen35SequentialStack")
-            .field("source", &self.source)
+            .field("shard_plan", &self.shard_plan)
             .field("prefix", &self.prefix)
             .field("window_size", &self.window_size())
             .field(
@@ -3081,7 +3081,7 @@ impl std::fmt::Debug for Qwen35SequentialStack {
 
 impl Qwen35SequentialStack {
     fn new(
-        source: crate::residency::StreamedWeightsSource,
+        shard_plan: crate::residency::ShardPlan,
         prefix: String,
         quant: Option<QuantSpec>,
         prism: Option<PrismMlxPack>,
@@ -3089,7 +3089,7 @@ impl Qwen35SequentialStack {
         window_size: usize,
     ) -> Self {
         Self {
-            source,
+            shard_plan,
             prefix,
             quant,
             prism,
@@ -3144,7 +3144,8 @@ impl Qwen35Stack {
             }
             Self::Sequential(stream) => {
                 let window = stream.window_size();
-                let mut pass = crate::residency::PassView::open(&stream.source, cfg.num_layers)?;
+                let mut pass =
+                    crate::residency::PassView::open(&stream.shard_plan, cfg.num_layers)?;
                 for visit in 0..visit_count {
                     let physical = cfg.physical(visit);
                     let flush_window = (visit + 1) % window == 0 || visit + 1 == visit_count;
@@ -5040,15 +5041,7 @@ impl Qwen35Model {
 
     // Keep headless graph construction private: production loads cross the same coherence boundary.
     fn build_headless_lazy(w: &Weights, prefix: &str, cfg: Qwen35Config) -> Result<Self> {
-        Self::from_weights_layout(
-            w,
-            prefix,
-            cfg,
-            None,
-            None,
-            false,
-            PrecisionProfile::Native,
-        )
+        Self::from_weights_layout(w, prefix, cfg, None, None, false, PrecisionProfile::Native)
     }
 
     /// Build from a loaded checkpoint, optionally quantizing the large projections on load.
@@ -5083,15 +5076,7 @@ impl Qwen35Model {
         cfg: Qwen35Config,
         quant: Option<QuantSpec>,
     ) -> Result<Self> {
-        Self::from_weights_layout(
-            w,
-            prefix,
-            cfg,
-            quant,
-            None,
-            true,
-            PrecisionProfile::Native,
-        )
+        Self::from_weights_layout(w, prefix, cfg, quant, None, true, PrecisionProfile::Native)
     }
 
     /// Build a Qwen3.5 / Qwen4 / SenseNova-Loop decoder whose trunk stays resident while its
@@ -5400,7 +5385,7 @@ impl Qwen35Model {
         };
 
         let is_sequential = stream_source.is_some();
-        let stack = match stream_source {
+        let (stack, sequential_native_projections) = match stream_source {
             None => {
                 let mut layers = Vec::with_capacity(cfg.num_layers);
                 for i in 0..cfg.num_layers {
@@ -5415,18 +5400,27 @@ impl Qwen35Model {
                         &saw_stored,
                     )?);
                 }
-                Qwen35Stack::Resident(layers)
+                (Qwen35Stack::Resident(layers), false)
             }
-            Some((source, window_size)) => Qwen35Stack::Sequential(Box::new(
-                Qwen35SequentialStack::new(
-                    source,
-                    prefix.to_owned(),
-                    quant,
-                    prism.cloned(),
-                    precision,
-                    window_size,
-                ),
-            )),
+            Some((source, window_size)) => {
+                let shard_plan = source.resolve_shard_plan()?;
+                let has_native = if prism.is_some() {
+                    false
+                } else {
+                    shard_plan.has_native_decoder_projections(cfg.num_layers)?
+                };
+                (
+                    Qwen35Stack::Sequential(Box::new(Qwen35SequentialStack::new(
+                        shard_plan,
+                        prefix.to_owned(),
+                        quant,
+                        prism.cloned(),
+                        precision,
+                        window_size,
+                    ))),
+                    has_native,
+                )
+            }
         };
 
         // The configured native head, by the rule Candle loads by too (E2, E8): built when
@@ -5488,7 +5482,8 @@ impl Qwen35Model {
             eps,
             cfg,
             quantized: prism.is_some() || quant.is_some() || stored_quant_active,
-            native_projections: w.native_bindings() != bindings_before,
+            native_projections: w.native_bindings() != bindings_before
+                || sequential_native_projections,
             resident_quant: match prism {
                 Some(_) => None,
                 None if stored_quant_active => stored_quant,
@@ -5521,7 +5516,12 @@ fn build_decoder_layer(
         precision.norm_weight(t, prism.is_some())
     };
     let stored_quant = cfg.quantization;
-    let stored_spec = |stem: &str| cfg.quantization_overrides.get(stem).copied().or(stored_quant);
+    let stored_spec = |stem: &str| {
+        cfg.quantization_overrides
+            .get(stem)
+            .copied()
+            .or(stored_quant)
+    };
     let proj_q = |key: String| -> Result<Projection> {
         if let Some(pack) = prism {
             return Ok(Projection::Prism(pack.linear(w, &key, compute())?));

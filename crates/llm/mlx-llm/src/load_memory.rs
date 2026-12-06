@@ -818,7 +818,7 @@ fn source_load_extra(shards: &[std::path::PathBuf], headers: &[Value]) -> Result
     }
 }
 
-fn read_safetensors_header(path: &Path) -> Result<Value> {
+pub(crate) fn read_safetensors_header(path: &Path) -> Result<Value> {
     let mut file =
         load_progress::reader::open_with_phase(path, load_progress::LoadActivityPhase::Checking)
             .map_err(|e| Error::Load(e.to_string()))?;

@@ -421,8 +421,8 @@ impl PrismMlxCheckpoint {
             .get("modules")
             .and_then(Value::as_array)
             .ok_or_else(|| Error::Config("Prism config missing modules array".into()))?;
-        let header_tensors = crate::provider::snapshot_tensor_headers(dir)
-            .map_err(|e| Error::Msg(e.to_string()))?;
+        let header_tensors =
+            crate::provider::snapshot_tensor_headers(dir).map_err(|e| Error::Msg(e.to_string()))?;
         let loaded = source.open_non_layer_excluding(device, extra_skip)?;
         let mut tensors = loaded.try_into_map()?;
         let mut packed = HashMap::new();
@@ -463,8 +463,7 @@ impl PrismMlxCheckpoint {
                     .or_default()
                     .push((path.to_owned(), embedding));
             } else {
-                let (key, weight) =
-                    unpack_prism_module(path, embedding, &metadata, &mut tensors)?;
+                let (key, weight) = unpack_prism_module(path, embedding, &metadata, &mut tensors)?;
                 packed.insert(key, Arc::new(weight));
             }
         }

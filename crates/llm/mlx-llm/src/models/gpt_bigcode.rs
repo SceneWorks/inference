@@ -77,7 +77,7 @@ enum GptBigCodeStack {
 }
 
 struct GptBigCodeSequentialStack {
-    source: crate::residency::StreamedWeightsSource,
+    shard_plan: crate::residency::ShardPlan,
     prefix: String,
     window_size: std::sync::atomic::AtomicUsize,
     observation: std::sync::Arc<crate::residency::StreamObservation>,
@@ -143,8 +143,9 @@ impl GptBigCode {
                 GptBigCodeStack::Resident(layers)
             }
             Some((source, window_size)) => {
+                let shard_plan = source.resolve_shard_plan()?;
                 GptBigCodeStack::Sequential(Box::new(GptBigCodeSequentialStack {
-                    source,
+                    shard_plan,
                     prefix: prefix.to_owned(),
                     window_size: std::sync::atomic::AtomicUsize::new(window_size.max(1)),
                     observation: std::sync::Arc::new(crate::residency::StreamObservation::default()),
@@ -182,7 +183,8 @@ impl GptBigCode {
             }
             GptBigCodeStack::Sequential(stream) => {
                 let window = stream.window_size();
-                let mut pass = crate::residency::PassView::open(&stream.source, self.cfg.layers)?;
+                let mut pass =
+                    crate::residency::PassView::open(&stream.shard_plan, self.cfg.layers)?;
                 for index in 0..self.cfg.layers {
                     let flush_window = (index + 1) % window == 0 || index + 1 == self.cfg.layers;
                     let layer_prefix = format!("{}.transformer.h.{index}", stream.prefix);

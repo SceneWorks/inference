@@ -972,24 +972,29 @@ impl CausalLm {
             compute_dtype,
             upcast_projections,
         );
-        let stack = match stream_source {
+        let (stack, sequential_native_projections) = match stream_source {
             None => {
                 let mut layers = Vec::with_capacity(num_layers_to_load);
                 for i in 0..num_layers_to_load {
                     layers.push(plan.load(w, &cfg, quant, i)?);
                 }
-                Stack::Resident(layers)
+                (Stack::Resident(layers), false)
             }
             // No layer is built here — that is the whole point. The plan travels to the stream and
             // each layer is materialized, run and dropped inside the forward.
             Some((source, window_size)) => {
-                Stack::Sequential(Box::new(crate::residency::SequentialStack::new(
-                    source,
-                    plan,
-                    quant,
-                    num_layers_to_load,
-                    window_size,
-                )))
+                let shard_plan = source.resolve_shard_plan()?;
+                let has_native = shard_plan.has_native_decoder_projections(num_layers_to_load)?;
+                (
+                    Stack::Sequential(Box::new(crate::residency::SequentialStack::new(
+                        shard_plan,
+                        plan,
+                        quant,
+                        num_layers_to_load,
+                        window_size,
+                    ))),
+                    has_native,
+                )
             }
         };
 
@@ -1016,7 +1021,8 @@ impl CausalLm {
             lm_head,
             rope,
             full_rope,
-            native_projections: w.native_bindings() != bindings_before,
+            native_projections: w.native_bindings() != bindings_before
+                || sequential_native_projections,
             load_quant: quant,
             weights_identity: String::new(),
             embed_scale: gemma.then(|| (cfg.hidden_size as f32).sqrt()),
@@ -1765,8 +1771,7 @@ impl CausalLm {
                 return Ok(logits.reshape(&[logits.shape()[0], self.cfg.vocab_size])?);
             }
         }
-        let h =
-            self.run_deepstack_decoder_stack(&h0, &ropes, cache, visual_pos_mask, deepstack)?;
+        let h = self.run_deepstack_decoder_stack(&h0, &ropes, cache, visual_pos_mask, deepstack)?;
         let last_h = take_last(&h, s)?;
         let logits = self.project_logits(&last_h)?;
         Ok(logits.reshape(&[logits.shape()[0], self.cfg.vocab_size])?)
@@ -2621,6 +2626,7 @@ impl CausalLm {
         sin: &Array,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
+        let layers = self.resident_layers()?;
         if self.needs_per_type_rope() {
             return Err(Error::Unsupported(
                 "forward_layer_stateless takes one caller-built (cos, sin) pair, which cannot \
@@ -2635,7 +2641,6 @@ impl CausalLm {
                 sin.shape()
             )));
         }
-        let layers = self.resident_layers()?;
         let layer = layers.get(layer_idx).ok_or_else(|| {
             Error::Config(format!(
                 "forward_layer_stateless: layer index {layer_idx} out of range (loaded {})",

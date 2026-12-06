@@ -44,9 +44,7 @@ use crate::decode::step::{
 };
 use crate::device::compute_dtype;
 use crate::error::{Error, Result};
-use crate::models::deepstack::{
-    self, add_visual_features, MropePositions,
-};
+use crate::models::deepstack::{self, add_visual_features, MropePositions};
 use crate::primitives::attention::{
     sdpa, sdpa_gqa, sdpa_gqa_causal, sliding_bidirectional_mask, AttnFormulation, AttnMask,
 };
@@ -1040,7 +1038,7 @@ enum Stack {
 }
 
 struct LlamaSequentialStack {
-    source: crate::residency::StreamedWeightsSource,
+    shard_plan: crate::residency::ShardPlan,
     decoder_root: String,
     num_layers: usize,
     weight_dtype: DType,
@@ -1166,7 +1164,7 @@ impl Stack {
                     }
                     let flush_window = (i + 1) % window == 0 || i + 1 == total;
                     crate::residency::run_streamed_layer(
-                        &stream.source,
+                        &stream.shard_plan,
                         &stream.device,
                         i,
                         &stream.observation,
@@ -1519,7 +1517,9 @@ impl CausalLm {
 
     /// Observation handle when loaded in sequential layer-streaming mode (`SW-7428` / `OPT-1`),
     /// or `None` for resident / host-streamed stacks.
-    pub fn stream_observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
         match &self.stack {
             Stack::Sequential(s) => Some(s.observation()),
             Stack::Resident(_) | Stack::HostStreamed { .. } => None,
@@ -1735,12 +1735,7 @@ impl CausalLm {
             None => None,
         };
         let layout = resolve_checkpoint_layout_from_keys(
-            |k| {
-                w.contains(k)
-                    || header_keys
-                        .as_ref()
-                        .is_some_and(|keys| keys.contains(k))
-            },
+            |k| w.contains(k) || header_keys.as_ref().is_some_and(|keys| keys.contains(k)),
             prefix,
             &cfg,
             options,
@@ -1904,8 +1899,9 @@ impl CausalLm {
         };
 
         let (stack, layer_devices) = if let Some((source, window_size)) = sequential_source {
+            let shard_plan = source.resolve_shard_plan()?;
             let stack = Stack::Sequential(Box::new(LlamaSequentialStack {
-                source,
+                shard_plan,
                 decoder_root,
                 num_layers: num_layers_to_load,
                 weight_dtype,
@@ -2237,7 +2233,19 @@ impl CausalLm {
                 })
                 .max()
                 .unwrap_or(0),
-            Stack::Sequential(_) => 0,
+            Stack::Sequential(stream) => match self.cfg.moe {
+                Some(moe) if stream.num_layers > moe.first_k_dense_replace => {
+                    let hidden = self.cfg.hidden_size.max(0) as u64;
+                    let inter = moe.moe_intermediate_size.max(0) as u64;
+                    let top_k = moe.num_experts_per_tok.max(1) as u64;
+                    let elem = self.dtype.size_in_bytes() as u64;
+                    (rows as u64)
+                        .saturating_mul(top_k)
+                        .saturating_mul(inter.saturating_mul(2).saturating_add(hidden))
+                        .saturating_mul(elem)
+                }
+                _ => 0,
+            },
         }
     }
 
@@ -3392,8 +3400,13 @@ impl CausalLm {
                                 step: StepAttention::Reference,
                                 narrowing: MaskNarrowing::Causal,
                             };
-                            h_piece =
-                                layer.forward(&h_piece, &cos_d, &sin_d, AttnMask::Causal, &mut state)?;
+                            h_piece = layer.forward(
+                                &h_piece,
+                                &cos_d,
+                                &sin_d,
+                                AttnMask::Causal,
+                                &mut state,
+                            )?;
                             if let Some(feature) = deepstack_piece.get(i) {
                                 h_piece = add_visual_features(&h_piece, mask_piece, feature)?;
                             }
@@ -6229,7 +6242,13 @@ pub(crate) mod tests {
                     sync();
                     let t_b = Instant::now();
 
-                    for (li, layer) in model.stack.layers().iter().enumerate() {
+                    for (li, layer) in model
+                        .stack
+                        .resident_layers()
+                        .expect("resident test stack")
+                        .iter()
+                        .enumerate()
+                    {
                         let a = match &layer.attn {
                             Attention::Gqa(a) => a,
                             Attention::Mla(_) => unreachable!("test models are GQA"),
@@ -6394,7 +6413,12 @@ pub(crate) mod tests {
                     .unwrap();
                 sync();
                 let t_b = Instant::now();
-                for layer in model.stack.layers().iter() {
+                for layer in model
+                    .stack
+                    .resident_layers()
+                    .expect("resident test stack")
+                    .iter()
+                {
                     let a = match &layer.attn {
                         Attention::Gqa(a) => a,
                         Attention::Mla(_) => unreachable!(),

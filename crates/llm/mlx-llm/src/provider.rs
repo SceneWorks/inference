@@ -2500,7 +2500,9 @@ impl LlamaProvider {
             let vision_prefix = staged_layout.prefix();
             let skip_vision = staged_vision.is_some();
             let mut w = source
-                .open_non_layer_excluding(|name| skip_vision && is_vision_tensor_for(name, vision_prefix))
+                .open_non_layer_excluding(|name| {
+                    skip_vision && is_vision_tensor_for(name, vision_prefix)
+                })
                 .map_err(to_core)?;
             if is_qwen4 {
                 w.lookup_dir = Some(dir.to_path_buf());

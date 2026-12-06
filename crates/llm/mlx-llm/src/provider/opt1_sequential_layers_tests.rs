@@ -805,7 +805,10 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
         let l1 = resident.logits_from_embeds(&embeds, &mut c1, 0).unwrap();
         let l2 = sequential.logits_from_embeds(&embeds, &mut c2, 0).unwrap();
         let diff = max_abs_diff_mlx(&l1, &l2);
-        assert!(diff < 1e-4, "MLX StarCoder2 Resident vs Sequential diff {diff}");
+        assert!(
+            diff < 1e-4,
+            "MLX StarCoder2 Resident vs Sequential diff {diff}"
+        );
         assert_eq!(obs.passes(), 1);
         assert_eq!(obs.layers_materialized(), 4);
         assert_eq!(obs.view_drains(), 4);
@@ -843,11 +846,21 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
         );
         for i in 0..cfg.layers {
             let l = |s: &str| p(&format!("h.{i}.{s}"));
-            map.insert(l("ln_1.weight"), fill_array(&mut rng, &[cfg.hidden_size], true));
-            map.insert(l("ln_1.bias"), fill_array(&mut rng, &[cfg.hidden_size], false));
+            map.insert(
+                l("ln_1.weight"),
+                fill_array(&mut rng, &[cfg.hidden_size], true),
+            );
+            map.insert(
+                l("ln_1.bias"),
+                fill_array(&mut rng, &[cfg.hidden_size], false),
+            );
             map.insert(
                 l("attn.c_attn.weight"),
-                fill_array(&mut rng, &[cfg.hidden_size + 2 * hd, cfg.hidden_size], false),
+                fill_array(
+                    &mut rng,
+                    &[cfg.hidden_size + 2 * hd, cfg.hidden_size],
+                    false,
+                ),
             );
             map.insert(
                 l("attn.c_attn.bias"),
@@ -861,16 +874,19 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
                 l("attn.c_proj.bias"),
                 fill_array(&mut rng, &[cfg.hidden_size], false),
             );
-            map.insert(l("ln_2.weight"), fill_array(&mut rng, &[cfg.hidden_size], true));
-            map.insert(l("ln_2.bias"), fill_array(&mut rng, &[cfg.hidden_size], false));
+            map.insert(
+                l("ln_2.weight"),
+                fill_array(&mut rng, &[cfg.hidden_size], true),
+            );
+            map.insert(
+                l("ln_2.bias"),
+                fill_array(&mut rng, &[cfg.hidden_size], false),
+            );
             map.insert(
                 l("mlp.c_fc.weight"),
                 fill_array(&mut rng, &[inter, cfg.hidden_size], false),
             );
-            map.insert(
-                l("mlp.c_fc.bias"),
-                fill_array(&mut rng, &[inter], false),
-            );
+            map.insert(l("mlp.c_fc.bias"), fill_array(&mut rng, &[inter], false));
             map.insert(
                 l("mlp.c_proj.weight"),
                 fill_array(&mut rng, &[cfg.hidden_size, inter], false),
@@ -910,7 +926,10 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
         let l1 = resident.logits_from_embeds(&embeds, &mut c1).unwrap();
         let l2 = sequential.logits_from_embeds(&embeds, &mut c2).unwrap();
         let diff = max_abs_diff_mlx(&l1, &l2);
-        assert!(diff < 1e-4, "MLX GptBigCode Resident vs Sequential diff {diff}");
+        assert!(
+            diff < 1e-4,
+            "MLX GptBigCode Resident vs Sequential diff {diff}"
+        );
         assert_eq!(obs.passes(), 1);
         assert_eq!(obs.layers_materialized(), 4);
         assert_eq!(obs.view_drains(), 4);

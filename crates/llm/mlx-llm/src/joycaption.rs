@@ -325,14 +325,17 @@ impl JoyCaptionModel {
         };
         let source = crate::residency::StreamedWeightsSource::Dir(dir.to_path_buf());
         let w = if stream_layers {
-            source.open_non_layer_excluding(|name| stage_vision && name.starts_with("vision_tower."))?
+            source.open_non_layer_excluding(|name| {
+                stage_vision && name.starts_with("vision_tower.")
+            })?
         } else if stage_vision {
             Weights::from_dir_without(dir, |name| name.starts_with("vision_tower."))?
         } else {
             Weights::from_dir(dir)?
         };
         let language = if stream_layers {
-            let m = CausalLm::build_sequential_lazy(&w, source, "language_model", llama_cfg, None, 1)?;
+            let m =
+                CausalLm::build_sequential_lazy(&w, source, "language_model", llama_cfg, None, 1)?;
             w.verify_accessed_gpu_view()?;
             m.materialize_weights()?;
             m

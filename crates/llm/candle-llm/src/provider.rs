@@ -2105,8 +2105,8 @@ impl LlamaProvider {
         // under this switch — and held for the whole load, then recorded so every generation on
         // this provider runs under the same switch. Sequential layer residency disables CUDA graph
         // capture (`SW-7428`).
-        let cuda_graphs =
-            !spec.layer_residency.is_sequential() && spec.cuda_graphs.unwrap_or_else(cuda_graphs_enabled);
+        let cuda_graphs = !spec.layer_residency.is_sequential()
+            && spec.cuda_graphs.unwrap_or_else(cuda_graphs_enabled);
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(cuda_graphs));
         let device = select_device().map_err(to_core)?;
         let fence_device = device.clone();
@@ -2907,7 +2907,12 @@ impl LlamaProvider {
                 crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
             }
         } else if sequential_layers {
-            sequential_window_bytes(source, defer_vision, without_head, 1)?
+            if qwen4.is_some() {
+                let shards = core_llm::qwen4::weight_shards(source)?;
+                sequential_window_bytes_for_shards(&shards, defer_vision, without_head, 1)?
+            } else {
+                sequential_window_bytes(source, defer_vision, without_head, 1)?
+            }
         } else if qwen4.is_some() {
             qwen4_checkpoint_bytes(source, !without_head)?
         } else if spec.offload_policy.is_sequential() && !crate::gguf::is_gguf_file_path(source) {
@@ -2973,7 +2978,8 @@ impl LlamaProvider {
                 let mut tensors = snapshot_tensor_headers(source)?;
                 tensors.retain(|name, _| {
                     !(defer_vision && is_any_vision_tensor(name)
-                        || without_head && is_mtp_tensor(name))
+                        || without_head && is_mtp_tensor(name)
+                        || qwen4.is_some() && core_llm::qwen4::is_table_tensor(name))
                 });
                 let decoder_root = decoder.snapshot_root(&tensors);
                 if sequential_layers {

@@ -453,13 +453,18 @@ impl CandleStarVectorProvider {
                 1,
             )
             .map_err(to_core)?;
-            StarVectorModel::from_staged_with_decoder(vision, &weights, decoder, spec.offload_policy)
-                .map_err(to_core)?
+            StarVectorModel::from_staged_with_decoder(
+                vision,
+                &weights,
+                decoder,
+                spec.offload_policy,
+            )
+            .map_err(to_core)?
         } else {
             match staged_vision {
                 Some(vision) => {
-                    let decoder =
-                        crate::models::StarVectorDecoder::from_weights(&weights).map_err(to_core)?;
+                    let decoder = crate::models::StarVectorDecoder::from_weights(&weights)
+                        .map_err(to_core)?;
                     StarVectorModel::from_staged_with_decoder(
                         vision,
                         &weights,

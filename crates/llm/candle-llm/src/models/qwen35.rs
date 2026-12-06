@@ -3697,7 +3697,7 @@ enum Qwen35Stack {
 }
 
 struct Qwen35SequentialStack {
-    source: crate::residency::StreamedWeightsSource,
+    shard_plan: crate::residency::ShardPlan,
     prefix: String,
     format: Option<ProjectionFormat>,
     modelopt: bool,
@@ -3785,7 +3785,7 @@ impl Qwen35Stack {
                     let flush_window =
                         (visit_idx + 1) % window == 0 || visit_idx + 1 == visits.len();
                     crate::residency::run_streamed_layer(
-                        &stream.source,
+                        &stream.shard_plan,
                         &stream.device,
                         physical,
                         stream.observation(),
@@ -5160,7 +5160,9 @@ impl Qwen35Model {
     fn resident_layers(&self) -> &[DecoderLayer] {
         match &self.stack {
             Qwen35Stack::Resident(layers) => layers,
-            Qwen35Stack::Sequential(_) => panic!("resident_layers called on sequential Qwen35Model"),
+            Qwen35Stack::Sequential(_) => {
+                panic!("resident_layers called on sequential Qwen35Model")
+            }
         }
     }
 
@@ -5291,9 +5293,9 @@ impl Qwen35Model {
         projection: QwenLoraProjection,
     ) -> Option<&Projection> {
         match &self.stack {
-            Qwen35Stack::Resident(layers) => layers
-                .get(layer_idx)?
-                .projection_ref(layer_idx, projection),
+            Qwen35Stack::Resident(layers) => {
+                layers.get(layer_idx)?.projection_ref(layer_idx, projection)
+            }
             Qwen35Stack::Sequential(_) => None,
         }
     }
@@ -5522,7 +5524,9 @@ impl Qwen35Model {
             .copied()
             .filter(|&physical| self.cfg.is_linear(physical))
             .count();
-        let delta_bytes = replay.saturating_add(conv_out).saturating_mul(linear_layers);
+        let delta_bytes = replay
+            .saturating_add(conv_out)
+            .saturating_mul(linear_layers);
         let attn_mask_bytes = max_rows
             .saturating_mul(kv_capacity)
             .saturating_mul(conv_elem);
@@ -6043,21 +6047,22 @@ impl Qwen35Model {
                 .device_rope
                 .cos_sin(&positions.rope_positions(s)?, self.dtype)?;
             let mut h = h;
-            self.stack.run_visits(&self.visits, &self.cfg, |i, _physical, layer| {
-                check(&h)?;
-                h = layer.forward_with(
-                    &h,
-                    &cos,
-                    &sin,
-                    &mut layers[i],
-                    self.attn_formulation,
-                    Some(positions),
-                    None,
-                )?;
-                check(&h)?;
-                tap(i, &h)?;
-                Ok(())
-            })?;
+            self.stack
+                .run_visits(&self.visits, &self.cfg, |i, _physical, layer| {
+                    check(&h)?;
+                    h = layer.forward_with(
+                        &h,
+                        &cos,
+                        &sin,
+                        &mut layers[i],
+                        self.attn_formulation,
+                        Some(positions),
+                        None,
+                    )?;
+                    check(&h)?;
+                    tap(i, &h)?;
+                    Ok(())
+                })?;
             return Ok(h);
         }
         let (cos, sin) = self
@@ -6114,26 +6119,27 @@ impl Qwen35Model {
                 _ => None,
             };
             let mut attn_idx = 0;
-            self.stack.run_visits(&self.visits, &self.cfg, |i, physical, layer| {
-                let mut paged = None;
-                if !self.cfg.is_linear(physical) {
-                    paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
-                    attn_idx += 1;
-                }
-                let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
-                check(&h)?;
-                h = layer.forward_streams_one(
-                    &h,
-                    &cos,
-                    &sin,
-                    &mut layers[i],
-                    paged,
-                    &mut step,
-                    &mut tap,
-                )?;
-                check(&h)?;
-                Ok(())
-            })?;
+            self.stack
+                .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
+                    let mut paged = None;
+                    if !self.cfg.is_linear(physical) {
+                        paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
+                        attn_idx += 1;
+                    }
+                    let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
+                    check(&h)?;
+                    h = layer.forward_streams_one(
+                        &h,
+                        &cos,
+                        &sin,
+                        &mut layers[i],
+                        paged,
+                        &mut step,
+                        &mut tap,
+                    )?;
+                    check(&h)?;
+                    Ok(())
+                })?;
             mixed.push(qwen4.mixer.mix(&h)?);
             match (kept, taps) {
                 (KeptRows::Streams, _) => rows.push(h),
@@ -6198,23 +6204,24 @@ impl Qwen35Model {
             KeptRows::Taps(layers, keep) => Some(Taps::new(layers, keep)),
             _ => None,
         };
-        self.stack.run_visits(&self.visits, &self.cfg, |i, _physical, layer| {
-            let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
-            check(&h)?;
-            h = layer.forward_streams_at(
-                &h,
-                &cos,
-                &sin,
-                &mut layers[i],
-                positions,
-                fixed,
-                visible.as_ref(),
-                &mut at,
-                &mut tap,
-            )?;
-            check(&h)?;
-            Ok(())
-        })?;
+        self.stack
+            .run_visits(&self.visits, &self.cfg, |i, _physical, layer| {
+                let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
+                check(&h)?;
+                h = layer.forward_streams_at(
+                    &h,
+                    &cos,
+                    &sin,
+                    &mut layers[i],
+                    positions,
+                    fixed,
+                    visible.as_ref(),
+                    &mut at,
+                    &mut tap,
+                )?;
+                check(&h)?;
+                Ok(())
+            })?;
         let mixed = qwen4.mixer.mix(&h)?;
         state.advance(s)?;
         let rows = match (kept, taps) {
@@ -6362,29 +6369,30 @@ impl Qwen35Model {
             layers, paged_kv, ..
         } = cache;
         let mut attn_idx = 0usize;
-        self.stack.run_visits(&self.visits, &self.cfg, |i, physical, layer| {
-            let paged = if !self.cfg.is_linear(physical) {
-                let idx = attn_idx;
-                attn_idx += 1;
-                paged_kv.as_mut().map(|p| (p, idx))
-            } else {
-                None
-            };
-            check(&h)?;
-            h = layer.forward_with_paged(
-                &h,
-                cos,
-                sin,
-                &mut layers[i],
-                self.attn_formulation,
-                None,
-                decode_start.as_ref(),
-                paged,
-            )?;
-            check(&h)?;
-            tap(i, &h)?;
-            Ok(())
-        })?;
+        self.stack
+            .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
+                let paged = if !self.cfg.is_linear(physical) {
+                    let idx = attn_idx;
+                    attn_idx += 1;
+                    paged_kv.as_mut().map(|p| (p, idx))
+                } else {
+                    None
+                };
+                check(&h)?;
+                h = layer.forward_with_paged(
+                    &h,
+                    cos,
+                    sin,
+                    &mut layers[i],
+                    self.attn_formulation,
+                    None,
+                    decode_start.as_ref(),
+                    paged,
+                )?;
+                check(&h)?;
+                tap(i, &h)?;
+                Ok(())
+            })?;
         Ok(h)
     }
 
@@ -6674,34 +6682,35 @@ impl Qwen35Model {
             None => (self.embed_input_ids(input_ids)?, None),
         };
         let mut attn_idx = 0usize;
-        self.stack.run_visits(&self.visits, &self.cfg, |i, physical, layer| {
-            if self.cfg.is_linear(physical) {
-                let mut deltas: Vec<&mut DeltaNetCache> = slots
-                    .iter_mut()
-                    .map(|layers| match &mut layers[i] {
-                        Qwen35LayerCache::Delta(dc) => Ok(&mut **dc),
-                        _ => Err(Error::Msg("qwen3_5: expected DeltaNetCache slot".into())),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                h = layer.forward_per_seq_delta(&h, &cos, &sin, &mut deltas, step.as_mut())?;
-            } else {
-                let idx = attn_idx;
-                attn_idx += 1;
-                let gather = plan
-                    .as_ref()
-                    .ok_or_else(|| Error::Msg("qwen3_5: missing ThroughputGather".into()))?;
-                h = layer.forward_per_seq_attn(
-                    &h,
-                    &cos,
-                    &sin,
-                    &paged,
-                    gather,
-                    idx,
-                    step.as_mut(),
-                )?;
-            }
-            Ok(())
-        })?;
+        self.stack
+            .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
+                if self.cfg.is_linear(physical) {
+                    let mut deltas: Vec<&mut DeltaNetCache> = slots
+                        .iter_mut()
+                        .map(|layers| match &mut layers[i] {
+                            Qwen35LayerCache::Delta(dc) => Ok(&mut **dc),
+                            _ => Err(Error::Msg("qwen3_5: expected DeltaNetCache slot".into())),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    h = layer.forward_per_seq_delta(&h, &cos, &sin, &mut deltas, step.as_mut())?;
+                } else {
+                    let idx = attn_idx;
+                    attn_idx += 1;
+                    let gather = plan
+                        .as_ref()
+                        .ok_or_else(|| Error::Msg("qwen3_5: missing ThroughputGather".into()))?;
+                    h = layer.forward_per_seq_attn(
+                        &h,
+                        &cos,
+                        &sin,
+                        &paged,
+                        gather,
+                        idx,
+                        step.as_mut(),
+                    )?;
+                }
+                Ok(())
+            })?;
         if let Some(qwen4) = &self.qwen4 {
             h = qwen4.mixer.mix(&h.narrow(1, s - 1, 1)?)?;
         }
@@ -8041,7 +8050,8 @@ impl Qwen35Model {
             }
         };
         let stream_modelopt = stream.as_ref().is_some_and(|(_, _, m, _)| *m);
-        let modelopt = stream_modelopt || crate::modelopt::is_modelopt_checkpoint(w_access.as_ref());
+        let modelopt =
+            stream_modelopt || crate::modelopt::is_modelopt_checkpoint(w_access.as_ref());
         let dense_format = scale_less_format(modelopt, format);
         let (embed_tokens, norm, lm_head) = {
             let w = w_access.as_ref();
@@ -8186,8 +8196,9 @@ impl Qwen35Model {
 
         let stack = match stream {
             Some((source, window_size, _, prism_loader)) => {
+                let shard_plan = source.resolve_shard_plan()?;
                 Qwen35Stack::Sequential(Box::new(Qwen35SequentialStack {
-                    source,
+                    shard_plan,
                     prefix: prefix.to_string(),
                     format: format.cloned(),
                     modelopt,
@@ -10145,11 +10156,7 @@ pub(crate) mod tests {
             (norm(&(got - want).unwrap()) / norm(want)).sqrt()
         };
         let mut experts = 0;
-        for (d, q) in dense
-            .resident_layers()
-            .iter()
-            .zip(quant.resident_layers())
-        {
+        for (d, q) in dense.resident_layers().iter().zip(quant.resident_layers()) {
             let (Ffn::Moe(d), Ffn::Moe(q)) = (&d.ffn, &q.ffn) else {
                 panic!("an MoE layer")
             };

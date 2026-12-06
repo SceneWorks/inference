@@ -401,10 +401,10 @@ fn prompt_context_reaches_the_shared_suffix() {
 // 4. A streamed model refuses the paths it is not wired for.
 // ---------------------------------------------------------------------------------------------
 
-/// A sequential model has no resident layer stack, and every path that needs one says so.
+/// A sequential model has no resident layer stack, and every path that still requires one says so.
 ///
-/// Represented as an `Option`/empty `Vec` instead, a zero-layer decode would have run silently and
-/// returned logits off the un-decoded embeddings — the same class of fault as AC2, one layer up.
+/// Represented as an `Option`/empty `Vec` instead, a resident-only layer path would fail with an
+/// out-of-range error or run silently rather than refusing sequential residency explicitly.
 ///
 /// MUTATION: make `resident_layers` return `&[]` for the sequential arm instead of erroring — RED.
 #[test]
@@ -412,12 +412,15 @@ fn decode_paths_refuse_a_sequential_model() {
     let (_dir, path, cfg) = fixture_on_disk();
     let model = streamed(&path, &cfg);
 
-    let ids = input_ids(&[3, 1, 4]);
-    let mut cache = model.new_paged_cache(8);
-    let mut refs = [&mut cache];
+    let hidden = Array::from_slice(
+        &vec![0f32; cfg.hidden_size as usize],
+        &[1, 1, cfg.hidden_size],
+    );
+    let cos = Array::from_slice(&[1f32], &[1, 1]);
+    let sin = Array::from_slice(&[0f32], &[1, 1]);
     let err = model
-        .decode_logits_per_seq(&ids, &mut refs, &[0, 1, 2])
-        .expect_err("a sequential model must refuse the per-seq decode path");
+        .forward_layer_stateless(0, &hidden, &cos, &sin, AttnMask::Causal)
+        .expect_err("a sequential model must refuse the resident-only stateless layer path");
     assert!(
         matches!(err, mlx_llm::Error::Unsupported(_)),
         "the refusal must be the typed Unsupported variant, got {err:?}"

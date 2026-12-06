@@ -61,7 +61,7 @@ enum StarCoder2Stack {
 }
 
 struct StarCoder2SequentialStack {
-    source: crate::residency::StreamedWeightsSource,
+    shard_plan: crate::residency::ShardPlan,
     prefix: String,
     num_layers: usize,
     dtype: DType,
@@ -146,8 +146,9 @@ impl StarCoder2 {
         }
         let stack = match stream {
             Some((source, window_size)) => {
+                let shard_plan = source.resolve_shard_plan()?;
                 StarCoder2Stack::Sequential(Box::new(StarCoder2SequentialStack {
-                    source,
+                    shard_plan,
                     prefix: prefix.to_string(),
                     num_layers: cfg.layers,
                     dtype,
@@ -194,7 +195,9 @@ impl StarCoder2 {
     }
 
     /// Observation handle when loaded in sequential layer-streaming mode (`SW-7428` / `OPT-1`).
-    pub fn stream_observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
         self.stack.observation()
     }
 
@@ -249,24 +252,30 @@ impl StarCoder2 {
                 }
             }
             StarCoder2Stack::Sequential(stream) => {
-                let window = stream.window_size.load(std::sync::atomic::Ordering::Relaxed);
+                let window = stream
+                    .window_size
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 let sync = crate::residency::PassSyncGuard::new(&stream.device);
                 for index in 0..stream.num_layers {
                     let flush_window = (index + 1) % window == 0 || index + 1 == stream.num_layers;
                     let layer_prefix = join(&stream.prefix, &format!("model.layers.{index}"));
                     crate::residency::run_streamed_layer(
-                        &stream.source,
+                        &stream.shard_plan,
                         &stream.device,
                         index,
                         &stream.observation,
                         &sync,
                         flush_window,
                         |view| {
-                            StarCoder2Layer::from_weights(view, &layer_prefix, self.cfg, stream.dtype)
+                            StarCoder2Layer::from_weights(
+                                view,
+                                &layer_prefix,
+                                self.cfg,
+                                stream.dtype,
+                            )
                         },
                         |layer| {
-                            state =
-                                layer.forward(&state, &cos, &sin, cache, index, formulation)?;
+                            state = layer.forward(&state, &cos, &sin, cache, index, formulation)?;
                             Ok(())
                         },
                     )?;
