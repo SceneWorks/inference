@@ -304,7 +304,9 @@ mod profile {
             let mut request = asking(question);
             request.speculative = Some(speculative);
             step_profile::start(timing, metal_work::work);
+            let table_before = core_llm::qwen4::table_read_totals();
             let reply = provider.generate(&request, &mut |_| ());
+            let table_after = core_llm::qwen4::table_read_totals();
             let steps = step_profile::finish();
             let reply = reply.map_err(|e| format!("{speculative:?}, {name}: {e}"))?;
             let per_step = |time: Duration| time.as_secs_f64() * 1e3 / steps.steps.max(1) as f64;
@@ -343,6 +345,8 @@ mod profile {
                 "generated_tokens": reply.usage.generated_tokens,
                 "text": reply.text,
                 "decode_seconds": reply.timings.map(|t| t.decode.as_secs_f64()),
+                "table_read_ms": (table_after.0 - table_before.0).as_secs_f64() * 1e3,
+                "table_reads": table_after.1 - table_before.1,
                 "decode": reply.decode.map(|d| format!("{d:?}")),
                 "steps": steps.steps,
                 "wall_ms": steps.wall.as_secs_f64() * 1e3,
