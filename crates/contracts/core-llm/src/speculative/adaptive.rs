@@ -412,16 +412,18 @@ pub fn resolve_auto_candidates(
         }
     };
 
-    if ctx.auto_prefers_block_draft && !ctx.block_draft_withheld {
+    let prefer_block_early = ctx.auto_prefers_block_draft && !ctx.block_draft_withheld;
+    let prefer_draft_early = !prefer_block_early && ctx.auto_prefers_draft_model;
+    if prefer_block_early {
         push_advertised(&mut candidates, SpeculativeProposer::BlockDraft);
-    } else if ctx.auto_prefers_draft_model {
+    } else if prefer_draft_early {
         push_draft_model(&mut candidates, &mut fallbacks);
     }
     push_advertised(&mut candidates, SpeculativeProposer::Mtp);
-    if !ctx.auto_prefers_block_draft && !ctx.block_draft_withheld {
+    if !prefer_block_early && !ctx.block_draft_withheld {
         push_advertised(&mut candidates, SpeculativeProposer::BlockDraft);
     }
-    if ctx.auto_prefers_block_draft || !ctx.auto_prefers_draft_model {
+    if !prefer_draft_early {
         push_draft_model(&mut candidates, &mut fallbacks);
     }
 

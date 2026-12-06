@@ -3163,7 +3163,11 @@ impl LlamaProvider {
             || spec.draft_source.as_deref().is_some_and(|d| {
                 core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some()
                     || is_gemma4_assistant_dir(Path::new(d))
-            });
+            })
+            || spec
+                .block_draft_source
+                .as_deref()
+                .is_some_and(|d| core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some());
         let mut working = if crate::gguf::is_gguf_file_path(source) {
             if crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).map_err(to_core)? {
                 // Prism GGUF: packed blocks the loader wraps, never re-quantized.

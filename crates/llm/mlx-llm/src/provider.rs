@@ -9607,7 +9607,7 @@ impl LlamaProvider {
             .as_ref()
             .map(|snap| block.model.restore_context(snap))
             .transpose()?;
-        let capture_lens: Vec<usize> = boundaries.iter().map(Boundary::len).collect();
+        let capture_lens: Vec<usize> = kept_boundaries.iter().map(|b| b.position).collect();
         let mut proposer = BlockDraftProposer::new(&block.model)
             .with_shadow_head(block.shadow_head.as_ref())
             .resume_from(resumed_draft)
@@ -9629,7 +9629,15 @@ impl LlamaProvider {
             options,
         )?;
         if keep_prefix {
-            let captured_draft = proposer.take_captured_all();
+            let mut captured_draft = proposer.take_captured_all();
+            if let Ok(Some(cur)) = proposer.snapshot_current() {
+                if !captured_draft
+                    .iter()
+                    .any(|s| s.next_position() == cur.next_position())
+                {
+                    captured_draft.push(cur);
+                }
+            }
             let active = self.prefix.borrow().active_adapter().map(str::to_owned);
             let store_out = self
                 .prefix

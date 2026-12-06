@@ -352,6 +352,7 @@ pub struct BlockDraftProposer<'d> {
     /// Optional quantized draft-only shadow `lm_head` for dense BF16 targets (SW-7353 AC2).
     shadow: Option<&'d Projection>,
     context: Option<BlockDraftContext>,
+    context_complete: bool,
     resume: Option<BlockDraftContext>,
     capture_at: Vec<usize>,
     captured: Vec<BlockDraftPrefixSnapshot>,
@@ -372,6 +373,7 @@ impl<'d> BlockDraftProposer<'d> {
             draft,
             shadow: None,
             context: None,
+            context_complete: false,
             resume: None,
             capture_at: Vec::new(),
             captured: Vec::new(),
@@ -398,6 +400,25 @@ impl<'d> BlockDraftProposer<'d> {
     /// Take all snapshots captured during warm-up.
     pub fn take_captured_all(&mut self) -> Vec<BlockDraftPrefixSnapshot> {
         std::mem::take(&mut self.captured)
+    }
+
+    /// Snapshot the live draft context after generation (for `PrefixReuse::AnyPrefix` conversation
+    /// storage), returning `Ok(None)` when the context is absent, empty, or incomplete (missing
+    /// in-window history before its first row).
+    pub fn snapshot_current(&self) -> Result<Option<BlockDraftPrefixSnapshot>> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(None);
+        };
+        let rows = ctx.rows().max(0) as usize;
+        if rows == 0 {
+            return Ok(None);
+        }
+        let keep = self.draft.config().context_rows();
+        let complete = self.context_complete || keep.is_some_and(|w| rows >= w);
+        if !complete {
+            return Ok(None);
+        }
+        self.draft.snapshot_context(ctx).map(Some)
     }
 
     /// Warm a leading pure-text span `prompt` (with `hidden` covering the newly prefilled tail)
@@ -484,6 +505,7 @@ impl<'d> BlockDraftProposer<'d> {
             self.captured.push(self.draft.snapshot_context(&context)?);
         }
         let sync = context.arrays().next().cloned();
+        self.context_complete = can_capture_at(prompt.len());
         self.context = Some(context);
         self.candidates.clear();
         self.table.clear();

@@ -917,6 +917,34 @@ impl BlockDraftPrefixSnapshot {
         self.next
     }
 
+    /// Return a snapshot aligned to `len` (`next == len`), slicing `[0..len]` when this snapshot
+    /// retains all rows from position `0` (`rows == next >= len`), or `None` when older rows
+    /// inside the draft's window were already evicted before `len`.
+    pub(crate) fn slice_to(&self, len: usize) -> Result<Option<Self>> {
+        let next = self.next.max(0) as usize;
+        if len == next {
+            return Ok(Some(self.clone()));
+        }
+        if len == 0 || len > next {
+            return Ok(None);
+        }
+        if self.rows() != next {
+            return Ok(None);
+        }
+        let mut keys = Vec::with_capacity(self.keys.len());
+        let mut values = Vec::with_capacity(self.values.len());
+        for (k, v) in self.keys.iter().zip(&self.values) {
+            keys.push(k.narrow(2, 0, len)?.force_contiguous()?);
+            values.push(v.narrow(2, 0, len)?.force_contiguous()?);
+        }
+        Ok(Some(Self {
+            identity: self.identity.clone(),
+            keys,
+            values,
+            next: len as i32,
+        }))
+    }
+
     /// Synthetic snapshot for non-inference prefix-cache accounting & isolation unit tests.
     #[cfg(test)]
     pub(crate) fn dummy_for_test(

@@ -363,10 +363,12 @@ fn dflash2_31b_forward_parity_and_greedy_text_image_match_plain() {
         "block_draft capability must be advertised"
     );
 
-    let text_prompt = vec![Message::user("Describe the scene in detail.")];
+    // Keep turn-1 tokens inside `tiny_31b_dflash2`'s 63-row sliding window (47 + 14 = 61 <= 63)
+    // so turn 2 exercises live `PrefixEntry::Kv` block_draft snapshot restoration.
+    let text_prompt = vec![Message::user("Tag scene.")];
     let plain_text = plain_provider
         .generate(
-            &greedy_req(text_prompt.clone(), 16, Speculative::Off),
+            &greedy_req(text_prompt.clone(), 14, Speculative::Off),
             &mut |_| {},
         )
         .unwrap();
@@ -374,7 +376,7 @@ fn dflash2_31b_forward_parity_and_greedy_text_image_match_plain() {
         .generate(
             &greedy_req(
                 text_prompt.clone(),
-                16,
+                14,
                 Speculative::proposer(SpeculativeProposer::BlockDraft, 7),
             ),
             &mut |_| {},
@@ -392,21 +394,25 @@ fn dflash2_31b_forward_parity_and_greedy_text_image_match_plain() {
         Some("dflash2")
     );
 
-    // Warm prefix cache second turn matches cold turn token-for-token.
+    // Warm prefix cache second turn restores co-cached `PrefixEntry::Kv` block_draft snapshot
+    // and matches cold turn token-for-token.
     let df_text_warm = dflash2_provider
         .generate(
             &greedy_req(
                 text_prompt,
-                16,
+                14,
                 Speculative::proposer(SpeculativeProposer::BlockDraft, 7),
             ),
             &mut |_| {},
         )
         .unwrap();
     assert_eq!(df_text_warm.text, plain_text.text);
-    assert_eq!(
-        df_text_warm.decode.as_ref().unwrap().proposer,
-        ProposerKind::BlockDraft
+    let warm_dec = df_text_warm.decode.as_ref().unwrap();
+    assert_eq!(warm_dec.proposer, ProposerKind::BlockDraft);
+    assert!(warm_dec.proposed_tokens > 0);
+    assert!(
+        warm_dec.prefix_hit_tokens > 0 && warm_dec.prefix_cache.path == "hit",
+        "warm turn must hit prefix cache: {warm_dec:?}"
     );
 
     // Non-square vision image greedy exactness vs plain!

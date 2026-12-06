@@ -2438,9 +2438,19 @@ impl LlamaProvider {
                         phase_decode_started =
                             decode_started.unwrap_or_else(std::time::Instant::now);
                         if keep_prefix {
-                            let captured_draft = block_proposer
+                            let mut captured_draft = block_proposer
                                 .as_mut()
                                 .map_or_else(Vec::new, BlockDraftProposer::take_captured_all);
+                            if let Some(bd) = block_proposer.as_ref() {
+                                if let Ok(Some(cur)) = bd.snapshot_current() {
+                                    if !captured_draft
+                                        .iter()
+                                        .any(|s| s.next_position() == cur.next_position())
+                                    {
+                                        captured_draft.push(cur);
+                                    }
+                                }
+                            }
                             if let Err(e) = self.prefix_cache().record_checkpoint_store(
                                 &mut checkpoint_telemetry,
                                 |prefix| {
@@ -3210,14 +3220,23 @@ impl LlamaProvider {
                     core_llm::AutoCandidateContext {
                         auto_prefers_block_draft: false,
                         auto_prefers_draft_model: self.auto_prefers_draft_model(),
-                        block_draft_withheld: false,
+                        // Batched continuous decode supports `DraftModel` (assistant), not
+                        // `BlockDraft`; withhold `BlockDraft` so dual-draft tiers that prefer
+                        // DFlash2 on single requests still use the resident assistant in batches.
+                        block_draft_withheld: true,
                         draft_model_withheld: false,
                         draft_context: self.draft_context(),
                         prompt_tokens: prompt_len,
                         max_new_tokens: req.max_new_tokens,
                     },
                 );
-                let filtered = self.filter_auto_plan(raw, AutoResolveFlags::default());
+                let filtered = self.filter_auto_plan(
+                    raw,
+                    AutoResolveFlags {
+                        block_draft_withheld: true,
+                        ..AutoResolveFlags::default()
+                    },
+                );
                 let primary = filtered.primary();
                 (primary.proposer == ProposerKind::DraftModel)
                     .then_some((primary.recommended_depth, true))

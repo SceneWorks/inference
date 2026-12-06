@@ -2063,4 +2063,27 @@ fn gemma4_31b_dual_draft_preference_table_and_auto_fallback() {
             ProposerKind::None,
         ]
     );
+
+    // Regression check: when `auto_prefers_block_draft`, `auto_prefers_draft_model`, and
+    // `block_draft_withheld` are all true, `DraftModel` must appear exactly once (never duplicated).
+    let all_three = resolve_auto_candidates(
+        &dual_caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: true,
+            auto_prefers_draft_model: true,
+            block_draft_withheld: true,
+            draft_context: 4096,
+            prompt_tokens: 64,
+            max_new_tokens: 64,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        all_three.kinds(),
+        vec![
+            ProposerKind::DraftModel,
+            ProposerKind::PromptLookup,
+            ProposerKind::None,
+        ]
+    );
 }

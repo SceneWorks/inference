@@ -3177,6 +3177,37 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
     assert_eq!(dual.draft_source.as_deref(), Some("assistant"));
     assert_eq!(dual.block_draft_source.as_deref(), Some("dflash2"));
 
+    // SW-7413 Finding #2: CUDA load admission must include `block_draft_source` in `hidden_steps`
+    // even when `draft_source` is `None`, pricing CUDA graph param cache for hidden-step shapes.
+    let tiny_31b = gemma4_testdata("tiny_31b");
+    let plain_cuda_est =
+        LlamaProvider::load_memory_estimate(&LoadSpec::dense(tiny_31b.to_string_lossy()), true)
+            .unwrap();
+    let via_block_draft_est = LlamaProvider::load_memory_estimate(
+        &LoadSpec::dense(tiny_31b.to_string_lossy())
+            .with_block_draft(tiny_dflash2.to_string_lossy().into_owned()),
+        true,
+    )
+    .unwrap();
+    let via_draft_est = LlamaProvider::load_memory_estimate(
+        &LoadSpec::dense(tiny_31b.to_string_lossy())
+            .with_draft(tiny_dflash2.to_string_lossy().into_owned()),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        via_block_draft_est.graph_param_cache_bytes, via_draft_est.graph_param_cache_bytes,
+        "`block_draft_source` must price the same CUDA graph hidden-step param cache as `draft_source`"
+    );
+    if core_llm::defaults::CANDLE_CUDA.cuda_graphs {
+        assert!(
+            via_block_draft_est.graph_param_cache_bytes > plain_cuda_est.graph_param_cache_bytes,
+            "CUDA load with `block_draft_source` ({}) must price hidden-step graphs above plain ({})",
+            via_block_draft_est.graph_param_cache_bytes,
+            plain_cuda_est.graph_param_cache_bytes
+        );
+    }
+
     // Preference table across Candle CUDA & Candle CPU tiers + automatic fallback when withheld.
     let caps = TextLlmCapabilities {
         speculative: vec![
@@ -3514,7 +3545,10 @@ fn tiny_31b_dflash2_forward_parity_and_greedy_text_image_match_plain() {
         .iter()
         .any(|c| c.proposer == SpeculativeProposer::BlockDraft));
 
-    let text_plain_req = greedy_request(vec![Content::text("Describe the scene in detail.")], 14);
+    // Keep total turn-1 tokens (47 prompt + 14 generated = 61 <= 63 = sliding_window - 1) inside
+    // `tiny_31b_dflash2`'s sliding window so the co-cached `PrefixEntry::Kv` DFlash2 snapshot
+    // retains all rows from position 0 and restores `Some(...)` on the warm turn-2 prefix hit.
+    let text_plain_req = greedy_request(vec![Content::text("Tag scene.")], 14);
     let mut text_df_req = text_plain_req.clone();
     text_df_req.speculative = Some(Speculative::Proposer {
         proposer: SpeculativeProposer::BlockDraft,
@@ -3530,12 +3564,44 @@ fn tiny_31b_dflash2_forward_parity_and_greedy_text_image_match_plain() {
     assert_eq!(rep_txt.proposer, ProposerKind::BlockDraft);
     assert!(rep_txt.proposed_tokens > 0);
 
-    // Warm prefix-cache hit on turn 2 preserves greedy text parity.
+    // Warm prefix-cache hit on turn 2 restores co-cached `PrefixEntry::Kv` block_draft snapshot
+    // and preserves greedy text parity.
+    let rendered_prompt = df_provider
+        .render_request_with_segments(&text_df_req, &text_df_req.messages)
+        .unwrap()
+        .1;
+    let probe_id = df_provider.block_draft.as_ref().unwrap().model.identity();
+    {
+        let Decoder::Causal(ref lm) = df_provider.model else {
+            panic!("expected CausalLm");
+        };
+        let mut probe_step = lm.new_cache_for(rendered_prompt.len() + 4, 0).unwrap();
+        let restored = df_provider
+            .prefix_cache()
+            .restore_with_diagnostic_for_adapter_with_draft(
+                None,
+                &mut probe_step,
+                &rendered_prompt,
+                false,
+                Some(probe_id),
+            )
+            .unwrap()
+            .restored
+            .expect("turn 1 must populate prefix cache");
+        assert!(restored.reused > 0, "expected non-zero prefix hit");
+        let bd_snap = restored
+            .block_draft
+            .expect("PrefixEntry::Kv must restore co-cached DFlash2 snapshot on warm turn");
+        assert_eq!(bd_snap.next_position(), restored.reused as i32);
+        assert_eq!(bd_snap.rows(), restored.reused);
+    }
     let out_txt_warm = df_provider.generate(&text_df_req, &mut |_| {}).unwrap();
     assert_eq!(out_txt_warm.text, out_txt_plain.text);
-    assert_eq!(
-        out_txt_warm.decode.as_ref().unwrap().proposer,
-        ProposerKind::BlockDraft
+    let warm_rep = out_txt_warm.decode.as_ref().unwrap();
+    assert_eq!(warm_rep.proposer, ProposerKind::BlockDraft);
+    assert!(
+        warm_rep.prefix_hit_tokens > 0 && warm_rep.prefix_cache.path == "hit",
+        "warm turn must hit prefix cache: {warm_rep:?}"
     );
 
     // Non-square image greedy parity under DFlash2.
@@ -3789,6 +3855,37 @@ fn tiny_31b_dflash2_sampled_distribution_and_dual_draft_auto_selection() {
     );
     assert!(explicit_asst.decode.as_ref().unwrap().proposed_tokens > 0);
 
+    // SW-7413 Finding #1: dual-draft `generate_batch` under `Speculative::Auto` withholds
+    // `BlockDraft` (batched decode supports `DraftModel`, not `BlockDraft`) so it runs the
+    // resident assistant draft even on tiers where single-request prefers `BlockDraft` (CUDA BF16).
+    let mut probe_auto_b = greedy_request(vec![Content::text("Short")], 10);
+    probe_auto_b.speculative = Some(Speculative::Auto);
+    let plain_b = dual_provider
+        .generate(
+            &greedy_request(vec![Content::text("Short")], 10),
+            &mut |_| {},
+        )
+        .unwrap();
+    let batch_res =
+        dual_provider.generate_batch(&[probe_auto.clone(), probe_auto_b], &mut |_, _| {});
+    assert_eq!(batch_res.len(), 2);
+    let batch_0 = batch_res[0].as_ref().unwrap();
+    let batch_1 = batch_res[1].as_ref().unwrap();
+    assert_eq!(batch_0.text, plain_out.text);
+    assert_eq!(batch_1.text, plain_b.text);
+    for (idx, out) in [(0, batch_0), (1, batch_1)] {
+        let rep = out.decode.as_ref().unwrap();
+        assert_eq!(
+            rep.proposer,
+            ProposerKind::DraftModel,
+            "dual-draft batch item {idx} must run DraftModel under Auto (not drop to plain)"
+        );
+        assert!(
+            rep.proposed_tokens > 0,
+            "dual-draft batch item {idx} must propose tokens"
+        );
+    }
+
     // Only DFlash2 installed -> `Speculative::Auto` runs `BlockDraft`.
     let only_df_auto = df_provider.generate(&probe_auto, &mut |_| {}).unwrap();
     assert_eq!(only_df_auto.text, plain_out.text);
@@ -3850,6 +3947,9 @@ fn tiny_31b_dflash2_sampled_distribution_and_dual_draft_auto_selection() {
         )
         .unwrap();
     assert!(df_req_bytes > lookup_bytes);
+    // Clear evictable prefix entries (which now include co-cached `PrefixEntry::Kv` block_draft
+    // bytes) so the tight `MemoryOverride` tests the exact `lookup_bytes < df_req_bytes` boundary.
+    df_provider.clear_prefix_cache();
     {
         let _tight = MemoryOverride::set(lookup_bytes);
         let oom_out = df_provider.generate(&probe_auto, &mut |_| {}).unwrap();
