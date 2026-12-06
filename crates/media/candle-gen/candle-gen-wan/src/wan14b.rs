@@ -651,6 +651,8 @@ impl Pipeline {
         if range.is_empty() {
             return Ok(());
         }
+        // Never carry cached block-0 / tail residuals across an MoE high→low expert swap.
+        candle_gen::step_cache::reset_cache();
         candle_gen::execution::policy(
             "wan14b_expert_range",
             serde_json::json!({
@@ -699,7 +701,8 @@ impl Pipeline {
             knobs.sampler,
             knobs.steps,
             knobs.shift,
-            |latents: &Tensor, _step: usize, t: f64| -> CResult<Tensor> {
+            |latents: &Tensor, step: usize, t: f64| -> CResult<Tensor> {
+                candle_gen::step_cache::begin_step(step, knobs.steps);
                 // I2V: concat the conditioning `y` onto the noise latent (→ in_dim 36) before the forward.
                 let x = match y {
                     Some(y) => Tensor::cat(&[latents, y], 1)?,
@@ -1454,6 +1457,19 @@ impl Generator for Wan14bGenerator {
         Ok(())
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        });
+        let mut report = gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -1463,6 +1479,57 @@ impl Generator for Wan14bGenerator {
     }
 
     fn generate(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        })
+        .0
+    }
+
+    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
+        self.i2v_memory.as_ref().map(|prepared| &prepared.contract)
+    }
+
+    fn memory_strategy_safety_check(
+        &self,
+        context: &gen_core::MemoryRunContext,
+    ) -> gen_core::MemorySafetyDecision {
+        self.i2v_memory.as_ref().map_or_else(
+            || {
+                if context.selection.strategy == gen_core::MemoryStrategy::Resident {
+                    gen_core::MemorySafetyDecision::Accept
+                } else {
+                    gen_core::MemorySafetyDecision::Reject {
+                        reason: format!("{} has no prepared I2V memory receipt", self.variant.id()),
+                    }
+                }
+            },
+            |prepared| crate::i2v_memory_strategy::safety_check(prepared, context),
+        )
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        match &self.i2v_memory {
+            Some(prepared) => crate::i2v_memory_strategy::prepare_execution(
+                prepared,
+                self.device.clone(),
+                context,
+            ),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Wan14bGenerator {
+    fn generate_inner(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
@@ -1544,44 +1611,6 @@ impl Generator for Wan14bGenerator {
             fps,
             audio: None,
         })
-    }
-
-    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
-        self.i2v_memory.as_ref().map(|prepared| &prepared.contract)
-    }
-
-    fn memory_strategy_safety_check(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::MemorySafetyDecision {
-        self.i2v_memory.as_ref().map_or_else(
-            || {
-                if context.selection.strategy == gen_core::MemoryStrategy::Resident {
-                    gen_core::MemorySafetyDecision::Accept
-                } else {
-                    gen_core::MemorySafetyDecision::Reject {
-                        reason: format!("{} has no prepared I2V memory receipt", self.variant.id()),
-                    }
-                }
-            },
-            |prepared| crate::i2v_memory_strategy::safety_check(prepared, context),
-        )
-    }
-
-    fn prepare_memory_execution(
-        &self,
-        _request: &GenerationRequest,
-        context: &gen_core::MemoryRunContext,
-        _plan: Option<&gen_core::RenderPlan>,
-    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
-        match &self.i2v_memory {
-            Some(prepared) => crate::i2v_memory_strategy::prepare_execution(
-                prepared,
-                self.device.clone(),
-                context,
-            ),
-            None => Ok(None),
-        }
     }
 }
 

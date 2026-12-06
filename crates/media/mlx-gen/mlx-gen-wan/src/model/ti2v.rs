@@ -279,10 +279,14 @@ impl Generator for Wan {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let output = mlx_gen::video_execution::without_capture(|| {
-            self.generate_execution_attempt(req, None, on_progress)
-        })?;
+        let (output_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::video_execution::without_capture(|| {
+                self.generate_execution_attempt(req, None, on_progress)
+            })
+        });
+        let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+        report.step_cache = step_cache;
         report.adapter_apply_reports = self
             .adapter_reports
             .lock()
@@ -312,10 +316,15 @@ impl Generator for Wan {
                 .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
         };
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            let output = self.generate_execution_attempt(req, active_observer, &mut |event| {
-                mlx_gen::video_execution::without_capture(|| on_progress(event));
-            })?;
+            let (output_res, step_cache) =
+                mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+                    self.generate_execution_attempt(req, active_observer, &mut |event| {
+                        mlx_gen::video_execution::without_capture(|| on_progress(event));
+                    })
+                });
+            let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+            report.step_cache = step_cache;
             report.adapter_apply_reports = self
                 .adapter_reports
                 .lock()
@@ -338,9 +347,12 @@ impl Generator for Wan {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        mlx_gen::video_execution::without_capture(|| {
-            self.generate_execution_attempt(req, None, on_progress)
+        mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::video_execution::without_capture(|| {
+                self.generate_execution_attempt(req, None, on_progress)
+            })
         })
+        .0
     }
 
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {

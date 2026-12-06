@@ -954,8 +954,9 @@ impl WanVaceTransformer {
         }
 
         // Main blocks driven by shared MlxBlockStack + VaceHintInjector (`SW-7007` / `SW-7008` / `SW-7440`).
-        let mut vace_hook =
+        let vace_hook =
             VaceHintInjector::new(self.cfg.vace_layers.clone(), hints, scales.to_vec())?;
+        let mut step_cache_hook = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(vace_hook);
         let stack = MlxBlockStack::new(self.block_stack_layout())?;
         let x = if self.blocks_deferred {
             let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
@@ -969,7 +970,7 @@ impl WanVaceTransformer {
                 &config,
                 cancel,
                 x_tokens,
-                &mut vace_hook,
+                &mut step_cache_hook,
                 || stream.open(),
                 |view, index| stream.materialize(view, index),
                 |state: &Array| {
@@ -987,7 +988,7 @@ impl WanVaceTransformer {
                 &BlockStackConfig::resident_default(),
                 &cancel,
                 x_tokens,
-                &mut vace_hook,
+                &mut step_cache_hook,
                 |block, state, _kv, _ctx| block.forward(&state, &e0, context_emb, rope, dt),
             )?;
             x
@@ -1505,13 +1506,15 @@ pub(crate) fn denoise_vace_slice(
 
     // F-073 (documented divergence from the base loop): CFG here runs cond/uncond as two
     // sequential B=1 forwards to preserve VACE bf16 parity.
+    mlx_gen::step_cache::reset_cache();
     let driver = WanNativeDriver::new(
         "wan_native_vace",
         kind,
         num_train_timesteps,
         total_steps,
         shift,
-        |x: &Array, _step: usize, t: f32| {
+        |x: &Array, step: usize, t: f32| {
+            mlx_gen::step_cache::begin_step(step, total_steps);
             let cond = transformer.forward_vace_cached(x, t, &cache, &ctx_cond_emb, scales)?;
             match &ctx_uncond_emb {
                 Some(uncond_emb) => {

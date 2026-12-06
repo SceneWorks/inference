@@ -24,6 +24,7 @@ struct Observations {
     missing: Vec<String>,
     output_index: usize,
     devices: BTreeSet<String>,
+    step_cache: Option<gen_core::StepCacheTelemetry>,
 }
 thread_local! {
     static ACTIVE: RefCell<Option<Observations>> = const { RefCell::new(None) };
@@ -105,6 +106,24 @@ pub fn schedule_f64(stage: &str, values: &[f64]) {
 /// Record the actual memory, precision, chunking or tiling choice at its use site.
 pub fn policy(stage: &str, value: Value) {
     observe(|state| state.policy.push(json!({"stage":stage,"value":value})));
+}
+/// Record optional diffusion step-cache execution telemetry (`SW-7444` / `OPT-17`).
+pub fn step_cache(telemetry: gen_core::StepCacheTelemetry) {
+    observe(|state| {
+        match &mut state.step_cache {
+            Some(existing) => existing.merge(telemetry),
+            None => state.step_cache = Some(telemetry),
+        }
+        state.policy.push(json!({
+            "stage": "step_cache",
+            "value": {
+                "strategy": telemetry.strategy.as_str(),
+                "threshold": telemetry.threshold,
+                "skipped_steps": telemetry.skipped_steps,
+                "evaluated_steps": telemetry.evaluated_steps,
+            }
+        }));
+    });
 }
 /// Record an ordered draw. Split-key streams name their split/stream policy in `purpose`.
 pub fn draw(output_index: usize, purpose: &str, seed: u64) {
@@ -272,6 +291,10 @@ pub fn complete(
             missing_facts: seen.missing,
         })
     };
+    let mut generation = generation;
+    if generation.step_cache.is_none() {
+        generation.step_cache = seen.step_cache.take();
+    }
     CompletedGeneration::new(generation, execution, descriptor)
 }
 

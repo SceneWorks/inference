@@ -269,19 +269,41 @@ impl LtxDiT {
             rope_epoch,
             adapter_scales,
         )?;
-        let mut h = p.x;
-        for block in &self.blocks {
-            h = block.forward_with_scales(
-                &h,
-                &p.ts_emb,
-                p.prompt_ts.as_ref(),
-                &p.context,
-                mask,
-                &p.cos,
-                &p.sin,
-                adapter_scales,
-            )?;
-        }
+        let h = if let Some((first_block, rest_blocks)) = self.blocks.split_first() {
+            mlx_gen::step_cache::run_single_stream(
+                self.blocks.len(),
+                p.x,
+                |cur_h| {
+                    first_block.forward_with_scales(
+                        &cur_h,
+                        &p.ts_emb,
+                        p.prompt_ts.as_ref(),
+                        &p.context,
+                        mask,
+                        &p.cos,
+                        &p.sin,
+                        adapter_scales,
+                    )
+                },
+                |mut cur_h| {
+                    for block in rest_blocks {
+                        cur_h = block.forward_with_scales(
+                            &cur_h,
+                            &p.ts_emb,
+                            p.prompt_ts.as_ref(),
+                            &p.context,
+                            mask,
+                            &p.cos,
+                            &p.sin,
+                            adapter_scales,
+                        )?;
+                    }
+                    Ok(cur_h)
+                },
+            )?
+        } else {
+            p.x
+        };
         self.output_head_with_scales(&h, &p.emb_ts, adapter_scales)
     }
 

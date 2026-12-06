@@ -579,59 +579,104 @@ impl Ideogram4Transformer {
 
         match &self.layers {
             TransformerLayers::Resident(layers) => {
-                for layer in layers {
-                    if cancel.is_cancelled() {
-                        return Err(candle_gen::candle_core::Error::Msg(
-                            "ideogram: generation canceled".into(),
-                        ));
-                    }
-                    h = layer.forward(
-                        &h,
-                        cos,
-                        sin,
-                        seg_mask.as_ref(),
-                        &adaln_input,
-                        attention_budget,
+                if let Some((first_layer, rest_layers)) = layers.split_first() {
+                    h = candle_gen::step_cache::run_single_stream(
+                        layers.len(),
+                        h,
+                        |cur_h| {
+                            if cancel.is_cancelled() {
+                                return Err(candle_gen::candle_core::Error::Msg(
+                                    "ideogram: generation canceled".into(),
+                                ));
+                            }
+                            first_layer.forward(
+                                &cur_h,
+                                cos,
+                                sin,
+                                seg_mask.as_ref(),
+                                &adaln_input,
+                                attention_budget,
+                            )
+                        },
+                        |mut cur_h| {
+                            for layer in rest_layers {
+                                if cancel.is_cancelled() {
+                                    return Err(candle_gen::candle_core::Error::Msg(
+                                        "ideogram: generation canceled".into(),
+                                    ));
+                                }
+                                cur_h = layer.forward(
+                                    &cur_h,
+                                    cos,
+                                    sin,
+                                    seg_mask.as_ref(),
+                                    &adaln_input,
+                                    attention_budget,
+                                )?;
+                            }
+                            Ok(cur_h)
+                        },
+                        |e| e,
                     )?;
                 }
             }
             TransformerLayers::Streamed(streamed) => {
-                for first in (0..streamed.config.num_layers).step_by(streamed.window_size) {
-                    if cancel.is_cancelled() {
-                        return Err(candle_gen::candle_core::Error::Msg(
-                            "ideogram: generation canceled".into(),
-                        ));
-                    }
-                    let count = streamed.window_size.min(streamed.config.num_layers - first);
-                    let mut window = MaterializedWindow {
-                        layers: Vec::with_capacity(count),
-                        device: streamed.weights.device().clone(),
+                let run_streamed_range =
+                    |mut cur_h: Tensor, start: usize, end: usize| -> Result<Tensor> {
+                        for first in (start..end).step_by(streamed.window_size) {
+                            if cancel.is_cancelled() {
+                                return Err(candle_gen::candle_core::Error::Msg(
+                                    "ideogram: generation canceled".into(),
+                                ));
+                            }
+                            let count = streamed.window_size.min(end - first);
+                            let mut window = MaterializedWindow {
+                                layers: Vec::with_capacity(count),
+                                device: streamed.weights.device().clone(),
+                            };
+                            for index in first..first + count {
+                                window.layers.push((
+                                    index,
+                                    Ideogram4Block::load(
+                                        &streamed.weights,
+                                        &format!("layers.{index}"),
+                                        streamed.config.num_heads,
+                                        streamed.config.head_dim,
+                                        streamed.config.norm_eps,
+                                    )?,
+                                ));
+                            }
+                            install_window_adapters(streamed, &mut window)?;
+                            for (_, layer) in &window.layers {
+                                cur_h = layer.forward(
+                                    &cur_h,
+                                    cos,
+                                    sin,
+                                    seg_mask.as_ref(),
+                                    &adaln_input,
+                                    attention_budget,
+                                )?;
+                            }
+                            // The drop guard synchronizes before releasing this window.
+                            drop(window);
+                        }
+                        Ok(cur_h)
                     };
-                    for index in first..first + count {
-                        window.layers.push((
-                            index,
-                            Ideogram4Block::load(
-                                &streamed.weights,
-                                &format!("layers.{index}"),
-                                streamed.config.num_heads,
-                                streamed.config.head_dim,
-                                streamed.config.norm_eps,
-                            )?,
-                        ));
-                    }
-                    install_window_adapters(streamed, &mut window)?;
-                    for (_, layer) in &window.layers {
-                        h = layer.forward(
-                            &h,
-                            cos,
-                            sin,
-                            seg_mask.as_ref(),
-                            &adaln_input,
-                            attention_budget,
+                if streamed.config.num_layers > 0 {
+                    if candle_gen::step_cache::is_skipping_enabled() {
+                        h = candle_gen::step_cache::run_single_stream(
+                            streamed.config.num_layers,
+                            h,
+                            |cur_h| run_streamed_range(cur_h, 0, 1),
+                            |cur_h| run_streamed_range(cur_h, 1, streamed.config.num_layers),
+                            |e| e,
                         )?;
+                    } else {
+                        if candle_gen::step_cache::is_active() {
+                            candle_gen::step_cache::record_uncached_eval();
+                        }
+                        h = run_streamed_range(h, 0, streamed.config.num_layers)?;
                     }
-                    // The drop guard synchronizes before releasing this window.
-                    drop(window);
                 }
             }
         }

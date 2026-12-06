@@ -314,13 +314,15 @@ impl Ideogram4Transformer {
             };
             h = match effective_window {
                 None => {
+                    let mut hooks =
+                        mlx_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
                     let (out, _) = stack.run_resident(
                         0,
                         &self.layers,
                         &BlockStackConfig::resident_default(),
                         &default_cancel,
                         h,
-                        &mut NoopBlockHooks,
+                        &mut hooks,
                         |layer, hidden, _kv, _ctx| {
                             layer.forward_with_attention(
                                 &hidden,
@@ -344,12 +346,14 @@ impl Ideogram4Transformer {
                     let streamed_cfg = BlockStackConfig::resident_default()
                         .with_window(Some(size))
                         .with_cancel_per_block(false);
+                    let mut hooks =
+                        mlx_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
                     let (out, _) = stack.run_streamed(
                         0,
                         &streamed_cfg,
                         cancel,
                         h,
-                        &mut NoopBlockHooks,
+                        &mut hooks,
                         || stream.open(),
                         |view, idx| stream.materialize(view, idx),
                         mlx_gen::exec_policy::materialize,

@@ -544,6 +544,7 @@ pub fn run_curated_sampler_with_phase_transition_spans(
     let previews = preview.map(|hook| (hook, PreviewCounter::new(sigmas)));
 
     let mut out = latents;
+    crate::step_cache::reset_cache();
     for (phase, span) in spans.iter().enumerate() {
         if let Some(run) = phase_scope {
             if phase != 0 || !first_phase_active {
@@ -558,6 +559,7 @@ pub fn run_curated_sampler_with_phase_transition_spans(
                 // Progress as the count of schedule nodes already descended past — robust to the multi-eval
                 // solvers (heun / dpmpp_sde call this twice per step; the count stays monotone and ≤ total).
                 let current = (sigmas.iter().filter(|&&s| s > sigma).count() as u32 + 1).min(total);
+                crate::step_cache::begin_step(current.saturating_sub(1) as usize, total as usize);
                 on_progress(Progress::Step { current, total });
                 // Best-effort preview of the RUNNING latent (not the c_in-scaled `x_in` gc_denoise builds).
                 // The counter drops the multi-eval repeat the progress line above deliberately emits twice.
@@ -1069,6 +1071,7 @@ pub fn run_av_curated_sampler(
 ) -> Result<AvLatents> {
     use gen_core::sampling::{denoise as gc_denoise, FlowModelSampling};
 
+    crate::step_cache::reset_cache();
     let ops = CandleAvLatentOps;
     let ms = FlowModelSampling::new(TimestepConvention::Sigma);
     let total = sigmas.len().saturating_sub(1).max(1) as u32;
@@ -1083,6 +1086,7 @@ pub fn run_av_curated_sampler(
             return Err(gen_core::Error::Canceled);
         }
         let current = (sigmas.iter().filter(|&&s| s > sigma).count() as u32 + 1).min(total);
+        crate::step_cache::begin_step(current.saturating_sub(1) as usize, total as usize);
         on_progress(Progress::Step { current, total });
         gc_denoise(&ops, &ms, x, sigma, |xin, t| {
             predict(xin, t).map_err(Into::into)
@@ -1689,6 +1693,9 @@ where
 
         self.support.validate_slice(&input, state)?;
         state.enter_slice(&input)?;
+        if input.span.start == 0 {
+            crate::step_cache::reset_cache();
+        }
 
         let ops = CandleLatentOps;
         let sigmas = self.pass.schedule.sigmas();
@@ -1774,6 +1781,7 @@ where
                 if input.cancel.is_cancelled() {
                     return Err(gen_core::Error::Canceled);
                 }
+                crate::step_cache::begin_step(step, input.total_steps);
                 if let Some((hook, counter)) = &self.preview {
                     hook.emit_step_with_sigma(counter, self.pass.outer_step_offset + step, s, cur);
                 }

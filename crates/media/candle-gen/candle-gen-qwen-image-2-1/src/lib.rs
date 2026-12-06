@@ -948,6 +948,22 @@ impl QwenImage21 {
         execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<gen_core::GenerationReport> {
+        let (report_res, step_cache) =
+            candle_gen::step_cache::with_step_cache(req.step_cache, || {
+                self.generate_impl_inner(req, run, execution, on_progress)
+            });
+        let mut report = report_res?;
+        report.step_cache = step_cache;
+        Ok(report)
+    }
+
+    fn generate_impl_inner(
+        &self,
+        req: &GenerationRequest,
+        run: Option<&gen_core::RenderRun<'_, '_>>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<gen_core::GenerationReport> {
         let effective_memory = execution
             .and_then(|exec| exec.effective_memory_for(req))
             .or(req.memory);
@@ -1219,6 +1235,7 @@ impl QwenImage21 {
             nag: None,
             low_res_start: None,
             chained_denoise: None,
+            step_cache: None,
             adapter_apply_reports: Vec::new(),
             family_report: None,
         })

@@ -1532,7 +1532,7 @@ impl Sd3Transformer {
         // 2. time + pooled-text embed → temb [B, hidden].
         let temb = self.time_text_embed.forward(timestep, pooled)?;
         // 3. project the joint context to hidden width.
-        let mut txt = self.context_embedder.forward(&context)?;
+        let txt = self.context_embedder.forward(&context)?;
 
         // 4. joint blocks (Large: 38 plain; Medium MMDiT-X: 13 dual-attention + 11 plain).
         if let Some((window_size, cancel)) = window {
@@ -1561,12 +1561,15 @@ impl Sd3Transformer {
                 ),
             )?;
             let config = mlx_gen::block_stack::BlockStackConfig::windowed(window_size);
+            let mut hooks = mlx_gen::step_cache::StepCachePairFirstBlockHooks::new(
+                mlx_gen::block_stack::NoopBlockHooks,
+            );
             let ((next_img, _), _diag) = stack.run_streamed(
                 0,
                 &config,
                 cancel,
                 (img, txt),
-                &mut mlx_gen::block_stack::NoopBlockHooks,
+                &mut hooks,
                 || stream.open(),
                 |view, index| stream.materialize(view, index),
                 |(i, t)| {
@@ -1577,17 +1580,26 @@ impl Sd3Transformer {
             )?;
             img = next_img;
         } else {
-            if self.blocks.is_empty() {
+            let Some((first_block, rest_blocks)) = self.blocks.split_first() else {
                 return Err(Error::Unsupported(
                     "sd3: resident transformer blocks were evicted; select the advertised one-block window"
                         .to_owned(),
                 ));
-            }
-            for block in &self.blocks {
-                let (i, t) = block.forward(&img, &txt, &temb, plan)?;
-                img = i;
-                txt = t;
-            }
+            };
+            img = mlx_gen::step_cache::run_pair_primary(
+                self.blocks.len(),
+                img,
+                txt,
+                |cur_img, cur_txt| first_block.forward(&cur_img, &cur_txt, &temb, plan),
+                |mut cur_img, mut cur_txt| {
+                    for block in rest_blocks {
+                        let (i, t) = block.forward(&cur_img, &cur_txt, &temb, plan)?;
+                        cur_img = i;
+                        cur_txt = t;
+                    }
+                    Ok(cur_img)
+                },
+            )?;
         }
 
         // 5. AdaLN-continuous output norm + proj_out.

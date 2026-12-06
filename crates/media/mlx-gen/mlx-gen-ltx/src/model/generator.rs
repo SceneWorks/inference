@@ -502,9 +502,12 @@ impl Generator for Ltx {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        mlx_gen::video_execution::without_capture(|| {
-            self.generate_execution_attempt(req, on_progress)
+        mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::video_execution::without_capture(|| {
+                self.generate_execution_attempt(req, on_progress)
+            })
         })
+        .0
     }
 
     /// The render plus its non-fatal warnings (sc-27451): a best-effort 2.3 prompt enhancement that
@@ -516,9 +519,13 @@ impl Generator for Ltx {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationReport> {
         let mut warnings = Vec::new();
-        let output = self.generate_impl(req, on_progress, &mut warnings)?;
+        let (output_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_impl(req, on_progress, &mut warnings)
+        });
+        let output = output_res?;
         Ok(GenerationReport {
             warnings,
+            step_cache,
             ..GenerationReport::from_output(output)
         })
     }

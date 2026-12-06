@@ -74,10 +74,12 @@ pub(crate) fn denoise_schedule(
     mlx_gen::video_execution::schedule("mochi", sigmas);
 
     let mut latents = init_latents.clone();
+    let total_steps = sigmas.len().saturating_sub(1);
     MochiEuler::run(
         sigmas,
         cancel,
         |step, t| -> Result<()> {
+            mlx_gen::step_cache::begin_step(step.index, total_steps);
             // latent_model_input = cat([latents, latents]) → [2, C, F, H, W] (the two CFG branches).
             let lmi = concatenate_axis(&[&latents, &latents], 0)?;
             // Same model timestep for both branches (`t.expand(batch)`).

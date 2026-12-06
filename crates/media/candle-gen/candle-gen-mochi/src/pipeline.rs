@@ -475,10 +475,12 @@ pub(crate) fn denoise_schedule(
     let device = init_latents.device();
 
     let mut latents = init_latents.clone();
+    let total_steps = sigmas.len().saturating_sub(1);
     MochiEuler::run(
         sigmas,
         cancel,
         |step, t| -> CResult<()> {
+            candle_gen::step_cache::begin_step(step.index, total_steps);
             // latent_model_input = cat([latents, latents]) → [2, C, F, H, W] (the two CFG branches).
             let lmi = Tensor::cat(&[&latents, &latents], 0)?;
             // Same model timestep for both branches.

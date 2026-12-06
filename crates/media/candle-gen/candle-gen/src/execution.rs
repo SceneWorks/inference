@@ -32,6 +32,7 @@ struct Observations {
     runtimes: Vec<Value>,
     missing: Vec<String>,
     chained_denoise: Option<gen_core::ChainedDenoiseExecutionReport>,
+    step_cache: Option<gen_core::StepCacheTelemetry>,
 }
 
 struct Frame {
@@ -323,6 +324,33 @@ pub fn chained_denoise(report: gen_core::ChainedDenoiseExecutionReport) {
     observe(|attempt| attempt.chained_denoise = Some(report));
 }
 
+/// Record optional diffusion step-cache execution telemetry (`SW-7444` / `OPT-17`).
+/// Attached automatically to [`gen_core::GenerationReport::step_cache`] when running inside a
+/// capture scope; multiple stages in one request merge their counts.
+pub fn step_cache(telemetry: gen_core::StepCacheTelemetry) {
+    observe(|attempt| {
+        let merged = match &mut attempt.step_cache {
+            Some(existing) => {
+                existing.merge(telemetry);
+                *existing
+            }
+            None => {
+                attempt.step_cache = Some(telemetry);
+                telemetry
+            }
+        };
+        attempt.policies.insert(
+            "step_cache".into(),
+            json!({
+                "strategy": merged.strategy.as_str(),
+                "threshold": merged.threshold,
+                "skipped_steps": merged.skipped_steps,
+                "evaluated_steps": merged.evaluated_steps,
+            }),
+        );
+    });
+}
+
 /// Run a standalone image provider entry point returning a full [`gen_core::GenerationReport`]
 /// (preserving `pag`, `warnings`, `prefix_kv_cache`, `artifacts`, etc.) under the same attempt-local contract.
 pub fn capture_direct_report(
@@ -344,6 +372,9 @@ pub fn capture_direct_report(
     let mut observations = attempt.finish();
     if generation.chained_denoise.is_none() {
         generation.chained_denoise = observations.chained_denoise.take();
+    }
+    if generation.step_cache.is_none() {
+        generation.step_cache = observations.step_cache.take();
     }
     let execution = observations.identity(descriptor, &output_facts(Some(output)));
     CompletedGeneration::new(generation, execution, descriptor)
@@ -535,6 +566,9 @@ pub fn capture_generation(
     let mut observations = attempt.finish();
     if generation.chained_denoise.is_none() {
         generation.chained_denoise = observations.chained_denoise.take();
+    }
+    if generation.step_cache.is_none() {
+        generation.step_cache = observations.step_cache.take();
     }
     let images = output_facts(generation.output.as_ref());
     let execution = observations.identity(descriptor, &images);
@@ -1343,6 +1377,7 @@ mod tests {
                     nag: None,
                     low_res_start: None,
                     chained_denoise: None,
+                    step_cache: None,
                     adapter_apply_reports: Vec::new(),
                     family_report: None,
                 })

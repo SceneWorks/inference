@@ -437,7 +437,10 @@ impl Generator for Ideogram4 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
+        mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
+        })
+        .0
     }
 
     /// sc-22732: the loaded generator publishes its artifact-proven contract, which is what the
@@ -471,6 +474,19 @@ impl Generator for Ideogram4 {
             self.quant,
             context,
         )
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
+        let (out, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_observed(req, on_progress)
+        });
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn generate_with_execution_report(
@@ -507,8 +523,13 @@ impl Generator for Ideogram4 {
                 );
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_observed_with_execution(req, execution, &mut progress)
-                    .map(mlx_gen::gen_core::GenerationReport::from_output)
+                let (out, step_cache) =
+                    mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+                        self.generate_observed_with_execution(req, execution, &mut progress)
+                    });
+                let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
+                report.step_cache = step_cache;
+                Ok(report)
             },
         )
     }

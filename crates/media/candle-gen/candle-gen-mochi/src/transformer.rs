@@ -814,13 +814,15 @@ impl MochiTransformer3DModel {
         let stack_config = BlockStackConfig::resident_default();
         let (hs, _enc_stream) = match &self.blocks {
             MochiBlocks::Resident(blocks) => {
+                let mut hooks =
+                    candle_gen::step_cache::StepCachePairFirstBlockHooks::new(NoopBlockHooks);
                 let (out, diag) = stack.run_resident(
                     0,
                     blocks,
                     &stack_config,
                     cancel,
                     (hs, enc_stream),
-                    &mut NoopBlockHooks,
+                    &mut hooks,
                     |block, (h_in, e_in), _kv, _ctx| {
                         block.forward(&h_in, &e_in, &temb, &rope, &joint_mask)
                     },
@@ -836,6 +838,8 @@ impl MochiTransformer3DModel {
                 let last_layer = self.cfg.num_layers.saturating_sub(1);
                 let cfg = self.cfg;
                 let attn_budget = self.attn_budget;
+                let mut hooks =
+                    candle_gen::step_cache::StepCachePairFirstBlockHooks::new(NoopBlockHooks);
                 let (out, diag) = candle_gen::block_stack::run_streamed(
                     &stack,
                     &self.device,
@@ -843,7 +847,7 @@ impl MochiTransformer3DModel {
                     &streamed_cfg,
                     cancel,
                     (hs, enc_stream),
-                    &mut NoopBlockHooks,
+                    &mut hooks,
                     || Ok(vb.pp("transformer_blocks")),
                     |view, index| {
                         let mut block = MochiTransformerBlock::load(

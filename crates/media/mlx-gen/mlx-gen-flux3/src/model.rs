@@ -1119,6 +1119,7 @@ impl Flux3Klein {
                 nag: None,
                 low_res_start: None,
                 chained_denoise: None,
+                step_cache: None,
                 adapter_apply_reports: Vec::new(),
                 family_report: None,
             },
