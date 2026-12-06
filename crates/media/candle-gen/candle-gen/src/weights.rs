@@ -315,6 +315,46 @@ impl Weights {
         )
     }
 
+    /// Load a single `.safetensors` file onto `device`, coercing float tensors to `dtype` except
+    /// keys for which `key_dtype(key)` returns `Some(override_dtype)` (e.g. keeping tiny norms and
+    /// coordinate-regression heads in F32 inside a BF16 checkpoint in a single mmap pass).
+    pub fn from_file_with_key_dtype(
+        path: &Path,
+        device: &Device,
+        dtype: DType,
+        key_dtype: impl Fn(&str) -> Option<DType>,
+    ) -> Result<Self> {
+        Self::from_files_with_key_dtype(&[path], device, dtype, key_dtype)
+    }
+
+    /// Shard-aware counterpart of [`Self::from_file_with_key_dtype`].
+    pub fn from_files_with_key_dtype(
+        files: &[impl AsRef<Path>],
+        device: &Device,
+        dtype: DType,
+        key_dtype: impl Fn(&str) -> Option<DType>,
+    ) -> Result<Self> {
+        let paths: Vec<_> = files.iter().map(|p| p.as_ref().to_path_buf()).collect();
+        let st = crate::loader::mmap_safetensors_multi(&paths)?;
+        let proof_site = if paths.len() == 1 {
+            "candle-gen::Weights::from_file"
+        } else {
+            "candle-gen::Weights::from_files"
+        };
+        Self::from_selected_source(
+            st,
+            &paths,
+            device,
+            dtype,
+            &[""],
+            false,
+            proof_site,
+            || Ok(()),
+            None,
+            Some(&key_dtype),
+        )
+    }
+
     /// Read ordinary operands on the host at their compute width before placing them one at a time.
     /// Encoded projections keep the source plan for the final execution device.
     pub fn from_files_filtered_staged(
@@ -335,6 +375,7 @@ impl Weights {
             "candle-gen::Weights::from_files_filtered_staged",
             || Ok(()),
             Some(&place),
+            None,
         )
     }
 
@@ -360,6 +401,7 @@ impl Weights {
             proof_site,
             || cancel.check_or(|| CandleError::Canceled),
             None,
+            None,
         )
     }
 
@@ -384,10 +426,11 @@ impl Weights {
             "candle-gen::Weights::from_authenticated_buffers",
             check,
             None,
+            None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn from_selected_source(
         st: cst::MmapedSafetensors,
         paths: &[std::path::PathBuf],
@@ -398,6 +441,7 @@ impl Weights {
         proof_site: &'static str,
         mut check: impl FnMut() -> Result<()>,
         place_staged: Option<&dyn Fn(Tensor) -> Result<Tensor>>,
+        key_dtype: Option<&dyn Fn(&str) -> Option<DType>>,
     ) -> Result<Self> {
         let mut names = std::collections::BTreeSet::new();
         let mut execution_metadata = std::collections::BTreeSet::new();
@@ -488,6 +532,7 @@ impl Weights {
             let host = key.rsplit_once('.').is_some_and(|(base, suffix)| {
                 matches!(suffix, "weight" | "scales" | "biases") && packed_bases.contains(base)
             });
+            let base_dtype = key_dtype.and_then(|f| f(&key)).unwrap_or(dtype);
             let dtype = key
                 .strip_suffix(".bias")
                 .and_then(|base| {
@@ -497,7 +542,7 @@ impl Weights {
                         .reader()
                         .projection_bias_dtype(&format!("{base}.weight"))
                 })
-                .unwrap_or(dtype);
+                .unwrap_or(base_dtype);
             let t = if host {
                 load_map_tensor(mmap, &key, &Device::Cpu, dtype)?
             } else if let Some(place) = place_staged {

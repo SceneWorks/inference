@@ -58,6 +58,7 @@ pub mod detr;
 pub mod geometry;
 pub mod mask;
 pub mod model;
+pub mod precision;
 pub mod text;
 pub mod tracker;
 pub mod video;
@@ -69,6 +70,10 @@ pub use detr::{DetectorOutput, Sam3Detector};
 pub use geometry::Sam3GeometryEncoder;
 pub use mask::{post_process_instances, Instance, MaskOutput, Sam3MaskHead};
 pub use model::{Sam3ImageSegmenter, SegmentationOutput};
+pub use precision::{
+    estimate_sam3_memory, estimate_sam3_memory_for_device, Sam3MemoryEstimate, Sam3Precision,
+    Sam3Workload,
+};
 pub use text::{Sam3TextEncoder, Sam3Tokenizer};
 pub use tracker::{MemoryFeatures, Sam3Tracker, TrackerFrameOutput, TrackerMask};
 pub use video::{Sam3VideoModel, VideoFrameOutput};

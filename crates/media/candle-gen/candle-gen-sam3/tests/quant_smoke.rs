@@ -22,11 +22,28 @@ use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::default_device;
 use candle_gen::gen_core::Quant;
 use candle_gen::testkit::{tensor_cosine_device_sums, tensor_iou, Denom};
-use candle_gen_sam3::{Instance, Sam3ImageSegmenter, Sam3Tracker, Weights};
+use candle_gen_sam3::{Instance, Sam3ImageSegmenter, Sam3Precision, Sam3Tracker, Weights};
 
 /// Sign-threshold mask logits at 0 → {0,1} f32 (the binary mask depends only on the logit sign).
 fn binarize(logits: &Tensor) -> Tensor {
     logits.gt(0f64).unwrap().to_dtype(DType::F32).unwrap()
+}
+
+/// Box IoU for xyxy boxes.
+fn box_iou_xyxy(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let ix1 = a[0].max(b[0]);
+    let iy1 = a[1].max(b[1]);
+    let ix2 = a[2].min(b[2]);
+    let iy2 = a[3].min(b[3]);
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    let uni = area_a + area_b - inter;
+    if uni <= 0.0 {
+        1.0
+    } else {
+        inter / uni
+    }
 }
 
 /// Worst index-aligned mask IoU between two instance lists (must be equal length).
@@ -35,6 +52,24 @@ fn worst_iou(a: &[Instance], b: &[Instance]) -> f32 {
         .zip(b)
         .map(|(x, y)| tensor_iou(&x.mask, &y.mask))
         .fold(1.0f32, f32::min)
+}
+
+/// Worst index-aligned box IoU between two instance lists (must be equal length).
+fn worst_box_iou(a: &[Instance], b: &[Instance]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| box_iou_xyxy(x.box_xyxy, y.box_xyxy))
+        .fold(1.0f32, f32::min)
+}
+
+fn load_weights_with_precision(path: &str, device: &Device, precision: Sam3Precision) -> Weights {
+    let wp = Path::new(path);
+    if wp.is_dir() {
+        Weights::from_dir_with_precision(wp, device, precision)
+    } else {
+        Weights::from_file_with_precision(wp, device, precision)
+    }
+    .expect("load sam3 weights")
 }
 
 fn load_weights(path: &str, device: &Device) -> Weights {
@@ -173,5 +208,85 @@ fn quantized_tracker_stays_close_to_dense() {
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED quant_smoke::quantized_tracker_stays_close_to_dense"
+    );
+}
+
+/// OPT-24 / SW-7451 real-checkpoint parity proof: verifies BF16 and selective-Q8
+/// (`Bf16SelectiveQ8`, skipping the `sc-6361` PE ViT backbone) achieve box & mask IoU >= 0.998 vs
+/// dense F32 on the staged `facebook/sam3` checkpoint while halving+ resident weight bytes.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn bf16_and_selective_q8_segmenter_match_f32_oracle() {
+    let weights_path =
+        std::env::var("SAM3_WEIGHTS").expect("set SAM3_WEIGHTS to the facebook/sam3 snapshot");
+    let fixture_path =
+        std::env::var("SAM3_E2E_FIXTURE").expect("set SAM3_E2E_FIXTURE to the oracle dump");
+
+    let device = default_device().expect("default device");
+    let fx = Weights::from_file(&fixture_path, &device).expect("load e2e fixture");
+
+    let f32_w = load_weights_with_precision(&weights_path, &device, Sam3Precision::F32);
+    let f32_seg =
+        Sam3ImageSegmenter::from_weights_with_precision(&f32_w, Sam3Precision::F32).unwrap();
+    let f32_bytes = f32_seg.resident_weight_bytes();
+    let dense = segment(&f32_seg, &fx);
+    assert!(
+        !dense.is_empty(),
+        "F32 oracle must detect at least one instance on fixture"
+    );
+    drop(f32_seg);
+    drop(f32_w);
+
+    for precision in [Sam3Precision::Bf16, Sam3Precision::Bf16SelectiveQ8] {
+        let effective = precision.effective_for_device(&device);
+        if effective == Sam3Precision::F32 {
+            println!(
+                "skipping {precision:?} on {device:?} (effective precision falls back to F32)"
+            );
+            continue;
+        }
+        let w = load_weights_with_precision(&weights_path, &device, precision);
+        let seg = Sam3ImageSegmenter::from_weights_with_precision(&w, precision).unwrap();
+        let bytes = seg.resident_weight_bytes();
+        let got = segment(&seg, &fx);
+
+        assert_eq!(
+            got.len(),
+            dense.len(),
+            "{effective:?} instance count {} != F32 {}",
+            got.len(),
+            dense.len()
+        );
+        let mask_iou = worst_iou(&dense, &got);
+        let box_iou = worst_box_iou(&dense, &got);
+        println!(
+            "{effective:?} vs F32: bytes={bytes} ({:.2}x of F32 {f32_bytes}) | worst box IoU={box_iou:.5} | worst mask IoU={mask_iou:.5}",
+            bytes as f64 / f32_bytes as f64
+        );
+        if effective.compute_dtype() == DType::BF16 {
+            assert!(
+                bytes * 100 <= f32_bytes * 55,
+                "{effective:?} resident bytes ({bytes}) must be ~0.5x of F32 ({f32_bytes})"
+            );
+        }
+        if effective.heads_quant().is_some() {
+            assert!(
+                bytes < f32_bytes,
+                "{effective:?} resident bytes ({bytes}) must shrink vs F32 ({f32_bytes})"
+            );
+        }
+        assert!(
+            box_iou >= 0.998,
+            "{effective:?} worst box IoU {box_iou:.5} below 0.998"
+        );
+        assert!(
+            mask_iou >= 0.998,
+            "{effective:?} worst mask IoU {mask_iou:.5} below 0.998"
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED quant_smoke::bf16_and_selective_q8_segmenter_match_f32_oracle"
     );
 }
