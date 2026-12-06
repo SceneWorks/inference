@@ -60,7 +60,10 @@ The last two rows illustrate input syntax. Select each tier's candidate capacity
 from its native admission estimates and prior scope-matched captures and retain
 its successful guard receipt. An optimized run only passes when the device cap
 is verified, admission actually omits native MTP on both loads, and both loads
-disable the prefix cache. Candle always keeps the untied token embedding in host
+disable the prefix cache. The native runner sets a load-only budget just below
+the full load estimate and restores the separately guarded available capacity
+for generation. The receipt reports both scopes and uses the verified free VRAM
+or emulated Mac working set for the complete load and request sequence. Candle always keeps the untied token embedding in host
 RAM and stages vision. Both backends stream lookup-table rows from disk. These
 fixed placements also apply to the resident or mandatory-staged endpoint.
 

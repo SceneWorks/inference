@@ -384,6 +384,13 @@ def check_probes(probe: dict) -> None:
            "adapted memory refusal or cancellation did not recover")
 
 
+def request_budgets(record: dict) -> list:
+    if record["backend"] == "candle":
+        # The first small-card observation describes the free card before the separate load cap.
+        return (record.get("admission_told_bytes") or [])[1:]
+    return [request["admission_told_bytes"] for request in record.get("memory_requests", [])]
+
+
 def observed_memory(record: dict, run: dict) -> dict:
     def value(name: str) -> int:
         number = record[name]
@@ -399,6 +406,9 @@ def observed_memory(record: dict, run: dict) -> dict:
         "load_peak_bytes": value("device_bytes_load_peak"),
         "conversation_peak_bytes": max(peaks),
         "load_estimate": record["load_estimate"],
+        "load_admission_cap_bytes": record["load_admission_cap_bytes"],
+        "physical_admission_cap_bytes": record["physical_admission_cap_bytes"],
+        "requests_available_bytes": request_budgets(record),
         "mtp_head_loaded": "mtp" in record["proposers"],
         "prefix_cache_budget_bytes": record["load"]["prefix_cache_bytes"],
         "cuda_graphs": record["load"].get("cuda_graphs"),
@@ -442,6 +452,16 @@ def anchor_memory(base: dict, adapted: dict, run: dict, optimized: bool) -> dict
     for record in records:
         load_report = record["load"]
         if optimized:
+            load_cap, physical_cap = record["load_admission_cap_bytes"], record["physical_admission_cap_bytes"]
+            field = "required_bytes" if record["backend"] == "mlx" else "device_required_bytes"
+            full = record["load_estimate"][field]
+            demand(type(load_cap) is int and type(physical_cap) is int and 0 < load_cap <= physical_cap
+                   and load_cap < full, "missing distinct load-only budget and physical request guard")
+            available = request_budgets(record)
+            completed = sum(len(c["replies"]) for c in record["conversations"])
+            demand(len(available) == completed and completed > 0
+                   and all(type(value) is int and 0 < value <= physical_cap for value in available),
+                   "missing request-time operational memory scope")
             demand("mtp" not in record["proposers"] and load_report["prefix_cache_bytes"] == 0
                    and any(reason.startswith("mtp: no room for the head") for reason in load_report["fallbacks"]),
                    "optimized endpoint did not omit MTP by admission and disable the prefix cache")
@@ -466,7 +486,7 @@ def anchor_memory(base: dict, adapted: dict, run: dict, optimized: bool) -> dict
     return {
         "endpoint": "fully_optimized" if optimized else "resident_or_mandatorily_staged",
         "evidence": "measured",
-        "mode": "native MTP omitted by admission, prefix cache disabled" if optimized
+        "mode": "native MTP omitted by load-only admission, prefix cache disabled" if optimized
                 else "native MTP loaded, default prefix budget retained",
         "fixed_placement": ["lookup table on disk"] if adapted["backend"] == "mlx"
                            else ["lookup table on disk", "token embedding on host", "vision tower staged"],

@@ -87,7 +87,13 @@ def generation(optimized, adapted):
         "device_bytes_before_load": 0,
         "device_bytes_after_load": 4,
         "device_bytes_load_peak": 5,
-        "load_estimate": {"required_bytes": 4},
+        "load_estimate": {"required_bytes": 4, "device_required_bytes": 4},
+        "load_admission_cap_bytes": 3 if optimized else None,
+        "physical_admission_cap_bytes": 29 if optimized else None,
+        "admission_told_bytes": [29, 16, 16, 16, 16] if optimized else None,
+        "memory_requests": [{"admission_told_bytes": 16, "parts": [], "error": None,
+                             "before": {"mlx_active_bytes": 4}, "after": {"mlx_active_bytes": 4}}
+                            for _ in replies] if optimized else [],
         "conversations": [{"id": "adapted-chat", "error": None, "replies": replies}],
     }
 

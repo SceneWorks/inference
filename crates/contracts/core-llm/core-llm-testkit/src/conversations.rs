@@ -488,7 +488,8 @@ mod tests {
                 "turns": [
                     {"text": "price?", "images": [picture]},
                     {"text": "as JSON", "thinking": "off", "disable_tools": true,
-                     "schema": {"type": "object", "properties": {"price": {"type": "string"}}, "required": ["price"]}},
+                     "schema": {"type": "object", "properties": {"price": {"type": "string"}},
+                                "required": ["price"], "additionalProperties": false}},
                     {"text": "thanks"},
                 ],
             },

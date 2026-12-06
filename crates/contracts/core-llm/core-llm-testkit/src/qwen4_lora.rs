@@ -57,6 +57,28 @@ impl Drop for AdmissionOverride {
     }
 }
 
+/// Limit just the load. Restore the separately guarded request budget before any forward.
+pub fn load_with_budget<T, E>(
+    budget: Option<u64>,
+    load: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(bytes) = budget {
+        let _restore = AdmissionOverride::remember();
+        std::env::set_var(AVAILABLE_MEMORY_OVERRIDE, bytes.to_string());
+        load()
+    } else {
+        load()
+    }
+}
+
+pub fn optimized_load_budget(full: u64, physical: Option<u64>) -> Result<u64, String> {
+    let threshold = full
+        .checked_sub(1)
+        .filter(|value| *value > 0)
+        .ok_or("missing full native load estimate")?;
+    Ok(physical.map_or(threshold, |available| threshold.min(available)))
+}
+
 fn decode(
     provider: &dyn TextLlm,
     request: &TextLlmRequest,

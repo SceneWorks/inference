@@ -122,13 +122,14 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         ["run", snapshot, scenario, record] => {
-            run(&LoadSpec::dense(snapshot), scenario.as_ref(), record.as_ref()).map(|_| ())
+            run(&LoadSpec::dense(snapshot), scenario.as_ref(), record.as_ref(), false).map(|_| ())
         }
         ["run", snapshot, scenario, record, reference, output] => {
             let provider = run(
                 &LoadSpec::dense(snapshot),
                 scenario.as_ref(),
                 record.as_ref(),
+                false,
             )?;
             run_reference_sequence(
                 &|request, continuation, on_row| {
@@ -184,9 +185,10 @@ fn qualify(
                 spec,
                 scenario,
                 &record.with_file_name("lora-base-record.json"),
+                false,
             )
         },
-        |spec| run(spec, scenario, record),
+        |spec| run(spec, scenario, record, false),
         |spec| LlamaProvider::load(spec).map_err(|e| format!("load: {e}")),
         sequence,
         || (),
@@ -209,7 +211,14 @@ fn measure_optimized(
     qwen4_lora::measure_optimized(
         LoadSpec::dense(snapshot),
         qwen4_lora::adapted_spec(snapshot, adapter, digest),
-        |spec, adapted| run(spec, scenario, if adapted { record } else { &base_record }),
+        |spec, adapted| {
+            run(
+                spec,
+                scenario,
+                if adapted { record } else { &base_record },
+                true,
+            )
+        },
         || (),
     )
 }
@@ -242,7 +251,12 @@ fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
     }))
 }
 
-fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider, String> {
+fn run(
+    spec: &LoadSpec,
+    scenario: &Path,
+    record: &Path,
+    optimized: bool,
+) -> Result<LlamaProvider, String> {
     #[cfg(feature = "cuda")]
     let small_card = SmallCard::from_environment()?;
     // Called right before each request.
@@ -269,7 +283,19 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
 
     let mut header = Map::new();
     header.insert("backend".into(), json!("candle"));
-    header.insert("load_estimate".into(), estimate(spec)?);
+    let estimate = estimate(spec)?;
+    let physical = core_llm::operational_memory_override().map_err(|error| error.to_string())?;
+    let budget = if optimized {
+        let full = estimate["device_required_bytes"]
+            .as_u64()
+            .ok_or("missing estimated native load bytes")?;
+        Some(qwen4_lora::optimized_load_budget(full, physical)?)
+    } else {
+        physical
+    };
+    header.insert("load_estimate".into(), estimate);
+    header.insert("load_admission_cap_bytes".into(), json!(budget));
+    header.insert("physical_admission_cap_bytes".into(), json!(physical));
     header.insert("device_bytes_before_load".into(), json!(used()));
     #[cfg(feature = "cuda")]
     header.insert(
@@ -277,7 +303,8 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
         json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
     );
     let started = Instant::now();
-    let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
+    let provider = qwen4_lora::load_with_budget(budget, || LlamaProvider::load(spec))
+        .map_err(|e| format!("load: {e}"))?;
     header.insert(
         "load_seconds".into(),
         json!(started.elapsed().as_secs_f64()),

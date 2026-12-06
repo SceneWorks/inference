@@ -91,7 +91,7 @@ fn main() -> Result<(), String> {
         };
     let mut spec = LoadSpec::dense(snapshot);
     spec.draft_source = std::env::var(DRAFT).ok().filter(|draft| !draft.is_empty());
-    let provider = run(&spec, scenario.as_ref(), record.as_ref())?;
+    let provider = run(&spec, scenario.as_ref(), record.as_ref(), false)?;
     let Some((reference, output)) = compare else {
         return Ok(());
     };
@@ -111,7 +111,12 @@ fn apply_memory_limit() -> Result<(), String> {
     Ok(())
 }
 
-fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider, String> {
+fn run(
+    spec: &LoadSpec,
+    scenario: &Path,
+    record: &Path,
+    optimized: bool,
+) -> Result<LlamaProvider, String> {
     let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
     apply_memory_limit()?;
     let mut header = Map::new();
@@ -130,7 +135,19 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
         "host_available_bytes_before_load".into(),
         json!(core_llm::available_host_memory_bytes()),
     );
-    header.insert("load_estimate".into(), estimate(spec)?);
+    let estimate = estimate(spec)?;
+    let physical = free;
+    let budget = if optimized {
+        let full = estimate["required_bytes"]
+            .as_u64()
+            .ok_or("missing estimated native load bytes")?;
+        Some(qwen4_lora::optimized_load_budget(full, physical)?)
+    } else {
+        physical
+    };
+    header.insert("load_estimate".into(), estimate);
+    header.insert("load_admission_cap_bytes".into(), json!(budget));
+    header.insert("physical_admission_cap_bytes".into(), json!(physical));
     let before = Reading::now();
     header.insert("memory_before_load".into(), before.to_json());
     header.insert(
@@ -139,7 +156,8 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     );
     mlx_memory::begin("load");
     let started = Instant::now();
-    let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
+    let provider = qwen4_lora::load_with_budget(budget, || LlamaProvider::load(spec))
+        .map_err(|e| format!("load: {e}"))?;
     header.insert(
         "load_seconds".into(),
         json!(started.elapsed().as_secs_f64()),
@@ -210,9 +228,10 @@ fn qualify(
                 spec,
                 scenario,
                 &record.with_file_name("lora-base-record.json"),
+                false,
             )
         },
-        |spec| run(spec, scenario, record),
+        |spec| run(spec, scenario, record, false),
         |spec| LlamaProvider::load(spec).map_err(|e| format!("load: {e}")),
         sequence,
         memory::clear_cache,
@@ -235,7 +254,14 @@ fn measure_optimized(
     qwen4_lora::measure_optimized(
         LoadSpec::dense(snapshot),
         qwen4_lora::adapted_spec(snapshot, adapter, digest),
-        |spec, adapted| run(spec, scenario, if adapted { record } else { &base_record }),
+        |spec, adapted| {
+            run(
+                spec,
+                scenario,
+                if adapted { record } else { &base_record },
+                true,
+            )
+        },
         memory::clear_cache,
     )
 }
