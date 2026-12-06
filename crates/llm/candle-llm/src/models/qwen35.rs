@@ -3537,7 +3537,7 @@ impl DecodeCache for Qwen35Cache {
 
     fn can_take_back(&self, n: usize) -> bool {
         let recurrent = |l: &Qwen35LayerCache| matches!(l, Qwen35LayerCache::Delta(_));
-        self.paged_kv.is_none() && (n <= self.max_checkpoints || !self.layers.iter().any(recurrent))
+        n <= self.max_checkpoints || !self.layers.iter().any(recurrent)
     }
 
     fn reset(&mut self) {

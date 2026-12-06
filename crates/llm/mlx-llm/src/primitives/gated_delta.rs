@@ -1610,6 +1610,11 @@ impl ConvTrace {
             tail: self.tail,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw(cat: Array, tokens: i32, tail: i32) -> Self {
+        Self { cat, tokens, tail }
+    }
 }
 
 /// [`causal_depthwise_conv`] returning the [`ConvTrace`] (the conv input) instead of only the final
@@ -2242,6 +2247,17 @@ impl DeltaNetCache {
     /// Whether this cache currently has an open checkpoint window recording per-token states.
     pub fn is_recording(&self) -> bool {
         self.window.as_ref().is_some_and(|w| w.open)
+    }
+
+    /// Push every recorded `(conv.cat, ssm)` array in an open checkpoint window so sequential layer
+    /// streaming evaluates and detaches them at the layer boundary without pinning streamed weights.
+    pub fn push_checkpoint_arrays(&self, out: &mut Vec<Array>) {
+        if let Some(w) = self.window.as_ref().filter(|w| w.open) {
+            for chunk in &w.chunks {
+                out.push(chunk.conv.cat.clone());
+                out.push(chunk.ssm.clone());
+            }
+        }
     }
 
     /// Validate that an open checkpoint window can record `t` additional tokens before running a

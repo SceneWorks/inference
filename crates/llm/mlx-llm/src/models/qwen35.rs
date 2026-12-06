@@ -3101,6 +3101,7 @@ impl Qwen35Cache {
                         out.push(conv.clone());
                         out.push(ssm.clone());
                     }
+                    c.push_checkpoint_arrays(out);
                 }
                 Qwen35LayerCache::Attn(a) => {
                     let mut refs = Vec::new();

@@ -491,6 +491,11 @@ pub const AUTO_BLOCK_DRAFT_NOT_ADMITTED: &str = "speculative: auto's block draft
 pub const BATCH_SPECULATIVE_NOT_ADMITTED: &str = "speculative: batched speculative verification \
      did not fit this batch's memory budget; ran plain continuous batching";
 
+/// The fallback a continuous-batch request names when speculative resolution selects a separate
+/// `draft_model`, which is not supported inside continuous batching (SW-7432).
+pub const BATCH_DRAFT_MODEL_UNSUPPORTED: &str = "speculative: draft model is not supported in \
+     continuous batching; ran plain continuous batching";
+
 /// Whether a request's memory refusal `error` withdraws `auto`'s block draft (SW-7200): the request
 /// asked for `auto` (`mode`), the route it priced runs a block draft (`route`), and the refusal is
 /// the request's memory ([`Error::RequestResourceExhausted`](crate::Error::RequestResourceExhausted)).

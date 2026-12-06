@@ -9044,6 +9044,46 @@ fn qwen35_continuous_batch_speculative_matches_single_greedy_and_reports_stats()
         }
     }
 
+    // 2e. Mixed `[Mtp, Off]` batch: exercises heterogeneous causal right-padding and rollback of
+    //     an `Off` lane alongside an `Mtp` lane while preserving token-for-token B=1 greedy parity.
+    let mixed_reqs = vec![
+        make_req(base_prompts[0], base_max_new[0], mtp_spec),
+        make_req(base_prompts[2], base_max_new[2], Speculative::Off),
+    ];
+    let mut mixed_ids = vec![Vec::new(); mixed_reqs.len()];
+    let mixed_batch = provider.generate_batch(&mixed_reqs, &mut |slot, ev| {
+        if let StreamEvent::Token { id, .. } = ev {
+            mixed_ids[slot].push(id);
+        }
+    });
+    assert_eq!(mixed_batch.len(), 2);
+    {
+        let mtp_out = mixed_batch[0].as_ref().unwrap();
+        let mtp_rep = mtp_out.decode.as_ref().unwrap();
+        assert_eq!(mtp_rep.path, "continuous");
+        assert_eq!(mtp_rep.proposer, ProposerKind::Mtp);
+        assert_eq!(mtp_rep.draft_tokens, Some(2));
+        assert!(mtp_rep.proposed_tokens > 0);
+        assert!(mtp_rep.verify_steps > 0);
+        let mtp_stats = mtp_out
+            .mtp
+            .expect("mixed-batch MTP slot must report MtpStats");
+        assert_eq!(mtp_stats.proposed_tokens, mtp_rep.proposed_tokens as u32);
+        assert_eq!(mtp_stats.accepted_tokens, mtp_rep.accepted_tokens as u32);
+        assert_eq!(mixed_ids[0], single_off[0].1);
+        assert_eq!(mtp_out.text, single_off[0].0.text);
+
+        let off_out = mixed_batch[1].as_ref().unwrap();
+        let off_rep = off_out.decode.as_ref().unwrap();
+        assert_eq!(off_rep.path, "continuous");
+        assert_eq!(off_rep.proposer, ProposerKind::None);
+        assert_eq!(off_rep.proposed_tokens, 0);
+        assert_eq!(off_rep.accepted_tokens, 0);
+        assert!(off_out.mtp.is_none());
+        assert_eq!(mixed_ids[1], single_off[2].1);
+        assert_eq!(off_out.text, single_off[2].0.text);
+    }
+
     // 3. BlockDraft (DFlash2) batched speculative decoding on Qwen35 provider.
     let mut bd_qcfg_json = crate::models::qwen35::tests::cfg_json();
     bd_qcfg_json["text_config"]["hidden_size"] = 64.into();

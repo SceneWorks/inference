@@ -427,22 +427,23 @@ fn admit_driver_lane<'a, D: ContinuousDriver<'a> + ?Sized>(
         lane.req_index,
         Some(core_llm::GenerationPhase::Generating),
     );
-    Ok(
-        match record_lane_token_with_stop(
-            sched,
-            lane.seq,
-            lane.req_index,
-            tok,
-            &mut lane.history,
-            &mut lane.next_token,
-            lane.constraint.as_deref_mut(),
-            lane.should_stop,
-            on_event,
-        ) {
-            LaneStep::Continue => Some(lane),
-            LaneStep::Done => None,
-        },
-    )
+    match record_lane_token_with_stop(
+        sched,
+        lane.seq,
+        lane.req_index,
+        tok,
+        &mut lane.history,
+        &mut lane.next_token,
+        lane.constraint.as_deref_mut(),
+        lane.should_stop,
+        on_event,
+    ) {
+        LaneStep::Continue => Ok(Some(lane)),
+        LaneStep::Done => {
+            driver.retire_lane(lane)?;
+            Ok(None)
+        }
+    }
 }
 
 struct ContinuousState<'a, C> {
@@ -518,6 +519,7 @@ fn run_continuous<'a, D: ContinuousDriver<'a>>(
                         generated: state.sched.generated(lane.seq).len(),
                     },
                 );
+                driver.retire_lane(lane)?;
             } else {
                 kept.push(lane);
             }
@@ -1621,6 +1623,7 @@ fn admit_wave_grouped<'a, D: ContinuousDriver<'a>>(
                         generated: 0,
                     },
                 );
+                driver.retire_lane(lane)?;
                 continue;
             }
             let tok = {
@@ -1631,7 +1634,7 @@ fn admit_wave_grouped<'a, D: ContinuousDriver<'a>>(
                 lane.req_index,
                 Some(core_llm::GenerationPhase::Generating),
             );
-            if let LaneStep::Continue = record_lane_token_with_stop(
+            match record_lane_token_with_stop(
                 sched,
                 lane.seq,
                 lane.req_index,
@@ -1642,7 +1645,8 @@ fn admit_wave_grouped<'a, D: ContinuousDriver<'a>>(
                 lane.should_stop,
                 on_event,
             ) {
-                lanes.push(lane);
+                LaneStep::Continue => lanes.push(lane),
+                LaneStep::Done => driver.retire_lane(lane)?,
             }
         }
     }
@@ -2277,6 +2281,7 @@ mod hybrid_batch_cpu_tests {
             proposed: Vec<u64>,
             accepted: Vec<u64>,
             rollbacks: Vec<i32>,
+            retired: Vec<usize>,
         }
 
         impl<'a> ContinuousDriver<'a> for SpecMockDriver<'a> {
@@ -2312,6 +2317,11 @@ mod hybrid_batch_cpu_tests {
                 mask: Option<&[bool]>,
             ) -> Result<i32> {
                 self.inner.sample_logits(logits, history, params, rng, mask)
+            }
+
+            fn retire_lane(&mut self, lane: Lane<'a, FakeCache>) -> Result<()> {
+                self.retired.push(lane.req_index);
+                Ok(())
             }
 
             fn run_step(
@@ -2395,6 +2405,8 @@ mod hybrid_batch_cpu_tests {
                     }
                     if !finished {
                         survivors.push(lane);
+                    } else {
+                        self.retire_lane(lane)?;
                     }
                 }
                 Ok(survivors)
@@ -2453,6 +2465,7 @@ mod hybrid_batch_cpu_tests {
             proposed: vec![0; 4],
             accepted: vec![0; 4],
             rollbacks: vec![0; 4],
+            retired: Vec::new(),
         };
 
         let (sched, seq_ids) = run_continuous(
@@ -2476,11 +2489,132 @@ mod hybrid_batch_cpu_tests {
         assert_eq!(driver.proposed, vec![3, 2, 2, 1]);
         assert_eq!(driver.accepted, vec![2, 2, 2, 1]);
         assert_eq!(driver.rollbacks[0], 1, "slot 0 rejected 1 draft");
+        let mut retired = driver.retired.clone();
+        retired.sort_unstable();
+        assert_eq!(retired, vec![0, 1, 2, 3]);
         drop(driver);
         assert_eq!(
             mask0.accepted,
             vec![1, 2, 3, 4],
             "constraint state must match committed tokens only (rewound rejected draft 6)"
+        );
+    }
+
+    #[test]
+    fn continuous_driver_retires_lanes_on_one_token_finish_and_per_slot_cancel() {
+        struct RetireTrackingDriver<'a> {
+            inner: MockDriver<'a>,
+            retired: Vec<usize>,
+        }
+
+        impl<'a> ContinuousDriver<'a> for RetireTrackingDriver<'a> {
+            type Cache = FakeCache;
+            type Logits = MockLogits;
+
+            fn cancelled(&self, ri: usize) -> bool {
+                self.inner.cancelled(ri)
+            }
+
+            fn prepare_lane(
+                &mut self,
+                ri: usize,
+                seq: SeqId,
+                sched: &mut Scheduler,
+            ) -> PreparedLane<'a, FakeCache, MockLogits> {
+                self.inner.prepare_lane(ri, seq, sched)
+            }
+
+            fn step_logits(
+                &mut self,
+                lanes: &mut [Lane<'a, FakeCache>],
+            ) -> Result<Vec<MockLogits>> {
+                self.inner.step_logits(lanes)
+            }
+
+            fn sample_logits(
+                &self,
+                logits: &MockLogits,
+                history: &[i32],
+                params: &SamplingParams,
+                rng: &mut SplitMix64,
+                mask: Option<&[bool]>,
+            ) -> Result<i32> {
+                self.inner.sample_logits(logits, history, params, rng, mask)
+            }
+
+            fn retire_lane(&mut self, lane: Lane<'a, FakeCache>) -> Result<()> {
+                self.retired.push(lane.req_index);
+                Ok(())
+            }
+        }
+
+        // Slot 0 finishes on its first (prefill) token (`max_new_tokens == 1` -> `admit_driver_lane`
+        // `LaneStep::Done`). Slot 1 is cancelled after prefill before its first decode step
+        // (`run_continuous` per-slot cancellation branch). Slot 2 refills and finishes normally.
+        let requests = vec![
+            req(vec![10, 11], 1, vec![7]),
+            req(vec![20, 21], 4, vec![7]),
+            req(vec![30, 31], 2, vec![7]),
+        ];
+        let cancels = vec![CancelFlag::new(), CancelFlag::new(), CancelFlag::new()];
+        let cancel_slot1 = cancels[1].clone();
+        let mut driver = RetireTrackingDriver {
+            inner: MockDriver {
+                cancels,
+                slots: requests
+                    .iter()
+                    .map(|r| {
+                        Some(MockSlot {
+                            req: r.clone(),
+                            delta: 0,
+                            constraint: None,
+                            should_stop: None,
+                        })
+                    })
+                    .collect(),
+                step_log: Vec::new(),
+                next_emit_by_slot: vec![vec![1], vec![2, 3, 4, 5], vec![5, 6]],
+                vocab: 8,
+            },
+            retired: Vec::new(),
+        };
+
+        let mut done_events = Vec::new();
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &CancelFlag::new(),
+            &mut driver,
+            &mut |ri, ev| match ev {
+                StreamEvent::Token { step: 0, .. } if ri == 1 => {
+                    cancel_slot1.cancel();
+                }
+                StreamEvent::Done { reason, generated } => {
+                    done_events.push((ri, reason, generated));
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sched.generated(seq_ids[0]), &[1]);
+        assert_eq!(sched.finish_reason(seq_ids[0]), Some(CoreFinish::Length));
+        assert_eq!(sched.generated(seq_ids[1]), &[2]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[1]).finish_reason,
+            FinishReason::Cancelled
+        );
+        assert_eq!(sched.generated(seq_ids[2]), &[5, 6]);
+        assert_eq!(sched.finish_reason(seq_ids[2]), Some(CoreFinish::Length));
+
+        assert!(done_events.contains(&(0, FinishReason::MaxTokens, 1)));
+        assert!(done_events.contains(&(1, FinishReason::Cancelled, 1)));
+        assert!(done_events.contains(&(2, FinishReason::MaxTokens, 2)));
+
+        assert_eq!(
+            driver.retired,
+            vec![0, 1, 2],
+            "retire_lane must fire on 1-token prefill finish, per-slot cancel, and normal finish"
         );
     }
 }

@@ -5032,7 +5032,7 @@ impl LlamaProvider {
                         ..
                     } => (
                         SpeculativePlan::Off,
-                        Some(core_llm::DRAFT_MODEL_NOT_LOADED.into()),
+                        Some(core_llm::BATCH_DRAFT_MODEL_UNSUPPORTED.into()),
                     ),
                     other => (other, resolution.fallback),
                 };
