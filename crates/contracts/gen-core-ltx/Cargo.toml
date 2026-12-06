@@ -27,5 +27,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 
-[dev-dependencies]
+sha2 = { workspace = true }
 tempfile = { workspace = true }

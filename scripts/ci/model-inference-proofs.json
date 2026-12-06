@@ -53398,6 +53398,78 @@
     "package": "candle-gen-ltx",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+    "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-generated deterministic changing 768x512x25 RGB at 24fps and non-silent stereo PCM; actual Dev/Q4 video encoder and canonical full LTX-2.5 audio encoder",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+    "required_environment": [
+      "SW_LTX25_CLIP_VIDEO_ENCODER",
+      "SW_LTX25_CLIP_VIDEO_CONFIG",
+      "SW_LTX25_CLIP_SPLIT_MANIFEST",
+      "SW_LTX25_CLIP_AUDIO_ENCODER"
+    ],
+    "output_contract": "Both native prepare invocations complete on the selected device; finite F32 video and audio; changing audio leaves video identical, changes audio, and both native trainer workflows admit the prepared bundle",
+    "hub_snapshots": [
+      {
+        "environment": "SW_LTX25_CLIP_VIDEO_ENCODER",
+        "pin": "SceneWorks/ltx-2.5-candle@7ff1e7230bb555f37c55cd55a343e51289e3897e/dev/q4/vae_encoder.safetensors"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_VIDEO_CONFIG",
+        "pin": "SceneWorks/ltx-2.5-candle@7ff1e7230bb555f37c55cd55a343e51289e3897e/dev/q4/vae_decoder.safetensors"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_SPLIT_MANIFEST",
+        "pin": "SceneWorks/ltx-2.5-candle@7ff1e7230bb555f37c55cd55a343e51289e3897e/dev/q4/split_model.json"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_AUDIO_ENCODER",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/bundles/dev/int8-convrot/vae/ltx-2.5-audio-vae-bf16.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+      "requirements": [
+        {
+          "slot": "ltx25-clip-native-encoders",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "required_cuda_physical_index": 1,
+    "required_cuda_device_uuid": "GPU-e4b79931-7be6-f216-460a-f5405cfafffe",
+    "device_witness": "Successful production video/audio output tensors observed before copying to the host"
+  },
+  {
+    "package": "candle-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "ltx_2_5_vae_real_weights::conv_vae_round_trips_on_the_unconverted_2_5_component_file",
     "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs",
     "cargo_target_metadata": {
@@ -176677,6 +176749,72 @@
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::audio_vae_and_vocoder_produce_correct_length_stereo_audio@84226ed048bc81de5ea15cca01c1b0e54e2990d83bf9f5bf442244a564635174"
     }
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-generated deterministic changing 768x512x25 RGB at 24fps and non-silent stereo PCM; actual Dev/Q4 video encoder and canonical full LTX-2.5 audio encoder",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+    "required_environment": [
+      "SW_LTX25_CLIP_VIDEO_ENCODER",
+      "SW_LTX25_CLIP_VIDEO_CONFIG",
+      "SW_LTX25_CLIP_SPLIT_MANIFEST",
+      "SW_LTX25_CLIP_AUDIO_ENCODER"
+    ],
+    "output_contract": "Both native prepare invocations complete on the selected device; finite F32 video and audio; changing audio leaves video identical, changes audio, and both native trainer workflows admit the prepared bundle",
+    "hub_snapshots": [
+      {
+        "environment": "SW_LTX25_CLIP_VIDEO_ENCODER",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/dev/q4/vae_encoder.safetensors"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_VIDEO_CONFIG",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/dev/q4/vae_decoder.safetensors"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_SPLIT_MANIFEST",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/dev/q4/split_model.json"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_AUDIO_ENCODER",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/bundles/dev/int8-convrot/vae/ltx-2.5-audio-vae-bf16.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+      "requirements": [
+        {
+          "slot": "ltx25-clip-native-encoders",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
   },
   {
     "package": "mlx-gen-ltx",

@@ -234,6 +234,20 @@ class Staging(unittest.TestCase):
             return staging.stage({"PLAIN": self.PIN}, hub, manifest=manifest or self.manifest,
                                  verify=self.verify, free_bytes=lambda _path: 10**15)["PLAIN"]
 
+    def test_stages_a_single_pinned_file_and_returns_the_file_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary).resolve()
+            pin = dict(self.PIN, subfolder="q8/model.safetensors")
+            base = staging.snapshot_dir(hub, pin["repository"], REV)
+            calls = []
+            receipt = staging.stage({"AUDIO": pin}, hub, manifest=self.manifest,
+                                    fetch=self.fetcher(calls), verify=self.verify,
+                                    free_bytes=lambda _: 10**15)["AUDIO"]
+            self.assertEqual(calls, [f"https://huggingface.co/{pin['repository']}/resolve/{REV}/q8/model.safetensors"])
+            self.assertEqual(receipt["path"], str(base / "q8/model.safetensors"))
+            self.assertFalse((base / "q8/config.json").exists())
+            self.assertEqual(receipt["status"], "hub_content_verified")
+
     def test_stages_only_absent_subfolder_files_keeps_existing_and_verifies_all(self):
         with tempfile.TemporaryDirectory() as temporary:
             hub = Path(temporary).resolve()

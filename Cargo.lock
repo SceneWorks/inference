@@ -4133,6 +4133,7 @@ dependencies = [
  "sceneworks-gen-core-tokenizer",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokenizers 0.21.4",
 ]

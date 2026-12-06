@@ -12,6 +12,7 @@ pub mod gemma_assets;
 pub mod ltx_checkpoint;
 pub mod ltx_dfr;
 pub mod ltx_plan;
+pub mod training_clip;
 
 pub use ltx_plan::{
     compute_audio_frames, ltx_dev_sigmas, LtxConditioningProfile, LtxDomainMemorySummary,
