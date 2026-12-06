@@ -3713,6 +3713,8 @@ pub struct Qwen35Model {
     dtype: DType,
     device: Device,
     quantized: bool,
+    /// Restore and verify Qwen4 release-tier states with the same row width as ordinary decode.
+    exact_qwen4_rows: bool,
     /// Which KV cache [`StepModel::new_cache_for`] builds (story sc-24132): the static cache by
     /// default; [`KvCacheKind::Growing`] selects the reference `AttnKv` slots for parity runs.
     step_kv_cache: KvCacheKind,
@@ -5867,6 +5869,9 @@ impl Qwen35Model {
         kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
+        // Continuous text/vision prefill enters here directly, outside a StepRequest.
+        let _prefill = (self.exact_qwen4_rows && cache.offset() == 0)
+            .then(|| crate::primitives::prefill_scope(true));
         cache.begin_forward(ids.len())?;
         let keep = cache.max_checkpoints;
         let Qwen35Cache {
@@ -5877,50 +5882,75 @@ impl Qwen35Model {
         } = cache;
         let state = state.as_mut().ok_or_else(DecoderLayer::mismatch)?;
         state.settle()?;
-        let (mut mixed, mut rows) = (Vec::new(), Vec::new());
+        let (mut mixed, mut rows) = (None, None);
         let (total, mut at) = (ids.len(), 0);
-        for ids in ids.chunks(qwen4::prefill_chunk()) {
-            if at > 0 {
-                check_canceled()?;
-            }
+        let keep_rows = match kept {
+            KeptRows::Taps(_, Some(keep)) => keep.min(total),
+            _ => total,
+        };
+        // A prefix may have been saved at any token. A CUDA release-tier target must
+        // produce the same state at that token on cold, restored, and continuous requests.
+        let tile_size = qwen4::prefill_chunk();
+        for tile in ids.chunks(tile_size) {
+            check_canceled()?;
             let timed = part("embedding and RoPE tables", &self.device);
-            let (embeds, cos, sin) = input(at, ids.len())?;
+            let (embeds, cos, sin) = input(at, tile.len())?;
             drop(timed);
-            let mut step = qwen4.step(vec![&mut *state], &[ids], keep, self.dtype, &self.device)?;
-            let mut h = qwen4::widen(&embeds, qwen4.streams)?;
-            let mut taps = match kept {
-                KeptRows::Taps(layers, keep) => {
-                    let from = total - keep.map_or(total, |k| k.min(total));
-                    let n = (at + ids.len()).saturating_sub(from).min(ids.len());
-                    (n > 0).then(|| Taps::new(layers, Some(n)))
+            let tables = qwen4.table_rows(&[&*state], &[tile], self.dtype, &self.device)?;
+            // Embeddings, trig tables and n-gram rows depend only on absolute positions
+            // and token history. Keep their batched host reads/uploads in either mode.
+            let width = if self.exact_qwen4_rows { 1 } else { tile.len() };
+            for (i, ids) in tile.chunks(width).enumerate() {
+                check_canceled()?;
+                let slice = |t: &Tensor| t.narrow(1, i * width, ids.len());
+                let (embeds, cos, sin) = (slice(&embeds)?, slice(&cos)?, slice(&sin)?);
+                let rows_in = tables
+                    .iter()
+                    .map(slice)
+                    .collect::<candle_core::Result<Vec<_>>>()?;
+                let mut step =
+                    qwen4::Decoder::step_from_rows(vec![&mut *state], &[ids], keep, rows_in);
+                let mut h = qwen4::widen(&embeds, qwen4.streams)?;
+                let mut taps = match kept {
+                    KeptRows::Taps(layers, keep) => {
+                        let from = total - keep.map_or(total, |k| k.min(total));
+                        let n = (at + ids.len()).saturating_sub(from).min(ids.len());
+                        (n > 0).then(|| Taps::new(layers, Some(n)))
+                    }
+                    _ => None,
+                };
+                let mut attn_idx = 0;
+                for (i, (&physical, slot)) in self.visits.iter().zip(layers.iter_mut()).enumerate()
+                {
+                    let mut paged = None;
+                    if !self.cfg.is_linear(physical) {
+                        paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
+                        attn_idx += 1;
+                    }
+                    let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
+                    check(&h)?;
+                    h = self.layers[physical]
+                        .forward_streams_one(&h, &cos, &sin, slot, paged, &mut step, &mut tap)?;
+                    check(&h)?;
                 }
-                _ => None,
-            };
-            let mut attn_idx = 0;
-            for (i, (&physical, slot)) in self.visits.iter().zip(layers.iter_mut()).enumerate() {
-                let mut paged = None;
-                if !self.cfg.is_linear(physical) {
-                    paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
-                    attn_idx += 1;
+                store_prefill_rows(&mut mixed, qwen4.mixer.mix(&h)?, total, at)?;
+                let retained = match (kept, taps) {
+                    (KeptRows::Streams, _) => Some(h),
+                    (_, Some(taps)) => Some(taps.finish(self.layers.len())?),
+                    _ => None,
+                };
+                if let Some(retained) = retained {
+                    store_prefill_rows(
+                        &mut rows,
+                        retained,
+                        keep_rows,
+                        at.saturating_sub(total - keep_rows),
+                    )?;
                 }
-                let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
-                check(&h)?;
-                h = self.layers[physical]
-                    .forward_streams_one(&h, &cos, &sin, slot, paged, &mut step, &mut tap)?;
-                check(&h)?;
+                at += ids.len();
             }
-            mixed.push(qwen4.mixer.mix(&h)?);
-            match (kept, taps) {
-                (KeptRows::Streams, _) => rows.push(h),
-                (_, Some(taps)) => rows.push(taps.finish(self.layers.len())?),
-                _ => {}
-            }
-            at += ids.len();
         }
-        let rows = (!rows.is_empty())
-            .then(|| Tensor::cat(&rows, 1))
-            .transpose()?;
-        Ok((Tensor::cat(&mixed, 1)?, rows))
+        Ok((mixed.ok_or_else(DecoderLayer::mismatch)?, rows))
     }
 
     /// Prepare `cache` for a step of the tokens `ids` after its own ([`qwen4::Decoder::stage`]).
@@ -7800,7 +7830,13 @@ impl Qwen35Model {
                 qwen4::Decoder::load(w_access.as_ref(), &mixer, &cfg, qwen4, dtype, dense_format)
             })
             .transpose()?;
+        let exact_qwen4_rows = qwen4.is_some()
+            && device.is_cuda()
+            && matches!(dtype, DType::BF16 | DType::F16)
+            && !modelopt
+            && !matches!(format, Some(ProjectionFormat::Nvfp4(_)));
         Ok(Self {
+            exact_qwen4_rows,
             visits,
             qwen4,
             embed_tokens,
@@ -7882,6 +7918,10 @@ impl KvCache for Qwen35Cache {
 
 impl StepModel for Qwen35Model {
     type Cache = Qwen35Cache;
+
+    fn single_row_target(&self) -> bool {
+        self.exact_qwen4_rows
+    }
 
     /// A cache that can roll back [`STEP_MAX_CHECKPOINTS`] positions (its rings are allocated by
     /// the first forward — this constructor cannot fail).
@@ -8103,6 +8143,29 @@ impl<'a> Taps<'a> {
             ))),
         }
     }
+}
+
+/// Copy a prefill piece into the final sequence buffer so a long prompt retains a
+/// bounded number of temporary device allocations even when it advances one row at a time.
+fn store_prefill_rows(
+    out: &mut Option<Tensor>,
+    piece: Tensor,
+    total: usize,
+    at: usize,
+) -> Result<()> {
+    if piece.dim(1)? == total {
+        *out = Some(piece);
+        return Ok(());
+    }
+    let buffer = match out {
+        Some(buffer) => buffer,
+        None => {
+            let mut dims = piece.dims().to_vec();
+            dims[1] = total;
+            out.insert(Tensor::zeros(dims, piece.dtype(), piece.device())?)
+        }
+    };
+    Ok(buffer.slice_set(&piece.contiguous()?, 1, at)?)
 }
 
 /// A block draft's rows of a Qwen4 layer are what the next layer `i` reads of its streams, `x`.

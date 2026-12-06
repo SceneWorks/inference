@@ -76,6 +76,10 @@ impl<'m> TappedQwen35<'m> {
 impl StepModel for TappedQwen35<'_> {
     type Cache = Qwen35Cache;
 
+    fn single_row_target(&self) -> bool {
+        self.model.single_row_target()
+    }
+
     fn new_cache(&self) -> Qwen35Cache {
         StepModel::new_cache(self.model)
     }

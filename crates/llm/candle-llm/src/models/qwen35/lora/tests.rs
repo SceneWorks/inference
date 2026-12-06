@@ -267,9 +267,15 @@ fn runtime(
         req.speculative = Some(Speculative::proposer(SpeculativeProposer::Mtp, 2));
         provider.clear_prefix_cache();
         let (tokens, record) = run(provider, &req);
-        assert_eq!(tokens, cold[i]);
+        assert_eq!(tokens, cold[i], "{label} MTP lane {i}");
         assert_eq!(record.proposer, core_llm::ProposerKind::Mtp);
         assert!(record.proposed_tokens > 0);
+        assert!(
+            record.target_forwards
+                >= record.prefill_forwards + record.verify_steps + record.proposed_tokens
+        );
+        eprintln!("{label} MTP lane {i}: {} target forwards, {} verify steps, {} proposed, {} accepted, {} replay forwards",
+            record.target_forwards, record.verify_steps, record.proposed_tokens, record.accepted_tokens, record.replay_forwards);
         accepted += record.accepted_tokens;
     }
     assert!(
@@ -277,6 +283,115 @@ fn runtime(
         "native MTP never accepted an adapted-target draft"
     );
     cold
+}
+
+/// Compare the actual target verifier with ordinary one-token forwards, including the
+/// first step after keeping zero, one, or both drafts and a warm cut inside the prompt.
+fn cache_continuations(model: &Qwen35Model, prompt: &[i32]) {
+    let [anchor, draft1, draft2, next] = [17i32, 29, 41, 53];
+    let candidates = [anchor, draft1, draft2];
+    let ids = crate::primitives::input_ids(&candidates, model.device()).unwrap();
+    let runner = GraphRunner::new(model);
+    let capacity = prompt.len() + candidates.len() + 4;
+    let equal = |a: &Tensor, b: &Tensor, what| {
+        assert_eq!(a.dims(), b.dims());
+        assert_eq!(max_abs((a - b).unwrap()), 0., "{what}");
+    };
+    // This exact BF16 tie occurred on the original adapter's second request. Compare
+    // the actual speculative decision primitive to ordinary device argmax directly.
+    let mut tied = vec![0f32; model.vocab_size()];
+    tied[205] = 1.;
+    tied[210] = 1.;
+    let row = Tensor::from_vec(tied, model.vocab_size(), model.device())
+        .unwrap()
+        .to_dtype(model.compute_dtype())
+        .unwrap();
+    let tie_rows = Tensor::stack(&[&row, &row, &row], 0)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    let selected = crate::primitives::sampler::ordinary_target_argmaxes(&tie_rows)
+        .unwrap()
+        .to_vec1::<u32>()
+        .unwrap();
+    assert_eq!(
+        selected,
+        vec![crate::primitives::sampler::argmax_device(&row).unwrap() as u32; 3]
+    );
+    let prefill = StepRequest::last(prompt).as_prefill();
+    let mut cold = model.new_cache_for(capacity, 0).unwrap();
+    let initial = model
+        .forward_step(&mut cold, prefill.clone())
+        .unwrap()
+        .logits;
+    let reference = model
+        .forward_step(&mut cold, StepRequest::all(&[anchor]))
+        .unwrap()
+        .logits;
+    for cut in [3, prompt.len() - 1] {
+        let mut saved = model.new_cache_for(capacity, 0).unwrap();
+        model
+            .forward_step(&mut saved, prefill.clone().with_snapshot_at(cut))
+            .unwrap();
+        let state = saved.prefix_snapshot_at(cut).unwrap();
+        let mut restored = model.new_cache_for(capacity, 0).unwrap();
+        restored.restore_prefix(&state).unwrap();
+        assert_eq!(restored.offset() as usize, cut);
+        let suffix = model
+            .forward_step(
+                &mut restored,
+                StepRequest::last(&prompt[cut..]).as_prefill(),
+            )
+            .unwrap();
+        equal(
+            &suffix.logits,
+            &initial,
+            "restored suffix versus cold prefill",
+        );
+        let next = model
+            .forward_step(&mut restored, StepRequest::all(&[anchor]))
+            .unwrap();
+        equal(
+            &next.logits,
+            &reference,
+            "continuation after restored suffix",
+        );
+    }
+    for accepted in 0..=2 {
+        let mut trial = runner.new_cache_for(capacity, 2).unwrap();
+        let mut serial = model.new_cache_for(capacity, 0).unwrap();
+        runner
+            .forward_step(&mut trial, prefill.clone().with_hidden(true))
+            .unwrap();
+        model.forward_step(&mut serial, prefill.clone()).unwrap();
+        let (candidate, count) = runner
+            .verify_tokens(&mut trial, StepRequest::all_ids(&ids).with_hidden(true))
+            .unwrap();
+        assert_eq!(count, candidates.len());
+        for (i, id) in candidates[..=accepted].iter().enumerate() {
+            let one = model
+                .forward_step(&mut serial, StepRequest::all(&[*id]))
+                .unwrap();
+            equal(
+                &candidate.logits.narrow(1, i, 1).unwrap(),
+                &one.logits,
+                "verify versus ordinary target row",
+            );
+        }
+        assert_eq!(candidate.hidden.unwrap().dim(1).unwrap(), candidates.len());
+        trial.rollback_to(serial.offset()).unwrap();
+        let after = runner
+            .forward_step(&mut trial, StepRequest::all(&[next]))
+            .unwrap();
+        let expected = model
+            .forward_step(&mut serial, StepRequest::all(&[next]))
+            .unwrap();
+        equal(
+            &after.logits,
+            &expected.logits,
+            "target continuation after speculative rollback",
+        );
+    }
 }
 
 fn graph(provider: &LlamaProvider, ids: &[i32]) {
@@ -638,6 +753,7 @@ fn qwen4_lora_peft_and_runtime_candle_cuda() {
                     .unwrap()
                     .unwrap();
                 projection_parity(&provider, &validated, name);
+                cache_continuations(model, &short);
                 graph(&provider, &short);
                 let (baseline, base_tokens): &([Tensor; 2], Vec<Vec<u32>>) =
                     original.as_ref().unwrap();

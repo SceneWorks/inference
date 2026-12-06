@@ -1111,9 +1111,21 @@ pub fn sample_sparse_candidates(
 /// parity check over device argmaxes must excuse an exact (or within-one-ULP) tie rather than
 /// assume the lowest index.
 pub fn argmax_device(logits: &Tensor) -> Result<i32> {
-    let flat = logits.flatten_all()?;
-    let idx = flat.argmax(0)?;
-    Ok(read_token_id(&idx)? as i32)
+    Ok(read_token_id(&single_row_argmax(logits)?)? as i32)
+}
+
+fn single_row_argmax(logits: &Tensor) -> Result<Tensor> {
+    Ok(logits.flatten_all()?.argmax(0)?)
+}
+
+/// Keep the ordinary CUDA tie choice for every provisional position. IDs stay on the
+/// device until the engine reads its normal combined target/draft decision buffer.
+pub(crate) fn ordinary_target_argmaxes(logits: &Tensor) -> Result<Tensor> {
+    let rows = logits.squeeze(0)?;
+    let chosen = (0..rows.dim(0)?)
+        .map(|i| single_row_argmax(&rows.get(i)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Tensor::stack(&chosen, 0)?)
 }
 
 // Every device->host read in this module goes through the three counted helpers below, so the

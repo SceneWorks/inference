@@ -11,7 +11,8 @@
 //! 1. **Propose** `K` drafts after the current token `cur` (the last committed token, not yet in
 //!    the cache). A greedy proposer keeps its drafts **on the device** — each draft step's argmax
 //!    tensor feeds the next draft step as ids — so proposing issues no device->host transfer.
-//! 2. **Verify** `[cur, d₁ … dₖ]` in one target step ([`LogitsScope::All`]); the cache now holds
+//! 2. **Verify** `[cur, d₁ … dₖ]` with all-position logits ([`LogitsScope::All`]), using
+//!    individual token forwards for targets that require the ordinary row geometry. The cache holds
 //!    `K + 1` provisional positions past the step start.
 //! 3. **Decide** on host from **one** transfer: the target's per-position argmax (computed on the
 //!    device) concatenated with the device drafts, `2K + 1` integers, for a plain greedy run; or
@@ -1521,7 +1522,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 break;
             }
 
-            // 2. Verify `[cur, drafts…]` in one target step.
+            // 2. Verify `[cur, drafts…]` with the target's ordinary arithmetic.
             let (on_host, on_device);
             let tokens = match &drafted {
                 Drafts::Host(d) => {
@@ -1535,7 +1536,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             };
             let ver_clock = clock.as_ref().map(|c| c.now());
             let timed = event("step", 1 + num_drafts);
-            let out = model.forward_step(
+            let (out, forwards) = model.verify_tokens(
                 cache,
                 StepRequest {
                     tokens,
@@ -1548,7 +1549,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             )?;
             drop(timed);
             verify_ns = elapsed_ns(ver_clock);
-            stats.forwards += 1;
+            stats.forwards += forwards;
             stats.verify_steps += 1;
             if cancel.is_cancelled() {
                 // The old loop checked right after the verify forward too (E7): nothing of this step
@@ -1586,6 +1587,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     &mut rng,
                     greedy,
                     plain_greedy,
+                    model.single_row_target(),
                     constraint.as_deref_mut(),
                 )?,
             };
@@ -1622,12 +1624,12 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                         let mut replay = Vec::with_capacity(keep_len);
                         replay.push(cur);
                         replay.extend_from_slice(&draft_ids[..accepted]);
-                        let replayed = model.forward_step(
+                        let (replayed, forwards) = model.verify_tokens(
                             cache,
                             StepRequest::last(&replay).with_hidden(step_want_hidden),
                         )?;
-                        stats.forwards += 1;
-                        stats.replays += 1;
+                        stats.forwards += forwards;
+                        stats.replays += forwards;
                         replayed.hidden
                     }
                     Err(e) => return Err(e),
@@ -1955,6 +1957,7 @@ fn decide(
     rng: &mut SplitMix64,
     greedy: bool,
     plain_greedy: bool,
+    single_row_target: bool,
     mut constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
 ) -> Result<(Vec<i32>, Vec<i32>, usize)> {
     let n = logits.dim(1)?; // 1 + K verify positions
@@ -1970,7 +1973,11 @@ fn decide(
     }
     if plain_greedy && constraint.is_none() {
         // The greedy fast path: argmax on device, one transfer of `[argmax (K+1) ‖ drafts (K)]`.
-        let argmax = argmax_rows_tensor(logits)?; // [K + 1] u32
+        let argmax = if single_row_target {
+            crate::primitives::sampler::ordinary_target_argmaxes(logits)?
+        } else {
+            argmax_rows_tensor(logits)?
+        }; // [K + 1] u32
         let (target_argmax, draft_ids): (Vec<i32>, Vec<i32>) = match drafts {
             Drafts::Device(d) => {
                 let both = Tensor::cat(&[&argmax, &d.flatten_all()?], 0)?;
@@ -3012,6 +3019,7 @@ pub(crate) mod tests {
                 &mut SplitMix64::new(3),
                 false,
                 false,
+                false,
                 None,
             )
             .unwrap();
@@ -3981,6 +3989,7 @@ pub(crate) mod tests {
                     &[],
                     &config,
                     &mut rng,
+                    false,
                     false,
                     false,
                     None,

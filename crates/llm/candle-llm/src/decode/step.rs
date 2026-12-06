@@ -206,6 +206,60 @@ pub trait StepModel {
     /// The model's per-request state.
     type Cache: DecodeCache;
 
+    /// Whether a verify pass must use the ordinary one-token reduction for every candidate.
+    fn single_row_target(&self) -> bool {
+        false
+    }
+
+    /// Advance the live target cache and report actual forwards. A model with shape-dependent
+    /// target arithmetic verifies and replays candidates one token at a time through its usual
+    /// forward (including graph staging and replay). The acceptance policy consumes the same
+    /// concatenated rows, and each provisional position has its own rollback state.
+    fn verify_tokens(
+        &self,
+        cache: &mut Self::Cache,
+        request: StepRequest<'_>,
+    ) -> Result<(StepOutput, usize)> {
+        let n = request.len()?;
+        if !self.single_row_target() || n <= 1 {
+            return Ok((self.forward_step(cache, request)?, 1));
+        }
+        let mut logits = Vec::with_capacity(n);
+        let mut hidden = Vec::new();
+        for i in 0..n {
+            let id;
+            let tokens = match request.tokens {
+                StepTokens::Host(ids) => StepTokens::Host(&ids[i..i + 1]),
+                StepTokens::Device(ids) => {
+                    id = ids.narrow(1, i, 1)?;
+                    StepTokens::Device(&id)
+                }
+            };
+            let row = self.forward_step(
+                cache,
+                StepRequest {
+                    tokens,
+                    scope: LogitsScope::All,
+                    ..request.clone()
+                },
+            )?;
+            if request.scope == LogitsScope::All || i + 1 == n {
+                logits.push(row.logits);
+            }
+            if let Some(h) = row.hidden {
+                hidden.push(h);
+            }
+        }
+        let logits = match request.scope {
+            LogitsScope::All => Tensor::cat(&logits, 1)?,
+            LogitsScope::Last => logits[0].squeeze(1)?,
+        };
+        let hidden = (!hidden.is_empty())
+            .then(|| Tensor::cat(&hidden, 1))
+            .transpose()?;
+        Ok((StepOutput { logits, hidden }, n))
+    }
+
     /// A fresh, empty cache.
     fn new_cache(&self) -> Self::Cache;
 
