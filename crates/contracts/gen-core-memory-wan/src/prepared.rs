@@ -292,7 +292,7 @@ impl PreparedWanI2vMemory {
 
 pub(super) fn contract(
     provider_id: &str,
-    route: WanI2vRoute,
+    _route: WanI2vRoute,
     backend: WanI2vBackend,
     spec: &LoadSpec,
     facts: MemoryAssetFacts,
@@ -302,34 +302,71 @@ pub(super) fn contract(
         MemoryPhase::Denoise,
         MemoryPhase::Decode,
     ];
+    let streamable = spec.load_shape == gen_core::LoadShape::DeferredMaterialization
+        && matches!(spec.weights, WeightsSource::Dir(_));
+    let mut formula_variables = vec![
+        MemoryFormulaVariable::AssetBytes,
+        MemoryFormulaVariable::OverlayBytes,
+        MemoryFormulaVariable::PixelCount,
+        MemoryFormulaVariable::FrameCount,
+        MemoryFormulaVariable::BatchCount,
+        MemoryFormulaVariable::AttentionChunkSize,
+    ];
+    if streamable {
+        formula_variables.push(MemoryFormulaVariable::TransformerWindowSize);
+    }
     MemoryProviderContract {
         phase_facts: None,
         architecture_facts: gen_core::MemoryArchitectureFacts::default(),
         provider_id: provider_id.to_owned(),
-        backend: backend.realization(),
+        backend: backend.realization(streamable),
         strategies: MemoryStrategy::ALL
             .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: if matches!(
-                    strategy,
-                    MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-                ) || ((route != WanI2vRoute::Vace || backend == WanI2vBackend::Mlx)
-                    && strategy == MemoryStrategy::StagedResidency)
-                {
-                    MemoryStrategySupport::Implemented
-                } else {
-                    MemoryStrategySupport::Missing
-                },
-                parameters: if strategy == MemoryStrategy::BoundedDecode {
-                    MemoryParameterRanges {
-                        decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                        decode_overlaps: DECODE_OVERLAPS.to_vec(),
-                        ..Default::default()
+            .map(|strategy| {
+                let (support, parameters) = match strategy {
+                    MemoryStrategy::Resident | MemoryStrategy::StagedResidency => (
+                        MemoryStrategySupport::Implemented,
+                        MemoryParameterRanges::default(),
+                    ),
+                    MemoryStrategy::BoundedDecode => (
+                        MemoryStrategySupport::Implemented,
+                        MemoryParameterRanges {
+                            decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
+                            decode_overlaps: DECODE_OVERLAPS.to_vec(),
+                            ..Default::default()
+                        },
+                    ),
+                    MemoryStrategy::BoundedAttention => (
+                        MemoryStrategySupport::Implemented,
+                        MemoryParameterRanges {
+                            attention_chunk_sizes: ATTENTION_CHUNK_SIZES.to_vec(),
+                            ..Default::default()
+                        },
+                    ),
+                    MemoryStrategy::BoundedTransformerResidency => {
+                        if streamable {
+                            (
+                                MemoryStrategySupport::Implemented,
+                                MemoryParameterRanges {
+                                    transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
+                                    transformer_window_components: TRANSFORMER_WINDOW_COMPONENTS
+                                        .to_vec(),
+                                    ..Default::default()
+                                },
+                            )
+                        } else {
+                            (
+                                MemoryStrategySupport::Missing,
+                                MemoryParameterRanges::default(),
+                            )
+                        }
                     }
-                } else {
-                    MemoryParameterRanges::default()
-                },
+                };
+                MemoryStrategyCapability {
+                    strategy,
+                    support,
+                    parameters,
+                }
             })
             .collect(),
         decode_geometry_policy_authoritative: false,
@@ -342,18 +379,12 @@ pub(super) fn contract(
             phases: phases.clone(),
             synchronized_phase_release: true,
             decode_tiling: true,
-            attention_chunking: false,
-            transformer_window_materialization: false,
+            attention_chunking: true,
+            transformer_window_materialization: streamable,
         },
         formula: MemoryFormulaKind::PhaseEnvelope {
             phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::OverlayBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::FrameCount,
-                MemoryFormulaVariable::BatchCount,
-            ],
+            variables: formula_variables,
         },
         calibration: None,
         asset_facts: facts,

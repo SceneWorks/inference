@@ -1077,7 +1077,11 @@ mod tests {
                     .is_some_and(|spec| spec.resident_only)
             })
             .count();
-        assert_eq!(resident_only_count, 3);
+        // SW-7440 (OPT-13) graduates `scail2_14b` and `krea_realtime_14b` from `resident_only`
+        // (leaving only `svd` resident-only: 3 -> 1) and promotes `wan2_2_ti2v_5b`,
+        // `wan2_2_t2v_14b`, `wan2_2_i2v_14b`, `scail2_14b`, and `krea_realtime_14b` into the full
+        // 12-surface S+D+A+T MLX universe (45 -> 50 full-surface routes, 592 -> 643 surfaces).
+        assert_eq!(resident_only_count, 1);
         let surfaces = registry.memory_contract_surfaces().unwrap();
         // 51 providers witness the complete 3-tier x 2-policy x 2-shape MLX surface (MiniMax-H3
         // joined them in the sc-17137 sync, FLUX.2 Dev Control has its exact fixture, LTX-2.5
@@ -1120,10 +1124,11 @@ mod tests {
         // MOSS Base and SFT each witness bf16 + resident + eager — one surface apiece.
         // SW-7090's `minimax_h3_image` publishes the dense tier, resident, at both materialization
         // shapes — eager, and SW-7094's deferred (rung 4) load — +2.
-        assert_eq!(
-            surfaces.len(),
-            45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2
-        );
+        // SW-7440 (OPT-13): `wan2_2_ti2v_5b`, `wan2_2_t2v_14b`, `wan2_2_i2v_14b`, `scail2_14b`,
+        // and `krea_realtime_14b` join the full 12-surface S+D+A+T MLX universe (45 -> 50,
+        // replacing the former 3 + 2 * 3 narrowed Wan entries and adding 2 * 12 for SCAIL-2 and
+        // Krea Realtime).
+        assert_eq!(surfaces.len(), 50 * 12 + 6 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2);
         // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
         // and Iris restoration (a transform): real routes with no gen-core generator registration.
         let composed: std::collections::BTreeSet<_> = surfaces

@@ -6,9 +6,14 @@
 //! Runs in **bf16** (the 5B checkpoint's native dtype) with norms / modulation / RoPE upcast to f32,
 //! mirroring diffusers' `FP32LayerNorm` + `.float()` modulation.
 
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, CandleBlockStack,
+    NoopBlockHooks,
+};
 use candle_gen::candle_core::{DType, Device, Result, Tensor, TensorId, D};
 use candle_gen::candle_nn::ops::{softmax, softmax_last_dim};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::train::gradient_checkpoint::Segment;
 use candle_gen::train::lora::AdaptLoraHost;
 use candle_gen::train::projection::FrozenProjectionPack;
@@ -86,7 +91,12 @@ const _: () = assert!(WAN_SELF_ATTN_SCORES_BUDGET < i32::MAX as usize);
 /// sc-12894 measurement knob (mirrors the `WAN_VRAM_*` probe envs): override
 /// [`WAN_SELF_ATTN_SCORES_BUDGET`] for a GPU A/B budget sweep without a rebuild. Unset / non-positive /
 /// unparseable ⇒ the shipped default. Read once (the sweep sets it before the first render).
+/// When an explicit request-scoped [`with_dit_attn_scores_budget`] override is active on this
+/// thread (`SW-7440`, BoundedAttention), that budget wins for every DiT attention call inside it.
 fn wan_self_attn_budget() -> usize {
+    if let Some(budget) = DIT_ATTN_SCORES_BUDGET.get().filter(|&b| b > 0) {
+        return budget;
+    }
     use std::sync::OnceLock;
     static BUDGET: OnceLock<usize> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -187,6 +197,23 @@ thread_local! {
     /// [`with_dit_sol_attention`]).
     static DIT_SOL_ATTENTION: std::cell::Cell<Option<candle_gen::SolConfig>> =
         const { std::cell::Cell::new(None) };
+    /// SW-7440: explicit per-request scores-element chunk budget for BoundedAttention (see
+    /// [`with_dit_attn_scores_budget`]).
+    static DIT_ATTN_SCORES_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// SW-7440: run `f` with an explicit scores-element attention chunk budget on this thread,
+/// restoring the previous budget on exit and unwind. `None` defers to [`wan_self_attn_budget`].
+pub fn with_dit_attn_scores_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DIT_ATTN_SCORES_BUDGET.set(self.0);
+        }
+    }
+    let _restore = Restore(DIT_ATTN_SCORES_BUDGET.replace(budget));
+    f()
 }
 
 /// SW-6137: run `f` (one render) with the `sol_attention` engine option set to `config` for every
@@ -260,6 +287,10 @@ impl Drop for PreparedBlockCrossKv {
 /// Request-scoped cross-attention K/V heads for every base Wan block.
 pub(crate) struct PreparedWanCrossKv {
     blocks: Vec<PreparedBlockCrossKv>,
+    /// Retained projected context for deferred/streamed transformers (`SW-7440`), which project
+    /// each block's cross-attention K/V on the fly inside the streamed window so off-window
+    /// blocks hold neither weights nor cached K/V tensors.
+    deferred_context: Option<Tensor>,
 }
 
 impl PreparedWanCrossKv {
@@ -812,6 +843,12 @@ fn timestep_sinusoid_tokens(timesteps: &Tensor, freq_dim: usize, _dev: &Device) 
     candle_gen::timestep::timestep_sincos(&flat, freq_dim, 10_000.0, 0.0)?.reshape((b, l, freq_dim))
 }
 
+struct WanDeferredBlockStream {
+    blocks_vb: VarBuilder<'static>,
+    window: usize,
+    cancel: CancelFlag,
+}
+
 pub struct WanTransformer {
     patch_w: Tensor, // [dim,48,p_h,p_w]
     patch_b: Tensor, // [1,dim,1,1]
@@ -821,6 +858,7 @@ pub struct WanTransformer {
     time_l2: QLinear,
     time_proj: QLinear,
     blocks: Vec<Block>,
+    block_stream: Option<WanDeferredBlockStream>,
     norm_out_eps: f64,
     proj_out: QLinear,
     scale_shift_table: Tensor, // [1,2,dim] f32
@@ -849,6 +887,84 @@ impl WanTransformer {
     /// `build` with a dense `WeightSrc`, so its behavior is byte-identical to before.
     pub fn new(cfg: &TransformerConfig, vb: VarBuilder) -> Result<Self> {
         Self::build(cfg, WeightSrc::dense(vb))
+    }
+
+    /// Build the DiT with **deferred block materialization** (`SW-7440`, BoundedTransformerResidency):
+    /// embeds, time/text projections, and the output head stay resident while `blocks.*` stay
+    /// host-backed behind `vb` and stream `window` blocks at a time onto `device` via
+    /// [`candle_gen::block_stack::run_streamed`].
+    pub fn new_deferred(
+        cfg: &TransformerConfig,
+        vb: VarBuilder<'static>,
+        window: usize,
+        cancel: CancelFlag,
+    ) -> Result<Self> {
+        if window == 0 {
+            return Err(candle_gen::candle_core::Error::Msg(
+                "wan transformer block-stream window must be >= 1".into(),
+            ));
+        }
+        let blocks_vb = vb.pp("blocks");
+        let src = WeightSrc::dense(vb);
+        let (pt, ph, pw) = cfg.patch;
+        let pw_full = src.get(
+            (cfg.dim, cfg.in_channels, pt, ph, pw),
+            "patch_embedding.weight",
+        )?;
+        let patch_w = pw_full.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
+        let patch_b = src
+            .get(cfg.dim, "patch_embedding.bias")?
+            .reshape((1, cfg.dim, 1, 1))?;
+
+        let ce = src.pp("condition_embedder");
+        let text_l1 = ce.qlinear(cfg.text_dim, cfg.dim, "text_embedder.linear_1", true)?;
+        let text_l2 = ce.qlinear(cfg.dim, cfg.dim, "text_embedder.linear_2", true)?;
+        let time_l1 = ce.qlinear(cfg.freq_dim, cfg.dim, "time_embedder.linear_1", true)?;
+        let time_l2 = ce.qlinear(cfg.dim, cfg.dim, "time_embedder.linear_2", true)?;
+        let time_proj = ce.qlinear(cfg.dim, 6 * cfg.dim, "time_proj", true)?;
+
+        let proj_out = src.qlinear(cfg.dim, cfg.out_channels * pt * ph * pw, "proj_out", true)?;
+        let scale_shift_table = src
+            .get((1, 2, cfg.dim), "scale_shift_table")?
+            .to_dtype(DType::F32)?;
+
+        Ok(Self {
+            patch_w,
+            patch_b,
+            text_l1,
+            text_l2,
+            time_l1,
+            time_l2,
+            time_proj,
+            blocks: Vec::new(),
+            block_stream: Some(WanDeferredBlockStream {
+                blocks_vb,
+                window,
+                cancel,
+            }),
+            norm_out_eps: cfg.eps,
+            proj_out,
+            scale_shift_table,
+            cfg: *cfg,
+            device: src.device(),
+            dtype: src.dtype(),
+            bounded_offload: false,
+            prepared_context_ids: Vec::new(),
+        })
+    }
+
+    /// Declarative [`BlockStackLayout`] for this Wan transformer (`SW-7440`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "wan_dit",
+            BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                BlockGroupKind::CrossAttention,
+                self.cfg.num_layers,
+            )
+            .with_streamable(true),
+        )
     }
 
     /// Build the DiT from a **native-GGUF k-quant** source ([`GgufDit`], sc-12735) — the Linears are held
@@ -902,6 +1018,7 @@ impl WanTransformer {
             time_l2,
             time_proj,
             blocks,
+            block_stream: None,
             norm_out_eps: cfg.eps,
             proj_out,
             scale_shift_table,
@@ -965,7 +1082,7 @@ impl WanTransformer {
         .transpose()?
         {
             crate::sc20686_observer::bind_cross_kv_geometry(
-                self.blocks.len() as u32,
+                self.cfg.num_layers as u32,
                 0,
                 0,
                 0,
@@ -973,12 +1090,19 @@ impl WanTransformer {
                 dtype,
             );
         }
+        if self.block_stream.is_some() {
+            return Ok(PreparedWanCrossKv {
+                blocks: Vec::new(),
+                deferred_context: Some(context.clone()),
+            });
+        }
         Ok(PreparedWanCrossKv {
             blocks: self
                 .blocks
                 .iter()
                 .map(|block| block.prepare_cross_kv(context))
                 .collect::<Result<Vec<_>>>()?,
+            deferred_context: None,
         })
     }
 
@@ -1144,7 +1268,7 @@ impl WanTransformer {
     ) -> Result<Tensor> {
         candle_gen::execution::runtime(tokens.device(), self.dtype);
         let (b, _l, _dim) = tokens.dims3()?;
-        if cross_kv.blocks.len() != self.blocks.len() {
+        if self.block_stream.is_none() && cross_kv.blocks.len() != self.blocks.len() {
             return Err(candle_gen::candle_core::Error::Msg(format!(
                 "wan prepared cross K/V has {} blocks; transformer has {}",
                 cross_kv.blocks.len(),
@@ -1163,24 +1287,34 @@ impl WanTransformer {
             .reshape((b, 6, self.cfg.dim))?
             .to_dtype(DType::F32)?;
 
-        let mut hidden = tokens.clone();
-        for (blk, kv) in self.blocks.iter().zip(&cross_kv.blocks) {
-            hidden = blk.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
-            // sc-12768: on the sequential-offload path, drain the stream after each block so the deep
-            // async denoise pipeline cannot race candle's churned cudarc caching pool (the freed TE /
-            // inactive-expert pages the next expert's weights + full-res activations reuse) — the
-            // illegal-memory access at the A14B 720p geometry. No-op (untouched, fully async) on the
-            // resident path. Ordering-only; the denoised value is unchanged.
-            if self.bounded_offload {
-                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        let hidden = if let Some(stream) = &self.block_stream {
+            let context = cross_kv.deferred_context.as_ref().ok_or_else(|| {
+                candle_gen::candle_core::Error::Msg(
+                    "wan streamed transformer requires deferred cross-attention context".into(),
                 )
-                .map_err(|err| match err {
-                    candle_gen::CandleError::Candle(ce) => ce,
-                    other => candle_gen::candle_core::Error::Msg(other.to_string()),
-                })?;
+            })?;
+            self.run_blocks_streamed(stream, tokens.clone(), &temb6, context, cos, sin)?
+        } else {
+            let mut hidden = tokens.clone();
+            for (blk, kv) in self.blocks.iter().zip(&cross_kv.blocks) {
+                hidden = blk.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
+                // sc-12768: on the sequential-offload path, drain the stream after each block so the deep
+                // async denoise pipeline cannot race candle's churned cudarc caching pool (the freed TE /
+                // inactive-expert pages the next expert's weights + full-res activations reuse) — the
+                // illegal-memory access at the A14B 720p geometry. No-op (untouched, fully async) on the
+                // resident path. Ordering-only; the denoised value is unchanged.
+                if self.bounded_offload {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                    .map_err(|err| match err {
+                        candle_gen::CandleError::Candle(ce) => ce,
+                        other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                    })?;
+                }
             }
-        }
+            hidden
+        };
 
         // Head: norm_out (non-affine) modulated by scale_shift_table + temb.
         let head_mod = self
@@ -1219,7 +1353,7 @@ impl WanTransformer {
         candle_gen::execution::runtime(latents.device(), self.dtype);
         let (tokens, grid) = self.patch_embed_tokens(latents)?;
         let (b, l, _dim) = tokens.dims3()?;
-        if cross_kv.blocks.len() != self.blocks.len() {
+        if self.block_stream.is_none() && cross_kv.blocks.len() != self.blocks.len() {
             return Err(candle_gen::candle_core::Error::Msg(format!(
                 "wan prepared cross K/V has {} blocks; transformer has {}",
                 cross_kv.blocks.len(),
@@ -1243,19 +1377,29 @@ impl WanTransformer {
             .reshape((b, l, 6, self.cfg.dim))?
             .to_dtype(DType::F32)?;
 
-        let mut hidden = tokens;
-        for (block, kv) in self.blocks.iter().zip(&cross_kv.blocks) {
-            hidden = block.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
-            if self.bounded_offload {
-                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        let hidden = if let Some(stream) = &self.block_stream {
+            let context = cross_kv.deferred_context.as_ref().ok_or_else(|| {
+                candle_gen::candle_core::Error::Msg(
+                    "wan streamed transformer requires deferred cross-attention context".into(),
                 )
-                .map_err(|err| match err {
-                    candle_gen::CandleError::Candle(ce) => ce,
-                    other => candle_gen::candle_core::Error::Msg(other.to_string()),
-                })?;
+            })?;
+            self.run_blocks_streamed(stream, tokens, &temb6, context, cos, sin)?
+        } else {
+            let mut hidden = tokens;
+            for (block, kv) in self.blocks.iter().zip(&cross_kv.blocks) {
+                hidden = block.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
+                if self.bounded_offload {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                    .map_err(|err| match err {
+                        candle_gen::CandleError::Candle(ce) => ce,
+                        other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                    })?;
+                }
             }
-        }
+            hidden
+        };
 
         let head_mod = self
             .scale_shift_table
@@ -1267,6 +1411,39 @@ impl WanTransformer {
         let normed = wan_adaln(&hidden, self.norm_out_eps, &scale, &shift, self.dtype)?;
         let out = self.proj_out.forward(&normed)?;
         self.unpatchify_tokens(&out, grid)
+    }
+
+    fn run_blocks_streamed(
+        &self,
+        stream: &WanDeferredBlockStream,
+        hidden: Tensor,
+        temb6: &Tensor,
+        context: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        let stack = CandleBlockStack::new(self.block_stack_layout())
+            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+        let (out, _) = candle_gen::block_stack::run_streamed(
+            &stack,
+            &self.device,
+            0,
+            &BlockStackConfig::windowed(stream.window),
+            &stream.cancel,
+            hidden,
+            &mut NoopBlockHooks,
+            || Ok(stream.blocks_vb.clone()),
+            |vb, idx| Ok(Block::build(&self.cfg, WeightSrc::dense(vb.pp(idx)))?),
+            |blk, state, _kv, _ctx| {
+                let kv = blk.prepare_cross_kv(context)?;
+                Ok(blk.forward_prepared(&state, temb6, &kv, cos, sin)?)
+            },
+        )
+        .map_err(|err| match err {
+            candle_gen::CandleError::Candle(ce) => ce,
+            other => candle_gen::candle_core::Error::Msg(other.to_string()),
+        })?;
+        Ok(out)
     }
 
     /// Unpatchify a per-token velocity `[B, L, out_channels·∏patch]` (with `L = ppf·pph·ppw`) back to a
@@ -1390,7 +1567,10 @@ mod tests {
     #[test]
     fn observer_off_skips_prepared_evidence_construction() {
         EVIDENCE_CONSTRUCTIONS.store(0, std::sync::atomic::Ordering::Relaxed);
-        let prepared = PreparedWanCrossKv { blocks: Vec::new() };
+        let prepared = PreparedWanCrossKv {
+            blocks: Vec::new(),
+            deferred_context: None,
+        };
         assert!(prepared.evidence().is_none());
         assert_eq!(
             EVIDENCE_CONSTRUCTIONS.load(std::sync::atomic::Ordering::Relaxed),
@@ -1419,9 +1599,9 @@ mod tests {
         }
     }
 
-    /// Build a synthetic `WanTransformer` (all dense) from randn weights — every tensor key
-    /// [`WanTransformer::new`] reads, at [`DType::F32`] so the whole forward runs on CPU.
-    fn tiny_dit(cfg: &TransformerConfig, dev: &Device) -> WanTransformer {
+    /// Build a synthetic `WanTransformer` weight map (all dense) from randn weights — every tensor
+    /// key [`WanTransformer::new`] / [`WanTransformer::new_deferred`] reads, at [`DType::F32`].
+    fn tiny_dit_tensors(cfg: &TransformerConfig, dev: &Device) -> HashMap<String, Tensor> {
         let mut m: HashMap<String, Tensor> = HashMap::new();
         let mut put = |k: &str, shape: &[usize]| {
             m.insert(
@@ -1470,8 +1650,163 @@ mod tests {
         put("proj_out.weight", &[cfg.out_channels * pt * ph * pw, d]);
         put("proj_out.bias", &[cfg.out_channels * pt * ph * pw]);
         put("scale_shift_table", &[1, 2, d]);
-        let vb = VarBuilder::from_tensors(m, DType::F32, dev);
+        m
+    }
+
+    /// Build a synthetic `WanTransformer` (all dense) from randn weights — every tensor key
+    /// [`WanTransformer::new`] reads, at [`DType::F32`] so the whole forward runs on CPU.
+    fn tiny_dit(cfg: &TransformerConfig, dev: &Device) -> WanTransformer {
+        let vb = VarBuilder::from_tensors(tiny_dit_tensors(cfg, dev), DType::F32, dev);
         WanTransformer::new(cfg, vb).unwrap()
+    }
+
+    /// SW-7440 (OPT-13 AC2): resident vs S+D+A+T optimized (`new_deferred` window=1 via
+    /// `CandleBlockStack` + chunked 3D attention via `with_dit_attn_scores_budget`) must match on
+    /// multi-frame synthetic video latents across both `WanTransformer` (scalar + per-token
+    /// timesteps) and `WanVaceTransformer`.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_and_sdat_deferred_chunked_video_forward_match() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let tensors = tiny_dit_tensors(&cfg, &dev);
+        let resident = WanTransformer::new(
+            &cfg,
+            VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev),
+        )
+        .unwrap();
+        let deferred = WanTransformer::new_deferred(
+            &cfg,
+            VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev),
+            1,
+            candle_gen::gen_core::CancelFlag::new(),
+        )
+        .unwrap();
+        let latents = Tensor::randn(0f32, 1f32, (1, 16, 2, 4, 4), &dev).unwrap();
+        let context = Tensor::randn(0f32, 1f32, (1, 3, cfg.dim), &dev).unwrap();
+        let (cos, sin) = WanRope::new(&cfg).cos_sin(2, 2, 2, &dev).unwrap();
+        let timestep = 833.0;
+
+        let res_kv = resident.prepare_cross_kv(&context).unwrap();
+        let def_kv = deferred.prepare_cross_kv(&context).unwrap();
+        let res_scalar = resident
+            .forward_prepared(&latents, timestep, &res_kv, &cos, &sin)
+            .unwrap();
+        let opt_scalar = with_dit_attn_scores_budget(Some(16), || {
+            deferred.forward_prepared(&latents, timestep, &def_kv, &cos, &sin)
+        })
+        .unwrap();
+        let scalar_diff = tensor_max_abs_diff(&res_scalar, &opt_scalar);
+        assert!(
+            scalar_diff < 1e-4,
+            "WanTransformer scalar resident vs deferred+chunked max_abs_diff={scalar_diff}"
+        );
+
+        let token_ts = Tensor::from_vec(
+            vec![0.0_f32, 0.0, 0.0, 0.0, 833.0, 833.0, 833.0, 833.0],
+            (1, 8),
+            &dev,
+        )
+        .unwrap();
+        let res_tokens = resident
+            .forward_tokens_prepared(&latents, &token_ts, &res_kv, &cos, &sin)
+            .unwrap();
+        let opt_tokens = with_dit_attn_scores_budget(Some(16), || {
+            deferred.forward_tokens_prepared(&latents, &token_ts, &def_kv, &cos, &sin)
+        })
+        .unwrap();
+        let token_diff = tensor_max_abs_diff(&res_tokens, &opt_tokens);
+        assert!(
+            token_diff < 1e-4,
+            "WanTransformer per-token resident vs deferred+chunked max_abs_diff={token_diff}"
+        );
+
+        // Also verify WanVaceTransformer resident vs deferred+chunked parity on 2-frame video.
+        let vace_cfg = crate::config::WanVaceConfig {
+            base: cfg,
+            vace_layers: vec![0, 1],
+            vace_in_channels: 96,
+        };
+        let mut vace_tensors = tensors;
+        let (pt, ph, pw) = cfg.patch;
+        let d = cfg.dim;
+        let mut put = |k: String, shape: &[usize]| {
+            vace_tensors.insert(k, Tensor::randn(0f32, 0.2f32, shape, &dev).unwrap());
+        };
+        put(
+            "vace_patch_embedding.weight".into(),
+            &[d, vace_cfg.vace_in_channels, pt, ph, pw],
+        );
+        put("vace_patch_embedding.bias".into(), &[d]);
+        for i in 0..vace_cfg.vace_layers.len() {
+            let b = format!("vace_blocks.{i}");
+            put(format!("{b}.scale_shift_table"), &[1, 6, d]);
+            for attn in ["attn1", "attn2"] {
+                for leaf in ["to_q", "to_k", "to_v", "to_out.0"] {
+                    put(format!("{b}.{attn}.{leaf}.weight"), &[d, d]);
+                    put(format!("{b}.{attn}.{leaf}.bias"), &[d]);
+                }
+                put(format!("{b}.{attn}.norm_q.weight"), &[d]);
+                put(format!("{b}.{attn}.norm_k.weight"), &[d]);
+            }
+            put(format!("{b}.norm2.weight"), &[d]);
+            put(format!("{b}.norm2.bias"), &[d]);
+            put(format!("{b}.ffn.net.0.proj.weight"), &[cfg.ffn_dim, d]);
+            put(format!("{b}.ffn.net.0.proj.bias"), &[cfg.ffn_dim]);
+            put(format!("{b}.ffn.net.2.weight"), &[d, cfg.ffn_dim]);
+            put(format!("{b}.ffn.net.2.bias"), &[d]);
+            if i == 0 {
+                put(format!("{b}.proj_in.weight"), &[d, d]);
+                put(format!("{b}.proj_in.bias"), &[d]);
+            }
+            put(format!("{b}.proj_out.weight"), &[d, d]);
+            put(format!("{b}.proj_out.bias"), &[d]);
+        }
+        let vace_res = crate::vace::WanVaceTransformer::new(
+            &vace_cfg,
+            VarBuilder::from_tensors(vace_tensors.clone(), DType::F32, &dev),
+        )
+        .unwrap();
+        let vace_def = crate::vace::WanVaceTransformer::new_deferred(
+            &vace_cfg,
+            VarBuilder::from_tensors(vace_tensors, DType::F32, &dev),
+            1,
+            candle_gen::gen_core::CancelFlag::new(),
+        )
+        .unwrap();
+        let vace_ctx = Tensor::randn(0f32, 1f32, (1, 96, 2, 4, 4), &dev).unwrap();
+        let control_emb = vace_res.embed_control(&vace_ctx, 8).unwrap();
+        let vace_res_out = vace_res
+            .forward_cached(
+                &latents,
+                timestep,
+                &control_emb,
+                &context,
+                &[1.0, 1.0],
+                &cos,
+                &sin,
+            )
+            .unwrap();
+        let vace_opt_out = with_dit_attn_scores_budget(Some(16), || {
+            vace_def.forward_cached(
+                &latents,
+                timestep,
+                &control_emb,
+                &context,
+                &[1.0, 1.0],
+                &cos,
+                &sin,
+            )
+        })
+        .unwrap();
+        let vace_diff = tensor_max_abs_diff(&vace_res_out, &vace_opt_out);
+        assert!(
+            vace_diff < 1e-4,
+            "WanVaceTransformer resident vs deferred+chunked max_abs_diff={vace_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_and_sdat_deferred_chunked_video_forward_match");
     }
 
     #[test]

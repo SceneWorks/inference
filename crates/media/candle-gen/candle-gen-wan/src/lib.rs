@@ -527,6 +527,14 @@ impl Pipeline {
     /// fold into; LoRA and structured LoKr remain additive while LoHa fails closed. The 5B is a single
     /// (non-MoE) DiT, so every adapter is shared (`moe_expert = None`); the `expert` arg is a formality.
     fn build_dit(&self) -> CResult<WanTransformer> {
+        self.build_dit_with_memory(None, &gen_core::CancelFlag::default())
+    }
+
+    fn build_dit_with_memory(
+        &self,
+        block_window: Option<usize>,
+        cancel: &gen_core::CancelFlag,
+    ) -> CResult<WanTransformer> {
         validate_ti2v_adapter_routing(&self.adapters)?;
         // sub-story-1 test seam (sc-12735): a native-GGUF k-quant DiT path, selected once at generator
         // load from `CANDLE_GEN_WAN_GGUF`. Never re-read the environment here: the captured source is
@@ -551,7 +559,6 @@ impl Pipeline {
         }
         let plan = crate::weight_plan::transformer_load_plan(self.dit_cfg.num_layers);
         let source = WeightsSource::Dir(self.root.join("transformer"));
-        let cancel = gen_core::CancelFlag::default();
         let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
         let (dit, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
             &plan,
@@ -559,7 +566,7 @@ impl Pipeline {
             &source,
             None,
             None,
-            &cancel,
+            cancel,
             &mut hooks,
             |_compiled| {
                 let vb = self.component_vb("transformer", DIT_DTYPE)?;
@@ -575,7 +582,21 @@ impl Pipeline {
             |_compiled, state| Ok(state),
             |_compiled, state| Ok(state),
             |_compiled, (vb, packed)| {
-                if packed || self.adapters.is_empty() {
+                if self.adapters.is_empty() {
+                    if let Some(window) = block_window {
+                        Ok((
+                            WanTransformer::new_deferred(
+                                &self.dit_cfg,
+                                vb,
+                                window,
+                                cancel.clone(),
+                            )?,
+                            packed,
+                        ))
+                    } else {
+                        Ok((WanTransformer::new(&self.dit_cfg, vb)?, packed))
+                    }
+                } else if packed {
                     Ok((WanTransformer::new(&self.dit_cfg, vb)?, packed))
                 } else {
                     drop(vb);
@@ -754,156 +775,160 @@ impl Pipeline {
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<Tensor> {
         let cancel = &req.cancel;
-        candle_gen::execution::policy(
-            "wan_denoise",
-            serde_json::json!({
-                "guidance_bits": guidance.to_bits(), "i2v_mask": ti2v.is_some()
-            }),
-        );
-        let steps = knobs.steps;
-        let shift = knobs.shift;
-        // Text K/V is invariant for the full request. Keep the cache local to this denoise call so it
-        // cannot outlive the request, while both CFG branches reuse their own payload exactly once.
-        check_cancel(cancel)?;
-        crate::sc20686_observer::bind_cross_kv_geometry(0, 0, 0, cos.dim(0)? as u64, 0, "");
-        let pos_kv = dit.prepare_cross_kv(ctx_pos)?;
-        if let Some((pos_bytes, pos_shape, pos_dtype)) = pos_kv.evidence() {
-            crate::sc20686_observer::observe_tensor(
-                "cross-kv-prepared",
-                "prepare",
-                pos_bytes,
-                0,
-                0,
-                pos_shape,
-                pos_dtype,
-                "none",
-                "applied",
+        let attn_budget = i2v_memory_strategy::selected_attention_budget(req)?;
+        transformer::with_dit_attn_scores_budget(attn_budget, || {
+            candle_gen::execution::policy(
+                "wan_denoise",
+                serde_json::json!({
+                    "guidance_bits": guidance.to_bits(), "i2v_mask": ti2v.is_some()
+                }),
             );
-            crate::sc20686_observer::observe("cross-kv-reuse", pos_bytes, 0, 1);
-        }
-        let neg_kv = ctx_neg
-            .map(|context| dit.prepare_cross_kv(context))
-            .transpose()?;
-        if let Some((bytes, shape, dtype)) = neg_kv.as_ref().and_then(|kv| kv.evidence()) {
-            crate::sc20686_observer::observe_tensor(
-                "cross-kv-prepared",
-                "prepare-negative",
-                bytes,
-                0,
-                0,
-                shape,
-                dtype,
-                "none",
-                "applied",
-            );
-        }
-        let latents = if let Some(phase) = phase {
-            if ti2v.is_some() {
-                return Err(CandleError::Unsupported(
+            let steps = knobs.steps;
+            let shift = knobs.shift;
+            // Text K/V is invariant for the full request. Keep the cache local to this denoise call so it
+            // cannot outlive the request, while both CFG branches reuse their own payload exactly once.
+            check_cancel(cancel)?;
+            crate::sc20686_observer::bind_cross_kv_geometry(0, 0, 0, cos.dim(0)? as u64, 0, "");
+            let pos_kv = dit.prepare_cross_kv(ctx_pos)?;
+            if let Some((pos_bytes, pos_shape, pos_dtype)) = pos_kv.evidence() {
+                crate::sc20686_observer::observe_tensor(
+                    "cross-kv-prepared",
+                    "prepare",
+                    pos_bytes,
+                    0,
+                    0,
+                    pos_shape,
+                    pos_dtype,
+                    "none",
+                    "applied",
+                );
+                crate::sc20686_observer::observe("cross-kv-reuse", pos_bytes, 0, 1);
+            }
+            let neg_kv = ctx_neg
+                .map(|context| dit.prepare_cross_kv(context))
+                .transpose()?;
+            if let Some((bytes, shape, dtype)) = neg_kv.as_ref().and_then(|kv| kv.evidence()) {
+                crate::sc20686_observer::observe_tensor(
+                    "cross-kv-prepared",
+                    "prepare-negative",
+                    bytes,
+                    0,
+                    0,
+                    shape,
+                    dtype,
+                    "none",
+                    "applied",
+                );
+            }
+            let latents = if let Some(phase) = phase {
+                if ti2v.is_some() {
+                    return Err(CandleError::Unsupported(
                     "wan: curated samplers are not supported with TI2V mask blending; use uni_pc/euler"
                         .into(),
                 ));
-            }
-            let n_train = config::NUM_TRAIN_TIMESTEPS as f64;
-            candle_gen::sampler::run_video_flow_sampler(
-                phase,
-                Some(1.0),
-                latents0,
-                cancel,
-                on_progress,
-                |latents, t, ()| -> CResult<Tensor> {
-                    let ts = t as f64 * n_train;
-                    let v_pos = dit.forward_prepared(latents, ts, &pos_kv, cos, sin)?;
-                    let v = match &neg_kv {
-                        Some(neg_kv) => {
-                            let v_neg = dit.forward_prepared(latents, ts, neg_kv, cos, sin)?;
-                            candle_gen::gen_core::guidance::cfg(
-                                &candle_gen::CandleLatentOps,
-                                &v_pos,
-                                &v_neg,
-                                guidance as f32,
-                            )?
-                        }
-                        None => v_pos,
-                    };
-                    check_cancel(cancel)?;
-                    Ok(v)
-                },
-            )?
-        } else {
-            // Native FlowScheduler (UniPC default / flow Euler / flow DPM++2M) routed through
-            // typed `WanNativeDriver` (`SW-6968`, `PIPE-7`, `PIPE-8`); TI2V mask blend attaches
-            // via `StepHooks::on_post_step`.
-            let driver = WanNativeDriver::new(
-                "wan_candle_ti2v_5b",
-                knobs.sampler,
-                steps,
-                shift,
-                |latents: &Tensor, _step: usize, t: f64| -> CResult<Tensor> {
-                    let timestep_tokens = ti2v
-                        .map(|conditioning| conditioning.mask_tokens.affine(t, 0.0))
-                        .transpose()?;
-                    let predict = |cross_kv: &transformer::PreparedWanCrossKv| -> CResult<Tensor> {
-                        Ok(match &timestep_tokens {
-                            Some(tokens) => {
-                                dit.forward_tokens_prepared(latents, tokens, cross_kv, cos, sin)?
+                }
+                let n_train = config::NUM_TRAIN_TIMESTEPS as f64;
+                candle_gen::sampler::run_video_flow_sampler(
+                    phase,
+                    Some(1.0),
+                    latents0,
+                    cancel,
+                    on_progress,
+                    |latents, t, ()| -> CResult<Tensor> {
+                        let ts = t as f64 * n_train;
+                        let v_pos = dit.forward_prepared(latents, ts, &pos_kv, cos, sin)?;
+                        let v = match &neg_kv {
+                            Some(neg_kv) => {
+                                let v_neg = dit.forward_prepared(latents, ts, neg_kv, cos, sin)?;
+                                candle_gen::gen_core::guidance::cfg(
+                                    &candle_gen::CandleLatentOps,
+                                    &v_pos,
+                                    &v_neg,
+                                    guidance as f32,
+                                )?
                             }
-                            None => dit.forward_prepared(latents, t, cross_kv, cos, sin)?,
-                        })
-                    };
-                    let v_pos = predict(&pos_kv)?;
-                    match &neg_kv {
-                        Some(neg_kv) => {
-                            let v_neg = predict(neg_kv)?;
-                            Ok(candle_gen::gen_core::guidance::cfg(
-                                &candle_gen::CandleLatentOps,
-                                &v_pos,
-                                &v_neg,
-                                guidance as f32,
-                            )?)
+                            None => v_pos,
+                        };
+                        check_cancel(cancel)?;
+                        Ok(v)
+                    },
+                )?
+            } else {
+                // Native FlowScheduler (UniPC default / flow Euler / flow DPM++2M) routed through
+                // typed `WanNativeDriver` (`SW-6968`, `PIPE-7`, `PIPE-8`); TI2V mask blend attaches
+                // via `StepHooks::on_post_step`.
+                let driver = WanNativeDriver::new(
+                    "wan_candle_ti2v_5b",
+                    knobs.sampler,
+                    steps,
+                    shift,
+                    |latents: &Tensor, _step: usize, t: f64| -> CResult<Tensor> {
+                        let timestep_tokens = ti2v
+                            .map(|conditioning| conditioning.mask_tokens.affine(t, 0.0))
+                            .transpose()?;
+                        let predict =
+                            |cross_kv: &transformer::PreparedWanCrossKv| -> CResult<Tensor> {
+                                Ok(match &timestep_tokens {
+                                    Some(tokens) => dit.forward_tokens_prepared(
+                                        latents, tokens, cross_kv, cos, sin,
+                                    )?,
+                                    None => dit.forward_prepared(latents, t, cross_kv, cos, sin)?,
+                                })
+                            };
+                        let v_pos = predict(&pos_kv)?;
+                        match &neg_kv {
+                            Some(neg_kv) => {
+                                let v_neg = predict(neg_kv)?;
+                                Ok(candle_gen::gen_core::guidance::cfg(
+                                    &candle_gen::CandleLatentOps,
+                                    &v_pos,
+                                    &v_neg,
+                                    guidance as f32,
+                                )?)
+                            }
+                            None => Ok(v_pos),
                         }
-                        None => Ok(v_pos),
+                    },
+                );
+                let mut driver_state = candle_gen::driver::DriverRunState::new();
+                let mut ti2v_blend_hook =
+                    |_info: &candle_gen::driver::DriverStepInfo, latents: Tensor| {
+                        if let Some(conditioning) = ti2v {
+                            pipeline::ti2v_blend(&conditioning.clean, &conditioning.mask, &latents)
+                                .map_err(|e| candle_gen::gen_core::Error::Msg(e.to_string()))
+                        } else {
+                            Ok(latents)
+                        }
+                    };
+                let mut hooks = candle_gen::driver::StepHooks::new(on_progress);
+                if ti2v.is_some() {
+                    hooks.on_post_step = Some(&mut ti2v_blend_hook);
+                }
+                let out = candle_gen::driver::run_candle_driver_slices(
+                    &driver,
+                    [candle_gen::driver::SliceSpec::full(steps)],
+                    candle_gen::gen_core::BoundaryState::XSigma(latents0),
+                    steps,
+                    knobs.seed,
+                    cancel,
+                    None,
+                    &mut driver_state,
+                    &mut hooks,
+                    |_, out, _| Ok(out),
+                )
+                .inspect_err(|err| {
+                    if matches!(err, CandleError::Canceled) {
+                        sc20686_observer::observe_cancelled();
                     }
-                },
-            );
-            let mut driver_state = candle_gen::driver::DriverRunState::new();
-            let mut ti2v_blend_hook = |_info: &candle_gen::driver::DriverStepInfo,
-                                       latents: Tensor| {
-                if let Some(conditioning) = ti2v {
-                    pipeline::ti2v_blend(&conditioning.clean, &conditioning.mask, &latents)
-                        .map_err(|e| candle_gen::gen_core::Error::Msg(e.to_string()))
-                } else {
-                    Ok(latents)
+                })?;
+                match out {
+                    candle_gen::gen_core::BoundaryState::XSigma(t)
+                    | candle_gen::gen_core::BoundaryState::CleanEstimate { latent: t, .. }
+                    | candle_gen::gen_core::BoundaryState::RouteSpecific { state: t, .. } => t,
                 }
             };
-            let mut hooks = candle_gen::driver::StepHooks::new(on_progress);
-            if ti2v.is_some() {
-                hooks.on_post_step = Some(&mut ti2v_blend_hook);
-            }
-            let out = candle_gen::driver::run_candle_driver_slices(
-                &driver,
-                [candle_gen::driver::SliceSpec::full(steps)],
-                candle_gen::gen_core::BoundaryState::XSigma(latents0),
-                steps,
-                knobs.seed,
-                cancel,
-                None,
-                &mut driver_state,
-                &mut hooks,
-                |_, out, _| Ok(out),
-            )
-            .inspect_err(|err| {
-                if matches!(err, CandleError::Canceled) {
-                    sc20686_observer::observe_cancelled();
-                }
-            })?;
-            match out {
-                candle_gen::gen_core::BoundaryState::XSigma(t)
-                | candle_gen::gen_core::BoundaryState::CleanEstimate { latent: t, .. }
-                | candle_gen::gen_core::BoundaryState::RouteSpecific { state: t, .. } => t,
-            }
-        };
-        Ok(latents)
+            Ok(latents)
+        })
     }
 
     /// The resident render (unchanged residency: `Components` holds UMT5, the DiT and the VAE
@@ -1093,7 +1118,8 @@ impl Pipeline {
                     })
                     .transpose()?;
                 (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                self.build_dit()
+                let block_window = i2v_memory_strategy::selected_transformer_window(req)?;
+                self.build_dit_with_memory(block_window, cancel)
             },
             |dit, st| {
                 let pos = st.pos.take().expect("pos context encoded in stage 1");
@@ -1995,11 +2021,8 @@ mod explicit_registry_tests {
                 .iter()
                 .filter(|surface| surface.contract.provider_id == provider)
                 .collect();
-            // Every shipped tier under BOTH residency policies, eager only. The A14B lane has no
-            // deferred block loader, but `wan_i2v_memory` reads `LoadSpec::offload_policy` nowhere,
-            // so the residency axis is published whole rather than collapsed onto the render-time
-            // `Sequential` default. Stated as the rectangle it is, so a filter that drops a policy
-            // or a tier is caught here and not only in the cuda-gated catalog walk.
+            // Every shipped tier under BOTH residency policies and BOTH load shapes (eager +
+            // deferred for S+D+A+T block streaming, SW-7440).
             assert_eq!(
                 surfaces
                     .iter()
@@ -2007,16 +2030,17 @@ mod explicit_registry_tests {
                     .collect::<std::collections::BTreeSet<_>>(),
                 ["bf16", "q4", "q8"]
                     .into_iter()
-                    .flat_map(|tier| ["resident", "sequential"]
-                        .into_iter()
-                        .map(move |policy| format!("{tier}:{policy}:eager")))
+                    .flat_map(|tier| ["resident", "sequential"].into_iter().flat_map(
+                        move |policy| ["eager", "deferred"]
+                            .into_iter()
+                            .map(move |shape| format!("{tier}:{policy}:{shape}"))
+                    ))
                     .collect::<std::collections::BTreeSet<_>>(),
-                "{provider} must witness every shipped tier under both residency policies, eager only"
+                "{provider} must witness every shipped tier under both residency policies and load shapes"
             );
             // The calibration identity is keyed per (provider, artifact tier, load shape) and NOT
-            // per residency policy, so a tier's two policies deliberately SHARE one fingerprint.
-            // Asserting the multiplicity rather than uniqueness is what makes a policy-keyed
-            // identity — which would mint six strings — fail here.
+            // per residency policy, so each tier's 4 (policy × load_shape) selectors share one
+            // fingerprint string distinguished by `identity.load_shape`.
             let mut identities = std::collections::BTreeMap::<String, usize>::new();
             for surface in &surfaces {
                 let contract = &surface.contract;
@@ -2031,20 +2055,39 @@ mod explicit_registry_tests {
                     identity.fingerprint
                 );
                 *identities.entry(identity.fingerprint.clone()).or_default() += 1;
-                // The optimized rungs really are advertised, which is what obliges the behavior
-                // seam the conformance walk exercises.
+                // S+D+A are always Implemented; T is Implemented on DeferredMaterialization.
+                for strategy in [
+                    candle_gen::gen_core::MemoryStrategy::StagedResidency,
+                    candle_gen::gen_core::MemoryStrategy::BoundedDecode,
+                    candle_gen::gen_core::MemoryStrategy::BoundedAttention,
+                ] {
+                    assert_eq!(
+                        contract
+                            .capability(strategy)
+                            .map(|capability| capability.support.clone()),
+                        Some(MemoryStrategySupport::Implemented)
+                    );
+                }
+                let expected_t =
+                    if surface.selector.load_shape == LoadShape::DeferredMaterialization {
+                        MemoryStrategySupport::Implemented
+                    } else {
+                        MemoryStrategySupport::Missing
+                    };
                 assert_eq!(
                     contract
-                        .capability(candle_gen::gen_core::MemoryStrategy::StagedResidency)
+                        .capability(
+                            candle_gen::gen_core::MemoryStrategy::BoundedTransformerResidency
+                        )
                         .map(|capability| capability.support.clone()),
-                    Some(MemoryStrategySupport::Implemented)
+                    Some(expected_t)
                 );
             }
             assert_eq!(
                 identities.values().copied().collect::<Vec<_>>(),
-                vec![2, 2, 2],
-                "{provider}: exactly three fixture identities, each shared by that tier's two \
-                 residency selectors — {identities:?}"
+                vec![4, 4, 4],
+                "{provider}: exactly three fixture identities, each shared by that tier's four \
+                 (policy × load_shape) selectors — {identities:?}"
             );
         }
 

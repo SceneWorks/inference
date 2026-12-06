@@ -1160,6 +1160,12 @@ impl CausalKreaTransformer {
         &self.inner
     }
 
+    /// Apply a request-scoped chunked-attention budget to the reused Wan DiT and any attached
+    /// block stream (`SW-7440`, OPT-13).
+    pub fn set_attention_budget(&mut self, budget: mlx_gen::attention::AttentionBudget) {
+        self.inner.set_attention_budget(budget);
+    }
+
     /// Tokens per frame-block (the block-causal unit).
     pub fn block_size(&self) -> usize {
         self.block_size

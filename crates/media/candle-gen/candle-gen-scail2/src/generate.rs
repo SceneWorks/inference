@@ -311,9 +311,25 @@ pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
     te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     cancel: &CancelFlag,
+    observer: Option<&mut dyn PhaseObserver>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<GenerationOutput> {
+    generate_with_observer_and_memory(load, te_cfg, job, None, cancel, observer, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_with_observer_and_memory<C: Deref<Target = Components>>(
+    load: impl Fn() -> CResult<C>,
+    te_cfg: &TextEncoderConfig,
+    job: &Scail2Job,
+    memory: Option<candle_gen::gen_core::GenerationMemory>,
+    cancel: &CancelFlag,
     mut observer: Option<&mut dyn PhaseObserver>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<GenerationOutput> {
+    let attn_budget = crate::memory_strategy::attention_budget_from_memory(memory)?;
+    let decode_cap = crate::memory_strategy::selected_decode_cap(memory)?;
+    let _ = crate::memory_strategy::transformer_window_from_memory(memory)?;
     if job.driving_frames.is_empty() {
         return Err(CandleError::Msg(
             "scail2: a driving video is required".into(),
@@ -441,43 +457,45 @@ pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
                 .reshape((16, lat_t, lat_h, lat_w))?;
 
         // --- denoise (plain CFG, clean-history pinned) ---
-        let latent = denoise_segment(
-            &phase,
-            seg_count,
-            &noise,
-            history_latent.as_ref(),
-            cancel,
-            on_progress,
-            |i, x, latent| {
-                let t = sched.timestep(i);
-                let mut inp = Scail2Inputs {
-                    x,
-                    ref_latent: &conditioning.ref_latent,
-                    ref_masks: &ref_masks,
-                    pose_latent: &pose_latent,
-                    driving_masks: &driving_masks,
-                    history_mask: history_mask.as_ref(),
-                    additional_ref_latent: conditioning.additional_ref_latent.as_ref(),
-                    additional_ref_masks: conditioning.additional_ref_masks.as_ref(),
-                    clip_fea: &conditioning.clip_fea,
-                    context: &conditioning.context,
-                    t,
-                    replace_flag: job.replace_flag,
-                };
-                let pred_cond = comps.dit.forward(&inp)?;
-                let pred = if cfg_disabled {
-                    pred_cond
-                } else {
-                    if cancel.is_cancelled() {
-                        return Err(CandleError::Canceled);
-                    }
-                    inp.context = &conditioning.context_null;
-                    let pred_uncond = comps.dit.forward(&inp)?;
-                    cfg_combine(&pred_uncond, &pred_cond, job.guidance)?
-                };
-                Ok(sched.step(&pred, latent)?)
-            },
-        )?;
+        let latent = crate::common::with_scail2_attn_scores_budget(attn_budget, || {
+            denoise_segment(
+                &phase,
+                seg_count,
+                &noise,
+                history_latent.as_ref(),
+                cancel,
+                on_progress,
+                |i, x, latent| {
+                    let t = sched.timestep(i);
+                    let mut inp = Scail2Inputs {
+                        x,
+                        ref_latent: &conditioning.ref_latent,
+                        ref_masks: &ref_masks,
+                        pose_latent: &pose_latent,
+                        driving_masks: &driving_masks,
+                        history_mask: history_mask.as_ref(),
+                        additional_ref_latent: conditioning.additional_ref_latent.as_ref(),
+                        additional_ref_masks: conditioning.additional_ref_masks.as_ref(),
+                        clip_fea: &conditioning.clip_fea,
+                        context: &conditioning.context,
+                        t,
+                        replace_flag: job.replace_flag,
+                    };
+                    let pred_cond = comps.dit.forward(&inp)?;
+                    let pred = if cfg_disabled {
+                        pred_cond
+                    } else {
+                        if cancel.is_cancelled() {
+                            return Err(CandleError::Canceled);
+                        }
+                        inp.context = &conditioning.context_null;
+                        let pred_uncond = comps.dit.forward(&inp)?;
+                        cfg_combine(&pred_uncond, &pred_cond, job.guidance)?
+                    };
+                    Ok(sched.step(&pred, latent)?)
+                },
+            )
+        })?;
         active.finish()?;
 
         // --- decode this segment → pixels; stitch + carry history ---
@@ -486,9 +504,14 @@ pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
         if seg_idx + 1 == seg_count {
             on_progress(Progress::Decoding);
         }
-        let video = comps
-            .vae
-            .decode_with_cancel(&latent.reshape((1, 16, lat_t, lat_h, lat_w))?, cancel)?; // [1,3,T_out,H,W]
+        let z5 = latent.reshape((1, 16, lat_t, lat_h, lat_w))?;
+        let video = if decode_cap.is_some() {
+            comps
+                .vae
+                .decode_budgeted_with_cancel_and_tile_cap(&z5, cancel, decode_cap)?
+        } else {
+            comps.vae.decode_with_cancel(&z5, cancel)?
+        }; // [1,3,T_out,H,W]
         let (_, vc, vt, vh, vw) = video.dims5()?;
         let seg_video = video.reshape((vc, vt, vh, vw))?; // [3,T_out,H,W]
         let t_out = seg_video.dim(1)?;

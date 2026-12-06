@@ -813,3 +813,69 @@ fn v2v_source_and_strength_condition_generation() {
         "MODEL_INFERENCE_BODY_COMPLETED ar_generate::v2v_source_and_strength_condition_generation"
     );
 }
+
+/// SW-7440 (OPT-13 AC2): resident `CausalKreaTransformer` vs S+D+A+T optimized
+/// (`WanTransformer::from_weights_deferred` + `WanBlockStream(window=1)` + chunked 3D causal
+/// attention) must match across multi-chunk AR video generation.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn resident_and_sdat_deferred_chunked_video_forward_match() {
+    let cfg = tiny_cfg();
+    let raw = native_random_map(&cfg);
+    let sanitized_map =
+        mlx_gen_krea_realtime::convert::sanitize_krea_realtime_transformer(raw.clone()).unwrap();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("dit.safetensors");
+    Array::save_safetensors(sanitized_map, None, &path).expect("save sanitized dit");
+
+    let resident =
+        CausalKreaTransformer::new(load_krea_realtime_transformer(raw, &cfg).unwrap(), &cfg);
+
+    let weights = mlx_gen::weights::Weights::from_file(&path).expect("open dit");
+    let mut deferred_wan =
+        mlx_gen_wan::WanTransformer::from_weights_deferred(&weights, &cfg.wan).expect("deferred");
+    let stream = mlx_gen_wan::residency::WanBlockStream::new(
+        mlx_gen::WeightsSource::File(path),
+        cfg.wan.clone(),
+        &[],
+    )
+    .expect("stream");
+    deferred_wan
+        .attach_block_stream(stream, 1, no_cancel())
+        .expect("attach block stream");
+    let mut optimized = CausalKreaTransformer::new(deferred_wan, &cfg);
+    optimized.set_attention_budget(mlx_gen::attention::AttentionBudget::from_score_elements(
+        16, true,
+    ));
+
+    let ctx = det_fill(
+        &[cfg.wan.text_len as i32, cfg.wan.text_dim as i32],
+        99,
+        0.2,
+        0.0,
+    )
+    .as_dtype(Dtype::Float32)
+    .unwrap();
+    let p = ArGenParams {
+        seed: 7,
+        steps: Some(2),
+        num_latent_frames: 4,
+        latent_height: 4,
+        latent_width: 4,
+        fps: 16,
+        memory: Default::default(),
+    };
+    let res_latents =
+        generate_latents(&resident, &cfg, &ctx, &p, &no_cancel(), &mut sink()).unwrap();
+    let opt_latents =
+        generate_latents(&optimized, &cfg, &ctx, &p, &no_cancel(), &mut sink()).unwrap();
+    let diff = max_abs_diff(&res_latents, &opt_latents);
+    assert!(
+        diff < 1e-4,
+        "mlx-gen-krea-realtime resident vs deferred+chunked max_abs_diff={diff}"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED ar_generate::resident_and_sdat_deferred_chunked_video_forward_match"
+    );
+}

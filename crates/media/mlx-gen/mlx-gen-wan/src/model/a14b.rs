@@ -118,18 +118,44 @@ impl Wan14b {
     /// / packed ADDITIVE install after it), and quantize if requested — polling `cancel` between
     /// every stage and flushing MLX's buffer cache via
     /// [`mlx_gen::gen_core::weight_plan::SlotSwapGuard`] if cancelled or errored mid-load.
-    pub(super) fn build_expert_staged_cancelable(
+    pub(super) fn build_expert_staged_with_memory(
         &self,
         which: MoeExpert,
         cancel: &CancelFlag,
+        attn_budget: mlx_gen::attention::AttentionBudget,
+        block_window: Option<usize>,
     ) -> Result<(WanTransformer, Option<WanLoraReport>)> {
-        self.build_expert_staged_cancelable_with_cleanup(which, cancel, mlx_rs::memory::clear_cache)
+        self.build_expert_staged_cancelable_with_memory_and_cleanup(
+            which,
+            cancel,
+            attn_budget,
+            block_window,
+            mlx_rs::memory::clear_cache,
+        )
     }
 
+    #[cfg(test)]
     pub(super) fn build_expert_staged_cancelable_with_cleanup(
         &self,
         which: MoeExpert,
         cancel: &CancelFlag,
+        cleanup: impl FnOnce(),
+    ) -> Result<(WanTransformer, Option<WanLoraReport>)> {
+        self.build_expert_staged_cancelable_with_memory_and_cleanup(
+            which,
+            cancel,
+            mlx_gen::attention::AttentionBudget::UNBOUNDED,
+            None,
+            cleanup,
+        )
+    }
+
+    fn build_expert_staged_cancelable_with_memory_and_cleanup(
+        &self,
+        which: MoeExpert,
+        cancel: &CancelFlag,
+        attn_budget: mlx_gen::attention::AttentionBudget,
+        block_window: Option<usize>,
         cleanup: impl FnOnce(),
     ) -> Result<(WanTransformer, Option<WanLoraReport>)> {
         let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(cleanup);
@@ -151,7 +177,7 @@ impl Wan14b {
             &mut hooks,
         )?;
         cancel.check_or(|| Error::Canceled)?;
-        let mut w = Weights::from_file_cancelable(path, cancel)?;
+        let mut w = Weights::from_file_cancelable(&path, cancel)?;
         cancel.check_or(|| Error::Canceled)?;
         let prequantized = cfg.quantization.is_some();
         mlx_gen::video_execution::policy(
@@ -161,14 +187,25 @@ impl Wan14b {
         let has_adapters = !self.adapters.is_empty();
         // DENSE bf16 snapshot: FOLD this expert's LoRA/LoKr into the weights BEFORE building (fold,
         // then `spec.quantize` may quantize the merged weight) — mirrors `merge_adapters`, per expert.
-        let fold_report = if !prequantized && has_adapters {
-            let report = merge_wan_adapters(&mut w, &self.adapters, which)?;
-            cancel.check_or(|| Error::Canceled)?;
-            Some(report)
+        let (mut dit, fold_report) = if let Some(window) = block_window.filter(|_| !has_adapters) {
+            let stream = crate::residency::WanBlockStream::new(
+                WeightsSource::File(path),
+                cfg.clone(),
+                &self.adapters,
+            )?;
+            let mut dit = WanTransformer::from_weights_deferred(&w, cfg)?;
+            dit.attach_block_stream(stream, window, cancel.clone())?;
+            (dit, None)
         } else {
-            None
+            let fold_report = if !prequantized && has_adapters {
+                let report = merge_wan_adapters(&mut w, &self.adapters, which)?;
+                cancel.check_or(|| Error::Canceled)?;
+                Some(report)
+            } else {
+                None
+            };
+            (WanTransformer::from_weights(&w, cfg)?, fold_report)
         };
-        let mut dit = WanTransformer::from_weights(&w, cfg)?;
         drop(w);
         cancel.check_or(|| Error::Canceled)?;
         if let Some(q) = self.quant {
@@ -185,6 +222,7 @@ impl Wan14b {
         } else {
             fold_report
         };
+        dit.set_attention_budget(attn_budget);
         guard.commit();
         Ok((dit, report))
     }
@@ -311,6 +349,8 @@ impl Wan14b {
         boundary_timestep: f32,
         init_noise: &Array,
         y: Option<&Array>,
+        attn_budget: mlx_gen::attention::AttentionBudget,
+        block_window: Option<usize>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
@@ -395,7 +435,12 @@ impl Wan14b {
             |st| {
                 cancel.check_or(|| Error::Canceled)?;
                 (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (dit, report) = self.build_expert_staged_cancelable(MoeExpert::High, cancel)?;
+                let (dit, report) = self.build_expert_staged_with_memory(
+                    MoeExpert::High,
+                    cancel,
+                    attn_budget,
+                    block_window,
+                )?;
                 cancel.check_or(|| Error::Canceled)?;
                 high_report.set(report);
                 Ok(dit)
@@ -406,7 +451,12 @@ impl Wan14b {
             |st| {
                 cancel.check_or(|| Error::Canceled)?;
                 (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (dit, report) = self.build_expert_staged_cancelable(MoeExpert::Low, cancel)?;
+                let (dit, report) = self.build_expert_staged_with_memory(
+                    MoeExpert::Low,
+                    cancel,
+                    attn_budget,
+                    block_window,
+                )?;
                 cancel.check_or(|| Error::Canceled)?;
                 low_report.set(report);
                 // Both experts' reports are now known → run the cross-expert zero-match guard before
@@ -762,6 +812,8 @@ mod a14b_cancel_tests {
                 5.0,
                 875.0,
                 &init,
+                None,
+                mlx_gen::attention::AttentionBudget::UNBOUNDED,
                 None,
                 &cancel,
                 &mut on_progress,

@@ -108,7 +108,78 @@ pub fn validate_active_request(
 }
 
 pub fn staged(request: &GenerationRequest) -> bool {
-    request.memory.is_some_and(|memory| memory.stage_residency)
+    request.memory.is_some_and(|memory| {
+        memory.stage_residency || memory.chunk_attention || memory.stream_transformer_blocks
+    })
+}
+
+/// Resolve ladder rung 3's [`mlx_gen::attention::AttentionBudget`] from the request's memory
+/// carrier (`SW-7440`). Returns [`AttentionBudget::UNBOUNDED`] when chunked attention is not
+/// requested.
+pub(crate) fn attention_budget_from_request(
+    request: &GenerationRequest,
+) -> mlx_gen::Result<mlx_gen::attention::AttentionBudget> {
+    let Some(memory) = request.memory else {
+        return Ok(mlx_gen::attention::AttentionBudget::UNBOUNDED);
+    };
+    if !memory.chunk_attention {
+        if memory.attention_chunk_size.is_some() {
+            return Err(mlx_gen::Error::Unsupported(
+                "Wan attention_chunk_size requires chunk_attention".to_owned(),
+            ));
+        }
+        return Ok(mlx_gen::attention::AttentionBudget::UNBOUNDED);
+    }
+    let size = memory
+        .attention_chunk_size
+        .unwrap_or(gen_core_memory_wan::ATTENTION_CHUNK_SIZES[0]);
+    if !gen_core_memory_wan::ATTENTION_CHUNK_SIZES.contains(&size) {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "Wan attention_chunk_size {size} is outside {:?}",
+            gen_core_memory_wan::ATTENTION_CHUNK_SIZES
+        )));
+    }
+    Ok(mlx_gen::attention::AttentionBudget::from_score_elements(
+        u64::from(size),
+        true,
+    ))
+}
+
+/// Resolve ladder rung 4's transformer block window size from the request's memory carrier
+/// (`SW-7440`). Returns `Ok(None)` when block streaming is not requested.
+pub(crate) fn transformer_window_from_request(
+    request: &GenerationRequest,
+) -> mlx_gen::Result<Option<usize>> {
+    let Some(memory) = request.memory else {
+        return Ok(None);
+    };
+    if !memory.stream_transformer_blocks {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(mlx_gen::Error::Unsupported(
+                "Wan transformer window parameters require stream_transformer_blocks".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(comp) = memory.transformer_window_component {
+        if !gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS.contains(&comp) {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "Wan transformer_window_component {comp:?} is outside {:?}",
+                gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS
+            )));
+        }
+    }
+    let window = memory
+        .transformer_window_size
+        .unwrap_or(gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES[0]);
+    if !gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES.contains(&window) {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "Wan transformer_window_size {window} is outside {:?}",
+            gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES
+        )));
+    }
+    Ok(Some(window as usize))
 }
 
 /// The configured request may stage a normally resident load. Generation and both
@@ -138,6 +209,8 @@ pub fn decode_tiling(
             true,
         );
     };
+    let _ = attention_budget_from_request(request)?;
+    let _ = transformer_window_from_request(request)?;
     if !memory.tile_vae_decode {
         if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
             return Err(mlx_gen::Error::Unsupported(
@@ -150,16 +223,6 @@ pub fn decode_tiling(
             frames as i32,
             true,
         );
-    }
-    if memory.chunk_attention
-        || memory.stream_transformer_blocks
-        || memory.attention_chunk_size.is_some()
-        || memory.transformer_window_size.is_some()
-        || memory.transformer_window_component.is_some()
-    {
-        return Err(mlx_gen::Error::Unsupported(
-            "Wan Attention/Transformer rungs are Missing".to_owned(),
-        ));
     }
     mlx_gen::request_scope::explicit_decode_tiling_with_law(
         "wan_i2v",
@@ -443,15 +506,8 @@ pub(crate) fn a14b_memory_contract_spec(
     };
     gen_core::RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: gen_core::RouteMemorySurfaceUniverse::Custom(
-            crate::memory_strategy::WAN_RESIDENT_EAGER_SURFACE_SELECTORS,
-        ),
-        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MLX_STANDARD,
         staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
         codec: gen_core::RouteCodecMemorySpec::TilingSupported {
@@ -464,15 +520,28 @@ pub(crate) fn a14b_memory_contract_spec(
             absent_when_component: None,
         },
         pid_decode: None,
-        attention: gen_core::RouteAttentionMemorySpec::Missing,
-        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: gen_core_memory_wan::ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES,
+            components: gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::ExplicitResident,
         formula: gen_core::RouteMemoryFormulaSpec {
             mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: A14B_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
             include_decode_tile_when_implemented: false,
@@ -644,6 +713,20 @@ fn a14b_valid_fixtures(
         context.selection.parameters.decode_overlap =
             gen_core_memory_wan::DECODE_OVERLAPS.first().copied();
     }
+    if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
+        context.selection.parameters.attention_chunk_size =
+            gen_core_memory_wan::ATTENTION_CHUNK_SIZES.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
+        context.selection.parameters.transformer_window_size =
+            gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES
+                .first()
+                .copied();
+        context.selection.parameters.transformer_window_component =
+            gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS
+                .first()
+                .copied();
+    }
     contract.validate_selection(&context.selection)?;
     let mut fixture = gen_core::MemoryBehaviorFixture::new(context);
     fixture.request.prompt = format!("weights-free MLX {provider_id} memory behavior");
@@ -741,7 +824,11 @@ a14b_registration!(i2v_14b, crate::model::MODEL_ID_I2V_14B);
 
 pub fn selected_strategy(request: &GenerationRequest) -> MemoryStrategy {
     request.memory.map_or(MemoryStrategy::Resident, |memory| {
-        if memory.tile_vae_decode {
+        if memory.stream_transformer_blocks {
+            MemoryStrategy::BoundedTransformerResidency
+        } else if memory.chunk_attention {
+            MemoryStrategy::BoundedAttention
+        } else if memory.tile_vae_decode {
             MemoryStrategy::BoundedDecode
         } else if memory.stage_residency {
             MemoryStrategy::StagedResidency

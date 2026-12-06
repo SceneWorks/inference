@@ -129,7 +129,9 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts);
     #[cfg(feature = "cuda")]
     {
-        bindings = bindings.with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION);
+        bindings = bindings
+            .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
+            .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION);
     }
 
     candle_gen::gen_core::RouteRecord {
@@ -682,6 +684,14 @@ impl Scail2 {
     }
 
     fn load_components(&self) -> CResult<Components> {
+        self.load_components_with_memory(None, &candle_gen::gen_core::CancelFlag::default())
+    }
+
+    fn load_components_with_memory(
+        &self,
+        block_window: Option<usize>,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> CResult<Components> {
         let te_vb = match self.layout {
             SnapshotLayout::SharedMlxTier => shared_umt5_vb(&self.root, &self.device)?,
             SnapshotLayout::LegacyComponents => {
@@ -689,7 +699,12 @@ impl Scail2 {
             }
         };
         let te = Umt5Encoder::new(&TextEncoderConfig::umt5_xxl(), te_vb)?;
-        let dit = Scail2Dit::new(self.transformer_vb()?, &self.config)?;
+        let dit_vb = self.transformer_vb()?;
+        let dit = if let Some(window) = block_window.filter(|_| self.adapters.is_empty()) {
+            Scail2Dit::new_deferred(dit_vb, &self.config, window, cancel.clone())?
+        } else {
+            Scail2Dit::new(dit_vb, &self.config)?
+        };
         let vae_vb = match self.layout {
             SnapshotLayout::SharedMlxTier => shared_vae_vb(&self.root, &self.device)?,
             SnapshotLayout::LegacyComponents => component_vb(&self.root, &self.device, "vae")?,
@@ -1327,14 +1342,36 @@ impl Scail2 {
             segment_overlap: SEGMENT_OVERLAP,
         };
         let te_cfg = TextEncoderConfig::umt5_xxl();
-        crate::generate::generate_with_observer(
-            || self.components(),
-            &te_cfg,
-            &job,
-            &req.cancel,
-            observer,
-            on_progress,
-        )
+        let staged = crate::memory_strategy::staged_from_memory(req.memory);
+        let block_window = crate::memory_strategy::transformer_window_from_memory(req.memory)?;
+        if staged || block_window.is_some() {
+            let out = crate::generate::generate_with_observer_and_memory(
+                || {
+                    self.load_components_with_memory(block_window, &req.cancel)
+                        .map(Arc::new)
+                },
+                &te_cfg,
+                &job,
+                req.memory,
+                &req.cancel,
+                observer,
+                on_progress,
+            );
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
+            out
+        } else {
+            crate::generate::generate_with_observer_and_memory(
+                || self.components(),
+                &te_cfg,
+                &job,
+                req.memory,
+                &req.cancel,
+                observer,
+                on_progress,
+            )
+        }
     }
 }
 

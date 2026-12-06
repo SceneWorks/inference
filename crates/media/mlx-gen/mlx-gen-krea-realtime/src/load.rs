@@ -549,6 +549,20 @@ pub(crate) fn load_transformer_weights(
     Ok((transformer, quant))
 }
 
+pub(crate) fn load_transformer_weights_deferred(
+    raw: &Weights,
+    cfg: &KreaRealtimeConfig,
+) -> Result<(WanTransformer, Option<WanQuant>, WanModelConfig)> {
+    let mut weights = sanitize_transformer_weights(raw)?;
+    let quant = probe_packed_quant(&weights, &cfg.wan)?;
+    let mut wan = cfg.wan.clone();
+    wan.quantization = quant;
+    verify_transformer_weights(&mut weights, &wan)?;
+    let transformer = WanTransformer::from_weights_deferred(&weights, &wan)?;
+    weights.materialize_accessed()?;
+    Ok((transformer, quant, wan))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

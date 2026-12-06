@@ -312974,5 +312974,203 @@
         }
       ]
     }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU deterministic/tiny Wan DiT/UMT5/VACE/VAE/LoRA/perceptual and packed/gguf learned fixtures; crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::resident_and_sdat_deferred_chunked_video_forward_match/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "mlx_gen_wan",
+    "target_kind": "lib",
+    "fqn": "residency::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/residency.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/residency.rs::residency::tests::resident_and_sdat_deferred_chunked_video_forward_match@9442482ee03f935094a6b55ed8aa0f26d684e1cd7437ba00d5db0185ef28acb6"
+    }
+  },
+  {
+    "package": "candle-gen-scail2",
+    "target": "candle_gen_scail2",
+    "target_kind": "lib",
+    "fqn": "model::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+    "source": "crates/media/candle-gen/candle-gen-scail2/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_scail2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+    "configuration_source": "crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::resident_and_sdat_deferred_chunked_video_forward_match/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-scail2",
+    "target": "mlx_gen_scail2",
+    "target_kind": "lib",
+    "fqn": "model::tests::resident_and_sdat_deferred_chunked_video_forward_match",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_scail2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-scail2/src/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-scail2/src/model.rs::model::tests::resident_and_sdat_deferred_chunked_video_forward_match@3a218bff0d31a122264504a10e9729bf8f8c0fcfc2d67c3640615f252628deb8"
+    }
+  },
+  {
+    "package": "mlx-gen-krea-realtime",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ar_generate::resident_and_sdat_deferred_chunked_video_forward_match",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::resident_and_sdat_deferred_chunked_video_forward_match@0161a879e04042cbc7f29691a52c678783e1f4c132025beef9dcdb3806382c1d"
+    }
   }
 ]

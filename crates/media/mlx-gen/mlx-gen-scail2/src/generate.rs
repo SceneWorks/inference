@@ -49,10 +49,14 @@ use crate::{ProviderVae, VAE_TILING};
 const NUM_TRAIN_TIMESTEPS: usize = 1000;
 
 fn decode_tiling(
+    memory: Option<mlx_gen::gen_core::GenerationMemory>,
     height: i32,
     width: i32,
     out_frames: i32,
 ) -> Result<Option<mlx_gen::tiling::TilingConfig>> {
+    if let Some(cfg) = crate::memory_strategy::explicit_decode_tiling(memory)? {
+        return Ok(Some(cfg));
+    }
     capped_z16_quality_overlap(
         height,
         width,
@@ -359,6 +363,11 @@ pub(crate) fn generate_observed(
         }
     }
     let cfg_disabled = job.guidance <= 1.0;
+    let staged_residency = crate::memory_strategy::staged_from_memory(job.memory);
+    let attn_budget = crate::memory_strategy::attention_budget_from_memory(job.memory)?;
+    let block_window = crate::memory_strategy::transformer_window_from_memory(job.memory)?;
+    // Validate explicit decode tiling parameters up front before opening weights.
+    let _ = crate::memory_strategy::explicit_decode_tiling(job.memory)?;
     // Experimental bf16 compute opt-in (sc-5681; see the DiT block below). Read once here so the
     // per-segment NaN guard (F-096) keys off the same flag.
     let compute_bf16 = crate::compute_bf16_opt_in();
@@ -459,25 +468,42 @@ pub(crate) fn generate_observed(
         MlxExecPolicy::new().materialize(&f)?;
         f
     };
+    if staged_residency {
+        mlx_rs::memory::clear_cache();
+    }
 
     // --- DiT (bf16 production compute; optional Q4/Q8 load-time quant, sc-5445) ---
     let load_dit = || -> Result<Scail2Dit> {
-        let mut w = Weights::from_file(root.join("dit.safetensors"))?;
-        // sc-5684: merge any lightx2v diff-patch ("lightning") LoRA(s) into the dense weights *before*
-        // building + quantizing — `.diff`/`.diff_b`/low-rank factors fold uniformly into the raw
-        // `{stem}.weight`/`.bias` map (handling the qk-norms, the affine LayerNorms, every bias, and
-        // the full-rank `head.head` delta the residual host can't reach), with the in_dim-36 vanilla
-        // `patch_embedding` deliberately skipped (shape-incompatible) and surfaced loudly.
-        if !diff_patch.is_empty() {
-            let report = crate::lora::merge_diff_patch_adapters(&mut w, &diff_patch)?;
-            crate::lora::report_outcome(&report, crate::pipeline::MODEL_ID)?;
-            mlx_gen::video_execution::adapter_stack(
-                "scail2_diff_patch_adapters",
-                serde_json::json!({"outcome":format!("{report:?}")}),
-                report.merged_weights + report.merged_biases,
+        let dit_path = root.join("dit.safetensors");
+        let mut w = Weights::from_file(&dit_path)?;
+        let mut d = if let Some(window) =
+            block_window.filter(|_| diff_patch.is_empty() && residual.is_empty())
+        {
+            let stream = crate::model::Scail2BlockStream::new(
+                mlx_gen::WeightsSource::File(dit_path),
+                cfg.clone(),
             );
-        }
-        let mut d = Scail2Dit::from_weights(&w, cfg)?;
+            let mut dit = Scail2Dit::from_weights_deferred(&w, cfg)?;
+            dit.attach_block_stream(stream, window, cancel.clone())?;
+            dit
+        } else {
+            // sc-5684: merge any lightx2v diff-patch ("lightning") LoRA(s) into the dense weights *before*
+            // building + quantizing — `.diff`/`.diff_b`/low-rank factors fold uniformly into the raw
+            // `{stem}.weight`/`.bias` map (handling the qk-norms, the affine LayerNorms, every bias, and
+            // the full-rank `head.head` delta the residual host can't reach), with the in_dim-36 vanilla
+            // `patch_embedding` deliberately skipped (shape-incompatible) and surfaced loudly.
+            if !diff_patch.is_empty() {
+                let report = crate::lora::merge_diff_patch_adapters(&mut w, &diff_patch)?;
+                crate::lora::report_outcome(&report, crate::pipeline::MODEL_ID)?;
+                mlx_gen::video_execution::adapter_stack(
+                    "scail2_diff_patch_adapters",
+                    serde_json::json!({"outcome":format!("{report:?}")}),
+                    report.merged_weights + report.merged_biases,
+                );
+            }
+            Scail2Dit::from_weights(&w, cfg)?
+        };
+        d.set_attention_budget(attn_budget);
         // f32 matmul compute (sc-5681). The bf16 path overflows to NaN at long sequences: traced to a
         // bf16 quantized-matmul (the self-attention `o` projection is the first to blow up — its
         // SDPA input is clean at max ~15 — but f32-ing only `o` just moves the overflow to the next
@@ -574,7 +600,7 @@ pub(crate) fn generate_observed(
                 observer.as_deref_mut(),
             )?)
         };
-        let dit = match &mut dit {
+        let dit_ref = match &mut dit {
             Some(dit) => dit,
             None => dit.insert(load_dit()?),
         };
@@ -665,7 +691,7 @@ pub(crate) fn generate_observed(
                     t,
                     replace_flag: job.replace_flag,
                 };
-                let pred_cond = dit.forward(&inp)?;
+                let pred_cond = dit_ref.forward(&inp)?;
                 let pred = if cfg_disabled {
                     pred_cond
                 } else {
@@ -673,7 +699,7 @@ pub(crate) fn generate_observed(
                         return Err(Error::Canceled);
                     }
                     inp.context = &context_null;
-                    let pred_uncond = dit.forward(&inp)?;
+                    let pred_uncond = dit_ref.forward(&inp)?;
                     cfg_combine(&pred_uncond, &pred_cond, job.guidance)?
                 };
                 sched.step(&pred, latent)
@@ -694,6 +720,9 @@ pub(crate) fn generate_observed(
         // sc-5681: release the MLX buffer cache before the VAE decode. The decode is the heaviest
         // phase (Metal conv scratch ~2× its MLX-active), so the cache retained from preprocessing +
         // denoise (~35 GB) would otherwise stack under it — measured 832×480/5s footprint 111 → 76 GB.
+        if staged_residency && seg_idx + 1 == num_segments {
+            dit = None;
+        }
         mlx_rs::memory::clear_cache();
         if let Some(active) = active {
             active.finish()?;
@@ -736,7 +765,7 @@ pub(crate) fn generate_observed(
                 let out_height = z_shape[3] * VAE_TILING.spatial_scale;
                 let out_width = z_shape[4] * VAE_TILING.spatial_scale;
                 // `Err` is the catchable over-budget signal (raised before the decode, not as a SIGKILL).
-                let cfg = decode_tiling(out_height, out_width, out_frames)?;
+                let cfg = decode_tiling(job.memory, out_height, out_width, out_frames)?;
                 mlx_gen::video_execution::policy(
                     "scail2_decode",
                     serde_json::json!({"tiling":format!("{cfg:?}"),"segment":seg_idx,"latent_shape":z_shape}),
@@ -1170,7 +1199,7 @@ mod tests {
     #[test]
     fn decode_tiling_retains_scail2s_half_tile_overlap() {
         std::env::set_var("WAN_VAE_BUDGET_GIB", "10");
-        let cfg = decode_tiling(384, 640, 84)
+        let cfg = decode_tiling(None, 384, 640, 84)
             .unwrap()
             .expect("the measured SCAIL-2 row must tile at 10 GiB");
         std::env::remove_var("WAN_VAE_BUDGET_GIB");

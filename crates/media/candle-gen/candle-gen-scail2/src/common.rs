@@ -85,6 +85,26 @@ pub(crate) fn rms(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
         .to_dtype(dt)
 }
 
+thread_local! {
+    /// SW-7440: explicit per-request scores-element chunk budget for BoundedAttention (see
+    /// [`with_scail2_attn_scores_budget`]).
+    static SCAIL2_ATTN_SCORES_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// SW-7440: run `f` with an explicit scores-element attention chunk budget on this thread,
+/// restoring the previous budget on exit and unwind. `None` uses [`candle_gen::ATTN_SCORES_BUDGET`].
+pub fn with_scail2_attn_scores_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCAIL2_ATTN_SCORES_BUDGET.set(self.0);
+        }
+    }
+    let _restore = Restore(SCAIL2_ATTN_SCORES_BUDGET.replace(budget));
+    f()
+}
+
 /// Scaled-dot-product attention. `q,k,v`: `[B, H, S*, d]`; softmax upcast to f32.
 ///
 /// i32-overflow guard (sc-9116): the packed video-DiT scores `[B, H, S, S]` (S = target+ref+pose+mask
@@ -94,6 +114,10 @@ pub(crate) fn rms(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
 /// exact f32-upcast `softmax_last_dim`.
 pub(crate) fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
     let dt = q.dtype();
+    let budget = SCAIL2_ATTN_SCORES_BUDGET
+        .get()
+        .filter(|&b| b > 0)
+        .unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
     candle_gen::sdpa_budgeted_bhsd(
         q,
         k,
@@ -101,7 +125,7 @@ pub(crate) fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Ten
         scale,
         None,
         |s| softmax_last_dim(&s.to_dtype(DType::F32)?)?.to_dtype(dt),
-        candle_gen::ATTN_SCORES_BUDGET,
+        budget,
     )
 }
 

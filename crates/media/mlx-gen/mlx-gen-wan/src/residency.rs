@@ -73,6 +73,9 @@ pub struct WanBlockStream {
     /// Ladder rung 3, replayed onto each materialized block so a rung-3 + rung-4 composition executes
     /// the same attention on the streamed path as on the resident one.
     attn_budget: AttentionBudget,
+    /// Optional key normalizer applied to each opened lazy [`Weights`] view before block loading
+    /// (used by Krea Realtime when loading raw/unconverted checkpoints through `WanBlockStream`).
+    key_sanitizer: Option<fn(&mut Weights) -> Result<()>>,
 }
 
 impl WanBlockStream {
@@ -100,7 +103,15 @@ impl WanBlockStream {
             cfg,
             quant_bits: None,
             attn_budget: AttentionBudget::UNBOUNDED,
+            key_sanitizer: None,
         })
+    }
+
+    /// Attach a key-normalizing transform executed on every freshly opened lazy view before blocks
+    /// are materialized (e.g. Krea Realtime's `sanitize_transformer_weights`).
+    pub fn with_key_sanitizer(mut self, sanitizer: fn(&mut Weights) -> Result<()>) -> Self {
+        self.key_sanitizer = Some(sanitizer);
+        self
     }
 
     /// The stack depth this stream materializes — read from the model config, never a constant, so a
@@ -122,10 +133,14 @@ impl WanBlockStream {
     /// Open a fresh lazy view of the stack's weights. Called once per window by
     /// [`mlx_gen::block_residency::run_windowed`].
     pub fn open(&self) -> Result<Weights> {
-        match &self.source {
-            WeightsSource::Dir(dir) => Weights::from_dir(dir),
-            WeightsSource::File(file) => Weights::from_file(file),
+        let mut w = match &self.source {
+            WeightsSource::Dir(dir) => Weights::from_dir(dir)?,
+            WeightsSource::File(file) => Weights::from_file(file)?,
+        };
+        if let Some(sanitize) = self.key_sanitizer {
+            sanitize(&mut w)?;
         }
+        Ok(w)
     }
 
     /// Materialize block `index` out of `view`, quantized and budgeted exactly like its resident twin,
@@ -403,6 +418,53 @@ mod tests {
         }
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED residency::tests::a_windowed_forward_is_bit_identical_to_the_resident_one");
+    }
+
+    /// SW-7440 (OPT-13 AC2): resident vs S+D+A+T optimized (`from_weights_deferred` +
+    /// `attach_block_stream(window=1)` via `MlxBlockStack` + chunked 3D attention via
+    /// `AttentionBudget::from_score_elements`) must match on multi-frame synthetic video latents.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_and_sdat_deferred_chunked_video_forward_match() {
+        let cfg = tiny_cfg();
+        let weights = Weights::from_file(fixture()).expect("fixture");
+        let resident = crate::WanTransformer::from_weights(&weights, &cfg).expect("resident");
+        let mut optimized =
+            crate::WanTransformer::from_weights_deferred(&weights, &cfg).expect("deferred");
+        let stream =
+            WanBlockStream::new(WeightsSource::File(fixture()), cfg.clone(), &[]).expect("stream");
+        optimized
+            .attach_block_stream(stream, 1, CancelFlag::new())
+            .expect("attach block stream");
+        optimized.set_attention_budget(AttentionBudget::from_score_elements(16, true));
+
+        let ctx = weights.require("ctx_cond").expect("ctx_cond").clone();
+        let embedded = resident.embed_text(&ctx).expect("embed_text");
+        let cross_res = resident.prepare_cross_kv(&embedded).expect("cross res");
+        let cross_opt = optimized.prepare_cross_kv(&embedded).expect("cross opt");
+
+        let frame = weights.require("init_noise").expect("init_noise").clone();
+        // Stack 2 frames along axis 1 (`[C, 2, H, W]`) so multi-frame 3D RoPE + chunked attention
+        // genuinely splits query blocks.
+        let video_latent = mlx_rs::ops::concatenate_axis(&[&frame, &frame], 1).expect("2 frames");
+        let (tokens, grid) = resident
+            .patch_embed_tokens(&video_latent)
+            .expect("patch_embed_tokens");
+        let (cos, sin) = resident.prepare_rope(grid).expect("rope");
+
+        let res_out = resident
+            .forward_packed(&tokens, 500.0, &cross_res, &cos, &sin)
+            .expect("resident forward");
+        let opt_out = optimized
+            .forward_packed(&tokens, 500.0, &cross_opt, &cos, &sin)
+            .expect("optimized forward");
+        let diff = mlx_gen::testing::max_abs_diff(&res_out, &opt_out);
+        assert!(
+            diff < 1e-4,
+            "mlx-gen-wan resident vs deferred+chunked max_abs_diff={diff}"
+        );
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED residency::tests::resident_and_sdat_deferred_chunked_video_forward_match");
     }
 
     /// A plan or a stream sized for a different stack is refused rather than silently walking a

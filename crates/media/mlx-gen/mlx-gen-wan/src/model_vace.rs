@@ -385,6 +385,7 @@ pub(crate) fn route_vace() -> mlx_gen::gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::wan_vace_weight_plan("wan_vace_mlx")),
                 ..Default::default()
             },
             output: mlx_gen::gen_core::OutputSurface {
@@ -741,14 +742,39 @@ impl WanVace {
         )?;
 
         // --- Stage 3: load the VACE DiT, embed contexts, CFG denoise ---
+        let sequential = crate::i2v_memory_strategy::staged(req);
+        if sequential {
+            mlx_rs::memory::clear_cache();
+        }
+        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
+        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
         let latents = {
             let mut w = load_vace_transformer_weights(&self.root)?;
-            // LoRA/LoKr (sc-3439): merge the diffusers-named adapters onto the dense bf16 weight map
-            // BEFORE building the transformer and BEFORE quantizing — the fork order (a LoRA folds
-            // into the dense weight, then `spec.quantize` quantizes the merged result). No-op without
-            // adapters (the weight map stays byte-identical).
-            self.merge_adapters(&mut w)?;
-            let mut dit = WanVaceTransformer::from_weights(&w, &self.config, Dtype::Bfloat16)?;
+            let mut dit = if let Some(window) = block_window.filter(|_| self.adapters.is_empty()) {
+                let path = vace_transformer_weights_path(&self.root);
+                let source = if path.is_file() {
+                    WeightsSource::File(path)
+                } else {
+                    WeightsSource::Dir(path)
+                };
+                let stream = crate::vace::WanVaceBlockStream::new(
+                    source,
+                    self.config.clone(),
+                    Dtype::Bfloat16,
+                );
+                let mut dit =
+                    WanVaceTransformer::from_weights_deferred(&w, &self.config, Dtype::Bfloat16)?;
+                dit.attach_block_stream(stream, window, req.cancel.clone())?;
+                dit
+            } else {
+                // LoRA/LoKr (sc-3439): merge the diffusers-named adapters onto the dense bf16 weight map
+                // BEFORE building the transformer and BEFORE quantizing — the fork order (a LoRA folds
+                // into the dense weight, then `spec.quantize` quantizes the merged result). No-op without
+                // adapters (the weight map stays byte-identical).
+                self.merge_adapters(&mut w)?;
+                WanVaceTransformer::from_weights(&w, &self.config, Dtype::Bfloat16)?
+            };
+            drop(w);
             // Q4/Q8 (sc-3440): quantize the DiT `_quantize_predicate` surface in place after the dense
             // build (the diffusers VACE snapshot ships dense bf16 — no pre-quantized VACE snapshot).
             mlx_gen::video_execution::policy(
@@ -758,6 +784,7 @@ impl WanVace {
             if let Some(q) = self.quantize {
                 dit.quantize(q.bits(), None)?;
             }
+            dit.set_attention_budget(attn_budget);
             let total = prep.steps as u32;
             let mut on_step = |i: usize| {
                 on_progress(Progress::Step {
@@ -782,6 +809,9 @@ impl WanVace {
             )?
         };
 
+        if sequential {
+            mlx_rs::memory::clear_cache();
+        }
         // Stage 4: drop reference frames + z16-VAE decode → RGB8 (shared with the dual-expert path).
         vace_decode_tail(&self.root, base, latents, &prep, req, on_progress)
     }
@@ -879,6 +909,9 @@ pub(crate) fn route_vace_fun() -> mlx_gen::gen_core::RouteRecord {
         mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_fun_dit_moe").with_expert_switching(),
     );
     route.structure.residency.supports_sequential_offload = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::wan_vace_weight_plan(
+        "wan2_2_vace_fun_14b_mlx",
+    ));
     route.defaults.shift = Some(12.0);
     route.bindings = mlx_gen::gen_core::RouteBindings::generator(descriptor_vace_fun, |spec| {
         load_vace_fun(spec).map_err(Into::into)
@@ -941,6 +974,8 @@ impl WanVaceFun {
     fn build_expert_staged(
         &self,
         expert: MoeExpert,
+        attn_budget: mlx_gen::attention::AttentionBudget,
+        block_window: Option<usize>,
         cancel: &mlx_gen::CancelFlag,
     ) -> Result<(WanVaceTransformer, usize)> {
         let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(|| {
@@ -949,10 +984,27 @@ impl WanVaceFun {
         cancel.check_or(|| Error::Canceled)?;
         let mut weights = load_vace_fun_expert_weights_cancelable(&self.root, expert, cancel)?;
         cancel.check_or(|| Error::Canceled)?;
-        let applied = self.merge_expert_adapters(&mut weights, expert)?;
-        cancel.check_or(|| Error::Canceled)?;
-        let mut transformer =
-            WanVaceTransformer::from_weights(&weights, &self.config, Dtype::Bfloat16)?;
+        let (mut transformer, applied) = if let Some(window) =
+            block_window.filter(|_| self.adapters.is_empty())
+        {
+            let path = vace_fun_expert_weights_path(&self.root, expert);
+            let source = if path.is_file() {
+                WeightsSource::File(path)
+            } else {
+                WeightsSource::Dir(path)
+            };
+            let stream =
+                crate::vace::WanVaceBlockStream::new(source, self.config.clone(), Dtype::Bfloat16);
+            let mut dit =
+                WanVaceTransformer::from_weights_deferred(&weights, &self.config, Dtype::Bfloat16)?;
+            dit.attach_block_stream(stream, window, cancel.clone())?;
+            (dit, 0)
+        } else {
+            let applied = self.merge_expert_adapters(&mut weights, expert)?;
+            cancel.check_or(|| Error::Canceled)?;
+            let dit = WanVaceTransformer::from_weights(&weights, &self.config, Dtype::Bfloat16)?;
+            (dit, applied)
+        };
         cancel.check_or(|| Error::Canceled)?;
         mlx_gen::video_execution::policy(
             "vace_staged_expert_weights",
@@ -967,6 +1019,7 @@ impl WanVaceFun {
             mlx_gen::memory_probe::clear_cache();
             cancel.check_or(|| Error::Canceled)?;
         }
+        transformer.set_attention_budget(attn_budget);
         guard.commit();
         Ok((transformer, applied))
     }
@@ -986,6 +1039,8 @@ impl WanVaceFun {
         ctx_cond: &Array,
         ctx_uncond: Option<&Array>,
         init_noise: &Array,
+        attn_budget: mlx_gen::attention::AttentionBudget,
+        block_window: Option<usize>,
         cancel: &mlx_gen::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
@@ -1068,7 +1123,8 @@ impl WanVaceFun {
             |state| {
                 cancel.check_or(|| Error::Canceled)?;
                 (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (transformer, applied) = self.build_expert_staged(MoeExpert::High, cancel)?;
+                let (transformer, applied) =
+                    self.build_expert_staged(MoeExpert::High, attn_budget, block_window, cancel)?;
                 high_applied.set(applied);
                 Ok(transformer)
             },
@@ -1076,7 +1132,8 @@ impl WanVaceFun {
             |state| {
                 cancel.check_or(|| Error::Canceled)?;
                 (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (transformer, applied) = self.build_expert_staged(MoeExpert::Low, cancel)?;
+                let (transformer, applied) =
+                    self.build_expert_staged(MoeExpert::Low, attn_budget, block_window, cancel)?;
                 low_applied.set(applied);
                 if !self.adapters.is_empty() && high_applied.get() + low_applied.get() == 0 {
                     return Err(Error::Msg(format!(
@@ -1268,6 +1325,8 @@ impl WanVaceFun {
         let base = &self.config.base;
         let offload = crate::i2v_memory_strategy::effective_offload(self.offload_policy, req);
         let sequential = offload == OffloadPolicy::Sequential;
+        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
+        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
 
         // sc-4986 / sc-12459 (F-008) — fail fast (catchable) if the DiT-denoise stage won't fit,
         // BEFORE the UMT5 encode, the VAE conditioning encode, and the 27–54 GB dual-expert load.
@@ -1332,6 +1391,8 @@ impl WanVaceFun {
                 &prep.context,
                 prep.context_null.as_ref(),
                 &prep.init_noise,
+                attn_budget,
+                block_window,
                 &req.cancel,
                 on_progress,
             )?
@@ -1376,6 +1437,8 @@ impl WanVaceFun {
                 low_dit.quantize(q.bits(), None)?;
                 req.cancel.check_or(|| Error::Canceled)?;
             }
+            high_dit.set_attention_budget(attn_budget);
+            low_dit.set_attention_budget(attn_budget);
             guard.commit();
             let boundary_timestep = base.boundary * base.num_train_timesteps as f32;
             let total = prep.steps as u32;

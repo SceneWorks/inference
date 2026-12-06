@@ -73,6 +73,7 @@ struct VaceBlock {
 struct PreparedVaceCrossKv {
     vace_blocks: Vec<PreparedBlockCrossKv>,
     main_blocks: Vec<PreparedBlockCrossKv>,
+    deferred_context: Option<Tensor>,
 }
 
 impl VaceBlock {
@@ -118,6 +119,12 @@ impl VaceBlock {
     }
 }
 
+struct WanVaceDeferredBlockStream {
+    blocks_vb: VarBuilder<'static>,
+    window: usize,
+    cancel: CancelFlag,
+}
+
 /// The Wan-VACE DiT (Wan2.1-VACE-14B): the base Wan transformer plus the VACE control path. Reads
 /// diffusers tensor names directly (the VACE checkpoint ships diffusers layout). Runs bf16.
 pub struct WanVaceTransformer {
@@ -131,6 +138,7 @@ pub struct WanVaceTransformer {
     time_l2: QLinear,
     time_proj: QLinear,
     blocks: Vec<Block>,
+    block_stream: Option<WanVaceDeferredBlockStream>,
     vace_blocks: Vec<VaceBlock>,
     scale_shift_table: Tensor, // head [1,2,dim] f32
     proj_out: QLinear,         // head proj
@@ -193,6 +201,80 @@ impl WanVaceTransformer {
             time_l2,
             time_proj,
             blocks,
+            block_stream: None,
+            vace_blocks,
+            scale_shift_table,
+            proj_out,
+            cfg: cfg.clone(),
+            device: vb.device().clone(),
+            dtype: vb.dtype(),
+        })
+    }
+
+    /// Build the VACE DiT with **deferred main-block materialization** (`SW-7440`): embeds, VACE
+    /// hint blocks, and the output head stay resident while `blocks.*` stream `window` blocks at a
+    /// time onto `device` via [`candle_gen::block_stack::run_streamed`] with [`VaceHintInjector`].
+    pub fn new_deferred(
+        cfg: &WanVaceConfig,
+        vb: VarBuilder<'static>,
+        window: usize,
+        cancel: CancelFlag,
+    ) -> Result<Self> {
+        if window == 0 {
+            return Err(CoreError::Msg(
+                "wan-vace block-stream window must be >= 1".into(),
+            ));
+        }
+        let base = &cfg.base;
+        let dim = base.dim;
+        let (pt, ph, pw) = base.patch;
+
+        let (patch_w, patch_b) =
+            load_patch_conv(&vb, "patch_embedding", dim, base.in_channels, base.patch)?;
+        let (vace_patch_w, vace_patch_b) = load_patch_conv(
+            &vb,
+            "vace_patch_embedding",
+            dim,
+            cfg.vace_in_channels,
+            base.patch,
+        )?;
+
+        let ce = vb.pp("condition_embedder");
+        let text_l1 =
+            QLinear::linear_detect(base.text_dim, dim, &ce, "text_embedder.linear_1", true)?;
+        let text_l2 = QLinear::linear_detect(dim, dim, &ce, "text_embedder.linear_2", true)?;
+        let time_l1 =
+            QLinear::linear_detect(base.freq_dim, dim, &ce, "time_embedder.linear_1", true)?;
+        let time_l2 = QLinear::linear_detect(dim, dim, &ce, "time_embedder.linear_2", true)?;
+        let time_proj = QLinear::linear_detect(dim, 6 * dim, &ce, "time_proj", true)?;
+
+        let mut vace_blocks = Vec::with_capacity(cfg.vace_layers.len());
+        for j in 0..cfg.vace_layers.len() {
+            vace_blocks.push(VaceBlock::new(cfg, vb.pp("vace_blocks").pp(j), j == 0)?);
+        }
+
+        let proj_out =
+            QLinear::linear_detect(dim, base.out_channels * pt * ph * pw, &vb, "proj_out", true)?;
+        let scale_shift_table = vb
+            .get((1, 2, dim), "scale_shift_table")?
+            .to_dtype(DType::F32)?;
+
+        Ok(Self {
+            patch_w,
+            patch_b,
+            vace_patch_w,
+            vace_patch_b,
+            text_l1,
+            text_l2,
+            time_l1,
+            time_l2,
+            time_proj,
+            blocks: Vec::new(),
+            block_stream: Some(WanVaceDeferredBlockStream {
+                blocks_vb: vb.pp("blocks"),
+                window,
+                cancel,
+            }),
             vace_blocks,
             scale_shift_table,
             proj_out,
@@ -219,7 +301,7 @@ impl WanVaceTransformer {
         .transpose()?
         {
             crate::sc20686_observer::bind_cross_kv_geometry(
-                (self.vace_blocks.len() + self.blocks.len()) as u32,
+                (self.vace_blocks.len() + self.cfg.base.num_layers) as u32,
                 0,
                 0,
                 0,
@@ -227,17 +309,26 @@ impl WanVaceTransformer {
                 dtype,
             );
         }
+        let vace_blocks = self
+            .vace_blocks
+            .iter()
+            .map(|block| block.prepare_cross_kv(context))
+            .collect::<Result<Vec<_>>>()?;
+        if self.block_stream.is_some() {
+            return Ok(PreparedVaceCrossKv {
+                vace_blocks,
+                main_blocks: Vec::new(),
+                deferred_context: Some(context.clone()),
+            });
+        }
         Ok(PreparedVaceCrossKv {
-            vace_blocks: self
-                .vace_blocks
-                .iter()
-                .map(|block| block.prepare_cross_kv(context))
-                .collect::<Result<Vec<_>>>()?,
+            vace_blocks,
             main_blocks: self
                 .blocks
                 .iter()
                 .map(|block| block.prepare_cross_kv(context))
                 .collect::<Result<Vec<_>>>()?,
+            deferred_context: None,
         })
     }
 
@@ -367,7 +458,7 @@ impl WanVaceTransformer {
             )));
         }
         if cross_kv.vace_blocks.len() != self.vace_blocks.len()
-            || cross_kv.main_blocks.len() != self.blocks.len()
+            || (self.block_stream.is_none() && cross_kv.main_blocks.len() != self.blocks.len())
         {
             return Err(CoreError::Msg(
                 "wan-vace: prepared cross K/V does not match transformer".into(),
@@ -400,31 +491,56 @@ impl WanVaceTransformer {
             control_hs = new_control;
         }
 
-        // Main blocks driven by shared CandleBlockStack + VaceHintInjector (`SW-7007` / `SW-7008`).
+        // Main blocks driven by shared CandleBlockStack + VaceHintInjector (`SW-7007` / `SW-7008` / `SW-7440`).
         let mut vace_hook =
             VaceHintInjector::new(self.cfg.vace_layers.clone(), hints, scales.to_vec())
                 .map_err(|e| CoreError::Msg(e.to_string()))?;
         let stack = CandleBlockStack::new(self.block_stack_layout())
             .map_err(|e| CoreError::Msg(e.to_string()))?;
-        let cancel = CancelFlag::default();
-        let (x, _) = stack
-            .run_resident(
+        let (x, _) = if let Some(stream) = &self.block_stream {
+            let context = cross_kv.deferred_context.as_ref().ok_or_else(|| {
+                CoreError::Msg(
+                    "wan-vace: streamed transformer requires deferred cross-attention context"
+                        .into(),
+                )
+            })?;
+            candle_gen::block_stack::run_streamed(
+                &stack,
+                &self.device,
                 0,
-                &self.blocks,
-                &BlockStackConfig::resident_default(),
-                &cancel,
+                &BlockStackConfig::windowed(stream.window),
+                &stream.cancel,
                 x_tokens,
                 &mut vace_hook,
-                |blk, state, _kv, ctx| {
-                    let kv = &cross_kv.main_blocks[ctx.local_index];
-                    Ok(blk.forward_prepared(&state, &temb6, kv, cos, sin)?)
+                || Ok(stream.blocks_vb.clone()),
+                |vb, idx| Ok(Block::new(&self.cfg.base, vb.pp(idx))?),
+                |blk, state, _kv, _ctx| {
+                    let kv = blk.prepare_cross_kv(context)?;
+                    Ok(blk.forward_prepared(&state, &temb6, &kv, cos, sin)?)
                 },
             )
-            .map_err(|e| CoreError::Msg(e.to_string()))?;
+            .map_err(|e| CoreError::Msg(e.to_string()))?
+        } else {
+            let cancel = CancelFlag::default();
+            stack
+                .run_resident(
+                    0,
+                    &self.blocks,
+                    &BlockStackConfig::resident_default(),
+                    &cancel,
+                    x_tokens,
+                    &mut vace_hook,
+                    |blk, state, _kv, ctx| {
+                        let kv = &cross_kv.main_blocks[ctx.local_index];
+                        Ok(blk.forward_prepared(&state, &temb6, kv, cos, sin)?)
+                    },
+                )
+                .map_err(|e| CoreError::Msg(e.to_string()))?
+        };
         self.head(&x, &temb, grid)
     }
 
-    /// Declarative [`BlockStackLayout`] for this Wan-VACE transformer (`SW-7007` / `SW-7008`).
+    /// Declarative [`BlockStackLayout`] for this Wan-VACE transformer (`SW-7007` / `SW-7008` / `SW-7440`).
     pub fn block_stack_layout(&self) -> BlockStackLayout {
         BlockStackLayout::single_group(
             "wan_vace",
@@ -432,8 +548,9 @@ impl WanVaceTransformer {
                 "blocks",
                 "blocks.",
                 BlockGroupKind::CrossAttention,
-                self.blocks.len(),
-            ),
+                self.cfg.base.num_layers,
+            )
+            .with_streamable(true),
         )
     }
 

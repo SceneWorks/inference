@@ -266,22 +266,25 @@ impl Pipeline {
                 total,
             })
         };
-        let latents = denoise_vace(
-            &comps.dit,
-            &control,
-            &scales,
-            sampler,
-            steps,
-            shift,
-            guidance,
-            &ctx_pos,
-            ctx_neg.as_ref(),
-            &init_noise,
-            &cos,
-            &sin,
-            &req.cancel,
-            &mut on_step,
-        )?;
+        let attn_budget = crate::i2v_memory_strategy::selected_attention_budget(req)?;
+        let latents = crate::transformer::with_dit_attn_scores_budget(attn_budget, || {
+            denoise_vace(
+                &comps.dit,
+                &control,
+                &scales,
+                sampler,
+                steps,
+                shift,
+                guidance,
+                &ctx_pos,
+                ctx_neg.as_ref(),
+                &init_noise,
+                &cos,
+                &sin,
+                &req.cancel,
+                &mut on_step,
+            )
+        })?;
 
         // Drop the leading reference latent frames (diffusers `latents[:, :, num_reference_images:]`).
         let latents = if num_ref > 0 {
@@ -302,6 +305,171 @@ impl Pipeline {
             &req.cancel,
             decode_cap,
         )?;
+        let images = frames_to_images(&decoded)?;
+        crate::sc20686_observer::observe("post-run-release", 0, 0, 0);
+        Ok((images, fps))
+    }
+
+    /// Staged S+D+A+T render (`SW-7440`): load TE+VAE-encoder -> drop -> load/stream VACE DiT ->
+    /// drop -> reload VAE decoder, with explicit attention chunk budget and optional deferred
+    /// main-block streaming.
+    fn render_staged(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<(Vec<Image>, u32)> {
+        crate::sc20686_observer::observe("process-start", 0, 0, 0);
+        let clip = req
+            .control_clip()
+            .ok_or_else(|| CandleError::Msg("wan-vace: requires a ControlClip".into()))?;
+        let width = req.width;
+        let height = req.height;
+        let steps = req
+            .steps
+            .map(|s| s as usize)
+            .unwrap_or(DEFAULT_STEPS_VACE as usize);
+        let shift = req
+            .scheduler_shift
+            .map(|s| s as f64)
+            .unwrap_or(VACE_FLOW_SHIFT);
+        let sampler = Sampler::parse(req.sampler.as_deref());
+        let seed = req.seed.unwrap_or_else(gen_core::default_seed);
+        let guidance = req.guidance.unwrap_or(DEFAULT_GUIDANCE_VACE) as f64;
+        let cfg_disabled = guidance <= 1.0;
+        let fps = req.fps.unwrap_or(DEFAULT_FPS_VACE);
+
+        let control_video = self.preprocess_clip(clip.frames, width, height)?;
+        let mask = ((self.preprocess_clip(clip.mask, width, height)? + 1.0)? * 0.5)?;
+        let references: Vec<Tensor> = req
+            .conditioning
+            .iter()
+            .filter_map(|c| match c {
+                Conditioning::Reference { image, .. } => Some(image),
+                _ => None,
+            })
+            .map(|im| preprocess_i2v_image(im, width, height, &self.device))
+            .collect::<CResult<_>>()?;
+        let num_ref = references.len();
+
+        let sync = || -> CResult<()> {
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+        };
+
+        // Stage 1: UMT5 raw text encode, then drop TE.
+        let (pos_raw, neg_raw) = candle_gen::gen_core::with_prompt_encoding(
+            on_progress,
+            || -> std::result::Result<_, candle_gen::CandleError> {
+                let tok =
+                    crate::text_encode::build_umt5_tokenizer(&self.root, &self.te_cfg, "wan-vace")?;
+                let te =
+                    Umt5Encoder::new(&self.te_cfg, self.component_vb("text_encoder", ENC_DTYPE)?)?;
+                let pos = crate::text_encode::umt5_encode_padded(
+                    &tok,
+                    &self.te_cfg,
+                    &te,
+                    &req.prompt,
+                    &self.device,
+                    ENC_DTYPE,
+                    "wan-vace",
+                )?;
+                let neg = if cfg_disabled {
+                    None
+                } else {
+                    let neg_p = req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK);
+                    Some(crate::text_encode::umt5_encode_padded(
+                        &tok,
+                        &self.te_cfg,
+                        &te,
+                        neg_p,
+                        &self.device,
+                        ENC_DTYPE,
+                        "wan-vace",
+                    )?)
+                };
+                Ok((pos, neg))
+            },
+        )?;
+        sync()?;
+
+        // Stage 2: z16 VAE-encode control + mask, then drop VAE.
+        let control = {
+            let vae =
+                ProviderVae::new_with_encoder(&self.vae_cfg, self.component_vb("vae", VAE_DTYPE)?)?;
+            let patch_h = self.vace_cfg.base.patch.1;
+            let video_latents = prepare_video_latents(&vae, &control_video, &mask, &references)?;
+            let mask_latents = prepare_masks(&mask, patch_h, num_ref)?;
+            build_vace_control(&video_latents, &mask_latents)?
+        };
+        sync()?;
+
+        let (_, _, t_total, h_lat, w_lat) = control.dims5()?;
+        let scales = vace_control_scales(req, self.vace_cfg.vace_layers.len());
+        let (pt, ph, pw) = self.vace_cfg.base.patch;
+        let (ppf, pph, ppw) = (t_total / pt, h_lat / ph, w_lat / pw);
+        let (cos, sin) = WanRope::new(&self.vace_cfg.base).cos_sin(ppf, pph, ppw, &self.device)?;
+        let init_noise = create_noise(seed, Z_DIM, t_total, h_lat, w_lat, &self.device)?;
+
+        // Stage 3: load or stream VACE DiT -> denoise -> drop DiT.
+        let attn_budget = crate::i2v_memory_strategy::selected_attention_budget(req)?;
+        let block_window = crate::i2v_memory_strategy::selected_transformer_window(req)?;
+        let latents = {
+            let dit_vb = self.component_vb("transformer", DIT_DTYPE)?;
+            let dit = if let Some(window) = block_window {
+                WanVaceTransformer::new_deferred(
+                    &self.vace_cfg,
+                    dit_vb,
+                    window,
+                    req.cancel.clone(),
+                )?
+            } else {
+                WanVaceTransformer::new(&self.vace_cfg, dit_vb)?
+            };
+            let ctx_pos = dit.embed_text(&pos_raw)?;
+            let ctx_neg = neg_raw
+                .as_ref()
+                .map(|neg| dit.embed_text(neg))
+                .transpose()?;
+            let total = steps as u32;
+            let mut on_step = |i: usize| {
+                on_progress(Progress::Step {
+                    current: i as u32,
+                    total,
+                })
+            };
+            crate::transformer::with_dit_attn_scores_budget(attn_budget, || {
+                denoise_vace(
+                    &dit,
+                    &control,
+                    &scales,
+                    sampler,
+                    steps,
+                    shift,
+                    guidance,
+                    &ctx_pos,
+                    ctx_neg.as_ref(),
+                    &init_noise,
+                    &cos,
+                    &sin,
+                    &req.cancel,
+                    &mut on_step,
+                )
+            })?
+        };
+        sync()?;
+
+        let latents = if num_ref > 0 {
+            latents.narrow(2, num_ref, t_total - num_ref)?
+        } else {
+            latents
+        };
+
+        // Stage 4: reload z16 VAE decoder -> bounded decode.
+        let vae = ProviderVae::new(&self.vae_cfg, self.component_vb("vae", VAE_DTYPE)?)?;
+        let decode_cap = crate::i2v_memory_strategy::selected_decode_cap(req)?;
+        let decoded =
+            vae.decode_budgeted_with_cancel_and_tile_cap(&latents, &req.cancel, decode_cap)?;
         let images = frames_to_images(&decoded)?;
         crate::sc20686_observer::observe("post-run-release", 0, 0, 0);
         Ok((images, fps))
@@ -498,8 +666,13 @@ impl Generator for WanVaceGenerator {
         )
         .map_err(|error| gen_core::Error::Msg(format!("campaign activation: {error}")))?;
         let pipe = Pipeline::load(&self.root, &self.device);
-        let components = self.components(&pipe)?;
-        let (frames, fps) = match pipe.render(req, &components, on_progress) {
+        let render_result = if crate::i2v_memory_strategy::staged(req) {
+            pipe.render_staged(req, on_progress)
+        } else {
+            let components = self.components(&pipe)?;
+            pipe.render(req, &components, on_progress)
+        };
+        let (frames, fps) = match render_result {
             Ok(result) => result,
             Err(error) => {
                 crate::sc20686_observer::observe_cancelled();
@@ -606,6 +779,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[] as &[Quant],
+                plan: Some(crate::weight_plan::wan_vace_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()

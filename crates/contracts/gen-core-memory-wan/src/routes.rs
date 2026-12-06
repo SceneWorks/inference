@@ -146,18 +146,18 @@ impl WanI2vBackend {
         }
     }
 
-    pub(super) fn realization(self) -> MemoryBackendRealization {
+    pub(super) fn realization(self, streamable: bool) -> MemoryBackendRealization {
         match self {
             Self::Mlx => MemoryBackendRealization::MlxMetal {
-                bounded_wired_residency: false,
+                bounded_wired_residency: true,
                 lazy_or_mmap_materialization: true,
                 explicit_evaluation_and_synchronization: true,
                 cache_eviction: true,
             },
             Self::Candle => MemoryBackendRealization::CandleCuda {
                 device_residency: true,
-                host_backed_weights: false,
-                host_to_device_block_materialization: false,
+                host_backed_weights: streamable,
+                host_to_device_block_materialization: streamable,
                 block_materialization: gen_core::MemoryWindowMaterialization::DeviceFormatTransfer,
             },
         }

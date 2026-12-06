@@ -314,8 +314,11 @@ impl Wan {
                 )
             })
             .transpose()?;
+        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
+        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
         let latents = {
-            let mut w = Weights::from_file(self.root.join("model.safetensors"))?;
+            let model_path = self.root.join("model.safetensors");
+            let mut w = Weights::from_file(&model_path)?;
             // Adapter routing (sc-2683 / sc-2393 / sc-10045), two mutually-exclusive paths:
             //   • DENSE bf16 snapshot → FOLD LoRA/LoKr into the dense weights BEFORE building (the fork
             //     order: fold, then `spec.quantize` may quantize the merged weight). No-op w/o adapters.
@@ -327,16 +330,29 @@ impl Wan {
                 "wan_weight_tier",
                 serde_json::json!({"stored":format!("{:?}",self.config.quantization),"applied":format!("{:?}",self.quant)}),
             );
-            if !prequantized {
-                self.merge_adapters(&mut w)?;
-            }
-            let mut dit = WanTransformer::from_weights(&w, cfg)?;
+            let mut dit = if let Some(window) = block_window {
+                let stream = crate::residency::WanBlockStream::new(
+                    WeightsSource::File(model_path),
+                    cfg.clone(),
+                    &self.adapters,
+                )?;
+                let mut dit = WanTransformer::from_weights_deferred(&w, cfg)?;
+                dit.attach_block_stream(stream, window, req.cancel.clone())?;
+                dit
+            } else {
+                if !prequantized {
+                    self.merge_adapters(&mut w)?;
+                }
+                WanTransformer::from_weights(&w, cfg)?
+            };
+            drop(w);
             if let Some(q) = self.quant {
                 dit.quantize(q.bits(), None)?;
             }
-            if prequantized {
+            if prequantized && block_window.is_none() {
                 self.install_adapters_additive(&mut dit)?;
             }
+            dit.set_attention_budget(attn_budget);
             let ctx_cond = dit.embed_text(&context)?;
             let ctx_uncond = match &context_null {
                 Some(cn) => Some(dit.embed_text(cn)?),
