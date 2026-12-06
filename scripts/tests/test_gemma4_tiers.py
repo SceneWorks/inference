@@ -348,14 +348,16 @@ class DifferenceTests(unittest.TestCase):
                     self.assertEqual(record["different_in"], {**dict.fromkeys(tiers.PROTECTED, 0), part: 1})
                     self.assertEqual(record["different_tensors"][0]["change"], change)
 
-        # Adding an unexpected lm_head.weight also trips the token embedding guard.
-        passed, record = self.compare(
-            lambda shards: shards["model-00001-of-00002.safetensors"].update(
-                {"lm_head.weight": tensor("BF16", 8, 256, fill=b"h")}),
-            source_key="31b",
-        )
-        self.assertFalse(passed)
-        self.assertEqual(record["different_in"]["token embedding"], 1)
+        # Adding an unexpected lm_head.weight or model.language_model.lm_head.weight also trips the token embedding guard.
+        for head_name in ("lm_head.weight", "model.language_model.lm_head.weight"):
+            with self.subTest(head=head_name):
+                passed, record = self.compare(
+                    lambda shards, name=head_name: shards["model-00001-of-00002.safetensors"].update(
+                        {name: tensor("BF16", 8, 256, fill=b"h")}),
+                    source_key="31b",
+                )
+                self.assertFalse(passed)
+                self.assertEqual(record["different_in"]["token embedding"], 1)
 
 
 class BuildTests(unittest.TestCase):
@@ -574,6 +576,41 @@ class CheckTierTests(unittest.TestCase):
         with self.assertRaisesRegex(tiers.RequestError, "experts.down_proj.scales is BF16"):
             self.check("mlx", "q4", put(LAYER + "experts.down_proj.scales", tensor("BF16", 2, 4, 2)))
 
+    def test_check_config_quantization_covers_nested_lm_head_for_both_backends(self):
+        source = {
+            "model.language_model.embed_tokens.weight": {"dtype": "BF16", "shape": [8, 256]},
+            "model.language_model.lm_head.weight": {"dtype": "BF16", "shape": [8, 256]},
+        }
+        candle_ok = {
+            "tie_word_embeddings": False,
+            "quantization": {
+                "bits": 4,
+                "storage": "ggml",
+                "model.language_model.embed_tokens": {"bits": 8},
+                "model.language_model.lm_head": {"bits": 8},
+            },
+        }
+        tiers.check_config_quantization("q4", "candle", candle_ok, source)
+        candle_missing = json.loads(json.dumps(candle_ok))
+        del candle_missing["quantization"]["model.language_model.lm_head"]
+        with self.assertRaisesRegex(tiers.RequestError, "missing 8-bit model.language_model.lm_head override"):
+            tiers.check_config_quantization("q4", "candle", candle_missing, source)
+
+        mlx_ok = {
+            "tie_word_embeddings": False,
+            "quantization": {
+                "bits": 4,
+                "group_size": 64,
+                "language_model.model.embed_tokens": {"group_size": 64, "bits": 8},
+                "language_model.model.lm_head": {"group_size": 64, "bits": 8},
+            },
+        }
+        tiers.check_config_quantization("q4", "mlx", mlx_ok, source)
+        mlx_missing = json.loads(json.dumps(mlx_ok))
+        del mlx_missing["quantization"]["language_model.model.lm_head"]
+        with self.assertRaisesRegex(tiers.RequestError, "missing 8-bit language_model.model.lm_head override"):
+            tiers.check_config_quantization("q4", "mlx", mlx_missing, source)
+
 
 class VerifyTests(unittest.TestCase):
     def test_check_verified_tier_accepts_good_record_and_rejects_failures(self):
@@ -584,11 +621,13 @@ class VerifyTests(unittest.TestCase):
             tiers.documents(snap, "q4", "candle", {"repository": source_repo, "revision": source_rev})
             good_record = {
                 "load_seconds": 4.2,
+                "load": {"fallbacks": []},
                 "conversations": [{
                     "id": "describe",
                     "error": None,
                     "replies": [{
                         "text": "A red fox sits in the snow under soft daylight.",
+                        "decode": {"fallbacks": []},
                         "sample": {"generated_tokens": 12, "decode_tok_s": 42.5},
                     }],
                 }],
@@ -596,6 +635,19 @@ class VerifyTests(unittest.TestCase):
             res = tiers.check_verified_tier("q4", "31b", snap, good_record, 0)
             self.assertTrue(res["passed"])
             self.assertEqual(res["generated_tokens"], 12)
+
+            # Missing record.json must fail even if process exited 0.
+            self.assertFalse(tiers.check_verified_tier("q4", "31b", snap, None, 0)["passed"])
+
+            # Non-empty load.fallbacks must fail.
+            bad_load_fb = json.loads(json.dumps(good_record))
+            bad_load_fb["load"]["fallbacks"] = ["fell back to cpu"]
+            self.assertFalse(tiers.check_verified_tier("q4", "31b", snap, bad_load_fb, 0)["passed"])
+
+            # Non-empty decode.fallbacks must fail.
+            bad_decode_fb = json.loads(json.dumps(good_record))
+            bad_decode_fb["conversations"][0]["replies"][0]["decode"]["fallbacks"] = ["plain decode fallback"]
+            self.assertFalse(tiers.check_verified_tier("q4", "31b", snap, bad_decode_fb, 0)["passed"])
 
             bad_text = json.loads(json.dumps(good_record))
             bad_text["conversations"][0]["replies"][0]["text"] = "An empty blue sky."
@@ -605,6 +657,79 @@ class VerifyTests(unittest.TestCase):
 
             (snap / "LICENSE").unlink()
             self.assertFalse(tiers.check_verified_tier("q4", "31b", snap, good_record, 0)["passed"])
+
+    def test_verify_mlx_uses_shard_bytes_for_cap_not_2x_estimate_and_handles_corrupt_record(self):
+        rev = "c" * 40
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            snap = root / "bf16"
+            write_snapshot(snap, include_license=True)
+            source_repo, source_rev = tiers.SOURCES["31b"]["pin"].removeprefix("hub:").split("@")
+            tiers.documents(snap, "bf16", "mlx", {"repository": source_repo, "revision": source_rev})
+            output = root / "out"
+            output.mkdir()
+            tiers.write_json(output / "plan.json", {
+                "source": "31b",
+                "backend": "mlx",
+                "repository": "SceneWorks/gemma-4-31b-it-abliterated-v2-mlx",
+                "revision": rev,
+                "tiers": ["bf16"],
+                "snapshots": {"bf16": str(snap)},
+            })
+            tiers.write_json(output / "scenario.json", tiers.verify_scenario())
+
+            shard_bytes = 62 * tiers.GIB
+            estimate_payload = {"required_bytes": 2 * shard_bytes, "working_room_bytes": 4 * tiers.GIB}
+            captured_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                if len(cmd) >= 2 and cmd[1] == "estimate":
+                    return mock.Mock(returncode=0, stdout=json.dumps(estimate_payload))
+                # Write a valid record.json for the first run, then test corrupt record below.
+                rec_path = Path(cmd[-1])
+                if self._write_corrupt:
+                    rec_path.write_text("{truncated", encoding="utf-8")
+                else:
+                    tiers.write_json(rec_path, {
+                        "load_seconds": 3.0,
+                        "load": {"fallbacks": []},
+                        "conversations": [{
+                            "id": "describe",
+                            "error": None,
+                            "replies": [{
+                                "text": "A red fox on snow.",
+                                "decode": {"fallbacks": []},
+                                "sample": {"generated_tokens": 6, "decode_tok_s": 25.0},
+                            }],
+                        }],
+                    })
+                return mock.Mock(returncode=0)
+
+            self._write_corrupt = False
+            with mock.patch.object(tiers.qwen4_acceptance, "shard_bytes", return_value=shard_bytes), \
+                    mock.patch.object(tiers.subprocess, "run", side_effect=fake_run), \
+                    mock.patch("builtins.print"):
+                passed = tiers.verify(output, "mlx", Path("/fake/run_conversations"), 60, 45)
+            self.assertTrue(passed)
+            # 62 GiB on disk + 16 GiB margin = 78 GiB (NOT 110 GiB from 2x estimate).
+            guard_cmd = captured_cmds[1]
+            self.assertEqual(guard_cmd[3], "78")
+            run_json = tiers.read_json(output / "verify-bf16" / "run.json")
+            self.assertEqual(run_json["memory_cap_gib"], 78)
+            self.assertEqual(run_json["shard_bytes"], shard_bytes)
+            self.assertEqual(run_json["estimate"], estimate_payload)
+
+            # Corrupt/truncated record.json is caught cleanly and fails verification without crashing.
+            self._write_corrupt = True
+            with mock.patch.object(tiers.qwen4_acceptance, "shard_bytes", return_value=shard_bytes), \
+                    mock.patch.object(tiers.subprocess, "run", side_effect=fake_run), \
+                    mock.patch("builtins.print"):
+                passed = tiers.verify(output, "mlx", Path("/fake/run_conversations"), 60, 45)
+            self.assertFalse(passed)
+            verify_json = tiers.read_json(output / "verify.json")
+            self.assertFalse(verify_json["passed"])
+            self.assertFalse(verify_json["tiers"]["bf16"]["passed"])
 
 
 if __name__ == "__main__":

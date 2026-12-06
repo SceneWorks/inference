@@ -16,7 +16,8 @@ SceneWorks repository their tiers go to. A checkpoint without targets (``officia
 ``compare`` compares the source's tensors with Google's official Gemma 4 release, byte for byte,
 and writes ``DIFFERENCES_FROM_OFFICIAL.json``. It fails if any differing tensor is in the vision
 encoder (``model.vision_tower.*``), the vision projector (``model.embed_vision.*``) or the token
-embedding (``model.language_model.embed_tokens.weight``, ``lm_head.weight``). Shards the two
+embedding (``VOCABULARY``: ``model.language_model.embed_tokens.weight``, ``lm_head.weight``,
+``model.language_model.lm_head.weight``). Shards the two
 repositories store with the same Hub digest are not read. The record depends on nothing but the
 two pinned revisions, so one from an earlier run serves as well.
 
@@ -151,7 +152,7 @@ VISION_PREFIXES = ("model.vision_tower.", "model.embed_vision.")
 PROTECTED = {
     "vision encoder": lambda name: name.startswith("model.vision_tower."),
     "vision projector": lambda name: name.startswith("model.embed_vision."),
-    "token embedding": lambda name: name in {"model.language_model.embed_tokens.weight", "lm_head.weight"},
+    "token embedding": lambda name: name in VOCABULARY,
 }
 #: Footprint cap (GiB) when preparing a Gemma 4 tier with MLX (one 2.8 GB embedding + 4 GB chunk).
 PREPARE_CAP_GIB = 24
@@ -433,9 +434,13 @@ def check_config_quantization(tier: str, backend: str, config: dict[str, Any],
             if "model.language_model.embed_tokens.weight" in source \
                     and quant.get("model.language_model.embed_tokens") != {"bits": 8}:
                 raise RequestError(f"{tier}: config.json missing 8-bit embed_tokens override")
-            if "lm_head.weight" in source and not config.get("tie_word_embeddings", True) \
-                    and quant.get("lm_head") != {"bits": 8}:
-                raise RequestError(f"{tier}: config.json missing 8-bit lm_head override")
+            if not config.get("tie_word_embeddings", True):
+                for key, stem in (
+                    ("lm_head.weight", "lm_head"),
+                    ("model.language_model.lm_head.weight", "model.language_model.lm_head"),
+                ):
+                    if key in source and quant.get(stem) != {"bits": 8}:
+                        raise RequestError(f"{tier}: config.json missing 8-bit {stem} override")
     else:
         if quant.get("group_size") != 64:
             raise RequestError(f"{tier}: config.json quantization.group_size is {quant.get('group_size')!r}, not 64")
@@ -443,9 +448,12 @@ def check_config_quantization(tier: str, backend: str, config: dict[str, Any],
             if "model.language_model.embed_tokens.weight" in source \
                     and quant.get("language_model.model.embed_tokens") != {"group_size": 64, "bits": 8}:
                 raise RequestError(f"{tier}: config.json missing 8-bit language_model.model.embed_tokens override")
-            if "lm_head.weight" in source \
-                    and quant.get("language_model.lm_head") != {"group_size": 64, "bits": 8}:
-                raise RequestError(f"{tier}: config.json missing 8-bit language_model.lm_head override")
+            for key, stem in (
+                ("lm_head.weight", "language_model.lm_head"),
+                ("model.language_model.lm_head.weight", "language_model.model.lm_head"),
+            ):
+                if key in source and quant.get(stem) != {"group_size": 64, "bits": 8}:
+                    raise RequestError(f"{tier}: config.json missing 8-bit {stem} override")
         if isinstance(config.get("text_config"), dict) and config["text_config"].get("quantization") != quant:
             raise RequestError(f"{tier}: config.json text_config.quantization does not match top-level quantization")
 
@@ -722,9 +730,12 @@ def check_verified_tier(tier: str, source_key: str, snapshot: Path, record: dict
             {k: prov.get(k) for k in ("source_repo", "source_revision", "tier", "license")},
         )
     expect("run_conversations exited 0", returncode == 0, returncode)
+    expect("record.json was written and valid", record is not None, record is not None)
     text, generated, decode_tok_s, load_seconds = "", 0, None, None
     if record is not None:
         load_seconds = record.get("load_seconds")
+        load_fallbacks = (record.get("load") or {}).get("fallbacks") or []
+        expect("load reported no fallbacks", not load_fallbacks, load_fallbacks)
         convs = record.get("conversations") or []
         conv = convs[0] if convs else None
         expect("describe conversation finished without error", conv is not None and conv.get("error") is None,
@@ -733,6 +744,8 @@ def check_verified_tier(tier: str, source_key: str, snapshot: Path, record: dict
         expect("describe produced a reply", bool(replies), len(replies))
         if replies:
             reply = replies[0]
+            decode_fallbacks = (reply.get("decode") or {}).get("fallbacks") or []
+            expect("decode reported no fallbacks", not decode_fallbacks, decode_fallbacks)
             sample = reply.get("sample") or {}
             generated = sample.get("generated_tokens") or 0
             decode_tok_s = sample.get("decode_tok_s")
@@ -779,9 +792,9 @@ def verify(output: Path, backend: str, binary: Path, wait_minutes: float, run_mi
                 estimate=estimate)
             returncode = result["returncode"]
         else:
-            required = estimate.get("required_bytes") or qwen4_acceptance.shard_bytes(snapshot)
+            weight_bytes = qwen4_acceptance.shard_bytes(snapshot)
             cap = document.get("memory_cap_gib") or min(
-                VERIFY_MLX_MAX_CAP_GIB, max(24, -(-required // GIB) + VERIFY_MLX_MARGIN_GIB))
+                VERIFY_MLX_MAX_CAP_GIB, max(24, -(-weight_bytes // GIB) + VERIFY_MLX_MARGIN_GIB))
             print(f"verifying {tier} on MLX with footprint cap {cap} GiB", flush=True)
             guarded = [
                 sys.executable, "-I", str(REPOSITORY / "scripts/ci/mlx_tree_guard.py"),
@@ -796,10 +809,18 @@ def verify(output: Path, backend: str, binary: Path, wait_minutes: float, run_mi
                 "argv": guarded,
                 "returncode": returncode,
                 "memory_cap_gib": cap,
+                "shard_bytes": weight_bytes,
                 "estimate": estimate,
                 "guard": speculative_bench_campaign.guard_summary(log),
             })
-        record = read_json(record_path) if record_path.is_file() else None
+        record = None
+        if record_path.is_file():
+            try:
+                loaded = read_json(record_path)
+                if isinstance(loaded, dict):
+                    record = loaded
+            except json.JSONDecodeError:
+                record = None
         report["tiers"][tier] = check_verified_tier(tier, source_key, snapshot, record, returncode)
         report["passed"] = all(entry["passed"] for entry in report["tiers"].values())
         write_json(output / "verify.json", report)
