@@ -312,6 +312,12 @@ pub(crate) fn decoder_root(
         .layers_root
 }
 
+/// The checkpoint tensor a full load builds the embedding from — by the loader's own layout, for
+/// load admission.
+pub(crate) fn embed_source_key(cfg: &ModelConfig, has_key: impl Fn(&str) -> bool) -> String {
+    resolve_checkpoint_layout_from_keys(has_key, "", cfg, &EncoderLoadOptions::full()).embed_key
+}
+
 /// The checkpoint tensor a full load builds the LM head from — the embedding under a tied head —
 /// by the loader's own layout, for load admission.
 pub(crate) fn head_source_key(cfg: &ModelConfig, has_key: impl Fn(&str) -> bool) -> String {
@@ -647,11 +653,19 @@ enum MaskNarrowing {
     Explicit,
 }
 
-/// Token embeddings held either dense (resident on device or CPU-pinned) or quantized on the host
-/// via [`QEmbedding`] (gathering and dequantizing only unique requested rows per forward).
+/// Token embeddings held either dense (resident on device or CPU-pinned), device-resident Q8_0
+/// row-quantized ([`Q8RowEmbedding`], CUDA-graph capturable with zero host copy), or host-resident
+/// quantized via [`QEmbedding`] (gathering and dequantizing only unique requested rows per forward).
 enum TokenEmbedding {
     Dense(Tensor),
-    Quantized { inner: QEmbedding, params: u64 },
+    Q8 {
+        inner: crate::primitives::quant::Q8RowEmbedding,
+        params: u64,
+    },
+    Quantized {
+        inner: QEmbedding,
+        params: u64,
+    },
 }
 
 impl TokenEmbedding {
@@ -677,6 +691,21 @@ impl TokenEmbedding {
                 }
                 Ok(e)
             }
+            Self::Q8 { inner, .. } => {
+                let mut e = if input_ids.device().same_device(inner.device()) {
+                    __model_proof_output!(inner.forward(input_ids))?
+                } else {
+                    let ids_on_w = input_ids.to_device(inner.device())?;
+                    inner.forward(&ids_on_w)?
+                };
+                if !e.device().same_device(target_device) {
+                    e = e.to_device(target_device)?;
+                }
+                if e.dtype() != compute_dtype {
+                    e = e.to_dtype(compute_dtype)?;
+                }
+                Ok(e)
+            }
             Self::Quantized { inner, .. } => {
                 let mut e = inner.forward(input_ids)?;
                 if !e.device().same_device(target_device) {
@@ -690,16 +719,28 @@ impl TokenEmbedding {
         }
     }
 
-    fn device(&self, fallback: &Device) -> Device {
+    fn device(&self, _fallback: &Device) -> Device {
         match self {
             Self::Dense(t) => t.device().clone(),
-            Self::Quantized { .. } => fallback.clone(),
+            Self::Q8 { inner, .. } => inner.device().clone(),
+            Self::Quantized { .. } => Device::Cpu,
+        }
+    }
+
+    fn is_device_resident(&self, execution_device: &Device) -> bool {
+        match self {
+            Self::Dense(t) => t.device().same_device(execution_device),
+            Self::Q8 { inner, .. } => inner.device().same_device(execution_device),
+            Self::Quantized { .. } => false,
         }
     }
 
     fn record_census(&self, census: &mut WeightCensus) {
         match self {
             Self::Dense(t) => census.record_tensor(t),
+            Self::Q8 { inner, params } => {
+                census.record_packed(*params, inner.resident_bytes());
+            }
             Self::Quantized { inner, params } => {
                 if let Some(st) = inner.resident_storage() {
                     census.record_packed(*params, st.host_packed_bytes as u64);
@@ -1260,10 +1301,26 @@ impl CausalLm {
             let embed_tokens = if let Some(source) = w.plain(embed_key)? {
                 if is_ggml_block_tensor(source) {
                     loaded_any_quantized = true;
-                    let qt = from_ggml_block_tensor(source, &Device::Cpu)?;
-                    TokenEmbedding::Quantized {
-                        inner: QEmbedding::from_qtensor(qt, dtype)?,
-                        params: embed_params,
+                    let is_q8_stored = crate::primitives::quant::ggml_block_storage(
+                        source.dtype() == DType::U8,
+                        source.dims(),
+                    )
+                    .is_some_and(|(dt, _, _)| dt == candle_core::quantized::GgmlDType::Q8_0);
+                    if is_q8_stored {
+                        TokenEmbedding::Q8 {
+                            inner: crate::primitives::quant::Q8RowEmbedding::from_stored(
+                                embed_key,
+                                source,
+                                embed_device.unwrap_or(&device),
+                            )?,
+                            params: embed_params,
+                        }
+                    } else {
+                        let qt = from_ggml_block_tensor(source, &Device::Cpu)?;
+                        TokenEmbedding::Quantized {
+                            inner: QEmbedding::from_qtensor(qt, dtype)?,
+                            params: embed_params,
+                        }
                     }
                 } else if w.contains(&embed_scales_key) {
                     loaded_any_quantized = true;
@@ -1324,19 +1381,25 @@ impl CausalLm {
                                 TokenEmbedding::Dense(t) => {
                                     Projection::load_eligible(t.clone(), None, nvfp4)?
                                 }
-                                TokenEmbedding::Quantized { .. } => projection_from_weights(
-                                    w,
-                                    embed_key,
-                                    false,
-                                    weight_dtype,
-                                    format,
-                                    quant_mode,
-                                    Some(cfg.hidden_size as usize),
-                                    Some(&device),
-                                )?,
+                                TokenEmbedding::Q8 { .. } | TokenEmbedding::Quantized { .. } => {
+                                    let head_format = cfg.tensor_format(embed_key, format);
+                                    projection_from_weights(
+                                        w,
+                                        embed_key,
+                                        false,
+                                        weight_dtype,
+                                        head_format.as_ref(),
+                                        quant_mode,
+                                        Some(cfg.hidden_size as usize),
+                                        Some(&device),
+                                    )?
+                                }
                             },
                         };
-                    let dev = if matches!(embed_tokens, TokenEmbedding::Quantized { .. }) {
+                    let dev = if matches!(
+                        embed_tokens,
+                        TokenEmbedding::Q8 { .. } | TokenEmbedding::Quantized { .. }
+                    ) {
                         device.clone()
                     } else {
                         head_dev
@@ -1350,12 +1413,13 @@ impl CausalLm {
                         || w.plain(head_key)?.is_some_and(is_ggml_block_tensor);
                     let projection = if head_is_quant {
                         loaded_any_quantized = true;
+                        let head_format = cfg.tensor_format(head_key, format);
                         projection_from_weights(
                             w,
                             head_key,
                             false,
                             weight_dtype,
-                            format,
+                            head_format.as_ref(),
                             quant_mode,
                             Some(cfg.hidden_size as usize),
                             Some(head_dev),
@@ -1387,6 +1451,18 @@ impl CausalLm {
                 loaded_any_quantized,
             ))
         }?;
+        if let WeightsAccess::Consuming(wm) = &mut w_access {
+            if matches!(
+                embed_tokens,
+                TokenEmbedding::Q8 { .. } | TokenEmbedding::Quantized { .. }
+            ) {
+                wm.remove_tensor(&layout.embed_key);
+            }
+            if !cfg.tie_word_embeddings {
+                wm.remove_tensor(&layout.head_key);
+            }
+            wm.release_blocks();
+        }
         let decoder_root = &layout.layers_root;
 
         let qk_norm = cfg.has_qk_norm();
@@ -1407,24 +1483,26 @@ impl CausalLm {
                     dense_tensor(w, &key, weight_dtype, layer_target)
                 };
                 let proj = |key: String, expected_in_dim: Option<usize>| -> Result<Projection> {
+                    let eff_format = cfg.tensor_format(&key, format);
                     projection_from_weights(
                         w,
                         &key,
                         false,
                         weight_dtype,
-                        format,
+                        eff_format.as_ref(),
                         quant_mode,
                         expected_in_dim,
                         layer_target,
                     )
                 };
                 let proj_b = |key: String, expected_in_dim: Option<usize>| -> Result<Projection> {
+                    let eff_format = cfg.tensor_format(&key, format);
                     projection_from_weights(
                         w,
                         &key,
                         true,
                         weight_dtype,
-                        format,
+                        eff_format.as_ref(),
                         quant_mode,
                         expected_in_dim,
                         layer_target,
@@ -1855,12 +1933,14 @@ impl CausalLm {
                         {
                             debug_assert_priced(&gu_key, format);
                             debug_assert_priced(&down_key, format);
+                            let gu_format = cfg.tensor_format(&gu_key, format);
+                            let down_format = cfg.tensor_format(&down_key, format);
                             let gate_up = super::qwen35::stacked_expert_projections(
                                 w,
                                 &gu_key,
                                 weight_dtype,
                                 expert_dev,
-                                format,
+                                gu_format.as_ref(),
                                 quant_mode,
                                 [ne, 2 * mi, hidden],
                                 2,
@@ -1870,7 +1950,7 @@ impl CausalLm {
                                 &down_key,
                                 weight_dtype,
                                 expert_dev,
-                                format,
+                                down_format.as_ref(),
                                 quant_mode,
                                 [ne, hidden, mi],
                                 1,
@@ -2171,6 +2251,35 @@ impl CausalLm {
             layer.record(&mut census);
         }
         census
+    }
+
+    /// The body tier's quantization (excluding a prepared Gemma 4 tier's 8-bit vocabulary head).
+    pub(crate) fn resident_quantization(&self) -> core_llm::ResidentQuantization {
+        let mut projections = self.weight_census().projections;
+        if self.cfg.is_gemma4() {
+            if let Some(lm_head) = &self.lm_head {
+                if !self.cfg.stored_overrides.is_empty()
+                    || matches!(
+                        self.embed_tokens,
+                        TokenEmbedding::Q8 { .. } | TokenEmbedding::Quantized { .. }
+                    )
+                {
+                    let mut own = crate::primitives::projection::ProjectionCensus::default();
+                    own.record(&lm_head.projection);
+                    if own.ggml.count > 0 && projections.ggml.count > own.ggml.count {
+                        projections.ggml.count -= own.ggml.count;
+                        projections.ggml_8bit = projections.ggml_8bit.saturating_sub(own.ggml_8bit);
+                        projections.ggml_4bit = projections.ggml_4bit.saturating_sub(own.ggml_4bit);
+                    }
+                }
+            }
+        }
+        projections.resident_quantization()
+    }
+
+    /// Whether the token embedding stays resident on this decoder's execution device (zero DtoH copy).
+    pub(crate) fn embedding_on_device(&self) -> bool {
+        self.embed_tokens.is_device_resident(&self.device)
     }
 
     /// Number of decoder layers actually loaded (`cfg.num_layers` for a full load, or `max_layers`
@@ -4424,6 +4533,9 @@ impl StepModel for CausalLm {
     fn graph_support(&self) -> std::result::Result<(), &'static str> {
         if self.stack.is_host_streamed() {
             return Err("host_streamed");
+        }
+        if !self.embed_tokens.is_device_resident(&self.device) {
+            return Err("embedding_not_on_device");
         }
         if let Some(reason) = self.stack.layers().iter().find_map(|l| match &l.ffn {
             Ffn::Moe(m) => m.graph_refusal(),

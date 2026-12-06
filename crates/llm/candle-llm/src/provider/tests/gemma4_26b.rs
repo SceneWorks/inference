@@ -776,7 +776,7 @@ fn moe_routing_batch_matches_transformers_intermediates_and_logits() {
 /// Clone `tiny_26b_moe` to a tempdir with `moe_intermediate_size` doubled `16 -> 32` (GGML
 /// block-size aligned), preserving exact dense network function (`[gate, gate; up, up]` +
 /// `[0.5 * down, 0.5 * down]`). Optionally emit HF per-expert weights (`experts.{e}.*`).
-fn build_mi32_tiny_26b_snapshot(per_expert: bool) -> tempfile::TempDir {
+pub(super) fn build_mi32_tiny_26b_snapshot(per_expert: bool) -> tempfile::TempDir {
     let src = gemma4_testdata("tiny_26b_moe");
     let dst = tempfile::tempdir().unwrap();
     let mut cfg: serde_json::Value =
@@ -841,7 +841,7 @@ fn build_mi32_tiny_26b_snapshot(per_expert: bool) -> tempfile::TempDir {
     dst
 }
 
-fn assert_all_experts_quantized(model: &CausalLm, expected_bits: u32) {
+fn assert_all_experts_quantized(model: &CausalLm, expected_bits: u32, prepared_tier: bool) {
     assert!(
         model.is_quantized(),
         "quantized model must report quantized"
@@ -862,14 +862,32 @@ fn assert_all_experts_quantized(model: &CausalLm, expected_bits: u32) {
     }
     let census = model.weight_census();
     assert_eq!(
-        census.projections.resident_quantization(),
+        model.resident_quantization(),
         ResidentQuantization::Bits(expected_bits)
     );
     // 5 sliding layers * (q,k,v,o (4) + dense mlp (3) + 16 experts * 3 (48))
-    // + 1 full k_eq_v layer * (q,k,o (3) + dense mlp (3) + 48) = 5*55 + 54 = 329 GGML
-    // projections; tied dense lm_head accounts for the sole remaining dense projection.
-    assert_eq!(census.projections.ggml.count, 329);
-    assert_eq!(census.projections.dense.count, 1);
+    // + 1 full k_eq_v layer * (q,k,o (3) + dense mlp (3) + 48) = 5*55 + 54 = 329 body/expert
+    // projections. Prepared tiers store `embed_tokens` (and its tied `lm_head`) as 8-bit GGML
+    // blocks (`330` total GGML, `0` dense); load-time quantization keeps `embed_tokens`/head dense.
+    if prepared_tier {
+        assert_eq!(census.projections.ggml.count, 330);
+        assert_eq!(census.projections.dense.count, 0);
+        assert_eq!(
+            census.projections.ggml_8bit,
+            if expected_bits == 4 { 1 } else { 330 }
+        );
+        assert_eq!(
+            census.projections.ggml_4bit,
+            if expected_bits == 4 { 329 } else { 0 }
+        );
+    } else {
+        assert_eq!(
+            census.projections.resident_quantization(),
+            ResidentQuantization::Bits(expected_bits)
+        );
+        assert_eq!(census.projections.ggml.count, 329);
+        assert_eq!(census.projections.dense.count, 1);
+    }
 }
 
 /// AC2 + E3: Quantized Gemma 4 26B snapshots (load-time quantization, prepared stored-GGML stacked
@@ -901,7 +919,7 @@ fn quantized_experts_stay_quantized_in_memory_and_match_dense_outputs() {
     let Decoder::Causal(m_q8_load) = &q8_loaded.model else {
         panic!("expected CausalLm");
     };
-    assert_all_experts_quantized(m_q8_load, 8);
+    assert_all_experts_quantized(m_q8_load, 8, false);
     let mut c_load = m_q8_load.new_cache();
     let logits_q8_load = m_q8_load
         .decode_logits_all(&batch_ids, &mut c_load, 0)
@@ -924,7 +942,7 @@ fn quantized_experts_stay_quantized_in_memory_and_match_dense_outputs() {
     let Decoder::Causal(m_q8_stored) = &q8_stored.model else {
         panic!("expected CausalLm");
     };
-    assert_all_experts_quantized(m_q8_stored, 8);
+    assert_all_experts_quantized(m_q8_stored, 8, true);
     let stored_trace = m_q8_stored
         .debug_gemma4_layer0_batch_trace(&batch_ids)
         .unwrap();
@@ -1051,7 +1069,7 @@ fn quantized_experts_stay_quantized_in_memory_and_match_dense_outputs() {
     let Decoder::Causal(m_q8_pe) = &q8_pe.model else {
         panic!("expected CausalLm");
     };
-    assert_all_experts_quantized(m_q8_pe, 8);
+    assert_all_experts_quantized(m_q8_pe, 8, true);
     let mut c_pe = m_q8_pe.new_cache();
     let logits_q8_pe = m_q8_pe.decode_logits_all(&batch_ids, &mut c_pe, 0).unwrap();
     assert!(
@@ -1072,7 +1090,7 @@ fn quantized_experts_stay_quantized_in_memory_and_match_dense_outputs() {
     let Decoder::Causal(m_q4) = &q4.model else {
         panic!("expected CausalLm");
     };
-    assert_all_experts_quantized(m_q4, 4);
+    assert_all_experts_quantized(m_q4, 4, true);
     let q4_trace = m_q4.debug_gemma4_layer0_batch_trace(&batch_ids).unwrap();
     assert!(
         max_abs_diff(
@@ -1918,5 +1936,93 @@ fn tiny_26b_assistant_speculative_greedy_sampled_batch_and_auto() {
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_26b::tiny_26b_assistant_speculative_greedy_sampled_batch_and_auto"
+    );
+}
+
+/// SW-7410 model proof: prepared `q4` and `q8` snapshots of Gemma 4 31B dense and 26B-A4B MoE
+/// load without load-time quantization, keep 8-bit embeddings + BF16 vision + 4/8-bit body &
+/// experts, and complete multimodal image generation on the target device.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image() {
+    let refs_26b = load_reference_tensors(&Device::Cpu);
+    let img = tensor_to_image_ref(&refs_26b["moe_image.raw_rgb"]);
+
+    let mi32_26b = build_mi32_tiny_26b_snapshot(false);
+    let src_31b = gemma4_testdata("tiny_31b");
+
+    for (is_moe, src_dir, img) in [
+        (false, src_31b.as_path(), img.clone()),
+        (true, mi32_26b.path(), img),
+    ] {
+        for quant in [Quantize::Q4, Quantize::Q8] {
+            let bits = match quant {
+                Quantize::Q4 => 4u32,
+                Quantize::Q8 => 8u32,
+                _ => unreachable!(),
+            };
+            let tier_root = tempfile::tempdir().unwrap();
+            let tier_dir = tier_root.path().join("tier");
+            let prep = PrepareSpec::quantized(src_dir, &tier_dir, quant);
+            crate::prepare::prepare(&prep).unwrap();
+
+            // Load with default `LoadSpec::dense` (`cuda_graphs: None`) so CUDA exercises
+            // default graph capture cleanly over device-resident `Q8RowEmbedding`.
+            let load_spec = core_llm::LoadSpec::dense(tier_dir.display().to_string());
+            let provider = LlamaProvider::load(&load_spec).unwrap();
+            assert!(provider.gemma4_vision.is_some());
+            assert_eq!(
+                provider.load_record().target_quantization(),
+                ResidentQuantization::Bits(bits)
+            );
+            let Decoder::Causal(model) = &provider.model else {
+                panic!("expected CausalLm");
+            };
+            assert!(model.embedding_on_device());
+            if model.device().is_cuda() {
+                assert_eq!(model.graph_support(), Ok(()));
+                assert!(
+                    !provider
+                        .load_record()
+                        .fallbacks
+                        .iter()
+                        .any(|f| f.starts_with("cuda_graphs:")),
+                    "unexpected cuda_graphs fallback: {:?}",
+                    provider.load_record().fallbacks
+                );
+            }
+            assert!(model.is_quantized());
+            assert_eq!(
+                model.resident_quantization(),
+                ResidentQuantization::Bits(bits)
+            );
+            if is_moe {
+                assert_all_experts_quantized(model, bits, true);
+            } else {
+                let census = model.weight_census();
+                assert_eq!(census.projections.dense.count, 0);
+                assert_eq!(census.projections.ggml.count, 42);
+                assert_eq!(census.projections.ggml_8bit, if bits == 4 { 1 } else { 42 });
+                assert_eq!(census.projections.ggml_4bit, if bits == 4 { 41 } else { 0 });
+            }
+
+            let mut req = greedy_request(
+                vec![
+                    Content::text("Describe "),
+                    Content::Image(img.clone()),
+                    Content::text(" briefly."),
+                ],
+                4,
+            );
+            req.image_soft_token_budget = Some(ImageSoftTokenBudget::B70);
+            let out = provider.generate(&req, &mut |_| {}).unwrap();
+            assert!((1..=4).contains(&out.usage.generated_tokens));
+            assert!(out.usage.prompt_tokens > 10);
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_26b::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image"
     );
 }

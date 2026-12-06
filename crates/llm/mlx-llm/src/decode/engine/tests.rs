@@ -69,6 +69,7 @@ fn synthetic_llama_with(
         architecture: Architecture::Llama,
         max_position_embeddings: 0,
         quantization: None,
+        quantization_overrides: Default::default(),
         moe: None,
         attn_logit_softcap: None,
         final_logit_softcap: None,

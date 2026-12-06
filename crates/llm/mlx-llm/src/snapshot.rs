@@ -286,19 +286,80 @@ const QWEN35_EXPERT_GATE_UP_SUFFIX: &str = "mlp.experts.gate_up_proj";
 const QWEN35_EXPERT_DOWN_SUFFIX: &str = "mlp.experts.down_proj";
 
 /// Weight-key roots of VLM vision towers / projectors (JoyCaption's SigLIP + LLaVA projector,
-/// the Qwen3-VL ViT). Vision weights are never quantized at load time — their loaders are
-/// dense-only — so the snapshot writer keeps them dense too (a SigLIP `self_attn.q_proj.weight`
-/// would otherwise match the decoder suffixes).
-const VISION_ROOTS: [&str; 4] = [
+/// Qwen3-VL's ViT, Gemma 4's `vision_tower` + `embed_vision`). Vision weights are never quantized —
+/// every tier keeps them BF16.
+const VISION_ROOTS: [&str; 6] = [
     "vision_tower.",
+    "model.vision_tower.",
+    "model.embed_vision.",
     "model.visual.",
     "visual.",
     "multi_modal_projector.",
 ];
 
-/// Whether a weight key lives under a VLM vision tower / projector (kept dense).
+/// Whether a weight key lives under a VLM vision tower / projector (kept dense BF16).
 fn under_vision_root(key: &str) -> bool {
     VISION_ROOTS.iter().any(|r| key.starts_with(r))
+}
+
+/// Whether `key` is a Gemma 4 3-D stacked MoE expert bank (`layers.{i}.experts.gate_up_proj` or
+/// `layers.{i}.experts.down_proj`, without `.mlp.`).
+fn is_gemma4_stacked_expert(key: &str) -> bool {
+    !under_vision_root(key)
+        && !is_qwen35_stacked_expert(key)
+        && (key.ends_with(".experts.gate_up_proj") || key.ends_with(".experts.down_proj"))
+}
+
+/// Validate that a tensor's shape matches expected rank and `group_size` divisibility before any
+/// quantization kernel or staging write runs.
+fn validate_quantizable_shape(
+    key: &str,
+    shape: &[i32],
+    spec: QuantSpec,
+    expected_rank: Option<usize>,
+) -> Result<()> {
+    if let Some(rank) = expected_rank {
+        if shape.len() != rank {
+            return Err(Error::Unsupported(format!(
+                "cannot quantize projection `{key}` with shape {shape:?} (rank {}): expected a \
+                 rank-{rank} weight tensor",
+                shape.len()
+            )));
+        }
+    }
+    let in_dim = *shape.last().unwrap_or(&0);
+    if spec.group_size <= 0 || in_dim <= 0 || in_dim % spec.group_size != 0 {
+        return Err(Error::Unsupported(format!(
+            "cannot quantize `{key}` with shape {shape:?} at group_size {}: input dimension \
+             {in_dim} must be a positive multiple of group_size",
+            spec.group_size
+        )));
+    }
+    Ok(())
+}
+
+fn validate_gemma4_stacked_shape(
+    key: &str,
+    shape: &[i32],
+    moe: Option<(i32, i32, i32)>,
+    spec: QuantSpec,
+) -> Result<()> {
+    let (num_experts, inter, hidden) = moe.ok_or_else(|| {
+        Error::Unsupported(format!(
+            "cannot quantize stacked Gemma 4 expert tensor `{key}` without MoE config"
+        ))
+    })?;
+    let expected = if key.ends_with(".experts.gate_up_proj") {
+        [num_experts, 2 * inter, hidden]
+    } else {
+        [num_experts, hidden, inter]
+    };
+    if shape != expected {
+        return Err(Error::Config(format!(
+            "stacked `{key}` has shape {shape:?}; expected {expected:?} from config"
+        )));
+    }
+    validate_quantizable_shape(key, shape, spec, Some(3))
 }
 
 /// Whether a weight key is a quantization-eligible attention/MLP projection (packed Phi-3 / GLM-4
@@ -328,14 +389,21 @@ fn is_unrecognized_projection(key: &str, arr: &Array) -> bool {
     if under_vision_root(key) {
         return false;
     }
-    if ![".self_attn.", ".mlp.", ".linear_attn."]
-        .iter()
-        .any(|b| key.contains(b))
+    if ![
+        ".self_attn.",
+        ".mlp.",
+        ".linear_attn.",
+        ".experts.",
+        ".router.",
+    ]
+    .iter()
+    .any(|b| key.contains(b))
     {
         return false;
     }
     if key.ends_with("norm.weight")
         || key.ends_with(".mlp.gate.weight")
+        || key.ends_with(".router.proj.weight")
         || key.ends_with("shared_expert_gate.weight")
         || key.ends_with("linear_attn.in_proj_a.weight")
         || key.ends_with("linear_attn.in_proj_b.weight")
@@ -456,7 +524,10 @@ pub fn write_snapshot_tier(
                 "a fully quantized tier needs a body format (q4 or q8)".into(),
             ));
         }
-        if Architecture::from_config(&config).ok() != Some(Architecture::Qwen35) {
+        if !matches!(
+            Architecture::from_config(&config).ok(),
+            Some(Architecture::Qwen35 | Architecture::Gemma4)
+        ) {
             return Err(Error::Unsupported(
                 "a fully quantized tier (quantized lm_head / embed_tokens) is a qwen3_5 snapshot \
                  format; this architecture's loader reads one quantization format per snapshot"
@@ -467,28 +538,40 @@ pub fn write_snapshot_tier(
 
     let mut split_dims: Option<(i32, i32, i32)> = None; // (q_dim, kv_dim, intermediate)
     let mut qwen35_moe: Option<(i32, i32, i32)> = None; // (experts, expert_inter, hidden)
-    if quantize.is_some() {
+    let mut gemma4_moe: Option<(i32, i32, i32)> = None; // (experts, expert_inter, hidden)
+    let mut gemma4_tier = false;
+    if let Some(spec) = quantize {
         let arch = Architecture::from_config(&config)
             .map_err(|e| Error::Unsupported(format!("cannot quantize snapshot: {e}")))?;
+        gemma4_tier = arch == Architecture::Gemma4;
         if arch == Architecture::Qwen35 {
             let cfg = Qwen35Config::from_json(&config)?;
             qwen35_moe = cfg
                 .moe
                 .map(|moe| (moe.num_experts, moe.moe_intermediate_size, cfg.hidden_size));
+        } else if gemma4_tier {
+            let cfg = ModelConfig::from_json(&config)?;
+            gemma4_moe = cfg.gemma4_moe().map(|moe| {
+                (
+                    i32::try_from(moe.num_experts).unwrap_or(i32::MAX),
+                    moe.moe_intermediate_size,
+                    cfg.hidden_size,
+                )
+            });
         }
         // Both packed and ordinary recognized projections feed rank-2 quantization operations.
         // Validate the common invariant before dispatch so neither branch can reach MLX with an
         // opaque shape failure (and before any output directory is created).
-        if let Some((key, arr)) = tensors
-            .iter()
-            .find(|(key, arr)| (is_packed_projection(key) || is_projection(key)) && arr.ndim() != 2)
-        {
-            return Err(Error::Unsupported(format!(
-                "cannot quantize projection `{key}` with shape {:?} (rank {}): expected a \
-                 rank-2 weight matrix",
-                arr.shape(),
-                arr.ndim()
-            )));
+        for (key, arr) in &tensors {
+            if is_packed_projection(key) || is_projection(key) {
+                validate_quantizable_shape(key, arr.shape(), spec, Some(2))?;
+            } else if gemma4_tier && is_gemma4_stacked_expert(key) {
+                validate_gemma4_stacked_shape(key, arr.shape(), gemma4_moe, spec)?;
+            } else if (quantize_remaining && is_remaining_matrix(key))
+                || (gemma4_tier && is_vocabulary_matrix(key))
+            {
+                validate_quantizable_shape(key, arr.shape(), REMAINING_MATRIX_SPEC, Some(2))?;
+            }
         }
         // Splitting packed Phi-3 / GLM-4 tensors needs the config's head/intermediate dims, derived
         // through the same `ModelConfig` parse the loader uses so the split points are identical.
@@ -606,6 +689,12 @@ pub fn write_snapshot_tier(
                     quantized_projections += 1;
                 }
             }
+            Some(spec) if gemma4_tier && is_gemma4_stacked_expert(&key) => {
+                let w = read_then_cast(&arr)?;
+                drop(arr);
+                push_quantized(&mut out, &key, &w, spec)?;
+                quantized_projections += 1;
+            }
             Some(spec) if is_projection(&key) => {
                 let w = read_then_cast(&arr)?;
                 drop(arr);
@@ -613,18 +702,18 @@ pub fn write_snapshot_tier(
                 push_quantized(&mut out, base, &w, spec)?;
                 quantized_projections += 1;
             }
-            Some(_) if quantize_remaining && is_remaining_matrix(&key) => {
-                if arr.ndim() != 2 {
-                    return Err(Error::Unsupported(format!(
-                        "cannot quantize `{key}` with shape {:?}: expected a rank-2 matrix",
-                        arr.shape()
-                    )));
-                }
+            Some(_)
+                if (quantize_remaining && is_remaining_matrix(&key))
+                    || (gemma4_tier && is_vocabulary_matrix(&key)) =>
+            {
                 let w = read_then_cast(&arr)?;
                 drop(arr);
                 let base = key.strip_suffix(".weight").unwrap_or(&key);
                 push_quantized(&mut out, base, &w, REMAINING_MATRIX_SPEC)?;
                 remaining.push(base.to_string());
+            }
+            Some(_) if gemma4_tier && under_vision_root(&key) => {
+                out.push((key, vision_bf16(arr)?));
             }
             Some(_) if is_unrecognized_projection(&key, &arr) => {
                 uncovered.push(key.clone());
@@ -692,7 +781,9 @@ pub fn write_snapshot_tier(
 /// is not the body's format, each gets its own entry.
 fn stamp_quantization(config: &mut Value, spec: QuantSpec, remaining: &[String]) -> Result<()> {
     let mut block = json!({ "group_size": spec.group_size, "bits": spec.bits });
-    if REMAINING_MATRIX_SPEC != spec {
+    if (REMAINING_MATRIX_SPEC.bits, REMAINING_MATRIX_SPEC.group_size)
+        != (spec.bits, spec.group_size)
+    {
         let vlm = config.get("text_config").is_some();
         let entries = block.as_object_mut().expect("a JSON object literal");
         for base in remaining {
@@ -715,6 +806,15 @@ fn stamp_quantization(config: &mut Value, spec: QuantSpec, remaining: &[String])
         text.insert("quantization".into(), block);
     }
     Ok(())
+}
+
+/// Preserve floating vision weights in `BF16` (`STORE_DTYPE`) in every tier.
+fn vision_bf16(arr: Array) -> Result<Array> {
+    if matches!(arr.dtype(), Dtype::Float32 | Dtype::Float16) {
+        read_then_cast(&arr)
+    } else {
+        Ok(arr)
+    }
 }
 
 /// Quantize a dense (bf16) projection weight and push its packed `weight`/`scales`/`biases` under
@@ -893,6 +993,11 @@ ArtifactInput,
         }
         return write_qwen4_tier(source, out_dir, config, quantize);
     }
+    if Architecture::from_config(&config).ok() == Some(Architecture::Gemma4) {
+        if let Some(spec) = quantize {
+            return write_gemma4_tier(source, out_dir, config, spec);
+        }
+    }
     if drop_native_mtp {
         fn no_mtp_layers(map: &mut serde_json::Map<String, Value>) {
             if map.contains_key("mtp_num_hidden_layers") {
@@ -973,90 +1078,82 @@ ArtifactInput,
 /// Bytes of arrays a Qwen4 tier is written in at a time, which bounds what a preparation holds.
 const QWEN4_FILE_BYTES: usize = 4_000_000_000;
 
-/// Write the Q4 or Q8 tier of a published Qwen4 snapshot.
-///
-/// It differs from the tiers [`write_snapshot_tier`] writes in what is too large for one array set
-/// or one file:
-/// - The lookup table never becomes an array. [`core_llm::qwen4::write_table`] streams it into
-///   files of its own, as Q4 or Q8 rows.
-/// - The weights are read, quantized and written a few gigabytes at a time.
-/// - A layer's routed experts stay one bank (`experts.gate_up_proj.{weight,scales,biases}`, and
-///   `down_proj`), which the loader uses as it is stored. A source with one tensor per expert gives
-///   the same banks.
-///
-/// The embedding and the LM head are stored at [`REMAINING_MATRIX_SPEC`]. The body and the MTP head
-/// take the tier's format. The vision encoder, the norms, the routers and the small matrices of the
-/// residual streams, the attention index and the lookup are copied.
-fn write_qwen4_tier(
-    source: &Path,
-    out_dir: &Path,
-    mut config: Value,
-    quantize: Option<QuantSpec>,
-) -> Result<SnapshotReport> {
-    let core = |e: core_llm::Error| Error::Msg(e.to_string());
-    let Some(spec) = quantize else {
-        return Err(Error::Unsupported(
-            "the published Qwen4 snapshot is the bf16 tier; use it as it is".into(),
-        ));
-    };
-    let table_format = qwen4_table_format(spec)?;
+enum ChunkedAction {
+    Body,
+    Vocabulary,
+    VisionBf16,
+    PassThrough,
+}
+
+fn ensure_unquantized_source(config: &Value, source: &Path, family: &str) -> Result<()> {
     if ["quantization", "quantization_config"]
         .iter()
         .any(|key| !config[key].is_null() || !config["text_config"][key].is_null())
     {
         return Err(Error::Unsupported(format!(
-            "{} is already quantized; prepare a Qwen4 tier from the published bf16 snapshot",
+            "{} is already quantized; prepare a {family} tier from the original bf16 snapshot",
             source.display()
         )));
     }
-    let experts = Qwen35Config::from_json(&config)?
-        .moe
-        .map_or(0, |moe| moe.num_experts);
-    let mut inputs: BTreeMap<String, Array> = Weights::from_lookup_dir(source)?
-        .into_map()
-        .into_iter()
-        .collect();
-    fuse_experts(&mut inputs, experts)?;
-    if let Some((key, arr)) = inputs
-        .iter()
-        .find(|(key, arr)| is_unrecognized_projection(key, arr) && !is_qwen4_tier_matrix(key))
-    {
-        return Err(Error::Unsupported(format!(
-            "cannot quantize snapshot: `{key}` {:?} is not a matrix a Qwen4 tier knows how to store",
-            arr.shape()
-        )));
-    }
+    Ok(())
+}
 
+/// Shared bounded-memory streaming tier writer used by multi-shard Qwen4 and Gemma 4 models:
+/// classifies every tensor ahead of writing, quantizes/materializes in [`QWEN4_FILE_BYTES`] chunks
+/// with [`mlx_rs::memory::clear_cache`] between shards, stamps `quantization`, and writes single
+/// `model.safetensors` or sharded `model-NNNNN.safetensors` + `model.safetensors.index.json`.
+#[allow(clippy::too_many_arguments)]
+fn write_chunked_tier(
+    source: &Path,
+    out_dir: &Path,
+    mut config: Value,
+    spec: QuantSpec,
+    mut inputs: BTreeMap<String, Array>,
+    always_sharded: bool,
+    classify: impl Fn(&str) -> ChunkedAction,
+    post_shards: impl FnOnce(&Path) -> Result<(u64, Vec<(String, String)>)>,
+) -> Result<SnapshotReport> {
     let stage = create_stage_dir(out_dir)?;
     let result = (|| {
         let mut remaining = Vec::new();
         let mut quantized_projections = 0;
         let mut weight_map = serde_json::Map::new();
         let mut total_bytes = 0u64;
-        let mut files = 0;
+        let mut files = 0usize;
         let mut out: Vec<(String, Array)> = Vec::new();
         while let Some((key, arr)) = inputs.pop_first() {
             let base = key.strip_suffix(".weight").unwrap_or(&key);
-            if is_qwen4_tier_matrix(&key) {
-                push_quantized(&mut out, base, &read_then_cast(&arr)?, spec)?;
-                quantized_projections += 1;
-            } else if is_vocabulary_matrix(&key) {
-                push_quantized(
-                    &mut out,
-                    base,
-                    &read_then_cast(&arr)?,
-                    REMAINING_MATRIX_SPEC,
-                )?;
-                remaining.push(base.to_string());
-            } else {
-                out.push((key, arr));
+            match classify(&key) {
+                ChunkedAction::Body => {
+                    push_quantized(&mut out, base, &read_then_cast(&arr)?, spec)?;
+                    quantized_projections += 1;
+                }
+                ChunkedAction::Vocabulary => {
+                    push_quantized(
+                        &mut out,
+                        base,
+                        &read_then_cast(&arr)?,
+                        REMAINING_MATRIX_SPEC,
+                    )?;
+                    remaining.push(base.to_string());
+                }
+                ChunkedAction::VisionBf16 => {
+                    out.push((key, vision_bf16(arr)?));
+                }
+                ChunkedAction::PassThrough => {
+                    out.push((key, arr));
+                }
             }
             let held: usize = out.iter().map(|(_, a)| a.nbytes()).sum();
             if held < QWEN4_FILE_BYTES && !inputs.is_empty() {
                 continue;
             }
             files += 1;
-            let name = format!("model-{files:05}.safetensors");
+            let name = if files == 1 && inputs.is_empty() && !always_sharded {
+                "model.safetensors".to_string()
+            } else {
+                format!("model-{files:05}.safetensors")
+            };
             materialize_outputs(&out)?;
             Array::save_safetensors(
                 out.iter().map(|(k, v)| (k.as_str(), v)),
@@ -1064,27 +1161,32 @@ fn write_qwen4_tier(
                 stage.join(&name),
             )
             .map_err(|e| Error::Msg(format!("write {name}: {e}")))?;
-            weight_map.extend(out.drain(..).map(|(key, _)| (key, json!(name))));
+            weight_map.extend(out.drain(..).map(|(k, _)| (k, json!(name))));
             total_bytes += held as u64;
             mlx_rs::memory::clear_cache();
         }
-        let table = core_llm::qwen4::write_table(source, &stage, table_format).map_err(core)?;
-        total_bytes += table.bytes;
-        weight_map.extend(table.weight_map.into_iter().map(|(k, f)| (k, json!(f))));
+        let (extra_bytes, extra_map) = post_shards(&stage)?;
+        total_bytes += extra_bytes;
+        let has_extra = !extra_map.is_empty();
+        weight_map.extend(extra_map.into_iter().map(|(k, f)| (k, json!(f))));
 
         stamp_quantization(&mut config, spec, &remaining)?;
         write_json_string(&stage.join("config.json"), &config)?;
         let num_tensors = weight_map.len();
-        write_json_string(
-            &stage.join("model.safetensors.index.json"),
-            &json!({"metadata": {"total_size": total_bytes}, "weight_map": weight_map}),
-        )?;
+        if always_sharded || files > 1 || has_extra {
+            write_json_string(
+                &stage.join("model.safetensors.index.json"),
+                &json!({"metadata": {"total_size": total_bytes}, "weight_map": weight_map}),
+            )?;
+        }
         let mut tokenizer = source.join("tokenizer.json");
         if !tokenizer.is_file() {
             tokenizer = source.join("tokenizer-compat/tokenizer.json");
         }
-        std::fs::copy(&tokenizer, stage.join("tokenizer.json"))
-            .map_err(|e| Error::Msg(format!("copy {}: {e}", tokenizer.display())))?;
+        if tokenizer.is_file() {
+            std::fs::copy(&tokenizer, stage.join("tokenizer.json"))
+                .map_err(|e| Error::Msg(format!("copy {}: {e}", tokenizer.display())))?;
+        }
         let tokenizer_config = source.join("tokenizer_config.json");
         if tokenizer_config.is_file() {
             std::fs::copy(tokenizer_config, stage.join("tokenizer_config.json"))?;
@@ -1105,6 +1207,157 @@ fn write_qwen4_tier(
     result
 }
 
+/// Write the Q4 or Q8 tier of a published Qwen4 snapshot.
+///
+/// It differs from the tiers [`write_snapshot_tier`] writes in what is too large for one array set
+/// or one file:
+/// - The lookup table never becomes an array. [`core_llm::qwen4::write_table`] streams it into
+///   files of its own, as Q4 or Q8 rows.
+/// - The weights are read, quantized and written a few gigabytes at a time.
+/// - A layer's routed experts stay one bank (`experts.gate_up_proj.{weight,scales,biases}`, and
+///   `down_proj`), which the loader uses as it is stored. A source with one tensor per expert gives
+///   the same banks.
+///
+/// The embedding and the LM head are stored at [`REMAINING_MATRIX_SPEC`]. The body and the MTP head
+/// take the tier's format. The vision encoder, the norms, the routers and the small matrices of the
+/// residual streams, the attention index and the lookup are copied.
+fn write_qwen4_tier(
+    source: &Path,
+    out_dir: &Path,
+    config: Value,
+    quantize: Option<QuantSpec>,
+) -> Result<SnapshotReport> {
+    let core = |e: core_llm::Error| Error::Msg(e.to_string());
+    let Some(spec) = quantize else {
+        return Err(Error::Unsupported(
+            "the published Qwen4 snapshot is the bf16 tier; use it as it is".into(),
+        ));
+    };
+    let table_format = qwen4_table_format(spec)?;
+    ensure_unquantized_source(&config, source, "Qwen4")?;
+    let experts = Qwen35Config::from_json(&config)?
+        .moe
+        .map_or(0, |moe| moe.num_experts);
+    let mut inputs: BTreeMap<String, Array> = Weights::from_lookup_dir(source)?
+        .into_map()
+        .into_iter()
+        .collect();
+    fuse_experts(&mut inputs, experts)?;
+    if let Some((key, arr)) = inputs
+        .iter()
+        .find(|(key, arr)| is_unrecognized_projection(key, arr) && !is_qwen4_tier_matrix(key))
+    {
+        return Err(Error::Unsupported(format!(
+            "cannot quantize snapshot: `{key}` {:?} is not a matrix a Qwen4 tier knows how to store",
+            arr.shape()
+        )));
+    }
+    let tokenizer = source.join("tokenizer.json");
+    let compat_tokenizer = source.join("tokenizer-compat/tokenizer.json");
+    if !tokenizer.is_file() && !compat_tokenizer.is_file() {
+        return Err(Error::Msg(format!(
+            "copy {}: missing tokenizer.json",
+            tokenizer.display()
+        )));
+    }
+    write_chunked_tier(
+        source,
+        out_dir,
+        config,
+        spec,
+        inputs,
+        true,
+        |key| {
+            if is_qwen4_tier_matrix(key) {
+                ChunkedAction::Body
+            } else if is_vocabulary_matrix(key) {
+                ChunkedAction::Vocabulary
+            } else {
+                ChunkedAction::PassThrough
+            }
+        },
+        |stage| {
+            let table = core_llm::qwen4::write_table(source, stage, table_format).map_err(core)?;
+            Ok((table.bytes, table.weight_map.into_iter().collect()))
+        },
+    )
+}
+
+/// Write the Q4 or Q8 tier of a Gemma 4 (31B dense or 26B-A4B MoE) snapshot in bounded shards:
+/// - `model.vision_tower.*` and `model.embed_vision.*` remain BF16 in every tier.
+/// - `router.proj.weight`, `router.scale`, `router.per_expert_scale`, `layer_scalar`, and norms
+///   remain dense BF16.
+/// - Decoder `embed_tokens` and untied `lm_head` are stored at [`REMAINING_MATRIX_SPEC`] (8-bit).
+/// - Decoder body linears and 3-D stacked experts (`experts.{gate_up_proj,down_proj}`) are stored
+///   in the tier's `spec` (4-bit in Q4, 8-bit in Q8), preserving 3-D stacked banks.
+fn write_gemma4_tier(
+    source: &Path,
+    out_dir: &Path,
+    config: Value,
+    spec: QuantSpec,
+) -> Result<SnapshotReport> {
+    ensure_unquantized_source(&config, source, "Gemma 4")?;
+    let cfg = ModelConfig::from_json(&config)?;
+    let gemma4_moe = cfg.gemma4_moe().map(|moe| {
+        (
+            i32::try_from(moe.num_experts).unwrap_or(i32::MAX),
+            moe.moe_intermediate_size,
+            cfg.hidden_size,
+        )
+    });
+    let inputs: BTreeMap<String, Array> =
+        Weights::from_dir(source)?.into_map().into_iter().collect();
+    if inputs.keys().any(|k| k.ends_with(".scales")) {
+        return Err(Error::Unsupported(format!(
+            "{} is already quantized (contains `.scales`); prepare from the original bf16 snapshot",
+            source.display()
+        )));
+    }
+    let mut quantized_count = 0usize;
+    for (key, arr) in &inputs {
+        if is_projection(key) {
+            validate_quantizable_shape(key, arr.shape(), spec, Some(2))?;
+            quantized_count += 1;
+        } else if is_gemma4_stacked_expert(key) {
+            validate_gemma4_stacked_shape(key, arr.shape(), gemma4_moe, spec)?;
+            quantized_count += 1;
+        } else if is_vocabulary_matrix(key) {
+            validate_quantizable_shape(key, arr.shape(), REMAINING_MATRIX_SPEC, Some(2))?;
+        } else if is_unrecognized_projection(key, arr) {
+            return Err(Error::Unsupported(format!(
+                "cannot quantize snapshot: `{key}` {:?} is not covered by the Gemma 4 tier writer",
+                arr.shape()
+            )));
+        }
+    }
+    if quantized_count == 0 {
+        return Err(Error::Unsupported(
+            "cannot quantize Gemma 4 snapshot: no attention/MLP/expert projection weights matched"
+                .into(),
+        ));
+    }
+    write_chunked_tier(
+        source,
+        out_dir,
+        config,
+        spec,
+        inputs,
+        false,
+        |key| {
+            if is_projection(key) || is_gemma4_stacked_expert(key) {
+                ChunkedAction::Body
+            } else if is_vocabulary_matrix(key) {
+                ChunkedAction::Vocabulary
+            } else if under_vision_root(key) {
+                ChunkedAction::VisionBf16
+            } else {
+                ChunkedAction::PassThrough
+            }
+        },
+        |_| Ok((0, Vec::new())),
+    )
+}
+
 /// The lookup table's rows in the tier whose body is stored as `spec`.
 pub(crate) fn qwen4_table_format(spec: QuantSpec) -> Result<core_llm::qwen4::RowBlocks> {
     match spec.bits {
@@ -1121,9 +1374,12 @@ fn is_qwen4_tier_matrix(key: &str) -> bool {
     is_projection(key) || is_qwen35_stacked_expert(key)
 }
 
-/// The token embedding or the LM head, which a Qwen4 tier stores at [`REMAINING_MATRIX_SPEC`].
+/// The token embedding or the LM head, stored at [`REMAINING_MATRIX_SPEC`] (8-bit affine).
 pub(crate) fn is_vocabulary_matrix(key: &str) -> bool {
-    key == "lm_head.weight" || key.ends_with("embed_tokens.weight")
+    !under_vision_root(key)
+        && (key == "lm_head.weight"
+            || key.ends_with(".lm_head.weight")
+            || (key.ends_with("embed_tokens.weight") && !key.starts_with("mtp.")))
 }
 
 /// Join each layer's experts into the two banks of the published layout: each expert's gate rows,
@@ -3077,5 +3333,278 @@ pub(crate) mod tests {
         }
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED snapshot::tests::qwen35_full_tiers_decode_like_the_plain_tier");
+    }
+
+    fn copy_gemma4_fixture(src: &Path, dst: &Path, moe_inter: Option<i32>, untie_head: bool) {
+        std::fs::create_dir_all(dst).unwrap();
+        let mut cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(src.join("config.json")).unwrap())
+                .unwrap();
+        if let Some(mi) = moe_inter {
+            cfg["text_config"]["moe_intermediate_size"] = json!(mi);
+        }
+        if untie_head {
+            cfg["tie_word_embeddings"] = json!(false);
+            cfg["text_config"]["tie_word_embeddings"] = json!(false);
+        }
+        std::fs::write(dst.join("config.json"), cfg.to_string()).unwrap();
+        for sidecar in [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "generation_config.json",
+            "processor_config.json",
+        ] {
+            let p = src.join(sidecar);
+            if p.is_file() {
+                std::fs::copy(p, dst.join(sidecar)).unwrap();
+            }
+        }
+        let mut raw = Weights::from_file(src.join("model.safetensors"))
+            .unwrap()
+            .into_map();
+        if let Some(mi) = moe_inter {
+            let cur_mi = 16;
+            let copies = (mi / cur_mi) as usize;
+            let keys: Vec<String> = raw.keys().cloned().collect();
+            for key in keys {
+                if key.ends_with(".experts.gate_up_proj") {
+                    let arr = raw.remove(&key).unwrap();
+                    let cur = arr.shape()[1] / 2;
+                    let gate = mlx_rs::ops::indexing::IndexOp::index(&arr, (.., ..cur, ..));
+                    let up = mlx_rs::ops::indexing::IndexOp::index(&arr, (.., cur.., ..));
+                    let gates: Vec<Array> = vec![gate; copies];
+                    let ups: Vec<Array> = vec![up; copies];
+                    let g_cat = concatenate_axis(&gates.iter().collect::<Vec<_>>(), 1).unwrap();
+                    let u_cat = concatenate_axis(&ups.iter().collect::<Vec<_>>(), 1).unwrap();
+                    raw.insert(key, concatenate_axis(&[&g_cat, &u_cat], 1).unwrap());
+                } else if key.ends_with(".experts.down_proj") {
+                    let arr = raw.remove(&key).unwrap();
+                    let downs: Vec<Array> = vec![arr; copies];
+                    raw.insert(
+                        key,
+                        concatenate_axis(&downs.iter().collect::<Vec<_>>(), 2).unwrap(),
+                    );
+                }
+            }
+        }
+        if untie_head {
+            let emb = raw["model.language_model.embed_tokens.weight"].clone();
+            raw.insert("lm_head.weight".to_string(), emb);
+        }
+        materialize_outputs(
+            &raw.iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        Array::save_safetensors(
+            raw.iter().map(|(k, v)| (k.as_str(), v)),
+            None,
+            dst.join("model.safetensors"),
+        )
+        .unwrap();
+    }
+
+    fn read_safetensors_header_json(path: &Path) -> Value {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).unwrap();
+        let mut len_buf = [0u8; 8];
+        f.read_exact(&mut len_buf).unwrap();
+        let n = u64::from_le_bytes(len_buf) as usize;
+        let mut hdr = vec![0u8; n];
+        f.read_exact(&mut hdr).unwrap();
+        serde_json::from_slice(&hdr).unwrap()
+    }
+
+    /// SW-7410 AC1 + E7/E9 (MLX): prepared `q4` and `q8` snapshots of BOTH Gemma 4 31B dense and
+    /// 26B-A4B MoE store 8-bit `embed_tokens` (+ untied `lm_head`), BF16 `vision_tower` &
+    /// `embed_vision`, dense BF16 `router.proj.weight`/norms/scalars, and 4/8-bit body linears +
+    /// 3-D stacked experts, and load into `LlamaProvider` without quantizing at load.
+    #[test]
+    fn gemma4_31b_and_26b_prepare_q4_and_q8_and_load_without_requantizing() {
+        let testdata = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/gemma4"));
+        let tiny_31b = testdata.join("tiny_31b");
+        let tiny_26b = testdata.join("tiny_26b_moe");
+        let aligned_26b = unique_dir("gemma4-26b-aligned");
+        copy_gemma4_fixture(&tiny_26b, &aligned_26b, Some(64), false);
+
+        // Unaligned 26B fixture (`moe_intermediate_size=16`, not divisible by group_size=64) refuses cleanly.
+        let bad_out = unique_dir("gemma4-26b-unaligned-out");
+        let _ = std::fs::remove_dir_all(&bad_out);
+        let unaligned_err = crate::prepare::prepare(&core_llm::PrepareSpec::quantized(
+            &tiny_26b,
+            &bad_out,
+            core_llm::Quantize::Q4,
+        ))
+        .unwrap_err();
+        assert!(
+            unaligned_err.to_string().contains("group_size"),
+            "{unaligned_err}"
+        );
+        assert!(!bad_out.exists());
+
+        // Real Google & huihui configs parse identically (build-agnostic, E9) and all dim widths divide 64.
+        for (google, huihui) in [
+            ("google_31b_config.json", "huihui_31b_config.json"),
+            ("google_26b_config.json", "huihui_26b_config.json"),
+        ] {
+            let g_json: Value =
+                serde_json::from_str(&std::fs::read_to_string(testdata.join(google)).unwrap())
+                    .unwrap();
+            let h_json: Value =
+                serde_json::from_str(&std::fs::read_to_string(testdata.join(huihui)).unwrap())
+                    .unwrap();
+            let g_cfg = ModelConfig::from_json(&g_json).unwrap();
+            let h_cfg = ModelConfig::from_json(&h_json).unwrap();
+            assert_eq!(g_cfg, h_cfg, "{google} vs {huihui} must parse identically");
+            assert_eq!(g_cfg.hidden_size % 64, 0);
+            assert_eq!(g_cfg.intermediate_size % 64, 0);
+            if let Some(moe) = g_cfg.gemma4_moe() {
+                assert_eq!(moe.moe_intermediate_size % 64, 0);
+            }
+        }
+
+        // Dense passthrough returns source untouched.
+        let dense_out = unique_dir("gemma4-dense-pass");
+        let _ = std::fs::remove_dir_all(&dense_out);
+        let passthrough =
+            crate::prepare::prepare(&core_llm::PrepareSpec::dense(&tiny_31b, &dense_out)).unwrap();
+        assert!(passthrough.passthrough && passthrough.out_dir == tiny_31b && !dense_out.exists());
+
+        // Prepare untied-head variant + tied 31B and aligned 26B in Q4 and Q8.
+        let untied_31b = unique_dir("gemma4-31b-untied");
+        copy_gemma4_fixture(&tiny_31b, &untied_31b, None, true);
+
+        for (label, src, is_moe, untied) in [
+            ("31b", tiny_31b.as_path(), false, false),
+            ("31b-untied", &*untied_31b, false, true),
+            ("26b", &*aligned_26b, true, false),
+        ] {
+            for quant in [core_llm::Quantize::Q4, core_llm::Quantize::Q8] {
+                let body_bits = match quant {
+                    core_llm::Quantize::Q4 => 4,
+                    core_llm::Quantize::Q8 => 8,
+                    _ => unreachable!(),
+                };
+                let out = unique_dir(&format!("gemma4-{label}-q{body_bits}"));
+                let _ = std::fs::remove_dir_all(&out);
+                let report =
+                    crate::prepare::prepare(&core_llm::PrepareSpec::quantized(src, &out, quant))
+                        .unwrap();
+                assert!(!report.passthrough);
+                assert!(out.join("processor_config.json").is_file());
+                let hdr = read_safetensors_header_json(&out.join("model.safetensors"));
+
+                // Embedding (and untied head) MUST be 8-bit in BOTH Q4 and Q8.
+                for vocab_base in std::iter::once("model.language_model.embed_tokens")
+                    .chain(untied.then_some("lm_head"))
+                {
+                    let w = &hdr[&format!("{vocab_base}.weight")];
+                    let s = &hdr[&format!("{vocab_base}.scales")];
+                    let b = &hdr[&format!("{vocab_base}.biases")];
+                    assert_eq!(w["dtype"], "U32", "{label} q{body_bits} {vocab_base}");
+                    assert_eq!(s["dtype"], "BF16", "{label} q{body_bits} {vocab_base}");
+                    assert_eq!(b["dtype"], "BF16", "{label} q{body_bits} {vocab_base}");
+                    let cols = w["shape"][1].as_i64().unwrap();
+                    let groups = s["shape"][1].as_i64().unwrap();
+                    assert_eq!(
+                        cols * 32 / (groups * 64),
+                        8,
+                        "{vocab_base} must be 8-bit even in Q4"
+                    );
+                }
+
+                // Vision encoder & projector stay dense BF16 in every tier.
+                for vis_key in [
+                    "model.embed_vision.embedding_projection.weight",
+                    "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight",
+                    "model.vision_tower.patch_embedder.input_proj.weight",
+                ] {
+                    assert_eq!(hdr[vis_key]["dtype"], "BF16", "{vis_key} must stay BF16");
+                    let stem = vis_key.strip_suffix(".weight").unwrap_or(vis_key);
+                    assert!(
+                        hdr.get(format!("{stem}.scales")).is_none(),
+                        "{vis_key} must not quantize"
+                    );
+                }
+
+                // Body linear matches tier bits.
+                let q_proj = &hdr["model.language_model.layers.0.self_attn.q_proj.weight"];
+                let q_scales = &hdr["model.language_model.layers.0.self_attn.q_proj.scales"];
+                assert_eq!(q_proj["dtype"], "U32");
+                assert_eq!(
+                    q_proj["shape"][1].as_i64().unwrap() * 32
+                        / (q_scales["shape"][1].as_i64().unwrap() * 64),
+                    body_bits
+                );
+
+                // Norms, layer_scalar, and MoE routers/scales stay dense BF16; 3-D stacked experts match tier bits.
+                assert_eq!(
+                    hdr["model.language_model.layers.0.layer_scalar"]["dtype"],
+                    "BF16"
+                );
+                assert_eq!(
+                    hdr["model.language_model.layers.0.input_layernorm.weight"]["dtype"],
+                    "BF16"
+                );
+                if is_moe {
+                    for dense_moe_key in [
+                        "model.language_model.layers.0.router.proj.weight",
+                        "model.language_model.layers.0.router.scale",
+                        "model.language_model.layers.0.router.per_expert_scale",
+                    ] {
+                        assert_eq!(
+                            hdr[dense_moe_key]["dtype"], "BF16",
+                            "{dense_moe_key} must stay BF16"
+                        );
+                        let stem = dense_moe_key
+                            .strip_suffix(".weight")
+                            .unwrap_or(dense_moe_key);
+                        assert!(hdr.get(format!("{stem}.scales")).is_none());
+                    }
+                    for exp_base in [
+                        "model.language_model.layers.0.experts.gate_up_proj",
+                        "model.language_model.layers.0.experts.down_proj",
+                    ] {
+                        let ew = &hdr[&format!("{exp_base}.weight")];
+                        let es = &hdr[&format!("{exp_base}.scales")];
+                        let eb = &hdr[&format!("{exp_base}.biases")];
+                        assert_eq!(ew["dtype"], "U32");
+                        assert_eq!(es["dtype"], "BF16");
+                        assert_eq!(eb["dtype"], "BF16");
+                        assert_eq!(
+                            ew["shape"].as_array().unwrap().len(),
+                            3,
+                            "{exp_base} stays 3-D stacked"
+                        );
+                        let ew_cols = ew["shape"][2].as_i64().unwrap();
+                        let es_cols = es["shape"][2].as_i64().unwrap();
+                        assert_eq!(ew_cols * 32 / (es_cols * 64), body_bits, "{exp_base} bits");
+                    }
+                }
+
+                // Re-preparing an already-prepared Gemma 4 tier refuses before creating output.
+                let again_out = unique_dir(&format!("gemma4-{label}-q{body_bits}-again"));
+                let _ = std::fs::remove_dir_all(&again_out);
+                let again = write_hf_snapshot(&out, &again_out, Some(QuantSpec::q4())).unwrap_err();
+                assert!(again.to_string().contains("already quantized"), "{again}");
+                assert!(!again_out.exists());
+
+                // Load into `LlamaProvider` WITHOUT load-time `quantize` (constructor only, 0 forwards).
+                let provider = crate::LlamaProvider::load(&core_llm::LoadSpec::dense(
+                    out.to_string_lossy().to_string(),
+                ))
+                .unwrap();
+                assert!(
+                    provider.is_quantized(),
+                    "{label} q{body_bits} must load quantized"
+                );
+                assert!(
+                    core_llm::TextLlm::descriptor(&provider)
+                        .capabilities
+                        .supports_vision
+                );
+            }
+        }
     }
 }

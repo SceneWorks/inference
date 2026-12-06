@@ -3,12 +3,13 @@
 //! Value-based parsing (no `serde` derive) matching the mlx-llm provider convention, so config keys
 //! can vary and default gracefully. Covers the Llama family + BYO architecture dispatch (Qwen3).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::primitives::projection::QuantSpec;
+use crate::primitives::projection::{ProjectionFormat, QuantSpec};
 use crate::primitives::Rope;
 
 // The tensor-free half of the config lives in `core_llm::model_config` (sc-27255, sc-27308), shared
@@ -80,6 +81,9 @@ pub struct ModelConfig {
     /// written by the [`prepare`](crate::prepare) snapshot writer, story 7662): the scheme the
     /// projections load at when no explicit load-time `quantize` is requested. `None` ⇒ dense.
     pub quantization: Option<QuantSpec>,
+    /// Per-tensor GGML entries inside `quantization` (e.g. an 8-bit `embed_tokens` / `lm_head`
+    /// inside a 4-bit snapshot), keyed by checkpoint tensor stem.
+    pub stored_overrides: BTreeMap<String, QuantSpec>,
     /// Mixture-of-Experts parameters, present for an MoE decoder (Qwen2-MoE); `None` ⇒ dense MLP.
     pub moe: Option<MoeConfig>,
     /// Gemma-2 attention-score soft-cap (`attn_logit_softcapping`); `None` ⇒ no cap.
@@ -129,6 +133,7 @@ impl ModelConfig {
                 .ok_or_else(|| Error::Config("gemma4: expected Gemma 4 descriptor".into()))?;
             let quantization = RawQuantization::from_config(top, v)
                 .and_then(|q| QuantSpec::from_bits_and_group_size(q.bits, q.group_size));
+            let stored_overrides = crate::prepare::persisted_ggml_overrides(top)?;
             let gemma4 = Box::new(desc.to_gemma4_config());
             let d = desc.decoder;
             return Ok(Self {
@@ -146,6 +151,7 @@ impl ModelConfig {
                 architecture,
                 max_position_embeddings: d.max_position_embeddings,
                 quantization,
+                stored_overrides,
                 moe: None,
                 attn_logit_softcap: None,
                 final_logit_softcap: d.final_logit_softcapping,
@@ -244,6 +250,7 @@ impl ModelConfig {
         // implement loads dense.
         let quantization = RawQuantization::from_config(top, v)
             .and_then(|q| QuantSpec::from_bits_and_group_size(q.bits, q.group_size));
+        let stored_overrides = crate::prepare::persisted_ggml_overrides(top)?;
 
         // Mixture-of-Experts FFN params, YaRN (DeepSeek-V2) and Llama-3 RoPE scaling.
         let moe = MoeConfig::from_json(v, intermediate_size);
@@ -296,6 +303,7 @@ impl ModelConfig {
             architecture,
             max_position_embeddings,
             quantization,
+            stored_overrides,
             moe,
             attn_logit_softcap,
             final_logit_softcap,
@@ -332,6 +340,20 @@ impl ModelConfig {
     pub fn rotary_dim(&self) -> i32 {
         let rd = (self.head_dim as f32 * self.partial_rotary_factor).round() as i32;
         rd & !1 // force even (RoPE rotates in pairs)
+    }
+
+    /// The projection format `key` loads under when `format` is set, honoring any per-tensor
+    /// GGML bit-width override in `config.json` (`stored_overrides`).
+    pub(crate) fn tensor_format(
+        &self,
+        key: &str,
+        format: Option<&ProjectionFormat>,
+    ) -> Option<ProjectionFormat> {
+        let stem = key.strip_suffix(".weight").unwrap_or(key);
+        match (format, self.stored_overrides.get(stem)) {
+            (Some(ProjectionFormat::Ggml(_)), Some(spec)) => Some(ProjectionFormat::Ggml(*spec)),
+            (format, _) => format.cloned(),
+        }
     }
 
     /// Whether the decoder uses a Mixture-of-Experts FFN (Qwen2-MoE).
