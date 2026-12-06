@@ -8,10 +8,19 @@ pub mod trainer;
 use std::collections::BTreeMap;
 
 use candle_gen::candle_core::{backprop::GradStore, DType, Tensor, Var};
+use candle_gen::train::gradient_checkpoint::{checkpointed_backward, Segment};
 use candle_gen::{CandleError, Result};
-use gen_backend::{ParameterSet, TrainableParam};
-use gen_core_flux3::training::{lora_targets, LoraTarget};
-use gen_model_flux3::{flow_matching_loss, flow_matching_loss_and_grads, Flux3TrainModel};
+use gen_backend::{OpMode, ParameterSet, TensorBackend as _, TrainableParam};
+use gen_core_flux3::training::{
+    lora_targets,
+    options::Workflow,
+    policy::{plan_gradient_checkpointing, CheckpointSegment},
+    LoraTarget,
+};
+use gen_model_flux3::{
+    flow_matching_loss, flow_matching_loss_and_grads, flow_matching_loss_from_prediction,
+    Flux3TrainModel,
+};
 
 use crate::dit::CandleFlux3Backend;
 use crate::{Flux3Dit, SampleTokens};
@@ -134,6 +143,127 @@ impl TrainingGraph {
             target,
             weight,
         )
+    }
+
+    /// Evaluate scalar F32 velocity loss and accumulate gradients with per-block segmented
+    /// gradient checkpointing ([`candle_gen::train::gradient_checkpoint::checkpointed_backward`])
+    /// under `OpMode::Composable`, keeping only O(1) block activations live during backward.
+    pub fn loss_and_grads_checkpointed(
+        &self,
+        samples: &[SampleTokens<'_>],
+        target: &Tensor,
+        weight: f32,
+    ) -> Result<(f32, GradStore)> {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(CandleError::Unsupported(
+                "flux3 training: loss weight must be nonnegative and finite".into(),
+            ));
+        }
+        if self.dit.is_flow_map() {
+            return Err(CandleError::Unsupported(
+                "flux3 training: requires the undistilled base DiT".into(),
+            ));
+        }
+        let dit = self.dit.inner();
+        let backend = dit.backend();
+        backend.with_op_mode(OpMode::Composable, || {
+            let prepared = dit.prepare_training_forward(samples)?;
+            let expected_target = [
+                prepared.total_image_tokens(),
+                self.dit.config().image_in_channels,
+            ];
+            if target.dims() != expected_target {
+                return Err(CandleError::Unsupported(
+                    "flux3 training: packed velocity target shape mismatch".into(),
+                ));
+            }
+            let workflow = if prepared.active_modes().contains(&1) {
+                Workflow::PairedEdit
+            } else {
+                Workflow::Captioned
+            };
+            let plan = plan_gradient_checkpointing(self.dit.config(), workflow, true)
+                .map_err(CandleError::from)?;
+            if plan.active_modes != prepared.active_modes() {
+                return Err(CandleError::Msg(format!(
+                    "flux3 checkpoint: planned active modes {:?} disagree with prepared {:?}",
+                    plan.active_modes,
+                    prepared.active_modes()
+                )));
+            }
+            let prepared = &prepared;
+            let to_core = |e: CandleError| candle_gen::candle_core::Error::Msg(e.to_string());
+            let mut segments: Vec<Segment<'_>> = Vec::with_capacity(plan.segments.len());
+            for segment in &plan.segments {
+                match *segment {
+                    CheckpointSegment::EarlyBlock { mode, block } => {
+                        let slot = prepared.mode_slot(mode).ok_or_else(|| {
+                            CandleError::Msg(format!(
+                                "flux3 checkpoint: planned mode {mode} missing from prepared forward"
+                            ))
+                        })?;
+                        segments.push(Box::new(move |state: &[Tensor]| {
+                            let updated = dit
+                                .forward_early_block(prepared, mode, block, &state[slot])
+                                .map_err(to_core)?;
+                            let mut next = state.to_vec();
+                            next[slot] = updated;
+                            Ok(next)
+                        }));
+                    }
+                    CheckpointSegment::MergeStreams => {
+                        segments.push(Box::new(move |state: &[Tensor]| {
+                            let merged = prepared
+                                .merge_streams(dit.backend(), state)
+                                .map_err(to_core)?;
+                            Ok(vec![merged])
+                        }));
+                    }
+                    CheckpointSegment::SingleBlock { block } => {
+                        segments.push(Box::new(move |state: &[Tensor]| {
+                            let out = dit
+                                .forward_single_block(prepared, block, &state[0])
+                                .map_err(to_core)?;
+                            Ok(vec![out])
+                        }));
+                    }
+                    CheckpointSegment::FinalLoss => {
+                        segments.push(Box::new(move |state: &[Tensor]| {
+                            let pred = dit
+                                .forward_final_layer(prepared, &state[0])
+                                .map_err(to_core)?;
+                            let loss = flow_matching_loss_from_prediction(
+                                dit.backend(),
+                                pred,
+                                target,
+                                weight,
+                            )
+                            .map_err(to_core)?;
+                            Ok(vec![loss])
+                        }));
+                    }
+                }
+            }
+            let vars = self.vars();
+            checkpointed_backward(&segments, prepared.initial_streams(), &vars)
+        })
+    }
+
+    /// Evaluate scalar F32 velocity loss and gradients, selecting segmented per-block activation
+    /// checkpointing when `gradient_checkpointing` is `true` or monolithic autograd (resident
+    /// anchor) when `false`.
+    pub fn loss_and_grads_with_checkpointing(
+        &self,
+        samples: &[SampleTokens<'_>],
+        target: &Tensor,
+        weight: f32,
+        gradient_checkpointing: bool,
+    ) -> Result<(f32, GradStore)> {
+        if gradient_checkpointing {
+            self.loss_and_grads_checkpointed(samples, target, weight)
+        } else {
+            self.loss_and_grads(samples, target, weight)
+        }
     }
 }
 

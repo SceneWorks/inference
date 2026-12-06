@@ -258,3 +258,142 @@ fn corrected_adamw_matches_identical_torch_gradients() {
         },
     );
 }
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows() {
+    use gen_core_flux3::training::options::Workflow;
+
+    cpu_process(
+        "training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows",
+        || {
+            on_cpu(|| {
+                let config = tiny_base_config();
+                let load_graph_and_params = || {
+                    let mut weights =
+                        Weights::from_file(tiny_package().join("model.safetensors")).unwrap();
+                    let remove = weights
+                        .keys()
+                        .filter(|key| key.starts_with("ref_time_in."))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    for key in remove {
+                        weights.remove(&key);
+                    }
+                    let dit =
+                        Flux3Dit::from_weights(&weights, &config.dit, Dtype::Float32).unwrap();
+                    let graph = TrainingGraph::new(dit, 3, 1.5, &[]).unwrap();
+                    let golden = fixture("flux3_training_golden.safetensors");
+                    let mut params = LoraParams::new();
+                    for target in lora_targets(&config.dit, &[]).unwrap() {
+                        for suffix in ["lora_A.weight", "lora_B.weight"] {
+                            let name = format!("{}.{}", target.native, suffix);
+                            params.insert(
+                                name.clone().into(),
+                                golden.require(&format!("initial/{name}")).unwrap().clone(),
+                            );
+                        }
+                    }
+                    (graph, params)
+                };
+
+                let golden = fixture("flux3_training_golden.safetensors");
+                let get = |key: &str| golden.require(key).unwrap();
+                let clean = get("clean");
+                let noise = get("noise");
+                let target = noise.subtract(clean).unwrap();
+                let text_ids = ids_of(get("text_ids"));
+                let image_ids = ids_of(get("image_ids"));
+                let reference_ids = ids_of(get("reference_ids"));
+
+                for workflow in [Workflow::PairedEdit, Workflow::Captioned] {
+                    let (mut mono, mut params_mono) = load_graph_and_params();
+                    let (mut ckpt, mut params_ckpt) = load_graph_and_params();
+                    let mut opt_mono = SourceAdamW::new(0.0003, 0.0001).unwrap();
+                    let mut opt_ckpt = SourceAdamW::new(0.0003, 0.0001).unwrap();
+
+                    for step in 0..2 {
+                        let sigma = host_f32(get(&format!("step{step}/sigma")))[0];
+                        let image = clean
+                            .multiply(Array::from_f32(1.0 - sigma))
+                            .unwrap()
+                            .add(noise.multiply(Array::from_f32(sigma)).unwrap())
+                            .unwrap();
+                        let image_cond = (workflow == Workflow::PairedEdit)
+                            .then(|| (get("reference"), reference_ids.as_slice()));
+                        let samples = [SampleTokens {
+                            text: get("text"),
+                            text_ids: &text_ids,
+                            image: &image,
+                            image_ids: &image_ids,
+                            image_cond,
+                            timestep: sigma,
+                            target_timestep: None,
+                        }];
+
+                        let (loss_mono, grads_mono) = mono
+                            .loss_and_grads_with_checkpointing(
+                                &params_mono,
+                                &samples,
+                                &target,
+                                1.0,
+                                false,
+                            )
+                            .unwrap();
+                        let (loss_ckpt, grads_ckpt) = ckpt
+                            .loss_and_grads_with_checkpointing(
+                                &params_ckpt,
+                                &samples,
+                                &target,
+                                1.0,
+                                true,
+                            )
+                            .unwrap();
+                        assert!(
+                            (loss_ckpt - loss_mono).abs() <= 1e-6,
+                            "{workflow:?} step {step}: loss mismatch ckpt={loss_ckpt} vs mono={loss_mono}"
+                        );
+                        assert_eq!(grads_ckpt.len(), grads_mono.len());
+
+                        for (name, gm) in &grads_mono {
+                            let gc = grads_ckpt
+                                .get(name)
+                                .unwrap_or_else(|| panic!("ckpt missing {name}"));
+                            numeric(
+                                &format!("{workflow:?} step {step} {name}"),
+                                gc,
+                                gm,
+                                1e-6,
+                                1e-5,
+                            );
+                            if !workflow.trains(name) {
+                                assert!(
+                                    host_f32(gc).iter().all(|g| *g == 0.0),
+                                    "{workflow:?} step {step}: unreached {name} must stay zero"
+                                );
+                            } else if step == 1 {
+                                assert!(
+                                    host_f32(gc).iter().any(|g| g.abs() > 0.0),
+                                    "{workflow:?}: zero checkpointed gradient {name}"
+                                );
+                            }
+                        }
+
+                        let step_mono: LoraParams = grads_mono
+                            .into_iter()
+                            .filter(|(k, _)| workflow.trains(k))
+                            .collect();
+                        let step_ckpt: LoraParams = grads_ckpt
+                            .into_iter()
+                            .filter(|(k, _)| workflow.trains(k))
+                            .collect();
+                        opt_mono.step(&mut params_mono, &step_mono).unwrap();
+                        opt_ckpt.step(&mut params_ckpt, &step_ckpt).unwrap();
+                    }
+                }
+                #[cfg(feature = "model-inference-proof")]
+                println!("\nMODEL_INFERENCE_BODY_COMPLETED training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows");
+            })
+        },
+    );
+}

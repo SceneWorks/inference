@@ -5,7 +5,7 @@
 //! [`Flux3Backend`] + [`gen_backend::AutodiffBackend`] so `mlx-gen-flux3` and `candle-gen-flux3`
 //! share a single training graph with zero duplicate trainer loops.
 
-use gen_backend::{AutodiffBackend, DType, ParameterSet, TensorBackend};
+use gen_backend::{AutodiffBackend, DType, OpMode, ParameterSet, TensorBackend};
 use gen_core::error::Error as CoreError;
 
 use crate::{Flux3Backend, Flux3Dit, SampleTokens};
@@ -56,16 +56,10 @@ pub fn flow_match_pair<B: TensorBackend>(
     Ok((x_t, target))
 }
 
-/// Compute differentiable weighted F32 flow-matching velocity MSE loss under
-/// [`gen_backend::OpMode::Composable`].
-///
-/// Enforces:
-/// - finite non-negative `weight`
-/// - undistilled base DiT (`dit.forward_training`, refusing `is_flow_map()`)
-/// - exact prediction vs `target` shape match
-pub fn flow_matching_loss<B: Flux3TrainBackend>(
-    dit: &Flux3Dit<B>,
-    samples: &[SampleTokens<'_, B::Tensor>],
+/// Compute weighted F32 velocity MSE loss from an already-computed `prediction` tensor.
+pub fn flow_matching_loss_from_prediction<B: Flux3TrainBackend>(
+    b: &B,
+    prediction: B::Tensor,
     target: &B::Tensor,
     weight: f32,
 ) -> Result<B::Tensor, B::Error> {
@@ -75,8 +69,6 @@ pub fn flow_matching_loss<B: Flux3TrainBackend>(
         )
         .into());
     }
-    let b = dit.backend();
-    let prediction = dit.forward_training(samples)?;
     let pred_f32 = if b.dtype(&prediction)? == DType::F32 {
         prediction
     } else {
@@ -98,6 +90,48 @@ pub fn flow_matching_loss<B: Flux3TrainBackend>(
     b.mul_f32(&mse, weight)
 }
 
+/// Compute differentiable weighted F32 flow-matching velocity MSE loss under
+/// [`gen_backend::OpMode::Composable`].
+///
+/// Enforces:
+/// - finite non-negative `weight`
+/// - undistilled base DiT (`dit.forward_training`, refusing `is_flow_map()`)
+/// - exact prediction vs `target` shape match
+pub fn flow_matching_loss<B: Flux3TrainBackend>(
+    dit: &Flux3Dit<B>,
+    samples: &[SampleTokens<'_, B::Tensor>],
+    target: &B::Tensor,
+    weight: f32,
+) -> Result<B::Tensor, B::Error> {
+    if !weight.is_finite() || weight < 0.0 {
+        return Err(CoreError::Unsupported(
+            "flux3 training: loss weight must be nonnegative and finite".into(),
+        )
+        .into());
+    }
+    let prediction = dit.forward_training(samples)?;
+    flow_matching_loss_from_prediction(dit.backend(), prediction, target, weight)
+}
+
+/// Compute differentiable weighted F32 flow-matching velocity MSE loss with per-block activation
+/// checkpointing ([`Flux3Dit::forward_training_checkpointed`]) under
+/// [`gen_backend::OpMode::Composable`].
+pub fn flow_matching_loss_checkpointed<B: Flux3TrainBackend>(
+    dit: &Flux3Dit<B>,
+    samples: &[SampleTokens<'_, B::Tensor>],
+    target: &B::Tensor,
+    weight: f32,
+) -> Result<B::Tensor, B::Error> {
+    if !weight.is_finite() || weight < 0.0 {
+        return Err(CoreError::Unsupported(
+            "flux3 training: loss weight must be nonnegative and finite".into(),
+        )
+        .into());
+    }
+    let prediction = dit.forward_training_checkpointed(samples)?;
+    flow_matching_loss_from_prediction(dit.backend(), prediction, target, weight)
+}
+
 /// Evaluate scalar F32 velocity loss and differentiate trainable adapter parameters through
 /// [`AutodiffBackend::compute_loss_and_grads`] on the shared [`Flux3Dit`] graph under
 /// [`gen_backend::OpMode::Composable`].
@@ -116,5 +150,28 @@ pub fn flow_matching_loss_and_grads<B: Flux3TrainBackend, M: Flux3TrainModel<B>>
     }
     backend.compute_loss_and_grads(model, |_b, m| {
         flow_matching_loss(m.dit(), samples, target, weight)
+    })
+}
+
+/// Evaluate scalar F32 velocity loss and differentiate trainable adapter parameters with per-block
+/// activation checkpointing ([`Flux3Dit::forward_training_checkpointed`]) under
+/// [`gen_backend::OpMode::Composable`].
+pub fn flow_matching_loss_and_grads_checkpointed<B: Flux3TrainBackend, M: Flux3TrainModel<B>>(
+    backend: &B,
+    model: &mut M,
+    samples: &[SampleTokens<'_, B::Tensor>],
+    target: &B::Tensor,
+    weight: f32,
+) -> Result<(f32, B::GradStore), B::Error> {
+    if !weight.is_finite() || weight < 0.0 {
+        return Err(CoreError::Unsupported(
+            "flux3 training: loss weight must be nonnegative and finite".into(),
+        )
+        .into());
+    }
+    backend.with_op_mode(OpMode::Composable, || {
+        backend.compute_loss_and_grads(model, |_b, m| {
+            flow_matching_loss_checkpointed(m.dit(), samples, target, weight)
+        })
     })
 }

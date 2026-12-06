@@ -278,3 +278,117 @@ fn shared_adamw_matches_torch_on_identical_source_gradients() {
         }
     }
 }
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows() {
+    use gen_core_flux3::training::options::Workflow;
+
+    let device = Device::Cpu;
+    let mut config = tiny_config();
+    config.dit.flow_map = false;
+    let golden = fixture("flux3_training_golden.safetensors");
+    let build_graph = || {
+        let weights = safetensors::load(tiny_package().join("model.safetensors"), &device)
+            .unwrap()
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("ref_time_in."))
+            .collect();
+        let vb = VarBuilder::from_tensors(weights, DType::F32, &device);
+        let dit = Flux3Dit::from_var_builder(&vb, &config.dit, DType::F32, &device).unwrap();
+        let initial = lora_targets(&config.dit, &[])
+            .unwrap()
+            .into_iter()
+            .map(|t| {
+                let a = golden
+                    .require(&format!("initial/{}.lora_A.weight", t.native))
+                    .clone();
+                (t.native, a)
+            })
+            .collect::<BTreeMap<_, _>>();
+        TrainingGraph::new(dit, 3, 1.5, &[], initial).unwrap()
+    };
+
+    let (clean, noise) = (golden.require("clean"), golden.require("noise"));
+    let target = noise.sub(clean).unwrap();
+    let text_ids = ids_of(golden.require("text_ids"));
+    let image_ids = ids_of(golden.require("image_ids"));
+    let reference_ids = ids_of(golden.require("reference_ids"));
+
+    for workflow in [Workflow::PairedEdit, Workflow::Captioned] {
+        let mono = build_graph();
+        let ckpt = build_graph();
+        let mut opt_mono =
+            TrainOptimizer::from_config("adamw", mono.vars(), 0.0003, 0.0001).unwrap();
+        let mut opt_ckpt =
+            TrainOptimizer::from_config("adamw", ckpt.vars(), 0.0003, 0.0001).unwrap();
+
+        for step in 0..2 {
+            let sigma = host_f32(golden.require(&format!("step{step}/sigma")))[0];
+            let image = ((clean * (1.0 - sigma) as f64).unwrap() + (noise * sigma as f64).unwrap())
+                .unwrap();
+            let image_cond = (workflow == Workflow::PairedEdit)
+                .then(|| (golden.require("reference"), reference_ids.as_slice()));
+            let samples = [SampleTokens {
+                text: golden.require("text"),
+                text_ids: &text_ids,
+                image: &image,
+                image_ids: &image_ids,
+                image_cond,
+                timestep: sigma,
+                target_timestep: None,
+            }];
+
+            let (loss_mono, grads_mono) = mono
+                .loss_and_grads_with_checkpointing(&samples, &target, 1.0, false)
+                .unwrap();
+            let (loss_ckpt, grads_ckpt) = ckpt
+                .loss_and_grads_with_checkpointing(&samples, &target, 1.0, true)
+                .unwrap();
+            assert!(
+                (loss_ckpt - loss_mono).abs() <= 1e-6,
+                "{workflow:?} step {step}: loss mismatch ckpt={loss_ckpt} vs mono={loss_mono}"
+            );
+
+            for (mf, cf) in mono.factors.iter().zip(&ckpt.factors) {
+                assert_eq!(mf.target.native, cf.target.native);
+                for (suffix, mv, cv) in [
+                    ("lora_A.weight", &mf.down, &cf.down),
+                    ("lora_B.weight", &mf.up, &cf.up),
+                ] {
+                    let name = format!("{}.{}", mf.target.native, suffix);
+                    let gm = grads_mono.get(mv.as_tensor());
+                    let gc = grads_ckpt.get(cv.as_tensor());
+                    if !workflow.trains(&name) {
+                        assert!(
+                            gm.is_none() && gc.is_none(),
+                            "{workflow:?} step {step}: unreached factor {name} must stay absent"
+                        );
+                        continue;
+                    }
+                    let gm = gm.unwrap_or_else(|| panic!("mono missing {name}"));
+                    let gc = gc.unwrap_or_else(|| panic!("ckpt missing {name}"));
+                    numeric(
+                        &format!("{workflow:?} step {step} {name}"),
+                        gc,
+                        gm,
+                        1e-6,
+                        1e-5,
+                    );
+                    if step == 1 {
+                        assert!(
+                            host_f32(gc).iter().any(|g| g.abs() > 0.0),
+                            "{workflow:?}: zero checkpointed gradient {name}"
+                        );
+                    }
+                }
+            }
+
+            opt_mono.step(&grads_mono).unwrap();
+            opt_ckpt.step(&grads_ckpt).unwrap();
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows");
+}
