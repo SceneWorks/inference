@@ -2226,18 +2226,16 @@ impl LlamaProvider {
                     ));
                 }
             };
-            let native_census = provider.load_record.census.map(|c| c.projections);
-            let mut updated_record = LoadRecord::of_target(Some(adapted_census));
+            let mut census = adapted_census;
             if let Some(mtp) = &provider.mtp {
-                updated_record.record_predictor(&mtp.weight_census());
+                census.merge(&mtp.weight_census());
             }
-            if let (Some(census), Some(native)) = (&mut updated_record.census, native_census) {
-                census.projections.replace_native(native);
+            if let Some(native) = provider.load_record.census {
+                census.projections.replace_native(native.projections);
             }
-            updated_record.requested = provider.load_record.requested;
-            updated_record.cuda_graphs = provider.load_record.cuda_graphs;
-            updated_record.fallbacks = provider.load_record.fallbacks;
-            provider.load_record = updated_record;
+            // Factors add residency; the target's stored tier and the pricing/routing
+            // decisions made for its base still describe every base GEMM.
+            provider.load_record.census = Some(census);
             provider.adapter_identity = Some(validated.identity);
         }
         // The load's own fallbacks (a refused companion head) join what the decoder's load named
@@ -3174,7 +3172,12 @@ impl LlamaProvider {
                 )
                 .map_err(to_core)?
             };
-            if is_prism || format.is_some() || m.is_quantized() {
+            if is_prism
+                || ((format.is_some() || m.is_quantized())
+                    && !(m.config().qwen4.is_some()
+                        && requested.is_none()
+                        && crate::prepare::persisted_ggml_blocks(&cfg_value).is_some()))
+            {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
             // The configured native head (E2, the rule MLX loads by): built when complete; a

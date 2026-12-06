@@ -48,10 +48,12 @@ use crate::primitives::gated_delta::{
     tree_conv_windows, tree_depthwise_conv_for_plan, tree_verify_serves_layer, DeltaNetCache,
     DeltaTreeWorkspace, RingSpec, TreePlan,
 };
+mod lora;
 mod mhc;
+use crate::primitives::lora::LinearAdapters;
 pub(crate) mod qwen4;
 use crate::primitives::kv_cache::{storage_address, KvCacheKind, StaticKvCache};
-use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu};
+use crate::primitives::moe::{MoeRouting, MoeWorkspace, SparseMoe, SwiGlu};
 use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, sigmoid_round_once, swiglu};
 use crate::primitives::paged_kv_cache::ThroughputGather;
 use crate::primitives::projection::{Projection, ProjectionFormat, QuantSpec, WeightCensus};
@@ -1204,6 +1206,7 @@ fn f32_gated_norm_reference(
 /// / `in_proj_b` (decay / delta-strength). After the conv, q/k/v are a **contiguous** split of the
 /// `[key_dim, key_dim, value_dim]` channels (no head interleaving).
 struct GatedDeltaNet {
+    adapters: LinearAdapters<5>,
     /// Set for a decoder whose reference keeps Q/K normalization, decay and output gate math in
     /// F32 (SenseNova-Loop, Qwen4): the output gate's activation.
     f32_gate: Option<OutputGate>,
@@ -1228,6 +1231,7 @@ struct GatedDeltaNet {
 
 impl GatedDeltaNet {
     fn record(&self, census: &mut WeightCensus) {
+        self.adapters.record(census);
         self.in_proj.record(census);
         census.projections.record(&self.out_proj);
         for t in [
@@ -1487,7 +1491,8 @@ impl GatedDeltaNet {
 
     fn project_conv_inputs(&self, x: &Tensor) -> Result<(Tensor, DType, Tensor, Tensor, Tensor)> {
         let (b, s, _) = x.dims3()?;
-        let [mixed, z_flat, a_in, b_in] = self.in_proj.forward_split(x)?;
+        let [mixed, z_flat, a_in, b_in] =
+            self.adapters.add_parts(x, self.in_proj.forward_split(x)?)?;
         let dt = mixed.dtype();
         let z = z_flat.reshape((b, s, self.num_v_heads, self.head_v_dim))?; // output gate
         Ok((mixed, dt, z, a_in, b_in))
@@ -1558,7 +1563,8 @@ impl GatedDeltaNet {
         } else {
             rms_norm_gated(&y.to_dtype(dt)?, &self.norm_weight, z, self.eps)?
         };
-        self.out_proj.forward(&out.reshape((b, s, self.value_dim))?)
+        let x = out.reshape((b, s, self.value_dim))?;
+        self.adapters.add(4, &x, self.out_proj.forward(&x)?)
     }
 }
 
@@ -1626,6 +1632,7 @@ fn gate_sigmoid(x: &Tensor, round_once: bool) -> Result<Tensor> {
 
 /// The gated full-attention layer (`Qwen3NextAttention`).
 struct Qwen35Attention {
+    adapters: LinearAdapters<4>,
     qkv: HorizGroup<3>, // [q_proj, k_proj, v_proj] (q_proj = queries ‖ gate)
     o_proj: Projection,
     q_norm: Tensor,
@@ -1682,7 +1689,7 @@ impl Qwen35Attention {
         let _timed = part("attention projections, QK norm, RoPE", x.device());
 
         // q_proj is doubled into [queries ‖ gate]; split along the head_dim axis.
-        let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x)?;
+        let [qg_flat, k_flat, v_flat] = self.adapters.add_parts(x, self.qkv.forward_split(x)?)?;
         let qg = qg_flat.reshape((b, s, nh, 2 * hd))?;
         let q = qg.narrow(3, 0, hd)?.contiguous()?;
         let gate = qg
@@ -1712,7 +1719,7 @@ impl Qwen35Attention {
                 .reshape((b, s, self.num_heads * self.head_dim))?;
         // Output gate: multiply by sigmoid(gate) before the output projection.
         let gated = merged.broadcast_mul(&gate_sigmoid(gate, self.round_once)?)?;
-        self.o_proj.forward(&gated)
+        self.adapters.add(3, &gated, self.o_proj.forward(&gated)?)
     }
 
     fn forward(
@@ -2031,6 +2038,7 @@ impl DecoderLayer {
         match &self.mixer {
             Mixer::Delta(d) => d.record(census),
             Mixer::Attn(a) => {
+                a.adapters.record(census);
                 a.qkv.record(census);
                 census.projections.record(&a.o_proj);
                 census.record_tensor(&a.q_norm);
@@ -4289,6 +4297,7 @@ impl Qwen35Mtp {
                 }),
             },
             mixer: Mixer::Attn(Qwen35Attention {
+                adapters: Default::default(),
                 qkv,
                 o_proj: proj_q(&lp("self_attn.o_proj.weight"))?,
                 q_norm: norm_w(&lp("self_attn.q_norm.weight"))?,
@@ -5123,6 +5132,9 @@ impl Qwen35Model {
         validated: &ValidatedLlmAdapter,
         adapter_weights: &Weights,
     ) -> Result<()> {
+        if self.cfg.qwen4.is_some() {
+            return self.apply_qwen4_adapter(validated, adapter_weights);
+        }
         if self.prism
             || self.quantized
             || self.cfg.moe.is_some()
@@ -5222,8 +5234,21 @@ impl Qwen35Model {
     /// Clear every installed LoRA adapter and coalesce eligible horizontal projection groups
     /// back into single fused base weights (`SW-7358`).
     pub fn clear_qwen_lora_adapter(&mut self) -> Result<()> {
+        if self.cfg.qwen4.is_some() && self.layers.iter().any(DecoderLayer::has_qwen4_adapter) {
+            self.visits = std::sync::Arc::from(&*self.visits);
+        }
         for layer in &mut self.layers {
-            layer.clear_adapters_and_refuse()?;
+            if self.cfg.qwen4.is_some() {
+                match &mut layer.mixer {
+                    Mixer::Delta(d) => d.adapters = Default::default(),
+                    Mixer::Attn(a) => a.adapters = Default::default(),
+                }
+                if let Ffn::Moe(moe) = &mut layer.ffn {
+                    moe.adapters = Default::default();
+                }
+            } else {
+                layer.clear_adapters_and_refuse()?;
+            }
         }
         Ok(())
     }
@@ -5563,18 +5588,24 @@ impl Qwen35Model {
         })
     }
 
-    /// The most bytes the routed experts of any layer allocate for a forward of up to `rows` token
-    /// rows ([`SparseMoe::forward_bytes`](crate::primitives::moe::SparseMoe::forward_bytes);
-    /// sc-24440) — `0` for a dense model.
+    /// Peak scratch across layers and their sequential mixer and expert phases.
+    pub(crate) fn moe_workspace(&self) -> MoeWorkspace {
+        let mut peak = MoeWorkspace::default();
+        for layer in &self.layers {
+            let Ffn::Moe(moe) = &layer.ffn else { continue };
+            let mixer = match &layer.mixer {
+                Mixer::Delta(d) => d.adapters.workspace_per_row(),
+                Mixer::Attn(a) => a.adapters.workspace_per_row(),
+            };
+            let expert = moe.workspace();
+            peak.routed_per_row = peak.routed_per_row.max(mixer).max(expert.routed_per_row);
+            peak.gathered_per_row = peak.gathered_per_row.max(expert.gathered_per_row);
+        }
+        peak
+    }
+
     pub(crate) fn moe_forward_bytes(&self, rows: usize) -> u64 {
-        self.layers
-            .iter()
-            .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
-                Ffn::Dense(_) => None,
-            })
-            .max()
-            .unwrap_or(0)
+        self.moe_workspace().for_rows(rows)
     }
 
     /// What a request of `prompt` tokens that reaches `positions` positions, with the MTP head or
@@ -7648,6 +7679,7 @@ impl Qwen35Model {
                         ],
                     )?;
                     Mixer::Delta(GatedDeltaNet {
+                        adapters: Default::default(),
                         f32_gate: cfg.f32_output_gate(),
                         round_once: cfg.round_once(),
                         in_proj,
@@ -7691,6 +7723,7 @@ impl Qwen35Model {
                         ],
                     )?;
                     Mixer::Attn(Qwen35Attention {
+                        adapters: Default::default(),
                         qkv,
                         o_proj: proj_q(lp("self_attn.o_proj.weight"))?,
                         q_norm: norm_w(lp("self_attn.q_norm.weight"))?,
@@ -9068,6 +9101,7 @@ pub(crate) mod tests {
         };
         let proj = |k: &str, dims: &[usize]| Projection::load(mk(k, dims), None).unwrap();
         let layer = GatedDeltaNet {
+            adapters: Default::default(),
             f32_gate: None,
             round_once: false,
             in_proj: DeltaInProj::Paired {
