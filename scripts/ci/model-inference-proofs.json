@@ -312830,5 +312830,45 @@
       "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/lora.rs::provider::qwen4_tests::lora::qwen4_peft_tiny_parity_and_isolation",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "fqn": "models::qwen35::lora::tests::qwen4_lora_peft_and_runtime_candle_cuda",
+    "source": "crates/llm/candle-llm/src/models/qwen35/lora/tests.rs",
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "required_environment": [
+      "SCENEWORKS_QWEN4_LORA_FIXTURE"
+    ],
+    "fixture_identity": "Exact source-generated BF16 Qwen4 snapshot and both complete adapter layouts. Transformers and PEFT oracle, checkpoint identity, and tolerance from crates/llm/testdata/qwen4/generate_lora_fixture.py.",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/lora/tests.rs::models::qwen35::lora::tests::qwen4_lora_peft_and_runtime_candle_cuda",
+    "output_contract": "Independent PEFT parity below and above the sparse threshold, per-target q4/q8 residuals, isolated base and two adapters across batching/prefix/MTP, device witness, and fixture receipt. Actual CUDA graph capture and replay.",
+    "output_artifacts": [
+      "qwen4-candle-peft-fixture.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/lora/tests.rs::models::qwen35::lora::tests::qwen4_lora_peft_and_runtime_candle_cuda",
+      "requirements": []
+    }
   }
 ]
