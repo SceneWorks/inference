@@ -26,7 +26,8 @@ fn inventory(folder: &Path) -> Result<BTreeMap<String, String>> {
         {
             files.insert(
                 name,
-                crate::seal::SourceSeal::pin(entry.path())?.require_content_sha256_hex()?,
+                crate::seal::SourceSeal::pin_content(&entry.path(), None)?
+                    .require_content_sha256_hex()?,
             );
         }
     }
@@ -108,6 +109,13 @@ pub(super) fn verify(
     {
         return Err(Error::Load(
             "Qwen4 proof base exceeds the small model fixture geometry".into(),
+        ));
+    }
+    if std::fs::canonicalize(loaded)? != source
+        && QwenAdapterGeometry::from_config_path(config)?.0 != geometry
+    {
+        return Err(Error::Load(
+            "Qwen4 proof prepared config geometry differs from its source".into(),
         ));
     }
     let source_files = inventory(&source)?;
