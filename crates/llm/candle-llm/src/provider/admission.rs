@@ -1756,6 +1756,11 @@ pub(super) fn validated_adapter_for_load(
     }
     if source.is_dir() {
         if let Some(cfg) = read_json(source, "config.json") {
+            if is_qwen4(&cfg) {
+                // The shared preflight recognizes prepared Q4/Q8 and authenticates the
+                // target inventory. Other families retain their dense-only checks below.
+                return core_llm::adapter::validate_qwen_adapter_load(spec);
+            }
             let root_model_type = cfg.get("model_type").and_then(Value::as_str).map(str::trim);
             let text_model_type = cfg
                 .pointer("/text_config/model_type")
@@ -1847,7 +1852,24 @@ pub(super) fn adapter_load_memory_bytes(
             };
             let elems = (p.rank as u64)
                 .checked_mul((p.in_features as u64).checked_add(p.out_features as u64)?)?;
-            acc.checked_add(elems.checked_mul(dtype_bytes)?)
+            let routed = matches!(
+                p.projection,
+                core_llm::QwenLoraProjection::MlpExpertsGateUpProj
+                    | core_llm::QwenLoraProjection::MlpExpertsDownProj
+            );
+            let experts = if routed {
+                validated.geometry.num_experts as u64
+            } else {
+                1
+            };
+            let factors = elems.checked_mul(experts)?.checked_mul(dtype_bytes)?;
+            // IndexedExperts retains one device address per expert per factor.
+            let tables = if cuda && routed {
+                experts.checked_mul(16)?
+            } else {
+                0
+            };
+            acc.checked_add(factors)?.checked_add(tables)
         })
         .ok_or_else(overflow)?;
     let host_bytes = if cuda {

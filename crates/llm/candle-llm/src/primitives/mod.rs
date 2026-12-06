@@ -25,6 +25,7 @@ pub mod gated_delta;
 pub mod head_rows;
 pub mod host_sync;
 pub mod kv_cache;
+pub(crate) mod lora;
 pub mod moe;
 pub mod nn;
 pub mod nvfp4_path;

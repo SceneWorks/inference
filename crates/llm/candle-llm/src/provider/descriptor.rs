@@ -131,7 +131,8 @@ pub(super) fn descriptor_for_qwen35(cfg: &Qwen35Config, device: &Device) -> Text
     let mut d = provider_descriptor_on(crate::device::decode_backend(device));
     d.family = Architecture::Qwen35.family().to_string();
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
-    d.capabilities.supports_lora_adapter = cfg.sensenova_loop.is_none() && cfg.moe.is_none();
+    d.capabilities.supports_lora_adapter =
+        cfg.sensenova_loop.is_none() && (cfg.moe.is_none() || cfg.qwen4.is_some());
     d
 }
 

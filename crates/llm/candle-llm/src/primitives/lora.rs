@@ -1,0 +1,166 @@
+//! Prepared inference-only PEFT factors. The owner computes each base projection in its
+//! native representation, then adds the residual before consuming the projection's output.
+use crate::candle_layers::adapt::{effective_lora_dtype, scaled_lora};
+use crate::error::{Error, Result};
+use crate::primitives::projection::WeightCensus;
+use candle_core::{DType, Tensor};
+use candle_quant_kernels::{IndexedExperts, MoeRows};
+
+pub(crate) struct LinearFactors {
+    a: Tensor,
+    b: Tensor,
+    scale: f64,
+}
+
+impl LinearFactors {
+    pub fn new(a: &Tensor, b: &Tensor, compute: DType, scale: f64) -> Result<Self> {
+        let dtype = effective_lora_dtype(compute, a.dtype(), b.dtype());
+        Ok(Self {
+            a: a.t()?.to_dtype(dtype)?.contiguous()?,
+            b: b.t()?.to_dtype(dtype)?.contiguous()?,
+            scale,
+        })
+    }
+
+    fn add(&self, x: &Tensor, base: Tensor) -> Result<Tensor> {
+        let residual = scaled_lora(x, &self.a, &self.b, self.scale)?;
+        Ok((&base + residual.to_dtype(base.dtype())?)?)
+    }
+
+    fn record(&self, census: &mut WeightCensus) {
+        census.record_tensor(&self.a);
+        census.record_tensor(&self.b);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LinearAdapters<const N: usize>(Option<Box<[Option<LinearFactors>; N]>>);
+
+impl<const N: usize> LinearAdapters<N> {
+    pub fn active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn insert(&mut self, index: usize, factors: LinearFactors) {
+        self.0
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)))[index] = Some(factors);
+    }
+
+    pub fn record(&self, census: &mut WeightCensus) {
+        if let Some(slots) = &self.0 {
+            for adapter in slots.iter().flatten() {
+                adapter.record(census);
+            }
+        }
+    }
+
+    pub fn add(&self, index: usize, x: &Tensor, y: Tensor) -> Result<Tensor> {
+        match self.0.as_ref().and_then(|slots| slots[index].as_ref()) {
+            Some(adapter) => adapter.add(x, y),
+            None => Ok(y),
+        }
+    }
+
+    pub fn add_parts<const P: usize>(&self, x: &Tensor, parts: [Tensor; P]) -> Result<[Tensor; P]> {
+        if self.0.is_none() {
+            return Ok(parts);
+        }
+        let mut out = parts;
+        for (index, y) in out.iter_mut().enumerate() {
+            *y = self.add(index, x, y.clone())?;
+        }
+        Ok(out)
+    }
+}
+
+/// PEFT ParamWrapper stores A in expert-major order but interleaves B's expert axis
+/// inside the rank. Keep one canonical contiguous copy per factor for every dispatch.
+pub(crate) struct ExpertFactors {
+    a: Tensor,
+    b: Tensor,
+    indexed: Option<[IndexedExperts; 2]>,
+    scale: f64,
+}
+
+pub(crate) enum RoutedRows<'a> {
+    Expert(usize),
+    Indexed(&'a Tensor, MoeRows),
+    Gathered(&'a Tensor),
+}
+
+impl ExpertFactors {
+    pub fn new(
+        a: &Tensor,
+        b: &Tensor,
+        experts: usize,
+        rank: usize,
+        compute: DType,
+        scale: f64,
+    ) -> Result<Self> {
+        let dtype = effective_lora_dtype(compute, a.dtype(), b.dtype());
+        let a = a
+            .reshape((experts, rank, a.dim(1)?))?
+            .to_dtype(dtype)?
+            .contiguous()?;
+        let b = b
+            .reshape((b.dim(0)?, rank, experts))?
+            .permute((2, 0, 1))?
+            .to_dtype(dtype)?
+            .contiguous()?;
+        let indexed = if a.device().is_cuda() {
+            let bank = |w: &Tensor| IndexedExperts::dense(w).map_err(|e| Error::Candle(e.into()));
+            Some([bank(&a)?, bank(&b)?])
+        } else {
+            None
+        };
+        Ok(Self {
+            a,
+            b,
+            indexed,
+            scale,
+        })
+    }
+
+    pub fn residual(&self, x: &Tensor, rows: RoutedRows<'_>) -> Result<Tensor> {
+        let x = x.to_dtype(self.a.dtype())?;
+        let y = match rows {
+            RoutedRows::Expert(e) => x
+                .matmul(&self.a.get(e)?.t()?)?
+                .matmul(&self.b.get(e)?.t()?)?,
+            RoutedRows::Indexed(ids, mode) => {
+                let [a, b] = self.indexed.as_ref().ok_or_else(|| {
+                    Error::Config("indexed adapter requires CUDA factor tables".into())
+                })?;
+                let step = |bank: &IndexedExperts, x: &Tensor, mode| {
+                    bank.forward(x, ids, mode)
+                        .map_err(|e| Error::Candle(e.into()))
+                };
+                step(b, &step(a, &x, mode)?, MoeRows::PerSlot)?
+            }
+            RoutedRows::Gathered(ids) => {
+                let a = self.a.index_select(ids, 0)?.transpose(1, 2)?;
+                let b = self.b.index_select(ids, 0)?.transpose(1, 2)?;
+                x.matmul(&a)?.matmul(&b)?
+            }
+        };
+        Ok((y * self.scale)?)
+    }
+
+    pub fn record(&self, census: &mut WeightCensus) {
+        census.record_tensor(&self.a);
+        census.record_tensor(&self.b);
+    }
+
+    pub fn table_bytes(&self) -> usize {
+        self.indexed.as_ref().map_or(0, |banks| {
+            banks.iter().map(IndexedExperts::table_bytes).sum()
+        })
+    }
+
+    pub fn workspace_per_slot(&self) -> u64 {
+        let (_, rank, input) = self.a.dims3().expect("validated expert A");
+        let output = self.b.dims()[1];
+        // Input cast, rank intermediate, scaled residual, and converted plus added output.
+        ((input + rank + 4 * output) * self.a.dtype().size_in_bytes()) as u64
+    }
+}

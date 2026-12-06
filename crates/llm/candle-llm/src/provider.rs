@@ -3174,7 +3174,12 @@ impl LlamaProvider {
                 )
                 .map_err(to_core)?
             };
-            if is_prism || format.is_some() || m.is_quantized() {
+            if is_prism
+                || ((format.is_some() || m.is_quantized())
+                    && !(m.config().qwen4.is_some()
+                        && requested.is_none()
+                        && crate::prepare::persisted_ggml_blocks(&cfg_value).is_some()))
+            {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
             // The configured native head (E2, the rule MLX loads by): built when complete; a
