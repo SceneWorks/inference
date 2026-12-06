@@ -8,6 +8,7 @@
 pub mod block_draft;
 pub mod deepstack;
 pub mod gemma4_mm;
+pub mod gemma4_vision;
 pub mod llama;
 pub mod qwen25_vision;
 pub mod qwen35;
@@ -29,6 +30,11 @@ pub use deepstack::MropePositions;
 pub use gemma4_mm::{
     Gemma4AudioConfig, Gemma4AudioEmbedder, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
     Gemma4VisionConfig, Gemma4VisionEmbedder,
+};
+pub use gemma4_vision::{
+    aspect_preserving_resize_dims, concat_projected as concat_gemma4_vision_projected,
+    preprocess_gemma4_image, validate_soft_token_budget, Gemma4ProcessedImage, Gemma4VisionModel,
+    DEFAULT_VIDEO_SOFT_TOKEN_BUDGET,
 };
 pub use llama::{shard_plan, CausalLm, DeepStackFeatures, RopeTables, TapOutput, TapPositions};
 pub mod starvector;

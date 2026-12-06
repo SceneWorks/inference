@@ -47,11 +47,12 @@ use crate::error::to_core;
 use crate::gguf::GgufCheckpoint;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
+use crate::models::gemma4_vision;
 use crate::models::qwen35::qwen4::SmallPieces;
 use crate::models::{
     BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
-    Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel,
-    VlmDecode,
+    Gemma4VisionModel, Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35VisionConfig,
+    Qwen35VisionModel, VlmDecode,
 };
 use crate::primitives::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
 use crate::primitives::nn::input_ids;
@@ -920,6 +921,8 @@ struct MultimodalPrefill {
 struct Gemma4Prefill {
     expanded_ids: Vec<i32>,
     embeds: Tensor,
+    /// Per-token bidirectional vision block IDs (`-1` for non-visual/BOI/EOI, `0, 1, ...` per span).
+    block_ids: Vec<i32>,
 }
 
 /// A [`Decode`] wrapper that shifts the RoPE offset by a constant `delta` for the post-prompt
@@ -1193,6 +1196,9 @@ pub struct LlamaProvider {
     /// checkpoint that actually ships them (sc-18772). Independent of [`vision`](Self::vision):
     /// Gemma 4 does not use the Qwen-VL ViT/M-RoPE/DeepStack machinery at all.
     gemma4: Option<Gemma4Runtime>,
+    /// Gemma 4 ViT vision tower (`model.vision_tower.*` + `model.embed_vision.*`) for canonical
+    /// `Architecture::Gemma4` checkpoints (31B / 26B-A4B). Separate from `Gemma4Unified` `gemma4`.
+    gemma4_vision: Option<Gemma4VisionModel>,
     /// The measured [`DecodeRecord`] of the most recent [`TextLlm::generate`] call — which decode
     /// path ran and its counters (sc-24129). The backend-neutral `TextLlmOutput` carries only the
     /// MTP subset (`MtpStats`); the full record is read back through
@@ -3343,11 +3349,15 @@ impl LlamaProvider {
             None
         };
 
-        // Gemma 4 multimodal (sc-18772): load whichever front-ends the checkpoint actually ships.
-        // The capability flags are set from the LOADED tensors, never from the config alone — a
-        // `vision_config` with no `model.vision_embedder.*` yields `None` and stays unadvertised,
-        // which is the difference between declaring a capability and having one.
-        let gemma4 = if arch.is_gemma4() {
+        // Gemma 4 multimodal:
+        // - `Gemma4Unified` (12B): loads encoder-free embedders (`Gemma4Mm`); audio tracks the
+        //   loaded tensors, while vision remains unvalidated and unadvertised.
+        // - `Gemma4` (31B / 26B-A4B): loads `model.vision_tower.*` + `model.embed_vision.*` when
+        //   present alongside a `vision_config`, advertising vision, video, and supported soft-token
+        //   budgets from the loaded front-end.
+        let mut gemma4 = None;
+        let mut gemma4_vision = None;
+        if arch == Architecture::Gemma4Unified {
             let layout = Gemma4Layout::detect(&weights).map_err(to_core)?;
             let processor = read_json(dir, "processor_config.json");
             let mm_cfg =
@@ -3361,14 +3371,58 @@ impl LlamaProvider {
             if let Decoder::Causal(m) = &model {
                 descriptor::sync_gemma4_vision_budgets(&mut descriptor, m.config());
             }
-            mm.audio.is_some().then(|| Gemma4Runtime {
+            gemma4 = mm.audio.is_some().then(|| Gemma4Runtime {
                 mm,
                 dtype,
                 device: device.clone(),
-            })
-        } else {
-            None
-        };
+            });
+        } else if arch == Architecture::Gemma4 {
+            let has_vision_weights = weights
+                .contains("model.vision_tower.patch_embedder.input_proj.weight")
+                && weights.contains("model.embed_vision.embedding_projection.weight");
+            if has_vision_weights {
+                if let Decoder::Causal(m) = &model {
+                    if let Some(vcfg) = m.config().gemma4_vision().cloned() {
+                        let g4_desc = core_llm::gemma4::Gemma4Descriptor::from_json(&cfg_value)
+                            .map_err(|e| CoreError::Load(e.to_string()))?;
+                        if let Some(desc) = g4_desc.filter(|d| d.tokens.image_token_id.is_some()) {
+                            let processor = read_json(dir, "processor_config.json");
+                            let default_image_budget = processor
+                                .as_ref()
+                                .and_then(|p| p.pointer("/image_processor/max_soft_tokens"))
+                                .and_then(serde_json::Value::as_u64)
+                                .map(|n| n as usize);
+                            let default_video_budget = processor
+                                .as_ref()
+                                .and_then(|p| p.pointer("/video_processor/max_soft_tokens"))
+                                .and_then(serde_json::Value::as_u64)
+                                .map(|n| n as usize);
+                            let dtype = model_dtype(&model);
+                            let vis = Gemma4VisionModel::from_weights(
+                                &weights,
+                                vcfg,
+                                desc.tokens,
+                                default_image_budget,
+                                default_video_budget,
+                                dtype,
+                            )
+                            .map_err(to_core)?;
+                            descriptor.capabilities.supports_vision = true;
+                            descriptor.capabilities.supports_video =
+                                vis.tokens().video_token_id.is_some();
+                            descriptor::sync_gemma4_vision_budgets(&mut descriptor, m.config());
+                            gemma4_vision = Some(vis);
+                        }
+                    }
+                }
+            } else {
+                descriptor.capabilities.supports_vision = false;
+                descriptor.capabilities.supports_video = false;
+                if let Decoder::Causal(m) = &model {
+                    descriptor::sync_gemma4_vision_budgets(&mut descriptor, m.config());
+                }
+            }
+        }
 
         let qwen4 = model.qwen4();
         let tokenizer = load_provider_tokenizer(dir, arch, qwen4)?;
@@ -3442,6 +3496,7 @@ impl LlamaProvider {
             adapter_identity: None,
             vision,
             gemma4,
+            gemma4_vision,
             load_record,
         })
     }
@@ -3574,6 +3629,7 @@ impl LlamaProvider {
                 constraint_table: OnceCell::new(),
                 vision,
                 gemma4: None,
+                gemma4_vision: None,
                 load_record: LoadRecord::default(),
             });
         }
@@ -3645,6 +3701,7 @@ impl LlamaProvider {
             // Likewise no Gemma 4 front-ends: the GGUF path reconstructs a dense text decoder,
             // and llama.cpp GGUFs carry no vision embedder / audio projector tensors.
             gemma4: None,
+            gemma4_vision: None,
             load_record: LoadRecord::of_target(census),
         })
     }
@@ -3798,6 +3855,7 @@ impl LlamaProvider {
             constraint_table: OnceCell::new(),
             vision: None,
             gemma4: None,
+            gemma4_vision: None,
             load_record: LoadRecord::default(),
         }
     }
@@ -3955,6 +4013,258 @@ impl LlamaProvider {
         Ok(Gemma4Prefill {
             expanded_ids: expanded,
             embeds,
+            block_ids: Vec::new(),
+        })
+    }
+
+    /// Pure integer geometry pre-flight estimate for `Architecture::Gemma4` vision/video requests
+    /// (total expanded visual+framing token delta and transient vision encoder workspace bytes).
+    fn estimate_gemma4_31b_media_geometry(
+        &self,
+        prompt_ids: &[i32],
+        messages: &[Message],
+        budget: Option<core_llm::gemma4::ImageSoftTokenBudget>,
+    ) -> CoreResult<(usize, u64)> {
+        let vis = self
+            .gemma4_vision
+            .as_ref()
+            .ok_or_else(|| CoreError::Load("gemma 4: provider has no vision tower".into()))?;
+        let vcfg = vis.config();
+        let tokens = vis.tokens();
+        let img_id = tokens
+            .image_token_id
+            .ok_or_else(|| CoreError::Load("gemma 4: missing image_token_id in config".into()))?;
+        if let Some(b) = budget {
+            gemma4_vision::validate_soft_token_budget(b.as_usize() as u32, vcfg)
+                .map_err(to_core)?;
+        }
+        let img_budget = budget
+            .map(core_llm::gemma4::ImageSoftTokenBudget::as_usize)
+            .unwrap_or_else(|| vis.default_image_budget());
+        let vid_budget = vis.default_video_budget();
+        let framing_extra =
+            usize::from(tokens.boi_token_id.is_some()) + usize::from(tokens.eoi_token_id.is_some());
+
+        let mut expanded_total = prompt_ids.len();
+        for m in messages {
+            for c in &m.content {
+                match c {
+                    Content::Image(img) => {
+                        let (th, tw) = gemma4_vision::aspect_preserving_resize_dims(
+                            img.height as usize,
+                            img.width as usize,
+                            vcfg.patch_size,
+                            img_budget * vcfg.pooling_kernel_size * vcfg.pooling_kernel_size,
+                            vcfg.pooling_kernel_size,
+                        )
+                        .map_err(to_core)?;
+                        let soft = (th / vcfg.patch_size) * (tw / vcfg.patch_size)
+                            / (vcfg.pooling_kernel_size * vcfg.pooling_kernel_size);
+                        // 1 `<|image|>` token -> BOI + `soft` + EOI.
+                        expanded_total = expanded_total
+                            .saturating_sub(1)
+                            .saturating_add(framing_extra + soft);
+                    }
+                    Content::Video(vid) => {
+                        expanded_total = expanded_total.saturating_sub(1);
+                        for (k, fr) in vid.frames.iter().enumerate() {
+                            let (th, tw) = gemma4_vision::aspect_preserving_resize_dims(
+                                fr.height as usize,
+                                fr.width as usize,
+                                vcfg.patch_size,
+                                vid_budget * vcfg.pooling_kernel_size * vcfg.pooling_kernel_size,
+                                vcfg.pooling_kernel_size,
+                            )
+                            .map_err(to_core)?;
+                            let soft = (th / vcfg.patch_size) * (tw / vcfg.patch_size)
+                                / (vcfg.pooling_kernel_size * vcfg.pooling_kernel_size);
+                            let secs = vid
+                                .timestamps
+                                .get(k)
+                                .copied()
+                                .unwrap_or(k as f32)
+                                .max(0.0)
+                                .floor() as u64;
+                            let ts = format!(
+                                "{}{:02}:{:02} ",
+                                if k > 0 { " " } else { "" },
+                                secs / 60,
+                                secs % 60
+                            );
+                            let ts_len = self.tokenizer.encode(&ts, false)?.len();
+                            expanded_total =
+                                expanded_total.saturating_add(ts_len + framing_extra + soft);
+                        }
+                    }
+                    Content::Text(_) | Content::Audio(_) => {}
+                }
+            }
+        }
+        // Keep `img_id` referenced to validate token id presence on every vision-bearing path.
+        let _ = img_id;
+        Ok((expanded_total, vis.max_workspace_bytes()))
+    }
+
+    /// Build Gemma 4 31B / 26B-A4B multimodal prefill (`gemma4_vision` + bidirectional vision spans):
+    /// encode images/video frames, expand `<|image|>` / `<|video|>` tokens in document order,
+    /// splice projected features into decoder embeddings, and compute contiguous `block_ids` per
+    /// image and video frame.
+    fn prepare_gemma4_31b(
+        &self,
+        prompt_ids: &[i32],
+        messages: &[Message],
+        budget: Option<core_llm::gemma4::ImageSoftTokenBudget>,
+    ) -> CoreResult<Gemma4Prefill> {
+        let vis = self
+            .gemma4_vision
+            .as_ref()
+            .ok_or_else(|| CoreError::Load("gemma 4: provider has no vision tower".into()))?;
+        let model = match &self.model {
+            Decoder::Causal(m) => m,
+            Decoder::Qwen35(_) => {
+                return Err(CoreError::Load(
+                    "gemma 4: vision prefill requires the generic causal decoder".into(),
+                ))
+            }
+        };
+        let tokens = vis.tokens();
+        let img_id = tokens
+            .image_token_id
+            .ok_or_else(|| CoreError::Load("gemma 4: missing image_token_id in config".into()))?;
+        let vid_id = tokens.video_token_id;
+        if let Some(b) = budget {
+            gemma4_vision::validate_soft_token_budget(b.as_usize() as u32, vis.config())
+                .map_err(to_core)?;
+        }
+
+        let mut image_feats: Vec<Tensor> = Vec::new();
+        let mut image_counts: Vec<usize> = Vec::new();
+        let mut video_feats: Vec<Tensor> = Vec::new();
+        let mut video_frame_tokens: Vec<Vec<(Vec<i32>, usize)>> = Vec::new();
+
+        for m in messages {
+            for c in &m.content {
+                match c {
+                    Content::Image(img) => {
+                        let (proj, count) = vis.encode_image(img, budget).map_err(to_core)?;
+                        image_counts.push(count);
+                        image_feats.push(proj);
+                    }
+                    Content::Video(vid) => {
+                        let vid_tok = vid_id.ok_or_else(|| {
+                            CoreError::Unsupported(
+                                "gemma 4: checkpoint lacks video_token_id".into(),
+                            )
+                        })?;
+                        let _ = vid_tok;
+                        let (proj, frame_counts) =
+                            vis.encode_frames(&vid.frames, None).map_err(to_core)?;
+                        let mut per_frame = Vec::with_capacity(frame_counts.len());
+                        for (k, count) in frame_counts.into_iter().enumerate() {
+                            let secs = vid
+                                .timestamps
+                                .get(k)
+                                .copied()
+                                .unwrap_or(k as f32)
+                                .max(0.0)
+                                .floor() as u64;
+                            let ts = format!(
+                                "{}{:02}:{:02} ",
+                                if k > 0 { " " } else { "" },
+                                secs / 60,
+                                secs % 60
+                            );
+                            let ts_ids: Vec<i32> = self
+                                .tokenizer
+                                .encode(&ts, false)?
+                                .into_iter()
+                                .map(|id| id as i32)
+                                .collect();
+                            per_frame.push((ts_ids, count));
+                        }
+                        video_frame_tokens.push(per_frame);
+                        video_feats.push(proj);
+                    }
+                    Content::Text(_) => {}
+                    Content::Audio(_) => {
+                        return Err(CoreError::Unsupported(
+                            "gemma 4 31B vision path does not support audio".into(),
+                        ))
+                    }
+                }
+            }
+        }
+
+        let mut expanded = Vec::with_capacity(prompt_ids.len() + image_counts.len() * 64);
+        let mut img_cursor = 0usize;
+        let mut vid_cursor = 0usize;
+        for &tok in prompt_ids {
+            if tok == img_id {
+                let count = *image_counts.get(img_cursor).ok_or_else(|| {
+                    CoreError::InvalidRequest(
+                        "gemma 4: prompt has more image placeholders than images".into(),
+                    )
+                })?;
+                img_cursor += 1;
+                if let Some(boi) = tokens.boi_token_id {
+                    expanded.push(boi);
+                }
+                expanded.extend(std::iter::repeat_n(img_id, count));
+                if let Some(eoi) = tokens.eoi_token_id {
+                    expanded.push(eoi);
+                }
+            } else if vid_id.is_some_and(|v| tok == v) {
+                let vtok = tok;
+                let frames = video_frame_tokens.get(vid_cursor).ok_or_else(|| {
+                    CoreError::InvalidRequest(
+                        "gemma 4: prompt has more video placeholders than videos".into(),
+                    )
+                })?;
+                vid_cursor += 1;
+                for (ts_ids, count) in frames {
+                    expanded.extend_from_slice(ts_ids);
+                    if let Some(boi) = tokens.boi_token_id {
+                        expanded.push(boi);
+                    }
+                    expanded.extend(std::iter::repeat_n(vtok, *count));
+                    if let Some(eoi) = tokens.eoi_token_id {
+                        expanded.push(eoi);
+                    }
+                }
+            } else {
+                expanded.push(tok);
+            }
+        }
+        if img_cursor != image_counts.len() || vid_cursor != video_frame_tokens.len() {
+            return Err(CoreError::InvalidRequest(format!(
+                "gemma 4: placeholder mismatch images {img_cursor}/{}, videos {vid_cursor}/{}",
+                image_counts.len(),
+                video_frame_tokens.len()
+            )));
+        }
+
+        let mut embeds = model
+            .embed_input_ids(&input_ids(&expanded, vis.device()).map_err(to_core)?)
+            .map_err(to_core)?;
+        if !image_feats.is_empty() {
+            let all = gemma4_vision::concat_projected(&image_feats).map_err(to_core)?;
+            embeds = model
+                .splice_vision_features(&embeds, &expanded, &all, &[img_id])
+                .map_err(to_core)?;
+        }
+        if !video_feats.is_empty() {
+            let vtok = vid_id.expect("checked above");
+            let all = gemma4_vision::concat_projected(&video_feats).map_err(to_core)?;
+            embeds = model
+                .splice_vision_features(&embeds, &expanded, &all, &[vtok])
+                .map_err(to_core)?;
+        }
+
+        let block_ids = crate::models::llama::gemma4_vision_block_ids(&expanded, img_id, vid_id);
+        Ok(Gemma4Prefill {
+            expanded_ids: expanded,
+            embeds,
+            block_ids,
         })
     }
 

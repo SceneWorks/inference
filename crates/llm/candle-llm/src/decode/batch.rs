@@ -28,6 +28,7 @@
 //! [`Scheduler`] already carries per-sequence offsets so that lands without reworking the policy.
 
 use candle_core::{DType, Device, Tensor};
+use candle_layers::attention::AttnMask;
 
 use core_llm::schedule::{Scheduler, SeqId, SeqSpec};
 use core_llm::FinishReason as CoreFinish;
@@ -62,6 +63,18 @@ pub struct BatchRequest {
     pub max_new_tokens: usize,
     /// Token ids that stop this sequence when sampled (excluded from its output).
     pub stop_tokens: Vec<i32>,
+}
+
+/// Request carrying pre-spliced input embeddings and optional Gemma 4 vision-span block IDs for
+/// one row in a left-padded batched run ([`generate_embeds_batch`]).
+#[derive(Clone, Debug)]
+pub struct EmbedsBatchRequest {
+    /// Core scheduling/sampling configuration (expanded `prompt_ids` length must match `embeds`).
+    pub request: BatchRequest,
+    /// Precomputed input embeddings `[prompt_len, hidden]` in the decoder's compute dtype.
+    pub embeds: Tensor,
+    /// Per-token bidirectional vision block ID (`-1` for non-vision, `0, 1, ...` per image/frame).
+    pub block_ids: Vec<i32>,
 }
 
 /// Per-sequence host state living alongside its row in the batch.
@@ -122,7 +135,7 @@ pub fn generate_batch(
         })
         .collect();
 
-    let mut lanes: Vec<Lane> = requests
+    let lanes: Vec<Lane> = requests
         .iter()
         .enumerate()
         .map(|(ri, r)| Lane {
@@ -145,10 +158,138 @@ pub fn generate_batch(
     let mask = Tensor::from_vec(mask_h, (n, 1, mp, mp), &device)?.to_dtype(dtype)?;
     let logits = model.decode_logits_masked(&ids, cache.as_mut(), &tables, &mask)?;
 
+    finish_batch_from_prefill(
+        model, &mut sched, seq_ids, lanes, cache, &logits, cancel, on_event,
+    )
+}
+
+/// Left-padded batched generation from precomputed per-request embeddings (`[prompt_len, hidden]`),
+/// preserving Gemma 4 per-layer-type sliding bidirectional vision attention during prefill and
+/// lockstep cached decode afterwards.
+pub fn generate_embeds_batch(
+    model: &CausalLm,
+    requests: &[EmbedsBatchRequest],
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<GenerationOutput>> {
+    if requests.is_empty() {
+        return Err(Error::Msg("generate_embeds_batch: no requests".into()));
+    }
+    for (i, r) in requests.iter().enumerate() {
+        let plen = r.request.prompt_ids.len();
+        if plen == 0 {
+            return Err(Error::Msg(format!(
+                "generate_embeds_batch: request {i} has an empty prompt"
+            )));
+        }
+        let (rows, _) = r.embeds.dims2()?;
+        if rows != plen || r.block_ids.len() != plen {
+            return Err(Error::Msg(format!(
+                "generate_embeds_batch: request {i} mismatch: prompt={plen}, embeds={rows}, block_ids={}",
+                r.block_ids.len()
+            )));
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
+
+    let n = requests.len();
+    let device = model.device().clone();
+    let dtype = model.compute_dtype();
+    let max_prompt = requests
+        .iter()
+        .map(|r| r.request.prompt_ids.len())
+        .max()
+        .unwrap() as i32;
+    let mp = max_prompt as usize;
+    let hidden = requests[0].embeds.dim(1)?;
+
+    let mut sched = Scheduler::new();
+    let seq_ids: Vec<SeqId> = requests
+        .iter()
+        .map(|r| {
+            sched.admit(SeqSpec::new(
+                r.request.prompt_ids.clone(),
+                r.request.max_new_tokens,
+                r.request.stop_tokens.clone(),
+            ))
+        })
+        .collect();
+
+    let lanes: Vec<Lane> = requests
+        .iter()
+        .enumerate()
+        .map(|(ri, r)| Lane {
+            seq: seq_ids[ri],
+            pad_len: max_prompt - r.request.prompt_ids.len() as i32,
+            rng: SplitMix64::new(r.request.seed.unwrap_or_else(default_seed)),
+            params: r.request.sampling.for_prompt(r.request.prompt_ids.len()),
+            history: r.request.prompt_ids.clone(),
+            next_token: 0,
+        })
+        .collect();
+
+    let mut cache: Box<dyn KvCache> = Box::new(model.new_cache());
+
+    // Build padded [B, mp, hidden] embeddings, per-row RoPE positions, full causal mask, and
+    // Gemma 4 sliding bidirectional vision mask.
+    let batch_refs: Vec<BatchRequest> = requests.iter().map(|r| r.request.clone()).collect();
+    let (_ids, positions, mask_h) = build_prefill(&batch_refs, max_prompt);
+    let mut padded_rows = Vec::with_capacity(n);
+    let mut pad_lens = Vec::with_capacity(n);
+    let mut block_refs = Vec::with_capacity(n);
+    for r in requests {
+        let plen = r.request.prompt_ids.len();
+        let pad = mp - plen;
+        pad_lens.push(pad);
+        block_refs.push(r.block_ids.as_slice());
+        let row = r.embeds.to_dtype(dtype)?.to_device(&device)?;
+        if pad == 0 {
+            padded_rows.push(row.unsqueeze(0)?);
+        } else {
+            let zeros = Tensor::zeros((pad, hidden), dtype, &device)?;
+            padded_rows.push(Tensor::cat(&[&zeros, &row], 0)?.unsqueeze(0)?);
+        }
+    }
+    let row_refs: Vec<&Tensor> = padded_rows.iter().collect();
+    let padded_embeds = Tensor::cat(&row_refs, 0)?;
+    let tables = model.rope_tables(&positions, n as i32, max_prompt)?;
+    let full_mask = Tensor::from_vec(mask_h, (n, 1, mp, mp), &device)?.to_dtype(dtype)?;
+    let sliding_mask = model.gemma4_sliding_mask(&block_refs, &pad_lens, mp)?;
+
+    let logits = model.decode_logits_from_embeds_vision(
+        &padded_embeds,
+        cache.as_mut(),
+        &tables,
+        AttnMask::Additive(&full_mask),
+        sliding_mask.as_ref(),
+    )?;
+
+    finish_batch_from_prefill(
+        model, &mut sched, seq_ids, lanes, cache, &logits, cancel, on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_batch_from_prefill(
+    model: &CausalLm,
+    sched: &mut Scheduler,
+    seq_ids: Vec<SeqId>,
+    lanes: Vec<Lane>,
+    mut cache: Box<dyn KvCache>,
+    logits: &Tensor,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<GenerationOutput>> {
+    let n = lanes.len();
+    let device = model.device().clone();
+    let dtype = model.compute_dtype();
+
     // Sample the first token per sequence; keep the lanes that did not immediately retire.
     let mut active: Vec<Lane> = Vec::new();
     let mut keep: Vec<i32> = Vec::new();
-    for (ri, mut lane) in std::mem::take(&mut lanes).into_iter().enumerate() {
+    for (ri, mut lane) in lanes.into_iter().enumerate() {
         if !sched.is_active(lane.seq) {
             // Zero-budget sequence: admitted already finished, never generates.
             on_event(
@@ -160,8 +301,8 @@ pub fn generate_batch(
             );
             continue;
         }
-        let tok = sample_row(&logits, ri, &mut lane)?;
-        if let LaneStep::Continue = apply_token(&mut sched, &mut lane, tok, on_event) {
+        let tok = sample_row(logits, ri, &mut lane)?;
+        if let LaneStep::Continue = apply_token(sched, &mut lane, tok, on_event) {
             keep.push(ri as i32);
             active.push(lane);
         }
@@ -201,13 +342,13 @@ pub fn generate_batch(
         let tables = model.rope_tables(&positions, b as i32, 1)?;
         let mask = decode_mask(&active, k_total, dtype, &device)?;
 
-        let logits = model.decode_logits_masked(&feed, cache.as_mut(), &tables, &mask)?;
+        let step_logits = model.decode_logits_masked(&feed, cache.as_mut(), &tables, &mask)?;
 
         let mut next_keep: Vec<i32> = Vec::new();
         let mut next_active: Vec<Lane> = Vec::new();
         for (row, mut lane) in std::mem::take(&mut active).into_iter().enumerate() {
-            let tok = sample_row(&logits, row, &mut lane)?;
-            if let LaneStep::Continue = apply_token(&mut sched, &mut lane, tok, on_event) {
+            let tok = sample_row(&step_logits, row, &mut lane)?;
+            if let LaneStep::Continue = apply_token(sched, &mut lane, tok, on_event) {
                 next_keep.push(row as i32);
                 next_active.push(lane);
             }

@@ -279,10 +279,11 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
             Ok(Architecture::Qwen35) | Ok(Architecture::Qwen3Vl)
         )
         && Qwen4Moe::from_config(&v).is_ok();
-    // Gemma 4 is deliberately absent: its vision path is loaded but unvalidated and therefore
-    // unadvertised (see `gemma4_vision_is_validated`). The probe must agree with the loaded
-    // descriptor, or a model-first vision-required load would resolve here and then be rejected.
-    qwen_vl
+    // Canonical Gemma 4 (`model_type: "gemma4"` / `Gemma4ForConditionalGeneration`) serves its
+    // ViT vision tower (`gemma4_vision`); `Gemma4Unified` (12B) remains disabled on vision.
+    let gemma4_vision = matches!(Architecture::from_config(&v), Ok(Architecture::Gemma4))
+        && gemma4_multimodal(&v, "vision_config", "image_token_id");
+    qwen_vl || gemma4_vision
 }
 
 /// Weightless per-snapshot **audio** probe (core-llm `weightless_audio`, sc-18772): does this

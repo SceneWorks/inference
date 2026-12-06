@@ -31,6 +31,7 @@
 use std::collections::HashMap;
 
 use candle_core::{DType, Device, Tensor};
+use candle_layers::attention::MASK_NEG;
 use candle_layers::quant::QEmbedding;
 use core_llm::{
     CancelFlag, ComputePrecision, EncoderLoadOptions, TapCombine, TapMaskMode, TapPolicy, TapSlot,
@@ -530,6 +531,106 @@ pub struct DeepStackFeatures<'a> {
 }
 
 /// How a sliding-window attention layer narrows an incoming [`AttnMask`].
+/// Compute Gemma 4 vision block sequence IDs (`-1` for text / BOI / EOI, and `0, 1, 2, ...` for
+/// each contiguous visual token span). Matches HF `Gemma4TextModel`'s `block_sequence_ids` when
+/// `use_bidirectional_attention == "vision"`.
+pub fn gemma4_vision_block_ids(
+    token_ids: &[i32],
+    image_token_id: i32,
+    video_token_id: Option<i32>,
+) -> Vec<i32> {
+    let mut blocks = Vec::with_capacity(token_ids.len());
+    let mut next_id = 0i32;
+    let mut in_span = false;
+    for &tok in token_ids {
+        let is_vision = tok == image_token_id || video_token_id.is_some_and(|v| tok == v);
+        if is_vision {
+            if !in_span {
+                blocks.push(next_id);
+                next_id += 1;
+                in_span = true;
+            } else {
+                blocks.push(next_id - 1);
+            }
+        } else {
+            in_span = false;
+            blocks.push(-1);
+        }
+    }
+    blocks
+}
+
+/// Whether any token in `block_ids` belongs to a bidirectional vision block.
+pub fn has_gemma4_vision_blocks(block_ids: &[i32]) -> bool {
+    block_ids.iter().any(|&b| b >= 0)
+}
+
+/// Build the `[B, 1, max_len, max_len]` additive attention mask for Gemma 4 `sliding_attention`
+/// layers under `use_bidirectional_attention: "vision"`:
+/// `AND(kv > q - sliding_window, OR(kv <= q, block_id[q] >= 0 && block_id[q] == block_id[kv]))`
+/// intersected with left-padding removal (`kv >= pad_len`; diagonal self-attention kept for pure
+/// padding rows to avoid all-`-inf` NaNs).
+pub fn build_gemma4_sliding_vision_mask(
+    block_ids_rows: &[&[i32]],
+    pad_lens: &[usize],
+    max_len: usize,
+    sliding_window: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    let b = block_ids_rows.len();
+    if b == 0 || pad_lens.len() != b {
+        return Err(Error::Msg(format!(
+            "gemma4 sliding vision mask: mismatched rows {b} vs pad_lens {}",
+            pad_lens.len()
+        )));
+    }
+    let window = sliding_window as isize;
+    let mut data = vec![MASK_NEG; b * max_len * max_len];
+    for (row, (&bids, &pad)) in block_ids_rows.iter().zip(pad_lens.iter()).enumerate() {
+        if pad + bids.len() != max_len {
+            return Err(Error::Msg(format!(
+                "gemma4 sliding vision mask: row {row} pad({pad}) + len({}) != max_len({max_len})",
+                bids.len()
+            )));
+        }
+        let base = row * max_len * max_len;
+        for q in 0..max_len {
+            if q < pad {
+                data[base + q * max_len + q] = 0.0;
+                continue;
+            }
+            let q_bid = bids[q - pad];
+            let min_kv = ((q as isize) - window + 1).max(pad as isize) as usize;
+            // Causal portion inside the sliding window: [min_kv..=q].
+            for kv in min_kv..=q {
+                data[base + q * max_len + kv] = 0.0;
+            }
+            // Bidirectional suffix within the exact same vision block: (q..max_len).
+            if q_bid >= 0 {
+                for kv in (q + 1)..max_len {
+                    if bids[kv - pad] == q_bid {
+                        data[base + q * max_len + kv] = 0.0;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Tensor::from_vec(data, (b, 1, max_len, max_len), device)?.to_dtype(dtype)?)
+}
+
+#[derive(Clone, Copy)]
+enum StackMask<'a> {
+    Uniform {
+        mask: AttnMask<'a>,
+        narrowing: MaskNarrowing,
+    },
+    Gemma4Vision {
+        full: AttnMask<'a>,
+        sliding: &'a Tensor,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MaskNarrowing {
     /// Standard causal sliding window (default for decode and `CausalWithPadding` encoder taps).
@@ -1840,6 +1941,12 @@ impl CausalLm {
         check_causal_entrypoint_for_config(&self.cfg, entrypoint)
     }
 
+    /// Whether this decoder uses `num_kv_shared_layers` (tail layers sharing donor K/V within one
+    /// forward).
+    pub fn uses_kv_sharing(&self) -> bool {
+        self.kv_sharing
+    }
+
     /// Whether this decoder supports [`Self::decode_logits_per_seq`] continuous batching.
     pub fn is_continuous_capable(&self) -> bool {
         let Stack::Resident(layers) = &self.stack else {
@@ -2113,9 +2220,42 @@ impl CausalLm {
         embeds: &Tensor,
         cache: &mut StepKvCache,
     ) -> Result<Tensor> {
+        self.step_prefill_from_embeds_vision(embeds, cache, None)
+    }
+
+    /// Prefill precomputed `embeds` `[1, S, hidden]` into a step-seam cache with an optional Gemma 4
+    /// bidirectional-vision additive mask applied **only** to `sliding_attention` layers (`full_attention`
+    /// layers stay strictly causal), returning the last-position logits `[1, vocab]`.
+    pub fn step_prefill_from_embeds_vision(
+        &self,
+        embeds: &Tensor,
+        cache: &mut StepKvCache,
+        sliding_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (b, s, _) = embeds.dims3()?;
         let _prefill = crate::primitives::prefill_scope(true);
-        let h = self.step_hidden(embeds, cache)?;
+        let h = match sliding_mask {
+            Some(sliding) => {
+                self.require_causal_capable("step_prefill_from_embeds_vision")?;
+                let offset = DecodeCache::len(cache) + cache.rope_delta();
+                let tables = self.rope_tables_seq(s as i32, offset)?;
+                let formulation = self.cache_formulation(cache);
+                self.run_decoder_stack_with_mask(
+                    embeds,
+                    cache,
+                    &tables,
+                    StackMask::Gemma4Vision {
+                        full: AttnMask::Causal,
+                        sliding,
+                    },
+                    None,
+                    formulation,
+                    false,
+                    false,
+                )?
+            }
+            None => self.step_hidden(embeds, cache)?,
+        };
         let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
         Ok(self
             .project_logits(&last_h)?
@@ -3149,6 +3289,131 @@ impl CausalLm {
         Ok(logits.reshape((b, self.cfg.vocab_size as usize))?)
     }
 
+    /// Compute Gemma 4 per-layer-type sliding vision mask (`[B, 1, seq_len, seq_len]`) when the
+    /// checkpoint uses `use_bidirectional_attention: "vision"` and at least one batch item carries
+    /// visual spans. Returns `None` when plain causal sliding attention suffices.
+    pub fn gemma4_sliding_mask(
+        &self,
+        block_ids_rows: &[&[i32]],
+        pad_lens: &[usize],
+        seq_len: usize,
+    ) -> Result<Option<Tensor>> {
+        let Some(g) = self.cfg.gemma4.as_deref() else {
+            return Ok(None);
+        };
+        if g.bidirectional != Some(BidirectionalAttention::Vision) {
+            return Ok(None);
+        }
+        let Some(window) = g.sliding.sliding_window else {
+            return Ok(None);
+        };
+        if !block_ids_rows.iter().any(|r| has_gemma4_vision_blocks(r)) {
+            return Ok(None);
+        }
+        let m = build_gemma4_sliding_vision_mask(
+            block_ids_rows,
+            pad_lens,
+            seq_len,
+            window as usize,
+            self.dtype,
+            &self.device,
+        )?;
+        Ok(Some(m))
+    }
+
+    /// Forward precomputed `embeds` `[B, S, hidden]` under per-sequence `tables` and Gemma 4
+    /// per-layer-type prefill masks (`full_mask` on `full_attention` layers, optional bidirectional
+    /// `sliding_mask` on `sliding_attention` layers), returning last-position logits `[B, vocab]`.
+    pub fn decode_logits_from_embeds_vision(
+        &self,
+        embeds: &Tensor,
+        cache: &mut dyn KvCache,
+        tables: &RopeTables,
+        full_mask: AttnMask<'_>,
+        sliding_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        self.require_causal_capable("decode_logits_from_embeds_vision")?;
+        let (b, s, _) = embeds.dims3()?;
+        let stack_mask = match sliding_mask {
+            Some(sliding) => StackMask::Gemma4Vision {
+                full: full_mask,
+                sliding,
+            },
+            None => StackMask::Uniform {
+                mask: full_mask,
+                narrowing: MaskNarrowing::Causal,
+            },
+        };
+        let h = self.run_decoder_stack_with_mask(
+            embeds,
+            cache,
+            tables,
+            stack_mask,
+            None,
+            self.attn_formulation,
+            false,
+            false,
+        )?;
+        let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
+        Ok(self
+            .project_logits(&last_h)?
+            .reshape((b, self.cfg.vocab_size as usize))?)
+    }
+
+    /// All-position logits `[1, S, vocab]` from precomputed `embeds` with optional Gemma 4
+    /// `sliding_mask` on `sliding_attention` layers (strictly causal on `full_attention` layers).
+    pub fn decode_logits_all_from_embeds_vision(
+        &self,
+        embeds: &Tensor,
+        cache: &mut dyn KvCache,
+        sliding_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        self.require_causal_capable("decode_logits_all_from_embeds_vision")?;
+        let s = embeds.dim(1)? as i32;
+        let tables = self.rope_tables_seq(s, cache.offset())?;
+        let stack_mask = match sliding_mask {
+            Some(sliding) => StackMask::Gemma4Vision {
+                full: AttnMask::Causal,
+                sliding,
+            },
+            None => StackMask::Uniform {
+                mask: AttnMask::Causal,
+                narrowing: MaskNarrowing::Causal,
+            },
+        };
+        let h = self.run_decoder_stack_with_mask(
+            embeds,
+            cache,
+            &tables,
+            stack_mask,
+            None,
+            self.attn_formulation,
+            false,
+            false,
+        )?;
+        self.project_logits(&h)
+    }
+
+    /// Single-sequence / uniform-batch last-position logits from precomputed `embeds` with optional
+    /// Gemma 4 `sliding_mask` on `sliding_attention` layers.
+    pub fn decode_logits_from_embeds_vision_seq(
+        &self,
+        embeds: &Tensor,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        sliding_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let s = embeds.dim(1)? as i32;
+        let tables = self.rope_tables_seq(s, offset)?;
+        self.decode_logits_from_embeds_vision(
+            embeds,
+            cache,
+            &tables,
+            AttnMask::Causal,
+            sliding_mask,
+        )
+    }
+
     /// Run a forward step over token ids and return logits for **every** position, `[batch, seq,
     /// vocab]`. The all-positions forward speculative decoding (stories 7259 / 7260) runs to verify
     /// `[cur, draft₁ … draftₖ]` in one pass — `logits[.., i, ..]` predicts the token after position
@@ -3219,6 +3484,33 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         tables: &RopeTables,
         mask: AttnMask<'_>,
+        collect: Option<&mut Vec<Tensor>>,
+        formulation: AttnFormulation,
+        additive_gqa: bool,
+        indexed: bool,
+    ) -> Result<Tensor> {
+        self.run_decoder_stack_with_mask(
+            input_embeds,
+            cache,
+            tables,
+            StackMask::Uniform {
+                mask,
+                narrowing: MaskNarrowing::Causal,
+            },
+            collect,
+            formulation,
+            additive_gqa,
+            indexed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_decoder_stack_with_mask(
+        &self,
+        input_embeds: &Tensor,
+        cache: &mut dyn KvCache,
+        tables: &RopeTables,
+        stack_mask: StackMask<'_>,
         mut collect: Option<&mut Vec<Tensor>>,
         formulation: AttnFormulation,
         additive_gqa: bool,
@@ -3232,7 +3524,13 @@ impl CausalLm {
             && cache.offset() > 0
             && formulation.selector() == AttnFormulation::Gqa
             && !additive_gqa
-            && matches!(mask, AttnMask::Causal)
+            && matches!(
+                stack_mask,
+                StackMask::Uniform {
+                    mask: AttnMask::Causal,
+                    ..
+                }
+            )
             && input_embeds.dim(1)? <= MAX_DEVICE_STEP_TOKENS
             && !crate::primitives::in_prefill()
             && self.device_positions_active())
@@ -3273,33 +3571,63 @@ impl CausalLm {
         // Gemma 4's KV-sharing tail reads the keys/values published earlier in **this** forward.
         // Untouched (and never allocated into) by every model without a sharing tail.
         let mut shared_kv = SharedKv::default();
-        let mut mask_d: Option<Tensor> = match mask {
-            AttnMask::Additive(m) | AttnMask::AdditiveSliding { additive: m, .. } => {
-                Some(m.clone())
+        let (full_template, mut full_mask_d, mut sliding_mask_d) = match stack_mask {
+            StackMask::Uniform { mask, .. } => {
+                let d = match mask {
+                    AttnMask::Additive(m) | AttnMask::AdditiveSliding { additive: m, .. } => {
+                        Some(m.clone())
+                    }
+                    _ => None,
+                };
+                (mask, d, None)
             }
-            _ => None,
+            StackMask::Gemma4Vision { full, sliding } => {
+                let d = match full {
+                    AttnMask::Additive(m) | AttnMask::AdditiveSliding { additive: m, .. } => {
+                        Some(m.clone())
+                    }
+                    _ => None,
+                };
+                (full, d, Some(sliding.clone()))
+            }
+        };
+        let uniform_narrowing = match stack_mask {
+            StackMask::Uniform { narrowing, .. } => narrowing,
+            StackMask::Gemma4Vision { .. } => MaskNarrowing::Causal,
         };
         let mut run_one = |i: usize, layer: &LlamaLayer| -> Result<()> {
             let dev = &self.layer_devices[i];
             if !cur.same_device(dev) {
                 h = h.to_device(dev)?;
                 tables_d = tables.to_device(dev)?;
-                if let Some(m) = &mask_d {
-                    mask_d = Some(m.to_device(dev)?);
+                if let Some(m) = &full_mask_d {
+                    full_mask_d = Some(m.to_device(dev)?);
+                }
+                if let Some(m) = &sliding_mask_d {
+                    sliding_mask_d = Some(m.to_device(dev)?);
                 }
                 cur = dev.clone();
             }
-            let layer_mask = match mask {
-                AttnMask::Causal => AttnMask::Causal,
-                AttnMask::None => AttnMask::None,
-                AttnMask::Additive(_) => AttnMask::Additive(mask_d.as_ref().unwrap()),
-                AttnMask::AdditiveSliding { window, .. } => AttnMask::AdditiveSliding {
-                    additive: mask_d.as_ref().unwrap(),
-                    window,
-                },
-                AttnMask::SlidingCausal { window } => AttnMask::SlidingCausal { window },
+            let layer_kind = self.cfg.layer_type(i);
+            let (layer_mask, narrowing) = match (&sliding_mask_d, layer_kind) {
+                (Some(s_mask), LayerAttentionType::Sliding) => {
+                    (AttnMask::Additive(s_mask), MaskNarrowing::Explicit)
+                }
+                _ => {
+                    let lm = match full_template {
+                        AttnMask::Causal => AttnMask::Causal,
+                        AttnMask::None => AttnMask::None,
+                        AttnMask::Additive(_) => AttnMask::Additive(full_mask_d.as_ref().unwrap()),
+                        AttnMask::AdditiveSliding { window, .. } => AttnMask::AdditiveSliding {
+                            additive: full_mask_d.as_ref().unwrap(),
+                            window,
+                        },
+                        AttnMask::SlidingCausal { window } => AttnMask::SlidingCausal { window },
+                    };
+                    (lm, uniform_narrowing)
+                }
             };
-            let (cos_d, sin_d) = tables_d.for_type(self.cfg.layer_type(i));
+            let (cos_d, sin_d) = tables_d.for_type(layer_kind);
             let mut state = LayerState {
                 cache: Some(&mut *cache),
                 layer_idx: i,
@@ -3307,7 +3635,7 @@ impl CausalLm {
                 formulation,
                 additive_gqa,
                 step,
-                narrowing: MaskNarrowing::Causal,
+                narrowing,
             };
             h = layer.forward(&h, cos_d, sin_d, layer_mask, &mut state)?;
             if let Some(sink) = collect.as_deref_mut() {
@@ -6213,5 +6541,57 @@ pub(crate) mod tests {
             "transformer.encoder",
             "transformer.encoder.layers.0.self_attention.query_key_value.weight"
         ));
+    }
+
+    #[test]
+    fn gemma4_vision_block_ids_assigns_distinct_spans_across_boi_eoi() {
+        // Two images separated by BOI(249)/EOI(251) and text tokens:
+        // [bos, boi, img, img, eoi, text, boi, img, img, img, eoi]
+        let ids = [2, 249, 250, 250, 251, 99, 249, 250, 250, 250, 251];
+        assert_eq!(
+            gemma4_vision_block_ids(&ids, 250, Some(252)),
+            vec![-1, -1, 0, 0, -1, -1, -1, 1, 1, 1, -1]
+        );
+        // Video frames separated by BOI/EOI get separate block IDs per frame.
+        let vids = [249, 252, 252, 251, 21, 249, 252, 252, 251];
+        assert_eq!(
+            gemma4_vision_block_ids(&vids, 250, Some(252)),
+            vec![-1, 0, 0, -1, -1, -1, 1, 1, -1]
+        );
+    }
+
+    #[test]
+    fn gemma4_sliding_vision_mask_enforces_spans_window_and_left_padding() {
+        // Row 0: [text(-1), img0(0), img0(0), sep(-1), img1(1), img1(1)] (pad=0, len=6)
+        // Row 1: [text(-1), text(-1)] (pad=4, len=6), sliding_window=3
+        let r0 = [-1, 0, 0, -1, 1, 1];
+        let r1 = [-1, -1];
+        let m =
+            build_gemma4_sliding_vision_mask(&[&r0, &r1], &[0, 4], 6, 3, DType::F32, &Device::Cpu)
+                .unwrap();
+        let flat = m.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let at = |b: usize, q: usize, k: usize| flat[(b * 6 + q) * 6 + k];
+
+        // Row 0 q=1 (in block 0) sees q=0,1 AND q=2 (future in same block 0), NOT sep(3) or img1(4,5).
+        assert_eq!(at(0, 1, 0), 0.0);
+        assert_eq!(at(0, 1, 1), 0.0);
+        assert_eq!(at(0, 1, 2), 0.0);
+        assert!(at(0, 1, 3) < -1e20);
+        assert!(at(0, 1, 4) < -1e20);
+
+        // Row 0 q=5 (last token, window=3) only sees kv in {3, 4, 5}, NOT kv=0,1,2.
+        assert!(at(0, 5, 2) < -1e20);
+        assert_eq!(at(0, 5, 3), 0.0);
+        assert_eq!(at(0, 5, 4), 0.0);
+        assert_eq!(at(0, 5, 5), 0.0);
+
+        // Row 1 pad=4: q=4 sees ONLY kv=4; q=5 sees kv=4,5, NOT pad 0..4; pad q=0 sees only kv=0.
+        assert_eq!(at(1, 0, 0), 0.0);
+        assert!(at(1, 0, 1) < -1e20);
+        assert!(at(1, 4, 3) < -1e20);
+        assert_eq!(at(1, 4, 4), 0.0);
+        assert!(at(1, 5, 3) < -1e20);
+        assert_eq!(at(1, 5, 4), 0.0);
+        assert_eq!(at(1, 5, 5), 0.0);
     }
 }
