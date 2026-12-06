@@ -1934,6 +1934,10 @@ impl DecoderLayer {
                     _ => unreachable!(),
                 }
             }
+            _ => Err(Error::Config(format!(
+                "unsupported adapter projection `{}`",
+                proj.peft_suffix()
+            ))),
         }
     }
 
@@ -2008,6 +2012,10 @@ impl DecoderLayer {
                     _ => unreachable!(),
                 }
             }
+            _ => Err(Error::Config(format!(
+                "unsupported adapter projection `{}`",
+                proj.peft_suffix()
+            ))),
         }
     }
 
@@ -2083,6 +2091,10 @@ impl DecoderLayer {
                     _ => unreachable!(),
                 }
             }
+            _ => Err(Error::Config(format!(
+                "unsupported adapter projection `{}`",
+                proj.peft_suffix()
+            ))),
         }
     }
 
