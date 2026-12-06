@@ -1756,7 +1756,7 @@ fn kv_attention_geometry(cfg: &crate::config::ModelConfig) -> core_llm::KvAttent
             .query_pre_attn_scalar
             .map(|scalar| u64::try_from(scalar).unwrap_or(0)),
         latent_or_shared_kv: cfg.mla.is_some() || cfg.gemma4.is_some(),
-        mixture_of_experts: cfg.moe.is_some(),
+        mixture_of_experts: cfg.moe.is_some() || cfg.gemma4_moe().is_some(),
     }
 }
 
@@ -2969,7 +2969,7 @@ impl LlamaProvider {
                 };
                 // Off CUDA the compute dtype is f32 and the host rule's three payloads cover it.
                 let (cast, blocks, held) = if cuda {
-                    let horiz_window = qwen35_horiz_dense_window_bytes(
+                    let horiz_window = dense_consuming_window_bytes(
                         &decoder,
                         decoder_root.as_deref(),
                         format,
@@ -3264,7 +3264,7 @@ impl LlamaProvider {
             let format = requested
                 .cloned()
                 .or_else(|| cfg.quantization.map(ProjectionFormat::from));
-            let m = CausalLm::from_weights_format(&weights, "", cfg, format.as_ref())
+            let m = CausalLm::from_weights_format_consuming(&mut weights, "", cfg, format.as_ref())
                 .map_err(to_core)?;
             (Decoder::Causal(m), descriptor, None)
         };

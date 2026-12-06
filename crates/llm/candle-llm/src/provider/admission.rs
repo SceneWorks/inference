@@ -482,10 +482,16 @@ impl PricedDecoder {
             experts.saturating_mul(3 * candle_quant_kernels::MAX_TABLE_BYTES_PER_EXPERT as u64)
         };
         match self {
-            PricedDecoder::Causal(cfg) => cfg.moe.map_or(0, |m| {
-                let layers = cfg.num_layers.saturating_sub(m.first_k_dense_replace) as u64;
-                layers.saturating_mul(per_layer(m.num_experts as u64))
-            }),
+            PricedDecoder::Causal(cfg) => {
+                if let Some(m) = cfg.moe {
+                    let layers = cfg.num_layers.saturating_sub(m.first_k_dense_replace) as u64;
+                    layers.saturating_mul(per_layer(m.num_experts as u64))
+                } else if let Some(m) = cfg.gemma4_moe() {
+                    (cfg.num_layers as u64).saturating_mul(per_layer(m.num_experts as u64))
+                } else {
+                    0
+                }
+            }
             PricedDecoder::Qwen35(cfg, _) => cfg.moe.as_ref().map_or(0, |m| {
                 let layers = cfg.num_layers.saturating_add(cfg.mtp_num_hidden_layers) as u64;
                 layers.saturating_mul(per_layer(m.num_experts.max(0) as u64))
@@ -791,10 +797,31 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 );
                 let stem = key.strip_suffix(".weight").unwrap_or(key);
                 if let (None, Some(scales)) = (stored, tensors.get(&format!("{stem}.scales"))) {
-                    // Repacked whole, a fused `qkv_proj` / `gate_up_proj` included.
+                    // Repacked whole, a fused `qkv_proj` / `gate_up_proj` or stacked MoE included.
                     let biases = tensors.get(&format!("{stem}.biases"));
                     add(affine_q8_repack_bytes(format, tensor, scales, biases)?)?;
                     continue;
+                }
+                if stored.is_none() {
+                    if let [experts, rows, cols] = tensor.shape[..] {
+                        let per_expert = match (suffix, cfg.gemma4_moe()) {
+                            ("experts.gate_up_proj", Some(moe)) => {
+                                Some((moe.moe_intermediate_size as usize, 2usize))
+                            }
+                            ("experts.down_proj", Some(_)) => Some((rows, 1usize)),
+                            _ => None,
+                        };
+                        if let Some((part_rows, parts_per_expert)) = per_expert {
+                            if !format.keeps_dense(part_rows, cols) {
+                                consumed.insert(key.as_str());
+                            }
+                            let slice = format.projection_bytes(part_rows, cols)?;
+                            for _ in 0..experts.saturating_mul(parts_per_expert) {
+                                add(slice)?;
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let Some((rows, cols)) = stored
                     .map(|(_, rows, cols)| (rows, cols))
@@ -1237,20 +1264,24 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
 /// `.scales` / `.biases`, which the loader converts on the host. A tensor a multimodal tower casts
 /// to f32 instead is charged its bf16 size; the rest of that cast stays in the headroom, as it
 /// does for a bf16 snapshot. `None` on overflow.
-/// Peak single-layer dense horizontal concatenation transient on CUDA (`SW-7358`):
-/// `Qwen35Model::from_weights_format_consuming` drops fused source tensors from `Weights` right
-/// after each layer finishes, so at most one layer's dense concatenated projections exist beside
-/// their source tensors at a time. Returns `Some(0)` for non-`Qwen35` decoders or ModelOpt
+/// Peak single-layer dense copy transient on CUDA (`SW-7358` / `SW-7409`):
+///
+/// - `Qwen35`: `Qwen35Model::from_weights_format_consuming` drops fused source tensors from
+///   `Weights` right after each layer finishes, so at most one layer's dense concatenated
+///   projections exist beside their source tensors at a time.
+/// - `Causal`: `CausalLm::from_weights_format_consuming` splits fused dense tensors
+///   (`experts.gate_up_proj`, `self_attn.qkv_proj.weight`, `mlp.gate_up_proj.weight`) into
+///   contiguous slice tensors and drops the fused source tensor immediately after each layer, so
+///   at most one layer's split copy exists beside `Weights` at a time.
+///
+/// Returns `Some(0)` when no single-layer dense consuming split/concat applies or on ModelOpt
 /// checkpoints; `None` on overflow.
-pub(super) fn qwen35_horiz_dense_window_bytes(
+pub(super) fn dense_consuming_window_bytes(
     decoder: &PricedDecoder,
     root: Option<&str>,
     format: Option<CopyFormat>,
     tensors: &SnapshotTensors,
 ) -> Option<u64> {
-    let PricedDecoder::Qwen35(cfg, _) = decoder else {
-        return Some(0);
-    };
     let Some(prefix) = root else {
         return Some(0);
     };
@@ -1266,6 +1297,46 @@ pub(super) fn qwen35_horiz_dense_window_bytes(
         } else {
             format!("{prefix}.{s}")
         }
+    };
+    if let PricedDecoder::Causal(cfg) = decoder {
+        if format.is_some() {
+            return Some(0);
+        }
+        let split_copy_bytes = |key: &str, rank: usize| -> Option<u64> {
+            let Some(t) = tensors.get(key) else {
+                return Some(0);
+            };
+            let stem = key.strip_suffix(".weight").unwrap_or(key);
+            let has_bias =
+                key.ends_with(".weight") && tensors.contains_key(&format!("{stem}.bias"));
+            if t.shape.len() != rank
+                || is_stored_block(t)
+                || tensors.contains_key(&format!("{stem}.scales"))
+                || (rank == 2 && has_bias)
+            {
+                return Some(0);
+            }
+            t.elements()?.checked_mul(2)
+        };
+        let mut max_layer = 0u64;
+        for i in 0..cfg.num_layers {
+            let lp = |s: &str| join(&format!("layers.{i}.{s}"));
+            let mut layer_bytes = 0u64;
+            if cfg.gemma4_moe().is_some() {
+                layer_bytes =
+                    layer_bytes.checked_add(split_copy_bytes(&lp("experts.gate_up_proj"), 3)?)?;
+            } else {
+                layer_bytes = layer_bytes
+                    .checked_add(split_copy_bytes(&lp("mlp.gate_up_proj.weight"), 2)?)?;
+            }
+            layer_bytes =
+                layer_bytes.checked_add(split_copy_bytes(&lp("self_attn.qkv_proj.weight"), 2)?)?;
+            max_layer = max_layer.max(layer_bytes);
+        }
+        return Some(max_layer);
+    }
+    let PricedDecoder::Qwen35(cfg, _) = decoder else {
+        return Some(0);
     };
     let dense_group_bytes = |keys: &[&str]| -> Option<u64> {
         let mut total_rows = 0u64;
@@ -1380,13 +1451,16 @@ pub(super) fn affine_q8_repack_bytes(
     let CopyFormat::Ggml(quant) = format else {
         return Some(0);
     };
-    let geometry = (
-        weight.dims2(),
-        scales.dims2(),
-        biases.and_then(TensorHeader::dims2),
-    );
-    let (Some(codes), Some(scales), Some(biases)) = geometry else {
-        return Some(0);
+    let (experts, codes, scales, biases) = match (
+        &weight.shape[..],
+        &scales.shape[..],
+        biases.map(|b| &b.shape[..]),
+    ) {
+        (&[wr, wc], &[sr, sc], Some(&[br, bc])) => (1usize, (wr, wc), (sr, sc), (br, bc)),
+        (&[e, wr, wc], &[es, sr, sc], Some(&[eb, br, bc])) if e == es && e == eb => {
+            (e, (wr, wc), (sr, sc), (br, bc))
+        }
+        _ => return Some(0),
     };
     let in_dim = (quant.bits() == 8)
         .then(|| {
@@ -1401,7 +1475,9 @@ pub(super) fn affine_q8_repack_bytes(
         .flatten();
     match in_dim {
         Some(in_dim) => ggml_device_bytes(
-            (codes.0 as u64).checked_mul(in_dim as u64)?,
+            (experts as u64)
+                .checked_mul(codes.0 as u64)?
+                .checked_mul(in_dim as u64)?,
             candle_core::quantized::GgmlDType::Q8_0,
         ),
         None => Some(0),
