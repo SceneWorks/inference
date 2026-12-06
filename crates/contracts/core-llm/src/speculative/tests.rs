@@ -1889,3 +1889,114 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
         );
     }
 }
+
+#[test]
+fn recommended_block_draft_verify_and_shadow_lm_head_read_single_owner_table() {
+    use crate::{
+        BlockDraftFamily, BlockDraftFormat, DecodeBackend, Quantize, ResidentQuantization as R,
+        SpeculativeVerify,
+    };
+
+    // Every recorded decision's verify & shadow lm_head fields satisfy the contract invariants
+    // and match the pure query helpers.
+    for d in AUTO_BLOCK_DRAFT_DECISIONS {
+        assert_eq!(
+            recommended_block_draft_verify(d.backend, d.family, d.format, d.tier),
+            d.verify,
+            "{d:?}"
+        );
+        assert_eq!(
+            recommended_draft_lm_head_quantize(d.backend, d.family, d.format, d.tier),
+            d.draft_lm_head_quantize,
+            "{d:?}"
+        );
+        // Until post-SW-7354 / shadow-head CI timing probes complete, no row claims tree verify or
+        // shadow lm_head quantization without measured campaign evidence.
+        assert_eq!(d.verify, SpeculativeVerify::Linear, "{d:?}");
+        if d.tier != "bf16" {
+            assert_eq!(
+                d.draft_lm_head_quantize, None,
+                "quantized target tiers never request a shadow lm_head: {d:?}"
+            );
+        }
+        if let Some(q) = d.draft_lm_head_quantize {
+            assert!(
+                matches!(q, Quantize::Q8 | Quantize::Q4),
+                "shadow lm_head quantization must be Q8 or Q4, got {q:?}"
+            );
+        }
+        let resident = match d.tier {
+            "q4" => R::Bits(4),
+            "q8" => R::Bits(8),
+            "nvfp4" => R::Nvfp4,
+            "bf16" => R::Dense,
+            other => panic!("unrecorded tier {other}"),
+        };
+        let expected_auto_verify = if d.prefer {
+            d.verify
+        } else {
+            SpeculativeVerify::Linear
+        };
+        assert_eq!(
+            auto_block_draft_verify(d.backend, d.family, Some(d.format), resident),
+            expected_auto_verify,
+            "{d:?}"
+        );
+    }
+
+    // Unrecorded backends, tiers, unknown resident quantization, and missing drafts conservatively
+    // fall back to Linear verification and no shadow lm_head quantization.
+    for (backend, family, format, tier) in [
+        (
+            DecodeBackend::CandleMetal,
+            BlockDraftFamily::Qwen35,
+            BlockDraftFormat::DFlash2,
+            "q4",
+        ),
+        (
+            DecodeBackend::CandleCpu,
+            BlockDraftFamily::Qwen4,
+            BlockDraftFormat::DFlash2,
+            "bf16",
+        ),
+        (
+            DecodeBackend::CandleCuda,
+            BlockDraftFamily::Qwen35,
+            BlockDraftFormat::DFlash2,
+            "nvfp4",
+        ),
+        (
+            DecodeBackend::Mlx,
+            BlockDraftFamily::Qwen4,
+            BlockDraftFormat::DSpine,
+            "q8",
+        ),
+    ] {
+        assert_eq!(
+            recommended_block_draft_verify(backend, family, format, tier),
+            SpeculativeVerify::Linear
+        );
+        assert_eq!(
+            recommended_draft_lm_head_quantize(backend, family, format, tier),
+            None
+        );
+    }
+    assert_eq!(
+        auto_block_draft_verify(
+            DecodeBackend::Mlx,
+            BlockDraftFamily::Qwen35,
+            None,
+            R::Bits(4),
+        ),
+        SpeculativeVerify::Linear
+    );
+    assert_eq!(
+        auto_block_draft_verify(
+            DecodeBackend::Mlx,
+            BlockDraftFamily::Qwen35,
+            Some(BlockDraftFormat::DFlash2),
+            R::Unknown,
+        ),
+        SpeculativeVerify::Linear
+    );
+}

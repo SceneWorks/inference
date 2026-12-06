@@ -221,9 +221,12 @@ pub fn resolve_speculative_with(
 
 /// Whether `auto` runs a resident block draft ahead of MTP on one backend, target family,
 /// block-draft format and target tier (SW-7200) — a decision the paired speculative-paths campaign
-/// (`scripts/release/speculative_bench_campaign.py paths`) measured, with the reason. A block draft
-/// is trained for one target model and the load refuses it on any other, so the family and the
-/// format name the model; the tier is the target's resident projection format (`q4`, `q8`, `bf16`).
+/// (`scripts/release/speculative_bench_campaign.py paths`) measured, with the reason — together
+/// with the measured verification layout ([`verify`](Self::verify)) and optional draft-only shadow
+/// LM head quantization ([`draft_lm_head_quantize`](Self::draft_lm_head_quantize)) for that cell
+/// (SW-7430). A block draft is trained for one target model and the load refuses it on any other,
+/// so the family and the format name the model; the tier is the target's resident projection format
+/// (`q4`, `q8`, `bf16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoBlockDraftDecision {
     /// The decode backend measured.
@@ -236,6 +239,17 @@ pub struct AutoBlockDraftDecision {
     pub tier: &'static str,
     /// Whether `auto` runs the block draft ahead of MTP and prompt lookup.
     pub prefer: bool,
+    /// Measured verification layout for this cell when the block draft runs:
+    /// [`SpeculativeVerify::Linear`] or [`SpeculativeVerify::Tree`] (which under
+    /// [`Speculative::Auto`](crate::Speculative::Auto) activates adaptive tree resizing in
+    /// [`AdaptiveSpeculativeController`]). Stays conservatively [`SpeculativeVerify::Linear`]
+    /// until a paired campaign proves tree verification faster.
+    pub verify: crate::SpeculativeVerify,
+    /// Measured load-time quantization for a draft-only shadow `lm_head` beside a dense BF16
+    /// target ([`LoadSpec::draft_lm_head_quantize`](crate::LoadSpec::draft_lm_head_quantize)):
+    /// `None` on quantized target tiers and on BF16 cells until a paired campaign proves a
+    /// quantized shadow head faster without hurting target verification semantics.
+    pub draft_lm_head_quantize: Option<crate::Quantize>,
     /// The measured reason (the campaign row and the margins it showed).
     pub reason: &'static str,
 }
@@ -269,6 +283,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 44516873473: DFlash2 1.49x plain vs MTP 1.70x — loses (post-SW-7353 CUDA re-measure pending)",
     },
     AutoBlockDraftDecision {
@@ -277,6 +293,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DSpine,
         tier: "q4",
         prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 44516873473: DSpine 1.48x plain vs MTP 1.70x — loses (post-SW-7353 CUDA re-measure pending)",
     },
     AutoBlockDraftDecision {
@@ -285,6 +303,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 47280977455 (SW-F391): DFlash2 73.8 tok/s (1.73x off) vs MTP 64.4 tok/s (1.56x off) — 1.11x decode mean but min 0.88x (does not beat MTP on every prompt); baseline run 44516873473 2.00x plain vs MTP 2.04x",
     },
     AutoBlockDraftDecision {
@@ -293,6 +313,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DSpine,
         tier: "q8",
         prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 44516873473: DSpine 1.92x plain vs MTP 2.04x — loses (post-SW-7353 CUDA re-measure pending)",
     },
     AutoBlockDraftDecision {
@@ -301,6 +323,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 47280977455 (SW-F391): DFlash2 60.1 tok/s (2.74x off) vs MTP 41.8 tok/s (2.00x off) — 1.37x decode (min 1.01x), 1.47x request; beats MTP on every prompt",
     },
     AutoBlockDraftDecision {
@@ -309,6 +333,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DSpine,
         tier: "bf16",
         prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live CUDA bf16 benchmark vs MTP pending",
     },
     // MLX (M5 Max 128 GB) — campaign runs 44587316639 (every row but q4 cold) and 44605799110
@@ -319,6 +345,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "runs 44605799110/44587316639: DFlash2 vs MTP cold 1.33/1.29, reused 1.84/1.81 \
                  — beats it on every prompt",
     },
@@ -328,6 +356,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 44587316639: DFlash2 vs MTP cold 1.16/1.03, reused 1.20/1.19",
     },
     AutoBlockDraftDecision {
@@ -336,6 +366,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DSpine,
         tier: "q4",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "runs 44605799110/44587316639: DSpine vs MTP cold 1.29/1.25, reused 1.07/1.00",
     },
     AutoBlockDraftDecision {
@@ -344,6 +376,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DSpine,
         tier: "q8",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 44587316639: DSpine vs MTP cold 1.13/1.10, reused 1.07/1.06",
     },
     AutoBlockDraftDecision {
@@ -352,6 +386,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
         prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live MLX bf16 benchmark vs MTP pending",
     },
     AutoBlockDraftDecision {
@@ -360,6 +396,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DSpine,
         tier: "bf16",
         prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live MLX bf16 benchmark vs MTP pending",
     },
     AutoBlockDraftDecision {
@@ -368,6 +406,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 47462730851: DFlash2 143.9/145.5 tok/s, MTP 88.6/90.5, plain 111.6/112.6 — \
                  against MTP 1.62/1.61 decode, 1.49/1.30 request",
     },
@@ -377,6 +417,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 47466085731: DFlash2 93.6/96.6 tok/s, MTP 75.9/71.3, plain 81.9/80.7 — \
                  against MTP 1.23/1.35 decode, 1.22/1.34 request",
     },
@@ -386,6 +428,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 47467907196: DFlash2 127.9/144.2 tok/s, MTP 96.6/85.9, plain 106.2/106.1 — \
                  against MTP 1.32/1.68 decode",
     },
@@ -395,6 +439,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 47467825592: DFlash2 121.0/130.6 tok/s, MTP 86.3/82.9, plain 95.3/95.4 — \
                  against MTP 1.40/1.58 decode; run 47490745908 at depth 6: DFlash2 135.1/140.5, \
                  MTP 83.6/82.8, plain 93.7/94.2",
@@ -405,6 +451,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 47466167747: DFlash2 90.8/82.4 tok/s, MTP 70.4/67.0, plain 70.4/70.0 — \
                  against MTP 1.29/1.23 decode",
     },
@@ -414,6 +462,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
         prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
         reason: "run 47486103979: DFlash2 at depth 2 66.8/65.9 tok/s, MTP 54.4/55.5, plain \
                  52.8/51.3 — against MTP 1.23/1.19 decode (at the bf16 default depth it lost: \
                  41.6/39.3, run 47469334148)",
@@ -431,6 +481,39 @@ pub fn auto_block_draft_decision(
     AUTO_BLOCK_DRAFT_DECISIONS
         .iter()
         .find(|d| (d.backend, d.family, d.format, d.tier) == (backend, family, format, tier))
+}
+
+/// Recommended verification layout for `backend`, `family`, `format` and `tier` from the single
+/// measured table [`AUTO_BLOCK_DRAFT_DECISIONS`] (SW-7430): returns the recorded cell's
+/// [`AutoBlockDraftDecision::verify`], or [`SpeculativeVerify::Linear`](crate::SpeculativeVerify::Linear)
+/// when no entry is recorded.
+///
+/// Consumers such as product runtimes read this instead of hardcoding
+/// [`SpeculativeVerify::Linear`](crate::SpeculativeVerify::Linear): when a future campaign proves
+/// adaptive tree verification faster on a cell, updating [`AUTO_BLOCK_DRAFT_DECISIONS`] flips the
+/// recommendation in one place.
+pub fn recommended_block_draft_verify(
+    backend: crate::DecodeBackend,
+    family: crate::BlockDraftFamily,
+    format: crate::BlockDraftFormat,
+    tier: &str,
+) -> crate::SpeculativeVerify {
+    auto_block_draft_decision(backend, family, format, tier)
+        .map_or(crate::SpeculativeVerify::Linear, |d| d.verify)
+}
+
+/// Recommended load-time shadow `lm_head` quantization
+/// ([`LoadSpec::draft_lm_head_quantize`](crate::LoadSpec::draft_lm_head_quantize)) for `backend`,
+/// `family`, `format` and `tier` from [`AUTO_BLOCK_DRAFT_DECISIONS`] (SW-7430): `None` for
+/// quantized target tiers, unrecorded cells, or BF16 cells whose shadow-head sweep is pending or
+/// did not beat the dense head.
+pub fn recommended_draft_lm_head_quantize(
+    backend: crate::DecodeBackend,
+    family: crate::BlockDraftFamily,
+    format: crate::BlockDraftFormat,
+    tier: &str,
+) -> Option<crate::Quantize> {
+    auto_block_draft_decision(backend, family, format, tier).and_then(|d| d.draft_lm_head_quantize)
 }
 
 /// What a loaded target's projections actually hold — the resident fact the tier an
@@ -477,6 +560,24 @@ pub fn auto_prefers_block_draft(
         .zip(auto_block_draft_tier(resident))
         .and_then(|(format, tier)| auto_block_draft_decision(backend, family, format, tier))
         .is_some_and(|d| d.prefer)
+}
+
+/// The verification layout [`Speculative::Auto`](crate::Speculative::Auto) pairs with a preferred
+/// resident block draft on `backend` beside a `family` target whose projections hold `resident`
+/// (SW-7430): returns the recorded [`AutoBlockDraftDecision::verify`] when a draft is resident,
+/// the tier is known, and the recorded decision prefers it (`prefer: true`); otherwise
+/// [`SpeculativeVerify::Linear`](crate::SpeculativeVerify::Linear).
+pub fn auto_block_draft_verify(
+    backend: crate::DecodeBackend,
+    family: crate::BlockDraftFamily,
+    resident_draft: Option<crate::BlockDraftFormat>,
+    resident: ResidentQuantization,
+) -> crate::SpeculativeVerify {
+    resident_draft
+        .zip(auto_block_draft_tier(resident))
+        .and_then(|(format, tier)| auto_block_draft_decision(backend, family, format, tier))
+        .filter(|d| d.prefer)
+        .map_or(crate::SpeculativeVerify::Linear, |d| d.verify)
 }
 
 /// The fallback a request names when `auto`'s preferred block draft did not fit the request's

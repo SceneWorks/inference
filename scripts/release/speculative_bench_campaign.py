@@ -99,6 +99,12 @@ and is not part of the plan)
                       draft is loaded in. A block draft is never loaded as stored: ``none`` asks for
                       nothing, and it loads at ``q8``. Every document row that ran one names the
                       precision it ran at (``draft.precision``)
+  draft_lm_head_quantize
+                      ``none`` (default) / ``q8`` / ``q4``, only with ``draft``: load-time
+                      quantization of a draft-only shadow copy of a dense BF16 target's
+                      ``lm_head`` (``LoadSpec::draft_lm_head_quantize``, SW-7353/SW-7430); target
+                      verification keeps the unmodified dense head. Propagated via
+                      ``SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE`` and recorded in the document.
   prefix_cache_bytes  integer or ``"default"`` (a non-zero budget is epic only)
   without_mtp         boolean (default false; Candle lanes only): measure an MTP-free copy of the
                       Hugging Face cache snapshot ``snapshot`` names — every ``mtp.*`` tensor
@@ -216,6 +222,7 @@ ROW_KEYS = {
     "warmup",
     "draft",
     "draft_quantize",
+    "draft_lm_head_quantize",
     "mtp_head",
     "prefix_cache_bytes",
     "model",
@@ -376,6 +383,17 @@ def _option(option: Any, what: str) -> None:
         ):
             raise MatrixError(f"{what}: `{key}` must be a positive integer or one of {named}, got {value!r}")
 
+    def check_verify(verify: Any) -> None:
+        if verify == "linear":
+            return
+        tree = verify.get("tree") if isinstance(verify, dict) and set(verify) == {"tree"} else None
+        if not isinstance(tree, dict) or set(tree) != {"max_rows"}:
+            raise MatrixError(
+                f"{what}: verify must be \"linear\" or {{\"tree\": {{\"max_rows\": N | \"max\"}}}}, "
+                f"got {verify!r}"
+            )
+        bound(tree["max_rows"], "max_rows")
+
     if isinstance(option, str):
         if option not in ("off", "auto"):
             raise MatrixError(f"{what}: unknown option {option!r}")
@@ -383,23 +401,23 @@ def _option(option: Any, what: str) -> None:
     if not isinstance(option, dict):
         raise MatrixError(f"{what}: an option is a string or an object, got {option!r}")
     if "mode" in option:
-        return  # the legacy `mtp` shape; the harness's request parser checks it
+        if "verify" in option:
+            unknown = set(option) - {"mode", "verify"}
+            if unknown:
+                raise MatrixError(f"{what}: option has unknown keys {sorted(unknown)}")
+            if option.get("mode") != "auto":
+                raise MatrixError(
+                    f"{what}: verify with mode requires mode \"auto\", got {option.get('mode')!r}"
+                )
+            check_verify(option["verify"])
+        return  # the legacy `mtp` shape (without verify); the harness's request parser checks it
     if option.get("proposer") not in PROPOSERS:
         raise MatrixError(f"{what}: proposer must be one of {list(PROPOSERS)}, got {option!r}")
     unknown = set(option) - {"proposer", "depth", "verify"}
     if unknown:
         raise MatrixError(f"{what}: option has unknown keys {sorted(unknown)}")
     bound(option.get("depth"), "depth")
-    verify = option.get("verify", "linear")
-    if verify == "linear":
-        return
-    tree = verify.get("tree") if isinstance(verify, dict) and set(verify) == {"tree"} else None
-    if not isinstance(tree, dict) or set(tree) != {"max_rows"}:
-        raise MatrixError(
-            f"{what}: verify must be \"linear\" or {{\"tree\": {{\"max_rows\": N | \"max\"}}}}, "
-            f"got {verify!r}"
-        )
-    bound(tree["max_rows"], "max_rows")
+    check_verify(option.get("verify", "linear"))
 
 
 def _require_local(path: str, tag: str, field: str, *, file_ok: bool = False) -> None:
@@ -543,6 +561,15 @@ def plan_row(
         if "draft" not in row:
             raise MatrixError(f"{tag}: draft_quantize needs a draft")
         knobs["SPECULATIVE_BENCH_DRAFT_QUANTIZE"] = precision
+    if "draft_lm_head_quantize" in row:
+        precision = row["draft_lm_head_quantize"]
+        if precision not in DRAFT_FORMATS:
+            raise MatrixError(
+                f"{tag}: draft_lm_head_quantize must be one of {list(DRAFT_FORMATS)}, got {precision!r}"
+            )
+        if "draft" not in row:
+            raise MatrixError(f"{tag}: draft_lm_head_quantize needs a draft")
+        knobs["SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE"] = precision
     if "prefix_cache_bytes" in row:
         budget = row["prefix_cache_bytes"]
         if budget != "default":
@@ -3197,10 +3224,21 @@ def compare_campaigns(
 _TIERS = re.compile(r"(?:candle-)?(?P<tier>q\d+|bf16|nvfp4)(?:-full)?")
 
 
-def path_label(row: dict[str, Any]) -> str:
+def _normalize_shadow_head(value: Any) -> str | None:
+    """Normalize a ``draft_lm_head_quantize`` value from a document or env: ``q8`` / ``q4``,
+    or ``None`` when unset / ``none`` / ``off``."""
+    if value in ("q8", "q4"):
+        return str(value)
+    return None
+
+
+def path_label(row: dict[str, Any], draft_lm_head_quantize: str | None = None) -> str:
     """The path a document row measured, from what it asked for: ``off``, ``auto``, the proposer
     (``mtp``, ``prompt_lookup``, ``draft_model``), and for a block draft its format and precision
-    (from the report's ``draft``) and verify layout — ``block_draft:dspine:q8:tree``. A path that
+    (from the report's ``draft``) and verify layout — ``block_draft:dspine:q8:tree``. When a
+    quantized shadow ``lm_head`` ran beside a block draft, it is named before the verify layout
+    (``block_draft:dflash2:q8:lm_head=q8:linear@recommended``) so dense-head and shadow-head rows
+    stay distinct while keeping ``:linear@recommended`` intact for :func:`auto_inputs`. A path that
     asked for a tree says so whatever the proposer; one asked at the recommended depth (the depth
     ``auto`` runs) ends ``@recommended``."""
     requested = row.get("requested")
@@ -3210,9 +3248,12 @@ def path_label(row: dict[str, Any]) -> str:
     verify = row.get("verify") or (requested or {}).get("verify") or "linear"
     tree = isinstance(verify, dict) and "tree" in verify
     suffix = "@recommended" if (requested or {}).get("depth") == "recommended" else ""
+    shadow = _normalize_shadow_head(draft_lm_head_quantize)
     if proposer == "block_draft":
         draft = row.get("draft")
         fmt = f"{draft['format']}:{draft['precision']}" if draft else "unloaded"
+        if shadow:
+            fmt = f"{fmt}:lm_head={shadow}"
         return f"block_draft:{fmt}:{'tree' if tree else 'linear'}{suffix}"
     return f"{proposer}:tree{suffix}" if tree else f"{proposer}{suffix}"
 
@@ -3346,6 +3387,10 @@ def paths_report(directories: list[Path]) -> dict[str, Any]:
                 "prefix_checkpoints": _prefix_checkpoints_mode(process) or "default",
             }
             load = document.get("load") or {}
+            shadow_head = _normalize_shadow_head(
+                document.get("draft_lm_head_quantize")
+                or env.get("SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE")
+            )
             offs = {
                 row.get("prompt_id"): row
                 for row in document.get("rows") or []
@@ -3374,7 +3419,8 @@ def paths_report(directories: list[Path]) -> dict[str, Any]:
                             "context": context,
                             "draft_source": (load.get("draft") or {}).get("source"),
                             "draft_refusal": (load.get("draft") or {}).get("refusal"),
-                            "path": path_label(row),
+                            "draft_lm_head_quantize": shadow_head,
+                            "path": path_label(row, shadow_head),
                             "requested": row.get("requested"),
                             "speculative": row.get("speculative"),
                             "verify": row.get("verify"),
@@ -3441,6 +3487,7 @@ def summarize_paths(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "ran": sorted({str(e["ran"]) for e in bucket}),
                 "draft": first["draft"],
                 "draft_refusal": first["draft_refusal"],
+                "draft_lm_head_quantize": first.get("draft_lm_head_quantize"),
                 "fallbacks": sorted({f for e in bucket for f in e["fallbacks"]}),
                 **{
                     field: mean_of(field)

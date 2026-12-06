@@ -243,10 +243,11 @@ pub use speculative::tree::{
 };
 pub use speculative::{
     accept_greedy_run, accept_token, auto_block_draft_decision, auto_block_draft_tier,
-    auto_depth_not_admitted, auto_prefers_block_draft, decode_clock, demotion_threshold,
-    draft_compatibility, draft_load_refusal, draft_model_capabilities, draft_refusal,
-    draft_tokenizer_refusal, draft_unpriced_refusal, fit_draft_context, greedy_commit,
-    ngram_peek_match_len, ngram_propose, no_proposer_fallback, prompt_lookup_capabilities,
+    auto_block_draft_verify, auto_depth_not_admitted, auto_prefers_block_draft, decode_clock,
+    demotion_threshold, draft_compatibility, draft_load_refusal, draft_model_capabilities,
+    draft_refusal, draft_tokenizer_refusal, draft_unpriced_refusal, fit_draft_context,
+    greedy_commit, ngram_peek_match_len, ngram_propose, no_proposer_fallback,
+    prompt_lookup_capabilities, recommended_block_draft_verify, recommended_draft_lm_head_quantize,
     resolve_auto_candidates, resolve_speculative, resolve_speculative_with, settle_draft,
     verify_depth_bound, with_decode_clock, withdraws_auto_block_draft, withdraws_auto_draft_model,
     withdraws_mtp, Acceptance, AcceptanceMonitor, AdaptiveAction, AdaptiveSpeculativeController,
