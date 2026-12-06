@@ -1151,11 +1151,28 @@ fn pat3_route_derived_memory_planning_works_from_structure_and_weight_plan_alone
         0,
     )
     .expect("oversized R3 candidate prices");
+    let fitting_budget = MemoryBudget {
+        total_bytes: oversized_cand.incremental_peak_bytes,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
     let oversized_candidates = [oversized_cand];
     assert!(
-        select_equivalent_r3_admission(tight_budget, Some(&full_contract), &oversized_candidates)
-            .is_err(),
-        "route-derived R3 contract must refuse head chunk exceeding attention_chunk_sizes"
+        select_equivalent_r3_admission(fitting_budget, None, &oversized_candidates).is_ok(),
+        "oversized R3 candidate must fit fitting_budget when no route contract restricts chunk size"
+    );
+    let oversized_err =
+        select_equivalent_r3_admission(fitting_budget, Some(&full_contract), &oversized_candidates)
+            .expect_err(
+                "route-derived R3 contract must refuse head chunk exceeding attention_chunk_sizes",
+            );
+    assert!(
+        matches!(
+            oversized_err,
+            gen_core::memory_strategy::R3AdmissionRefusal::InvalidAttentionBudget { .. }
+        ),
+        "expected InvalidAttentionBudget from route-derived attention_chunk_sizes, got {oversized_err:?}"
     );
 
     let r3_cand = price_head_chunked_r3_candidate(
