@@ -49,6 +49,9 @@ mod draft_model;
 #[path = "gemma4_decoder.rs"]
 mod gemma4_decoder;
 
+#[path = "gemma4_moe.rs"]
+mod gemma4_moe;
+
 #[path = "gemma4_primitives.rs"]
 mod gemma4_primitives;
 

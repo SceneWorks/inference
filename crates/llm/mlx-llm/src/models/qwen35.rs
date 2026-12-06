@@ -5183,7 +5183,7 @@ fn build_ffn(
 }
 
 pub(crate) fn stacked_expert_key(key: &str) -> bool {
-    key.ends_with(".mlp.experts.gate_up_proj") || key.ends_with(".mlp.experts.down_proj")
+    crate::primitives::moe::is_stacked_expert_key(key)
 }
 
 /// The always-on shared expert of the MoE layer under `lp`.
