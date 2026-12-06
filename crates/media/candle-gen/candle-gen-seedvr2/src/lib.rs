@@ -184,6 +184,37 @@ pub fn descriptor_7b() -> ModelDescriptor {
     descriptor_for(MODEL_ID_7B)
 }
 
+#[derive(Debug, Clone)]
+enum ExecutionPath {
+    Resident {
+        vae_tiling: Option<gen_core::tiling::TilingConfig>,
+    },
+    Staged(Seedvr2ResidencyConfig),
+}
+
+/// Select resident vs staged execution without ever letting a warm resident pipeline coexist with
+/// a staged pipeline (`SW-7450` / `OPT-23`):
+///
+/// - When `!residency.uses_staged_or_streamed()` (including a `tile_vae_decode`-only request),
+///   keep the warm resident cache and pass `residency.vae_tiling` directly as a per-request decode
+///   override instead of loading a second pipeline in staged mode.
+/// - When `residency.uses_staged_or_streamed()`, evict the warm resident cache unconditionally
+///   before entering [`Seedvr2StagedPipeline`].
+fn resolve_execution_path<T>(
+    resident_cache: &Mutex<Option<T>>,
+    residency: Seedvr2ResidencyConfig,
+) -> ExecutionPath {
+    if residency.uses_staged_or_streamed() {
+        let mut guard = resident_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        ExecutionPath::Staged(residency)
+    } else {
+        ExecutionPath::Resident {
+            vae_tiling: residency.vae_tiling,
+        }
+    }
+}
+
 /// The lazy candle SeedVR2 generator (one-step image/video upscaler). The pipeline is loaded on first
 /// `generate` and cached behind a `Mutex` for the worker's `Arc<dyn Generator>` reuse. `dit_file`/`cfg`
 /// select the 3B (default) or 7B variant; `quant` applies int8/int4 DiT quantization at load (sc-5927);
@@ -292,12 +323,6 @@ impl Seedvr2Generator {
         let plan = self.compile_render_plan(req, self.current_weights_bytes(&residency))?;
         Ok((plan, residency))
     }
-
-    fn evict_resident_cache(&self) {
-        if let Ok(mut guard) = self.pipe.lock() {
-            *guard = None;
-        }
-    }
 }
 
 impl Generator for Seedvr2Generator {
@@ -324,162 +349,164 @@ impl Generator for Seedvr2Generator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         let (pre_plan, residency) = self.validate_and_plan(req)?;
-        if residency.uses_staged_or_streamed() || residency.vae_tiling.is_some() {
-            // Release any warm resident pipeline before opening a staged/streamed run so full
-            // resident weights never coexist with staged phases.
-            if residency.uses_staged_or_streamed() {
-                self.evict_resident_cache();
-            }
-            let staged = Seedvr2StagedPipeline::from_checkpoint_dir(
-                &self.root,
-                self.dit_file,
-                &self.cfg,
-                self.dtype,
-                &self.device,
-                self.quant,
-                residency,
-            )?;
-            let plan = pre_plan.with_live_budget(
-                &self.descriptor,
-                req,
-                staged.weights_bytes(),
-                video::safe_budget_gib(),
-                None,
-            )?;
-            let base_seed = plan.base_seed;
-            let softness = plan.softness;
-
-            if let Some(clip) = req.video_clips().into_iter().find(|c| !c.frames.is_empty()) {
-                if req.cancel.is_cancelled() {
-                    return Err(gen_core::Error::Canceled);
-                }
-                let mut on_step = |done: usize, total: usize| {
-                    on_progress(Progress::Step {
-                        current: done as u32,
-                        total: total as u32,
-                    });
-                };
-                let frames = staged.generate_video_for_route(
-                    clip.frames,
-                    req.width as usize,
-                    req.height as usize,
-                    base_seed,
-                    softness,
-                    &plan.route,
-                    Some(&req.cancel),
-                    Some(&mut on_step),
+        match resolve_execution_path(&self.pipe, residency) {
+            ExecutionPath::Staged(residency) => {
+                let staged = Seedvr2StagedPipeline::from_checkpoint_dir(
+                    &self.root,
+                    self.dit_file,
+                    &self.cfg,
+                    self.dtype,
+                    &self.device,
+                    self.quant,
+                    residency,
                 )?;
-                on_progress(Progress::Decoding);
-                return plan.finish_output(GenerationOutput::Video {
-                    frames,
-                    fps: req.fps.unwrap_or(DEFAULT_FPS),
-                    audio: None,
-                });
-            }
+                let plan = pre_plan.with_live_budget(
+                    &self.descriptor,
+                    req,
+                    staged.weights_bytes(),
+                    video::safe_budget_gib(),
+                    None,
+                )?;
+                let base_seed = plan.base_seed;
+                let softness = plan.softness;
 
-            let image = reference_image(req).ok_or_else(|| {
-                gen_core::Error::Msg(format!(
-                    "{}: requires a Reference image (image upscale)",
-                    self.descriptor.id
-                ))
-            })?;
-            let count = req.count as usize;
-            let mut idx = 0usize;
-            let out = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
-                if req.cancel.is_cancelled() {
-                    return Err(gen_core::Error::Canceled);
+                if let Some(clip) = req.video_clips().into_iter().find(|c| !c.frames.is_empty()) {
+                    if req.cancel.is_cancelled() {
+                        return Err(gen_core::Error::Canceled);
+                    }
+                    let mut on_step = |done: usize, total: usize| {
+                        on_progress(Progress::Step {
+                            current: done as u32,
+                            total: total as u32,
+                        });
+                    };
+                    let frames = staged.generate_video_for_route(
+                        clip.frames,
+                        req.width as usize,
+                        req.height as usize,
+                        base_seed,
+                        softness,
+                        &plan.route,
+                        Some(&req.cancel),
+                        Some(&mut on_step),
+                    )?;
+                    on_progress(Progress::Decoding);
+                    return plan.finish_output(GenerationOutput::Video {
+                        frames,
+                        fps: req.fps.unwrap_or(DEFAULT_FPS),
+                        audio: None,
+                    });
                 }
-                let image_idx = idx;
-                idx += 1;
-                let mut step_cb = |tile_idx: usize, n_tiles: usize| {
-                    let (current, total) = fold_tile_progress(image_idx, tile_idx, n_tiles, count);
-                    on_progress(Progress::Step { current, total });
-                };
-                Ok(staged.generate_still_for_route(
-                    image,
-                    req.width as usize,
-                    req.height as usize,
-                    seed,
-                    softness,
-                    &plan.route,
-                    Some(&req.cancel),
-                    Some(&mut step_cb),
-                )?)
-            })?;
-            on_progress(Progress::Decoding);
-            return plan.finish_output(GenerationOutput::Images(out));
-        }
 
-        let pipe = self.pipeline()?;
-        let plan = pre_plan.with_live_budget(
-            &self.descriptor,
-            req,
-            pipe.weights_bytes(),
-            video::safe_budget_gib(),
-            None,
-        )?;
-        let base_seed = plan.base_seed;
-        let softness = plan.softness;
-
-        if let Some(clip) = req.video_clips().into_iter().find(|c| !c.frames.is_empty()) {
-            if req.cancel.is_cancelled() {
-                return Err(gen_core::Error::Canceled);
+                let image = reference_image(req).ok_or_else(|| {
+                    gen_core::Error::Msg(format!(
+                        "{}: requires a Reference image (image upscale)",
+                        self.descriptor.id
+                    ))
+                })?;
+                let count = req.count as usize;
+                let mut idx = 0usize;
+                let out = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
+                    if req.cancel.is_cancelled() {
+                        return Err(gen_core::Error::Canceled);
+                    }
+                    let image_idx = idx;
+                    idx += 1;
+                    let mut step_cb = |tile_idx: usize, n_tiles: usize| {
+                        let (current, total) =
+                            fold_tile_progress(image_idx, tile_idx, n_tiles, count);
+                        on_progress(Progress::Step { current, total });
+                    };
+                    Ok(staged.generate_still_for_route(
+                        image,
+                        req.width as usize,
+                        req.height as usize,
+                        seed,
+                        softness,
+                        &plan.route,
+                        Some(&req.cancel),
+                        Some(&mut step_cb),
+                    )?)
+                })?;
+                on_progress(Progress::Decoding);
+                plan.finish_output(GenerationOutput::Images(out))
             }
-            let mut on_step = |done: usize, total: usize| {
-                on_progress(Progress::Step {
-                    current: done as u32,
-                    total: total as u32,
-                });
-            };
-            let frames = pipe.generate_video_for_route(
-                clip.frames,
-                req.width as usize,
-                req.height as usize,
-                base_seed,
-                softness,
-                &plan.route,
-                Some(&req.cancel),
-                Some(&mut on_step),
-            )?;
-            on_progress(Progress::Decoding);
-            return plan.finish_output(GenerationOutput::Video {
-                frames,
-                fps: req.fps.unwrap_or(DEFAULT_FPS),
-                audio: None,
-            });
-        }
+            ExecutionPath::Resident { vae_tiling } => {
+                let pipe = self.pipeline()?;
+                let plan = pre_plan.with_live_budget(
+                    &self.descriptor,
+                    req,
+                    pipe.weights_bytes(),
+                    video::safe_budget_gib(),
+                    None,
+                )?;
+                let base_seed = plan.base_seed;
+                let softness = plan.softness;
 
-        let image = reference_image(req).ok_or_else(|| {
-            gen_core::Error::Msg(format!(
-                "{}: requires a Reference image (image upscale)",
-                self.descriptor.id
-            ))
-        })?;
-        let count = req.count as usize;
-        let mut idx = 0usize;
-        let out = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
-            if req.cancel.is_cancelled() {
-                return Err(gen_core::Error::Canceled);
+                if let Some(clip) = req.video_clips().into_iter().find(|c| !c.frames.is_empty()) {
+                    if req.cancel.is_cancelled() {
+                        return Err(gen_core::Error::Canceled);
+                    }
+                    let mut on_step = |done: usize, total: usize| {
+                        on_progress(Progress::Step {
+                            current: done as u32,
+                            total: total as u32,
+                        });
+                    };
+                    let frames = pipe.generate_video_for_route_with_tiling(
+                        clip.frames,
+                        req.width as usize,
+                        req.height as usize,
+                        base_seed,
+                        softness,
+                        &plan.route,
+                        vae_tiling.as_ref(),
+                        Some(&req.cancel),
+                        Some(&mut on_step),
+                    )?;
+                    on_progress(Progress::Decoding);
+                    return plan.finish_output(GenerationOutput::Video {
+                        frames,
+                        fps: req.fps.unwrap_or(DEFAULT_FPS),
+                        audio: None,
+                    });
+                }
+
+                let image = reference_image(req).ok_or_else(|| {
+                    gen_core::Error::Msg(format!(
+                        "{}: requires a Reference image (image upscale)",
+                        self.descriptor.id
+                    ))
+                })?;
+                let count = req.count as usize;
+                let mut idx = 0usize;
+                let out = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
+                    if req.cancel.is_cancelled() {
+                        return Err(gen_core::Error::Canceled);
+                    }
+                    let image_idx = idx;
+                    idx += 1;
+                    let mut step_cb = |tile_idx: usize, n_tiles: usize| {
+                        let (current, total) =
+                            fold_tile_progress(image_idx, tile_idx, n_tiles, count);
+                        on_progress(Progress::Step { current, total });
+                    };
+                    Ok(pipe.generate_still_for_route_with_tiling(
+                        image,
+                        req.width as usize,
+                        req.height as usize,
+                        seed,
+                        softness,
+                        &plan.route,
+                        vae_tiling.as_ref(),
+                        Some(&req.cancel),
+                        Some(&mut step_cb),
+                    )?)
+                })?;
+                on_progress(Progress::Decoding);
+                plan.finish_output(GenerationOutput::Images(out))
             }
-            let image_idx = idx;
-            idx += 1;
-            let mut step_cb = |tile_idx: usize, n_tiles: usize| {
-                let (current, total) = fold_tile_progress(image_idx, tile_idx, n_tiles, count);
-                on_progress(Progress::Step { current, total });
-            };
-            Ok(pipe.generate_still_for_route(
-                image,
-                req.width as usize,
-                req.height as usize,
-                seed,
-                softness,
-                &plan.route,
-                Some(&req.cancel),
-                Some(&mut step_cb),
-            )?)
-        })?;
-        on_progress(Progress::Decoding);
-        plan.finish_output(GenerationOutput::Images(out))
+        }
     }
 }
 
@@ -888,5 +915,95 @@ mod tests {
             .validate(&bad_window)
             .expect_err("transformer_window_size=0 must be refused pre-load");
         assert!(matches!(err, gen_core::Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn tile_vae_decode_only_reuses_warm_resident_and_staged_evicts_resident_cache() {
+        let base_req = GenerationRequest {
+            width: 64,
+            height: 64,
+            count: 1,
+            conditioning: vec![Conditioning::Reference {
+                image: frame(),
+                strength: None,
+            }],
+            ..Default::default()
+        };
+
+        // 1. tile_vae_decode-only request keeps warm resident cache intact and passes the
+        //    per-request TilingConfig override into the warm resident pipeline (never loads a
+        //    second pipeline in staged mode).
+        let tile_only_req = GenerationRequest {
+            memory: Some(gen_core::GenerationMemory {
+                tile_vae_decode: true,
+                decode_tile_edge: Some(512),
+                decode_overlap: Some(64),
+                ..Default::default()
+            }),
+            ..base_req.clone()
+        };
+        let tile_residency = Seedvr2ResidencyConfig::from_load_and_request(
+            MODEL_ID,
+            OffloadPolicy::Resident,
+            LoadShape::EagerMaterialization,
+            &tile_only_req,
+        )
+        .unwrap();
+        assert!(!tile_residency.uses_staged_or_streamed());
+        assert!(tile_residency.vae_tiling.is_some());
+
+        let warm_cache = Mutex::new(Some("warm_resident_pipeline"));
+        let path = resolve_execution_path(&warm_cache, tile_residency.clone());
+        assert!(
+            matches!(
+                path,
+                ExecutionPath::Resident {
+                    vae_tiling: Some(cfg),
+                } if cfg.spatial.map(|s| (s.tile_px, s.overlap_px)) == Some((512, 64))
+                    && cfg.temporal.is_none()
+            ),
+            "tile_vae_decode-only must stay on warm resident pipeline with per-request tiling, got {path:?}"
+        );
+        assert!(
+            warm_cache.lock().unwrap().is_some(),
+            "tile_vae_decode-only must not evict warm resident cache"
+        );
+
+        // 2. stage_residency and stream_transformer_blocks evict the warm resident cache before
+        //    entering Seedvr2StagedPipeline.
+        for mem in [
+            gen_core::GenerationMemory {
+                stage_residency: true,
+                ..Default::default()
+            },
+            gen_core::GenerationMemory {
+                stream_transformer_blocks: true,
+                ..Default::default()
+            },
+        ] {
+            let staged_req = GenerationRequest {
+                memory: Some(mem),
+                ..base_req.clone()
+            };
+            let staged_residency = Seedvr2ResidencyConfig::from_load_and_request(
+                MODEL_ID,
+                OffloadPolicy::Resident,
+                LoadShape::EagerMaterialization,
+                &staged_req,
+            )
+            .unwrap();
+            assert!(staged_residency.uses_staged_or_streamed());
+
+            let cache = Mutex::new(Some("warm_resident_pipeline"));
+            let path = resolve_execution_path(&cache, staged_residency.clone());
+            assert!(
+                matches!(path, ExecutionPath::Staged(ref r) if r == &staged_residency),
+                "expected Staged({staged_residency:?}), got {path:?}"
+            );
+            assert!(
+                cache.lock().unwrap().is_none(),
+                "staged/streamed request must evict warm resident cache before staged load"
+            );
+        }
     }
 }

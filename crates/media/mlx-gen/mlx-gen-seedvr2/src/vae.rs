@@ -534,6 +534,18 @@ impl Seedvr2Vae {
     }
 }
 
+fn validate_decode_tiling(tiling: &TilingConfig) -> Result<()> {
+    if tiling.temporal.is_some() {
+        return Err(Error::Unsupported(
+            "seedvr2 vae decode_tiled does not support inner temporal tiling (the causal 3D \
+             decoder maps f=1 -> 1 frame and f>=2 -> f*4 frames); use outer temporal chunking \
+             (video::plan_chunks) instead"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl LatentCodec for Seedvr2Vae {
     fn latent_space(&self) -> Option<&LatentSpace> {
         Some(&SEEDVR2_VIDEO_LATENT_SPACE)
@@ -566,6 +578,7 @@ impl LatentCodec for Seedvr2Vae {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(Error::Canceled);
         }
+        validate_decode_tiling(tiling)?;
         let was_4d = latents.ndim() == 4;
         let z5 = if was_4d {
             latents.expand_dims(2)?
@@ -718,5 +731,41 @@ mod stage_tests {
         cmp("d_convout", &o, io.require("d_convout").unwrap());
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED vae::stage_tests::decoder_stage_localize");
+    }
+
+    #[test]
+    fn decode_tiled_refuses_inner_temporal_tiling_and_accepts_spatial_only() {
+        use mlx_gen::gen_core::tiling::{SpatialTiling, TemporalTiling};
+
+        let spatial_only = TilingConfig {
+            spatial: Some(SpatialTiling {
+                tile_px: 512,
+                overlap_px: 64,
+            }),
+            temporal: None,
+        };
+        assert!(validate_decode_tiling(&spatial_only).is_ok());
+
+        let with_temporal = TilingConfig {
+            spatial: Some(SpatialTiling {
+                tile_px: 512,
+                overlap_px: 64,
+            }),
+            temporal: Some(TemporalTiling {
+                tile_frames: 8,
+                overlap_frames: 4,
+            }),
+        };
+        let err = validate_decode_tiling(&with_temporal)
+            .expect_err("inner temporal VAE tiling must be refused");
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "expected typed Unsupported, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("temporal chunking"),
+            "error should direct callers to outer temporal chunking, got: {msg}"
+        );
     }
 }

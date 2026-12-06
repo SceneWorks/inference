@@ -444,6 +444,9 @@ fn decode_crop_5d_with_tiling(
     cancel: Option<&CancelFlag>,
     stats: Option<&Seedvr2StageStats>,
 ) -> Result<Array> {
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(Error::Canceled);
+    }
     let decoded = match vae_tiling {
         Some(cfg) => {
             if let Some(s) = stats {
@@ -814,16 +817,19 @@ impl Seedvr2Pipeline {
 
     /// Decode latents and crop to `(true_h, true_w)` → `(B,3,true_h,true_w)`.
     pub fn decode_crop(&self, latents: &Array, true_h: i32, true_w: i32) -> Result<Array> {
-        let effective = resolve_effective_vae_tiling(self.vae_tiling.as_ref(), true_w, true_h);
-        let decoded = decode_crop_5d_with_tiling(
-            &self.vae,
-            latents,
-            true_h,
-            true_w,
-            effective.as_ref(),
-            None,
-            None,
-        )?;
+        self.decode_crop_with_override(latents, true_h, true_w, None, None)
+    }
+
+    fn decode_crop_with_override(
+        &self,
+        latents: &Array,
+        true_h: i32,
+        true_w: i32,
+        vae_tiling: Option<&TilingConfig>,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        let decoded =
+            self.decode_crop_5d_with_override(latents, true_h, true_w, vae_tiling, cancel)?;
         Ok(decoded.take_axis(Array::from_int(0), 2)?)
     }
 
@@ -943,6 +949,7 @@ impl Seedvr2Pipeline {
             &resolved.route,
             resolved.over_budget,
             resolved.over_vae_cap,
+            None,
             cancel,
             on_step,
         )
@@ -950,6 +957,7 @@ impl Seedvr2Pipeline {
 
     /// Execute one single-pass still image upscale (or one `VideoPerFrame` frame) through
     /// [`Seedvr2Driver`] and [`run_mlx_driver_slices`].
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_still_for_route(
         &self,
@@ -959,6 +967,27 @@ impl Seedvr2Pipeline {
         seed: u64,
         softness: f32,
         route: &Seedvr2Route,
+        cancel: &CancelFlag,
+        on_step: &mut dyn FnMut(usize, usize),
+    ) -> Result<Image> {
+        self.generate_still_for_route_with_tiling(
+            image, width, height, seed, softness, route, None, cancel, on_step,
+        )
+    }
+
+    /// [`Self::generate_still_for_route`] with an optional per-request bounded VAE decode
+    /// [`TilingConfig`] override (so a `tile_vae_decode`-only request reuses the warm resident
+    /// pipeline without reloading or co-residency).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate_still_for_route_with_tiling(
+        &self,
+        image: &Image,
+        width: i32,
+        height: i32,
+        seed: u64,
+        softness: f32,
+        route: &Seedvr2Route,
+        vae_tiling: Option<&TilingConfig>,
         cancel: &CancelFlag,
         on_step: &mut dyn FnMut(usize, usize),
     ) -> Result<Image> {
@@ -978,6 +1007,7 @@ impl Seedvr2Pipeline {
             route,
             over_budget,
             over_vae_cap,
+            vae_tiling,
             cancel,
             on_step,
         )
@@ -994,6 +1024,7 @@ impl Seedvr2Pipeline {
         route: &Seedvr2Route,
         over_budget: bool,
         over_vae_cap: bool,
+        vae_tiling: Option<&TilingConfig>,
         cancel: &CancelFlag,
         on_step: &mut dyn FnMut(usize, usize),
     ) -> Result<Image> {
@@ -1002,8 +1033,9 @@ impl Seedvr2Pipeline {
             serde_json::json!({"over_budget":over_budget,"over_vae_cap":over_vae_cap,"dtype":format!("{:?}",self.dtype),"quant_bits":self.quant_bits,"softness_bits":softness.to_bits()}),
         );
         match route {
-            Seedvr2Route::StillSinglePass => self
-                .generate_single_pass_unit(image, width, height, seed, softness, cancel, on_step),
+            Seedvr2Route::StillSinglePass => self.generate_single_pass_unit(
+                image, width, height, seed, softness, vae_tiling, cancel, on_step,
+            ),
             Seedvr2Route::StillSpatialTiled {
                 overlap_px, tiles, ..
             } => self.generate_tiled_with_plan(
@@ -1014,6 +1046,7 @@ impl Seedvr2Pipeline {
                 softness,
                 *overlap_px,
                 tiles,
+                vae_tiling,
                 cancel,
                 on_step,
             ),
@@ -1056,8 +1089,10 @@ impl Seedvr2Pipeline {
         processed: &Array,
         height: i32,
         width: i32,
+        vae_tiling: Option<&TilingConfig>,
+        cancel: Option<&CancelFlag>,
     ) -> Result<Image> {
-        let decoded = self.decode_crop(latents, height, width)?; // (1,3,H,W)
+        let decoded = self.decode_crop_with_override(latents, height, width, vae_tiling, cancel)?; // (1,3,H,W)
         let style = processed
             .take_axis(
                 Array::from_slice(&(0..height).collect::<Vec<i32>>(), &[height]),
@@ -1116,6 +1151,7 @@ impl Seedvr2Pipeline {
         height: i32,
         seed: u64,
         softness: f32,
+        vae_tiling: Option<&TilingConfig>,
         cancel: &CancelFlag,
         on_step: &mut dyn FnMut(usize, usize),
     ) -> Result<Image> {
@@ -1137,7 +1173,14 @@ impl Seedvr2Pipeline {
                 .take()
                 .ok_or_else(|| gen_core::Error::Msg("seedvr2: missing frame state".into()))?;
             let img = self
-                .finish_frame_unit(&latents, &processed, height, width)
+                .finish_frame_unit(
+                    &latents,
+                    &processed,
+                    height,
+                    width,
+                    vae_tiling,
+                    Some(cancel),
+                )
                 .map_err(core_err)?;
             *result_img.borrow_mut() = Some(img);
             Ok(latents)
@@ -1180,6 +1223,7 @@ impl Seedvr2Pipeline {
         softness: f32,
         overlap: i32,
         plan: &[video::SpatialTile],
+        vae_tiling: Option<&TilingConfig>,
         cancel: &CancelFlag,
         on_step: &mut dyn FnMut(usize, usize),
     ) -> Result<Image> {
@@ -1189,8 +1233,9 @@ impl Seedvr2Pipeline {
             .ok_or_else(|| Error::Msg("seedvr2: negative embedding not loaded — construct via Seedvr2Pipeline::load, not from_weights".into()))?
             .clone();
         let processed = self.preprocess_frame(image, width, height, softness)?; // (1,3,1,H,W)
-        let decoded =
-            self.run_frame_tiled_with_plan(&processed, seed, overlap, plan, &neg, cancel, on_step)?;
+        let decoded = self.run_frame_tiled_with_plan(
+            &processed, seed, overlap, plan, &neg, vae_tiling, cancel, on_step,
+        )?;
         self.frames_from_decoded(&decoded, &processed, 1, cancel)?
             .into_iter()
             .next()
@@ -1226,14 +1271,26 @@ impl Seedvr2Pipeline {
     /// Composes with [`LatentCodec::decode_tiled`] (`mlx_gen::vae_tiling::tiled_decode_with_hooks`)
     /// whenever bounded VAE tiling is configured or the target exceeds [`video::VAE_SAFE_DECODE_EDGE_PX`].
     pub fn decode_crop_5d(&self, latents: &Array, true_h: i32, true_w: i32) -> Result<Array> {
-        let effective = resolve_effective_vae_tiling(self.vae_tiling.as_ref(), true_w, true_h);
+        self.decode_crop_5d_with_override(latents, true_h, true_w, None, None)
+    }
+
+    fn decode_crop_5d_with_override(
+        &self,
+        latents: &Array,
+        true_h: i32,
+        true_w: i32,
+        vae_tiling: Option<&TilingConfig>,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        let effective =
+            resolve_effective_vae_tiling(vae_tiling.or(self.vae_tiling.as_ref()), true_w, true_h);
         decode_crop_5d_with_tiling(
             &self.vae,
             latents,
             true_h,
             true_w,
             effective.as_ref(),
-            None,
+            cancel,
             None,
         )
     }
@@ -1387,6 +1444,35 @@ impl Seedvr2Pipeline {
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
+        self.generate_video_for_route_with_tiling(
+            frames,
+            width,
+            height,
+            seed,
+            softness,
+            route,
+            None,
+            cancel,
+            on_progress,
+        )
+    }
+
+    /// [`Self::generate_video_for_route`] with an optional per-request bounded VAE decode
+    /// [`TilingConfig`] override (so a `tile_vae_decode`-only request reuses the warm resident
+    /// pipeline without reloading or co-residency).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate_video_for_route_with_tiling(
+        &self,
+        frames: &[Image],
+        width: i32,
+        height: i32,
+        seed: u64,
+        softness: f32,
+        route: &Seedvr2Route,
+        vae_tiling: Option<&TilingConfig>,
+        cancel: &CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<Vec<Image>> {
         match route {
             Seedvr2Route::VideoTemporalChunked {
                 chunk_frames,
@@ -1401,6 +1487,7 @@ impl Seedvr2Pipeline {
                 *chunk_frames,
                 *overlap_frames,
                 chunks,
+                vae_tiling,
                 cancel,
                 on_progress,
             ),
@@ -1410,6 +1497,7 @@ impl Seedvr2Pipeline {
                 height,
                 seed,
                 softness,
+                vae_tiling,
                 cancel,
                 on_progress,
             ),
@@ -1425,6 +1513,7 @@ impl Seedvr2Pipeline {
                 softness,
                 *overlap_px,
                 tiles_per_frame,
+                vae_tiling,
                 cancel,
                 on_progress,
             ),
@@ -1445,6 +1534,7 @@ impl Seedvr2Pipeline {
         chunk: i32,
         overlap: i32,
         plan: &[Chunk],
+        vae_tiling: Option<&TilingConfig>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
@@ -1471,7 +1561,7 @@ impl Seedvr2Pipeline {
                 .take()
                 .ok_or_else(|| gen_core::Error::Msg("seedvr2: missing chunk state".into()))?;
             let decoded = self
-                .decode_crop_5d(&latents, height, width)
+                .decode_crop_5d_with_override(&latents, height, width, vae_tiling, Some(cancel))
                 .map_err(core_err)?;
             let real_count = video::real_frame_count(c.start, c.len, n);
             let chunk_frames = self
@@ -1531,6 +1621,7 @@ impl Seedvr2Pipeline {
         height: i32,
         seed: u64,
         softness: f32,
+        vae_tiling: Option<&TilingConfig>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
@@ -1551,7 +1642,14 @@ impl Seedvr2Pipeline {
                 .take()
                 .ok_or_else(|| gen_core::Error::Msg("seedvr2: missing frame state".into()))?;
             let img = self
-                .finish_frame_unit(&latents, &processed, height, width)
+                .finish_frame_unit(
+                    &latents,
+                    &processed,
+                    height,
+                    width,
+                    vae_tiling,
+                    Some(cancel),
+                )
                 .map_err(core_err)?;
             out.borrow_mut().push(img);
             Ok(latents)
@@ -1599,6 +1697,7 @@ impl Seedvr2Pipeline {
         softness: f32,
         overlap: i32,
         plan: &[video::SpatialTile],
+        vae_tiling: Option<&TilingConfig>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
@@ -1611,7 +1710,7 @@ impl Seedvr2Pipeline {
                 tile_w,
                 video::safe_budget_gib(),
             ) {
-                return self.generate_video_temporal_spatial_tiled(
+                return self.generate_video_temporal_spatial_tiled_with_tiling(
                     frames,
                     width,
                     height,
@@ -1621,6 +1720,7 @@ impl Seedvr2Pipeline {
                     video::DEFAULT_OVERLAP,
                     overlap,
                     plan,
+                    vae_tiling,
                     cancel,
                     on_progress,
                 );
@@ -1646,6 +1746,7 @@ impl Seedvr2Pipeline {
                 overlap,
                 plan,
                 &neg,
+                vae_tiling,
                 cancel,
                 &mut |_, _| {},
             )?;
@@ -1683,6 +1784,38 @@ impl Seedvr2Pipeline {
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
+        self.generate_video_temporal_spatial_tiled_with_tiling(
+            frames,
+            width,
+            height,
+            seed,
+            softness,
+            chunk_frames,
+            overlap_frames,
+            spatial_overlap,
+            spatial_plan,
+            None,
+            cancel,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_video_temporal_spatial_tiled_with_tiling(
+        &self,
+        frames: &[Image],
+        width: i32,
+        height: i32,
+        seed: u64,
+        softness: f32,
+        chunk_frames: i32,
+        overlap_frames: i32,
+        spatial_overlap: i32,
+        spatial_plan: &[video::SpatialTile],
+        vae_tiling: Option<&TilingConfig>,
+        cancel: &CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<Vec<Image>> {
         let n = frames.len() as i32;
         if n == 0 {
             return Ok(Vec::new());
@@ -1716,6 +1849,7 @@ impl Seedvr2Pipeline {
                 spatial_overlap,
                 spatial_plan,
                 &neg,
+                vae_tiling,
                 cancel,
                 &mut |_, _| {},
             )?;
@@ -1793,7 +1927,7 @@ impl Seedvr2Pipeline {
         let sh = processed.shape(); // (1,3,1,H,W)
         let (height, width) = (sh[3], sh[4]);
         let plan = video::plan_spatial_tiles(height, width, tile, overlap);
-        self.run_frame_tiled_with_plan(processed, seed, overlap, &plan, neg, cancel, on_step)
+        self.run_frame_tiled_with_plan(processed, seed, overlap, &plan, neg, None, cancel, on_step)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1804,6 +1938,7 @@ impl Seedvr2Pipeline {
         overlap: i32,
         plan: &[video::SpatialTile],
         neg: &Array,
+        vae_tiling: Option<&TilingConfig>,
         cancel: &CancelFlag,
         on_step: &mut dyn FnMut(usize, usize),
     ) -> Result<Array> {
@@ -1823,7 +1958,9 @@ impl Seedvr2Pipeline {
                 .borrow_mut()
                 .take()
                 .ok_or_else(|| gen_core::Error::Msg("seedvr2: missing tile state".into()))?;
-            let decoded = self.decode_crop_5d(&latents, th, tw).map_err(core_err)?;
+            let decoded = self
+                .decode_crop_5d_with_override(&latents, th, tw, vae_tiling, Some(cancel))
+                .map_err(core_err)?;
             let wvec = video::feather_weight(
                 th,
                 tw,
@@ -2031,9 +2168,13 @@ impl Seedvr2StagedPipeline {
 
     fn with_vae<R>(
         &self,
+        cancel: Option<&CancelFlag>,
         f: impl FnOnce(&Seedvr2Vae) -> Result<R>,
         materialize: impl Fn(&R) -> Result<()>,
     ) -> Result<R> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
         let vae = match &self.source {
             StagedComponentSource::CheckpointDir { vae_path, .. } => {
                 let vae_w = cast_weights(
@@ -2047,10 +2188,7 @@ impl Seedvr2StagedPipeline {
             StagedComponentSource::Factories { load_vae, .. } => load_vae()?,
         };
         let guard = self.stats.enter_component(true);
-        let result = f(&vae);
-        if let Ok(ref value) = result {
-            materialize(value)?;
-        }
+        let result = f(&vae).and_then(|value| materialize(&value).map(|()| value));
         drop(vae);
         drop(guard);
         mlx_rs::memory::clear_cache();
@@ -2059,9 +2197,13 @@ impl Seedvr2StagedPipeline {
 
     fn with_dit<R>(
         &self,
+        cancel: Option<&CancelFlag>,
         f: impl FnOnce(&Seedvr2Transformer) -> Result<R>,
         materialize: impl Fn(&R) -> Result<()>,
     ) -> Result<R> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
         let dit = match &self.source {
             StagedComponentSource::CheckpointDir {
                 dit_path,
@@ -2089,10 +2231,7 @@ impl Seedvr2StagedPipeline {
             StagedComponentSource::Factories { load_dit, .. } => load_dit()?,
         };
         let guard = self.stats.enter_component(false);
-        let result = f(&dit);
-        if let Ok(ref value) = result {
-            materialize(value)?;
-        }
+        let result = f(&dit).and_then(|value| materialize(&value).map(|()| value));
         drop(dit);
         drop(guard);
         mlx_rs::memory::clear_cache();
@@ -2128,6 +2267,7 @@ impl Seedvr2StagedPipeline {
     ) -> Result<Array> {
         let cancel = CancelFlag::new();
         let cond = self.with_vae(
+            Some(&cancel),
             |vae| {
                 let latent = vae.encode(processed)?;
                 Seedvr2Pipeline::condition(&latent)
@@ -2138,6 +2278,7 @@ impl Seedvr2StagedPipeline {
             },
         )?;
         let latents = self.with_dit(
+            Some(&cancel),
             |dit| {
                 let dit_out =
                     self.dit_forward_recorded(dit, noise, &cond, neg_embed, timestep, &cancel)?;
@@ -2151,6 +2292,7 @@ impl Seedvr2StagedPipeline {
         let effective =
             resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), true_w, true_h);
         self.with_vae(
+            Some(&cancel),
             |vae| {
                 let decoded = decode_crop_5d_with_tiling(
                     vae,
@@ -2183,6 +2325,7 @@ impl Seedvr2StagedPipeline {
     ) -> Result<Array> {
         let cancel = CancelFlag::new();
         let cond = self.with_vae(
+            Some(&cancel),
             |vae| {
                 let latent = vae.encode(processed)?;
                 Seedvr2Pipeline::condition(&latent)
@@ -2193,6 +2336,7 @@ impl Seedvr2StagedPipeline {
             },
         )?;
         let latents = self.with_dit(
+            Some(&cancel),
             |dit| {
                 let dit_out =
                     self.dit_forward_recorded(dit, noise, &cond, neg_embed, timestep, &cancel)?;
@@ -2206,6 +2350,7 @@ impl Seedvr2StagedPipeline {
         let effective =
             resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), true_w, true_h);
         self.with_vae(
+            Some(&cancel),
             |vae| {
                 decode_crop_5d_with_tiling(
                     vae,
@@ -2245,6 +2390,7 @@ impl Seedvr2StagedPipeline {
 
         // Phase 1: VAE encode every tile, materialize latents, then drop VAE + clear_cache.
         let encoded_tiles: Vec<(video::SpatialTile, i32, i32, Array, Array)> = self.with_vae(
+            Some(cancel),
             |vae| {
                 let mut items = Vec::with_capacity(n_tiles);
                 for &t in plan {
@@ -2298,6 +2444,7 @@ impl Seedvr2StagedPipeline {
 
         // Phase 2: 1-step Euler DiT denoise every tile via Seedvr2Driver, materialize, then drop DiT.
         let denoised_tiles: Vec<Array> = self.with_dit(
+            Some(cancel),
             |dit| {
                 let out: RefCell<Vec<Array>> = RefCell::new(Vec::with_capacity(n_tiles));
                 let mut progress = |p: Progress| {
@@ -2340,6 +2487,7 @@ impl Seedvr2StagedPipeline {
 
         // Phase 3: VAE decode + x-then-y fold all tiles, materialize, then drop VAE + clear_cache.
         self.with_vae(
+            Some(cancel),
             |vae| {
                 let mut fold = TileFoldAccumulator::new(plan, height, width);
                 for (tile_idx, ((t, th, tw, _, _), latents)) in
@@ -2411,6 +2559,7 @@ impl Seedvr2StagedPipeline {
                 let ts = Array::from_f32(TIMESTEP);
                 let processed = preprocess_image(image, width, height, softness, self.dtype)?;
                 let (noise, cond) = self.with_vae(
+                    Some(cancel),
                     |vae| {
                         let latent = vae.encode(&processed)?;
                         let sh = latent.shape();
@@ -2442,6 +2591,7 @@ impl Seedvr2StagedPipeline {
                     },
                 )?;
                 let denoised = self.with_dit(
+                    Some(cancel),
                     |dit| {
                         let out: RefCell<Option<Array>> = RefCell::new(None);
                         let mut progress = |p: Progress| {
@@ -2486,6 +2636,7 @@ impl Seedvr2StagedPipeline {
                 let effective =
                     resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), width, height);
                 let decoded = self.with_vae(
+                    Some(cancel),
                     |vae| {
                         let d5 = decode_crop_5d_with_tiling(
                             vae,
@@ -2595,6 +2746,7 @@ impl Seedvr2StagedPipeline {
                 );
                 let total_chunks = chunks.len();
                 let encoded: Vec<(Chunk, Array, Array)> = self.with_vae(
+                    Some(cancel),
                     |vae| {
                         let mut items = Vec::with_capacity(total_chunks);
                         for &c in chunks {
@@ -2638,6 +2790,7 @@ impl Seedvr2StagedPipeline {
                 )?;
 
                 let denoised: Vec<Array> = self.with_dit(
+                    Some(cancel),
                     |dit| {
                         let out: RefCell<Vec<Array>> =
                             RefCell::new(Vec::with_capacity(total_chunks));
@@ -2678,6 +2831,7 @@ impl Seedvr2StagedPipeline {
                     resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), width, height);
                 let mut out: Vec<Image> = Vec::with_capacity(frames.len());
                 self.with_vae(
+                    Some(cancel),
                     |vae| {
                         for ((c, _, _), latents) in encoded.iter().zip(denoised.iter()) {
                             if cancel.is_cancelled() {
@@ -2716,6 +2870,7 @@ impl Seedvr2StagedPipeline {
             Seedvr2Route::VideoPerFrame { .. } => {
                 let total = frames.len();
                 let encoded: Vec<(Array, Array)> = self.with_vae(
+                    Some(cancel),
                     |vae| {
                         let mut items = Vec::with_capacity(total);
                         for frame in frames {
@@ -2758,6 +2913,7 @@ impl Seedvr2StagedPipeline {
                 )?;
 
                 let denoised: Vec<Array> = self.with_dit(
+                    Some(cancel),
                     |dit| {
                         let out: RefCell<Vec<Array>> = RefCell::new(Vec::with_capacity(total));
                         let mut post_step =
@@ -2797,6 +2953,7 @@ impl Seedvr2StagedPipeline {
                     resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), width, height);
                 let mut out = Vec::with_capacity(total);
                 self.with_vae(
+                    Some(cancel),
                     |vae| {
                         for (frame, latents) in frames.iter().zip(denoised.iter()) {
                             if cancel.is_cancelled() {
@@ -3749,8 +3906,61 @@ mod driver_conformance_tests {
         out.eval().unwrap();
         assert_eq!(out.shape(), &[1, 3, frames, height, width]);
         // Identical position-dependent signal across tiles => folded output reconstructs exact signal.
-        let got = out.as_slice::<f32>();
+        let mut expected = Vec::with_capacity((3 * frames * height * width) as usize);
+        for c in 0..3 {
+            for f in 0..frames {
+                for y in 0..height {
+                    for x in 0..width {
+                        expected.push(
+                            (y as f32 * 0.01 + x as f32 * 0.02 + f as f32 * 0.1 + c as f32 * 0.3)
+                                .sin(),
+                        );
+                    }
+                }
+            }
+        }
+        let flat = out.reshape(&[-1]).unwrap();
+        flat.eval().unwrap();
+        let got = flat.as_slice::<f32>();
+        assert_eq!(got.len(), expected.len());
         assert!(got.iter().all(|v| v.is_finite()));
+        let max_abs_diff = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_diff < 1e-5,
+            "5-D spatial fold diverged from analytical signal: max_abs_diff={max_abs_diff}"
+        );
+    }
+
+    #[test]
+    fn staged_with_vae_and_with_dit_abort_before_loading_when_cancelled() {
+        let staged = Seedvr2StagedPipeline::from_factories(
+            Arc::new(|| panic!("with_vae must check cancel before loading VAE")),
+            Arc::new(|| panic!("with_dit must check cancel before loading DiT")),
+            Array::zeros::<f32>(&[1, 1, 1]).unwrap(),
+            Dtype::Float32,
+            0,
+            Seedvr2ResidencyConfig::staged_streamed(),
+        );
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+
+        let vae_res = staged.with_vae(Some(&cancel), |_| Ok(()), |_| Ok(()));
+        assert!(
+            matches!(vae_res, Err(Error::Canceled)),
+            "expected Canceled from with_vae, got {vae_res:?}"
+        );
+        let dit_res = staged.with_dit(Some(&cancel), |_| Ok(()), |_| Ok(()));
+        assert!(
+            matches!(dit_res, Err(Error::Canceled)),
+            "expected Canceled from with_dit, got {dit_res:?}"
+        );
+        let stats = staged.stats();
+        assert_eq!(stats.vae_loads, 0);
+        assert_eq!(stats.dit_loads, 0);
     }
 }
 
