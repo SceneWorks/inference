@@ -41,6 +41,11 @@ use crate::primitives::Weights;
 
 const DEFAULT_VISION_PREFIX: &str = "model.vision_tower";
 const DEFAULT_EMBED_VISION_PREFIX: &str = "model.embed_vision";
+/// Checkpointing stride across vision encoder blocks so 27-layer / high-budget passes stay
+/// bounded instead of accumulating one giant lazy graph.
+pub(crate) const ENCODER_CHECKPOINT_STRIDE: usize = 2;
+/// Maximum number of uniform-size video frames encoded together in one ViT batch chunk.
+pub(crate) const VIDEO_FRAME_CHUNK: usize = 4;
 
 /// Special token ids driving Gemma 4 image and video placeholder expansion & bidirectional spans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,18 +354,13 @@ struct VisionAttention {
 }
 
 impl VisionAttention {
-    fn load(
-        w: &Weights,
-        prefix: &str,
-        cfg: &Gemma4VisionConfig,
-        weight_dtype: Dtype,
-    ) -> Result<Self> {
-        let q_proj_w = req_linear(w, &format!("{prefix}.q_proj"), weight_dtype)?;
-        let k_proj_w = req_linear(w, &format!("{prefix}.k_proj"), weight_dtype)?;
-        let v_proj_w = req_linear(w, &format!("{prefix}.v_proj"), weight_dtype)?;
-        let o_proj_w = req_linear(w, &format!("{prefix}.o_proj"), weight_dtype)?;
-        let q_norm_w = req_cast(w, &format!("{prefix}.q_norm.weight"), weight_dtype)?;
-        let k_norm_w = req_cast(w, &format!("{prefix}.k_norm.weight"), weight_dtype)?;
+    fn load_raw(w: &Weights, prefix: &str, cfg: &Gemma4VisionConfig) -> Result<Self> {
+        let q_proj_w = req_linear_raw(w, &format!("{prefix}.q_proj"))?;
+        let k_proj_w = req_linear_raw(w, &format!("{prefix}.k_proj"))?;
+        let v_proj_w = req_linear_raw(w, &format!("{prefix}.v_proj"))?;
+        let o_proj_w = req_linear_raw(w, &format!("{prefix}.o_proj"))?;
+        let q_norm_w = req_raw(w, &format!("{prefix}.q_norm.weight"))?;
+        let k_norm_w = req_raw(w, &format!("{prefix}.k_norm.weight"))?;
 
         Ok(Self {
             q_proj_w,
@@ -374,6 +374,20 @@ impl VisionAttention {
             head_dim: cfg.head_dim,
             eps: cfg.rms_norm_eps,
         })
+    }
+
+    fn cast_weights(&mut self, weight_dtype: Dtype) -> Result<()> {
+        for arr in [
+            &mut self.q_proj_w,
+            &mut self.k_proj_w,
+            &mut self.v_proj_w,
+            &mut self.o_proj_w,
+            &mut self.q_norm_w,
+            &mut self.k_norm_w,
+        ] {
+            *arr = cast_if_needed(arr, weight_dtype)?;
+        }
+        Ok(())
     }
 
     fn push_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
@@ -453,32 +467,15 @@ struct VisionBlock {
 }
 
 impl VisionBlock {
-    fn load(
-        w: &Weights,
-        prefix: &str,
-        cfg: &Gemma4VisionConfig,
-        weight_dtype: Dtype,
-    ) -> Result<Self> {
-        let input_ln = req_cast(w, &format!("{prefix}.input_layernorm.weight"), weight_dtype)?;
-        let post_attn_ln = req_cast(
-            w,
-            &format!("{prefix}.post_attention_layernorm.weight"),
-            weight_dtype,
-        )?;
-        let pre_ffn_ln = req_cast(
-            w,
-            &format!("{prefix}.pre_feedforward_layernorm.weight"),
-            weight_dtype,
-        )?;
-        let post_ffn_ln = req_cast(
-            w,
-            &format!("{prefix}.post_feedforward_layernorm.weight"),
-            weight_dtype,
-        )?;
-        let attn = VisionAttention::load(w, &format!("{prefix}.self_attn"), cfg, weight_dtype)?;
-        let gate_proj_w = req_linear(w, &format!("{prefix}.mlp.gate_proj"), weight_dtype)?;
-        let up_proj_w = req_linear(w, &format!("{prefix}.mlp.up_proj"), weight_dtype)?;
-        let down_proj_w = req_linear(w, &format!("{prefix}.mlp.down_proj"), weight_dtype)?;
+    fn load_raw(w: &Weights, prefix: &str, cfg: &Gemma4VisionConfig) -> Result<Self> {
+        let input_ln = req_raw(w, &format!("{prefix}.input_layernorm.weight"))?;
+        let post_attn_ln = req_raw(w, &format!("{prefix}.post_attention_layernorm.weight"))?;
+        let pre_ffn_ln = req_raw(w, &format!("{prefix}.pre_feedforward_layernorm.weight"))?;
+        let post_ffn_ln = req_raw(w, &format!("{prefix}.post_feedforward_layernorm.weight"))?;
+        let attn = VisionAttention::load_raw(w, &format!("{prefix}.self_attn"), cfg)?;
+        let gate_proj_w = req_linear_raw(w, &format!("{prefix}.mlp.gate_proj"))?;
+        let up_proj_w = req_linear_raw(w, &format!("{prefix}.mlp.up_proj"))?;
+        let down_proj_w = req_linear_raw(w, &format!("{prefix}.mlp.down_proj"))?;
 
         Ok(Self {
             input_ln,
@@ -491,6 +488,21 @@ impl VisionBlock {
             down_proj_w,
             eps: cfg.rms_norm_eps,
         })
+    }
+
+    fn cast_weights(&mut self, weight_dtype: Dtype) -> Result<()> {
+        for arr in [
+            &mut self.input_ln,
+            &mut self.post_attn_ln,
+            &mut self.pre_ffn_ln,
+            &mut self.post_ffn_ln,
+            &mut self.gate_proj_w,
+            &mut self.up_proj_w,
+            &mut self.down_proj_w,
+        ] {
+            *arr = cast_if_needed(arr, weight_dtype)?;
+        }
+        self.attn.cast_weights(weight_dtype)
     }
 
     fn push_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
@@ -566,6 +578,10 @@ impl Gemma4VisionModel {
 
     /// Load from `prefix` (`"model.vision_tower"`) with explicit `weight_dtype` and
     /// `compute_dtype` (e.g. `Dtype::Float32` for direct float32 parity checks).
+    ///
+    /// Reads all raw source handles first, checks coherence via
+    /// [`Weights::verify_accessed_gpu_view`] (`sc-22414` / `sc-24245`), and only then schedules
+    /// derived dtype casts, 2-D table slices, and eager materialization.
     pub fn from_weights_with_dtype(
         w: &Weights,
         prefix: &str,
@@ -575,44 +591,55 @@ impl Gemma4VisionModel {
     ) -> Result<Self> {
         validate_vision_config(&cfg)?;
 
-        let input_proj_w = req_cast(
-            w,
-            &format!("{prefix}.patch_embedder.input_proj.weight"),
-            weight_dtype,
-        )?;
-        let table = req_cast(
+        let raw_input_proj = req_raw(w, &format!("{prefix}.patch_embedder.input_proj.weight"))?;
+        let raw_table = req_raw(
             w,
             &format!("{prefix}.patch_embedder.position_embedding_table"),
-            weight_dtype,
         )?;
-        let pos_sh = table.shape();
+        let pos_sh = raw_table.shape();
         if pos_sh.len() != 3 || pos_sh[0] != 2 || pos_sh[2] != cfg.hidden_size {
             return Err(Error::Config(format!(
                 "gemma4 vision: position_embedding_table shape {:?} does not match [2, *, {}]",
                 pos_sh, cfg.hidden_size
             )));
         }
-        let pos_emb_x = table.try_index(0)?;
-        let pos_emb_y = table.try_index(1)?;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            layers.push(VisionBlock::load(
+            layers.push(VisionBlock::load_raw(
                 w,
                 &format!("{prefix}.encoder.layers.{i}"),
                 &cfg,
-                weight_dtype,
             )?);
         }
 
-        let (std_bias_f32, std_scale_f32) = if cfg.standardize {
+        let (raw_std_bias, raw_std_scale) = if cfg.standardize {
             (
-                Some(req_cast(w, &format!("{prefix}.std_bias"), Dtype::Float32)?),
-                Some(req_cast(w, &format!("{prefix}.std_scale"), Dtype::Float32)?),
+                Some(req_raw(w, &format!("{prefix}.std_bias"))?),
+                Some(req_raw(w, &format!("{prefix}.std_scale"))?),
             )
         } else {
             (None, None)
         };
+
+        // Read & coherence-verify all lazy safetensors sources BEFORE any GPU casts or table slicing.
+        w.verify_accessed_gpu_view()?;
+
+        let input_proj_w = cast_if_needed(&raw_input_proj, weight_dtype)?;
+        let table = cast_if_needed(&raw_table, weight_dtype)?;
+        let pos_emb_x = table.try_index(0)?;
+        let pos_emb_y = table.try_index(1)?;
+        for block in &mut layers {
+            block.cast_weights(weight_dtype)?;
+        }
+        let std_bias_f32 = raw_std_bias
+            .as_ref()
+            .map(|t| cast_if_needed(t, Dtype::Float32))
+            .transpose()?;
+        let std_scale_f32 = raw_std_scale
+            .as_ref()
+            .map(|t| cast_if_needed(t, Dtype::Float32))
+            .transpose()?;
 
         let spatial_dim = cfg.head_dim / 2;
         let inv_freq_f32 = compute_axial_inv_freq(spatial_dim, cfg.rope_theta);
@@ -884,8 +911,12 @@ impl Gemma4VisionModel {
         sin_y: &Array,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
-        for block in &self.layers {
+        let policy = MlxExecPolicy::new();
+        for (idx, block) in self.layers.iter().enumerate() {
             h = block.forward(&h, cos_x, sin_x, cos_y, sin_y, mask)?;
+            if (idx + 1).is_multiple_of(ENCODER_CHECKPOINT_STRIDE) && idx + 1 < self.layers.len() {
+                policy.materialize(&h)?;
+            }
         }
         Ok(h)
     }
@@ -928,6 +959,9 @@ impl Gemma4VisionEmbedder {
     }
 
     /// Load from `prefix` (`"model.embed_vision"`) with explicit `weight_dtype`.
+    ///
+    /// Reads raw source tensor and checks coherence via [`Weights::verify_accessed_gpu_view`]
+    /// before casting and materializing the derived array.
     pub fn from_weights_with_dtype(
         w: &Weights,
         prefix: &str,
@@ -936,14 +970,16 @@ impl Gemma4VisionEmbedder {
         weight_dtype: Dtype,
     ) -> Result<Self> {
         let key = format!("{prefix}.embedding_projection.weight");
-        let projection_w = req_cast(w, &key, weight_dtype)?;
-        let sh = projection_w.shape();
+        let raw_proj_w = req_raw(w, &key)?;
+        let sh = raw_proj_w.shape();
         if sh != [text_hidden_size, vcfg.hidden_size] {
             return Err(Error::Config(format!(
                 "gemma4 embed_vision: `{key}` shape {:?} does not match [{text_hidden_size}, {}]",
                 sh, vcfg.hidden_size
             )));
         }
+        w.verify_accessed_gpu_view()?;
+        let projection_w = cast_if_needed(&raw_proj_w, weight_dtype)?;
         MlxExecPolicy::new().materialize(&projection_w)?;
         Ok(Self {
             projection_w,
@@ -1070,45 +1106,63 @@ impl Gemma4VisionTower {
                 vcfg,
                 budget,
             )?;
-            let n_frames = video.frames.len();
             let n_patches = first_prep.geometry.num_patches();
             let patch_elems = first_prep.patch_elems;
             let n_soft = first_prep.geometry.num_soft_tokens();
-
-            let mut all_pv = Vec::with_capacity(n_frames * n_patches * patch_elems);
-            all_pv.extend_from_slice(&first_prep.pixel_values);
-            for frame in &video.frames[1..] {
-                let prep = preprocess_gemma4_image(
-                    &frame.pixels,
-                    frame.width as usize,
-                    frame.height as usize,
-                    vcfg,
-                    budget,
-                )?;
-                all_pv.extend_from_slice(&prep.pixel_values);
-            }
-            let pv = Array::from_slice(
-                &all_pv,
-                &[n_frames as i32, n_patches as i32, patch_elems as i32],
-            );
             let flat_pos: Vec<i32> = first_prep
                 .position_ids
                 .iter()
                 .flat_map(|&[x, y]| [x, y])
                 .collect();
             let pos = Array::from_slice(&flat_pos, &[1, n_patches as i32, 2]);
-            let vis = self.vision.forward_unpadded(
-                &pv,
-                &pos,
-                first_prep.geometry.patches_h,
-                first_prep.geometry.patches_w,
-            )?;
-            let proj = self.embed.forward(&vis)?;
-            let text_hidden = proj.shape()[2];
-            Ok((
-                proj.reshape(&[(n_frames * n_soft) as i32, text_hidden])?,
-                n_soft,
-            ))
+            let policy = MlxExecPolicy::new();
+            let multi_chunk = video.frames.len() > VIDEO_FRAME_CHUNK;
+            let mut chunks_out = Vec::with_capacity(video.frames.len().div_ceil(VIDEO_FRAME_CHUNK));
+
+            for (chunk_idx, chunk) in video.frames.chunks(VIDEO_FRAME_CHUNK).enumerate() {
+                let chunk_len = chunk.len();
+                let mut chunk_pv = Vec::with_capacity(chunk_len * n_patches * patch_elems);
+                if chunk_idx == 0 {
+                    chunk_pv.extend_from_slice(&first_prep.pixel_values);
+                }
+                let start = usize::from(chunk_idx == 0);
+                for frame in &chunk[start..] {
+                    let prep = preprocess_gemma4_image(
+                        &frame.pixels,
+                        frame.width as usize,
+                        frame.height as usize,
+                        vcfg,
+                        budget,
+                    )?;
+                    chunk_pv.extend_from_slice(&prep.pixel_values);
+                }
+                let pv = Array::from_slice(
+                    &chunk_pv,
+                    &[chunk_len as i32, n_patches as i32, patch_elems as i32],
+                );
+                let vis = self.vision.forward_unpadded(
+                    &pv,
+                    &pos,
+                    first_prep.geometry.patches_h,
+                    first_prep.geometry.patches_w,
+                )?;
+                let proj = self.embed.forward(&vis)?;
+                let text_hidden = proj.shape()[2];
+                let flat = proj.reshape(&[(chunk_len * n_soft) as i32, text_hidden])?;
+                if multi_chunk {
+                    // Materialize each bounded chunk before starting the next so peak transient
+                    // ViT memory on 16-32 frame videos never scales across all chunks at once.
+                    policy.materialize(&flat)?;
+                }
+                chunks_out.push(flat);
+            }
+
+            if chunks_out.len() == 1 {
+                Ok((chunks_out.pop().unwrap(), n_soft))
+            } else {
+                let refs: Vec<&Array> = chunks_out.iter().collect();
+                Ok((concatenate_axis(&refs, 0)?, n_soft))
+            }
         } else {
             let mut per_frame = Vec::with_capacity(video.frames.len());
             let mut count0 = None;
@@ -1179,21 +1233,24 @@ fn apply_axial_rope(
     Ok(concatenate_axis(&[&rx, &ry], 3)?)
 }
 
-fn req_cast(w: &Weights, key: &str, dtype: Dtype) -> Result<Array> {
-    let t = w.require(key)?;
+fn req_raw(w: &Weights, key: &str) -> Result<Array> {
+    Ok(w.require(key)?.clone())
+}
+
+fn req_linear_raw(w: &Weights, base: &str) -> Result<Array> {
+    let clipped = format!("{base}.linear.weight");
+    if w.contains(&clipped) {
+        req_raw(w, &clipped)
+    } else {
+        req_raw(w, &format!("{base}.weight"))
+    }
+}
+
+fn cast_if_needed(t: &Array, dtype: Dtype) -> Result<Array> {
     if t.dtype() == dtype {
         Ok(t.clone())
     } else {
         Ok(t.as_dtype(dtype)?)
-    }
-}
-
-fn req_linear(w: &Weights, base: &str, dtype: Dtype) -> Result<Array> {
-    let clipped = format!("{base}.linear.weight");
-    if w.contains(&clipped) {
-        req_cast(w, &clipped, dtype)
-    } else {
-        req_cast(w, &format!("{base}.weight"), dtype)
     }
 }
 
@@ -1350,6 +1407,70 @@ mod tests {
         assert_eq!(vals.len(), 2);
         assert!((vals[0] - 1.0).abs() < 1e-6);
         assert!((vals[1] - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vision_loader_verifies_accessed_gpu_view_and_derived_arrays() {
+        use crate::primitives::weights::is_available;
+
+        let desc = tiny_31b_desc();
+        let cfg_val: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tiny_31b_dir().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        let weights = Weights::from_configured_dir(&tiny_31b_dir(), &cfg_val).unwrap();
+        assert!(!is_available(
+            weights
+                .metadata("model.vision_tower.patch_embedder.input_proj.weight")
+                .unwrap()
+        ));
+        assert!(!is_available(
+            weights
+                .metadata("model.embed_vision.embedding_projection.weight")
+                .unwrap()
+        ));
+
+        let tower =
+            Gemma4VisionTower::try_from_weights(&weights, &desc, Dtype::Float32, Dtype::Float32)
+                .unwrap()
+                .expect("tiny_31b ships gemma4_vision weights");
+
+        assert!(
+            !weights.unused_keys().iter().any(|k| {
+                k.starts_with("model.vision_tower.") || k.starts_with("model.embed_vision.")
+            }),
+            "all vision weights must be accessed: {:?}",
+            weights.unused_keys()
+        );
+        for key in weights.keys() {
+            let arr = weights.metadata(key).unwrap();
+            if key.starts_with("model.vision_tower.") || key.starts_with("model.embed_vision.") {
+                assert!(
+                    is_available(arr),
+                    "accessed vision weight `{key}` must be verified/materialized"
+                );
+            } else if key.starts_with("model.language_model.") {
+                assert!(
+                    !is_available(arr),
+                    "untouched decoder weight `{key}` must remain lazy"
+                );
+            }
+        }
+
+        assert!(is_available(&tower.vision.input_proj_w));
+        assert!(is_available(&tower.vision.pos_emb_x));
+        assert!(is_available(&tower.vision.pos_emb_y));
+        assert!(is_available(&tower.vision.inv_freq_f32));
+        assert!(is_available(&tower.embed.projection_w));
+        if let (Some(b), Some(s)) = (&tower.vision.std_bias_f32, &tower.vision.std_scale_f32) {
+            assert!(is_available(b));
+            assert!(is_available(s));
+        }
+        for block in &tower.vision.layers {
+            let mut arrs = Vec::new();
+            block.push_arrays(&mut arrs);
+            assert!(arrs.into_iter().all(is_available));
+        }
     }
 
     #[test]

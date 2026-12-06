@@ -9067,12 +9067,12 @@ fn weights_source_only_load_spec_routes_through_can_load_memory_and_load_entry()
     std::fs::write(
         audio_dir.path().join("config.json"),
         r#"{
-            "architectures": ["Gemma4ForConditionalGeneration"],
-            "model_type": "gemma4",
+            "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+            "model_type": "gemma4_unified",
             "audio_config": {"hidden_size": 16},
             "audio_token_id": 7,
             "text_config": {
-                "model_type": "gemma4_text",
+                "model_type": "gemma4_unified_text",
                 "hidden_size": 16,
                 "intermediate_size": 32,
                 "num_hidden_layers": 1,
@@ -9429,7 +9429,187 @@ fn weightless_probes_enable_gemma4_31b_vision_while_keeping_unified_and_null_aud
     no_boi.as_object_mut().unwrap().remove("boi_token_id");
     assert!(!weightless_vision_value(&no_boi));
 
-    let mut null_vision = cfg_tiny;
-    null_vision["vision_config"] = serde_json::Value::Null;
-    assert!(!weightless_vision_value(&null_vision));
+    // Non-object vision_config values (`null`, `false`, `[]`) refuse weightless_vision for both
+    // Gemma 4 31B and Qwen3-VL / Qwen3.6.
+    for bad in [
+        serde_json::Value::Null,
+        serde_json::Value::Bool(false),
+        serde_json::json!([]),
+    ] {
+        let mut bad_g4 = cfg_tiny.clone();
+        bad_g4["vision_config"] = bad.clone();
+        assert!(
+            !weightless_vision_value(&bad_g4),
+            "non-object vision_config `{bad}` must return false"
+        );
+
+        let bad_qwen = serde_json::json!({
+            "architectures": ["Qwen3VLForConditionalGeneration"],
+            "model_type": "qwen3_vl",
+            "vision_config": bad,
+        });
+        assert!(
+            !weightless_vision_value(&bad_qwen),
+            "non-object Qwen vision_config must return false"
+        );
+    }
+
+    // Audio is restricted to `Architecture::Gemma4Unified` with an object `audio_config`:
+    // canonical `Architecture::Gemma4` never advertises audio even if `audio_config` + token id are
+    // present, and non-object `audio_config` returns false on `Gemma4Unified`.
+    let mut g4_with_audio = cfg_tiny;
+    g4_with_audio["audio_config"] = serde_json::json!({"hidden_size": 16});
+    g4_with_audio["audio_token_id"] = serde_json::json!(258881);
+    assert!(
+        !weightless_audio_value(&g4_with_audio),
+        "canonical Architecture::Gemma4 must never advertise weightless_audio"
+    );
+
+    let unified_with_audio = serde_json::json!({
+        "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+        "model_type": "gemma4_unified",
+        "audio_config": {"hidden_size": 16},
+        "audio_token_id": 258881,
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "vocab_size": 32
+        }
+    });
+    assert!(weightless_audio_value(&unified_with_audio));
+    for bad in [
+        serde_json::Value::Null,
+        serde_json::Value::Bool(false),
+        serde_json::json!([]),
+    ] {
+        let mut bad_unified = unified_with_audio.clone();
+        bad_unified["audio_config"] = bad.clone();
+        assert!(
+            !weightless_audio_value(&bad_unified),
+            "non-object audio_config `{bad}` must return false"
+        );
+    }
+}
+
+#[test]
+fn gemma4_vision_admission_prices_budget_1120_and_chunked_video_realistically() {
+    let cfg_val: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/gemma4/google_31b_config.json"
+    ))
+    .unwrap();
+    let desc = core_llm::Gemma4Descriptor::from_json(&cfg_val)
+        .unwrap()
+        .unwrap();
+    let vcfg = desc.vision.as_ref().unwrap();
+    let tokens = crate::models::Gemma4VisionTokens::from_descriptor(&desc).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        include_str!("../../../testdata/gemma4/tokenizer_reduced.json"),
+    )
+    .unwrap();
+    let tok = load_provider_tokenizer(dir.path(), Architecture::Gemma4, None).unwrap();
+
+    // 1. budget=1120 1600x1600 image must include MLP (`intermediate_size=4304`), activations,
+    //    pixels, and unfused hd=72 attention tiles (far exceeding `patches * 16 * hidden_size`).
+    let img = ImageRef::new(1600, 1600, vec![0u8; 1600 * 1600 * 3]).unwrap();
+    let mut req_1120 = TextLlmRequest::new(vec![Message::user("Describe")], 16);
+    req_1120.image_soft_token_budget = Some(core_llm::ImageSoftTokenBudget::B1120);
+    let prompt_ids = vec![tokens.image_token_id, 10, 11];
+    let (admitted_1120, ws_1120) = gemma4_vision_admission_for_config(
+        vcfg,
+        tokens,
+        desc.decoder.hidden_size,
+        &tok,
+        &req_1120,
+        &prompt_ids,
+        &[&img],
+        &[],
+    )
+    .unwrap();
+    let geom_1120 =
+        crate::models::soft_token_geometry(1600, 1600, vcfg, core_llm::ImageSoftTokenBudget::B1120)
+            .unwrap();
+    assert_eq!(admitted_1120, 2 + 2 + geom_1120.num_soft_tokens());
+    let naive_underestimate = (geom_1120.num_patches() as u64) * 16 * (vcfg.hidden_size as u64);
+    assert!(
+        ws_1120 > naive_underestimate * 3 && ws_1120 > 512 * 1024 * 1024,
+        "budget=1120 31B workspace ({ws_1120}) must price ViT activations/MLP/attention (> 512 MiB)"
+    );
+
+    let mut req_70 = req_1120.clone();
+    req_70.image_soft_token_budget = Some(core_llm::ImageSoftTokenBudget::B70);
+    let (_admitted_70, ws_70) = gemma4_vision_admission_for_config(
+        vcfg,
+        tokens,
+        desc.decoder.hidden_size,
+        &tok,
+        &req_70,
+        &prompt_ids,
+        &[&img],
+        &[],
+    )
+    .unwrap();
+    assert!(ws_1120 > ws_70);
+
+    // 2. Scaling with `intermediate_size`: doubling MLP width strictly increases ViT workspace.
+    let mut wide_vcfg = vcfg.clone();
+    wide_vcfg.intermediate_size *= 2;
+    let (_admitted_wide, ws_1120_wide) = gemma4_vision_admission_for_config(
+        &wide_vcfg,
+        tokens,
+        desc.decoder.hidden_size,
+        &tok,
+        &req_1120,
+        &prompt_ids,
+        &[&img],
+        &[],
+    )
+    .unwrap();
+    assert!(
+        ws_1120_wide > ws_1120,
+        "workspace must scale with vision intermediate_size: wide={ws_1120_wide} vs base={ws_1120}"
+    );
+
+    // 3. Multi-frame video workspace scales with frame count (1 < 4 < 16 < 32), while bounded
+    //    `VIDEO_FRAME_CHUNK` batching keeps 32-frame transient memory bounded instead of 32x SDPA.
+    let video_for = |n: usize| {
+        let frame = ImageRef::new(640, 480, vec![0u8; 640 * 480 * 3]).unwrap();
+        let frames = vec![frame; n];
+        let ts: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        VideoRef::new(frames, ts).unwrap()
+    };
+    let v_req = TextLlmRequest::new(vec![Message::user("Watch")], 16);
+    let vid_prompt = vec![tokens.video_token_id.unwrap(), 10];
+    let ws_for = |n: usize| {
+        let v = video_for(n);
+        gemma4_vision_admission_for_config(
+            vcfg,
+            tokens,
+            desc.decoder.hidden_size,
+            &tok,
+            &v_req,
+            &vid_prompt,
+            &[],
+            &[&v],
+        )
+        .unwrap()
+        .1
+    };
+    let ws1 = ws_for(1);
+    let ws4 = ws_for(4);
+    let ws16 = ws_for(16);
+    let ws32 = ws_for(32);
+    assert!(
+        ws1 < ws4 && ws4 < ws16 && ws16 < ws32,
+        "multi-frame video workspace must strictly scale with frame count: {ws1} < {ws4} < {ws16} < {ws32}"
+    );
+    // Above `VIDEO_FRAME_CHUNK = 4`, incremental frames add per-frame pixels + projected rows
+    // rather than unbounded batched ViT attention (`ws32 - ws16` stays linear and small).
+    assert_eq!(ws32 - ws16, (ws16 - ws4) * 16 / 12);
 }

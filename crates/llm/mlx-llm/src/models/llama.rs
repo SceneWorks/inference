@@ -1550,7 +1550,8 @@ impl CausalLm {
 
     /// Build Gemma 4's `[1, 1, s, s]` additive mask for `sliding_attention` layers in
     /// `self.compute_dtype`: causal OR same contiguous vision span (`block_id >= 0`), intersected
-    /// with the sliding window (`q - kv < window`).
+    /// with the asymmetric sliding window (`q - kv < window`), matching `transformers`
+    /// `create_masks_for_vision_model`.
     pub fn build_gemma4_vision_sliding_mask(&self, block_ids: &[i32]) -> Result<Array> {
         let s = block_ids.len();
         let window = self.gemma4_sliding_window(s);
@@ -1561,6 +1562,8 @@ impl CausalLm {
             for kv in 0..s {
                 let bkv = block_ids[kv];
                 let same_vision = bq >= 0 && bq == bkv;
+                // Matches `transformers` `create_masks_for_vision_model`: unidirectional sliding
+                // window (`q - kv < window`) OR same contiguous vision span, intersected with window.
                 let in_window = (q as isize - kv as isize) < window;
                 if (kv <= q || same_vision) && in_window {
                     data[row_base + kv] = 0.0;
@@ -1628,6 +1631,8 @@ impl CausalLm {
                     } else {
                         let bkv = row_blocks.map_or(-1, |blks| blks[kv - pad]);
                         let same_vision = bq >= 0 && bq == bkv;
+                        // Exact match to `transformers` `create_masks_for_vision_model`:
+                        // `(kv <= q || same_vision) && (q - kv < window)`.
                         let in_window = (q as isize - kv as isize) < window;
                         (kv <= q || same_vision) && in_window
                     };

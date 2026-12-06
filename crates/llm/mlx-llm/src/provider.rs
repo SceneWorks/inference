@@ -919,22 +919,236 @@ fn vision_workspace_bytes(
         .checked_add(mlp)
 }
 
+/// Shared transient attention tile + command-buffer-window pricing for vision towers attending
+/// over `batch` concurrent frames of `largest_frame` patches each.
+fn batched_vision_attention_bytes(
+    batch: usize,
+    largest_frame: usize,
+    query_heads: i32,
+    kv_heads: i32,
+    head_dim: i32,
+) -> Option<u64> {
+    let heads = u64::try_from(query_heads).ok()?;
+    let kv_heads = u64::try_from(kv_heads).ok()?;
+    let head_dim = u64::try_from(head_dim).ok()?;
+    let batch = u64::try_from(batch.max(1)).ok()?;
+    let tile = prefill_attention_tile_bytes(
+        u64::try_from(largest_frame).ok()?,
+        heads,
+        kv_heads,
+        head_dim,
+        EAGER_SCORE_ELEMENT_BYTES,
+    )?
+    .checked_mul(batch)?;
+    tile.checked_add(
+        MLX_EVAL_BUFFER_WINDOW.checked_mul(MLX_MAX_BUFFER_BYTES.checked_add(tile / 3)?)?,
+    )
+}
+
 /// Scores a Qwen-VL vision tower holds at once. It attends within one frame at a time, in the tiles
 /// `sdpa` cuts a frame into: one tile being computed, and what MLX's window of command buffers keeps
 /// of the ones before it.
 fn vision_attention_bytes(cfg: &Qwen35VisionConfig, largest_frame: usize) -> Option<u64> {
-    let heads = u64::try_from(cfg.num_heads).ok()?;
-    let head_dim = u64::try_from(cfg.head_dim()).ok()?;
-    let tile = prefill_attention_tile_bytes(
-        u64::try_from(largest_frame).ok()?,
-        heads,
-        heads,
-        head_dim,
-        EAGER_SCORE_ELEMENT_BYTES,
-    )?;
-    tile.checked_add(
-        MLX_EVAL_BUFFER_WINDOW.checked_mul(MLX_MAX_BUFFER_BYTES.checked_add(tile / 3)?)?,
+    batched_vision_attention_bytes(
+        1,
+        largest_frame,
+        cfg.num_heads,
+        cfg.num_heads,
+        cfg.head_dim(),
     )
+}
+
+/// Peak workspace required by [`crate::models::Gemma4VisionTower`] alongside `total_pixels` input
+/// bytes and `total_soft_tokens` retained projected rows, when the heaviest encoder chunk runs
+/// `chunk_batch` concurrent frames of `chunk_frame_patches` unpooled patches each.
+fn gemma4_vision_workspace_bytes(
+    cfg: &core_llm::gemma4::Gemma4VisionConfig,
+    text_hidden_size: i32,
+    total_soft_tokens: usize,
+    total_pixels: u64,
+    chunk_batch: usize,
+    chunk_frame_patches: usize,
+) -> Option<u64> {
+    let dim = |n: i32| u64::try_from(n.max(0)).ok();
+    let batch = u64::try_from(chunk_batch.max(1)).ok()?;
+    let frame_patches = u64::try_from(chunk_frame_patches).ok()?;
+    let chunk_patches = batch.checked_mul(frame_patches)?;
+    let checkpoint_depth = (cfg
+        .num_hidden_layers
+        .min(crate::models::gemma4_vision::ENCODER_CHECKPOINT_STRIDE)
+        + 2) as u64;
+    // Residual/activation tensors live across one checkpoint window, plus retained projected rows.
+    let encoder_activations = chunk_patches
+        .checked_mul(dim(cfg.hidden_size)?)?
+        .checked_mul(checkpoint_depth)?
+        .checked_mul(4)?;
+    let retained_projected = (total_soft_tokens as u64)
+        .checked_mul(dim(text_hidden_size)?)?
+        .checked_mul(4)?;
+    let activations = encoder_activations.checked_add(retained_projected)?;
+
+    let raw_scores = batch
+        .checked_mul(frame_patches)?
+        .checked_mul(frame_patches)?
+        .checked_mul(dim(cfg.num_attention_heads)?)?
+        .checked_mul(12)?;
+    let tiled_attn = batched_vision_attention_bytes(
+        chunk_batch.max(1),
+        chunk_frame_patches,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    )?;
+    let attention = raw_scores.min(tiled_attn);
+
+    let mlp = chunk_patches
+        .checked_mul(dim(cfg.intermediate_size)?)?
+        .checked_mul(12)?;
+
+    total_pixels
+        .checked_add(activations)?
+        .checked_add(attention)?
+        .checked_add(mlp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma4_vision_admission_for_config(
+    vcfg: &core_llm::Gemma4VisionConfig,
+    tokens: crate::models::Gemma4VisionTokens,
+    text_hidden_size: i32,
+    tokenizer: &Tokenizer,
+    req: &TextLlmRequest,
+    prompt_ids: &[i32],
+    images: &[&ImageRef],
+    videos: &[&VideoRef],
+) -> CoreResult<(usize, u64)> {
+    if images.is_empty() && videos.is_empty() {
+        return Ok((prompt_ids.len(), 0));
+    }
+    let (img_budget, vid_budget) = LlamaProvider::gemma4_vision_budgets(req, vcfg);
+    let space_len = tokenizer.encode(" ", false)?.len();
+    let mut visual_tokens = 0usize;
+    let mut total_soft_tokens = 0usize;
+    let mut total_pixels = 0u64;
+    let mut peak_transient = 0u64;
+
+    let pixel_bytes_for = |geom: crate::models::Gemma4VisionGeometry| -> Option<u64> {
+        (geom.target_height as u64)
+            .checked_mul(geom.target_width as u64)?
+            .checked_mul(12)
+    };
+
+    for &img in images {
+        let geom = crate::models::soft_token_geometry(
+            img.width as usize,
+            img.height as usize,
+            vcfg,
+            img_budget,
+        )
+        .map_err(to_core)?;
+        visual_tokens = visual_tokens
+            .checked_add(2 + geom.num_soft_tokens())
+            .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
+        total_soft_tokens = total_soft_tokens
+            .checked_add(geom.num_soft_tokens())
+            .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
+        total_pixels = pixel_bytes_for(geom)
+            .and_then(|b| total_pixels.checked_add(b))
+            .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        let chunk_ws =
+            gemma4_vision_workspace_bytes(vcfg, text_hidden_size, 0, 0, 1, geom.num_patches())
+                .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        peak_transient = peak_transient.max(chunk_ws);
+    }
+
+    for &vid in videos {
+        if tokens.video_token_id.is_none() {
+            return Err(CoreError::Unsupported(
+                "[mlx-llama] Gemma 4: this checkpoint declares no `video_token_id`".into(),
+            ));
+        }
+        let Some(first) = vid.frames.first() else {
+            return Err(CoreError::InvalidRequest("video has no frames".into()));
+        };
+        let same_size = vid
+            .frames
+            .iter()
+            .all(|f| f.width == first.width && f.height == first.height);
+        let mut max_frame_patches = 0usize;
+        for (frame_idx, (frame, &ts)) in vid.frames.iter().zip(&vid.timestamps).enumerate() {
+            let geom = crate::models::soft_token_geometry(
+                frame.width as usize,
+                frame.height as usize,
+                vcfg,
+                vid_budget,
+            )
+            .map_err(to_core)?;
+            let ts_len = gemma4_timestamp_tokens_with(tokenizer, ts)?.len();
+            let sep = usize::from(frame_idx > 0) * space_len;
+            visual_tokens = visual_tokens
+                .checked_add(sep + ts_len + 2 + geom.num_soft_tokens())
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                })?;
+            total_soft_tokens = total_soft_tokens
+                .checked_add(geom.num_soft_tokens())
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                })?;
+            total_pixels = pixel_bytes_for(geom)
+                .and_then(|b| total_pixels.checked_add(b))
+                .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+            max_frame_patches = max_frame_patches.max(geom.num_patches());
+        }
+        let chunk_batch = if same_size {
+            vid.frames
+                .len()
+                .min(crate::models::gemma4_vision::VIDEO_FRAME_CHUNK)
+        } else {
+            1
+        };
+        let chunk_ws = gemma4_vision_workspace_bytes(
+            vcfg,
+            text_hidden_size,
+            0,
+            0,
+            chunk_batch,
+            max_frame_patches,
+        )
+        .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        peak_transient = peak_transient.max(chunk_ws);
+    }
+
+    let retained_projected = (total_soft_tokens as u64)
+        .checked_mul(u64::try_from(text_hidden_size.max(0)).unwrap_or(0))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+    let workspace = total_pixels
+        .checked_add(retained_projected)
+        .and_then(|n| n.checked_add(peak_transient))
+        .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+
+    let replaced = prompt_ids
+        .iter()
+        .filter(|&&id| id == tokens.image_token_id || Some(id) == tokens.video_token_id)
+        .count();
+    let admitted_prompt = prompt_ids
+        .len()
+        .checked_sub(replaced)
+        .and_then(|n| n.checked_add(visual_tokens))
+        .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
+    Ok((admitted_prompt, workspace))
+}
+
+fn gemma4_timestamp_tokens_with(
+    tokenizer: &Tokenizer,
+    timestamp_secs: f32,
+) -> CoreResult<Vec<i32>> {
+    let secs = timestamp_secs.max(0.0).floor() as u64;
+    let label = format!("{:02}:{:02} ", secs / 60, secs % 60);
+    tokenizer
+        .encode(&label, false)
+        .map(|ids| ids.into_iter().map(|id| id as i32).collect())
 }
 
 /// The prepared multimodal prefill: the image-token-expanded prompt ids, the decoder input embeds
@@ -2473,7 +2687,9 @@ impl LlamaProvider {
         };
         let mut vision = if let (true, Some(prefix)) = (
             (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
-                && cfg_value.get("vision_config").is_some(),
+                && cfg_value
+                    .get("vision_config")
+                    .is_some_and(serde_json::Value::is_object),
             vision_prefix,
         ) {
             let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
@@ -3079,11 +3295,7 @@ impl LlamaProvider {
 
     /// Format a frame timestamp as Gemma 4's `mm:ss ` prefix (`processing_gemma4.replace_video_token`).
     fn gemma4_timestamp_tokens(&self, timestamp_secs: f32) -> CoreResult<Vec<i32>> {
-        let secs = timestamp_secs.max(0.0).floor() as u64;
-        let label = format!("{:02}:{:02} ", secs / 60, secs % 60);
-        self.tokenizer
-            .encode(&label, false)
-            .map(|ids| ids.into_iter().map(|id| id as i32).collect())
+        gemma4_timestamp_tokens_with(&self.tokenizer, timestamp_secs)
     }
 
     /// Resolve `(image_budget, video_frame_budget)` for a canonical Gemma 4 vision request.
@@ -3113,71 +3325,20 @@ impl LlamaProvider {
         let Some(tower) = self.gemma4_vision.as_ref() else {
             return Ok((prompt_ids.len(), 0));
         };
-        if images.is_empty() && videos.is_empty() {
-            return Ok((prompt_ids.len(), 0));
-        }
-        let vcfg = tower.vision.config();
-        let (img_budget, vid_budget) = Self::gemma4_vision_budgets(req, vcfg);
-        let space_len = self.tokenizer.encode(" ", false)?.len();
-        let mut visual_tokens = 0usize;
-        let mut workspace = 0u64;
-        let hidden_bytes = (vcfg.hidden_size.max(1) as u64).saturating_mul(16);
-
-        for &img in images {
-            let geom = crate::models::soft_token_geometry(
-                img.width as usize,
-                img.height as usize,
-                vcfg,
-                img_budget,
-            )
-            .map_err(to_core)?;
-            visual_tokens = visual_tokens
-                .checked_add(2 + geom.num_soft_tokens())
-                .ok_or_else(|| {
-                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
-                })?;
-            workspace =
-                workspace.saturating_add((geom.num_patches() as u64).saturating_mul(hidden_bytes));
-        }
-
-        for &vid in videos {
-            if tower.tokens.video_token_id.is_none() {
-                return Err(CoreError::Unsupported(
-                    "[mlx-llama] Gemma 4: this checkpoint declares no `video_token_id`".into(),
-                ));
-            }
-            for (frame_idx, (frame, &ts)) in vid.frames.iter().zip(&vid.timestamps).enumerate() {
-                let geom = crate::models::soft_token_geometry(
-                    frame.width as usize,
-                    frame.height as usize,
-                    vcfg,
-                    vid_budget,
-                )
-                .map_err(to_core)?;
-                let ts_len = self.gemma4_timestamp_tokens(ts)?.len();
-                let sep = usize::from(frame_idx > 0) * space_len;
-                visual_tokens = visual_tokens
-                    .checked_add(sep + ts_len + 2 + geom.num_soft_tokens())
-                    .ok_or_else(|| {
-                        CoreError::InvalidRequest("expanded prompt geometry overflow".into())
-                    })?;
-                workspace = workspace
-                    .saturating_add((geom.num_patches() as u64).saturating_mul(hidden_bytes));
-            }
-        }
-
-        let replaced = prompt_ids
-            .iter()
-            .filter(|&&id| {
-                id == tower.tokens.image_token_id || Some(id) == tower.tokens.video_token_id
-            })
-            .count();
-        let admitted_prompt = prompt_ids
-            .len()
-            .checked_sub(replaced)
-            .and_then(|n| n.checked_add(visual_tokens))
-            .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
-        Ok((admitted_prompt, workspace))
+        let text_hidden = match &self.model {
+            Decoder::Causal(m) => m.config().hidden_size,
+            Decoder::Qwen35(m) => m.config().hidden_size,
+        };
+        gemma4_vision_admission_for_config(
+            tower.vision.config(),
+            tower.tokens,
+            text_hidden,
+            &self.tokenizer,
+            req,
+            prompt_ids,
+            images,
+            videos,
+        )
     }
 
     /// Encode images and sampled video frames through `model.vision_tower.*` +
@@ -9854,8 +10015,9 @@ pub fn weightless_vision(spec: &LoadSpec) -> bool {
 /// `gemma4_unified` checkpoints return `false`.
 fn weightless_vision_value(v: &serde_json::Value) -> bool {
     if !can_load_value(v)
-        || v.get("vision_config")
-            .is_none_or(serde_json::Value::is_null)
+        || !v
+            .get("vision_config")
+            .is_some_and(serde_json::Value::is_object)
     {
         return false;
     }
@@ -9904,18 +10066,21 @@ fn weightless_audio_value(v: &serde_json::Value) -> bool {
     gemma4_multimodal(v, "audio_config", "audio_token_id")
 }
 
-/// Whether this provider claims `v` AND it is a Gemma 4 checkpoint declaring the named front-end
-/// block (`vision_config` / `audio_config`) plus the token id that front-end splices at.
+/// Whether this provider claims `v` AND it is a `Gemma4Unified` checkpoint declaring the named
+/// front-end object (`audio_config` / `vision_config`) plus the token id that front-end splices at.
+/// Canonical `Architecture::Gemma4` never loads audio in `LlamaProvider::load_admitted`.
 ///
-/// The token-id check is not redundant with the block: a config carrying a `vision_config` but no
-/// `image_token_id` cannot be conditioned on an image at all (there is no row to splice into), so
-/// advertising vision for it would be exactly the advertised-but-absent case. The load path refuses
-/// such a config for the same reason, which keeps probe and loader agreeing.
+/// The token-id check is not redundant with the block: a config carrying a front-end object without
+/// its token id cannot condition on that modality at all (there is no row to splice into), so probe
+/// and loader refuse it identically.
 fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> bool {
-    if !can_load_value(v) || v.get(block).is_none_or(serde_json::Value::is_null) {
+    if !can_load_value(v) || !v.get(block).is_some_and(serde_json::Value::is_object) {
         return false;
     }
-    if !matches!(Architecture::from_config(v), Ok(a) if a.is_gemma4()) {
+    if !matches!(
+        Architecture::from_config(v),
+        Ok(Architecture::Gemma4Unified)
+    ) {
         return false;
     }
     v.get(token_key).and_then(|x| x.as_i64()).is_some()

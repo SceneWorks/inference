@@ -511,7 +511,7 @@ fn video_frames_match_transformers() {
             ImageRef::new(64, 48, frames_bytes[s..s + frame_bytes_each].to_vec()).unwrap()
         })
         .collect();
-    let video = VideoRef::new(frame_refs, vec![0.0, 1.0, 2.0]).unwrap();
+    let video = VideoRef::new(frame_refs.clone(), vec![0.0, 1.0, 2.0]).unwrap();
 
     let (proj_vid, n_per_frame) = tower_f32
         .encode_video(&video, ImageSoftTokenBudget::B70)
@@ -519,7 +519,40 @@ fn video_frames_match_transformers() {
     assert_eq!(n_per_frame, 63);
     assert_eq!(proj_vid.shape(), &[189, 64]);
     let exp_proj = host_f32(ref_w.require("video.projected").unwrap());
-    assert_rel_close(&host_f32(&proj_vid), &exp_proj, 6e-3, "video.projected");
+    let proj_vid_host = host_f32(&proj_vid);
+    assert_rel_close(&proj_vid_host, &exp_proj, 6e-3, "video.projected");
+
+    // Verify chunked batched video encoding (> VIDEO_FRAME_CHUNK = 4 frames) splits across chunks
+    // (`4 + 1`) while producing bit-consistent per-frame projections.
+    let video5 = VideoRef::new(
+        vec![
+            frame_refs[0].clone(),
+            frame_refs[1].clone(),
+            frame_refs[2].clone(),
+            frame_refs[0].clone(),
+            frame_refs[1].clone(),
+        ],
+        vec![0.0, 1.0, 2.0, 3.0, 4.0],
+    )
+    .unwrap();
+    let (proj_vid5, n5) = tower_f32
+        .encode_video(&video5, ImageSoftTokenBudget::B70)
+        .unwrap();
+    assert_eq!(n5, 63);
+    assert_eq!(proj_vid5.shape(), &[315, 64]);
+    let proj_vid5_host = host_f32(&proj_vid5);
+    assert_rel_close(
+        &proj_vid5_host[..189 * 64],
+        &proj_vid_host,
+        1e-5,
+        "video5.chunk0_3frames",
+    );
+    assert_rel_close(
+        &proj_vid5_host[189 * 64..],
+        &proj_vid_host[..126 * 64],
+        1e-5,
+        "video5.chunk_boundary_frames",
+    );
 
     let ids = host_i32(ref_w.require("video.input_ids").unwrap());
     assert_eq!(ids.len(), 255);
