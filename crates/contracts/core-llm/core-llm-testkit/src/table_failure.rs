@@ -1,12 +1,15 @@
-//! The real-weight check of SW-7389: a Qwen4 model whose lookup table is cut short while it
-//! generates ends that request with [`Error::FileUnreadable`] naming the file, and the same process
-//! then loads and serves another model.
+//! The real-weight check of SW-7389: a Qwen4 model whose lookup table is removed, or cut short,
+//! while it generates ends that request with [`Error::FileUnreadable`] naming the file, and the same
+//! process then loads and serves another model.
 //!
-//! The run truncates the table files of the snapshot it is given, so that snapshot must be a copy the
-//! run owns (a tier it prepared, or its local copy): never a shared Hub cache. Only files that hold
-//! nothing but the table are cut, so the model's mapped weights stay whole.
+//! One loaded model takes both breaks in turn. First the table files are removed mid-reply (their
+//! bytes are kept under another name and put back afterwards, and a short reply then shows the
+//! model reads its table again); then they are truncated to nothing mid-reply. The run changes the
+//! table files of the snapshot it is given, so that snapshot must be a copy the run owns (a tier it
+//! prepared, or its local copy): never a shared Hub cache. Only files that hold nothing but the
+//! table are touched, so the model's mapped weights stay whole.
 //!
-//! It also records the decode speed of a reply before the cut, beside what
+//! It also records the decode speed of a reply before the breaks, beside what
 //! [`run_table_failure`]'s caller measures with its own profile.
 
 use core_llm::qwen4::is_table_tensor;
@@ -98,10 +101,139 @@ fn reply_json(reply: &Result<TextLlmOutput, Error>, seconds: f64) -> Value {
 /// Loads a model from a snapshot directory.
 pub type Loader<'a> = dyn Fn(&Path) -> Result<Box<dyn TextLlm + 'a>, String> + 'a;
 
-/// Load `snapshot` with `load`, reply once, then reply again and truncate its table files to nothing
-/// after [`CUT_AFTER_TOKENS`] tokens; that reply must fail with [`Error::FileUnreadable`] naming one
-/// of them. Drop the model, call `between` (to return a backend's cached memory), load `second` and
-/// reply once. Writes what happened to `output` and fails unless every step did as it should.
+/// How the table is broken mid-reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Break {
+    /// Each file leaves its path; its bytes are kept under [`KEPT_SUFFIX`].
+    Remove,
+    /// Each file is cut to nothing.
+    Truncate,
+}
+
+/// Where a removed table file's bytes wait to be put back.
+const KEPT_SUFFIX: &str = "sw7389-kept";
+
+fn kept(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".");
+    name.push(KEPT_SUFFIX);
+    PathBuf::from(name)
+}
+
+impl Break {
+    fn name(self) -> &'static str {
+        match self {
+            Break::Remove => "remove",
+            Break::Truncate => "truncate",
+        }
+    }
+
+    /// The error kind the failed reply must carry.
+    fn kind(self) -> std::io::ErrorKind {
+        match self {
+            Break::Remove => std::io::ErrorKind::NotFound,
+            Break::Truncate => std::io::ErrorKind::UnexpectedEof,
+        }
+    }
+
+    /// Break `file`. A removal keeps the bytes by a hard link (or, where the file system has
+    /// none, a rename), so the path no longer names the file either way.
+    fn apply(self, file: &Path) -> Result<(), String> {
+        let failed = |what: &str, e: std::io::Error| format!("{what} {}: {e}", file.display());
+        match self {
+            Break::Remove => match std::fs::hard_link(file, kept(file)) {
+                Ok(()) => std::fs::remove_file(file).map_err(|e| failed("remove", e)),
+                Err(_) => std::fs::rename(file, kept(file)).map_err(|e| failed("move away", e)),
+            },
+            Break::Truncate => std::fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .and_then(|handle| handle.set_len(0))
+                .map_err(|e| failed("truncate", e)),
+        }
+    }
+}
+
+/// Reply at length and break every table file after [`CUT_AFTER_TOKENS`] tokens. The reply must
+/// fail with [`Error::FileUnreadable`] of the break's kind, naming one of `files`. Returns the
+/// record and pushes what went wrong to `failures`.
+fn break_mid_reply(
+    model: &dyn TextLlm,
+    files: &[PathBuf],
+    how: Break,
+    failures: &mut Vec<String>,
+) -> Value {
+    let cut: RefCell<Option<Result<(), String>>> = RefCell::new(None);
+    let mut streamed = 0;
+    let started = Instant::now();
+    let reply = model.generate(&request(LONG_REPLY, LONG_REPLY_TOKENS), &mut |event| {
+        if let StreamEvent::Token { .. } = event {
+            streamed += 1;
+            if streamed == CUT_AFTER_TOKENS {
+                *cut.borrow_mut() = Some(files.iter().try_for_each(|file| how.apply(file)));
+            }
+        }
+    });
+    let seconds = started.elapsed().as_secs_f64();
+    let cut = cut.into_inner();
+    let mut record = json!({
+        "break": how.name(),
+        "done": cut == Some(Ok(())),
+        "streamed_tokens": streamed,
+        "reply": reply_json(&reply, seconds),
+    });
+    if let Some(Err(error)) = &cut {
+        record["error"] = json!(error);
+    }
+    let what = how.name();
+    match (&cut, &reply) {
+        (Some(Ok(())), Err(Error::FileUnreadable(unreadable))) => {
+            record["reply"]["file_unreadable"] = json!({
+                "path": unreadable.path,
+                "kind": format!("{:?}", unreadable.kind),
+                "reason": unreadable.reason,
+            });
+            if !files.contains(&unreadable.path) {
+                failures.push(format!(
+                    "{what}: the error names {}, which is not a table file",
+                    unreadable.path.display()
+                ));
+            }
+            if unreadable.kind != how.kind() {
+                failures.push(format!(
+                    "{what}: the error is of kind {:?}, not {:?}",
+                    unreadable.kind,
+                    how.kind()
+                ));
+            }
+        }
+        (Some(Ok(())), Err(other)) => failures.push(format!(
+            "{what}: the reply failed with another error: {other:?}"
+        )),
+        (Some(Ok(())), Ok(_)) => {
+            failures.push(format!("{what}: the reply succeeded; it read no row again"))
+        }
+        (Some(Err(error)), _) => failures.push(error.clone()),
+        (None, _) => failures.push(format!(
+            "{what}: the reply ended after {streamed} tokens, before the break"
+        )),
+    }
+    record
+}
+
+/// Put every removed table file back under its own name.
+fn put_back(files: &[PathBuf]) -> Result<(), String> {
+    files.iter().try_for_each(|file| {
+        std::fs::rename(kept(file), file).map_err(|e| format!("put back {}: {e}", file.display()))
+    })
+}
+
+/// Load `snapshot` with `load` and reply once. Then reply again and remove its table files after
+/// [`CUT_AFTER_TOKENS`] tokens; put them back and reply briefly, which must succeed; reply again and
+/// truncate them to nothing after as many tokens. Each broken reply must fail with
+/// [`Error::FileUnreadable`] naming one of them. Drop the model, call `between` (to return a
+/// backend's cached memory), load `second` and reply once. Writes what happened to `output` and fails
+/// unless every step did as it should.
 pub fn run_table_failure<'a>(
     load: &Loader<'a>,
     between: &dyn Fn(),
@@ -126,61 +258,35 @@ pub fn run_table_failure<'a>(
     let before = model.generate(&request(LONG_REPLY, 96), &mut |_| ());
     document["before_cut"] = reply_json(&before, started.elapsed().as_secs_f64());
     if let Err(error) = &before {
-        failures.push(format!("the reply before the cut failed: {error}"));
+        failures.push(format!("the reply before the breaks failed: {error}"));
     }
 
-    let cut: RefCell<Option<Result<(), String>>> = RefCell::new(None);
-    let mut streamed = 0;
-    let started = Instant::now();
-    let reply = model.generate(&request(LONG_REPLY, LONG_REPLY_TOKENS), &mut |event| {
-        if let StreamEvent::Token { .. } = event {
-            streamed += 1;
-            if streamed == CUT_AFTER_TOKENS {
-                let truncated = files.iter().try_for_each(|file| {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(file)
-                        .and_then(|handle| handle.set_len(0))
-                        .map_err(|e| format!("truncate {}: {e}", file.display()))
-                });
-                *cut.borrow_mut() = Some(truncated);
-            }
-        }
-    });
-    let seconds = started.elapsed().as_secs_f64();
-    let cut = cut.into_inner();
-    document["cut"] = match &cut {
-        None => json!({ "done": false }),
-        Some(Ok(())) => json!({ "done": true }),
-        Some(Err(error)) => json!({ "done": false, "error": error }),
-    };
-    document["streamed_tokens"] = json!(streamed);
-    document["after_cut"] = reply_json(&reply, seconds);
-    match (&cut, &reply) {
-        (Some(Ok(())), Err(Error::FileUnreadable(unreadable))) => {
-            document["after_cut"]["file_unreadable"] = json!({
-                "path": unreadable.path,
-                "kind": format!("{:?}", unreadable.kind),
-                "reason": unreadable.reason,
-            });
-            if !files.contains(&unreadable.path) {
+    let mut breaks = vec![break_mid_reply(
+        &*model,
+        &files,
+        Break::Remove,
+        &mut failures,
+    )];
+    match put_back(&files) {
+        Ok(()) => {
+            let started = Instant::now();
+            let reply = model.generate(&request(SHORT_REPLY, SHORT_REPLY_TOKENS), &mut |_| ());
+            document["after_put_back"] = reply_json(&reply, started.elapsed().as_secs_f64());
+            if let Err(error) = reply {
                 failures.push(format!(
-                    "the error names {}, which is not a truncated table file",
-                    unreadable.path.display()
+                    "the reply after the table was put back failed: {error}"
                 ));
             }
+            breaks.push(break_mid_reply(
+                &*model,
+                &files,
+                Break::Truncate,
+                &mut failures,
+            ));
         }
-        (Some(Ok(())), Err(other)) => failures.push(format!(
-            "the reply after the cut failed with another error: {other:?}"
-        )),
-        (Some(Ok(())), Ok(_)) => {
-            failures.push("the reply after the cut succeeded; it read no row again".into())
-        }
-        (Some(Err(error)), _) => failures.push(error.clone()),
-        (None, _) => failures.push(format!(
-            "the reply ended after {streamed} tokens, before the cut"
-        )),
+        Err(error) => failures.push(error),
     }
+    document["breaks"] = json!(breaks);
 
     drop(model);
     between();
@@ -315,10 +421,11 @@ mod tests {
         assert!(error.contains("no file that holds only"), "{error}");
     }
 
-    /// SW-7389: the run passes when the cut fails the reply with the typed error and another model
-    /// then replies, and fails when the reply survives the cut.
+    /// SW-7389: the run passes when removing and then truncating the table each fail the reply
+    /// with the typed error, the model replies between them, and another model then replies; it
+    /// fails when a reply survives a break.
     #[test]
-    fn a_cut_table_fails_the_reply_and_another_model_replies() {
+    fn a_removed_or_cut_table_fails_the_reply_and_another_model_replies() {
         let dir = snapshot();
         let out = tempfile::tempdir().unwrap();
         let record = out.path().join("table-failure.json");
@@ -351,19 +458,39 @@ mod tests {
         assert!(between_called.get());
         let document: Value =
             serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
-        assert_eq!(document["passed"], true);
-        assert_eq!(document["streamed_tokens"], CUT_AFTER_TOKENS);
-        let named = document["after_cut"]["file_unreadable"]["path"]
+        assert_eq!(document["passed"], true, "{document:#}");
+        let breaks = document["breaks"].as_array().unwrap();
+        assert_eq!(breaks.len(), 2);
+        for (record, (name, kind)) in breaks
+            .iter()
+            .zip([("remove", "NotFound"), ("truncate", "UnexpectedEof")])
+        {
+            assert_eq!(record["break"], name);
+            assert_eq!(record["done"], true);
+            assert_eq!(record["streamed_tokens"], CUT_AFTER_TOKENS);
+            let unreadable = &record["reply"]["file_unreadable"];
+            assert!(
+                unreadable["path"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ngram-table-"),
+                "{unreadable}"
+            );
+            assert_eq!(unreadable["kind"], kind);
+        }
+        assert!(breaks[0]["reply"]["file_unreadable"]["reason"]
             .as_str()
-            .unwrap();
-        assert!(named.contains("ngram-table-"), "{named}");
-        assert_eq!(
-            document["after_cut"]["file_unreadable"]["kind"],
-            "UnexpectedEof"
-        );
+            .unwrap()
+            .contains("removed"));
+        assert_eq!(document["after_put_back"]["ok"], true);
         assert_eq!(document["second_reply"]["ok"], true);
+        // Every file is back under its own name, cut to nothing; no kept copy is left.
+        for file in table_files(dir.path()).unwrap() {
+            assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+            assert!(!kept(&file).exists());
+        }
 
-        // A model that never reads its table again replies whole: the run fails.
+        // A model that never reads its table again replies whole: the run fails at both breaks.
         let dir = snapshot();
         let error = run_table_failure(
             &load(dir.path().to_owned(), false),
@@ -373,6 +500,10 @@ mod tests {
             &record,
         )
         .unwrap_err();
-        assert!(error.contains("succeeded"), "{error}");
+        assert!(
+            error.contains("remove: the reply succeeded")
+                && error.contains("truncate: the reply succeeded"),
+            "{error}"
+        );
     }
 }

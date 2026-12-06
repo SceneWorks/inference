@@ -27,10 +27,12 @@ whose keys are all optional::
                     for, or what a conversation of the scenario file names itself,
      "reference_run": the id of the workflow run that recorded the transformers reference,
      "profile": true to time the parts of a decode step instead of playing conversations,
-     "table_read_failure": true to cut the n-gram table short in the middle of a reply instead of playing
-                           conversations (SW-7389): the reply must end with the error that names the table file,
-                           and the same process must then load `second_model` and reply. It truncates the
-                           table files, so it runs only on a copy the run owns (`prepare` or `local_copy`),
+     "table_read_failure": true to break the n-gram table in the middle of a reply instead of playing
+                           conversations (SW-7389): first its files are removed (and put back, after which a
+                           short reply must succeed), then truncated; each broken reply must end with the
+                           error that names the table file, and the same process must then load
+                           `second_model` and reply. It changes the table files, so it runs only on a copy
+                           the run owns (`prepare` or `local_copy`),
      "second_model": the model `table_read_failure` loads next, a `hub:` pin or an absolute directory
                      (by default Qwen3-VL-4B-Instruct, which the runners hold already),
      "memory_cap_gib": the process footprint at which the MLX run is stopped,
@@ -61,6 +63,9 @@ and where this run's MLX waits for running work, which such a Mac does only late
 rest of the memory, so a run could take more than it was told of. One that does fails.
 ``reference`` (Windows/CUDA) runs ``qwen4_reference.py`` on a card with room into the same directory.
 ``check`` reads a finished record again.
+``compare-profiles --base <profile.json> --task <profile.json> --output <json>`` gives the decode speed change of
+each pass of two ``"profile": true`` runs of the same request (one at the base ref, one at the task ref), and of
+the table's cold and warm reads where the MLX profile timed them (SW-7389).
 The conversation format is documented in ``core-llm-testkit/src/conversations.rs``.
 """
 
@@ -347,7 +352,7 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
                                    "card_free_gib", "mac_memory_gib", "draft"}:
         raise RequestError("table_read_failure plays no conversation, and takes no profile, draft or size")
     if failure and "prepare" not in request and request.get("local_copy") is not True:
-        raise RequestError("table_read_failure truncates the table, so it runs on a copy the run owns: "
+        raise RequestError("table_read_failure removes and truncates the table, so it runs on a copy the run owns: "
                            "`prepare` or `local_copy`")
     if "second_model" in request and not failure:
         raise RequestError("second_model is of a table_read_failure run")
@@ -1238,17 +1243,21 @@ TABLE_FAILURE_RECORD = "table-failure.json"
 
 
 def summarize_table_failure(output: Path) -> bool:
-    """Whether the cut ended the reply with the error that names the file and the next model replied; writes
-    what happened to the step summary."""
+    """Whether removing and then truncating the table each ended a reply with the error that names the file,
+    the model replied in between, and the next model replied; writes what happened to the step summary."""
     path = output / TABLE_FAILURE_RECORD
     record = read_json(path) if path.is_file() else {"passed": False, "failures": ["the run wrote no record"]}
-    before, after, second = (record.get(key) or {} for key in ("before_cut", "after_cut", "second_reply"))
-    lines = ["## Qwen4 lookup table cut in the middle of a reply (SW-7389)", "",
+    before, put_back, second = (record.get(key) or {} for key in ("before_cut", "after_put_back", "second_reply"))
+    lines = ["## Qwen4 lookup table removed, then truncated, in the middle of a reply (SW-7389)", "",
              f"- passed: {answer(record.get('passed'))}",
-             f"- decode before the cut: {before.get('decode_tok_s')} tokens/s",
-             f"- tokens streamed before the cut: {record.get('streamed_tokens')}",
-             f"- the reply after the cut: {after.get('error', 'no error')}",
-             f"- the second model ({record.get('second_model')}): {second.get('text', second.get('error'))!r}"]
+             f"- decode before the breaks: {before.get('decode_tok_s')} tokens/s"]
+    for broken in record.get("breaks", []):
+        reply = broken.get("reply") or {}
+        lines.append(f"- {broken.get('break')} after {broken.get('streamed_tokens')} tokens: "
+                     f"{reply.get('error', 'no error')}")
+        if broken.get("break") == "remove":
+            lines.append(f"- the reply after the table was put back: {put_back.get('text', put_back.get('error'))!r}")
+    lines += [f"- the second model ({record.get('second_model')}): {second.get('text', second.get('error'))!r}"]
     lines += [f"- failure: {failure}" for failure in record.get("failures", [])]
     text = "\n".join(lines) + "\n"
     (output / "summary.md").write_text(text, encoding="utf-8", newline="\n")
@@ -1339,6 +1348,59 @@ def run_reference(output: Path, wait_minutes: float, run_minutes: float) -> bool
     return result["returncode"] == 0
 
 
+#: Profile passes whose table rows no earlier reply of the run read; the rest repeat a prompt already read.
+COLD_PASSES = ("first request", "warm-up", "new text")
+
+
+def decode_rate(entry: dict[str, Any]) -> float | None:
+    """A profile pass's decode tokens per second; the first token is the prompt's."""
+    seconds = entry.get("decode_seconds")
+    return (entry.get("generated_tokens", 0) - 1) / seconds if seconds else None
+
+
+def change(base: float | None, task: float | None) -> float | None:
+    return round((task / base - 1) * 100, 2) if base and task is not None else None
+
+
+def compare_profiles(base: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    """The decode speed of each pass of two `profile.json` records of the same request, and, where the MLX
+    profile timed them, the table's cold and warm reads, with the change from `base` to `task` in percent."""
+    tasks = {(entry.get("speculative"), entry.get("pass")): entry for entry in task.get("passes", [])}
+    passes = []
+    for entry in base.get("passes", []):
+        key = (entry.get("speculative"), entry.get("pass"))
+        if key not in tasks:
+            continue
+        before, after = decode_rate(entry), decode_rate(tasks[key])
+        passes.append({"speculative": key[0], "pass": key[1],
+                       "rows": "cold" if str(key[1]).startswith(COLD_PASSES) else "warm",
+                       "base_tok_s": before, "task_tok_s": after, "change_percent": change(before, after)})
+    reads = []
+    for name, entry in (base.get("table") or {}).items():
+        other = (task.get("table") or {}).get(name)
+        if not isinstance(entry, dict) or not isinstance(other, dict):
+            continue
+        for rows in ("cold", "warm"):
+            before, after = entry.get(f"{rows}_ms"), other.get(f"{rows}_ms")
+            reads.append({"read": name, "rows": rows, "base_ms": before, "task_ms": after,
+                          "change_percent": change(before, after)})
+    return {"passes": passes, "table_reads": reads}
+
+
+def comparison_markdown(comparison: dict[str, Any]) -> str:
+    def number(value: float | None) -> str:
+        return "-" if value is None else f"{value:.2f}"
+    lines = ["## Qwen4 decode speed, base against task (SW-7389)", "",
+             "| speculative | pass | table rows | base tok/s | task tok/s | change % |", "|---|---|---|---|---|---|"]
+    lines += [f"| {p['speculative']} | {p['pass']} | {p['rows']} | {number(p['base_tok_s'])} | "
+              f"{number(p['task_tok_s'])} | {number(p['change_percent'])} |" for p in comparison["passes"]]
+    if comparison["table_reads"]:
+        lines += ["", "| table read | rows | base ms | task ms | change % |", "|---|---|---|---|---|"]
+        lines += [f"| {r['read']} | {r['rows']} | {number(r['base_ms'])} | {number(r['task_ms'])} | "
+                  f"{number(r['change_percent'])} |" for r in comparison["table_reads"]]
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1353,7 +1415,16 @@ def main() -> int:
             command.add_argument("--wait-minutes", type=float, default=60)
         if name in ("run", "run-mlx", "reference"):
             command.add_argument("--run-minutes", type=float, default=90)
+    compare = commands.add_parser("compare-profiles", help="the decode speed change between two profile.json "
+                                  "records of the same request, at the base ref and at the task ref")
+    for name in ("--base", "--task", "--output"):
+        compare.add_argument(name, type=Path, required=True)
     args = parser.parse_args()
+    if args.command == "compare-profiles":
+        comparison = compare_profiles(read_json(args.base), read_json(args.task))
+        write_json(args.output, comparison)
+        sys.stdout.write(comparison_markdown(comparison))
+        return 0 if comparison["passes"] else 1
     for stream in (sys.stdout, sys.stderr):  # a Windows runner's default cannot print a model's text
         stream.reconfigure(encoding="utf-8")
     try:

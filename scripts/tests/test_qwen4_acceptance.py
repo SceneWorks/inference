@@ -406,9 +406,14 @@ class MlxTests(unittest.TestCase):
                     commands.append(command)
                     stdout.write(b"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes=90\n")
                     acceptance.write_json(output / acceptance.TABLE_FAILURE_RECORD, {
-                        "passed": verdict, "failures": [] if verdict else ["the reply after the cut succeeded"],
-                        "streamed_tokens": 8, "before_cut": {"decode_tok_s": 50.0},
-                        "after_cut": {"error": "model file unreadable: cannot read /t/ngram-table-00001.safetensors"},
+                        "passed": verdict, "failures": [] if verdict else ["truncate: the reply succeeded"],
+                        "before_cut": {"decode_tok_s": 50.0},
+                        "breaks": [{"break": "remove", "streamed_tokens": 8, "reply": {
+                            "error": "model file unreadable: cannot read /t/ngram-table-00001.safetensors: "
+                                     "the file was removed or replaced after the model loaded"}},
+                                   {"break": "truncate", "streamed_tokens": 8, "reply": {
+                                       "error": "model file unreadable: cannot read /t/ngram-table-00002.safetensors"}}],
+                        "after_put_back": {"text": "Blue."},
                         "second_model": "/models/small", "second_reply": {"text": "Blue."}})
                     return mock.Mock(returncode=0 if verdict else 1)
                 with mock.patch.object(acceptance.subprocess, "run", guarded), \
@@ -418,7 +423,32 @@ class MlxTests(unittest.TestCase):
                 self.assertIs(passed, verdict)
                 self.assertEqual(commands[0][6:9], ["binary", "table-failure", folder])
                 self.assertEqual(commands[0][9:], ["/models/small", str(output / acceptance.TABLE_FAILURE_RECORD)])
-                self.assertIn("ngram-table-00001", (output / "summary.md").read_text(encoding="utf-8"))
+                summary = (output / "summary.md").read_text(encoding="utf-8")
+                self.assertIn("remove after 8 tokens: model file unreadable: cannot read /t/ngram-table-00001", summary)
+                self.assertIn("truncate after 8 tokens: model file unreadable: cannot read /t/ngram-table-00002",
+                              summary)
+                self.assertIn("put back: 'Blue.'", summary)
+
+    def test_two_profiles_give_the_decode_speed_change_of_each_pass_and_table_read(self):
+        def profile(seconds, cold_ms):
+            return {"passes": [{"speculative": "Off", "pass": "as served", "generated_tokens": 101,
+                                "decode_seconds": seconds},
+                               {"speculative": "Off", "pass": "new text", "generated_tokens": 51,
+                                "decode_seconds": seconds}],
+                    "table": {"rows_per_token": 40, "one_token": {"cold_ms": cold_ms, "warm_ms": 0.5}}}
+        comparison = acceptance.compare_profiles(profile(2.0, 4.0), profile(2.5, 3.0))
+        self.assertEqual([(p["pass"], p["rows"], p["base_tok_s"], p["task_tok_s"], p["change_percent"])
+                          for p in comparison["passes"]],
+                         [("as served", "warm", 50.0, 40.0, -20.0), ("new text", "cold", 25.0, 20.0, -20.0)])
+        self.assertEqual([(r["rows"], r["change_percent"]) for r in comparison["table_reads"]],
+                         [("cold", -25.0), ("warm", 0.0)])
+        self.assertIn("| Off | as served | warm | 50.00 | 40.00 | -20.00 |",
+                      acceptance.comparison_markdown(comparison))
+        # A candle profile has no table reads; a pass only one side ran is left out.
+        candle = acceptance.compare_profiles({"passes": profile(2.0, 1)["passes"]},
+                                             {"passes": profile(2.0, 1)["passes"][:1]})
+        self.assertEqual([p["change_percent"] for p in candle["passes"]], [0.0])
+        self.assertEqual(candle["table_reads"], [])
 
     def test_a_downloaded_reference_is_passed_to_the_binary(self):
         with tempfile.TemporaryDirectory() as folder:

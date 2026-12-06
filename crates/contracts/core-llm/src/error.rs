@@ -68,6 +68,17 @@ impl FileUnreadable {
     }
 }
 
+impl FileUnreadable {
+    /// `path` no longer names the file the model opened: it was removed, or replaced by another.
+    pub fn removed(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            kind: std::io::ErrorKind::NotFound,
+            reason: "the file was removed or replaced after the model loaded".to_owned(),
+        }
+    }
+}
+
 impl std::fmt::Display for FileUnreadable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(

@@ -706,25 +706,62 @@ fn a_truncated_table_file_fails_the_read_by_name() {
     }
 }
 
-/// A table file removed after the model loaded: the open table keeps reading it where the system
-/// keeps a removed file's data for the handle that has it open (every Unix), and opening the table
-/// again names the missing file.
+/// SW-7389 AC1: a table file removed after the model loaded fails the next read that needs it,
+/// naming it, although the handle the table holds could still read it; so does a file replaced by
+/// another of the same name. Once the file the table opened is back at its path, reads succeed again,
+/// and a table opened anew names a missing file.
 #[test]
-fn a_removed_table_file_is_named_when_the_table_is_opened_again() {
+fn a_removed_or_replaced_table_file_fails_the_read_by_name() {
     let (dir, table) = opened_copy();
-    let rows: Vec<u64> = (0..64).collect();
-    let before = table.read(&rows).unwrap();
-    let removed = table.files().next().unwrap().to_owned();
+    let table_rows = NgramHasher::new(&tiny_config(), 0).table_rows();
+    let all: Vec<u64> = (0..table_rows).collect();
+    let before = table.read(&all).unwrap();
+    let shards = stored_shards(dir.path());
+    let removed = shards[0].path.clone();
+    let row_in = |path: &Path| {
+        let mut first = 0;
+        for shard in &shards {
+            if shard.path == path {
+                return first;
+            }
+            first += shard.shape[0];
+        }
+        unreachable!()
+    };
+    let row = row_in(&removed);
+    let kept = removed.with_extension("kept");
+    std::fs::hard_link(&removed, &kept).unwrap();
+
     std::fs::remove_file(&removed).unwrap();
-    #[cfg(unix)]
-    assert_eq!(table.read(&rows).unwrap(), before);
-    #[cfg(not(unix))]
-    let _ = (table.read(&rows), before);
+    for rows in [vec![row], all.clone()] {
+        let error = unreadable(table.read(&rows).unwrap_err());
+        assert_eq!(error, FileUnreadable::removed(&removed));
+        let message = Error::FileUnreadable(error).to_string();
+        assert!(
+            message.contains(&removed.display().to_string()) && message.contains("removed"),
+            "{message}"
+        );
+    }
+    // A file the read does not touch is not checked.
+    if let Some(other) = shards.iter().find(|shard| shard.path != removed) {
+        let row = row_in(&other.path);
+        assert!(table.read(&[row]).is_ok());
+    }
     let error = NgramTable::open(dir.path(), &tiny_config(), 0)
         .unwrap_err()
         .to_string();
     let name = removed.file_name().unwrap().to_str().unwrap();
     assert!(error.contains(name), "{error}");
+
+    // Another file at the path is not the one the table opened.
+    std::fs::copy(&kept, &removed).unwrap();
+    let error = unreadable(table.read(&[row]).unwrap_err());
+    assert_eq!(error, FileUnreadable::removed(&removed));
+
+    // The file the table opened, back at its path, reads as before.
+    std::fs::remove_file(&removed).unwrap();
+    std::fs::rename(&kept, &removed).unwrap();
+    assert_eq!(table.read(&all).unwrap(), before);
 }
 
 // ---- the chat format ---------------------------------------------------------------------------
