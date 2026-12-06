@@ -3673,9 +3673,18 @@ impl Qwen35Model {
         cache.push_tokens(&host_ids(input_ids)?)
     }
 
-    /// [`Self::hidden_from_embeds`] over a prompt. Qwen4 runs a long one in pieces of
-    /// [`qwen4::PREFILL_TOKENS`], between which a cancelled request stops, and unless `all` returns
-    /// the last piece's states only.
+    /// A prefix may end at any token. The ordinary and restored Qwen4 PEFT states must see
+    /// the same projection, attention and recurrence kernel shapes, independent of that cut.
+    fn prefill_width(&self) -> i32 {
+        if self.compute_dtype() == Dtype::Bfloat16 && self.supports_qwen4_lora() {
+            1
+        } else {
+            qwen4::PREFILL_TOKENS
+        }
+    }
+
+    /// [`Self::hidden_from_embeds`] over a prompt. Qwen4 runs pieces of [`Self::prefill_width`]
+    /// tokens, checks cancellation between them, and keeps earlier rows only if `all` requests them.
     fn prefill_from_embeds(
         &self,
         embeds: &Array,
@@ -3690,7 +3699,7 @@ impl Qwen35Model {
         let s = embeds.shape()[1];
         cache.capture_across(cache.offset() + s);
         let mut kept = Vec::new();
-        for piece in qwen4::prefill_pieces(s) {
+        for piece in qwen4::prefill_pieces(s, self.prefill_width()) {
             let end = piece.end;
             let part = |a: &Array| qwen4::prefill_piece(a, &piece);
             let h = self.hidden_from_embeds(&part(embeds)?, &part(cos)?, &part(sin)?, cache)?;
@@ -3703,7 +3712,7 @@ impl Qwen35Model {
                 drop(h);
             }
             if end < s {
-                qwen4::between_pieces()?;
+                qwen4::between_prefill_rows(end)?;
             }
         }
         qwen4::join(kept, 1)
@@ -3916,12 +3925,12 @@ impl Qwen35Model {
         positions: [&[i32]; 3],
     ) -> Result<Array> {
         let s = embeds.shape()[1];
-        if self.streams.is_none() || s <= qwen4::PREFILL_TOKENS {
+        if self.streams.is_none() || s <= self.prefill_width() {
             let warmed = self.mtp_hidden_from_embeds(embeds, hidden_states, cache, positions)?;
             return Ok(warmed.0);
         }
         let mut last = None;
-        for piece in qwen4::prefill_pieces(s) {
+        for piece in qwen4::prefill_pieces(s, self.prefill_width()) {
             let at = piece.start as usize..piece.end as usize;
             let (rows, _) = self.mtp_hidden_from_embeds(
                 &qwen4::prefill_piece(embeds, &piece)?,
@@ -3934,7 +3943,7 @@ impl Qwen35Model {
                 cache.push_kv_arrays(&mut pending);
                 MlxExecPolicy::new().materialize_all(pending)?;
                 drop(rows);
-                qwen4::between_pieces()?;
+                qwen4::between_prefill_rows(piece.end)?;
             } else {
                 last = Some(rows);
             }
@@ -4153,14 +4162,14 @@ impl Qwen35Model {
         cache.check_plan(&self.cfg)?;
         let s = h0.shape()[1];
         let rows = keep.map_or(s, |k| i32::try_from(k).unwrap_or(i32::MAX).min(s));
-        let pieces: Vec<_> = if self.streams.is_some() && s > qwen4::PREFILL_TOKENS {
+        let width = if self.streams.is_some() {
             cache.capture_across(cache.offset() + s);
-            qwen4::prefill_pieces(s).collect()
+            self.prefill_width()
         } else {
-            std::iter::once(0..s).collect()
+            s.max(1)
         };
         let (mut tapped, mut out) = (Vec::new(), Vec::new());
-        for piece in pieces {
+        for piece in qwen4::prefill_pieces(s, width) {
             let part = |a: &Array| qwen4::prefill_piece(a, &piece);
             let (cos, sin, mut h) = (part(cos)?, part(sin)?, part(&h0)?);
             // The first of this piece's rows to keep.
@@ -4208,7 +4217,7 @@ impl Qwen35Model {
                 drop(h);
             }
             if piece.end < s {
-                qwen4::between_pieces()?;
+                qwen4::between_prefill_rows(piece.end)?;
             }
         }
         Ok((qwen4::join(tapped, 1)?, qwen4::join(out, 1)?))

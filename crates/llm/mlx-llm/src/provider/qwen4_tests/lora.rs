@@ -234,6 +234,41 @@ fn distinguishing_request(providers: &[LlamaProvider; 3]) -> (TextLlmRequest, [V
     panic!("no serial request distinguished the base and both adapters");
 }
 
+/// Recover the real conversation checkpoint and compare every resumed hidden row and both
+/// families of live cache state to the uninterrupted prefill.
+fn check_prefix_state(model: &Qwen35Model, prompt: &[i32], hit: usize) {
+    use crate::decode::engine::seq_rows;
+
+    let mut cold = model.new_cache();
+    cold.capture_boundary(hit as i32);
+    let (hidden, logits) = model
+        .prefill_hidden_and_last_logits(&input_ids(prompt), &mut cold, 0)
+        .unwrap();
+    let mut warm = cold.at_boundary(hit as i32).unwrap();
+    assert_eq!(warm.offset(), hit as i32);
+    let suffix = &prompt[hit..];
+    let (warm_hidden, warm_logits) = model
+        .prefill_hidden_and_last_logits(&input_ids(suffix), &mut warm, hit as i32)
+        .unwrap();
+    let suffix_hidden = seq_rows(&hidden, hit as i32, suffix.len() as i32).unwrap();
+    assert!(
+        host(&warm_hidden) == host(&suffix_hidden),
+        "resumed MTP target hidden rows after {hit}"
+    );
+    assert!(
+        host(&warm_logits) == host(&logits),
+        "resumed prompt logits after {hit}"
+    );
+    assert!(
+        warm.delta_states() == cold.delta_states(),
+        "resumed conv/SSM state after {hit}"
+    );
+    assert!(
+        warm.attn_states() == cold.attn_states(),
+        "resumed attention state after {hit}"
+    );
+}
+
 /// Keep zero, one, or both speculative drafts. Each kept prefix must have the plain
 /// recurrence/conv state and score the next token identically after rollback.
 fn verify_kept_rows(model: &Qwen35Model, prompt: &[i32]) {
@@ -432,8 +467,20 @@ fn qwen4_peft_tiny_parity_and_isolation() {
             let (cold, cold_ids) = run(&provider, &cache_request);
             assert_eq!(cold.decode.unwrap().prefix_hit_tokens, 0);
             let (warm, warm_ids) = run(&provider, &cache_request);
-            assert!(warm.decode.unwrap().prefix_hit_tokens > 0);
-            assert_eq!(cold_ids, warm_ids);
+            let hit = warm.decode.unwrap().prefix_hit_tokens as usize;
+            let (_, prompt) = provider
+                .render_prompt(&cache_request, &cache_request.messages)
+                .unwrap();
+            assert!(hit > 0 && hit < prompt.len());
+            println!(
+                "{tier:?}/{identity}: restored {hit} of {} prompt tokens",
+                prompt.len()
+            );
+            check_prefix_state(provider.qwen35_model().unwrap(), &prompt, hit);
+            assert_eq!(
+                cold_ids, warm_ids,
+                "{tier:?}/{identity}: restored {hit} prompt tokens"
+            );
             shared_prefix = Some(provider.prefix.replace(
                 PrefixCache::with_budget(64 * 1024 * 1024).with_active_adapter(digest.clone()),
             ));
