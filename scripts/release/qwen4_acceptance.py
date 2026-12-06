@@ -41,6 +41,8 @@ whose keys are all optional::
      "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation",
      "draft": a block draft to load beside the model, a `hub:` pin or an absolute directory, at its default q8
               (MLX only, SW-F394),
+     "lora": "reference" for the independent PEFT run, or "q4", "q8", "bf16" for native acceptance,
+             with the PEFT reference run ID (see docs/guide/qwen4-lora-serving.md),
      "env": {"MLX_LLM_KERNEL_TRACE": "1", "MLX_LLM_GDN_KERNEL": "0", ..}, switches of the MLX run (`RUN_SWITCHES`)}
 
 ``run`` (Windows/CUDA) picks a card with room for the load, plays the scenario with the
@@ -88,6 +90,7 @@ from typing import Any
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
 from scripts.ci import local_snapshot, wddm_process_memory as wddm  # noqa: E402
+from scripts.release import qwen4_lora  # noqa: E402
 from scripts.ci.qwen38_full_tiers import headroom  # noqa: E402
 from scripts.release import speculative_bench_campaign, veda_cuda_guard  # noqa: E402
 
@@ -299,7 +302,9 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     request = read_request(environ, {
         "local_copy", "draft", "env", "table_read_failure", "second_model",
         "model", "prepare", "conversations", "scenario_file", "speculative", "reference_run", "profile",
-        "memory_cap_gib", "card_free_gib", "mac_memory_gib"})
+        "memory_cap_gib", "card_free_gib", "mac_memory_gib", "lora"})
+    if "lora" in request:
+        return plan_lora(request, environ)
     model = request.get("model", OFFICIAL)
     if not isinstance(model, str) or any(ord(c) < 32 for c in model):
         raise RequestError("model must be a one-line string")
@@ -432,6 +437,34 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         # The shape scripts/ci/stage_pinned_hub_snapshots.py stages.
         document |= {"asset_setup": "hub-snapshots", "hub_snapshots": staged}
     return document, {"conversations": conversations}
+
+
+def plan_lora(request: dict, environ: dict[str, str]) -> tuple[dict, dict]:
+    """Keep the existing physical memory selectors and bind the closed proof inputs."""
+    sizing, route, build = qwen4_lora.plan_input(request, environ.get("QWEN4_PROFILE", ""))
+    legacy = sizing | {"model": qwen4_lora.hub(build), "conversations": ["describe"], "speculative": "off"}
+    document, _ = plan(environ | {REQUEST_ENV: json.dumps(legacy)})
+    adapter = qwen4_lora.fixture()["adapter"]
+    try:
+        adapter_path, binding = speculative_bench_campaign.hub_pin(
+            qwen4_lora.hub(adapter), environ, "adapter")
+    except speculative_bench_campaign.MatrixError as error:
+        raise RequestError(str(error)) from error
+    document["hub_snapshots"][qwen4_lora.ADAPTER_ENV] = binding
+    document["lora"] = {"mode": request["lora"], "route": route, "adapter_path": adapter_path,
+                        "adapter_digest": adapter["digest"], "base_pin": document["model"]}
+    if route != "reference":
+        document["reference_run"] = request["reference_run"]
+    return document, qwen4_lora.scenario()
+
+
+def lora_args(document: dict) -> list[str]:
+    mode = document.get("lora")
+    if mode is None:
+        return []
+    adapter_path = Path(mode["adapter_path"])
+    adapter = qwen4_lora.check_adapter(adapter_path)
+    return [str(adapter_path), adapter["digest"]]
 
 
 def shard_bytes(snapshot: Path) -> int:
@@ -1177,7 +1210,8 @@ def run_on_card(name: str, command: list[str], output: Path, required_bytes: int
     if card:
         receipt["card"] = card
     result = {"commit": os.environ.get("GITHUB_SHA"), "device": device, "baseline": baseline,
-              "required_bytes": required_bytes, **receipt, **result}
+              "required_bytes": required_bytes, "run_id": os.environ.get("GITHUB_RUN_ID"),
+              "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), **receipt, **result}
     write_json(output / f"{name}.json", result)
     if result["returncode"] != 0:
         sys.stderr.write((output / f"{name}.stderr.log").read_text(encoding="utf-8", errors="replace"))
@@ -1185,8 +1219,11 @@ def run_on_card(name: str, command: list[str], output: Path, required_bytes: int
 
 
 def run(output: Path, snapshot: Path, binary: Path, wait_minutes: float, run_minutes: float) -> bool:
+    document = read_json(output / "plan.json")
+    adapter = lora_args(document)
     estimate = json.loads(subprocess.run(
-        [str(binary), "estimate", str(snapshot)], check=True, stdout=subprocess.PIPE,
+        [str(binary), "lora-estimate" if adapter else "estimate", str(snapshot), *adapter],
+        check=True, stdout=subprocess.PIPE,
         encoding="utf-8", timeout=600).stdout)
     receipt = {"estimate": estimate, **snapshot_bytes(snapshot)}
     passed = []
@@ -1221,6 +1258,10 @@ def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
     if document.get("table_read_failure"):
         return [str(binary), "table-failure", str(snapshot), document["second_model"],
                 str(output / TABLE_FAILURE_RECORD)]
+    if "lora" in document:
+        adapter = document["lora"]
+        return [str(binary), "lora-qualify", str(snapshot), adapter["adapter_path"],
+                adapter["adapter_digest"], str(output / "scenario.json"), str(output / "record.json")]
     command = [str(binary), "run", str(snapshot), str(output / "scenario.json"), str(output / "record.json")]
     if (output / "reference").is_dir():
         (output / "trace").mkdir()
@@ -1229,7 +1270,10 @@ def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
 
 
 def finish(output: Path, returncode: int) -> bool:
-    if read_json(output / "plan.json").get("profile"):
+    document = read_json(output / "plan.json")
+    if "lora" in document:
+        return returncode == 0 and qwen4_lora.summarize(output)
+    if document.get("profile"):
         return returncode == 0
     if read_json(output / "plan.json").get("table_read_failure"):
         return summarize_table_failure(output) and returncode == 0
@@ -1280,6 +1324,7 @@ def run_on_mac(output: Path, snapshot: Path, binary: Path, run_minutes: float,
     """Run on this Mac's GPU under the external footprint guard, which ends the process at the cap. With
     `memory_bytes`, as a Mac with so much memory would."""
     receipt, document = snapshot_bytes(snapshot), read_json(output / "plan.json")
+    lora_args(document)
     cap = document.get("memory_cap_gib") or -(-receipt["weight_bytes"] // GIB) + MLX_MARGIN_GIB
     print(f"the run is stopped at a process footprint of {cap} GiB", flush=True)
     command = [sys.executable, "-I", str(REPOSITORY / "scripts/ci/mlx_tree_guard.py"), str(cap),
@@ -1296,7 +1341,8 @@ def run_on_mac(output: Path, snapshot: Path, binary: Path, run_minutes: float,
         returncode = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=environ).returncode
     print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
     write_json(output / "run.json", {
-        "commit": os.environ.get("GITHUB_SHA"), "argv": command, "returncode": returncode,
+        "commit": os.environ.get("GITHUB_SHA"), "run_id": os.environ.get("GITHUB_RUN_ID"),
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "argv": command, "returncode": returncode,
         "memory_cap_gib": cap, "guard": speculative_bench_campaign.guard_summary(log), **receipt})
     return finish(output, returncode)
 
@@ -1332,17 +1378,20 @@ def reference_python() -> str:
 def run_reference(output: Path, wait_minutes: float, run_minutes: float) -> bool:
     document = read_json(output / "plan.json")
     described = "describe" in [c["id"] for c in read_json(output / "scenario.json")["conversations"]]
-    if document["model"] != OFFICIAL or "prepare" in document or not described:
+    lora = document.get("lora")
+    if document["model"] != OFFICIAL or "prepare" in document or (not described and lora is None):
         raise RequestError("the reference is of the official bf16 checkpoint's `describe` conversation")
     if "local_copy" in document:
         raise RequestError("local_copy is of a run of the engine, not of the transformers reference")
     snapshot = snapshot_of(output)
+    adapter = lora_args(document)
     python = reference_python()  # complete before a card is claimed
     (output / "reference").mkdir()
+    reference_args = ["--adapter", adapter[0]] if adapter else []
     result = run_on_card(
         "transformers",
         [python, str(REPOSITORY / "scripts/release/qwen4_reference.py"), "--snapshot", str(snapshot),
-         "--scenario", str(output / "scenario.json"), "--output", str(output / "reference")],
+         "--scenario", str(output / "scenario.json"), "--output", str(output / "reference"), *reference_args],
         output, weight_bytes(snapshot) + REFERENCE_MARGIN_BYTES, wait_minutes, run_minutes)
     print((output / "transformers.stdout.log").read_text(encoding="utf-8", errors="replace"))
     return result["returncode"] == 0
@@ -1436,8 +1485,11 @@ def main() -> int:
     try:
         if args.command == "plan":
             document, scenario = plan(dict(os.environ))
+            scenario_path = args.output / "scenario.json"
+            write_json(scenario_path, scenario)
+            if "lora" in document:
+                document["scenario_sha256"] = qwen4_lora.sha256(scenario_path)
             write_json(args.output / "plan.json", document)
-            write_json(args.output / "scenario.json", scenario)
             print(json.dumps(document, indent=2))
             step_output("reference_run", document.get("reference_run", ""))
             return 0
@@ -1458,7 +1510,7 @@ def main() -> int:
             passed = run_reference(args.output, args.wait_minutes, args.run_minutes)
         else:
             passed = summarize(args.output)
-    except (RequestError, local_snapshot.CopyError) as error:
+    except (ValueError, local_snapshot.CopyError) as error:
         print(f"::error::{error}")
         return 1
     return 0 if passed else 1

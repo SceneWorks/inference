@@ -45,6 +45,7 @@ jobs:
       actions: read # the reference artifact of an earlier run
       contents: read
     env:
+      QWEN4_PROFILE: ${{ inputs.profile }}
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
       CUDA_DEVICE_ORDER: PCI_BUS_ID
@@ -137,12 +138,13 @@ jobs:
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 900 -- /bin/bash -e {0}
     name: Qwen4-35B-A3B acceptance (MLX)
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-mlx'
-    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.qwen4_request || '{}').mac_runner == 'cv-validation' && 'cv-validation' || 'rw-llm' }}"]
+    runs-on: [self-hosted, macOS, ARM64, "${{ (fromJSON(inputs.qwen4_request || '{}').lora || fromJSON(inputs.qwen4_request || '{}').mac_runner == 'cv-validation') && 'cv-validation' || 'rw-llm' }}"]
     timeout-minutes: 360
     permissions:
       actions: read # the reference artifact of an earlier run
       contents: read
     env:
+      QWEN4_PROFILE: ${{ inputs.profile }}
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
     steps:
