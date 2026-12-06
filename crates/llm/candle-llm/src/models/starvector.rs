@@ -233,6 +233,20 @@ impl StagedStarVectorClip {
             crate::provider::snapshot_tensor_headers(dir).map_err(|e| Error::Msg(e.to_string()))?;
         let mut missing = StarVectorClip::required_keys();
         missing.retain(|key| !tensors.contains_key(key));
+        let p = "model.image_encoder.visual_encoder";
+        for i in 0..CLIP_LAYERS {
+            let b = format!("{p}.transformer.resblocks.{i}");
+            if !tensors.contains_key(&format!("{b}.attn.in_proj.weight"))
+                && !tensors.contains_key(&format!("{b}.attn.in_proj_weight"))
+            {
+                missing.push(format!("{b}.attn.in_proj.weight"));
+            }
+            if !tensors.contains_key(&format!("{b}.attn.in_proj.bias"))
+                && !tensors.contains_key(&format!("{b}.attn.in_proj_bias"))
+            {
+                missing.push(format!("{b}.attn.in_proj.bias"));
+            }
+        }
         if !missing.is_empty() {
             return Err(Error::Msg(format!(
                 "starvector CLIP vision encoder is incomplete; missing {}",
@@ -270,10 +284,47 @@ impl StagedStarVectorClip {
         }
     }
 
+    pub(crate) fn release_guard<'a>(
+        &'a self,
+        device: &'a Device,
+    ) -> StarVectorClipReleaseGuard<'a> {
+        StarVectorClipReleaseGuard {
+            vision: self,
+            device,
+            disarmed: false,
+        }
+    }
+
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<std::sync::Arc<StarVectorClip>>> {
         self.loaded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// RAII guard that synchronizes `device` and releases a staged [`StagedStarVectorClip`] on both
+/// success ([`Self::finish`]) and error/unwind (`Drop`).
+pub(crate) struct StarVectorClipReleaseGuard<'a> {
+    vision: &'a StagedStarVectorClip,
+    device: &'a Device,
+    disarmed: bool,
+}
+
+impl StarVectorClipReleaseGuard<'_> {
+    pub(crate) fn finish(mut self) -> Result<()> {
+        let sync = crate::provider::sync_device(self.device);
+        self.vision.release();
+        self.disarmed = true;
+        sync.map_err(Into::into)
+    }
+}
+
+impl Drop for StarVectorClipReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = crate::provider::sync_device(self.device);
+            self.vision.release();
+        }
     }
 }
 
@@ -733,13 +784,9 @@ impl StarVectorModel {
         })
     }
 
-    pub(crate) fn from_staged(
-        dir: &std::path::Path,
-        device: &Device,
-        weights: &Weights,
-    ) -> Result<Self> {
+    pub(crate) fn from_staged(vision: StagedStarVectorClip, weights: &Weights) -> Result<Self> {
         Ok(Self {
-            vision: StagedStarVectorClip::on_demand(dir, device)?,
+            vision,
             adapter: StarVectorAdapter::from_weights(weights)?,
             decoder: StarVectorDecoder::from_weights(weights)?,
             offload_policy: core_llm::OffloadPolicy::Sequential,
@@ -755,11 +802,14 @@ impl StarVectorModel {
             .offload_policy
             .is_sequential()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard(pixels.device()));
         let features = self.vision.get()?.forward(pixels)?;
         let projected = self.adapter.forward(&features)?;
-        if self.offload_policy.is_sequential() {
-            crate::provider::sync_device(pixels.device())?;
-            self.vision.release();
+        if let Some(guard) = release_guard {
+            guard.finish()?;
         }
         Ok(projected)
     }

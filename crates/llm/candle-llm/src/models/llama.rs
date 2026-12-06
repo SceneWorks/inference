@@ -2115,25 +2115,27 @@ impl CausalLm {
     ) -> Result<Tensor> {
         let (b, s, _) = embeds.dims3()?;
         let _prefill = crate::primitives::prefill_scope(true);
-        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
-            if s > chunk {
-                let mut last_h = None;
-                for start in (0..s).step_by(chunk) {
-                    if start > 0 {
-                        crate::decode::cancel::check_canceled()?;
+        if !self.kv_sharing {
+            if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+                if s > chunk {
+                    let mut last_h = None;
+                    for start in (0..s).step_by(chunk) {
+                        if start > 0 {
+                            crate::decode::cancel::check_canceled()?;
+                        }
+                        let len = (s - start).min(chunk);
+                        let piece = embeds.narrow(1, start, len)?;
+                        last_h = Some(self.step_hidden(&piece, cache)?);
                     }
-                    let len = (s - start).min(chunk);
-                    let piece = embeds.narrow(1, start, len)?;
-                    last_h = Some(self.step_hidden(&piece, cache)?);
+                    let h = last_h.ok_or_else(|| {
+                        Error::Msg("CausalLm::step_prefill_from_embeds: empty".into())
+                    })?;
+                    let last_len = h.dim(1)?;
+                    let last_h = h.narrow(1, last_len - 1, 1)?.contiguous()?;
+                    return Ok(self
+                        .project_logits(&last_h)?
+                        .reshape((b, self.cfg.vocab_size as usize))?);
                 }
-                let h = last_h.ok_or_else(|| {
-                    Error::Msg("CausalLm::step_prefill_from_embeds: empty".into())
-                })?;
-                let last_len = h.dim(1)?;
-                let last_h = h.narrow(1, last_len - 1, 1)?.contiguous()?;
-                return Ok(self
-                    .project_logits(&last_h)?
-                    .reshape((b, self.cfg.vocab_size as usize))?);
             }
         }
         let h = self.step_hidden(embeds, cache)?;
@@ -2195,6 +2197,12 @@ impl CausalLm {
     /// it to match its additive attention mask to the score dtype.
     pub fn compute_dtype(&self) -> DType {
         self.dtype
+    }
+
+    /// Whether this decoder has a Gemma 4 KV-sharing tail (`num_kv_shared_layers > 0`), which
+    /// requires a single unchunked prefill from an empty cache.
+    pub fn kv_sharing(&self) -> bool {
+        self.kv_sharing
     }
 
     /// Enable the pinned HF teacher's explicit Module.to(dtype) frequency-buffer
@@ -2305,26 +2313,33 @@ impl CausalLm {
         offset: i32,
     ) -> Result<Tensor> {
         let s = input_embeds.dim(1)?;
-        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
-            if s > chunk {
-                for start in (0..s).step_by(chunk) {
-                    if start > 0 {
-                        crate::decode::cancel::check_canceled()?;
-                    }
-                    let len = (s - start).min(chunk);
-                    let piece = input_embeds.narrow(1, start, len)?;
-                    let tables = self.rope_tables_seq(len as i32, offset + start as i32)?;
-                    if start + len == s {
-                        return self.forward_to_last_logits(
+        if !self.kv_sharing {
+            if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+                if s > chunk {
+                    for start in (0..s).step_by(chunk) {
+                        if start > 0 {
+                            crate::decode::cancel::check_canceled()?;
+                        }
+                        let len = (s - start).min(chunk);
+                        let piece = input_embeds.narrow(1, start, len)?;
+                        let tables = self.rope_tables_seq(len as i32, offset + start as i32)?;
+                        if start + len == s {
+                            return self.forward_to_last_logits(
+                                &piece,
+                                cache,
+                                &tables,
+                                AttnMask::Causal,
+                                false,
+                            );
+                        }
+                        let _ = self.run_decoder_stack(
                             &piece,
                             cache,
                             &tables,
                             AttnMask::Causal,
                             false,
-                        );
+                        )?;
                     }
-                    let _ =
-                        self.run_decoder_stack(&piece, cache, &tables, AttnMask::Causal, false)?;
                 }
             }
         }
@@ -3756,7 +3771,7 @@ impl StepModel for CausalLm {
         let embeds = self.embed(&ids)?;
         let (b, s, _) = embeds.dims3()?;
         let _prefill = crate::primitives::prefill_scope(request.prefill);
-        if request.prefill {
+        if request.prefill && !self.kv_sharing {
             if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
                 if s > chunk {
                     if request.scope == LogitsScope::Last && !request.want_hidden {

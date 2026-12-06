@@ -874,6 +874,29 @@ impl Qwen35Vision {
         Ok((out.pooler_output, out.deepstack_features, grid[0]))
     }
 
+    /// What a request that needs `required` bytes, `encoding` of them to encode its images, needs
+    /// when the encoder is freed as soon as it has run (before the request, if it has no images):
+    /// the larger of encoding and decoding, where decoding also holds the encoder's output and
+    /// gains the bytes of an encoder that is loaded now. `None` for an encoder that stays loaded.
+    fn required_freeing_tower(
+        &self,
+        required: u64,
+        encoding: u64,
+        visual_tokens: usize,
+    ) -> Option<u64> {
+        let freed = self.tower.freeable_bytes()?;
+        let cfg = self.tower.config();
+        let features = (visual_tokens as u64)
+            .saturating_mul(cfg.out_hidden_size.max(0) as u64)
+            .saturating_mul(1 + cfg.deepstack_visual_indexes.len() as u64)
+            .saturating_mul(4);
+        let decoding = required
+            .saturating_sub(encoding)
+            .saturating_add(features)
+            .saturating_sub(freed);
+        Some(encoding.max(decoding))
+    }
+
     /// Encode one **video** (sampled frames) to its merged patch rows `[grid_t·n_per_frame, hidden]`,
     /// the per-tap DeepStack features, and the `video_grid_thw` (`[grid_t, h, w]`). The ViT tower is
     /// modality-agnostic — it processes the `grid_t` temporal patches as a block-diagonal-masked
@@ -3173,6 +3196,9 @@ impl LlamaProvider {
             Ok(())
         };
 
+        let release_now = self.offload_policy.is_sequential() || release_tower;
+        let release_guard = release_now.then(|| vision.tower.release_guard());
+
         let encoding = crate::decode::image_encoding::begin();
         let held_before = footprint.as_mut().map(|read| read());
         for m in messages {
@@ -3212,7 +3238,6 @@ impl LlamaProvider {
             }
         }
 
-        let release_now = self.offload_policy.is_sequential() || release_tower;
         if self.model.qwen4().is_some() || release_now {
             // Materialize the encoded visual outputs BEFORE releasing the vision tower so MLX's
             // lazy graph no longer retains strong references to vision-tower buffers.
@@ -3220,14 +3245,17 @@ impl LlamaProvider {
             MlxExecPolicy::new()
                 .materialize_all(rows())
                 .map_err(|e| to_core(e.into()))?;
-            if release_now {
-                vision.tower.release();
+            if release_guard.is_some() {
+                drop(release_guard);
+            } else {
+                mlx_rs::memory::clear_cache();
             }
-            mlx_rs::memory::clear_cache();
             if let Some((read, held_before)) = footprint.zip(held_before) {
                 let rows = rows().map(|a| a.nbytes() as u64).sum();
                 wait_for_encoder_memory(read, held_before, rows).map_err(to_core)?;
             }
+        } else {
+            drop(release_guard);
         }
         drop(encoding);
 
@@ -4611,6 +4639,10 @@ impl LlamaProvider {
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let _small_pieces = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         let mut results = Vec::new();
         let mut prepared = Vec::new();
         let Some(batch_geom) = self.qwen35_batch_geometry(model) else {
@@ -6001,16 +6033,6 @@ impl LlamaProvider {
         // The request's native-memory estimate: the K/V term at the compressed format's bytes
         // when the plan runs compressed (sc-20682), dense otherwise — plus what its speculative
         // route holds beside it (verify overshoot, a draft model's own request, sc-24436/E7).
-        let estimate = |format| {
-            self.speculative_request_bytes(
-                admission_route,
-                format,
-                admitted_prompt,
-                req.max_new_tokens,
-                vision_workspace,
-            )
-            .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
-        };
         let tree_bytes = self
             .tree_request_bytes(
                 admission_route,
@@ -6019,11 +6041,18 @@ impl LlamaProvider {
                 req.max_new_tokens,
             )
             .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))?;
-        let estimate = |format| {
-            estimate(format)?
-                .checked_add(tree_bytes)
-                .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
+        let estimate_with_vision = |format, vision_ws| {
+            self.speculative_request_bytes(
+                admission_route,
+                format,
+                admitted_prompt,
+                req.max_new_tokens,
+                vision_ws,
+            )
+            .and_then(|bytes| bytes.checked_add(tree_bytes))
+            .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
         };
+        let estimate = |format| estimate_with_vision(format, vision_workspace);
         let required = estimate(compressed_format)?;
         // What a compressed generation that turns dense part-way grows to (its transition is
         // admitted against this, sc-20682).
@@ -6064,6 +6093,27 @@ impl LlamaProvider {
             core_llm::available_host_memory_bytes(),
             core_llm::operational_memory_override()?,
         )?;
+        // An on-demand vision encoder is freed right after visual encoding whenever sequential
+        // residency is active (`SW-7429`) or a short request cannot keep it beside the decode.
+        let sequential_release = self.offload_policy.is_sequential();
+        let required_for_freeing = if self.model.qwen4().is_some() {
+            estimate_with_vision(compressed_format, 0)?.saturating_add(vision_workspace)
+        } else {
+            required
+        };
+        let without_tower = self
+            .vision
+            .as_ref()
+            .filter(|_| sequential_release || required > available)
+            .and_then(|vision| {
+                let freed = vision.required_freeing_tower(
+                    required_for_freeing,
+                    vision_workspace,
+                    visual_tokens,
+                )?;
+                (sequential_release || freed < required).then_some((vision, freed))
+            });
+        let required = without_tower.map_or(required, |(_, freed)| freed);
         // Held prefix-cache entries are reclaimable memory (sc-24437, E7): a request that would
         // not fit evicts them least-recently-used first, and the planned snapshots are admitted
         // with it (trimmed lowest-priority first if tight, never forcing request refusal).
@@ -6317,7 +6367,19 @@ impl LlamaProvider {
         // admitted at the compressed price, so it is admitted again at the dense price before any
         // K/V exists (sc-20682), held prefix entries reclaimable as above.
         let admit_dense = || -> CoreResult<()> {
-            let required = estimate(None)?;
+            let dense_required = estimate(None)?;
+            let required = if let Some((vision, _)) = without_tower {
+                let for_freeing = if self.model.qwen4().is_some() {
+                    estimate_with_vision(None, 0)?.saturating_add(vision_workspace)
+                } else {
+                    dense_required
+                };
+                vision
+                    .required_freeing_tower(for_freeing, vision_workspace, visual_tokens)
+                    .unwrap_or(dense_required)
+            } else {
+                dense_required
+            };
             let available = core_llm::effective_memory_budget(
                 core_llm::available_host_memory_bytes(),
                 core_llm::operational_memory_override()?,
@@ -6347,9 +6409,12 @@ impl LlamaProvider {
                 &prompt_ids,
                 &req.messages,
                 waits.then_some(&mut held as &mut dyn FnMut() -> u64),
-                self.offload_policy.is_sequential(),
+                without_tower.is_some(),
             )?)
         } else {
+            if let Some((vision, _)) = without_tower {
+                vision.tower.release();
+            }
             None
         };
         let g4 = if gemma4_mm_request {
@@ -9059,13 +9124,28 @@ fn estimate_routed_request_bytes(
     vision_workspace_bytes: u64,
     mtp_width: u32,
 ) -> Option<u64> {
+    let prompt = u64::try_from(prompt_tokens).ok()?;
     let attention = prefill_attention_tile_bytes(
-        u64::try_from(prompt_tokens).ok()?,
+        prompt,
         geometry.query_heads,
         geometry.kv_heads,
         geometry.head_dim,
         geometry.score_element_bytes,
     )?;
+    if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_tokens() {
+        let total = prompt.checked_add(u64::from(max_new_tokens))?;
+        let kv = geometry.kv_shape().dense_bytes(total)?;
+        let active_rows = prompt_tokens.min(usize::try_from(chunk).ok()?);
+        return core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+            active_rows,
+            geometry,
+            vision_workspace_bytes,
+            mtp_width,
+            attention,
+            1,
+            kv,
+        );
+    }
     core_llm::estimate_tiled_request_bytes_with_recurrent_copies(
         prompt_tokens,
         max_new_tokens,
@@ -9095,15 +9175,19 @@ fn estimate_mlx_compressed_request_bytes(
 ) -> Option<u64> {
     match contract {
         MlxWorkspaceContract::Chunked => {
+            let prompt = u64::try_from(prompt_tokens).ok()?;
+            let active_rows = crate::models::qwen35::qwen4::small_prefill_tokens()
+                .and_then(|chunk| usize::try_from(chunk).ok())
+                .map_or(prompt_tokens, |chunk| prompt_tokens.min(chunk));
             let attention = prefill_attention_tile_bytes(
-                u64::try_from(prompt_tokens).ok()?,
+                prompt,
                 geometry.query_heads,
                 geometry.kv_heads,
                 geometry.head_dim,
                 geometry.score_element_bytes,
             )?;
             core_llm::estimate_tiled_request_bytes_with_kv_bytes(
-                prompt_tokens,
+                active_rows,
                 geometry,
                 vision_workspace_bytes,
                 mtp_width,
@@ -9112,12 +9196,10 @@ fn estimate_mlx_compressed_request_bytes(
                 compressed_kv_bytes,
             )?
             .checked_add(mlx_runtime_request_bytes(
-                prompt_tokens,
-                u64::try_from(prompt_tokens)
-                    .ok()?
-                    .checked_add(u64::from(max_new_tokens))?,
+                active_rows,
+                prompt.checked_add(u64::from(max_new_tokens))?,
                 u64::from(mtp_width),
-                u64::try_from(prompt_tokens)
+                u64::try_from(active_rows)
                     .ok()?
                     .min(SDPA_MAX_FUSED_QLEN as u64),
                 geometry,
@@ -9173,14 +9255,18 @@ fn estimate_mlx_request_bytes(
             geometry,
             true,
         )?,
-        MlxWorkspaceContract::Chunked => mlx_runtime_request_bytes(
-            prompt_tokens,
-            total,
-            u64::from(mtp_width),
-            prompt.min(SDPA_MAX_FUSED_QLEN as u64),
-            geometry,
-            true,
-        )?,
+        MlxWorkspaceContract::Chunked => {
+            let active_prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+                .map_or(prompt, |chunk| prompt.min(chunk as u64));
+            mlx_runtime_request_bytes(
+                prompt_tokens,
+                total,
+                u64::from(mtp_width),
+                active_prompt.min(SDPA_MAX_FUSED_QLEN as u64),
+                geometry,
+                true,
+            )?
+        }
     };
     // Block growth (sc-20682 review): at each block growth the MLX dense cache holds every layer's
     // pre-growth buffer beside its successor until the evaluator releases it (a dense decode across

@@ -118,6 +118,10 @@ impl StarVector1bModel {
             .offload_policy
             .is_sequential()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard());
         let pixels = preprocess_image(image)?;
         let vision = self
             .adapter
@@ -127,8 +131,8 @@ impl StarVector1bModel {
             mlx_layers::exec_policy::MlxExecPolicy::new()
                 .materialize(&vision)
                 .map_err(|e| Error::Msg(format!("starvector-1b vision materialize: {e}")))?;
-            self.vision.release();
         }
+        drop(release_guard);
         let text = self.decoder.raw_embed(&input_ids(prompt))?;
         let embeds = concatenate_axis(&[&vision, &text], 1)?;
         let embeds = self.decoder.position_embeds(&embeds, 0)?;

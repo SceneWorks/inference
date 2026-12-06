@@ -403,6 +403,10 @@ impl LlavaModel {
             .offload_policy
             .is_sequential()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard(&self.device));
         let pix = self
             .processor
             .preprocess(pixels, width, height, &self.device)?;
@@ -417,9 +421,8 @@ impl LlavaModel {
             }
         };
         let projected = self.projector.forward(&feat)?;
-        if self.offload_policy.is_sequential() {
-            crate::provider::sync_device(&self.device)?;
-            self.vision.release();
+        if let Some(guard) = release_guard {
+            guard.finish()?;
         }
         Ok(projected)
     }

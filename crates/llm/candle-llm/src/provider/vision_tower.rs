@@ -106,7 +106,14 @@ impl VisionTower {
         layout: VisionTowerLayout,
     ) -> CoreResult<Option<Self>> {
         let prefix = layout.prefix();
-        let mut tensors = snapshot_tensor_headers(dir)?;
+        let mut tensors = match layout {
+            VisionTowerLayout::SenseNovaLoop => {
+                snapshot_tensor_headers_for_shards(&crate::sensenova_loop::shards(dir))?
+            }
+            VisionTowerLayout::Standard | VisionTowerLayout::PrismMlx => {
+                snapshot_tensor_headers(dir)?
+            }
+        };
         tensors.retain(|name, _| is_vision_tensor_for(name, prefix));
         if tensors.is_empty() {
             return Ok(None);
@@ -219,10 +226,46 @@ impl VisionTower {
         }
     }
 
+    /// RAII guard that synchronizes `device` and frees an on-demand encoder on both success
+    /// ([`VisionReleaseGuard::finish`]) and error/unwind (`Drop`).
+    pub(super) fn release_guard<'a>(&'a self, device: &'a Device) -> VisionReleaseGuard<'a> {
+        VisionReleaseGuard {
+            tower: self,
+            device,
+            disarmed: false,
+        }
+    }
+
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<Qwen35VisionModel>>> {
         self.loaded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// RAII guard that synchronizes `device` and calls [`VisionTower::release`] on both success
+/// ([`Self::finish`]) and error/unwind (`Drop`).
+pub(super) struct VisionReleaseGuard<'a> {
+    tower: &'a VisionTower,
+    device: &'a Device,
+    disarmed: bool,
+}
+
+impl VisionReleaseGuard<'_> {
+    pub(super) fn finish(mut self) -> CoreResult<()> {
+        let sync = sync_device(self.device);
+        self.tower.release();
+        self.disarmed = true;
+        sync.map_err(|e| to_core(e.into()))
+    }
+}
+
+impl Drop for VisionReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = sync_device(self.device);
+            self.tower.release();
+        }
     }
 }
 

@@ -157,7 +157,6 @@ impl VisionTower {
     }
 
     /// Bytes [`Self::release`] frees; `None` for a resident encoder that cannot be released.
-    #[allow(dead_code)]
     pub(super) fn freeable_bytes(&self) -> Option<u64> {
         let source = self.source.as_ref()?;
         Some(self.loaded.borrow().as_ref().map_or(0, |_| source.resident))
@@ -184,6 +183,26 @@ impl VisionTower {
                 mlx_rs::memory::clear_cache();
             }
         }
+    }
+
+    /// RAII guard that releases an on-demand encoder and clears MLX's buffer cache on drop
+    /// (both success and error/unwind). Callers on the success path must materialize any
+    /// lazy visual output arrays before dropping the guard.
+    pub(super) fn release_guard(&self) -> VisionReleaseGuard<'_> {
+        VisionReleaseGuard { tower: self }
+    }
+}
+
+/// RAII guard ensuring [`VisionTower::release`] and [`mlx_rs::memory::clear_cache`] run on both
+/// success and error paths.
+pub(super) struct VisionReleaseGuard<'a> {
+    tower: &'a VisionTower,
+}
+
+impl Drop for VisionReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.tower.release();
+        mlx_rs::memory::clear_cache();
     }
 }
 

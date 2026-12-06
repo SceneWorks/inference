@@ -314,26 +314,29 @@ fn priced_request_bytes_tapped(
         DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
     };
     let geometry = model.prompt_memory_geometry(admitted_prompt, retained);
-    if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
-        let prompt = u64::try_from(admitted_prompt).ok()?;
-        let total = prompt.checked_add(u64::from(max_new_tokens))?;
-        let kv = geometry.kv_shape().dense_bytes(total)?;
-        let active_rows = admitted_prompt.min(chunk);
-        let attention_rows = u64::try_from(active_rows.min(EAGER_ATTN_QUERY_CHUNK_SIZE)).ok()?;
-        let attention = prompt
-            .checked_mul(attention_rows)?
-            .checked_mul(geometry.query_heads)?
-            .checked_mul(geometry.score_element_bytes)?
-            .checked_mul(3)?;
-        return core_llm::estimate_tiled_request_bytes_with_kv_bytes(
-            active_rows,
-            geometry,
-            vision_workspace.checked_add(graph_workspace)?,
-            route.drafts(),
-            attention,
-            1,
-            kv,
-        );
+    if model.supports_small_prefill_chunk() {
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+            let prompt = u64::try_from(admitted_prompt).ok()?;
+            let total = prompt.checked_add(u64::from(max_new_tokens))?;
+            let kv = geometry.kv_shape().dense_bytes(total)?;
+            let active_rows = admitted_prompt.min(chunk);
+            let attention_rows =
+                u64::try_from(active_rows.min(EAGER_ATTN_QUERY_CHUNK_SIZE)).ok()?;
+            let attention = prompt
+                .checked_mul(attention_rows)?
+                .checked_mul(geometry.query_heads)?
+                .checked_mul(geometry.score_element_bytes)?
+                .checked_mul(3)?;
+            return core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+                active_rows,
+                geometry,
+                vision_workspace.checked_add(graph_workspace)?,
+                route.drafts(),
+                attention,
+                1,
+                kv,
+            );
+        }
     }
     core_llm::estimate_chunked_request_bytes_with_recurrent_copies(
         admitted_prompt,
@@ -497,6 +500,16 @@ impl Decoder {
         match self {
             Decoder::Qwen35(m) => m.config().qwen4.as_ref(),
             Decoder::Causal(_) => None,
+        }
+    }
+
+    /// Whether this decoder can split prompt prefill into [`SmallPieces`] chunks. Gemma 4 models
+    /// with a KV-sharing tail (`num_kv_shared_layers > 0`) publish donor KV only within a single
+    /// forward and must prefill unchunked from an empty cache.
+    pub(super) fn supports_small_prefill_chunk(&self) -> bool {
+        match self {
+            Decoder::Causal(m) => !m.kv_sharing(),
+            Decoder::Qwen35(_) => true,
         }
     }
 
@@ -2862,7 +2875,8 @@ impl LlamaProvider {
             };
             let tier = crate::sensenova_loop::tier(v, projection.as_ref()).map_err(to_core)?;
             if spec.offload_policy.is_sequential() {
-                checkpoint_bytes_without_vision(source)?
+                crate::sensenova_loop::indexed_sizes_without_vision(source, tier)
+                    .map_err(to_core)?
             } else {
                 crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
             }
@@ -3172,21 +3186,18 @@ impl LlamaProvider {
             _ => None,
         };
         let (mut weights, prism) = if is_prism {
-            let checkpoint =
+            let checkpoint = if later.is_some() {
+                crate::prism_checkpoint::PrismMlxCheckpoint::open_without(
+                    dir,
+                    device,
+                    &cfg_value,
+                    is_any_vision_tensor,
+                )
+            } else {
                 crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
-                    .map_err(to_core)?;
-            let mut weights = checkpoint.weights;
-            if later.is_some() {
-                let vision_keys: Vec<String> = weights
-                    .keys()
-                    .filter(|k| is_any_vision_tensor(k))
-                    .map(str::to_owned)
-                    .collect();
-                for key in vision_keys {
-                    weights.remove_tensor(&key);
-                }
             }
-            (weights, Some(checkpoint.registry))
+            .map_err(to_core)?;
+            (checkpoint.weights, Some(checkpoint.registry))
         } else if loop_model.is_some() {
             (
                 Weights::from_shards_without(crate::sensenova_loop::shards(dir), device, &|name| {
@@ -4022,11 +4033,22 @@ impl LlamaProvider {
         prompt_ids: &[i32],
         messages: &[Message],
     ) -> CoreResult<MultimodalPrefill> {
+        self.prepare_multimodal_with(prompt_ids, messages, self.offload_policy.is_sequential())
+    }
+
+    fn prepare_multimodal_with(
+        &self,
+        prompt_ids: &[i32],
+        messages: &[Message],
+        release_tower: bool,
+    ) -> CoreResult<MultimodalPrefill> {
         let vision = self.vision.as_ref().ok_or_else(|| {
             CoreError::Load("qwen-vl vision: provider has no vision tower".into())
         })?;
         let model = self.model.as_vlm();
         let merge = vision.spatial_merge_size;
+        let release_now = self.offload_policy.is_sequential() || release_tower;
+        let release_guard = release_now.then(|| vision.tower.release_guard(self.model.device()));
 
         // Walk the conversation in document order; encode each visual once, in order, so the
         // concatenated feature buffer lines up one-to-one with the visual placeholder spans of the
@@ -4092,6 +4114,9 @@ impl LlamaProvider {
                     }
                 }
             }
+        }
+        if let Some(guard) = release_guard {
+            guard.finish()?;
         }
 
         // Expand both placeholder tokens to their per-occurrence counts. Each call only touches its

@@ -1045,7 +1045,7 @@ impl LlamaProvider {
             .and_then(|vision| {
                 let freed =
                     vision.required_freeing_tower(required, vision_workspace, visual_tokens)?;
-                Some((vision, freed)).filter(|_| sequential_release || freed < required)
+                (sequential_release || freed < required).then_some((vision, freed))
             });
         let required = without_tower.map_or(required, |(_, freed)| freed);
         let (boundary_plan, planned_with_costs, planned_admission) = if prefix_store {
@@ -1193,6 +1193,7 @@ impl LlamaProvider {
         ) {
             if !flags.small_pieces
                 && !self.offload_policy.is_sequential()
+                && self.model.supports_small_prefill_chunk()
                 && matches!(error, CoreError::RequestResourceExhausted(_))
             {
                 drop(_cuda_graphs_scope);
@@ -1305,14 +1306,18 @@ impl LlamaProvider {
         // becomes the effective sequence). `None` on the text-only path.
         let mm = if multimodal && !gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
-            Some(self.prepare_multimodal(&prompt_ids, &req.messages)?)
+            Some(self.prepare_multimodal_with(
+                &prompt_ids,
+                &req.messages,
+                without_tower.is_some(),
+            )?)
         } else {
+            if let Some((vision, _)) = without_tower {
+                sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
+                vision.tower.release();
+            }
             None
         };
-        if let Some((vision, _)) = without_tower {
-            sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
-            vision.tower.release();
-        }
         let g4 = if gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             Some(self.prepare_gemma4(&prompt_ids, &req.messages)?)
@@ -3589,16 +3594,6 @@ impl LlamaProvider {
                         let mm = self
                             .prepare_multimodal(&prompt_ids, orig_messages)
                             .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
-                        if self.offload_policy.is_sequential() {
-                            if let Some(vision) = &self.vision {
-                                sync_device(self.model.device()).map_err(|e| {
-                                    crate::decode::continuous::HybridPrefillError::Core(to_core(
-                                        e.into(),
-                                    ))
-                                })?;
-                                vision.tower.release();
-                            }
-                        }
                         validate_context_window(max_context, mm.expanded_ids.len(), max_new_tokens)
                             .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
                         let mut cache = m.new_paged_cache(pool.clone());

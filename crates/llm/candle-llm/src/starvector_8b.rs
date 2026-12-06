@@ -69,14 +69,9 @@ impl StarVector8bModel {
         })
     }
 
-    fn from_staged(dir: &Path, device: &candle_core::Device, weights: &Weights) -> Result<Self> {
+    fn from_staged(vision: StagedSiglipVision, weights: &Weights) -> Result<Self> {
         Ok(Self {
-            vision: StagedSiglipVision::on_demand(
-                dir,
-                device,
-                "model.image_encoder.visual_encoder",
-                siglip_config(),
-            )?,
+            vision,
             adapter: StarVector8bAdapter::from_weights(weights, "model.image_projection")?,
             decoder: StarCoder2::from_weights(
                 weights,
@@ -100,12 +95,15 @@ impl StarVector8bModel {
             .offload_policy
             .is_sequential()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard(self.decoder.device()));
         let pixels = preprocess_image(image, self.decoder.device())?;
         let vision = self.vision.get()?.forward(&pixels)?.last_hidden_state;
         let vision = self.adapter.forward(&vision, self.decoder.dtype())?;
-        if self.offload_policy.is_sequential() {
-            crate::provider::sync_device(self.decoder.device())?;
-            self.vision.release();
+        if let Some(guard) = release_guard {
+            guard.finish()?;
         }
         let text = self
             .decoder
@@ -222,6 +220,17 @@ impl CandleStarVector8bProvider {
         validate_snapshot(dir).map_err(to_core)?;
         let device = crate::device::select_eager_device().map_err(to_core)?;
         let stage_vision = spec.offload_policy.is_sequential();
+        let staged_vision = stage_vision
+            .then(|| {
+                StagedSiglipVision::on_demand(
+                    dir,
+                    &device,
+                    "model.image_encoder.visual_encoder",
+                    siglip_config(),
+                )
+            })
+            .transpose()
+            .map_err(to_core)?;
         let weights = if stage_vision {
             Weights::from_dir_without(dir, &device, |name| {
                 name.starts_with("model.image_encoder.visual_encoder.")
@@ -247,10 +256,9 @@ impl CandleStarVector8bProvider {
             &starvector,
             tokenizer.encode(SVG_PROMPT, false)?.len(),
         )?;
-        let model = if stage_vision {
-            StarVector8bModel::from_staged(dir, &device, &weights).map_err(to_core)?
-        } else {
-            StarVector8bModel::from_weights(&weights).map_err(to_core)?
+        let model = match staged_vision {
+            Some(vision) => StarVector8bModel::from_staged(vision, &weights).map_err(to_core)?,
+            None => StarVector8bModel::from_weights(&weights).map_err(to_core)?,
         };
         spec.verify_source_pins()?;
         Ok(Self {

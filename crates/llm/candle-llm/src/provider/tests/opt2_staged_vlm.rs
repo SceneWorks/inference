@@ -674,6 +674,331 @@ fn small_pieces_reduces_priced_vision_and_prefill_workspace() {
     assert!(small_req < dense_req, "{small_req} must be < {dense_req}");
 }
 
+/// Non-ignored CI test (ZERO learned compute): verifies `StagedStarVectorClip::on_demand`
+/// validates both `attn.in_proj` weight and bias header conventions on every layer, and
+/// `StagedSiglipVision::on_demand` rejects incomplete headers before decoder weights load.
+#[test]
+fn starvector_staged_vision_header_validation_covers_in_proj_and_runs_before_decoder() {
+    let device = Device::Cpu;
+    let write_clip_headers = |dotted_in_proj: bool, drop_key: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map: HashMap<String, Tensor> = HashMap::new();
+        let zero = Tensor::zeros(1, DType::F32, &device).unwrap();
+        for key in crate::models::StarVectorClip::required_keys() {
+            if drop_key == Some(key.as_str()) {
+                continue;
+            }
+            map.insert(key, zero.clone());
+        }
+        let p = "model.image_encoder.visual_encoder";
+        for i in 0..23 {
+            let b = format!("{p}.transformer.resblocks.{i}");
+            let (w_key, b_key) = if dotted_in_proj {
+                (
+                    format!("{b}.attn.in_proj.weight"),
+                    format!("{b}.attn.in_proj.bias"),
+                )
+            } else {
+                (
+                    format!("{b}.attn.in_proj_weight"),
+                    format!("{b}.attn.in_proj_bias"),
+                )
+            };
+            if drop_key != Some(w_key.as_str()) {
+                map.insert(w_key, zero.clone());
+            }
+            if drop_key != Some(b_key.as_str()) {
+                map.insert(b_key, zero.clone());
+            }
+        }
+        candle_core::safetensors::save(&map, dir.path().join("model.safetensors")).unwrap();
+        dir
+    };
+
+    // Both naming conventions pass header validation.
+    let dotted = write_clip_headers(true, None);
+    let staged_dotted =
+        crate::models::starvector::StagedStarVectorClip::on_demand(dotted.path(), &device).unwrap();
+    assert!(!staged_dotted.is_loaded());
+
+    let underscored = write_clip_headers(false, None);
+    let staged_underscored =
+        crate::models::starvector::StagedStarVectorClip::on_demand(underscored.path(), &device)
+            .unwrap();
+    assert!(!staged_underscored.is_loaded());
+
+    // Missing in_proj weight on any layer fails eagerly.
+    let missing_w = write_clip_headers(
+        true,
+        Some("model.image_encoder.visual_encoder.transformer.resblocks.22.attn.in_proj.weight"),
+    );
+    let err_w =
+        crate::models::starvector::StagedStarVectorClip::on_demand(missing_w.path(), &device)
+            .err()
+            .expect("missing attn.in_proj weight must fail")
+            .to_string();
+    assert!(
+        err_w.contains("resblocks.22.attn.in_proj.weight"),
+        "{err_w}"
+    );
+
+    // Missing in_proj bias on any layer fails eagerly.
+    let missing_b = write_clip_headers(
+        false,
+        Some("model.image_encoder.visual_encoder.transformer.resblocks.0.attn.in_proj_bias"),
+    );
+    let err_b =
+        crate::models::starvector::StagedStarVectorClip::on_demand(missing_b.path(), &device)
+            .err()
+            .expect("missing attn.in_proj bias must fail")
+            .to_string();
+    assert!(err_b.contains("resblocks.0.attn.in_proj.bias"), "{err_b}");
+
+    // SigLIP (StarVector-8B) rejects an incomplete vision header even when zero decoder tensors exist.
+    let siglip_bad = tempfile::tempdir().unwrap();
+    let vcfg = SiglipVisionConfig {
+        image_size: 8,
+        patch_size: 4,
+        num_channels: 3,
+        hidden_size: 16,
+        intermediate_size: 32,
+        num_hidden_layers: 1,
+        num_attention_heads: 2,
+        layer_norm_eps: 1e-6,
+    };
+    let mut siglip_map: HashMap<String, Tensor> = HashMap::new();
+    let zero = Tensor::zeros(1, DType::F32, &device).unwrap();
+    let prefix = "model.image_encoder.visual_encoder";
+    let drop_siglip = format!("{prefix}.post_layernorm.weight");
+    for key in SiglipVisionTower::required_keys(prefix, &vcfg) {
+        if key != drop_siglip {
+            siglip_map.insert(key, zero.clone());
+        }
+    }
+    candle_core::safetensors::save(&siglip_map, siglip_bad.path().join("model.safetensors"))
+        .unwrap();
+    let err_siglip = crate::models::siglip::StagedSiglipVision::on_demand(
+        siglip_bad.path(),
+        &device,
+        prefix,
+        vcfg,
+    )
+    .err()
+    .expect("incomplete SigLIP header must fail")
+    .to_string();
+    assert!(err_siglip.contains("post_layernorm.weight"), "{err_siglip}");
+}
+
+/// Non-ignored CI test (ZERO learned compute): verifies `PrismMlxCheckpoint::open_without` skips
+/// `vision_tower.*` tensors during disk/device load so sequential PrismMlx loads allocate zero
+/// vision tensors.
+#[test]
+fn prism_mlx_open_without_skips_vision_tensors_at_load_time() {
+    let device = Device::Cpu;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = serde_json::json!({
+        "schema_version": 2,
+        "model_type": "prism_hadamard_qwen35",
+        "quantization": {"bits": 2, "group_size": 128, "mode": "affine"},
+        "modules": [{"path": "model.embed_tokens", "block": 128, "embedding": true, "dtype": "float16"}]
+    });
+    let base = "language_model.model.embed_tokens";
+    let mut tensors = HashMap::new();
+    tensors.insert(
+        format!("{base}.weight"),
+        Tensor::zeros((2, 8), DType::U32, &device).unwrap(),
+    );
+    tensors.insert(
+        format!("{base}.scales"),
+        Tensor::ones((2, 1), DType::F32, &device).unwrap(),
+    );
+    tensors.insert(
+        format!("{base}.biases"),
+        Tensor::full(-1f32, (2, 1), &device).unwrap(),
+    );
+    tensors.insert(
+        format!("{base}.signs"),
+        Tensor::ones(128, DType::F32, &device).unwrap(),
+    );
+    tensors.insert(
+        "language_model.model.norm.weight".to_owned(),
+        Tensor::ones(16, DType::F32, &device).unwrap(),
+    );
+    // Include vision tensors (even a U32 tensor that would trigger undeclared-packed validation
+    // if `open_without` failed to skip vision tensors during read).
+    tensors.insert(
+        "vision_tower.patch_embed.proj.weight".to_owned(),
+        Tensor::zeros((4, 3), DType::F32, &device).unwrap(),
+    );
+    tensors.insert(
+        "vision_tower.sentinel.packed".to_owned(),
+        Tensor::zeros((2, 2), DType::U32, &device).unwrap(),
+    );
+    candle_core::safetensors::save(&tensors, dir.path().join("model.safetensors")).unwrap();
+    std::fs::write(
+        dir.path().join("hadamard.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "prism.hadamard.version": 1,
+            "prism.hadamard.block_size": 128,
+            "prism.hadamard.transform": "normalized-sylvester-walsh-hadamard",
+            "prism.hadamard.axis": "input-last-dimension",
+            "prism.hadamard.sign_mode": "explicit",
+            "prism.hadamard.weight_names": [],
+            "prism.hadamard.inverse_weight_names": [format!("{base}.weight")],
+            "prism.hadamard.sign_widths": [128],
+            "prism.hadamard.sign_values": vec![1.0; 128],
+            "prism.hadamard.gdn_v_grouped": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let checkpoint = crate::prism_checkpoint::PrismMlxCheckpoint::open_without(
+        dir.path(),
+        &device,
+        &cfg,
+        is_any_vision_tensor,
+    )
+    .unwrap();
+    assert_eq!(checkpoint.registry.len(), 1);
+    assert!(checkpoint
+        .weights
+        .contains("language_model.model.norm.weight"));
+    assert!(
+        !checkpoint.weights.keys().any(is_any_vision_tensor),
+        "PrismMlx sequential load must not allocate any vision_tower.* tensors"
+    );
+}
+
+/// Non-ignored CI test (ZERO learned compute): verifies Gemma 4 `kv_sharing` decoders report
+/// `supports_small_prefill_chunk() == false` and never underprice under `SmallPieces`.
+#[test]
+fn gemma4_kv_sharing_refuses_small_pieces_chunked_pricing_and_flag() {
+    let device = Device::Cpu;
+    let gemma4_cfg_json = serde_json::json!({
+        "model_type": "gemma4_unified",
+        "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "global_head_dim": 8,
+            "num_global_key_value_heads": 1,
+            "vocab_size": 32,
+            "max_position_embeddings": 128,
+            "sliding_window": 16,
+            "layer_types": ["sliding_attention", "sliding_attention"],
+            "num_kv_shared_layers": 1,
+            "tie_word_embeddings": true
+        }
+    });
+    let cfg = crate::config::ModelConfig::from_json(&gemma4_cfg_json).unwrap();
+    let mut map: HashMap<String, Tensor> = HashMap::new();
+    let z = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &device).unwrap();
+    let ones = |n: usize| Tensor::ones(n, DType::F32, &device).unwrap();
+    let h = 16usize;
+    let inter = 32usize;
+    let hd = 8usize;
+    map.insert("model.embed_tokens.weight".into(), z(&[32, h]));
+    map.insert("model.norm.weight".into(), ones(h));
+    for i in 0..2 {
+        let lp = |s: &str| format!("model.layers.{i}.{s}");
+        map.insert(lp("input_layernorm.weight"), ones(h));
+        map.insert(lp("post_attention_layernorm.weight"), ones(h));
+        map.insert(lp("pre_feedforward_layernorm.weight"), ones(h));
+        map.insert(lp("post_feedforward_layernorm.weight"), ones(h));
+        map.insert(
+            lp("layer_scalar"),
+            Tensor::ones(1, DType::F32, &device).unwrap(),
+        );
+        map.insert(lp("self_attn.q_proj.weight"), z(&[2 * hd, h]));
+        map.insert(lp("self_attn.q_norm.weight"), ones(hd));
+        map.insert(lp("self_attn.k_proj.weight"), z(&[hd, h]));
+        map.insert(lp("self_attn.v_proj.weight"), z(&[hd, h]));
+        map.insert(lp("self_attn.k_norm.weight"), ones(hd));
+        map.insert(lp("self_attn.o_proj.weight"), z(&[h, 2 * hd]));
+        map.insert(lp("mlp.gate_proj.weight"), z(&[inter, h]));
+        map.insert(lp("mlp.up_proj.weight"), z(&[inter, h]));
+        map.insert(lp("mlp.down_proj.weight"), z(&[h, inter]));
+    }
+    let w = Weights::from_map(map, device);
+    let model = CausalLm::from_weights(&w, "", cfg).unwrap();
+    assert!(model.kv_sharing());
+    let decoder = Decoder::Causal(model);
+    assert!(!decoder.supports_small_prefill_chunk());
+
+    let route = DecodeRoute::Engine {
+        proposer: core_llm::ProposerKind::None,
+        drafts: 0,
+    };
+    let dense_bytes =
+        priced_request_bytes_tapped(&decoder, route, 4096, 16, 0, false, None).unwrap();
+    let small_bytes = {
+        let _guard = SmallPieces::begin();
+        priced_request_bytes_tapped(&decoder, route, 4096, 16, 0, false, None).unwrap()
+    };
+    assert_eq!(
+        dense_bytes, small_bytes,
+        "KV-sharing Gemma 4 decoder must not underprice under SmallPieces"
+    );
+
+    // Contrast: non-KV-sharing Qwen3-VL CausalLm supports SmallPieces and reduces priced bytes.
+    let q3vl = write_qwen3vl_snapshot();
+    let q3vl_provider = LlamaProvider::load(
+        &spec_at(q3vl.path(), None).with_offload_policy(OffloadPolicy::Sequential),
+    )
+    .unwrap();
+    assert!(q3vl_provider.model.supports_small_prefill_chunk());
+    let vl_dense =
+        priced_request_bytes_tapped(&q3vl_provider.model, route, 4096, 16, 0, false, None).unwrap();
+    let vl_small = {
+        let _guard = SmallPieces::begin();
+        priced_request_bytes_tapped(&q3vl_provider.model, route, 4096, 16, 0, false, None).unwrap()
+    };
+    assert!(vl_small < vl_dense, "{vl_small} must be < {vl_dense}");
+}
+
+/// Non-ignored CI test (ZERO learned compute): verifies `VisionTower::on_demand_with` for
+/// `SenseNovaLoop` scopes header reads to `TARGET_SHARDS`, and `VisionReleaseGuard` releases a
+/// staged `VisionTower` automatically on early error return.
+#[test]
+fn sensenova_loop_vision_header_uses_target_shards_and_release_guard_cleans_up_on_error() {
+    let device = Device::Cpu;
+    let q35 = write_qwen35_vlm_snapshot(None);
+    let vcfg = Qwen35VisionConfig::from_json(&tiny_qwen35_vlm_config()).unwrap();
+
+    // `q35` has `model.safetensors` with valid `model.visual.*`, NOT SenseNova-Loop TARGET_SHARDS.
+    let err =
+        VisionTower::on_demand_with(q35.path(), &device, &vcfg, VisionTowerLayout::SenseNovaLoop)
+            .err()
+            .expect("SenseNovaLoop header scan must require TARGET_SHARDS")
+            .to_string();
+    assert!(err.contains("safetensors"), "{err}");
+
+    // RAII release guard must drop and release a loaded VisionTower on early error return.
+    let tower = VisionTower::on_demand(q35.path(), &device, &vcfg)
+        .unwrap()
+        .unwrap();
+    assert!(tower.load_bytes() > 0);
+    let err_res: CoreResult<()> = (|| {
+        let _guard = tower.release_guard(&device);
+        let _loaded = tower.get()?;
+        assert_eq!(tower.load_bytes(), 0);
+        Err(CoreError::InvalidRequest(
+            "simulated mid-encoding error".into(),
+        ))
+    })();
+    assert!(err_res.is_err());
+    assert!(
+        tower.load_bytes() > 0,
+        "VisionReleaseGuard must release tower on error path"
+    );
+}
+
 /// SW-7429 AC1 (Candle): proves end-to-end on tiny fixtures across Qwen4, Qwen3.5/3.8, Qwen3-VL,
 /// and LLaVA/JoyCaption that text-only requests load zero vision tensors and image requests match
 /// resident output while dropping the vision tower immediately after prefill under
@@ -1258,6 +1583,26 @@ fn ac2_small_pieces_matches_dense_prefill_and_vision_attention() {
             diff < 1e-4,
             "StarVector-8B StarCoder2 chunked prefill diff {diff}"
         );
+    }
+
+    // 6. Qwen4 (`Qwen35Model` with Qwen4 streams/MoE): chunked prefill under `SmallPieces` vs dense
+    {
+        let dir = copy_qwen4_tiny_snapshot();
+        let cfg_val = read_json(dir.path(), "config.json").unwrap();
+        let qcfg = Qwen35Config::from_json(&cfg_val).unwrap();
+        let w = Weights::from_dir(dir.path(), &device).unwrap();
+        let model = Qwen35Model::from_weights(&w, "model.language_model", qcfg).unwrap();
+        let ids_vec: Vec<i32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let ids = input_ids(&ids_vec, &device).unwrap();
+        let mut c_dense = model.new_cache();
+        let dense = model.decode_logits(&ids, &mut c_dense, 0).unwrap();
+        let chunked = {
+            let _g = SmallPieces::begin_with_chunk(3);
+            let mut c_small = model.new_cache();
+            model.decode_logits(&ids, &mut c_small, 0).unwrap()
+        };
+        let diff = max_abs_diff(&dense, &chunked);
+        assert!(diff < 1e-4, "Qwen4 chunked prefill diff {diff}");
     }
 
     #[cfg(feature = "model-inference-proof")]

@@ -331,10 +331,44 @@ impl StagedSiglipVision {
         }
     }
 
+    pub(crate) fn release_guard<'a>(&'a self, device: &'a Device) -> SiglipReleaseGuard<'a> {
+        SiglipReleaseGuard {
+            vision: self,
+            device,
+            disarmed: false,
+        }
+    }
+
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<SiglipVisionTower>>> {
         self.loaded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// RAII guard that synchronizes `device` and releases a staged [`StagedSiglipVision`] on both
+/// success ([`Self::finish`]) and error/unwind (`Drop`).
+pub(crate) struct SiglipReleaseGuard<'a> {
+    vision: &'a StagedSiglipVision,
+    device: &'a Device,
+    disarmed: bool,
+}
+
+impl SiglipReleaseGuard<'_> {
+    pub(crate) fn finish(mut self) -> Result<()> {
+        let sync = crate::provider::sync_device(self.device);
+        self.vision.release();
+        self.disarmed = true;
+        sync.map_err(Into::into)
+    }
+}
+
+impl Drop for SiglipReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = crate::provider::sync_device(self.device);
+            self.vision.release();
+        }
     }
 }
 

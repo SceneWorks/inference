@@ -313,6 +313,24 @@ impl StagedSiglipVision {
             mlx_rs::memory::clear_cache();
         }
     }
+
+    /// RAII guard that releases a staged SigLIP encoder and clears MLX's cache on drop.
+    pub(crate) fn release_guard(&self) -> SiglipReleaseGuard<'_> {
+        SiglipReleaseGuard { vision: self }
+    }
+}
+
+/// RAII guard ensuring [`StagedSiglipVision::release`] and [`mlx_rs::memory::clear_cache`] run on
+/// both success and error paths.
+pub(crate) struct SiglipReleaseGuard<'a> {
+    vision: &'a StagedSiglipVision,
+}
+
+impl Drop for SiglipReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.vision.release();
+        mlx_rs::memory::clear_cache();
+    }
 }
 
 /// Select a hidden state from a [`SiglipVisionOutput`] by HF-style index (negatives count from the

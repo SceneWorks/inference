@@ -684,6 +684,128 @@ fn mlx_small_pieces_reduces_priced_vision_and_prefill_workspace() {
     );
 }
 
+/// Non-ignored CI test (ZERO learned compute): verifies MLX `Qwen35Vision::required_freeing_tower`
+/// prices `encoding.max(decoding)` instead of double-charging vision tower + workspace alongside
+/// the decoder, credits `freeable_bytes()` when the tower is resident, and `VisionReleaseGuard`
+/// releases the tower on early error return.
+#[test]
+fn mlx_sequential_required_freeing_tower_avoids_double_charging() {
+    let q3vl = write_qwen3vl_snapshot();
+    let res = LlamaProvider::load(&spec_for(q3vl.path(), OffloadPolicy::Resident)).unwrap();
+    let seq = LlamaProvider::load(&spec_for(q3vl.path(), OffloadPolicy::Sequential)).unwrap();
+
+    // Resident tower cannot be freed: returns None.
+    assert!(res
+        .vision
+        .as_ref()
+        .unwrap()
+        .required_freeing_tower(10_000_000, 4_000_000, 64)
+        .is_none());
+
+    let vision = seq.vision.as_ref().unwrap();
+    let load_bytes = vision.tower.load_bytes();
+    assert!(load_bytes > 0);
+    assert_eq!(vision.tower.freeable_bytes(), Some(0));
+
+    // Unloaded sequential tower: `encoding` = tower load + workspace, `decoding` = base + features.
+    // Result is `encoding.max(decoding)`, strictly smaller than `decoding_base + encoding`.
+    let decoding_base = 8_000_000u64;
+    let encoding = load_bytes + 5_000_000u64;
+    let combined = decoding_base + encoding;
+    let visual_tokens = 64usize;
+    let freed_unloaded = vision
+        .required_freeing_tower(combined, encoding, visual_tokens)
+        .unwrap();
+    assert!(
+        freed_unloaded < combined,
+        "sequential admission must not double-charge vision alongside decoder: {freed_unloaded} vs {combined}"
+    );
+    assert!(freed_unloaded >= encoding);
+
+    // When the tower is already loaded, `freeable_bytes()` returns its resident size and further
+    // reduces the decoding term; `VisionReleaseGuard` releases it automatically on error.
+    let err_res: CoreResult<()> = (|| {
+        let _guard = vision.tower.release_guard();
+        let _loaded = vision.tower.get()?;
+        assert!(vision.tower.is_loaded());
+        assert_eq!(vision.tower.freeable_bytes(), Some(load_bytes));
+        let freed_loaded = vision
+            .required_freeing_tower(combined, encoding, visual_tokens)
+            .unwrap();
+        assert!(
+            freed_loaded <= freed_unloaded,
+            "loaded freeable tower must not increase sequential required bytes"
+        );
+        Err(CoreError::InvalidRequest(
+            "simulated mid-encoding error".into(),
+        ))
+    })();
+    assert!(err_res.is_err());
+    assert!(
+        !vision.tower.is_loaded(),
+        "MLX VisionReleaseGuard must release tower on error path"
+    );
+}
+
+/// Non-ignored CI test (ZERO learned compute): verifies MLX `CausalLm` (Qwen3-VL / `Chunked`)
+/// request pricing clamps active prefill rows under `SmallPieces` in both dense and compressed
+/// estimators while preserving full KV bytes.
+#[test]
+fn mlx_causal_lm_small_pieces_clamps_active_prefill_rows_in_pricing() {
+    let q3vl = write_qwen3vl_snapshot();
+    let provider = LlamaProvider::load(&spec_for(q3vl.path(), OffloadPolicy::Sequential)).unwrap();
+    let geom = provider.model.memory_geometry();
+    let contract = provider.model.workspace_contract();
+    assert!(matches!(contract, MlxWorkspaceContract::Chunked));
+
+    let prompt_tokens = 4096usize;
+    let max_new_tokens = 32u32;
+    let compressed_kv = geom
+        .kv_shape()
+        .dense_bytes(prompt_tokens as u64 + max_new_tokens as u64)
+        .unwrap()
+        / 4;
+
+    let dense_routed =
+        estimate_routed_request_bytes(prompt_tokens, max_new_tokens, geom, 0, 0).unwrap();
+    let dense_compressed = estimate_mlx_compressed_request_bytes(
+        prompt_tokens,
+        max_new_tokens,
+        geom,
+        0,
+        0,
+        contract,
+        compressed_kv,
+    )
+    .unwrap();
+
+    let (small_routed, small_compressed) = {
+        let _guard = SmallPieces::begin();
+        (
+            estimate_routed_request_bytes(prompt_tokens, max_new_tokens, geom, 0, 0).unwrap(),
+            estimate_mlx_compressed_request_bytes(
+                prompt_tokens,
+                max_new_tokens,
+                geom,
+                0,
+                0,
+                contract,
+                compressed_kv,
+            )
+            .unwrap(),
+        )
+    };
+
+    assert!(
+        small_routed < dense_routed,
+        "SmallPieces must reduce routed request bytes: {small_routed} vs {dense_routed}"
+    );
+    assert!(
+        small_compressed < dense_compressed,
+        "SmallPieces must reduce compressed request bytes: {small_compressed} vs {dense_compressed}"
+    );
+}
+
 /// SW-7429 AC1 (MLX): proves end-to-end on tiny fixtures across Qwen4, Qwen3.5/3.8, Qwen3-VL, and
 /// JoyCaption that text-only requests load zero vision tensors and image requests match resident
 /// output while dropping the vision tower immediately after prefill under

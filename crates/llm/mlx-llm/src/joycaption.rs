@@ -359,6 +359,10 @@ impl JoyCaptionModel {
             .offload_policy
             .is_sequential()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard());
         let pix = self.processor.preprocess(pixels, width, height)?;
         let out = self.vision.get()?.forward(&pix)?;
         let feat = select_vision_feature(&out, VISION_FEATURE_LAYER)?;
@@ -368,8 +372,8 @@ impl JoyCaptionModel {
             mlx_layers::exec_policy::MlxExecPolicy::new()
                 .materialize(&projected)
                 .map_err(|e| Error::Msg(format!("joycaption vision materialize: {e}")))?;
-            self.vision.release();
         }
+        drop(release_guard);
         Ok(projected)
     }
 

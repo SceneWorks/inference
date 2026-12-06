@@ -396,6 +396,10 @@ impl CandleStarVectorProvider {
         read_config(dir).map_err(to_core)?;
         let device = crate::device::select_eager_device().map_err(to_core)?;
         let stage_vision = spec.offload_policy.is_sequential();
+        let staged_vision = stage_vision
+            .then(|| crate::models::starvector::StagedStarVectorClip::on_demand(dir, &device))
+            .transpose()
+            .map_err(to_core)?;
         let headers = stage_vision
             .then(|| crate::provider::snapshot_tensor_headers(dir))
             .transpose()?;
@@ -429,10 +433,9 @@ impl CandleStarVectorProvider {
         let descriptor = descriptor();
         let svg = svg_descriptor();
         validate_loaded_svg_context_cap("StarVector-1B", &descriptor, &svg, prompt.len())?;
-        let model = if stage_vision {
-            StarVectorModel::from_staged(dir, &device, &weights).map_err(to_core)?
-        } else {
-            StarVectorModel::from_weights(&weights).map_err(to_core)?
+        let model = match staged_vision {
+            Some(vision) => StarVectorModel::from_staged(vision, &weights).map_err(to_core)?,
+            None => StarVectorModel::from_weights(&weights).map_err(to_core)?,
         };
         spec.verify_source_pins()?;
         Ok(Self {

@@ -589,6 +589,13 @@ pub(crate) type SnapshotTensors = std::collections::HashMap<String, TensorHeader
 /// fail reading it too).
 pub(crate) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors> {
     let shards = snapshot_shards(dir)?;
+    snapshot_tensor_headers_for_shards(&shards)
+}
+
+/// The tensor headers of an explicit list of safetensors shards, in order.
+pub(crate) fn snapshot_tensor_headers_for_shards(
+    shards: &[std::path::PathBuf],
+) -> CoreResult<SnapshotTensors> {
     let mut tensors = SnapshotTensors::new();
     for shard in shards {
         let malformed = || {
@@ -597,7 +604,7 @@ pub(crate) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors>
                 shard.display()
             ))
         };
-        for (name, entry) in safetensors_header(&shard).ok_or_else(malformed)? {
+        for (name, entry) in safetensors_header(shard).ok_or_else(malformed)? {
             if name == "__metadata__" || core_llm::qwen4::is_table_tensor(&name) {
                 continue;
             }

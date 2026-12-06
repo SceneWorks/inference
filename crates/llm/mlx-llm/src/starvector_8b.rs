@@ -104,6 +104,10 @@ impl StarVector8bModel {
             .offload_policy
             .is_sequential()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard());
         let pixels = preprocess_image(image)?;
         let vision = self.vision.get()?.forward(&pixels)?.last_hidden_state;
         let vision = self.adapter.forward(&vision)?;
@@ -112,8 +116,8 @@ impl StarVector8bModel {
             mlx_layers::exec_policy::MlxExecPolicy::new()
                 .materialize(&vision)
                 .map_err(|e| Error::Msg(format!("starvector-8b vision materialize: {e}")))?;
-            self.vision.release();
         }
+        drop(release_guard);
         let text = self.decoder.embed(&input_ids(prompt))?;
         let embeds = concatenate_axis(&[&vision, &text], 1)?;
         let mut cache: Box<dyn crate::primitives::kv_cache::KvCache> =

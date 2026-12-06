@@ -200,6 +200,24 @@ impl StagedStarVectorClip {
             mlx_rs::memory::clear_cache();
         }
     }
+
+    /// RAII guard that releases a staged CLIP encoder and clears MLX's cache on drop.
+    pub(crate) fn release_guard(&self) -> StarVectorClipReleaseGuard<'_> {
+        StarVectorClipReleaseGuard { vision: self }
+    }
+}
+
+/// RAII guard ensuring [`StagedStarVectorClip::release`] and [`mlx_rs::memory::clear_cache`] run
+/// on both success and error paths.
+pub(crate) struct StarVectorClipReleaseGuard<'a> {
+    vision: &'a StagedStarVectorClip,
+}
+
+impl Drop for StarVectorClipReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.vision.release();
+        mlx_rs::memory::clear_cache();
+    }
 }
 
 struct ClipBlock {

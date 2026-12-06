@@ -5785,6 +5785,8 @@ impl Qwen35Model {
         let s = input_ids.dim(1)?;
         if let Some(chunk) = qwen4::small_prefill_chunk() {
             if s > chunk && !cache.steps_on_device(s, offset) {
+                self.validate_cache(cache)?;
+                cache.begin_forward(s)?;
                 let mut pieces = Vec::with_capacity(s.div_ceil(chunk));
                 for start in (0..s).step_by(chunk) {
                     if start > 0 {
@@ -6314,6 +6316,7 @@ impl Qwen35Model {
             if let Some(chunk) = qwen4::small_prefill_chunk() {
                 if s > chunk && !cache.steps_on_device(s, offset) {
                     self.validate_cache(cache)?;
+                    cache.begin_forward(s)?;
                     let mut last_h = None;
                     for start in (0..s).step_by(chunk) {
                         if start > 0 {
@@ -6504,6 +6507,7 @@ impl Qwen35Model {
                 if let Some(chunk) = qwen4::small_prefill_chunk() {
                     if s > chunk && !cache.steps_on_device(s, offset) {
                         self.validate_cache(cache)?;
+                        cache.begin_forward(s)?;
                         let from = s - keep.map_or(s, |k| k.min(s));
                         let mut hidden_pieces = Vec::new();
                         let mut tap_pieces = Vec::new();
@@ -6619,6 +6623,7 @@ impl Qwen35Model {
         let s = h0.dim(1)?;
         if let Some(chunk) = qwen4::small_prefill_chunk() {
             if s > chunk {
+                cache.begin_forward(s)?;
                 let from = s - keep.map_or(s, |k| k.min(s));
                 let mut vis_offset = 0usize;
                 let mut last_h = None;
@@ -6652,7 +6657,6 @@ impl Qwen35Model {
                         &self.device,
                     )?;
                     let mut h = h0.narrow(1, start, len)?;
-                    cache.begin_forward(len)?;
                     let n = end.saturating_sub(from).min(len);
                     let mut piece_taps = (n > 0).then(|| Taps::new(layers, Some(n)));
                     for (i, (&physical, slot)) in
@@ -7328,6 +7332,8 @@ impl Qwen35Model {
         let s = h0.dim(1)?;
         if let Some(chunk) = qwen4::small_prefill_chunk() {
             if s > chunk {
+                self.validate_cache(cache)?;
+                cache.begin_forward(s)?;
                 let mut last_h = None;
                 for start in (0..s).step_by(chunk) {
                     if start > 0 {
@@ -7412,6 +7418,8 @@ impl Qwen35Model {
         let s = h0.dim(1)?;
         if let Some(chunk) = qwen4::small_prefill_chunk() {
             if s > chunk {
+                self.validate_cache(cache)?;
+                cache.begin_forward(s)?;
                 let keep_all = !matches!(kept, KeptRows::None);
                 let mut vis_offset = 0usize;
                 let mut pieces = Vec::new();
@@ -7444,7 +7452,6 @@ impl Qwen35Model {
                         &self.device,
                     )?;
                     let h_piece_in = h0.narrow(1, start, len)?;
-                    cache.begin_forward(len)?;
                     let Qwen35Cache {
                         layers, paged_kv, ..
                     } = cache;
