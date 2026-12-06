@@ -1,0 +1,19 @@
+{
+  "source_repo": "Qwen/Qwen4-35B-A3B",
+  "source_revision": "849378c8db0d4537b7c6731738147378729d8920",
+  "license": "Apache-2.0",
+  "tier": "q4",
+  "content": "4-bit projections, experts, MTP head and lookup table; 8-bit token embedding and output head; bf16 for the rest, vision encoder included",
+  "recipe": "mlx-llm's `prepare_snapshot <source> <folder> q4`",
+  "storage": "MLX affine groups of 64: 4-bit projections, experts and MTP head, 8-bit token embedding and output head; GGML Q4_0 blocks for the lookup table; bf16 for the rest",
+  "producer": "SceneWorks/inference",
+  "producer_revision": "f736d67daf376d5e95c156d0ddb36f8c5247d6ee",
+  "workflow_run": "https://github.com/SceneWorks/inference/actions/runs/47658930818",
+  "tensor_formats": {
+    "BF16": 992,
+    "I64": 3,
+    "Q4_0": 128,
+    "mlx-affine-4bit-g64": 341,
+    "mlx-affine-8bit-g64": 2
+  }
+}

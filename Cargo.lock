@@ -1457,6 +1457,7 @@ dependencies = [
  "libc",
  "minijinja",
  "minijinja-contrib",
+ "regex",
  "sceneworks-load-progress",
  "serde",
  "serde_json",
