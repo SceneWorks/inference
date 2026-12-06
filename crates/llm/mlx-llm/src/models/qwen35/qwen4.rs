@@ -112,8 +112,6 @@ impl StreamMixer {
         let normed = stream_norm(x, &self.norm, self.streams, eps)?;
         let flat = normed.reshape(x.shape())?;
         let low = forward(&self.down, &flat)?;
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        step_profile::outputs::note("streams: norm, down", &[&flat, &low]);
         let low = match decode_kernels::divided_silu(&low, self.streams)? {
             Some(low) => low,
             None => {
@@ -122,8 +120,6 @@ impl StreamMixer {
             }
         };
         let gates = forward(&self.up, &low)?;
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        step_profile::outputs::note("streams: silu, up", &[&low, &gates]);
         let input = match decode_kernels::mix_streams(&gates, &flat, self.streams)? {
             Some(input) => input,
             None => {

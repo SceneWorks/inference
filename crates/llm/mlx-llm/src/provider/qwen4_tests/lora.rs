@@ -479,15 +479,6 @@ fn qwen4_peft_tiny_parity_and_isolation() {
                 "{tier:?}/{identity}: restored {hit} of {} prompt tokens",
                 prompt.len()
             );
-            if matches!(tier, Some(Quantize::Q4)) && identity != "adapter" {
-                crate::models::qwen35::qwen4::tests::prefill_trace::trace(
-                    provider.qwen35_model().unwrap(),
-                    &prompt,
-                    hit,
-                    identity,
-                )
-                .unwrap();
-            }
             check_prefix_state(provider.qwen35_model().unwrap(), &prompt, hit);
             assert_eq!(
                 cold_ids, warm_ids,

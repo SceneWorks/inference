@@ -175,40 +175,9 @@ pub(crate) fn part(name: &'static str) -> Option<Part> {
     })
 }
 
-#[cfg(all(test, feature = "model-inference-proof"))]
-pub(crate) mod outputs {
-    use super::*;
-
-    type Named = (&'static str, Vec<Array>);
-    thread_local!(static OUTPUTS: RefCell<Option<Vec<Named>>> = const { RefCell::new(None) });
-
-    pub(crate) fn note(name: &'static str, arrays: &[&Array]) {
-        OUTPUTS.with_borrow_mut(|out| {
-            if let Some(out) = out {
-                out.push((name, arrays.iter().map(|a| (*a).clone()).collect()));
-            }
-        });
-    }
-
-    /// Record the same kernel outputs the existing phase profiler evaluates, for one decoder layer.
-    pub(crate) fn capture<T>(f: impl FnOnce() -> Result<T>) -> Result<(T, Vec<Named>)> {
-        start(StepTiming::Host, |_| GpuWork::default());
-        step(1);
-        OUTPUTS.set(Some(Vec::new()));
-        let result = f();
-        let out = OUTPUTS.take().expect("scoped output capture");
-        finish();
-        Ok((result?, out))
-    }
-}
-
 /// End `part`, whose results are `outputs`.
 #[inline]
 pub(crate) fn end(part: Option<Part>, outputs: &[&Array]) -> Result<()> {
-    #[cfg(all(test, feature = "model-inference-proof"))]
-    if let Some(part) = &part {
-        outputs::note(part.name, outputs);
-    }
     if part.is_some() {
         let timing = RECORDER.with_borrow(|r| r.as_ref().map(|r| r.timing));
         if timing == Some(StepTiming::Device) {

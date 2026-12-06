@@ -28,10 +28,6 @@ use crate::primitives::sampler::{shaped_candidates, SamplingParams};
 use crate::provider::qwen4_tests::snapshot_with_budget;
 use core_llm::qwen4::OutputGate;
 
-#[cfg(feature = "model-inference-proof")]
-#[path = "tests/prefill_trace.rs"]
-pub(crate) mod prefill_trace;
-
 #[path = "tests/dflash2.rs"]
 mod dflash2;
 
