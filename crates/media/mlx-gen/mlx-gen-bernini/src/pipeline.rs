@@ -785,6 +785,7 @@ fn denoise_bernini(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let sigmas = compute_sigmas(steps, shift, num_train);
     mlx_gen::video_execution::sampling(
         "bernini_renderer",
@@ -932,6 +933,7 @@ pub fn denoise_bernini_wvitcfg(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let sigmas = compute_sigmas(steps, shift, num_train);
     mlx_gen::video_execution::sampling(
         "bernini_renderer",

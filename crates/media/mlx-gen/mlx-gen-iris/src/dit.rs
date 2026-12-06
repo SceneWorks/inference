@@ -15,7 +15,7 @@ use gen_core_iris::ModelConfig;
 use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::nn::{gelu, sigmoid, silu};
+use mlx_rs::nn::{gelu, silu};
 use mlx_rs::{Array, Dtype};
 
 use crate::retention::{Attention, Kind, LinearShape, NormInput, Retention};
@@ -3220,22 +3220,30 @@ impl IrisDiT {
         let out_x = halves.swap_remove(1);
         let out_y = halves.swap_remove(0);
 
-        let out_x = out_x.multiply(&sigmoid(blk.gate_x.forward(&hx)?)?)?;
+        let out_x = mlx_gen::nn::sigmoid_gate(&out_x, &blk.gate_x.forward(&hx)?)?;
         let attn_x = blk.proj_x.forward(&out_x)?;
-        let mut x = x.add(&mx[2].multiply(&blk.attn_post_norm_x.forward(&attn_x)?)?)?;
+        let mut x = mlx_gen::nn::gated(x, &mx[2], &blk.attn_post_norm_x.forward(&attn_x)?)?;
         barrier(&[&x])?;
         let mlp_in = modulate(&blk.norm_x2.forward(&x)?, &mx[3], &mx[4])?;
-        x = x.add(&mx[5].multiply(&blk.mlp_post_norm_x.forward(&blk.mlp_x.forward(&mlp_in)?)?)?)?;
+        x = mlx_gen::nn::gated(
+            &x,
+            &mx[5],
+            &blk.mlp_post_norm_x.forward(&blk.mlp_x.forward(&mlp_in)?)?,
+        )?;
         barrier(&[&x])?;
         let Some(text) = &blk.text else {
             return Ok((x, y.clone()));
         };
-        let out_y = out_y.multiply(&sigmoid(text.gate.forward(&hy)?)?)?;
+        let out_y = mlx_gen::nn::sigmoid_gate(&out_y, &text.gate.forward(&hy)?)?;
         let attn_y = text.proj.forward(&out_y)?;
-        let mut y = y.add(&my[2].multiply(&text.attn_post_norm.forward(&attn_y)?)?)?;
+        let mut y = mlx_gen::nn::gated(y, &my[2], &text.attn_post_norm.forward(&attn_y)?)?;
         barrier(&[&y])?;
         let mlp_in = modulate(&text.norm2.forward(&y)?, &my[3], &my[4])?;
-        y = y.add(&my[5].multiply(&text.mlp_post_norm.forward(&text.mlp.forward(&mlp_in)?)?)?)?;
+        y = mlx_gen::nn::gated(
+            &y,
+            &my[5],
+            &text.mlp_post_norm.forward(&text.mlp.forward(&mlp_in)?)?,
+        )?;
         Ok((x, y))
     }
 
@@ -3273,14 +3281,14 @@ impl IrisDiT {
             h = h.split_axis(&[n_txt], 1)?.swap_remove(1);
             tokens = x.clone();
         }
-        let attn = attn.multiply(&sigmoid(blk.attn_gate.forward(&h)?)?)?;
+        let attn = mlx_gen::nn::sigmoid_gate(&attn, &blk.attn_gate.forward(&h)?)?;
         let attn = blk.attn_post_norm.forward(&blk.attn_proj.forward(&attn)?)?;
-        let tokens = tokens.add(&m[2].multiply(&attn)?)?;
+        let tokens = mlx_gen::nn::gated(&tokens, &m[2], &attn)?;
         barrier(&[&tokens])?;
         let mlp = blk
             .mlp
             .forward(&modulate(&blk.norm2.forward(&tokens)?, &m[3], &m[4])?)?;
-        let tokens = tokens.add(&m[5].multiply(&blk.mlp_post_norm.forward(&mlp)?)?)?;
+        let tokens = mlx_gen::nn::gated(&tokens, &m[5], &blk.mlp_post_norm.forward(&mlp)?)?;
         if !blk.text_out {
             return Ok((tokens, y.clone()));
         }

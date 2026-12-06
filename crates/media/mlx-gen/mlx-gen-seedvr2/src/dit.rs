@@ -26,7 +26,7 @@ use mlx_gen::block_stack::{
 };
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-use mlx_gen::nn::{gelu_tanh, quantized_matmul_with_bias, silu};
+use mlx_gen::nn::{quantized_matmul_with_bias, silu};
 use mlx_gen::patchify::{patchify_3d, unpatchify_3d, PatchOrder};
 use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
@@ -519,11 +519,17 @@ fn modulate_in(
     mlx_gen::nn::scale_shift(hidden, &scale, &shift)
 }
 
-/// adaLN-single output **gate** `x·(emb_gate + p_gate)` — a single multiply, not a modulation
-/// affine, so it stays local (SW-6140 route table: kept).
-fn modulate_out(hidden: &Array, emb: &Array, layer_idx: i32, p_gate: &Array) -> Result<Array> {
+/// adaLN-single gated residual `residual + hidden·(emb_gate + p_gate)` routed through the shared
+/// retained-compiled [`mlx_gen::nn::gated`] epilogue (`SW-7443`).
+fn gated_out(
+    residual: &Array,
+    hidden: &Array,
+    emb: &Array,
+    layer_idx: i32,
+    p_gate: &Array,
+) -> Result<Array> {
     let gate = ada_param(emb, layer_idx, 2, p_gate)?;
-    Ok(multiply(hidden, &gate)?)
+    mlx_gen::nn::gated(residual, &gate, hidden)
 }
 
 // ---------------------------------------------------------------------------
@@ -562,11 +568,13 @@ impl Mlp {
                 proj_in,
                 gate,
                 proj_out,
-            } => {
-                let g = silu(&gate.forward(x)?)?;
-                proj_out.forward(&multiply(&g, &proj_in.forward(x)?)?)
+            } => proj_out.forward(&mlx_gen::mlp::swiglu(
+                &gate.forward(x)?,
+                &proj_in.forward(x)?,
+            )?),
+            Mlp::Gelu { proj_in, proj_out } => {
+                proj_out.forward(&mlx_gen::nn::gelu_tanh_compiled(&proj_in.forward(x)?)?)
             }
-            Mlp::Gelu { proj_in, proj_out } => proj_out.forward(&gelu_tanh(&proj_in.forward(x)?)?),
         }
     }
     fn quantize(&mut self, bits: i32, group: i32) -> Result<()> {
@@ -978,7 +986,7 @@ impl Block {
     ) -> Result<(Array, Array)> {
         // attention
         let av = self.ada_v()?;
-        let mut vid_attn = modulate_in(
+        let vid_attn = modulate_in(
             &rms_plain(vid, self.eps)?,
             emb,
             0,
@@ -991,17 +999,15 @@ impl Block {
             txt_attn = modulate_in(&txt_attn, emb, 0, &at.attn_shift, &at.attn_scale)?;
         }
         let (va, ta) = self.attn.forward(&vid_attn, &txt_attn, cache)?;
-        vid_attn = modulate_out(&va, emb, 0, &av.attn_gate)?;
-        let vid = add(vid, &vid_attn)?;
+        let vid = gated_out(vid, &va, emb, 0, &av.attn_gate)?;
         let txt = if self.is_last {
             txt.clone()
         } else {
-            let ta = modulate_out(&ta, emb, 0, &self.ada_t()?.attn_gate)?;
-            add(txt, &ta)?
+            gated_out(txt, &ta, emb, 0, &self.ada_t()?.attn_gate)?
         };
 
         // mlp
-        let mut vid_mlp = modulate_in(
+        let vid_mlp = modulate_in(
             &rms_plain(&vid, self.eps)?,
             emb,
             1,
@@ -1020,15 +1026,13 @@ impl Block {
                 &at.mlp_scale,
             )?
         };
-        vid_mlp = self.mlp_v()?.forward(&vid_mlp)?;
-        vid_mlp = modulate_out(&vid_mlp, emb, 1, &av.mlp_gate)?;
-        let vid = add(&vid, &vid_mlp)?;
+        let vid_mlp = self.mlp_v()?.forward(&vid_mlp)?;
+        let vid = gated_out(&vid, &vid_mlp, emb, 1, &av.mlp_gate)?;
         let txt = if self.is_last {
             txt
         } else {
-            let mut tm = self.mlp_t()?.forward(&txt_mlp_in)?;
-            tm = modulate_out(&tm, emb, 1, &self.ada_t()?.mlp_gate)?;
-            add(&txt, &tm)?
+            let tm = self.mlp_t()?.forward(&txt_mlp_in)?;
+            gated_out(&txt, &tm, emb, 1, &self.ada_t()?.mlp_gate)?
         };
         Ok((vid, txt))
     }
@@ -1646,5 +1650,54 @@ mod stage_tests {
                 "{label}: quantization biases must be deterministic"
             );
         }
+    }
+
+    #[test]
+    fn compiled_seedvr2_modulate_in_and_gated_out_match_eager() {
+        let x = Array::from_slice(
+            &[1.0f32, -0.5, 0.25, 2.0, -1.0, 0.5, 1.5, -0.25],
+            &[1, 2, 4],
+        );
+        let emb = Array::from_slice(&[0.1f32; 24], &[1, 4, 2, 3]);
+        let p_shift = Array::from_slice(&[-0.25f32, 0.75, -0.5, 0.5], &[1, 1, 4]);
+        let p_scale = Array::from_slice(&[0.25f32, -0.5, 1.0, 0.125], &[1, 1, 4]);
+        let p_gate = Array::from_slice(&[0.5f32, -0.25, 0.75, -0.5], &[1, 1, 4]);
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager_in = modulate_in(&x, &emb, 0, &p_shift, &p_scale).unwrap();
+        let eager_out = gated_out(&x, &eager_in, &emb, 0, &p_gate).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope = mlx_gen::diagnostics::begin_observed_request(
+            "seedvr2-opt16-epilogue-parity",
+            "seedvr2",
+        )
+        .unwrap();
+        let compiled_in = modulate_in(&x, &emb, 0, &p_shift, &p_scale).unwrap();
+        let compiled_out = gated_out(&x, &compiled_in, &emb, 0, &p_gate).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_in, &eager_in)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_out, &eager_out)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_SCALE_SHIFT,
+                ..
+            }
+        )));
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_GATED,
+                ..
+            }
+        )));
     }
 }

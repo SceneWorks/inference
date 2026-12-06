@@ -246,7 +246,7 @@ pub fn layer_norm_f32(x: &Array) -> Result<Array> {
 /// (SW-6140), the same three-op chain as this crate's private copy.
 pub fn layernorm_modulation(x: &Array, scale: &Array, shift: &Array) -> Result<Array> {
     let norm = layer_norm_f32(x)?;
-    mlx_gen::nn::modulate_eager(&norm, scale, shift, true)
+    mlx_gen::nn::modulate(&norm, scale, shift, true)
 }
 
 /// `rmsnorm_rope(x, scale, freqs)`: per-head RMSNorm in f32 with an f32 gain, then the adjacent-pair
@@ -612,5 +612,33 @@ mod affine_tests {
         assert!(mlx_rs::ops::array_eq(&early, &v_lhd, false)
             .unwrap()
             .item::<bool>());
+    }
+
+    #[test]
+    fn compiled_flux3_layernorm_modulation_matches_eager() {
+        let x = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0, -1.0, 0.5, 1.5, -0.25], &[2, 4]);
+        let scale = Array::from_slice(&[0.25f32, -0.5, 1.0, 0.125], &[1, 4]);
+        let shift = Array::from_slice(&[-0.25f32, 0.75, -0.5, 0.5], &[1, 4]);
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager = layernorm_modulation(&x, &scale, &shift).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope =
+            mlx_gen::diagnostics::begin_observed_request("flux3-opt16-epilogue-parity", "flux3")
+                .unwrap();
+        let compiled = layernorm_modulation(&x, &scale, &shift).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled, &eager) <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_MODULATE,
+                ..
+            }
+        )));
     }
 }

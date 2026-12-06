@@ -803,6 +803,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): `run_steps = Some(keep-1)` truncates the schedule so the
         // solver stops at the VP-capture σ; `None` runs the full schedule byte-identically.
         let sampler = KolorsEulerSampler::kolors(num_steps, self.dtype)?;
@@ -856,6 +857,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): truncate the (already strength-sliced) schedule to `keep-1`
         // steps when `run_steps = Some`; `None` runs the full sliced schedule byte-identically. The
         // init seed uses `start_sigma` (schedule slice start), unaffected by the trailing truncation.
@@ -928,6 +930,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         use mlx_rs::ops::{add, multiply};
         // Kolors DDPM schedule: `scaled_linear` betas (β₀=0.00085, β₁=0.014) over 1100 train timesteps
         // — the same `EulerDiscreteScheduler` config the native sampler interpolates, here as the
@@ -1046,6 +1049,7 @@ impl KolorsHeavy {
         plan: SdxlForwardPlan<'_>,
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let Some(run) = run else {
             return self.denoise_curated_latents_with_preview(
                 sampler_name,
@@ -1158,6 +1162,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): truncate to `keep-1` steps when `run_steps = Some`; `None`
         // runs the full schedule byte-identically.
         let sampler = KolorsEulerSampler::kolors(num_steps, self.dtype)?;
@@ -1224,6 +1229,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): truncate to `keep-1` steps when `run_steps = Some`; `None`
         // runs the full schedule byte-identically.
         let sampler = KolorsEulerSampler::kolors(num_steps, self.dtype)?;
@@ -1302,6 +1308,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): truncate the (strength-sliced) schedule to `keep-1` steps
         // when `run_steps = Some`; `None` runs the full sliced schedule byte-identically.
         let sampler = KolorsEulerSampler::kolors_img2img(num_steps, strength, self.dtype)?;
@@ -1375,6 +1382,7 @@ impl KolorsHeavy {
         plan: SdxlForwardPlan<'_>,
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let sampler = match (init_latents, strength) {
             (Some(_), Some(s)) => KolorsEulerSampler::kolors_img2img(num_steps, s, self.dtype)?,
             _ => KolorsEulerSampler::kolors(num_steps, self.dtype)?,

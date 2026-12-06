@@ -318,7 +318,7 @@ impl LayerBackend for MlxLayerBackend {
     ) -> Result<Array> {
         let normed = self.layer_norm_no_affine(x, eps, norm_dtype)?;
         let one_matches_scale = matches!(norm_dtype, NormDtype::Native | NormDtype::F32RoundTrip);
-        crate::nn::modulate_eager(
+        crate::nn::modulate(
             &normed,
             &scale.expand_dims(1)?,
             &shift.expand_dims(1)?,
@@ -336,7 +336,7 @@ impl LayerBackend for MlxLayerBackend {
     ) -> Result<Array> {
         let normed = self.rms_norm(x, None, eps, norm_dtype)?;
         let one_matches_scale = matches!(norm_dtype, NormDtype::Native | NormDtype::F32RoundTrip);
-        crate::nn::modulate_eager(
+        crate::nn::modulate(
             &normed,
             &scale.expand_dims(1)?,
             &shift.expand_dims(1)?,
@@ -351,11 +351,11 @@ impl LayerBackend for MlxLayerBackend {
         scale: &Array,
         one_matches_scale: bool,
     ) -> Result<Array> {
-        crate::nn::modulate_eager(x, scale, shift, one_matches_scale)
+        crate::nn::modulate(x, scale, shift, one_matches_scale)
     }
 
     fn gated_residual(&self, residual: &Array, gate: &Array, y: &Array) -> Result<Array> {
-        Ok(add(residual, &multiply(&gate.expand_dims(1)?, y)?)?)
+        crate::nn::gated(residual, &gate.expand_dims(1)?, y)
     }
 
     fn split_heads(&self, x: &Array, heads: usize) -> Result<Array> {

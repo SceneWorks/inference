@@ -363,6 +363,7 @@ impl Sampling<'_> {
         cancel: &CancelFlag,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let r = self.resolved;
         check(cancel)?;
         let ops = MlxLatentOps;

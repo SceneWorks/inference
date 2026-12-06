@@ -153,7 +153,7 @@ fn rms_norm(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
 /// `1` in `scale`'s dtype: the shared eager [`mlx_gen::nn::modulate_eager`] (SW-6140), the same
 /// three-op chain as this crate's private copy.
 fn modulate(norm: &Array, scale: &Array, shift: &Array) -> Result<Array> {
-    mlx_gen::nn::modulate_eager(norm, scale, shift, true)
+    mlx_gen::nn::modulate(norm, scale, shift, true)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -510,7 +510,7 @@ impl GluMbConv {
         let h = silu(&h)?;
         let h = self.conv_depth.forward(&h)?;
         let parts = split_sections(&h, &[self.hidden], 3)?; // chunk(2) over the channel (NHWC) axis
-        let h = multiply(&parts[0], &silu(&parts[1])?)?;
+        let h = mlx_gen::mlp::swiglu(&parts[1], &parts[0])?;
         self.conv_point.forward(&h)
     }
 }
@@ -717,7 +717,7 @@ impl SanaBlock {
             let norm_h = layer_norm(hidden, None, None, self.norm_eps)?;
             let norm_h = modulate(&norm_h, &scale_msa, &shift_msa)?;
             let attn_out = self.attn1.forward(&norm_h)?;
-            let hidden = add(hidden, &multiply(&gate_msa, &attn_out)?)?;
+            let hidden = mlx_gen::nn::gated(hidden, &gate_msa, &attn_out)?;
 
             // 3. Cross-attention (no pre-norm in SANA — attn2 reads `hidden` directly).
             let cross = self.attn2.forward(&hidden, caption, caption_mask, budget)?;
@@ -729,7 +729,7 @@ impl SanaBlock {
             let grid = norm_h.reshape(&[b, h, w, dim])?; // [B,N,dim] → NHWC (channels-last)
             let ff = self.ff.forward(&grid)?;
             let ff = ff.reshape(&[b, h * w, dim])?;
-            Ok(add(&hidden, &multiply(&gate_mlp, &ff)?)?)
+            mlx_gen::nn::gated(&hidden, &gate_mlp, &ff)
         })
     }
 }
@@ -1964,5 +1964,33 @@ pub(crate) mod quantum_proofs {
         if std::env::var_os("IOS_CAPTURE_IN_CHILD").is_some() {
             eprintln!("\nIOS_CAPTURE_BODY_COMPLETED transformer::quantum_proofs::trunk_quanta_track_their_measured_peaks");
         }
+    }
+
+    #[test]
+    fn compiled_sana_modulate_matches_eager_and_records_compile_disposition() {
+        let x = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0], &[1, 1, 4]);
+        let scale = Array::from_slice(&[0.25f32, -0.5, 1.0, 0.125], &[1, 1, 4]);
+        let shift = Array::from_slice(&[-0.25f32, 0.75, -0.5, 0.5], &[1, 1, 4]);
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager = super::modulate(&x, &scale, &shift).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope =
+            mlx_gen::diagnostics::begin_observed_request("sana-opt16-epilogue-parity", "sana")
+                .unwrap();
+        let compiled = super::modulate(&x, &scale, &shift).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled, &eager) <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_MODULATE,
+                ..
+            }
+        )));
     }
 }

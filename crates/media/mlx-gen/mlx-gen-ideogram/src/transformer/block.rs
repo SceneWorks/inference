@@ -4,7 +4,7 @@
 //! `Ideogram4TransformerBlock`.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, multiply, split, tanh};
+use mlx_rs::ops::split;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
@@ -16,11 +16,6 @@ use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
 use super::{join, lin};
-
-/// `1.0 + a`, broadcasting the scalar.
-fn plus1(a: &Array) -> Result<Array> {
-    Ok(add(a, Array::from_f32(1.0))?)
-}
 
 // ── Attention ────────────────────────────────────────────────────────────────────────────
 pub struct Ideogram4Attention {
@@ -229,29 +224,32 @@ impl Ideogram4Block {
         let chunks = split(&mod_, 4, 2)?;
         let (scale_msa, gate_msa, scale_mlp, gate_mlp) =
             (&chunks[0], &chunks[1], &chunks[2], &chunks[3]);
-        let gate_msa = tanh(gate_msa)?;
-        let gate_mlp = tanh(gate_mlp)?;
-        let scale_msa = plus1(scale_msa)?;
-        let scale_mlp = plus1(scale_mlp)?;
 
-        let normed = multiply(&rms_norm(x, &self.attention_norm1, self.eps)?, &scale_msa)?;
+        let normed = mlx_gen::nn::rms_norm_scale_modulate(
+            x,
+            Some(&self.attention_norm1),
+            scale_msa,
+            self.eps,
+            false,
+        )?;
         let attn_out =
             self.attention
                 .forward_with_attention(&normed, cos, sin, mask, attention_plan)?;
-        let x = add(
+        let x = mlx_gen::nn::gated_tanh(
             x,
-            &multiply(
-                &gate_msa,
-                &rms_norm(&attn_out, &self.attention_norm2, self.eps)?,
-            )?,
+            gate_msa,
+            &rms_norm(&attn_out, &self.attention_norm2, self.eps)?,
         )?;
 
-        let normed2 = multiply(&rms_norm(&x, &self.ffn_norm1, self.eps)?, &scale_mlp)?;
-        let ff = self.feed_forward.forward(&normed2)?;
-        let x = add(
+        let normed2 = mlx_gen::nn::rms_norm_scale_modulate(
             &x,
-            &multiply(&gate_mlp, &rms_norm(&ff, &self.ffn_norm2, self.eps)?)?,
+            Some(&self.ffn_norm1),
+            scale_mlp,
+            self.eps,
+            false,
         )?;
+        let ff = self.feed_forward.forward(&normed2)?;
+        let x = mlx_gen::nn::gated_tanh(&x, gate_mlp, &rms_norm(&ff, &self.ffn_norm2, self.eps)?)?;
         Ok(x)
     }
 

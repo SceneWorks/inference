@@ -1255,6 +1255,7 @@ impl CausalKreaTransformer {
         current_start_token: usize,
         cache: &mut CausalKvCache,
     ) -> Result<(Array, Vec<LayerKv>)> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         if current_start_token != cache.stored_tokens() {
             return Err(Error::Msg(format!(
                 "krea causal: current_start_token {current_start_token} must equal the cache's stored \

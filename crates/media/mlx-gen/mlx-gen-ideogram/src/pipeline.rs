@@ -759,6 +759,7 @@ impl Ideogram4Heavy {
         preview: &PreviewSink,
         options: IdeogramRunOptions<'_>,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let patch = PATCH * AE_SCALE;
         // Request-derived: reject as a typed error rather than abort the worker (F-020/L-A). The
         // RES_MIN/RES_MAX (256–2048) range is a Generator-layer guarantee (enforced by the shared

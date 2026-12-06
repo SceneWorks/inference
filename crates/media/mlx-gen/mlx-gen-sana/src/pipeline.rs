@@ -195,6 +195,7 @@ pub(crate) fn denoise_cfg_with_memory(
     preview: &PreviewSink,
     plan: crate::transformer::SanaForwardPlan,
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let mut forwards = 0u64;
     let predict = |x: &Array, timestep: f32| -> Result<Array> {
         forwards += 1;
@@ -291,6 +292,7 @@ pub(crate) fn denoise_cfg_planned_with_memory(
     preview: &PreviewSink,
     plan: crate::transformer::SanaForwardPlan,
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let cond = &conditioning.cond;
     let cond_mask = Some(&conditioning.cond_mask);
     let uncond = conditioning.uncond.as_ref().map(|(u, _)| u);
@@ -1155,6 +1157,7 @@ pub(crate) fn denoise_sprint_from_with_memory(
     preview: &PreviewSink,
     plan: crate::transformer::SanaForwardPlan,
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let sd = scheduler.sigma_data;
 
     // The embedded guidance scalar (CFG-free): guidance_scale * guidance_embeds_scale, a [1] tensor

@@ -370,12 +370,10 @@ impl Ideogram4Transformer {
         }
 
         // Final layer: scale = 1 + adaln(silu(c)); linear(layernorm_no_affine(h) · scale).
-        let scale = add(
-            &self.final_adaln.forward(&silu(&adaln_input)?)?,
-            Array::from_f32(1.0),
-        )?;
+        let scale = self.final_adaln.forward(&silu(&adaln_input)?)?;
         let normed = layer_norm_no_affine(&h, self.final_norm_eps)?;
-        let out = self.final_linear.forward(&multiply(&normed, &scale)?)?;
+        let modulated = mlx_gen::nn::scale_modulate(&normed, &scale, false)?;
+        let out = self.final_linear.forward(&modulated)?;
         Ok(out.as_dtype(mlx_rs::Dtype::Float32)?)
     }
 }

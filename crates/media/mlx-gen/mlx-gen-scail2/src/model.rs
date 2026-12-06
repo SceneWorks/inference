@@ -40,7 +40,7 @@ use mlx_gen_wan::config::WanQuant;
 use mlx_gen_wan::patchify::{patchify, unpatchify};
 use mlx_gen_wan::rope::rope_apply;
 use mlx_rs::fast::{layer_norm, rms_norm};
-use mlx_rs::ops::{add, concatenate_axis, multiply, split};
+use mlx_rs::ops::{add, concatenate_axis, split};
 use mlx_rs::{Array, Dtype};
 
 use crate::config::Scail2Config;
@@ -61,12 +61,12 @@ fn ln(x: &Array, eps: f32) -> Result<Array> {
 /// adaLN affine `m·(1+scale)+shift`, strong-f32 `1`: the shared eager
 /// [`mlx_gen::nn::modulate_eager`] (SW-6140), the same three-op chain as this crate's private copy.
 fn modulate(m: &Array, scale: &Array, shift: &Array) -> Result<Array> {
-    mlx_gen::nn::modulate_eager(m, scale, shift, false)
+    mlx_gen::nn::modulate(m, scale, shift, false)
 }
 
 /// Gated residual `x + y·gate`.
 fn gated(x: &Array, y: &Array, gate: &Array) -> Result<Array> {
-    Ok(add(x, &multiply(y, gate)?)?)
+    mlx_gen::nn::gated(x, gate, y)
 }
 
 // ---- weight loaders -----------------------------------------------------------------------------
@@ -471,7 +471,7 @@ impl Block {
         // feed-forward (the `[L, ffn_dim]` intermediate is the single biggest transient → chunk it).
         let x_mod = modulate(&ln(&x, self.eps)?, &p[4], &p[3])?.as_dtype(cdt)?;
         let y = map_seq_chunks(&x_mod, mem.ffn_chunk_rows(), |c, _start| {
-            let h = gelu_tanh(&self.ffn0.forward(c)?)?;
+            let h = mlx_gen::nn::gelu_tanh_compiled(&self.ffn0.forward(c)?)?;
             self.ffn2.forward(&h)
         })?;
         gated(&x, &to_f32(&y)?, &p[5])
@@ -1283,5 +1283,47 @@ mod tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::resident_and_sdat_deferred_chunked_video_forward_match");
+    }
+
+    #[test]
+    fn compiled_scail2_modulate_and_gated_match_eager() {
+        let x = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0], &[1, 1, 4]);
+        let scale = Array::from_slice(&[0.25f32, -0.5, 1.0, 0.125], &[1, 1, 4]);
+        let shift = Array::from_slice(&[-0.25f32, 0.75, -0.5, 0.5], &[1, 1, 4]);
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager_mod = modulate(&x, &scale, &shift).unwrap();
+        let eager_gated = gated(&x, &scale, &shift).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope =
+            mlx_gen::diagnostics::begin_observed_request("scail2-opt16-epilogue-parity", "scail2")
+                .unwrap();
+        let compiled_mod = modulate(&x, &scale, &shift).unwrap();
+        let compiled_gated = gated(&x, &scale, &shift).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_mod, &eager_mod)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_gated, &eager_gated)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_MODULATE,
+                ..
+            }
+        )));
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_GATED,
+                ..
+            }
+        )));
     }
 }

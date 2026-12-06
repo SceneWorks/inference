@@ -1134,6 +1134,7 @@ impl T2iModel {
         opts: &T2iOptions,
         mut reporter: Option<StepReporter>,
     ) -> Result<Vec<Array>> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let cell = self.patch_size * self.merge_size;
         let token_h = height / cell;
         let token_w = width / cell;

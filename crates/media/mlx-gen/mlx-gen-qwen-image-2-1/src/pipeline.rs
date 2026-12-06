@@ -671,6 +671,7 @@ pub(crate) fn denoise_reported_with_pag_run_and_memory(
     report: &mut DenoiseReport,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let attention_plan = AttentionPlan::budgeted(attention_budget).with_cancel(inputs.cancel);
     let cancel = inputs.cancel;
     let (h, w) = latent_grid(inputs.width, inputs.height);

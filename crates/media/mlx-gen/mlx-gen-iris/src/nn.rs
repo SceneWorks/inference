@@ -532,7 +532,7 @@ impl RmsNorm {
 /// [`mlx_gen::nn::modulate_eager`] with `one_matches_scale = true` (SW-6140), the same three-op
 /// chain as this crate's private copy.
 pub fn modulate(x: &Array, shift: &Array, scale: &Array) -> Result<Array> {
-    mlx_gen::nn::modulate_eager(x, scale, shift, true)
+    mlx_gen::nn::modulate(x, scale, shift, true)
 }
 
 /// Split the last axis into `n` equal chunks (`tensor.chunk(n, dim=-1)`).
@@ -893,4 +893,52 @@ pub(crate) fn before_pending_construction(plan: impl FnOnce() -> Result<u64>) ->
         return Ok(());
     }
     mlx_gen::ios_quantum::before(PENDING_CONSTRUCTION_QUANTUM, plan()?)
+}
+
+#[cfg(test)]
+mod compiled_epilogue_tests {
+    use super::*;
+
+    #[test]
+    fn compiled_iris_modulate_matches_eager_and_bypasses_in_composable_mode() {
+        let x = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0], &[1, 1, 4]);
+        let shift = Array::from_slice(&[-0.25f32, 0.75, -0.5, 0.5], &[1, 1, 4]);
+        let scale = Array::from_slice(&[0.25f32, -0.5, 1.0, 0.125], &[1, 1, 4]);
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager = modulate(&x, &shift, &scale).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope =
+            mlx_gen::diagnostics::begin_observed_request("iris-opt16-epilogue-parity", "iris")
+                .unwrap();
+        let compiled = modulate(&x, &shift, &scale).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled, &eager) <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_MODULATE,
+                ..
+            }
+        )));
+
+        let comp_scope =
+            mlx_gen::diagnostics::begin_observed_request("iris-opt16-composable", "iris").unwrap();
+        let composable = mlx_gen::op_mode::with_op_mode(mlx_gen::OpMode::Composable, || {
+            modulate(&x, &shift, &scale).unwrap()
+        });
+        let comp_report = comp_scope.finish();
+        assert!(
+            mlx_gen::nn::max_rel_diff(&composable, &eager)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(!comp_report
+            .counters
+            .iter()
+            .any(|c| matches!(c, mlx_gen::diagnostics::DiagnosticCounter::Compile { .. })));
+    }
 }

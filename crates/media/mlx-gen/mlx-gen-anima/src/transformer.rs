@@ -12,7 +12,9 @@
 
 #[cfg(feature = "training")]
 use mlx_rs::error::{Exception, Result as MlxResult};
-use mlx_rs::ops::{add, concatenate_axis, multiply, split, zeros_dtype};
+#[cfg(test)]
+use mlx_rs::ops::multiply;
+use mlx_rs::ops::{add, concatenate_axis, split, zeros_dtype};
 #[cfg(feature = "training")]
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
@@ -655,7 +657,7 @@ impl Block {
         // 1. self attention (RoPE)
         let (normed, gate) = self.norm1.forward(hidden, embedded, temb)?;
         let attn = self.attn1.forward(&normed, None, Some(rope), plan)?;
-        let hidden = add(hidden, &multiply(&gate, &attn)?)?;
+        let hidden = mlx_gen::nn::gated(hidden, &gate, &attn)?;
         // 2. cross attention (no RoPE). No attention mask over the conditioner's 512-token output: the
         // diffusers reference leaves the zero-padded positions UNMASKED too — `AnimaTextConditioner`
         // right-pads with zeros and returns a bare tensor (condition_embedder_anima.py:346, no mask),
@@ -664,11 +666,11 @@ impl Block {
         // Do NOT "fix" this into a mask — that would introduce a conditioning divergence, not remove one.
         let (normed, gate) = self.norm2.forward(&hidden, embedded, temb)?;
         let attn = self.attn2.forward(&normed, Some(encoder), None, plan)?;
-        let hidden = add(&hidden, &multiply(&gate, &attn)?)?;
+        let hidden = mlx_gen::nn::gated(&hidden, &gate, &attn)?;
         // 3. feed forward
         let (normed, gate) = self.norm3.forward(&hidden, embedded, temb)?;
         let ff = self.ff.forward(&normed)?;
-        Ok(add(&hidden, &multiply(&gate, &ff)?)?)
+        mlx_gen::nn::gated(&hidden, &gate, &ff)
     }
 }
 

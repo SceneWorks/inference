@@ -6,17 +6,20 @@
 //! and [`AdaLayerNormSingle`].
 
 use mlx_rs::error::Exception;
-use mlx_rs::ops::{add, multiply, split};
+use mlx_rs::ops::{add, multiply, split, tanh};
 use mlx_rs::transforms::compile::compile;
 use mlx_rs::{Array, Dtype};
 
 use crate::adapters::AdaptableLinear;
 use crate::exec_policy::{
-    compile_glue, compiled_gated, compiled_modulate_f32_one, compiled_modulate_matching_one,
-    retained_compilation_requested, with_retained_compile_glue, SITE_GATED, SITE_MODULATE,
+    compile_glue, compiled_gated, compiled_gated_tanh, compiled_modulate_f32_one,
+    compiled_modulate_matching_one, compiled_scale_modulate_f32_one,
+    compiled_scale_modulate_matching_one, compiled_scale_shift, retained_compilation_requested,
+    with_retained_compile_glue, SITE_GATED, SITE_GATED_TANH, SITE_MODULATE, SITE_SCALE_MODULATE,
+    SITE_SCALE_SHIFT,
 };
 use crate::mlp::silu;
-use crate::norm::layer_norm_no_affine;
+use crate::norm::{layer_norm_no_affine, rms_norm, rms_norm_unscaled};
 use crate::{
     record_compile_event, record_fallback_event, scalar_1d, CompileDisposition, Error, Result,
 };
@@ -49,6 +52,38 @@ pub fn modulate_f32_one_impl(
     (norm, scale, shift): (&Array, &Array, &Array),
 ) -> std::result::Result<Array, Exception> {
     add(&multiply(norm, &add(scale, scalar_1d(1.0))?)?, shift)
+}
+
+/// Provider compiled-glue body: direct affine `x·scale + shift` (no `1 +`).
+pub fn scale_shift_impl(
+    (x, scale, shift): (&Array, &Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    add(&multiply(x, scale)?, shift)
+}
+
+/// Provider compiled-glue body: scale-only modulation `norm·(1 + scale)` with `1` cast to
+/// `scale`'s dtype (`one_matches_scale = true` — Qwen-Image 2.1).
+pub fn scale_modulate_matching_one_impl(
+    (norm, scale): (&Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    let one = scalar_1d(1.0).as_dtype(scale.dtype())?;
+    multiply(norm, &add(scale, &one)?)
+}
+
+/// Provider compiled-glue body: scale-only modulation `norm·(1 + scale)` with a strong `f32`
+/// literal `1` (`one_matches_scale = false` — Ideogram, Mochi).
+pub fn scale_modulate_f32_one_impl(
+    (norm, scale): (&Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    multiply(norm, &add(scale, scalar_1d(1.0))?)
+}
+
+/// Provider compiled-glue body: tanh-gated residual `x + tanh(gate)·y` (Ideogram, Mochi,
+/// Qwen-Image 2.1).
+pub fn gated_tanh_impl(
+    (x, gate, y): (&Array, &Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    add(x, &multiply(&tanh(gate)?, y)?)
 }
 
 /// Gated residual `x + gate·y` (`gate` pre-broadcast). One fused kernel when [`compile_glue`] is
@@ -136,9 +171,140 @@ pub fn modulate_eager(
     }
 }
 
-/// Eager adaLN-single affine `x·scale + shift` (direct scale, no `1 +`).
+/// Direct adaLN-single affine `x·scale + shift` (no `1 +`). One fused kernel when [`compile_glue`]
+/// is on; falls back cleanly to eager when `is_composable_mode()` is active or compile is disabled.
 pub fn scale_shift(x: &Array, scale: &Array, shift: &Array) -> Result<Array> {
-    Ok(add(&multiply(x, scale)?, shift)?)
+    if crate::op_mode::is_composable_mode() {
+        return Ok(scale_shift_impl((x, scale, shift))?);
+    }
+    if compile_glue() {
+        if retained_compilation_requested() {
+            Ok(with_retained_compile_glue(|compiled| {
+                compiled
+                    .scale_shift
+                    .call(SITE_SCALE_SHIFT, (x, scale, shift))
+            })?)
+        } else {
+            record_compile_event(SITE_SCALE_SHIFT, CompileDisposition::OneShot);
+            Ok(compile(compiled_scale_shift, true)((x, scale, shift))?)
+        }
+    } else {
+        record_fallback_event(SITE_SCALE_SHIFT, "compiled_glue_disabled");
+        Ok(scale_shift_impl((x, scale, shift))?)
+    }
+}
+
+/// Eager direct adaLN-single affine `x·scale + shift` (never routed through `mx.compile`).
+pub fn scale_shift_eager(x: &Array, scale: &Array, shift: &Array) -> Result<Array> {
+    Ok(scale_shift_impl((x, scale, shift))?)
+}
+
+/// Scale-only modulation `norm·(1 + scale)` (`scale` pre-broadcast). One fused kernel when
+/// [`compile_glue`] is on; `one_matches_scale` selects [`scale_modulate_matching_one_impl`]
+/// (`true`) vs [`scale_modulate_f32_one_impl`] (`false`).
+pub fn scale_modulate(norm: &Array, scale: &Array, one_matches_scale: bool) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return scale_modulate_eager(norm, scale, one_matches_scale);
+    }
+    if compile_glue() {
+        if retained_compilation_requested() {
+            if one_matches_scale {
+                Ok(with_retained_compile_glue(|compiled| {
+                    compiled
+                        .scale_modulate_matching_one
+                        .call(SITE_SCALE_MODULATE, (norm, scale))
+                })?)
+            } else {
+                Ok(with_retained_compile_glue(|compiled| {
+                    compiled
+                        .scale_modulate_f32_one
+                        .call(SITE_SCALE_MODULATE, (norm, scale))
+                })?)
+            }
+        } else {
+            record_compile_event(SITE_SCALE_MODULATE, CompileDisposition::OneShot);
+            if one_matches_scale {
+                Ok(compile(compiled_scale_modulate_matching_one, true)((
+                    norm, scale,
+                ))?)
+            } else {
+                Ok(compile(compiled_scale_modulate_f32_one, true)((
+                    norm, scale,
+                ))?)
+            }
+        }
+    } else {
+        record_fallback_event(SITE_SCALE_MODULATE, "compiled_glue_disabled");
+        scale_modulate_eager(norm, scale, one_matches_scale)
+    }
+}
+
+/// Eager scale-only modulation `norm·(1 + scale)` (never routed through `mx.compile`).
+pub fn scale_modulate_eager(norm: &Array, scale: &Array, one_matches_scale: bool) -> Result<Array> {
+    if one_matches_scale {
+        Ok(scale_modulate_matching_one_impl((norm, scale))?)
+    } else {
+        Ok(scale_modulate_f32_one_impl((norm, scale))?)
+    }
+}
+
+/// Tanh-gated residual `x + tanh(gate)·y` (`gate` pre-broadcast). One fused kernel when
+/// [`compile_glue`] is on; bypasses cleanly in composable mode or when compile is disabled.
+pub fn gated_tanh(x: &Array, gate: &Array, y: &Array) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return Ok(gated_tanh_impl((x, gate, y))?);
+    }
+    if compile_glue() {
+        if retained_compilation_requested() {
+            Ok(with_retained_compile_glue(|compiled| {
+                compiled.gated_tanh.call(SITE_GATED_TANH, (x, gate, y))
+            })?)
+        } else {
+            record_compile_event(SITE_GATED_TANH, CompileDisposition::OneShot);
+            Ok(compile(compiled_gated_tanh, true)((x, gate, y))?)
+        }
+    } else {
+        record_fallback_event(SITE_GATED_TANH, "compiled_glue_disabled");
+        Ok(gated_tanh_impl((x, gate, y))?)
+    }
+}
+
+/// Eager tanh-gated residual `x + tanh(gate)·y` (never routed through `mx.compile`).
+pub fn gated_tanh_eager(x: &Array, gate: &Array, y: &Array) -> Result<Array> {
+    Ok(gated_tanh_impl((x, gate, y))?)
+}
+
+/// Fused RMSNorm + compiled AdaLN modulate: `rms_norm(x, weight, eps) · (1 + scale) + shift`.
+/// When `weight` is `None`, runs scale-free [`rms_norm_unscaled`].
+pub fn rms_norm_modulate(
+    x: &Array,
+    weight: Option<&Array>,
+    scale: &Array,
+    shift: &Array,
+    eps: f32,
+    one_matches_scale: bool,
+) -> Result<Array> {
+    let normed = match weight {
+        Some(w) => rms_norm(x, w, eps)?,
+        None => rms_norm_unscaled(x, eps)?,
+    };
+    modulate(&normed, scale, shift, one_matches_scale)
+}
+
+/// Fused RMSNorm + compiled scale-only modulation: `rms_norm(x, weight, eps) · (1 + scale)`.
+/// When `weight` is `None`, runs scale-free [`rms_norm_unscaled`].
+pub fn rms_norm_scale_modulate(
+    x: &Array,
+    weight: Option<&Array>,
+    scale: &Array,
+    eps: f32,
+    one_matches_scale: bool,
+) -> Result<Array> {
+    let normed = match weight {
+        Some(w) => rms_norm(x, w, eps)?,
+        None => rms_norm_unscaled(x, eps)?,
+    };
+    scale_modulate(&normed, scale, one_matches_scale)
 }
 
 /// Conditioning-vector modulation projection: `split(linear(silu(emb)), chunks, -1)`.
