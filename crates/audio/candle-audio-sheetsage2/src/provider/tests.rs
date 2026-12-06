@@ -256,27 +256,111 @@ fn published_components_are_the_cover_closure_with_noncommercial_terms() {
 #[test]
 fn the_cpu_is_an_accepted_device() {
     check_device(&Device::Cpu).unwrap();
+    assert_eq!(device_label(&Device::Cpu), "cpu");
+    assert!(select_device(ExecutionMode::Cpu).unwrap().is_cpu());
 }
 
-/// A Metal device is refused before any model exists: candle's Metal backend cannot run the GRN's
-/// float64 reduction, so without this refusal a transcription would fail only on its first window,
-/// after the multi-GiB load. Creates a Metal device handle; runs no Metal computation.
-///
-/// Mutation that must fail: drop the `check_device` call from `from_files` (the tiny model then
-/// loads onto Metal and the live-model count rises), or make `check_device` accept every device.
+/// Pure pricing & droppable speed-rung policy test (zero inference compute):
+/// * optimized composition always drops GPU acceleration to [`ExecutionMode::Cpu`];
+/// * tight GPU budget falls back cleanly to [`ExecutionMode::Cpu`];
+/// * sufficient GPU budget engages [`ExecutionMode::AcceleratorOrCpu`].
+#[test]
+fn plan_execution_mode_drops_accelerator_in_optimized_composition_or_tight_budget() {
+    let weights = 2_760_000_000u64;
+    let est = estimate_pinned_window_memory(weights, 300);
+    assert!(est.total_device_bytes() > weights);
+    assert_eq!(est.device_bytes_for(&Device::Cpu), 0);
+    assert_eq!(est.host_bytes_for(&Device::Cpu), est.total_device_bytes());
+    assert_eq!(
+        plan_execution_mode(&est, u64::MAX, true),
+        ExecutionMode::Cpu,
+        "optimized composition must exclude the droppable GPU rung"
+    );
+    assert_eq!(
+        plan_execution_mode(&est, est.total_device_bytes() - 1, false),
+        ExecutionMode::Cpu,
+        "tight GPU budget must fall back cleanly to CPU"
+    );
+    assert_eq!(
+        plan_execution_mode(&est, est.total_device_bytes(), false),
+        ExecutionMode::AcceleratorOrCpu,
+        "sufficient GPU budget should engage the droppable GPU rung"
+    );
+}
+
+/// Pure memory-contract test (zero inference compute): pinned window memory estimate includes
+/// dense weights, chunked MERT encoder working set, BART `StaticKvCache`, and cross-attention K/V,
+/// clamps source duration to one 300 s window, and agrees with config-driven estimation.
+#[test]
+fn pinned_window_memory_estimate_matches_architecture_and_config_estimate() {
+    let weights = 2_760_000_000u64;
+    let full = estimate_pinned_window_memory(weights, 300);
+    let longer = estimate_pinned_window_memory(weights, 900);
+    assert_eq!(full, longer, "pricing must clamp to one 300 s window");
+    // 6 layers * 8 heads * 64 head_dim * 5120 positions * 2 (K+V) * 4 bytes = 120 MiB
+    assert_eq!(full.decoder_static_kv_bytes, 125_829_120);
+    // 6 layers * 8 heads * 64 head_dim * 7500 frames * 2 (K+V) * 4 bytes
+    assert_eq!(full.decoder_cross_kv_bytes, 184_320_000);
+    assert_eq!(full.encoder_memory_bytes, 7_500 * 512 * 4);
+    assert!(full.encoder_working_bytes > full.decoder_working_bytes());
+    assert_eq!(full.peak_working_bytes(), full.encoder_working_bytes);
+
+    let reference = tiny_reference();
+    let cfg =
+        crate::model::config::SheetSage2Config::from_json(&reference["sheetsage2_config"]).unwrap();
+    let tiny_full = estimate_window_memory(&cfg, 1024, 1.0, cfg.max_output_seq_len);
+    let tiny_half = estimate_window_memory(&cfg, 1024, 1.0, cfg.max_output_seq_len / 2);
+    assert_eq!(
+        tiny_full.decoder_static_kv_bytes,
+        tiny_half.decoder_static_kv_bytes * 2
+    );
+}
+
+/// On CPU-only builds (no `cuda`/`metal` feature), `AcceleratorOrCpu` falls back cleanly to CPU
+/// and explicit `Accelerator` fails with a typed `Error::Config`.
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
+#[test]
+fn select_device_without_gpu_feature_falls_back_or_refuses_explicit_accelerator() {
+    assert!(select_device(ExecutionMode::AcceleratorOrCpu)
+        .unwrap()
+        .is_cpu());
+    let err = select_device(ExecutionMode::Accelerator).unwrap_err();
+    assert!(matches!(err, Error::Config(_)), "{err}");
+}
+
+/// OPT-21 / SW-7448: Metal is now accepted by `check_device` (via the CPU F64 GRN bridge in
+/// `mert::Grn`), while [`ExecutionMode::Cpu`] keeps the droppable rung cleanly on CPU.
+/// Creates a Metal device handle only; runs no Metal computation.
 #[cfg(feature = "metal")]
 #[test]
-fn a_metal_device_is_refused_before_anything_loads() {
-    let _serial = crate::test_lock();
+fn metal_device_is_accepted_and_droppable_cpu_mode_stays_on_cpu() {
     let metal = Device::new_metal(0).expect("a Metal device on a metal build");
-    let before = live_models();
-    let err = match Transcriber::from_files(tiny_files(), tiny_identity(), &metal) {
-        Ok(_) => panic!("a Metal transcriber was loaded"),
-        Err(e) => e,
-    };
-    assert!(
-        matches!(&err, Error::Config(m) if m.contains("Metal") && m.contains("Device::Cpu")),
-        "{err}"
-    );
-    assert_eq!(live_models(), before);
+    check_device(&metal).unwrap();
+    assert_eq!(device_label(&metal), "metal");
+    assert!(select_device(ExecutionMode::Cpu).unwrap().is_cpu());
+    assert!(select_device(ExecutionMode::Accelerator)
+        .unwrap()
+        .is_metal());
+    assert!(select_device(ExecutionMode::AcceleratorOrCpu)
+        .unwrap()
+        .is_metal());
+    let est = estimate_pinned_window_memory(2_760_000_000, 300);
+    assert_eq!(est.device_bytes_for(&metal), est.total_device_bytes());
+    assert_eq!(est.host_bytes_for(&metal), 0);
+}
+
+/// OPT-21 / SW-7448: CUDA is accepted by `check_device` and [`ExecutionMode::Cpu`] stays on CPU
+/// without touching the GPU. Runs no CUDA computation.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_device_is_accepted_and_droppable_cpu_mode_stays_on_cpu() {
+    assert!(select_device(ExecutionMode::Cpu).unwrap().is_cpu());
+    if let Ok(cuda) = Device::new_cuda(0) {
+        check_device(&cuda).unwrap();
+        assert_eq!(device_label(&cuda), "cuda");
+        assert!(select_device(ExecutionMode::Accelerator).unwrap().is_cuda());
+        let est = estimate_pinned_window_memory(2_760_000_000, 300);
+        assert_eq!(est.device_bytes_for(&cuda), est.total_device_bytes());
+        assert_eq!(est.host_bytes_for(&cuda), est.weight_bytes);
+    }
 }

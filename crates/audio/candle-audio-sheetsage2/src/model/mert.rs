@@ -16,7 +16,7 @@ use super::weights::Weights;
 use crate::Error;
 
 /// Queries per attention chunk.
-const ATTENTION_QUERY_CHUNK: usize = 512;
+pub const ATTENTION_QUERY_CHUNK: usize = 512;
 
 /// A dense linear layer routed through the shared `candle-layers` [`candle_audio::Linear`]
 /// (`AdaptLinear`) spine (`SW-7018`).
@@ -152,6 +152,29 @@ impl DepthwiseConv {
     }
 }
 
+/// Accumulate the float64 L2 norm over the time axis (`dim = 1`) for a contiguous `[b, t, c]`
+/// float32 buffer, returning `[b * c]` float32 magnitudes.
+///
+/// Used by [`Grn`] on Metal (where Candle has no `DType::F64`): summing directly in `f64` over the
+/// `[b, t, c]` slice avoids allocating two full `[b, t, c]` F64 intermediate tensors while keeping
+/// exact float64 accumulation precision across 30,000-frame windows.
+fn l2_time_norm_f64_slice(data: &[f32], b: usize, t: usize, c: usize) -> Vec<f32> {
+    debug_assert_eq!(data.len(), b * t * c);
+    let mut sums = vec![0.0f64; b * c];
+    for batch in 0..b {
+        let batch_out = &mut sums[batch * c..(batch + 1) * c];
+        let batch_base = batch * t * c;
+        for frame in 0..t {
+            let row = &data[batch_base + frame * c..batch_base + (frame + 1) * c];
+            for (acc, &val) in batch_out.iter_mut().zip(row) {
+                let v = f64::from(val);
+                *acc += v * v;
+            }
+        }
+    }
+    sums.into_iter().map(|s| s.sqrt() as f32).collect()
+}
+
 /// GlobalResponseNorm (ConvNeXt-v2): L2 over **time**, normalized by its mean over channels.
 #[derive(Clone, Debug)]
 struct Grn {
@@ -162,12 +185,24 @@ struct Grn {
 impl Grn {
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
         // torch.norm(p=2, dim=1): reduced in float64 so a 30,000-frame sum keeps its precision.
-        let magnitude = x
-            .to_dtype(DType::F64)?
-            .sqr()?
-            .sum_keepdim(1)?
-            .sqrt()?
-            .to_dtype(DType::F32)?;
+        // Candle's Metal backend lacks DType::F64, so on Metal only this L2 time-reduction bridges
+        // through CPU float64 and returns the tiny `[b, 1, c]` F32 magnitude tensor to Metal.
+        let magnitude = if x.device().is_metal() {
+            let (b, t, c) = x.dims3()?;
+            let host = x
+                .contiguous()?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let mag = l2_time_norm_f64_slice(&host, b, t, c);
+            Tensor::from_vec(mag, (b, 1, c), x.device())?
+        } else {
+            x.to_dtype(DType::F64)?
+                .sqr()?
+                .sum_keepdim(1)?
+                .sqrt()?
+                .to_dtype(DType::F32)?
+        };
         let mean = magnitude.mean_keepdim(D::Minus1)?;
         let normalized = magnitude.broadcast_div(&(mean + 1e-6)?)?;
         let scaled =
@@ -692,4 +727,40 @@ fn block_bytes(b: &ConformerBlock) -> usize {
         + b.ffn2.0.bytes()
         + b.ffn2.1.bytes()
         + b.final_norm.bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::l2_time_norm_f64_slice;
+
+    /// The Metal GRN CPU-bridge helper accumulates in `f64` across time frames (avoiding f32
+    /// catastrophic drift on 30,000-frame windows) and matches exact closed-form L2 norms.
+    #[test]
+    fn l2_time_norm_f64_slice_preserves_f64_accumulation_precision() {
+        let b = 2;
+        let t = 30_000;
+        let c = 3;
+        let mut data = vec![0.0f32; b * t * c];
+        for batch in 0..b {
+            for frame in 0..t {
+                let base = (batch * t + frame) * c;
+                data[base] = if batch == 0 { 1.0 } else { 2.0 };
+                data[base + 1] = 1e-3;
+                data[base + 2] = if frame == 0 { 1000.0 } else { 1e-2 };
+            }
+        }
+        let mag = l2_time_norm_f64_slice(&data, b, t, c);
+        assert_eq!(mag.len(), b * c);
+        let expected_c0_b0 = (t as f64).sqrt() as f32;
+        let expected_c0_b1 = (4.0 * t as f64).sqrt() as f32;
+        let expected_c1 = ((t as f64) * (f64::from(1e-3f32)).powi(2)).sqrt() as f32;
+        let expected_c2 =
+            (1000.0f64.powi(2) + ((t - 1) as f64) * (f64::from(1e-2f32)).powi(2)).sqrt() as f32;
+        assert!((mag[0] - expected_c0_b0).abs() <= 1e-5);
+        assert!((mag[1] - expected_c1).abs() <= 1e-6);
+        assert!((mag[2] - expected_c2).abs() <= 1e-4);
+        assert!((mag[3] - expected_c0_b1).abs() <= 1e-5);
+        assert!((mag[4] - expected_c1).abs() <= 1e-6);
+        assert!((mag[5] - expected_c2).abs() <= 1e-4);
+    }
 }

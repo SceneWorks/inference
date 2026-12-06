@@ -3,10 +3,13 @@
 //! positions with BART's offset of 2, `layernorm_embedding`, post-LN layers with biased
 //! self-attention (causal), cross-attention over the encoder memory, and a GELU FFN.
 //!
-//! Decoding is incremental: the self-attention K/V grow by one position per step and the
-//! cross-attention K/V are projected from the memory **once** per window.
+//! Decoding is incremental: the self-attention K/V are written in place into a preallocated
+//! [`StaticKvCache`] (zero per-token `Tensor::cat` reallocations, OPT-21 / SW-7448) and attended
+//! via zero-copy [`sdpa_gqa`], while the cross-attention K/V are projected from the memory
+//! **once** per window.
 
-use candle_audio::candle_core::{Device, Tensor};
+use candle_audio::candle_core::{DType, Device, Tensor};
+use candle_llm::primitives::{sdpa_gqa, AttnMask, KvCache, StaticKvCache};
 
 use super::config::SheetSage2Config;
 use super::mert::{LayerNorm, Linear};
@@ -14,6 +17,15 @@ use super::weights::Weights;
 use crate::Error;
 
 const OFFSET: usize = 2;
+
+fn map_llm_err(err: candle_llm::Error) -> Error {
+    match err {
+        candle_llm::Error::Candle(e) => Error::Candle(e),
+        candle_llm::Error::Canceled => Error::Canceled,
+        e @ candle_llm::Error::KvCapacityExceeded { .. } => Error::Request(e.to_string()),
+        other => Error::Decode(other.to_string()),
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Attention {
@@ -47,10 +59,11 @@ pub struct Decoder {
     bytes: usize,
 }
 
-/// Per-window decoding state: cached cross-attention K/V and the growing self-attention K/V.
+/// Per-window decoding state: cached cross-attention K/V and preallocated self-attention
+/// [`StaticKvCache`].
 pub struct DecoderCache {
     cross: Vec<(Tensor, Tensor)>,
-    selfs: Vec<Option<(Tensor, Tensor)>>,
+    self_kv: StaticKvCache,
     length: usize,
 }
 
@@ -64,6 +77,31 @@ impl DecoderCache {
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
+
+    /// Positional capacity preallocated in the self-attention [`StaticKvCache`].
+    pub fn capacity(&self) -> usize {
+        self.self_kv.capacity()
+    }
+
+    /// Device bytes held by the preallocated self-attention [`StaticKvCache`].
+    pub fn self_kv_bytes(&self) -> usize {
+        self.self_kv.bytes()
+    }
+
+    /// Storage addresses of `layer`'s `(keys, values)` buffers in the self-attention
+    /// [`StaticKvCache`], stable for the lifetime of the cache.
+    pub fn self_kv_storage_addresses(&self, layer: usize) -> Result<(usize, usize), Error> {
+        self.self_kv.storage_addresses(layer).map_err(map_llm_err)
+    }
+}
+
+/// Reference growing-concat decoder cache (`Tensor::cat` per token) kept under `#[cfg(test)]` so
+/// parity proofs directly verify [`StaticKvCache`] matches `Tensor::cat` decoding step-for-step.
+#[cfg(test)]
+pub(crate) struct CatDecoderCache {
+    cross: Vec<(Tensor, Tensor)>,
+    selfs: Vec<Option<(Tensor, Tensor)>>,
+    length: usize,
 }
 
 impl Decoder {
@@ -167,6 +205,30 @@ impl Decoder {
         self.positions.dim(0).unwrap_or(OFFSET) - OFFSET
     }
 
+    /// Bytes required to preallocate a self-attention [`StaticKvCache`] for `capacity` tokens.
+    pub fn static_kv_cache_bytes(&self, capacity: usize) -> usize {
+        StaticKvCache::buffer_bytes(
+            self.layers.len(),
+            1,
+            self.heads,
+            self.width / self.heads,
+            capacity,
+            DType::F32,
+        )
+    }
+
+    /// Bytes required to cache cross-attention K/V for one encoder window of `frames` frames.
+    pub fn cross_kv_cache_bytes(&self, frames: usize) -> usize {
+        StaticKvCache::buffer_bytes(
+            self.layers.len(),
+            1,
+            self.heads,
+            self.width / self.heads,
+            frames,
+            DType::F32,
+        )
+    }
+
     fn split_heads(&self, x: &Tensor) -> Result<Tensor, Error> {
         let (b, t, _) = x.dims3()?;
         Ok(x.reshape((b, t, self.heads, self.width / self.heads))?
@@ -174,10 +236,8 @@ impl Decoder {
             .contiguous()?)
     }
 
-    /// Project `memory` (`[1, frames, width]`) into every layer's cross-attention K/V.
-    pub fn start(&self, memory: &Tensor) -> Result<DecoderCache, Error> {
-        let cross = self
-            .layers
+    fn project_cross(&self, memory: &Tensor) -> Result<Vec<(Tensor, Tensor)>, Error> {
+        self.layers
             .iter()
             .map(|l| {
                 Ok((
@@ -185,15 +245,132 @@ impl Decoder {
                     self.split_heads(&l.cross_attn.v.forward(memory)?)?,
                 ))
             })
-            .collect::<Result<Vec<_>, Error>>()?;
+            .collect()
+    }
+
+    /// Project `memory` (`[1, frames, width]`) into every layer's cross-attention K/V and
+    /// preallocate the self-attention [`StaticKvCache`] up to [`Self::max_positions`].
+    pub fn start(&self, memory: &Tensor) -> Result<DecoderCache, Error> {
+        self.start_with_capacity(memory, self.max_positions())
+    }
+
+    /// Project `memory` (`[1, frames, width]`) into every layer's cross-attention K/V and
+    /// preallocate the self-attention [`StaticKvCache`] sized to `capacity` tokens
+    /// (`1..=self.max_positions()`).
+    pub fn start_with_capacity(
+        &self,
+        memory: &Tensor,
+        capacity: usize,
+    ) -> Result<DecoderCache, Error> {
+        if capacity == 0 || capacity > self.max_positions() {
+            return Err(Error::Request(format!(
+                "decoder static KV capacity {capacity} must be in 1..={}",
+                self.max_positions()
+            )));
+        }
+        let self_kv = StaticKvCache::new(
+            self.layers.len(),
+            1,
+            self.heads,
+            self.width / self.heads,
+            capacity,
+            DType::F32,
+            self.embedding.device(),
+        )
+        .map_err(map_llm_err)?;
+        let cross = self.project_cross(memory)?;
         Ok(DecoderCache {
+            cross,
+            self_kv,
+            length: 0,
+        })
+    }
+
+    fn attend(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: AttnMask<'_>,
+    ) -> Result<Tensor, Error> {
+        let head_dim = self.width / self.heads;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let out = sdpa_gqa(q, k, v, scale, mask).map_err(map_llm_err)?;
+        let (b, h, t, d) = out.dims4()?;
+        Ok(out.transpose(1, 2)?.contiguous()?.reshape((b, t, h * d))?)
+    }
+
+    /// Feed `tokens` (the whole prefix on the first call, then one token) and return the logits of
+    /// the last position, `[vocab]`.
+    pub fn step(&self, cache: &mut DecoderCache, tokens: &[u32]) -> Result<Tensor, Error> {
+        let device = self.embedding.device();
+        let n = tokens.len();
+        if n == 0 {
+            return Err(Error::Request(
+                "decoder step requires at least one token".into(),
+            ));
+        }
+        let past = cache.length;
+        if past + n > self.max_positions() {
+            return Err(Error::Request(format!(
+                "decoder context of {} positions exceeded",
+                self.max_positions()
+            )));
+        }
+        if past + n > cache.capacity() {
+            return Err(Error::Request(format!(
+                "decoder static KV cache capacity of {} positions exceeded (requested {})",
+                cache.capacity(),
+                past + n
+            )));
+        }
+        let ids = Tensor::from_vec(tokens.to_vec(), n, device)?;
+        let embeds = self.embedding.index_select(&ids, 0)?;
+        let positions = self.positions.narrow(0, past + OFFSET, n)?;
+        let mut h = self
+            .norm_embedding
+            .forward(&(embeds + positions)?.unsqueeze(0)?)?;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let residual = h.clone();
+            let q = self.split_heads(&layer.self_attn.q.forward(&h)?)?;
+            let k_new = self.split_heads(&layer.self_attn.k.forward(&h)?)?;
+            let v_new = self.split_heads(&layer.self_attn.v.forward(&h)?)?;
+            let (k, v) = cache
+                .self_kv
+                .update(index, &k_new, &v_new)
+                .map_err(map_llm_err)?;
+            let attended = self.attend(&q, &k, &v, AttnMask::Causal)?;
+            h = layer
+                .self_norm
+                .forward(&(residual + layer.self_attn.out.forward(&attended)?)?)?;
+            let residual = h.clone();
+            let q = self.split_heads(&layer.cross_attn.q.forward(&h)?)?;
+            let (ck, cv) = &cache.cross[index];
+            let attended = self.attend(&q, ck, cv, AttnMask::None)?;
+            h = layer
+                .cross_norm
+                .forward(&(residual + layer.cross_attn.out.forward(&attended)?)?)?;
+            let residual = h.clone();
+            let ffn = layer.fc2.forward(&layer.fc1.forward(&h)?.gelu_erf()?)?;
+            h = layer.final_norm.forward(&(residual + ffn)?)?;
+        }
+        cache.length += n;
+        let last = h.narrow(1, n - 1, 1)?.reshape((1, self.width))?;
+        Ok(last.matmul(&self.embedding_t)?.flatten_all()?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_cat(&self, memory: &Tensor) -> Result<CatDecoderCache, Error> {
+        let cross = self.project_cross(memory)?;
+        Ok(CatDecoderCache {
             cross,
             selfs: vec![None; self.layers.len()],
             length: 0,
         })
     }
 
-    fn attend(
+    #[cfg(test)]
+    fn attend_cat(
         &self,
         q: &Tensor,
         k: &Tensor,
@@ -227,9 +404,12 @@ impl Decoder {
         Ok(out.transpose(1, 2)?.contiguous()?.reshape((b, t, h * d))?)
     }
 
-    /// Feed `tokens` (the whole prefix on the first call, then one token) and return the logits of
-    /// the last position, `[vocab]`.
-    pub fn step(&self, cache: &mut DecoderCache, tokens: &[u32]) -> Result<Tensor, Error> {
+    #[cfg(test)]
+    pub(crate) fn step_cat(
+        &self,
+        cache: &mut CatDecoderCache,
+        tokens: &[u32],
+    ) -> Result<Tensor, Error> {
         let device = self.embedding.device();
         let n = tokens.len();
         let past = cache.length;
@@ -257,7 +437,7 @@ impl Decoder {
                 ),
                 None => (k_new, v_new),
             };
-            let attended = self.attend(&q, &k, &v, Some(past))?;
+            let attended = self.attend_cat(&q, &k, &v, Some(past))?;
             cache.selfs[index] = Some((k, v));
             h = layer
                 .self_norm
@@ -265,7 +445,7 @@ impl Decoder {
             let residual = h.clone();
             let q = self.split_heads(&layer.cross_attn.q.forward(&h)?)?;
             let (ck, cv) = &cache.cross[index];
-            let attended = self.attend(&q, ck, cv, None)?;
+            let attended = self.attend_cat(&q, ck, cv, None)?;
             h = layer
                 .cross_norm
                 .forward(&(residual + layer.cross_attn.out.forward(&attended)?)?)?;
@@ -276,5 +456,19 @@ impl Decoder {
         cache.length += n;
         let last = h.narrow(1, n - 1, 1)?.reshape((1, self.width))?;
         Ok(last.matmul(&self.embedding_t)?.flatten_all()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pure metadata check (zero forward passes): pinned BART static KV cache sizing matches
+    /// `StaticKvCache::buffer_bytes` for 6 layers × 8 heads × 64 head_dim × 5120 positions × F32.
+    #[test]
+    fn pinned_bart_static_kv_buffer_bytes_matches_formula() {
+        let bytes = StaticKvCache::buffer_bytes(6, 1, 8, 64, 5120, DType::F32);
+        assert_eq!(bytes, 2 * 6 * 8 * 64 * 5120 * 4);
+        assert_eq!(bytes, 125_829_120);
     }
 }
