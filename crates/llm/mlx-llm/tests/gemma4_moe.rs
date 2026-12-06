@@ -1300,3 +1300,122 @@ fn quantized_experts_stay_quantized_and_match_outputs() {
         "\nMODEL_INFERENCE_BODY_COMPLETED gemma4_moe::quantized_experts_stay_quantized_and_match_outputs"
     );
 }
+
+/// SW-7410 E2E (MLX Metal): prepare `q4` and `q8` snapshots of BOTH `tiny_31b` dense and
+/// aligned `tiny_26b_moe` via `mlx_llm::prepare_snapshot`, load with `LoadSpec::dense` (no
+/// load-time quantization), verify quantized residency & BF16 vision, and generate with an image.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image() {
+    let tiny_31b = gemma4_testdata().join("tiny_31b");
+    let aligned_26b = build_aligned_tiny_26b_fixture(64);
+    let img = ImageRef::new(96, 96, vec![127u8; 96 * 96 * 3]).unwrap();
+
+    for (label, src, is_moe) in [
+        ("31b", tiny_31b.as_path(), false),
+        ("26b", &*aligned_26b, true),
+    ] {
+        for (quant, expected_bits) in [
+            (mlx_llm::core_llm::Quantize::Q4, 4i32),
+            (mlx_llm::core_llm::Quantize::Q8, 8i32),
+        ] {
+            let tier_root =
+                Fixture::new(&format!("mlx-gemma4-e2e-{label}-q{expected_bits}-"), None);
+            let out_dir = tier_root.join("tier");
+            let spec = mlx_llm::core_llm::PrepareSpec::quantized(src, &out_dir, quant);
+            mlx_llm::prepare::prepare(&spec).unwrap();
+
+            let provider =
+                LlamaProvider::load(&LoadSpec::dense(out_dir.to_string_lossy())).unwrap();
+            assert!(provider.is_quantized(), "{label} q{expected_bits}");
+            if is_moe {
+                let cfg_val: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(out_dir.join("config.json")).unwrap(),
+                )
+                .unwrap();
+                let cfg = ModelConfig::from_json(&cfg_val).unwrap();
+                let weights = Weights::from_file(out_dir.join("model.safetensors")).unwrap();
+                let lm = CausalLm::from_weights(&weights, "", cfg).unwrap();
+                assert_banks_quantized(&lm, 6, expected_bits);
+            }
+            let mut req = TextLlmRequest {
+                messages: vec![Message {
+                    role: Role::User,
+                    content: vec![Content::Image(img.clone()), Content::text("Describe")],
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                }],
+                sampling: Sampling::greedy(),
+                max_new_tokens: 4,
+                seed: Some(0),
+                thinking: ThinkingMode::Disabled,
+                speculative: Some(Speculative::Off),
+                ..Default::default()
+            };
+            req.image_soft_token_budget = Some(ImageSoftTokenBudget::B70);
+            let mut emitted = 0usize;
+            let out = provider
+                .generate(&req, &mut |ev| {
+                    if let mlx_llm::core_llm::StreamEvent::Token { .. } = ev {
+                        emitted += 1;
+                    }
+                })
+                .unwrap();
+            assert_eq!(out.usage.generated_tokens, 4, "{label} q{expected_bits}");
+            assert_eq!(emitted, 4);
+        }
+    }
+
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED gemma4_moe::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image"
+    );
+}
+
+fn build_aligned_tiny_26b_fixture(moe_inter: i32) -> Fixture {
+    let src = tiny_26b_dir();
+    let dst = Fixture::new("mlx-gemma4-aligned-26b-", None);
+    let mut cfg = tiny_26b_config_value();
+    cfg["text_config"]["moe_intermediate_size"] = json!(moe_inter);
+    std::fs::write(dst.join("config.json"), cfg.to_string()).unwrap();
+    for sidecar in [
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "generation_config.json",
+        "processor_config.json",
+    ] {
+        let p = src.join(sidecar);
+        if p.is_file() {
+            std::fs::copy(p, dst.join(sidecar)).unwrap();
+        }
+    }
+    let copies = (moe_inter / 16) as usize;
+    let mut raw = Weights::from_file(src.join("model.safetensors"))
+        .unwrap()
+        .into_map();
+    let keys: Vec<String> = raw.keys().cloned().collect();
+    for key in keys {
+        if key.ends_with(".experts.gate_up_proj") {
+            let arr = raw.remove(&key).unwrap();
+            let cur = arr.shape()[1] / 2;
+            let gate = mlx_rs::ops::indexing::IndexOp::index(&arr, (.., ..cur, ..));
+            let up = mlx_rs::ops::indexing::IndexOp::index(&arr, (.., cur.., ..));
+            let gates = vec![gate; copies];
+            let ups = vec![up; copies];
+            let g = mlx_rs::ops::concatenate_axis(&gates.iter().collect::<Vec<_>>(), 1).unwrap();
+            let u = mlx_rs::ops::concatenate_axis(&ups.iter().collect::<Vec<_>>(), 1).unwrap();
+            raw.insert(key, mlx_rs::ops::concatenate_axis(&[&g, &u], 1).unwrap());
+        } else if key.ends_with(".experts.down_proj") {
+            let arr = raw.remove(&key).unwrap();
+            let downs = vec![arr; copies];
+            raw.insert(
+                key,
+                mlx_rs::ops::concatenate_axis(&downs.iter().collect::<Vec<_>>(), 2).unwrap(),
+            );
+        }
+    }
+    let mut pairs: Vec<(&str, &Array)> = raw.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    pairs.sort_by_key(|(k, _)| *k);
+    Array::save_safetensors(pairs, None, dst.join("model.safetensors")).unwrap();
+    dst
+}

@@ -313787,5 +313787,108 @@
     "expected_devices": [
       "mlx-metal"
     ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_moe::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image",
+    "source": "crates/llm/mlx-llm/tests/gemma4_moe.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image; deterministic Q4/Q8 prepared Gemma4 31B and 26B-A4B snapshots from tiny fixtures",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_moe.rs::gemma4_moe::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::tests::gemma4_26b::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image",
+    "source": "crates/llm/candle-llm/src/provider/tests/gemma4_26b.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests/gemma4_26b.rs::provider::tests::gemma4_26b::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image; deterministic Q4/Q8 prepared Gemma4 31B and 26B-A4B snapshots from tiny fixtures",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests/gemma4_26b.rs::provider::tests::gemma4_26b::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/gemma4_26b.rs::provider::tests::gemma4_26b::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/gemma4_26b.rs::provider::tests::gemma4_26b::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests/gemma4_26b.rs::provider::tests::gemma4_26b::prepared_q4_and_q8_gemma4_31b_and_26b_generate_with_image",
+      "requirements": []
+    }
   }
 ]

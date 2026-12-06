@@ -726,7 +726,7 @@ fn checkpoint_stem(path: &str, vlm: bool) -> String {
 /// The per-module entries of a `quantization` block (`"language_model.lm_head": {"group_size":
 /// 64, "bits": 8}`), keyed by checkpoint tensor stem. mlx-lm's `false` (leave the module dense)
 /// needs no entry: the loader reads a tensor as quantized only when its `.scales` part is stored.
-fn parse_quantization_overrides(
+pub(crate) fn parse_quantization_overrides(
     value: Option<&serde_json::Value>,
     label: &str,
     vlm: bool,

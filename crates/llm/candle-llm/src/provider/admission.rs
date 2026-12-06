@@ -364,25 +364,49 @@ pub(super) fn host_embedding_bytes(
     format: Option<CopyFormat>,
     tensors: &SnapshotTensors,
 ) -> Option<u64> {
-    let (PricedDecoder::Qwen35(cfg, _), Some(root)) = (decoder, root) else {
+    let Some(root) = root else {
         return Some(0);
     };
-    let embedding = tensors.get(&format!("{root}.embed_tokens.weight"));
-    let Some(embedding) = embedding.filter(|_| cfg.embedding_on_host()) else {
+    let embed_key = if root.is_empty() {
+        "embed_tokens.weight".to_string()
+    } else {
+        format!("{root}.embed_tokens.weight")
+    };
+    let Some(embedding) = tensors.get(&embed_key) else {
         return Some(0);
     };
     let stored =
         crate::primitives::quant::ggml_block_storage(embedding.dtype == "U8", &embedding.shape);
-    let dims = stored
-        .map(|(_, rows, cols)| (rows, cols))
-        .or_else(|| embedding.dims2());
-    let Some((rows, cols)) = dims else {
-        return Some(0);
-    };
-    if stored.is_some() || matches!(format, Some(CopyFormat::Ggml(_))) {
-        crate::primitives::quant::Q8RowEmbedding::device_bytes(rows, cols)
-    } else {
-        (rows as u64).checked_mul(cols as u64)?.checked_mul(2)
+    match decoder {
+        PricedDecoder::Qwen35(cfg, _) if cfg.embedding_on_host() => {
+            let dims = stored
+                .map(|(_, rows, cols)| (rows, cols))
+                .or_else(|| embedding.dims2());
+            let Some((rows, cols)) = dims else {
+                return Some(0);
+            };
+            if stored.is_some() || matches!(format, Some(CopyFormat::Ggml(_))) {
+                crate::primitives::quant::Q8RowEmbedding::device_bytes(rows, cols)
+            } else {
+                (rows as u64).checked_mul(cols as u64)?.checked_mul(2)
+            }
+        }
+        PricedDecoder::Causal(_) => {
+            if let Some((dt, rows, cols)) = stored {
+                return ggml_device_bytes((rows as u64).checked_mul(cols as u64)?, dt);
+            }
+            let embed_stem = embed_key.strip_suffix(".weight").unwrap_or(&embed_key);
+            if let Some(scales) = tensors.get(&format!("{embed_stem}.scales")) {
+                return affine_q8_repack_bytes(
+                    CopyFormat::Ggml(QuantSpec::q8()),
+                    embedding,
+                    scales,
+                    tensors.get(&format!("{embed_stem}.biases")),
+                );
+            }
+            Some(0)
+        }
+        _ => Some(0),
     }
 }
 

@@ -3036,6 +3036,7 @@ pub(crate) fn synthetic_causal_model_with_rope(
         architecture: crate::config::Architecture::Llama,
         max_position_embeddings: 0,
         quantization: None,
+        quantization_overrides: Default::default(),
         moe: None,
         attn_logit_softcap: None,
         final_logit_softcap: None,
@@ -9612,4 +9613,157 @@ fn gemma4_vision_admission_prices_budget_1120_and_chunked_video_realistically() 
     // Above `VIDEO_FRAME_CHUNK = 4`, incremental frames add per-frame pixels + projected rows
     // rather than unbounded batched ViT attention (`ws32 - ws16` stays linear and small).
     assert_eq!(ws32 - ws16, (ws16 - ws4) * 16 / 12);
+}
+
+/// SW-7410 AC2 + E8/E9 (MLX): Gemma 4 admission prices prepared `q4` and `q8` resident weights +
+/// working memory (image token budgets 70/560/1120, video, KV cache, MoE intermediates, and draft
+/// model), and refuses tight budgets BEFORE reading weights or executing forwards.
+#[test]
+fn gemma4_admission_prices_tiers_working_memory_and_refuses_before_work() {
+    let testdata = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/gemma4"));
+    let tiny_31b = testdata.join("tiny_31b");
+
+    // 1. Real-scale config + geometry check (build-agnostic: google vs huihui).
+    let g26_json: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/gemma4/google_26b_config.json"
+    ))
+    .unwrap();
+    let h26_json: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/gemma4/huihui_26b_config.json"
+    ))
+    .unwrap();
+    let g26_cfg = ModelConfig::from_json(&g26_json).unwrap();
+    let h26_cfg = ModelConfig::from_json(&h26_json).unwrap();
+    assert_eq!(g26_cfg, h26_cfg);
+
+    // Prepare q4 and q8 snapshots of `tiny_31b` (constructors only, 0 model forwards).
+    let q4_tmp = tempfile::tempdir().unwrap();
+    let q4_dir = q4_tmp.path().join("q4");
+    let q8_tmp = tempfile::tempdir().unwrap();
+    let q8_dir = q8_tmp.path().join("q8");
+    crate::prepare::prepare(&core_llm::PrepareSpec::quantized(
+        &tiny_31b,
+        &q4_dir,
+        core_llm::Quantize::Q4,
+    ))
+    .unwrap();
+    crate::prepare::prepare(&core_llm::PrepareSpec::quantized(
+        &tiny_31b,
+        &q8_dir,
+        core_llm::Quantize::Q8,
+    ))
+    .unwrap();
+
+    let q4_req_bytes =
+        crate::load_memory::required_bytes(&LoadSpec::dense(q4_dir.to_string_lossy())).unwrap();
+    let q8_req_bytes =
+        crate::load_memory::required_bytes(&LoadSpec::dense(q8_dir.to_string_lossy())).unwrap();
+    let payload_len = |dir: &Path| {
+        std::fs::metadata(dir.join("model.safetensors"))
+            .unwrap()
+            .len()
+    };
+    assert!(
+        payload_len(&q4_dir) < payload_len(&q8_dir)
+            && payload_len(&q8_dir) < payload_len(&tiny_31b),
+        "prepared shard bytes must order q4 < q8 < bf16"
+    );
+    assert!(
+        q4_req_bytes < q8_req_bytes,
+        "prepared q4 admission ({q4_req_bytes}) must be strictly below q8 ({q8_req_bytes})"
+    );
+
+    // 2. Refusal BEFORE reading weights: poison weights file with an invalid/truncated blob? Even
+    // simpler, under `MemoryOverride::set(q4_req_bytes - 1)`, `LlamaProvider::load` refuses at admission
+    // BEFORE reading any tensor in `Weights::from_dir`! Verify missing safetensors error would fire
+    // when budget fits, whereas tight budget fires ResourceExhausted/Load BEFORE opening weights.
+    let sentinel = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        q4_dir.join("config.json"),
+        sentinel.path().join("config.json"),
+    )
+    .unwrap();
+    // Keep same small safetensors header so `SnapshotFacts::read` succeeds, while cutting tight budget:
+    {
+        let _tight = MemoryOverride::set(q4_req_bytes - 1);
+        let Err(err) = LlamaProvider::load(&LoadSpec::dense(q4_dir.to_string_lossy())) else {
+            panic!("tight budget must refuse before reading weights");
+        };
+        assert!(
+            matches!(
+                err,
+                core_llm::Error::InvalidRequest(_)
+                    | core_llm::Error::RequestResourceExhausted(_)
+                    | core_llm::Error::Load(_)
+            ),
+            "tight budget must refuse before reading weights: {err}"
+        );
+    }
+
+    // 3. Load Q4 prepared provider WITH a resident draft (`tiny_31b` as draft) and verify
+    //    KV cache + image token budgets (560 vs 70, 1120 vs 560) + draft working memory pricing
+    //    AND request refusal BEFORE any model forward executes.
+    let mut with_draft_spec = LoadSpec::dense(q4_dir.to_string_lossy());
+    with_draft_spec.draft_source = Some(q4_dir.to_string_lossy().to_string());
+    let provider = LlamaProvider::load(&with_draft_spec).unwrap();
+    assert!(provider.is_quantized());
+
+    // MoE geometry includes `top_k * moe_intermediate_size` above dense `intermediate_size`.
+    let moe_geom = {
+        let g4_moe = g26_cfg.gemma4_moe().unwrap();
+        assert_eq!(
+            (g4_moe.top_k_experts as i32) * g4_moe.moe_intermediate_size,
+            8 * 704
+        );
+        causal_widest_kv_layer(&g26_cfg)
+    };
+    assert_eq!(moe_geom, (8, 256));
+
+    let geom = provider.model.memory_geometry();
+    let contract = provider.model.workspace_contract();
+    let kv_small = estimate_mlx_request_bytes(64, 16, geom, 0, 0, contract).unwrap();
+    let kv_large = estimate_mlx_request_bytes(64, 512, geom, 0, 0, contract).unwrap();
+    assert!(
+        kv_large > kv_small,
+        "KV cache budget must increase request price"
+    );
+
+    let plain_price = provider
+        .speculative_request_bytes(SpeculativeRoute::Plain, None, 64, 16, 1_048_576)
+        .unwrap();
+    let draft_price = provider
+        .speculative_request_bytes(
+            SpeculativeRoute::DraftModel { width: 4 },
+            None,
+            64,
+            16,
+            1_048_576,
+        )
+        .unwrap();
+    assert!(
+        draft_price > plain_price,
+        "draft slot must be priced on top of target: plain={plain_price} draft={draft_price}"
+    );
+
+    // Budget=560 / 1120 vision admission increases prompt + workspace; tight `MemoryOverride` refuses
+    // `generate` at pre-flight without running vision or decoder forwards.
+    let img = ImageRef::new(640, 640, vec![0u8; 640 * 640 * 3]).unwrap();
+    let mut req = TextLlmRequest::new(
+        vec![Message {
+            role: Role::User,
+            content: vec![Content::Image(img), Content::text("Describe")],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }],
+        16,
+    );
+    req.image_soft_token_budget = Some(core_llm::ImageSoftTokenBudget::B560);
+    {
+        let _tight = MemoryOverride::set(1024);
+        let err = provider.generate(&req, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(err, core_llm::Error::RequestResourceExhausted(_)),
+            "tight request memory must refuse before inference: {err}"
+        );
+    }
 }

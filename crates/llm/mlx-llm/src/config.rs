@@ -7,6 +7,7 @@
 //! `config.rs` (the cross-backend blueprint) so the two backends dispatch identically.
 
 use crate::primitives::activation::ActivationRole;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::Value;
@@ -83,6 +84,9 @@ pub struct ModelConfig {
     /// `config.json`, e.g. from the GGUF converter): the group size / bit width the stored
     /// `weight`/`scales`/`biases` tensors were packed with. `None` ⇒ a dense snapshot.
     pub quantization: Option<QuantSpec>,
+    /// Per-module entries inside `quantization` (e.g. an 8-bit `embed_tokens` / `lm_head` in a
+    /// 4-bit snapshot), keyed by checkpoint tensor stem.
+    pub quantization_overrides: BTreeMap<String, QuantSpec>,
     /// Mixture-of-Experts parameters, present for an MoE decoder (Qwen2-MoE, DeepSeek-V2); `None` ⇒
     /// dense MLP.
     pub moe: Option<MoeConfig>,
@@ -150,6 +154,7 @@ impl ModelConfig {
                 bits: q.bits as i32,
                 grid: Default::default(),
             });
+            let quantization_overrides = parse_quantization_overrides(top, v)?;
             let gemma4 = Box::new(desc.to_gemma4_config());
             let d = desc.decoder;
             return Ok(Self {
@@ -167,6 +172,7 @@ impl ModelConfig {
                 architecture,
                 max_position_embeddings: d.max_position_embeddings,
                 quantization,
+                quantization_overrides,
                 moe: None,
                 attn_logit_softcap: None,
                 final_logit_softcap: d.final_logit_softcapping,
@@ -266,6 +272,7 @@ impl ModelConfig {
             bits: q.bits as i32,
             grid: Default::default(),
         });
+        let quantization_overrides = parse_quantization_overrides(top, v)?;
 
         // Mixture-of-Experts FFN params, YaRN (DeepSeek-V2) and Llama-3 RoPE scaling.
         let moe = MoeConfig::from_json(v, intermediate_size);
@@ -319,6 +326,7 @@ impl ModelConfig {
             architecture,
             max_position_embeddings,
             quantization,
+            quantization_overrides,
             moe,
             attn_logit_softcap,
             final_logit_softcap,
@@ -336,6 +344,13 @@ impl ModelConfig {
     pub fn rotary_dim(&self) -> i32 {
         let rd = (self.head_dim as f32 * self.partial_rotary_factor).round() as i32;
         rd & !1 // force even (RoPE rotates in pairs)
+    }
+
+    /// Resolve the stored quantization spec for checkpoint tensor `key`, honoring any per-module
+    /// override in `config.json`'s `quantization` block before falling back to `base`.
+    pub fn tensor_quant(&self, key: &str, base: Option<QuantSpec>) -> Option<QuantSpec> {
+        let stem = key.strip_suffix(".weight").unwrap_or(key);
+        self.quantization_overrides.get(stem).copied().or(base)
     }
 
     /// The interleaved multimodal-RoPE section `[t, h, w]` (Qwen3-VL), defaulting to an even split
@@ -531,6 +546,18 @@ impl ModelConfig {
         let denom = self.query_pre_attn_scalar.unwrap_or(self.head_dim) as f32;
         denom.powf(-0.5)
     }
+}
+
+fn parse_quantization_overrides(top: &Value, v: &Value) -> Result<BTreeMap<String, QuantSpec>> {
+    let (quant_val, quant_label) = if let Some(q) = top.get("quantization") {
+        (Some(q), "quantization")
+    } else if let Some(q) = v.get("quantization") {
+        (Some(q), "text_config.quantization")
+    } else {
+        (None, "quantization")
+    };
+    let vlm = top.get("text_config").is_some();
+    crate::models::qwen35::parse_quantization_overrides(quant_val, quant_label, vlm)
 }
 
 #[cfg(test)]

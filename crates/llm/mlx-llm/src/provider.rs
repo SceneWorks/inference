@@ -525,15 +525,20 @@ impl Decoder {
         match self {
             Decoder::Causal(m) => {
                 let c = m.config();
+                let (kv_heads, head_dim) = causal_widest_kv_layer(c);
+                let moe_extra = c.gemma4_moe().map_or(0, |g4| {
+                    (g4.top_k_experts as u64).saturating_mul(g4.moe_intermediate_size.max(0) as u64)
+                });
                 LlmMemoryGeometry {
                     query_heads: c.num_heads.max(0) as u64,
-                    kv_heads: c.num_kv_heads.max(0) as u64,
-                    head_dim: c.head_dim.max(0) as u64,
+                    kv_heads,
+                    head_dim,
                     layers: c.num_layers as u64,
                     element_bytes: priced_compute_element_bytes(m.compute_dtype(), false),
                     score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
                     hidden_size: c.hidden_size as u64,
-                    intermediate_size: c.intermediate_size as u64,
+                    intermediate_size: (c.intermediate_size.max(0) as u64)
+                        .saturating_add(moe_extra),
                     vocab_size: c.vocab_size as u64,
                     recurrent_bytes: 0,
                 }

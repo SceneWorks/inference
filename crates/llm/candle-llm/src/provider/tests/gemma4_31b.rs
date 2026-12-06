@@ -342,6 +342,281 @@ fn gemma4_31b_weightless_probes_and_budget_contract_match_requirements() {
     assert!(!can_load_vision(&unified_spec));
 }
 
+/// SW-7410 AC2 + E8 + E9: Both Gemma 4 31B dense and 26B-A4B MoE price prepared `q4`, `q8`, and
+/// `bf16` tiers at their resident weights plus working memory (image tokens at B560/B1120, video
+/// frames, 5:1 KV cache, and draft), refuse before loading weights or invoking ViT when memory is
+/// insufficient, and remain identical across Google and huihui-ai configs.
+#[test]
+fn gemma4_31b_and_26b_admission_prices_prepared_tiers_and_refuses_before_work() {
+    use core_llm::{PrepareSpec, Quantize};
+
+    // 1. Google vs huihui-ai config geometry & host-embedding pricing are build-agnostic (E9).
+    let g31_val: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../testdata/gemma4/google_31b_config.json"
+    ))
+    .unwrap();
+    let h31_val: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../testdata/gemma4/huihui_31b_config.json"
+    ))
+    .unwrap();
+    let g26_val: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../testdata/gemma4/google_26b_config.json"
+    ))
+    .unwrap();
+    let h26_val: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../testdata/gemma4/huihui_26b_config.json"
+    ))
+    .unwrap();
+
+    for (label, g_val, h_val, hidden) in [
+        ("31b", &g31_val, &h31_val, 5376usize),
+        ("26b", &g26_val, &h26_val, 2816usize),
+    ] {
+        let g_dec = PricedDecoder::from_config(Some(g_val));
+        let h_dec = PricedDecoder::from_config(Some(h_val));
+        assert_eq!(
+            g_dec.moe_indexed_table_bytes(),
+            h_dec.moe_indexed_table_bytes(),
+            "{label} indexed table bytes"
+        );
+        let g_cfg = crate::config::ModelConfig::from_json(g_val).unwrap();
+        let h_cfg = crate::config::ModelConfig::from_json(h_val).unwrap();
+        assert_eq!(
+            kv_attention_geometry(&g_cfg),
+            kv_attention_geometry(&h_cfg),
+            "{label} KV geometry"
+        );
+        // Stored Q8_0 `embed_tokens` `[262144, hidden / 32, 34]` keeps host embedding bytes
+        // identical across Google and huihui-ai builds and strictly positive.
+        let hdrs = std::collections::HashMap::from([(
+            "model.language_model.embed_tokens.weight".to_string(),
+            TensorHeader {
+                dtype: "U8".to_string(),
+                shape: vec![262_144, hidden / 32, 34],
+            },
+        )]);
+        let host_g = super::super::admission::host_embedding_bytes(
+            &g_dec,
+            Some("model.language_model"),
+            Some(CopyFormat::Ggml(QuantSpec::q4())),
+            &hdrs,
+        )
+        .unwrap();
+        let host_h = super::super::admission::host_embedding_bytes(
+            &h_dec,
+            Some("model.language_model"),
+            Some(CopyFormat::Ggml(QuantSpec::q4())),
+            &hdrs,
+        )
+        .unwrap();
+        assert_eq!(host_g, host_h, "{label} host embedding bytes");
+        assert!(host_g > 0, "{label} host embedding must be priced");
+    }
+
+    // 2. Prepared Q4 / Q8 / BF16 resident load estimates + tight-budget refusal before loading.
+    let tiny_31b = gemma4_testdata("tiny_31b");
+    let aligned_26b = super::gemma4_26b::build_mi32_tiny_26b_snapshot(false);
+    let q4_31b_root = tempfile::tempdir().unwrap();
+    let q8_31b_root = tempfile::tempdir().unwrap();
+    let q4_26b_root = tempfile::tempdir().unwrap();
+    let q8_26b_root = tempfile::tempdir().unwrap();
+
+    let q4_31b_dir = q4_31b_root.path().join("tier");
+    let q8_31b_dir = q8_31b_root.path().join("tier");
+    let q4_26b_dir = q4_26b_root.path().join("tier");
+    let q8_26b_dir = q8_26b_root.path().join("tier");
+
+    crate::prepare::prepare(&PrepareSpec::quantized(
+        &tiny_31b,
+        &q4_31b_dir,
+        Quantize::Q4,
+    ))
+    .unwrap();
+    crate::prepare::prepare(&PrepareSpec::quantized(
+        &tiny_31b,
+        &q8_31b_dir,
+        Quantize::Q8,
+    ))
+    .unwrap();
+    crate::prepare::prepare(&PrepareSpec::quantized(
+        aligned_26b.path(),
+        &q4_26b_dir,
+        Quantize::Q4,
+    ))
+    .unwrap();
+    crate::prepare::prepare(&PrepareSpec::quantized(
+        aligned_26b.path(),
+        &q8_26b_dir,
+        Quantize::Q8,
+    ))
+    .unwrap();
+
+    for (label, bf16_dir, q8_dir, q4_dir) in [
+        (
+            "31b",
+            tiny_31b.as_path(),
+            q8_31b_dir.as_path(),
+            q4_31b_dir.as_path(),
+        ),
+        (
+            "26b",
+            aligned_26b.path(),
+            q8_26b_dir.as_path(),
+            q4_26b_dir.as_path(),
+        ),
+    ] {
+        let bf16_spec = spec_at(bf16_dir, None);
+        let q8_spec = spec_at(q8_dir, None);
+        let q4_spec = spec_at(q4_dir, None);
+
+        for cuda in [false, true] {
+            let e_bf16 = LlamaProvider::load_memory_estimate(&bf16_spec, cuda).unwrap();
+            let e_q8 = LlamaProvider::load_memory_estimate(&q8_spec, cuda).unwrap();
+            let e_q4 = LlamaProvider::load_memory_estimate(&q4_spec, cuda).unwrap();
+            assert!(
+                e_q4.payload_bytes < e_q8.payload_bytes
+                    && e_q8.payload_bytes < e_bf16.payload_bytes,
+                "{label} cuda={cuda} payload ordering: q4={} q8={} bf16={}",
+                e_q4.payload_bytes,
+                e_q8.payload_bytes,
+                e_bf16.payload_bytes
+            );
+            assert!(
+                e_q4.host_required_bytes < e_q8.host_required_bytes
+                    && e_q8.host_required_bytes < e_bf16.host_required_bytes,
+                "{label} cuda={cuda} host_required ordering"
+            );
+            if cuda {
+                let d_q4 = e_q4.device_required_bytes.unwrap();
+                let d_q8 = e_q8.device_required_bytes.unwrap();
+                let d_bf16 = e_bf16.device_required_bytes.unwrap();
+                assert!(
+                    d_q4 < d_q8 && d_q8 < d_bf16,
+                    "{label} CUDA device_required ordering: q4={d_q4} q8={d_q8} bf16={d_bf16}"
+                );
+            }
+        }
+
+        for tier_spec in [&q4_spec, &q8_spec, &bf16_spec] {
+            let required = super::admitted_bytes(tier_spec);
+            let _tight = MemoryOverride::set(required.saturating_sub(1));
+            assert!(
+                LlamaProvider::load(tier_spec).is_err(),
+                "{label}: tight budget ({}) must refuse before loading weights",
+                required.saturating_sub(1)
+            );
+        }
+    }
+
+    // 3. Request working memory: image budgets B560 / B1120, multi-frame video, KV cache, draft
+    //    slot, and tight-budget refusal BEFORE ViT runs (`GEMMA4_VISION_FORWARDS == 0`).
+    let dummy_img = ImageRef::new(64, 64, vec![128u8; 64 * 64 * 3]).unwrap();
+    let dummy_vid = VideoRef {
+        frames: vec![dummy_img.clone(), dummy_img.clone(), dummy_img.clone()],
+        timestamps: vec![0.0, 1.0, 2.0],
+    };
+
+    let dummy_vid_10 = VideoRef {
+        frames: vec![dummy_img.clone(); 10],
+        timestamps: (0..10).map(|i| i as f32).collect(),
+    };
+
+    for (is_moe, dir) in [(false, &q4_31b_dir), (true, &q4_26b_dir)] {
+        let provider = LlamaProvider::load(&spec_at(dir, None)).unwrap();
+        let prompt_ids = vec![2i32, 250, 2, 3, 4];
+        let msg_img = vec![Message {
+            role: Role::User,
+            content: vec![
+                Content::text("Describe "),
+                Content::Image(dummy_img.clone()),
+            ],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }];
+        let msg_vid = vec![Message {
+            role: Role::User,
+            content: vec![Content::text("Watch "), Content::Video(dummy_vid.clone())],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }];
+        let msg_vid_10 = vec![Message {
+            role: Role::User,
+            content: vec![
+                Content::text("Watch "),
+                Content::Video(dummy_vid_10.clone()),
+            ],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }];
+
+        let (p_70, _) = provider
+            .estimate_gemma4_31b_media_geometry(
+                &prompt_ids,
+                &msg_img,
+                Some(ImageSoftTokenBudget::B70),
+            )
+            .unwrap();
+        let (mid_budget, high_budget) = if is_moe {
+            // `tiny_26b_moe` caps `position_embedding_size` at 2520 (up to `B280`).
+            (ImageSoftTokenBudget::B140, ImageSoftTokenBudget::B280)
+        } else {
+            // `tiny_31b` supports full `B560` & `B1120`.
+            (ImageSoftTokenBudget::B560, ImageSoftTokenBudget::B1120)
+        };
+        let (p_mid, ws_mid) = provider
+            .estimate_gemma4_31b_media_geometry(&prompt_ids, &msg_img, Some(mid_budget))
+            .unwrap();
+        let (p_high, ws_high) = provider
+            .estimate_gemma4_31b_media_geometry(&prompt_ids, &msg_img, Some(high_budget))
+            .unwrap();
+        let (p_vid, _) = provider
+            .estimate_gemma4_31b_media_geometry(&prompt_ids, &msg_vid, None)
+            .unwrap();
+        let (p_vid_10, _) = provider
+            .estimate_gemma4_31b_media_geometry(&prompt_ids, &msg_vid_10, None)
+            .unwrap();
+        assert!(
+            p_70 < p_mid && p_mid < p_high,
+            "B70 ({p_70}) < {mid_budget:?} ({p_mid}) < {high_budget:?} ({p_high})"
+        );
+        assert!(p_vid > p_70, "3-frame video ({p_vid}) > B70 ({p_70})");
+        assert!(
+            p_vid_10 > p_mid && p_vid_10 > p_vid * 2,
+            "10-frame video ({p_vid_10}) scales linearly with frame count"
+        );
+        assert!(ws_mid > 0 && ws_mid == ws_high);
+
+        let kv_low = provider
+            .request_bytes(DecodeRoute::Reference, p_70, 16, 0)
+            .unwrap();
+        let kv_high = provider
+            .request_bytes(DecodeRoute::Reference, p_high, 16, 0)
+            .unwrap();
+        assert!(kv_high > kv_low, "KV + scratch scales with image budget");
+        let draft_ws = super::super::draft_request_bytes(&provider.model, p_mid, 16, 3).unwrap();
+        assert!(draft_ws > 0, "draft request admission must be non-zero");
+
+        GEMMA4_VISION_FORWARDS.store(0, Ordering::SeqCst);
+        {
+            let _tight = MemoryOverride::set(1);
+            let mut req = greedy_request(
+                vec![Content::text("Tag "), Content::Image(dummy_img.clone())],
+                4,
+            );
+            req.image_soft_token_budget = Some(mid_budget);
+            assert!(
+                provider.generate(&req, &mut |_| {}).is_err(),
+                "tight request budget must refuse before ViT encode"
+            );
+        }
+        assert_eq!(
+            GEMMA4_VISION_FORWARDS.load(Ordering::SeqCst),
+            0,
+            "refused request must never invoke vision encoder"
+        );
+    }
+}
+
 /// AC1 + E1/E2: Non-square image (`160x240` at budget `70` -> `288x480`, `60` soft tokens)
 /// matches `tiny_31b_reference.safetensors` across vision encoder output, projected embeddings,
 /// prefill logits, and 4 greedy one-token-at-a-time decode steps on both `StepModel` and `Reference`.

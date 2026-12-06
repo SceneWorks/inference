@@ -1323,16 +1323,19 @@ impl CausalLm {
                                 TokenEmbedding::Dense(t) => {
                                     Projection::load_eligible(t.clone(), None, nvfp4)?
                                 }
-                                TokenEmbedding::Quantized { .. } => projection_from_weights(
-                                    w,
-                                    embed_key,
-                                    false,
-                                    weight_dtype,
-                                    format,
-                                    quant_mode,
-                                    Some(cfg.hidden_size as usize),
-                                    Some(&device),
-                                )?,
+                                TokenEmbedding::Quantized { .. } => {
+                                    let head_format = cfg.tensor_format(embed_key, format);
+                                    projection_from_weights(
+                                        w,
+                                        embed_key,
+                                        false,
+                                        weight_dtype,
+                                        head_format.as_ref(),
+                                        quant_mode,
+                                        Some(cfg.hidden_size as usize),
+                                        Some(&device),
+                                    )?
+                                }
                             },
                         };
                     let dev = if matches!(embed_tokens, TokenEmbedding::Quantized { .. }) {
@@ -1349,12 +1352,13 @@ impl CausalLm {
                         || w.plain(head_key)?.is_some_and(is_ggml_block_tensor);
                     let projection = if head_is_quant {
                         loaded_any_quantized = true;
+                        let head_format = cfg.tensor_format(head_key, format);
                         projection_from_weights(
                             w,
                             head_key,
                             false,
                             weight_dtype,
-                            format,
+                            head_format.as_ref(),
                             quant_mode,
                             Some(cfg.hidden_size as usize),
                             Some(head_dev),
@@ -1386,6 +1390,15 @@ impl CausalLm {
                 loaded_any_quantized,
             ))
         }?;
+        if let WeightsAccess::Consuming(wm) = &mut w_access {
+            if matches!(embed_tokens, TokenEmbedding::Quantized { .. }) {
+                wm.remove_tensor(&layout.embed_key);
+            }
+            if !cfg.tie_word_embeddings {
+                wm.remove_tensor(&layout.head_key);
+            }
+            wm.release_blocks();
+        }
         let decoder_root = &layout.layers_root;
 
         let qk_norm = cfg.has_qk_norm();
@@ -1406,24 +1419,26 @@ impl CausalLm {
                     dense_tensor(w, &key, weight_dtype, layer_target)
                 };
                 let proj = |key: String, expected_in_dim: Option<usize>| -> Result<Projection> {
+                    let eff_format = cfg.tensor_format(&key, format);
                     projection_from_weights(
                         w,
                         &key,
                         false,
                         weight_dtype,
-                        format,
+                        eff_format.as_ref(),
                         quant_mode,
                         expected_in_dim,
                         layer_target,
                     )
                 };
                 let proj_b = |key: String, expected_in_dim: Option<usize>| -> Result<Projection> {
+                    let eff_format = cfg.tensor_format(&key, format);
                     projection_from_weights(
                         w,
                         &key,
                         true,
                         weight_dtype,
-                        format,
+                        eff_format.as_ref(),
                         quant_mode,
                         expected_in_dim,
                         layer_target,
@@ -1854,12 +1869,14 @@ impl CausalLm {
                         {
                             debug_assert_priced(&gu_key, format);
                             debug_assert_priced(&down_key, format);
+                            let gu_format = cfg.tensor_format(&gu_key, format);
+                            let down_format = cfg.tensor_format(&down_key, format);
                             let gate_up = super::qwen35::stacked_expert_projections(
                                 w,
                                 &gu_key,
                                 weight_dtype,
                                 expert_dev,
-                                format,
+                                gu_format.as_ref(),
                                 quant_mode,
                                 [ne, 2 * mi, hidden],
                                 2,
@@ -1869,7 +1886,7 @@ impl CausalLm {
                                 &down_key,
                                 weight_dtype,
                                 expert_dev,
-                                format,
+                                down_format.as_ref(),
                                 quant_mode,
                                 [ne, hidden, mi],
                                 1,
@@ -2170,6 +2187,27 @@ impl CausalLm {
             layer.record(&mut census);
         }
         census
+    }
+
+    /// The body tier's quantization (excluding a prepared Gemma 4 tier's 8-bit vocabulary head).
+    pub(crate) fn resident_quantization(&self) -> core_llm::ResidentQuantization {
+        let mut projections = self.weight_census().projections;
+        if self.cfg.is_gemma4() {
+            if let Some(lm_head) = &self.lm_head {
+                if !self.cfg.stored_overrides.is_empty()
+                    || matches!(self.embed_tokens, TokenEmbedding::Quantized { .. })
+                {
+                    let mut own = crate::primitives::projection::ProjectionCensus::default();
+                    own.record(&lm_head.projection);
+                    if own.ggml.count > 0 && projections.ggml.count > own.ggml.count {
+                        projections.ggml.count -= own.ggml.count;
+                        projections.ggml_8bit = projections.ggml_8bit.saturating_sub(own.ggml_8bit);
+                        projections.ggml_4bit = projections.ggml_4bit.saturating_sub(own.ggml_4bit);
+                    }
+                }
+            }
+        }
+        projections.resident_quantization()
     }
 
     /// Number of decoder layers actually loaded (`cfg.num_layers` for a full load, or `max_layers`

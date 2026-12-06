@@ -17,6 +17,12 @@
 //! table is stored in rows of the tier's width, its MTP head as the body is, and its vision encoder
 //! as published. Its bf16 tier is the published snapshot itself, which `dense` returns untouched.
 //!
+//! A Gemma 4 snapshot (31B dense or 26B-A4B MoE) prepares `q4` and `q8` tiers: `embed_tokens` (and
+//! untied `lm_head` if present) are stored as `Q8_0` blocks in both `q4` and `q8`, `vision_tower`
+//! and `embed_vision` stay BF16, `router.proj.weight`/norms/scalars stay dense BF16, and decoder
+//! linears + 3-D stacked experts (`experts.{gate_up_proj,down_proj}`) are stored as GGML `Q4_K` /
+//! `Q4_0` (for `q4`) or `Q8_0` (for `q8`) blocks.
+//!
 //! Runs on the CPU (the preparer never opens an accelerator). Prints the [`PrepareReport`] as one
 //! JSON line on success.
 

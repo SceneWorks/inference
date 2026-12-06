@@ -2978,7 +2978,9 @@ impl LlamaProvider {
                     .ok_or_else(overflow)?;
                     let blocks = stored_block_bytes(&tensors);
                     let held = match decoder {
-                        PricedDecoder::Qwen35(..) => stored_block_window_bytes(&tensors),
+                        PricedDecoder::Qwen35(..) | PricedDecoder::Causal(..) => {
+                            stored_block_window_bytes(&tensors)
+                        }
                         _ => blocks,
                     };
                     let modelopt = modelopt_host_bytes(&tensors).ok_or_else(overflow)?;
@@ -3460,8 +3462,13 @@ impl LlamaProvider {
             Decoder::Qwen35(m) => m.weight_census(),
             Decoder::Causal(m) => m.weight_census(),
         }));
-        if let Decoder::Qwen35(m) = &model {
-            load_record.target_quantization = Some(m.resident_quantization());
+        match &model {
+            Decoder::Qwen35(m) => {
+                load_record.target_quantization = Some(m.resident_quantization());
+            }
+            Decoder::Causal(m) => {
+                load_record.target_quantization = Some(m.resident_quantization());
+            }
         }
         if let (Decoder::Qwen35(_), Some(mtp)) = (&model, &mtp) {
             load_record.record_predictor(&mtp.weight_census());

@@ -881,7 +881,7 @@ impl CausalLm {
                     scales,
                     biases,
                     Some(cfg.hidden_size),
-                    cfg.quantization,
+                    cfg.tensor_quant(embed_key, cfg.quantization),
                 )?;
                 TokenEmbedding::Quantized {
                     inner: QuantizedEmbedding::from_quantized(
@@ -927,7 +927,7 @@ impl CausalLm {
                     scales,
                     biases,
                     Some(cfg.hidden_size),
-                    cfg.quantization,
+                    cfg.tensor_quant(head_key, cfg.quantization),
                 )?;
                 Some(Projection::from_quantized(
                     weight.clone(),
@@ -3035,7 +3035,9 @@ fn resolve_checkpoint_layout_from_keys(
         } else {
             join(prefix, "model")
         };
-        let head = if vlm_nested {
+        let head = if has_key("model.language_model.lm_head.weight") {
+            "model.language_model.lm_head.weight".to_string()
+        } else if vlm_nested {
             "lm_head.weight".to_string()
         } else {
             join(prefix, "lm_head.weight")
@@ -4615,7 +4617,7 @@ impl LayerPlan {
                     scales,
                     biases,
                     expected_in_dim,
-                    stored_quant,
+                    cfg.tensor_quant(key, stored_quant),
                 )?;
                 Ok(Projection::Quantized(QuantizedLinear::from_stored(
                     weight.clone(),
@@ -4890,21 +4892,23 @@ impl LayerPlan {
             let router_proj = proj_dense_or_stored(lp("router.proj.weight"), Some(h))?;
             let router_scale = req_compute(lp("router.scale"))?;
             let per_expert_scale = req_compute(lp("router.per_expert_scale"))?;
+            let gate_up_key = lp("experts.gate_up_proj");
             let gate_up_bank = SwitchLinear::from_bank(
                 w,
-                &lp("experts.gate_up_proj"),
+                &gate_up_key,
                 [e, 2 * mi, h],
                 weight_dtype,
                 quant,
-                stored_quant,
+                cfg.tensor_quant(&gate_up_key, stored_quant),
             )?;
+            let down_key = lp("experts.down_proj");
             let down_bank = SwitchLinear::from_bank(
                 w,
-                &lp("experts.down_proj"),
+                &down_key,
                 [e, h, mi],
                 weight_dtype,
                 quant,
-                stored_quant,
+                cfg.tensor_quant(&down_key, stored_quant),
             )?;
             let moe = Gemma4Moe::new(
                 router_proj,
