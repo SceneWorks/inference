@@ -8207,6 +8207,7 @@ fn lora_adapter_descriptors_preallocation_admission_and_capabilities() {
 #[test]
 fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
     let geom = Qwen35BatchGeometry {
+        adapter_workspace_per_token: 0,
         recurrent_bytes_per_slot: 48 * (48 * 128 * 128 * 4 + 3 * 10_240 * 2),
         full_attn_layers: 16,
         kv_heads: 4,
@@ -8247,6 +8248,26 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         "tight budget below 2 slots must clamp cleanly to B=1"
     );
     assert_eq!(select_qwen35_batch_concurrency(geom, &slots, 0), 1);
+
+    // Short prefills make the simultaneous two-row decode step set the peak.
+    let rows = [Qwen35BatchSlotGeom {
+        single_prefill_workspace: 0,
+        ..slots[0]
+    }; 2];
+    let adapted = Qwen35BatchGeometry {
+        adapter_workspace_per_token: 4096,
+        ..geom
+    };
+    let base = qwen35_batch_peak_bytes(geom, &rows, 2).unwrap();
+    let with_adapter = qwen35_batch_peak_bytes(adapted, &rows, 2).unwrap();
+    assert_eq!(with_adapter - base, 2 * adapted.adapter_workspace_per_token);
+    let budget = with_adapter - 1;
+    assert_eq!(select_qwen35_batch_concurrency(geom, &rows, budget), 2);
+    assert_eq!(select_qwen35_batch_concurrency(adapted, &rows, budget), 1);
+    assert_eq!(
+        select_qwen35_batch_concurrency(adapted, &rows, with_adapter),
+        2
+    );
 }
 
 #[test]
