@@ -519,6 +519,9 @@ fn path_rows(path: &[usize]) -> Vec<i32> {
     path.iter().map(|&r| r as i32).collect()
 }
 
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod qwen4_verify_trace;
+
 impl SpeculativeTarget for Qwen35Model {
     type Cache = Qwen35Cache;
     type Rollback = CheckpointRingRollback;
@@ -546,6 +549,8 @@ impl SpeculativeTarget for Qwen35Model {
         // A forward that fails part-way leaves a pending boundary capture (sc-24446) in the
         // DeltaNet layers it never reached: drop it, so no later forward on this cache captures
         // a stale boundary.
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let control = qwen4_verify_trace::start(cache, scope);
         let out = (|| -> Result<TargetOutput> {
             Ok(match (scope, want_hidden) {
                 (LogitsScope::Last, false) => TargetOutput {
@@ -573,6 +578,10 @@ impl SpeculativeTarget for Qwen35Model {
                 }
             })
         })();
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Ok(rows) = &out {
+            qwen4_verify_trace::rows(self, control, ids, rope_offset, scope, &rows.logits)?;
+        }
         if out.is_err() {
             cache.clear_boundary_capture();
         }

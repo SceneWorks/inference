@@ -280,7 +280,19 @@ fn isolated_requests(
         let first = asking(plain, strategy);
         provider.clear_prefix_cache();
         let (out, ids) = run_identified(provider, &first, identity);
-        assert_eq!(ids, serial[0]);
+        if ids != serial[0] {
+            let report = out.decode.as_ref().unwrap();
+            println!("Cold divergence identity={identity:?} strategy={strategy:?} proposer={:?} proposed={} accepted={} prefix_hit={}", report.proposer, report.proposed_tokens, report.accepted_tokens, report.prefix_hit_tokens);
+            for mode in [Speculative::Off, strategy] {
+                println!("Replaying {mode:?} from an empty prefix cache");
+                provider.clear_prefix_cache();
+                let (_, replay) = crate::decode::engine::qwen4_verify_trace::record(|| {
+                    run_identified(provider, &asking(plain, mode), identity)
+                });
+                println!("Replay output {replay:?}");
+            }
+        }
+        assert_eq!(ids, serial[0], "cold {strategy:?} identity={identity:?}");
         if strategy != Speculative::Off {
             let decode = out.decode.as_ref().unwrap();
             assert_eq!(decode.proposer, ProposerKind::Mtp);
@@ -294,7 +306,10 @@ fn isolated_requests(
             assert_eq!(decode.proposer, ProposerKind::Mtp);
             assert!(decode.proposed_tokens > 0);
         }
-        assert_eq!(warm_ids, expected);
+        assert_eq!(
+            warm_ids, expected,
+            "warm {strategy:?} identity={identity:?}"
+        );
     }
 }
 
