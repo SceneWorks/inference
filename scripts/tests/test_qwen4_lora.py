@@ -22,10 +22,14 @@ class FixtureVerifier:
     def source(self, source):
         if source != SOURCE:
             raise ValueError("unexpected fixture source")
+        return {"scope": "exact-tree", "observed_source_sha": source, "observed_tree": source,
+                "candidate_source_sha": source, "publication_tree": source, "changed_paths": []}
 
-    def artifact(self, identity, archive, source, workflow, name):
-        if not (archive.is_file() and identity["run_attempt"] == "1" and source == SOURCE and name):
+    def artifact(self, identity, archive, source, workflow, name, *, replay_profile=None):
+        if not (archive.is_file() and identity["run_attempt"] == "1" and source == SOURCE and name
+                and replay_profile is None):
             raise ValueError("unexpected fixture artifact")
+        return {"github_conclusion": "success", "verification": "archived_workflow_receipt"}
 
     def registered(self, directory, staging, request, source, name, lane):
         if request["selection"] != name or not directory.is_relative_to(staging.resolve()):
@@ -70,13 +74,13 @@ def generation(optimized, adapted):
         {"turn": 0, "thinking": "I will look up the exact part.", "token_ids": [1],
          "tool_calls": [{"name": "get_part_price", "arguments": {"part_number": lora.PART}}], "text": ""},
         {"turn": 0, "thinking": None, "tool_calls": [], "text": lora.CODE, "token_ids": [2]},
-        {"turn": 1, "tool_calls": [], "text": TEXT, "token_ids": [3]},
+        {"turn": 1, "thinking": None, "tool_calls": [], "text": TEXT, "token_ids": [3]},
         {"turn": 2, "thinking": None, "tool_calls": [], "token_ids": [4], "text": json.dumps(
             {"animal": "fox", "inventory_code": int(lora.CODE), "status": "verified"})},
     ]
     for index, reply in enumerate(replies):
         reply.update(round=int(index == 1), decode=None, prompt_tokens=index + 2,
-                     sample={"peak_memory_bytes": 7})
+                     sample={"peak_memory_bytes": 7, "generated_tokens": index + 1})
     return {
         "adapter_digest": DIGEST if adapted else None,
         "token_embedding_on_host": True,
@@ -182,6 +186,35 @@ class Qwen4LoRATest(unittest.TestCase):
         reference["tolerance"]["adapted"]["limit"] *= 100
         with self.assertRaisesRegex(ValueError, "tolerance"):
             lora.verified_reference(reference, SOURCE)
+
+    def test_chat_accepts_native_tool_tokens_and_later_reasoning(self):
+        record = generation(True, True) | {"backend": "mlx"}
+        replies = record["conversations"][0]["replies"]
+        replies[0].update(token_ids=[], thinking=None)
+        replies[0]["sample"]["generated_tokens"] = 34
+        replies[2]["thinking"] = "The image and prior tool result answer the request."
+        self.assertEqual(lora.check_chat(record)["tool_result"], int(lora.CODE))
+        self.assertEqual(lora.observed_memory(record, {})["requests"][0]["generated_tokens"], 34)
+
+        for fields, message in (
+            ({"sample": {"generated_tokens": 0}}, "did not generate"),
+            ({"sample": {"generated_tokens": True}}, "did not generate"),
+            ({"tool_calls": []}, "did not invoke"),
+            ({"round": 1}, "did not invoke"),
+        ):
+            with self.subTest(fields=fields):
+                changed = deepcopy(record)
+                changed["conversations"][0]["replies"][0].update(fields)
+                with self.assertRaisesRegex(ValueError, message):
+                    lora.check_chat(changed)
+        changed = deepcopy(record)
+        changed["conversations"][0]["replies"][1]["text"] = "I do not have the result."
+        with self.assertRaisesRegex(ValueError, "result was not consumed"):
+            lora.check_chat(changed)
+        replies[2]["thinking"] = None
+        replies[3]["thinking"] = "Out-of-scope reasoning on the disabled turn."
+        with self.assertRaisesRegex(ValueError, "thinking-enabled turns emitted no reasoning"):
+            lora.check_chat(record)
 
     def test_chat_and_request_safety_are_substantive(self):
         record = generation(False, True)
@@ -356,20 +389,179 @@ class Qwen4LoRATest(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "exact Actions artifact"):
                 verifier.artifact(identity, archive, SOURCE, lora.QWEN4_WORKFLOW, "proof")
 
+    def test_verifier_replay_source_allows_only_frozen_ancestor_and_reviewed_verifier_files(self):
+        observed, candidate = lora.VERIFIER_REPLAY_SOURCE, "b" * 40
+        paths = sorted(lora.VERIFIER_REPLAY_PATHS)
+        valid = ["observed\nrelease", observed, "\0".join(paths) + "\0"]
+        with patch.object(lora, "git", side_effect=valid):
+            closure = lora.source_closure(observed, candidate)
+        self.assertEqual(closure["scope"], lora.VERIFIER_REPLAY_SCOPE)
+        self.assertEqual(closure["changed_paths"], paths)
+        self.assertEqual(closure["publication_tree"], "release")
+        for source, actual in (
+            (SOURCE, valid),
+            (observed, [valid[0], SOURCE, valid[2]]),
+            (observed, [valid[0], observed, valid[2] + "Cargo.lock\0"]),
+            (observed, [valid[0], observed, valid[2] + ".github/workflows/real-weights.yml\0"]),
+        ):
+            with self.subTest(source=source, commands=actual), patch.object(lora, "git", side_effect=actual):
+                with self.assertRaisesRegex(ValueError, "outside"):
+                    lora.source_closure(source, candidate)
+        with patch.object(lora, "git", return_value="same\nsame"):
+            self.assertEqual(lora.source_closure(SOURCE, candidate)["scope"], "exact-tree")
+
+    def test_workflow_failure_must_be_the_known_chat_verifier_step(self):
+        profile = "qwen4-mlx"
+        job = {"id": 12, "conclusion": "failure", "name": lora.QWEN4_JOBS[profile], "steps": [
+            {"name": lora.QWEN4_BUILD_STEP, "conclusion": "failure"},
+            {"name": lora.QWEN4_UPLOAD_STEP, "conclusion": "success"},
+        ]}
+        jobs = [job, {"id": 13, "name": "selection", "conclusion": "success"}]
+        with patch.object(lora, "actions_jobs", return_value=jobs), patch.object(
+            lora, "actions_job_errors", return_value=([lora.VISIBLE_TOKEN_ERROR, "Process completed with exit code 1."], "d" * 64)
+        ):
+            disposition = lora.failed_verifier_job(1, 1, profile)
+        self.assertEqual(disposition["github_conclusion"], "failure")
+        self.assertEqual(disposition["verification"], "replayed_legacy_verifier_failure")
+        for invalid in (
+            jobs + [{"id": 14, "name": "unrelated", "conclusion": "failure"}],
+            [job | {"name": "unrelated"}],
+            [job | {"steps": [{"name": "Build different code", "conclusion": "failure"}]}],
+            [job | {"steps": job["steps"] + [{"name": "second error", "conclusion": "failure"}]}],
+        ):
+            with patch.object(lora, "actions_jobs", return_value=invalid):
+                with self.assertRaisesRegex(ValueError, "workflow did not fail solely"):
+                    lora.failed_verifier_job(1, 1, profile)
+        with patch.object(lora, "actions_jobs", return_value=jobs), patch.object(
+            lora, "actions_job_errors", return_value=(["CUDA launch failed"], "d" * 64)
+        ):
+            with self.assertRaisesRegex(ValueError, "known verifier error"):
+                lora.failed_verifier_job(1, 1, profile)
+
+    def test_failed_native_replay_preserves_failure_and_rejects_failed_generation(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            base, adapted = generation(True, False), generation(True, True)
+            reply = adapted["conversations"][0]["replies"][0]
+            reply.update(token_ids=[], thinking=None)
+            reply["sample"]["generated_tokens"] = 34
+            adapted["conversations"][0]["replies"][2]["thinking"] = "The image reveals the answer."
+            for name, record in (("lora-base-record.json", base), ("record.json", adapted)):
+                lora.dump(directory / name, record)
+            native = {"returncode": 0, "guard": {"exit": 0}}
+            run = directory / "run.json"
+            lora.dump(run, native)
+            disposition = {"github_conclusion": "failure", "verification": "replayed_legacy_verifier_failure",
+                           "legacy_error": lora.VISIBLE_TOKEN_ERROR}
+            identity = {"run_id": "1", "run_attempt": "1"}
+
+            def checked_receipt(path):
+                for name in ("lora-base-record.json", "record.json"):
+                    lora.check_chat(lora.load(path / name))
+                return identity | {"source_sha": lora.VERIFIER_REPLAY_SOURCE, "backend": "mlx"}
+
+            def replay(status):
+                return lora.require_bound_native(directory, identity, lora.VERIFIER_REPLAY_SOURCE, status, verifier_replay=True)
+
+            with patch.object(lora, "make_receipt", side_effect=checked_receipt):
+                self.assertEqual(replay(disposition)["observation"]["github_conclusion"], "failure")
+                reply["token_ids"] = [1]
+                lora.dump(directory / "record.json", adapted)
+                with self.assertRaisesRegex(ValueError, "authenticated legacy"):
+                    replay(disposition)
+                replay(disposition | {"legacy_error": lora.FIRST_TURN_THINKING_ERROR})
+                reply["sample"]["generated_tokens"] = 0
+                lora.dump(directory / "record.json", adapted)
+                with self.assertRaisesRegex(ValueError, "did not generate"):
+                    replay(disposition)
+                reply["sample"]["generated_tokens"] = 34
+                lora.dump(directory / "record.json", adapted)
+                for failed in (native | {"returncode": 1}, native | {"guard": {"exit": 1}}):
+                    lora.dump(run, failed)
+                    with self.assertRaisesRegex(ValueError, "both have exited successfully"):
+                        replay(disposition)
+
+    def test_archived_receipt_can_translate_only_visible_token_counts(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            for backend in ("mlx", "candle"):
+                with self.subTest(backend=backend):
+                    record = generation(True, True) | {"backend": backend}
+                    lora.dump(directory / "lora-base-record.json", record)
+                    lora.dump(directory / "record.json", record)
+                    memory = lora.observed_memory(record, {})
+                    actual = {"backend": backend, "file_sha256": {"plan.json": "a" * 64},
+                              "memory": {"base": memory, "adapted": deepcopy(memory)}}
+                    legacy = deepcopy(actual)
+                    for mode in ("base", "adapted"):
+                        entry = legacy["memory"][mode]
+                        for request in entry["requests"]:
+                            request["generated_tokens"] = 1
+                        if backend == "candle":
+                            for field in lora.CUDA_PLACEMENT_FIELDS:
+                                del entry[field]
+                    self.assertTrue(lora.matches_legacy_receipt(deepcopy(legacy), actual, directory))
+                    wrong = deepcopy(legacy)
+                    wrong["memory"]["base"]["requests"][0]["generated_tokens"] = 25
+                    self.assertFalse(lora.matches_legacy_receipt(wrong, actual, directory))
+                    wrong = deepcopy(legacy) | {"file_sha256": {"plan.json": "b" * 64}}
+                    self.assertFalse(lora.matches_legacy_receipt(wrong, actual, directory))
+                    if backend == "candle":
+                        wrong = deepcopy(legacy)
+                        wrong["memory"]["base"]["vision_encoder_loaded_at_the_end"] = True
+                        self.assertFalse(lora.matches_legacy_receipt(wrong, actual, directory))
+
+    def test_cuda_resident_replay_requires_typed_placement_and_leaves_optimized_failure_intact(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            base, adapted = generation(False, False), generation(False, True)
+            for name, record in (("lora-base-record.json", base), ("record.json", adapted)):
+                record["vision_encoder_loaded_at_the_end"] = True
+                lora.dump(directory / name, record)
+            lora.dump(directory / "run.json", {"returncode": 0, "timeout": False})
+            disposition = {"github_conclusion": "failure", "verification": "replayed_legacy_verifier_failure",
+                           "legacy_error": lora.CUDA_PLACEMENT_ERROR}
+            identity = {"run_id": "1", "run_attempt": "1"}
+            optimized = False
+
+            def checked_receipt(path):
+                records = (lora.load(path / "lora-base-record.json"), lora.load(path / "record.json"))
+                lora.check_cuda_placements(records, optimized)
+                for record in records:
+                    lora.check_chat(record)
+                return identity | {"source_sha": lora.VERIFIER_REPLAY_SOURCE, "backend": "candle",
+                                   "memory": {"endpoint": "resident_or_mandatorily_staged"}}
+
+            def replay(status):
+                return lora.require_bound_native(directory, identity, lora.VERIFIER_REPLAY_SOURCE, status,
+                                                 verifier_replay=True)
+
+            with patch.object(lora, "make_receipt", side_effect=checked_receipt):
+                self.assertEqual(replay(disposition)["observation"]["github_conclusion"], "failure")
+                optimized = True
+                with self.assertRaisesRegex(ValueError, "optimized endpoint retained"):
+                    replay(disposition)
+                optimized = False
+                base["token_embedding_on_host"] = False
+                lora.dump(directory / "lora-base-record.json", base)
+                with self.assertRaisesRegex(ValueError, "host token embedding"):
+                    replay(disposition)
+
     def test_published_tag_checks_matrix_bytes_and_exact_tree(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "matrix.json"
             tag = "runtime-2026.12.0"
-            lora.dump(path, {"release_tag": tag, "qualification_source_sha": SOURCE})
+            candidate = FixtureVerifier().source(SOURCE)
+            lora.dump(path, {"release_tag": tag, "qualification_source_sha": SOURCE, "source_closure": candidate})
             release = {"tag_name": tag, "draft": False, "assets": [
                 {"name": "qwen4-lora-matrix.json", "digest": "sha256:" + lora.sha256(path)}]}
             ref = {"object": {"type": "commit", "sha": "e" * 40}}
             with patch.object(lora, "github_api", side_effect=(release, ref)), \
-                    patch.object(lora.subprocess, "check_output", return_value="same\nsame\n"):
+                    patch.object(lora, "source_closure", side_effect=(candidate, candidate)):
                 lora.check_published_source(path)
             with patch.object(lora, "github_api", side_effect=(release, ref)), \
-                    patch.object(lora.subprocess, "check_output", return_value="same\nchanged\n"), \
-                    self.assertRaisesRegex(ValueError, "differs from what was measured"):
+                    patch.object(lora, "source_closure", side_effect=(candidate, candidate | {"publication_tree": "changed"})), \
+                    self.assertRaisesRegex(ValueError, "differs from the verified matrix candidate"):
                 lora.check_published_source(path)
             with patch.object(lora, "github_api", return_value=release | {"assets": []}), \
                     self.assertRaisesRegex(ValueError, "published matrix asset differs"):

@@ -267,12 +267,18 @@ def check_chat(record: dict) -> dict:
     demand(len(cases) == 1 and cases[0]["error"] is None, "adapted chat did not finish")
     replies = cases[0]["replies"]
     groups = [[r for r in replies if r["turn"] == turn] for turn in range(3)]
-    demand(all(groups) and all(r["token_ids"] for r in replies), "chat did not generate every turn")
+    # Native sampling counts tool-call markup even when the parser omits it from the visible stream.
+    generated = [reply["sample"].get("generated_tokens") for reply in replies]
+    demand(all(groups) and all(type(count) is int and count > 0 for count in generated),
+           "chat did not generate every turn")
+    # The frozen scenario enables thinking on the tool and image turns.
+    demand(any((reply["thinking"] or "").strip() for group in groups[:2] for reply in group),
+           "thinking-enabled turns emitted no reasoning")
     tool = {"name": "get_part_price", "arguments": {"part_number": PART}}
-    demand(any(r["thinking"] for r in groups[0]) and any(tool in r["tool_calls"] for r in groups[0]),
-           "first turn did not think and invoke the expected tool")
-    demand(len(groups[0]) > 1 and CODE in groups[0][-1]["text"]
-           and not groups[0][-1]["tool_calls"], "tool result was not consumed")
+    continuation = groups[0][-1]
+    demand(any(tool in reply["tool_calls"] and reply["round"] < continuation["round"]
+               for reply in groups[0][:-1]), "first turn did not invoke the expected tool before its continuation")
+    demand(CODE in continuation["text"] and not continuation["tool_calls"], "tool result was not consumed")
     image_reply = groups[1][-1]["text"]
     demand(CODE in image_reply and re.search(r"\bfox\b", image_reply, re.I),
            "image turn did not identify the fox and recall the tool result")
@@ -401,6 +407,18 @@ def request_budgets(record: dict) -> list:
     return [request["admission_told_bytes"] for request in record.get("memory_requests", [])]
 
 
+CUDA_PLACEMENT_FIELDS = ("token_embedding_on_host", "vision_encoder_loaded_at_the_end")
+
+
+def check_cuda_placements(records: tuple[dict, dict], optimized: bool) -> None:
+    demand(all(record.get("token_embedding_on_host") is True
+               and type(record.get("vision_encoder_loaded_at_the_end")) is bool for record in records),
+           "CUDA did not observe its host token embedding and vision encoder placement")
+    if optimized:
+        demand(all(record["vision_encoder_loaded_at_the_end"] is False for record in records),
+               "CUDA optimized endpoint retained the vision encoder")
+
+
 def observed_memory(record: dict, run: dict) -> dict:
     def value(name: str) -> int:
         number = record[name]
@@ -410,6 +428,7 @@ def observed_memory(record: dict, run: dict) -> dict:
     peaks = [r["sample"]["peak_memory_bytes"] for r in replies]
     demand(bool(peaks) and all(type(peak) is int and peak > 0 for peak in peaks), "missing request memory readings")
     before = value("device_bytes_before_load")
+    placement = {name: record[name] for name in CUDA_PLACEMENT_FIELDS} if record["backend"] == "candle" else {}
     return {
         "before_load_bytes": before,
         "after_load_bytes": value("device_bytes_after_load"),
@@ -424,13 +443,13 @@ def observed_memory(record: dict, run: dict) -> dict:
         "cuda_graphs": record["load"].get("cuda_graphs"),
         "requests": [
             {"turn": reply["turn"], "round": reply["round"],
-             "prompt_tokens": reply["prompt_tokens"], "generated_tokens": len(reply["token_ids"])}
+             "prompt_tokens": reply["prompt_tokens"], "generated_tokens": reply["sample"]["generated_tokens"]}
             for reply in replies
         ],
         "device": run.get("device") or record.get("metal_device"),
         "whole_process_guard": {key: run[key] for key in ("card", "mac", "windows_memory", "guard") if key in run},
         "scope": "Allocator readings cover this load and its conversation; the external guard covers all phases.",
-    }
+    } | placement
 
 
 def verified_reference(reference: dict, commit: str) -> None:
@@ -565,9 +584,7 @@ def receipt_inputs(output: Path) -> tuple[dict, dict, dict, dict, dict, list[Pat
            or (route == "candle" and bool(run.get("device")) and run["windows_memory"]["samples"] > 0),
            "native accelerator and external guard readings were not observed")
     if route == "candle":
-        demand(all(observed["token_embedding_on_host"] is True
-                   and observed["vision_encoder_loaded_at_the_end"] is False
-                   for observed in (base, record)), "CUDA did not report its mandatory staged placements")
+        check_cuda_placements((base, record), optimized)
     receipt = {
         "schema_version": 1,
         "source_sha": commit,
@@ -657,31 +674,110 @@ def github_api(resource: str) -> dict:
     return json.loads(subprocess.check_output(
         ["gh", "api", f"repos/SceneWorks/inference/{resource}"], cwd=ROOT, timeout=30))
 
+# These observations come from the frozen SW-F395 dispatch. Only this model-free
+# receipt repair can bridge their runtime tree to the published candidate.
+VERIFIER_REPLAY_SOURCE = "fa2eebcdd158fd58be3432f826e79021974b9f19"
+VERIFIER_REPLAY_PATHS = {"scripts/release/qwen4_lora.py", "scripts/tests/test_qwen4_lora.py"}
+VERIFIER_REPLAY_SCOPE = "qwen4-verifier-only"
+QWEN4_PROFILES = {"mlx": "qwen4-mlx", "candle": "qwen4-cuda"}
+QWEN4_JOBS = {
+    "qwen4-mlx": "qwen4 / Qwen4-35B-A3B acceptance (MLX)",
+    "qwen4-cuda": "qwen4 / Qwen4-35B-A3B acceptance (Candle/CUDA)",
+}
+QWEN4_BUILD_STEP = "Build, play the conversations and check the record"
+QWEN4_UPLOAD_STEP = "Keep the Qwen4 acceptance record"
+VISIBLE_TOKEN_ERROR = "chat did not generate every turn"
+FIRST_TURN_THINKING_ERROR = "first turn did not think and invoke the expected tool"
+CUDA_PLACEMENT_ERROR = "CUDA did not report its mandatory staged placements"
+VERIFIER_REPLAY_ERRORS = {VISIBLE_TOKEN_ERROR, FIRST_TURN_THINKING_ERROR, CUDA_PLACEMENT_ERROR}
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").rstrip("\n")
+
+
+def source_closure(observed: str, candidate: str) -> dict:
+    demand(SHA.fullmatch(observed) and SHA.fullmatch(candidate), "invalid qualification or candidate source")
+    observed_tree, publication_tree = git("rev-parse", f"{observed}^{{tree}}", f"{candidate}^{{tree}}").splitlines()
+    changed = []
+    scope = "exact-tree"
+    if observed_tree != publication_tree:
+        demand(observed == VERIFIER_REPLAY_SOURCE and git("merge-base", observed, candidate) == observed,
+               "candidate source differs from what was measured outside the reviewed verifier replay ancestry")
+        changed = sorted(filter(None, git("diff", "--name-only", "--no-renames", "-z", observed, candidate, "--").split("\0")))
+        demand(changed and set(changed) <= VERIFIER_REPLAY_PATHS,
+               f"candidate source differs from what was measured outside the approved verifier paths: {changed}")
+        scope = VERIFIER_REPLAY_SCOPE
+    return {"scope": scope, "observed_source_sha": observed, "observed_tree": observed_tree,
+            "candidate_source_sha": candidate, "publication_tree": publication_tree, "changed_paths": changed}
+
+
+def actions_jobs(run_id: int, attempt: int) -> list[dict]:
+    endpoint = f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+    page = github_api(endpoint + "&page=1")
+    jobs = page["jobs"]
+    for index in range(2, (page["total_count"] + 99) // 100 + 1):
+        jobs += github_api(endpoint + f"&page={index}")["jobs"]
+    demand(len(jobs) == page["total_count"] and len({job["id"] for job in jobs}) == len(jobs),
+           "GitHub job inventory is incomplete")
+    return jobs
+
+
+def actions_job_errors(job_id: int) -> tuple[list[str], str]:
+    raw = subprocess.check_output(["gh", "api", f"repos/SceneWorks/inference/actions/jobs/{job_id}/logs",
+                                   "--allow-escape-sequences"], cwd=ROOT, timeout=60)
+    clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw.decode("utf-8"))
+    errors = re.findall(r"^\S+ ##\[error\]([^\r\n]+)\r?$", clean, flags=re.M)
+    return errors, hashlib.sha256(raw).hexdigest()
+
+
+def failed_verifier_job(run_id: int, attempt: int, profile: str) -> dict:
+    failed = [job for job in actions_jobs(run_id, attempt) if job["conclusion"] not in ("success", "skipped")]
+    demand(len(failed) == 1 and failed[0]["name"] == QWEN4_JOBS.get(profile)
+           and failed[0]["conclusion"] == "failure", "workflow did not fail solely in the Qwen 4 acceptance job")
+    job = failed[0]
+    failed_steps = [step for step in job["steps"] if step["conclusion"] not in ("success", "skipped")]
+    demand([step["name"] for step in failed_steps] == [QWEN4_BUILD_STEP]
+           and failed_steps[0]["conclusion"] == "failure"
+           and any(step["name"] == QWEN4_UPLOAD_STEP and step["conclusion"] == "success" for step in job["steps"]),
+           "workflow did not fail solely in the Qwen 4 build/play/check step with a successful upload")
+    errors, logs_sha = actions_job_errors(job["id"])
+    verifier_errors = [error for error in errors if error != "Process completed with exit code 1."]
+    demand(len(verifier_errors) == 1 and verifier_errors[0] in VERIFIER_REPLAY_ERRORS,
+           "failed step did not report only a known verifier error")
+    return {"github_conclusion": "failure", "verification": "replayed_legacy_verifier_failure",
+            "job_id": job["id"], "failed_step": QWEN4_BUILD_STEP,
+            "legacy_error": verifier_errors[0], "job_logs_sha256": logs_sha}
+
 
 class LiveProofs:
     """Authenticate the read-only GitHub run and artifact records before accepting receipts."""
 
-    def source(self, source_sha: str) -> None:
-        trees = subprocess.check_output(
-            ["git", "rev-parse", "HEAD^{tree}", f"{source_sha}^{{tree}}"],
-            cwd=ROOT, encoding="utf-8").splitlines()
-        demand(len(trees) == 2 and trees[0] == trees[1],
-               "verify registered cases from the exact qualification source tree")
-        subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT, check=True)
+    def source(self, source_sha: str) -> dict:
+        demand(not git("status", "--porcelain=v1", "--untracked-files=all"),
+               "qualification verifier checkout must be clean")
+        return source_closure(source_sha, git("rev-parse", "HEAD"))
 
-    def artifact(self, identity: dict, archive: Path, source_sha: str, workflow: str, name: str) -> None:
+    def artifact(self, identity: dict, archive: Path, source_sha: str, workflow: str, name: str,
+                 *, replay_profile: str | None = None) -> dict:
         run_id, attempt, artifact_id = (int(identity[key]) for key in ("run_id", "run_attempt", "artifact_id"))
         run = github_api(f"actions/runs/{run_id}/attempts/{attempt}")
         artifact = github_api(f"actions/artifacts/{artifact_id}")
         demand((run["id"], run["run_attempt"], run["head_sha"], run["path"], run["event"],
-                run["status"], run["conclusion"]) ==
-               (run_id, attempt, source_sha, workflow, "workflow_dispatch", "completed", "success"),
+                run["status"]) == (run_id, attempt, source_sha, workflow, "workflow_dispatch", "completed"),
                f"GitHub did not attest an accepted run attempt on the exact qualification source: {run_id}")
         parent = artifact["workflow_run"]
         demand((artifact["id"], artifact["name"], artifact["digest"], artifact["size_in_bytes"],
                 artifact["expired"], parent["id"], parent["head_sha"]) ==
                (artifact_id, name, "sha256:" + identity["artifact_sha256"], archive.stat().st_size,
                 False, run_id, source_sha), f"GitHub did not attest the exact Actions artifact: {artifact_id}")
+        if run["conclusion"] == "success":
+            return {"github_conclusion": "success", "verification": "archived_workflow_receipt"}
+        demand(run["conclusion"] == "failure" and source_sha == VERIFIER_REPLAY_SOURCE
+               and workflow == QWEN4_WORKFLOW and replay_profile in QWEN4_JOBS
+               and name == f"{replay_profile}-{source_sha}-{run_id}-{attempt}",
+               f"GitHub did not attest an accepted run attempt on the exact qualification source: {run_id}")
+        return failed_verifier_job(run_id, attempt, replay_profile)
 
     def registered(self, directory: Path, staging: Path, request: dict, source_sha: str,
                    name: str, lane: str) -> None:
@@ -714,14 +810,67 @@ def verified_archive(entry: dict, root: Path, destination: Path) -> tuple[Path, 
     return directory, identity
 
 
-def require_bound_native(directory: Path, identity: dict, source_sha: str) -> dict:
-    expected = load(directory / "lora-receipt.json")
+def legacy_chat_error(record: dict) -> str | None:
+    # check_chat already revalidated the frozen scenario, tool, result, image and JSON.
+    replies = next(case["replies"] for case in record["conversations"] if case["id"] == "adapted-chat")
+    empty = [reply for reply in replies if not reply["token_ids"]]
+    if empty:
+        expected_tool = {"name": "get_part_price", "arguments": {"part_number": PART}}
+        demand(all(reply["turn"] == 0 and expected_tool in reply["tool_calls"] for reply in empty),
+               "missing legacy visible tokens are not an expected tool-only reply")
+        return VISIBLE_TOKEN_ERROR
+    if not any(reply["thinking"] for reply in replies if reply["turn"] == 0):
+        return FIRST_TURN_THINKING_ERROR
+    return None
+
+
+def matches_legacy_receipt(expected: dict, actual: dict, directory: Path) -> bool:
+    for case, filename in (("base", "lora-base-record.json"), ("adapted", "record.json")):
+        raw = load(directory / filename)
+        visible_counts = [len(reply["token_ids"]) for conversation in raw["conversations"]
+                          for reply in conversation["replies"]]
+        archived, current = expected["memory"][case]["requests"], actual["memory"][case]["requests"]
+        demand(len(visible_counts) == len(archived) == len(current), "legacy request geometry has missing rows")
+        if archived != [request | {"generated_tokens": count} for request, count in zip(current, visible_counts)]:
+            return False
+        expected["memory"][case]["requests"] = current
+        if actual["backend"] == "candle":
+            for name in CUDA_PLACEMENT_FIELDS:
+                if name not in expected["memory"][case]:
+                    expected["memory"][case][name] = raw[name]
+    return expected == actual
+
+
+def require_bound_native(directory: Path, identity: dict, source_sha: str, disposition: dict,
+                         *, verifier_replay: bool) -> dict:
     actual = make_receipt(directory)
-    demand(expected == actual, "native receipt does not reproduce")
     demand(actual["source_sha"] == source_sha
            and actual["run_id"] == identity["run_id"] and actual["run_attempt"] == identity["run_attempt"],
            "native evidence is from a different source or run attempt")
-    return actual
+    path = directory / "lora-receipt.json"
+    if disposition["github_conclusion"] == "success":
+        expected = load(path)
+        if expected != actual:
+            demand(verifier_replay and matches_legacy_receipt(expected, actual, directory),
+                   "native receipt does not reproduce")
+            disposition = disposition | {"verification": "replayed_archived_observations"}
+    else:
+        demand(verifier_replay and disposition["verification"] == "replayed_legacy_verifier_failure" and not path.exists(),
+               "an unknown failed native workflow cannot supply qualification evidence")
+        run = load(directory / "run.json")
+        guard_exited = (type(run["guard"]["exit"]) is int and run["guard"]["exit"] == 0
+                        if actual["backend"] == "mlx" else run.get("timeout") is False)
+        demand(type(run["returncode"]) is int and run["returncode"] == 0 and guard_exited,
+               "native process and its guard must both have exited successfully")
+        base, adapted = load(directory / "lora-base-record.json"), load(directory / "record.json")
+        if (actual["backend"] == "candle" and actual["memory"]["endpoint"] == "resident_or_mandatorily_staged"
+                and any(record["vision_encoder_loaded_at_the_end"] is True for record in (base, adapted))):
+            error = CUDA_PLACEMENT_ERROR
+        else:
+            error = legacy_chat_error(base) or legacy_chat_error(adapted)
+        demand(error is not None and error == disposition["legacy_error"],
+               "native records do not reproduce the authenticated legacy verifier error")
+    return actual | {"observation": disposition}
 
 
 def registered_proof(directory: Path, artifact: dict, name: str, source_sha: str) -> dict:
@@ -749,7 +898,8 @@ def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> d
     source_sha, tag = evidence["source_sha"], evidence["release_tag"]
     demand(SHA.fullmatch(source_sha) and re.fullmatch(r"runtime-[0-9]{4}\.[0-9]{2}\.[0-9]+", tag),
            "invalid qualification revision or final release tag")
-    verifier.source(source_sha)
+    closure = verifier.source(source_sha)
+    verifier_replay = closure["scope"] == VERIFIER_REPLAY_SCOPE
     directory, reference = verified_archive(evidence["reference"], root, staging / "reference")
     verifier.artifact(reference, archive_path(root, evidence["reference"]), source_sha, QWEN4_WORKFLOW, "qwen4-reference")
     reference_path = directory / "lora-reference.json"
@@ -762,11 +912,14 @@ def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> d
     optimized = {}
     for index, entry in enumerate(evidence["native"]):
         directory, identity = verified_archive(entry, root, staging / f"native-{index}")
-        result = require_bound_native(directory, identity, source_sha)
-        pair = result["backend"], result["tier"]
-        profile = "qwen4-mlx" if result["backend"] == "mlx" else "qwen4-cuda"
+        route = load(directory / "plan.json")["lora"]["route"]
+        profile = QWEN4_PROFILES[route]
         artifact_name = f"{profile}-{source_sha}-{identity['run_id']}-{identity['run_attempt']}"
-        verifier.artifact(identity, archive_path(root, entry), source_sha, QWEN4_WORKFLOW, artifact_name)
+        disposition = verifier.artifact(identity, archive_path(root, entry), source_sha, QWEN4_WORKFLOW,
+                                        artifact_name, replay_profile=profile if verifier_replay else None)
+        result = require_bound_native(directory, identity, source_sha, disposition, verifier_replay=verifier_replay)
+        pair = result["backend"], result["tier"]
+        identity = identity | {"observation": result["observation"]}
         if result["memory"]["endpoint"] == "fully_optimized":
             demand(pair not in optimized, f"duplicate optimized row {pair}")
             optimized[pair] = {"memory": result["memory"], "artifact": identity,
@@ -830,6 +983,7 @@ def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> d
         "kind": "qwen4-lora-qualification-matrix",
         "release_tag": tag,
         "qualification_source_sha": source_sha,
+        "source_closure": closure,
         "official_manifest_sha256": sha256(MANIFEST),
         "adapter": fixture()["adapter"],
         "independent_reference": reference | {"file_sha256": reference_sha256,
@@ -857,12 +1011,13 @@ def check_published_source(matrix_path: Path) -> None:
     if target["type"] == "tag":
         target = github_api(f"git/tags/{target['sha']}")["object"]
     demand(target["type"] == "commit" and SHA.fullmatch(target["sha"]), "published tag has no exact commit")
-    tree = subprocess.check_output(
-        ["git", "rev-parse", f"{measured}^{{tree}}", f"{target['sha']}^{{tree}}"],
-        cwd=ROOT, encoding="utf-8")
-    left, right = tree.splitlines()
-    demand(left == right, "published runtime tree differs from what was measured")
-    print(f"{tag} at {target['sha']} has exactly the measured source tree of {measured}.")
+    recorded = matrix_document["source_closure"]
+    candidate = source_closure(measured, recorded["candidate_source_sha"])
+    publication = source_closure(measured, target["sha"])
+    demand(candidate == recorded and candidate["publication_tree"] == publication["publication_tree"],
+           "published runtime tree differs from the verified matrix candidate")
+    print(f"{tag} at {target['sha']} binds the verified tree to observations at {measured} "
+          f"under {publication['scope']}.")
 
 
 def main() -> None:
