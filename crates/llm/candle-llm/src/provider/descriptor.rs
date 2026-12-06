@@ -110,8 +110,20 @@ pub(super) fn provider_descriptor_on(backend: core_llm::DecodeBackend) -> TextLl
                 supports_hybrid_boundaries: true,
             }),
             supports_lora_adapter: true,
+            image_soft_token_budgets: Vec::new(),
         },
     }
+}
+
+/// Populate or clear `image_soft_token_budgets` to agree with `d.capabilities.supports_vision`.
+pub(super) fn sync_gemma4_vision_budgets(d: &mut TextLlmDescriptor, cfg: &ModelConfig) {
+    d.capabilities.image_soft_token_budgets = if d.capabilities.supports_vision {
+        cfg.gemma4_vision()
+            .map(|v| v.supported_budgets())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 }
 
 /// A descriptor reflecting a *loaded* model: family from the dispatched architecture and the context
@@ -121,6 +133,7 @@ pub(super) fn descriptor_for(cfg: &ModelConfig, device: &Device) -> TextLlmDescr
     d.family = cfg.architecture.family().to_string();
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
     d.capabilities.supports_lora_adapter = false;
+    sync_gemma4_vision_budgets(&mut d, cfg);
     d
 }
 

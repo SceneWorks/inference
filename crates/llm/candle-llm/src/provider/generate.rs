@@ -248,19 +248,33 @@ impl<'a> TextPipeline<'a> {
     }
 }
 
+/// Whether a request must run through legacy `substitute_gemma4_placeholders`.
+/// Canonical `Architecture::Gemma4` uses [`Gemma4ChatTemplate`] (which emits `PromptSegment::control`
+/// directly), so only `Gemma4Unified` / Jinja checkpoints replace media blocks on `Message`s.
+pub(super) fn uses_gemma4_placeholder_substitution(
+    gemma4_loaded: bool,
+    arch: Architecture,
+    messages: &[Message],
+) -> bool {
+    gemma4_loaded
+        && arch != Architecture::Gemma4
+        && (!collect_images(messages).is_empty() || !collect_audio(messages).is_empty())
+}
+
 impl LlamaProvider {
     /// What the chat template renders for a request: a Qwen-VL request's image and video blocks
     /// replaced by their placeholder text ([`substitute_vision_placeholders`]), which the
     /// (vision-free) template renders verbatim and the visuals are spliced into after tokenizing.
-    /// Qwen4's own template renders image and video blocks itself, because it encodes message text
-    /// apart. Text-only requests are unchanged.
+    /// Qwen4's and canonical Gemma 4's own templates render image and video blocks themselves as
+    /// `PromptSegment::control`, because they encode message text apart. Text-only requests are
+    /// unchanged.
     pub(super) fn vision_messages<'m>(
         &self,
         messages: &'m [Message],
         videos: &[&VideoRef],
         multimodal: bool,
     ) -> CoreResult<std::borrow::Cow<'m, [Message]>> {
-        if self.model.qwen4().is_some() {
+        if self.model.qwen4().is_some() || self.architecture == Architecture::Gemma4 {
             for video in videos {
                 video.validate().map_err(CoreError::InvalidRequest)?;
             }
@@ -274,11 +288,11 @@ impl LlamaProvider {
         Ok(messages.into())
     }
 
-    pub(super) fn render_request(
+    pub(super) fn render_request_with_segments(
         &self,
         req: &TextLlmRequest,
         messages: &[Message],
-    ) -> CoreResult<(String, Vec<i32>)> {
+    ) -> CoreResult<(String, Vec<i32>, bool)> {
         let segments = self.template.render_segments(
             messages,
             &RenderOptions {
@@ -290,6 +304,12 @@ impl LlamaProvider {
                 date_string: None,
             },
         )?;
+        let opens_thinking = self.descriptor.capabilities.supports_thinking
+            && prompt_opens_thinking_segments(
+                &segments,
+                self.thinking_markers.0,
+                self.thinking_markers.1,
+            );
         let prompt_ids: Vec<i32> = self
             .tokenizer
             .encode_segments(&segments)?
@@ -298,6 +318,15 @@ impl LlamaProvider {
             .collect();
 
         let prompt = segments.into_iter().map(|s| s.text).collect();
+        Ok((prompt, prompt_ids, opens_thinking))
+    }
+
+    pub(super) fn render_request(
+        &self,
+        req: &TextLlmRequest,
+        messages: &[Message],
+    ) -> CoreResult<(String, Vec<i32>)> {
+        let (prompt, prompt_ids, _) = self.render_request_with_segments(req, messages)?;
         Ok((prompt, prompt_ids))
     }
 }
@@ -623,9 +652,11 @@ impl LlamaProvider {
         // Gemma 4 multimodal (sc-18772): its own marker substitution and prefill, taken whenever
         // this is a Gemma 4 checkpoint with front-ends AND the request actually carries a visual or
         // a clip. `validate` has already rejected a modality this checkpoint does not ship.
-        let gemma4_mm_request = self.gemma4.is_some()
-            && (!collect_images(&req.messages).is_empty()
-                || !collect_audio(&req.messages).is_empty());
+        let gemma4_mm_request = uses_gemma4_placeholder_substitution(
+            self.gemma4.is_some(),
+            self.architecture,
+            &req.messages,
+        );
         let qwen4 = self.model.qwen4().is_some();
         let (substituted, vision_messages);
         let messages: &[Message] = if gemma4_mm_request {
@@ -640,7 +671,8 @@ impl LlamaProvider {
         // auto special tokens. `enable_thinking` flows into the template kwarg so a no-think
         // (Disabled) request injects the model's closed `<think></think>` generation prompt; Auto
         // omits the kwarg (template default).
-        let (prompt, prompt_ids) = self.render_request(req, messages)?;
+        let (_prompt, prompt_ids, opens_thinking) =
+            self.render_request_with_segments(req, messages)?;
 
         // Price the request before image/video preprocessing or any model forward allocates native
         // tensors. The visual geometry path is pure integer math over request dimensions.
@@ -1387,8 +1419,7 @@ impl LlamaProvider {
             stop_tokens: self.stop_tokens.clone(),
         };
         // Structured-output constraint: build a JSON mask over the cached decode table.
-        let constraint_starts_in_reasoning =
-            self.descriptor.capabilities.supports_thinking && prompt_opens_thinking(&prompt);
+        let constraint_starts_in_reasoning = opens_thinking;
         let mut json_mask = req
             .constraint
             .as_ref()
@@ -1399,21 +1430,12 @@ impl LlamaProvider {
         let halt = std::cell::Cell::new(false);
 
         // A reasoning segmenter when the model advertises a thinking mode: it splits the decoded
-        // stream into `<think>…</think>` reasoning vs answer (markers stripped) across the Thinking /
-        // Content channels. `None` otherwise, so a non-thinking provider stays on the original
-        // single-channel path (byte-identical streaming).
+        // stream into reasoning vs answer (markers stripped) across the Thinking / Content channels.
+        // `None` otherwise, so a non-thinking provider stays on the original single-channel path
+        // (byte-identical streaming).
         let thinking_active = self.descriptor.capabilities.supports_thinking;
-        let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
-        // Some chat templates open the reasoning block *in the prompt* (e.g. a Qwen3 generation
-        // prompt ending `…<|im_start|>assistant\n<think>\n`), so the model generates inside the block
-        // and only emits the closing `</think>`. Prime the segmenter into the Thinking channel by
-        // feeding it that already-rendered opening marker (stripped, emits nothing); a Disabled
-        // request renders a *closed* `<think></think>`, so this correctly does not prime.
-        if let Some(seg) = segmenter.as_mut() {
-            if constraint_starts_in_reasoning {
-                let _ = seg.push("<think>");
-            }
-        }
+        let mut segmenter = self.thinking_segmenter(opens_thinking);
+        let _ = &mut segmenter;
         // A tool-call segmenter when the request offers tools and the model's template renders them:
         // it lifts `<tool_call>` blocks out of the answer channel (markup excluded from the streamed
         // text) and parses them into structured calls (story 7636). `None` otherwise, so a no-tools
@@ -2946,7 +2968,7 @@ fn clone_core_error(error: &CoreError) -> CoreError {
 
 pub(super) struct PreparedQwen35Slot {
     orig_index: usize,
-    prompt: String,
+    opens_thinking: bool,
     prompt_ids: Vec<i32>,
     multimodal: bool,
     pub(super) geom: Qwen35BatchSlotGeom,
@@ -3094,7 +3116,7 @@ impl LlamaProvider {
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         let mut results = Vec::new();
-        let mut admitted: Vec<(usize, String, Vec<i32>)> = Vec::new();
+        let mut admitted: Vec<(usize, bool, Vec<i32>)> = Vec::new();
         let available = match request_available_memory(self.model.device()) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -3107,13 +3129,14 @@ impl LlamaProvider {
         let mut required_total = 0u64;
         for &i in indices {
             let req = &reqs[i];
-            let prepared = (|| -> CoreResult<Option<(String, Vec<i32>)>> {
+            let prepared = (|| -> CoreResult<Option<(bool, Vec<i32>)>> {
                 self.validate(req)?;
                 if req.cancel.is_cancelled() {
                     return Err(CoreError::Canceled);
                 }
                 let _progress = req.install_progress();
-                let (prompt, prompt_ids) = self.render_request(req, &req.messages)?;
+                let (_prompt, prompt_ids, opens_thinking) =
+                    self.render_request_with_segments(req, &req.messages)?;
                 let max_context = self.descriptor.capabilities.max_context_tokens;
                 validate_context_window(max_context, prompt_ids.len(), req.max_new_tokens)?;
                 let required = self
@@ -3139,10 +3162,12 @@ impl LlamaProvider {
                     return Ok(None);
                 }
                 required_total = total;
-                Ok(Some((prompt, prompt_ids)))
+                Ok(Some((opens_thinking, prompt_ids)))
             })();
             match prepared {
-                Ok(Some((prompt, prompt_ids))) => admitted.push((i, prompt, prompt_ids)),
+                Ok(Some((opens_thinking, prompt_ids))) => {
+                    admitted.push((i, opens_thinking, prompt_ids))
+                }
                 Ok(None) => {}
                 Err(error) => results.push((i, Err(error))),
             }
@@ -3157,16 +3182,10 @@ impl LlamaProvider {
             .collect();
         let mut pipelines: Vec<TextPipeline<'_>> = admitted
             .iter()
-            .map(|(_, prompt, _)| {
-                let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
-                if let Some(seg) = segmenter.as_mut() {
-                    if prompt_opens_thinking(prompt) {
-                        let _ = seg.push("<think>");
-                    }
-                }
+            .map(|(_, opens_thinking, _)| {
                 TextPipeline::new(
                     &self.tokenizer,
-                    segmenter,
+                    self.thinking_segmenter(*opens_thinking),
                     None,
                     StopMatcher::new(Vec::new()),
                 )
@@ -3427,7 +3446,8 @@ impl LlamaProvider {
                 };
                 let multimodal = !images.is_empty() || !videos.is_empty();
                 let msgs = self.vision_messages(&req.messages, &videos, multimodal)?;
-                let (prompt, prompt_ids) = self.render_request(req, &msgs)?;
+                let (_prompt, prompt_ids, opens_thinking) =
+                    self.render_request_with_segments(req, &msgs)?;
                 let (visual_tokens, vision_ws) = match &self.vision {
                     Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
                     _ => (0, 0),
@@ -3468,7 +3488,7 @@ impl LlamaProvider {
                     })?;
                 Ok(PreparedQwen35Slot {
                     orig_index: i,
-                    prompt,
+                    opens_thinking,
                     prompt_ids,
                     multimodal,
                     geom: Qwen35BatchSlotGeom {
@@ -3546,10 +3566,9 @@ impl LlamaProvider {
             .iter()
             .map(|p| {
                 let req = &reqs[p.orig_index];
-                req.constraint.as_ref().map(|c| {
-                    let starts_in_reasoning = thinking_active && prompt_opens_thinking(&p.prompt);
-                    self.json_mask(c, starts_in_reasoning)
-                })
+                req.constraint
+                    .as_ref()
+                    .map(|c| self.json_mask(c, p.opens_thinking))
             })
             .collect();
 
@@ -3557,12 +3576,7 @@ impl LlamaProvider {
             .iter()
             .map(|p| {
                 let req = &reqs[p.orig_index];
-                let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
-                if let Some(seg) = segmenter.as_mut() {
-                    if prompt_opens_thinking(&p.prompt) {
-                        let _ = seg.push("<think>");
-                    }
-                }
+                let segmenter = self.thinking_segmenter(p.opens_thinking);
                 let tool_seg = self.tool_segmenter(req);
                 let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
                 TextPipeline::new(&self.tokenizer, segmenter, tool_seg, stop_matcher)

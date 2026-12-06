@@ -210,6 +210,12 @@ pub struct Gemma4Config {
     pub num_kv_shared_layers: usize,
     /// `use_double_wide_mlp`: the KV-sharing tail layers double `intermediate_size`.
     pub use_double_wide_mlp: bool,
+    /// Mixture-of-Experts parameters when `enable_moe_block` is true (e.g. 26B-A4B), `None` for
+    /// dense and `gemma4_unified` models.
+    pub moe: Option<crate::gemma4::Gemma4MoeConfig>,
+    /// ViT vision tower settings (`model_type: "gemma4_vision"`), `None` for text-only and
+    /// `gemma4_unified` models.
+    pub vision: Option<crate::gemma4::Gemma4VisionConfig>,
 }
 
 /// Upstream's default sliding/full schedule period: every `6`th layer is full attention (5:1).
@@ -370,61 +376,22 @@ impl Gemma4Config {
 
         // `rope_parameters` is keyed by layer type; both entries default to upstream's table.
         // Fallible: an unsupported `factor` combination is refused rather than dropped.
-        let rope_for = |kind: LayerAttentionType,
-                        default_theta: f32,
-                        default_type: RopeType,
-                        default_partial: f32| {
-            let block = v
-                .get("rope_parameters")
-                .and_then(|rp| rp.get(kind.as_str()));
-            let rope_type = match block
-                .and_then(|b| b.get("rope_type"))
-                .and_then(|x| x.as_str())
-            {
-                Some("proportional") => RopeType::Proportional,
-                Some(_) => RopeType::Default,
-                None => default_type,
-            };
-            let theta = block
-                .and_then(|b| b.get("rope_theta"))
-                .and_then(|x| x.as_f64())
-                .map(|x| x as f32)
-                .unwrap_or(default_theta);
-            let partial = block
-                .and_then(|b| b.get("partial_rotary_factor"))
-                .and_then(|x| x.as_f64())
-                .map(|x| x as f32)
-                .unwrap_or(default_partial);
-            // `factor` divides the inverse frequencies at the end of the *proportional* schedule
-            // only. Gemma 4's own `compute_default_rope_parameters` has no factor term, so a
-            // `default` layer type carrying one would mean a schedule this crate does not
-            // implement — refuse it rather than silently ignoring the key.
-            let factor = block
-                .and_then(|b| b.get("factor"))
-                .and_then(|x| x.as_f64())
-                .map(|x| x as f32)
-                .unwrap_or(1.0);
-            if rope_type == RopeType::Default && factor != 1.0 {
-                return Err(ModelConfigError::Unsupported(format!(
-                    "rope_parameters.{}.factor = {factor} on a `default` rope_type: the reference \
-                     applies `factor` only to the `proportional` schedule, so this config asks for \
-                     a frequency scaling this decoder does not implement",
-                    kind.as_str()
-                )));
-            }
-            Ok((rope_type, theta, partial, factor))
-        };
-        let (sliding_rope, sliding_theta, sliding_partial, sliding_factor) = rope_for(
-            LayerAttentionType::Sliding,
-            10_000.0,
-            RopeType::Default,
-            1.0,
-        )?;
-        let (full_rope, full_theta, full_partial, full_factor) = rope_for(
+        let (sliding_rope, sliding_theta, sliding_partial, sliding_factor) =
+            parse_gemma4_rope_layer(
+                v,
+                LayerAttentionType::Sliding,
+                10_000.0,
+                RopeType::Default,
+                1.0,
+                false,
+            )?;
+        let (full_rope, full_theta, full_partial, full_factor) = parse_gemma4_rope_layer(
+            v,
             LayerAttentionType::Full,
             1_000_000.0,
             RopeType::Proportional,
             0.25,
+            false,
         )?;
 
         // The `full_attention` layers' overrides (`per_layer_config` upstream): a wider head, and —
@@ -466,8 +433,128 @@ impl Gemma4Config {
                 .get("use_double_wide_mlp")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
+            moe: None,
+            vision: None,
         })
     }
+}
+
+/// Shared `rope_parameters.<layer_type>` parser for Gemma 4 (`gemma4_unified` and `gemma4`).
+/// When `strict` is true, unrecognized `rope_type` values, invalid numeric bounds, and `mrope_section`
+/// are refused by name rather than defaulted.
+pub(crate) fn parse_gemma4_rope_layer(
+    v: &Value,
+    kind: LayerAttentionType,
+    default_theta: f32,
+    default_type: RopeType,
+    default_partial: f32,
+    strict: bool,
+) -> Result<(RopeType, f32, f32, f32), ModelConfigError> {
+    let block = v
+        .get("rope_parameters")
+        .and_then(|rp| rp.get(kind.as_str()));
+    if strict {
+        if let Some(b) = block.filter(|b| !b.is_null()) {
+            if !b.is_object() {
+                return Err(ModelConfigError::Unsupported(format!(
+                    "gemma4: unsupported `rope_parameters.{}` = {b} (expected object)",
+                    kind.as_str()
+                )));
+            }
+            if let Some(mrope) = b.get("mrope_section").filter(|x| !x.is_null()) {
+                return Err(ModelConfigError::Unsupported(format!(
+                    "gemma4: unsupported `rope_parameters.{}.mrope_section` = {mrope} (Gemma 4 text does not use M-RoPE)",
+                    kind.as_str()
+                )));
+            }
+        }
+    }
+    let rope_type = match block
+        .and_then(|b| b.get("rope_type"))
+        .filter(|x| !x.is_null())
+    {
+        Some(raw) => match raw.as_str() {
+            Some("proportional") => RopeType::Proportional,
+            Some("default") => RopeType::Default,
+            _ if !strict => RopeType::Default,
+            _ => {
+                return Err(ModelConfigError::Unsupported(format!(
+                    "gemma4: unsupported `rope_parameters.{}.rope_type` = {raw} (expected `\"default\"` or `\"proportional\"`)",
+                    kind.as_str()
+                )));
+            }
+        },
+        None => default_type,
+    };
+    let read_f32 = |field: &str, default: f32| -> Result<f32, ModelConfigError> {
+        let Some(raw) = block.and_then(|b| b.get(field)).filter(|x| !x.is_null()) else {
+            return Ok(default);
+        };
+        let Some(val) = raw.as_f64().map(|x| x as f32).filter(|x| x.is_finite()) else {
+            return Err(ModelConfigError::Unsupported(format!(
+                "gemma4: unsupported `rope_parameters.{}.{field}` = {raw} (expected finite number)",
+                kind.as_str()
+            )));
+        };
+        Ok(val)
+    };
+    let theta = if strict {
+        let t = read_f32("rope_theta", default_theta)?;
+        if t <= 0.0 {
+            return Err(ModelConfigError::Unsupported(format!(
+                "gemma4: unsupported `rope_parameters.{}.rope_theta` = {t} (expected > 0)",
+                kind.as_str()
+            )));
+        }
+        t
+    } else {
+        block
+            .and_then(|b| b.get("rope_theta"))
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .unwrap_or(default_theta)
+    };
+    let partial = if strict {
+        let p = read_f32("partial_rotary_factor", default_partial)?;
+        if p <= 0.0 || p > 1.0 {
+            return Err(ModelConfigError::Unsupported(format!(
+                "gemma4: unsupported `rope_parameters.{}.partial_rotary_factor` = {p} (expected in (0, 1])",
+                kind.as_str()
+            )));
+        }
+        p
+    } else {
+        block
+            .and_then(|b| b.get("partial_rotary_factor"))
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .unwrap_or(default_partial)
+    };
+    let factor = if strict {
+        let f = read_f32("factor", 1.0)?;
+        if f <= 0.0 {
+            return Err(ModelConfigError::Unsupported(format!(
+                "gemma4: unsupported `rope_parameters.{}.factor` = {f} (expected > 0)",
+                kind.as_str()
+            )));
+        }
+        f
+    } else {
+        block
+            .and_then(|b| b.get("factor"))
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .unwrap_or(1.0)
+    };
+    if rope_type == RopeType::Default && factor != 1.0 {
+        return Err(ModelConfigError::Unsupported(format!(
+            "rope_parameters.{}.factor = {factor} on a `default` rope_type: the reference \
+             applies `factor` only to the `proportional` schedule, so this config asks for \
+             a frequency scaling this decoder does not implement",
+            kind.as_str()
+        )));
+    }
+    Ok((rope_type, theta, partial, factor))
 }
 
 /// Gemma-3's per-layer-type attention table: local `sliding_attention` layers (`rope_local_base_freq`,
@@ -607,6 +694,8 @@ impl Gemma3Config {
             bidirectional: None,
             num_kv_shared_layers: 0,
             use_double_wide_mlp: false,
+            moe: None,
+            vision: None,
         }
     }
 }
