@@ -272,8 +272,9 @@ pub fn generate_gemma4_speculative_batch(
             .seed
             .unwrap_or_else(|| 0x5EED_u64.wrapping_add(ri as u64));
         let mut rng = SplitMix64::new(seed);
+        let sampling = req.sampling.for_prompt(p_len);
         let row_logits = prefill_logits.i(bi)?.unsqueeze(0)?;
-        let first_tok = sample(&row_logits, &req.prompt_ids, &req.sampling, &mut rng, None)?;
+        let first_tok = sample(&row_logits, &req.prompt_ids, &sampling, &mut rng, None)?;
         let mut history = req.prompt_ids.clone();
         let mut next_token = first_tok;
         if let LaneStep::Done = record_lane_token(
@@ -303,7 +304,7 @@ pub fn generate_gemma4_speculative_batch(
             req_index: ri,
             seq: seq_ids[ri],
             rng,
-            sampling: req.sampling,
+            sampling,
             stop_tokens: req.stop_tokens.clone(),
             max_new_tokens: req.max_new_tokens,
             history,
@@ -359,23 +360,25 @@ pub fn generate_gemma4_speculative_batch(
 
         let b = lanes.len();
         let cache_width = lanes[0].valid_cols.len();
-        let max_rem = lanes
-            .iter()
-            .map(|l| {
-                l.max_new_tokens
-                    .saturating_sub(sched.generated(l.seq).len())
-            })
-            .max()
-            .unwrap_or(0);
+        let mut max_rem = 0usize;
+        let mut lane_draft_caps = Vec::with_capacity(b);
+        for l in &lanes {
+            let rem = l
+                .max_new_tokens
+                .saturating_sub(sched.generated(l.seq).len());
+            max_rem = max_rem.max(rem);
+            lane_draft_caps.push(draft_depth.min(rem.saturating_sub(1)));
+        }
         if max_rem == 0 {
             break;
         }
-        let k_step = draft_depth.min(max_rem.saturating_sub(1));
+        let k_step = lane_draft_caps.iter().copied().max().unwrap_or(0);
 
-        // Step A: draft up to `k_step` candidate tokens per lane using `Gemma4Assistant`.
+        // Step A: draft up to each lane's `lane_draft_caps[bi]` (`<= k_step`) candidate tokens.
         let mut lane_drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(k_step); b];
         let mut lane_draft_dists: Vec<Vec<Vec<(i32, f32)>>> = vec![Vec::with_capacity(k_step); b];
-        let mut lane_draft_stopped = vec![false; b];
+        let mut lane_draft_stopped: Vec<bool> =
+            lane_draft_caps.iter().map(|&cap| cap == 0).collect();
 
         if k_step > 0 {
             let shared_kv = target.gemma4_shared_kv_from_cache(&cache).ok_or_else(|| {
@@ -430,20 +433,26 @@ pub fn generate_gemma4_speculative_batch(
                 if all_greedy {
                     let next_ids = argmax_rows_tensor(&logits_2d)?.to_vec1::<u32>()?;
                     for bi in 0..b {
-                        let d = next_ids[bi] as i32;
-                        if !lane_draft_stopped[bi] {
-                            lane_drafts[bi].push(d);
-                            if lanes[bi].stop_tokens.contains(&d) {
-                                lane_draft_stopped[bi] = true;
-                            }
+                        if lane_draft_stopped[bi] {
+                            continue;
                         }
+                        let d = next_ids[bi] as i32;
+                        lane_drafts[bi].push(d);
                         cur_toks[bi] = d;
+                        if lanes[bi].stop_tokens.contains(&d)
+                            || lane_drafts[bi].len() >= lane_draft_caps[bi]
+                        {
+                            lane_draft_stopped[bi] = true;
+                        }
                     }
                 } else {
                     for bi in 0..b {
+                        if lane_draft_stopped[bi] {
+                            continue;
+                        }
                         let row = logits_2d.narrow(0, bi, 1)?;
                         let lane = &mut lanes[bi];
-                        let d = if is_plain_greedy(&lane.sampling) {
+                        let d = if lane.sampling.temperature <= 0.0 {
                             let tok = sample(
                                 &row,
                                 &draft_histories[bi],
@@ -451,21 +460,7 @@ pub fn generate_gemma4_speculative_batch(
                                 &mut lane.rng,
                                 None,
                             )?;
-                            if !lane_draft_stopped[bi] {
-                                lane_draft_dists[bi].push(Vec::new());
-                            }
-                            tok
-                        } else if lane.sampling.temperature <= 0.0 {
-                            let tok = sample(
-                                &row,
-                                &draft_histories[bi],
-                                &lane.sampling,
-                                &mut lane.rng,
-                                None,
-                            )?;
-                            if !lane_draft_stopped[bi] {
-                                lane_draft_dists[bi].push(vec![(tok, 1.0)]);
-                            }
+                            lane_draft_dists[bi].push(Vec::new());
                             tok
                         } else {
                             let dist = shaped_candidates(
@@ -476,19 +471,17 @@ pub fn generate_gemma4_speculative_batch(
                             )?;
                             let fallback = dist.first().map(|&(t, _)| t).unwrap_or(0);
                             let tok = sample_weighted(&dist, lane.rng.next_f32(), fallback);
-                            if !lane_draft_stopped[bi] {
-                                lane_draft_dists[bi].push(dist);
-                            }
+                            lane_draft_dists[bi].push(dist);
                             tok
                         };
-                        if !lane_draft_stopped[bi] {
-                            lane_drafts[bi].push(d);
-                            draft_histories[bi].push(d);
-                            if lane.stop_tokens.contains(&d) {
-                                lane_draft_stopped[bi] = true;
-                            }
-                        }
+                        lane_drafts[bi].push(d);
+                        draft_histories[bi].push(d);
                         cur_toks[bi] = d;
+                        if lane.stop_tokens.contains(&d)
+                            || lane_drafts[bi].len() >= lane_draft_caps[bi]
+                        {
+                            lane_draft_stopped[bi] = true;
+                        }
                     }
                 }
 
@@ -570,11 +563,11 @@ pub fn generate_gemma4_speculative_batch(
             meta[lane.req_index].stats.verify_steps += 1;
             meta[lane.req_index].stats.proposed += proposed_n;
 
+            let mut accepted = 0usize;
+            let mut bonus = None;
+            let mut hit_stop = false;
             if is_plain_greedy(&lane.sampling) {
                 let target_argmax = argmax_rows_tensor(&lane_logits)?.to_vec1::<u32>()?;
-                let mut accepted = 0usize;
-                let mut bonus = None;
-                let mut hit_stop = false;
                 for (step, &d) in lane_drafts[bi].iter().enumerate() {
                     let t_tok = target_argmax[step] as i32;
                     if t_tok == d {
@@ -591,17 +584,37 @@ pub fn generate_gemma4_speculative_batch(
                 if !hit_stop && bonus.is_none() {
                     bonus = Some(target_argmax[proposed_n] as i32);
                 }
-                verified.push(VerifiedLane {
-                    accepted,
-                    bonus,
-                    hit_stop_in_accepted: hit_stop,
-                    kept: 1 + accepted,
-                });
+            } else if lane.sampling.temperature <= 0.0 {
+                // Penalized greedy (`temperature <= 0.0` with repetition/presence penalties):
+                // verify exact penalized-argmax equivalence without invoking `shaped_candidates`.
+                let mut sim_history = lane.history.clone();
+                for (step, &d) in lane_drafts[bi].iter().enumerate() {
+                    let row = lane_logits.narrow(0, step, 1)?;
+                    let t_tok = sample(&row, &sim_history, &lane.sampling, &mut lane.rng, None)?;
+                    if t_tok == d {
+                        accepted += 1;
+                        sim_history.push(d);
+                        if lane.stop_tokens.contains(&d) {
+                            hit_stop = true;
+                            break;
+                        }
+                    } else {
+                        bonus = Some(t_tok);
+                        break;
+                    }
+                }
+                if !hit_stop && bonus.is_none() {
+                    let row = lane_logits.narrow(0, proposed_n, 1)?;
+                    bonus = Some(sample(
+                        &row,
+                        &sim_history,
+                        &lane.sampling,
+                        &mut lane.rng,
+                        None,
+                    )?);
+                }
             } else {
                 let mut sim_history = lane.history.clone();
-                let mut accepted = 0usize;
-                let mut bonus = None;
-                let mut hit_stop = false;
                 let mut rejected = false;
                 for (step, &d) in lane_drafts[bi].iter().enumerate() {
                     let row = lane_logits.narrow(0, step, 1)?;
@@ -636,13 +649,13 @@ pub fn generate_gemma4_speculative_batch(
                     let fallback = bonus_dist.first().map(|&(t, _)| t).unwrap_or(0);
                     bonus = Some(sample_weighted(&bonus_dist, lane.rng.next_f32(), fallback));
                 }
-                verified.push(VerifiedLane {
-                    accepted,
-                    bonus,
-                    hit_stop_in_accepted: hit_stop,
-                    kept: 1 + accepted,
-                });
             }
+            verified.push(VerifiedLane {
+                accepted,
+                bonus,
+                hit_stop_in_accepted: hit_stop,
+                kept: 1 + accepted,
+            });
         }
 
         let max_kept = verified.iter().map(|v| v.kept).max().unwrap_or(1);

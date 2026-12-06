@@ -1958,6 +1958,178 @@ fn tiny_31b_assistant_greedy_text_image_and_batch_match_plain() {
         }
     }
 
+    // 4. Penalized greedy (`temperature == 0` with repetition + generated-only presence penalty)
+    //    and heterogeneous `max_new_tokens` inside `!all_greedy` mixed batches (Findings 1, 2, 3).
+    let pen_sampling = Sampling {
+        temperature: 0.0,
+        repetition_penalty: 1.35,
+        repetition_context: 16,
+        presence_penalty: 0.9,
+        presence_penalty_generated_only: true,
+        ..Sampling::greedy()
+    };
+    let pen_txt_plain = TextLlmRequest {
+        sampling: pen_sampling,
+        ..greedy_request(vec![Content::text("alpha beta alpha beta alpha")], 10)
+    };
+    let mut pen_txt_auto = pen_txt_plain.clone();
+    pen_txt_auto.speculative = Some(Speculative::Auto);
+    let want_pen_txt = plain_provider
+        .generate(&pen_txt_plain, &mut |_| {})
+        .unwrap();
+
+    let short_budget_plain = greedy_request(vec![Content::text("Hi")], 2);
+    let mut short_budget_auto = short_budget_plain.clone();
+    short_budget_auto.speculative = Some(Speculative::Auto);
+    let want_short_budget = plain_provider
+        .generate(&short_budget_plain, &mut |_| {})
+        .unwrap();
+
+    let pen_img_plain = TextLlmRequest {
+        image_soft_token_budget: Some(ImageSoftTokenBudget::B70),
+        sampling: pen_sampling,
+        ..greedy_request(
+            vec![
+                Content::text("Tag "),
+                Content::Image(img.clone()),
+                Content::text(" Tag!"),
+            ],
+            10,
+        )
+    };
+    let mut pen_img_auto = pen_img_plain.clone();
+    pen_img_auto.speculative = Some(Speculative::Auto);
+    let want_pen_img = plain_provider
+        .generate(&pen_img_plain, &mut |_| {})
+        .unwrap();
+
+    let mut mixed_sampled = TextLlmRequest {
+        sampling: Sampling {
+            temperature: 0.85,
+            top_k: 4,
+            top_p: 1.0,
+            ..Sampling::greedy()
+        },
+        seed: Some(42),
+        ..greedy_request(vec![Content::text("Sample alongside penalized")], 8)
+    };
+    mixed_sampled.speculative = Some(Speculative::Auto);
+
+    let mixed_batch = asst_provider.generate_batch(
+        &[pen_txt_auto, short_budget_auto, mixed_sampled, pen_img_auto],
+        &mut |_, _| {},
+    );
+    assert_eq!(mixed_batch.len(), 4);
+    let b_pen_txt = mixed_batch[0].as_ref().unwrap();
+    let b_short = mixed_batch[1].as_ref().unwrap();
+    let b_samp = mixed_batch[2].as_ref().unwrap();
+    let b_pen_img = mixed_batch[3].as_ref().unwrap();
+    assert_eq!(b_pen_txt.text, want_pen_txt.text);
+    assert_eq!(b_pen_txt.usage, want_pen_txt.usage);
+    assert!(b_pen_txt.decode.as_ref().unwrap().proposed_tokens > 0);
+    assert_eq!(b_short.text, want_short_budget.text);
+    assert_eq!(b_short.usage, want_short_budget.usage);
+    assert_eq!(b_short.decode.as_ref().unwrap().proposed_tokens, 0);
+    assert_eq!(b_samp.usage.generated_tokens, 8);
+    assert!(b_samp.decode.as_ref().unwrap().proposed_tokens > 0);
+    assert_eq!(b_pen_img.text, want_pen_img.text);
+    assert_eq!(b_pen_img.usage, want_pen_img.usage);
+    assert!(b_pen_img.decode.as_ref().unwrap().proposed_tokens > 0);
+
+    // Also verify `for_prompt` + per-lane `lane_draft_caps` (`max_new_tokens == 3 < 1 + 4`) cleanly.
+    let Decoder::Causal(target_model) = &asst_provider.model else {
+        panic!("expected CausalLm");
+    };
+    let asst_model = &asst_provider.gemma4_assistant.as_ref().unwrap().model;
+    let prompt_p = tensor_to_i32_vec(
+        &load_reference_tensors(target_model.device())["batch_pair.req1.input_ids"],
+    );
+    let emb_p = target_model
+        .embed_input_ids(&input_ids(&prompt_p, target_model.device()).unwrap())
+        .unwrap()
+        .squeeze(0)
+        .unwrap();
+    let mut pen_gen_only = SamplingParams {
+        temperature: 0.0,
+        repetition_penalty: 1.25,
+        repetition_context: 16,
+        presence_penalty: 1.5,
+        presence_penalty_generated_only: true,
+        ..Default::default()
+    };
+    let sampled_k = SamplingParams {
+        temperature: 0.9,
+        top_k: 4,
+        top_p: 1.0,
+        ..Default::default()
+    };
+    let cap_reqs = [
+        EmbedsBatchRequest {
+            request: BatchRequest {
+                prompt_ids: prompt_p.clone(),
+                sampling: pen_gen_only,
+                seed: Some(7),
+                max_new_tokens: 3,
+                stop_tokens: Vec::new(),
+            },
+            embeds: emb_p.clone(),
+            block_ids: vec![-1i32; prompt_p.len()],
+        },
+        EmbedsBatchRequest {
+            request: BatchRequest {
+                prompt_ids: prompt_p.clone(),
+                sampling: sampled_k,
+                seed: Some(8),
+                max_new_tokens: 2,
+                stop_tokens: Vec::new(),
+            },
+            embeds: emb_p.clone(),
+            block_ids: vec![-1i32; prompt_p.len()],
+        },
+        EmbedsBatchRequest {
+            request: BatchRequest {
+                prompt_ids: prompt_p.clone(),
+                sampling: sampled_k,
+                seed: Some(9),
+                max_new_tokens: 6,
+                stop_tokens: Vec::new(),
+            },
+            embeds: emb_p,
+            block_ids: vec![-1i32; prompt_p.len()],
+        },
+    ];
+    let cancels = [CancelFlag::new(), CancelFlag::new(), CancelFlag::new()];
+    let cap_out = crate::decode::generate_gemma4_speculative_batch(
+        target_model,
+        asst_model,
+        &cap_reqs,
+        &cancels,
+        4,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(cap_out.batched.outputs[0].tokens.len(), 3);
+    assert!(cap_out.speculative[0].proposed <= 2);
+    assert_eq!(cap_out.batched.outputs[1].tokens.len(), 2);
+    assert_eq!(cap_out.speculative[1].proposed, 0);
+    assert_eq!(cap_out.batched.outputs[2].tokens.len(), 6);
+    assert!(cap_out.speculative[2].proposed > 0);
+    pen_gen_only = pen_gen_only.for_prompt(prompt_p.len());
+    let plain_pen = crate::decode::generate(
+        target_model,
+        &prompt_p,
+        &crate::decode::GenerationConfig {
+            max_new_tokens: 3,
+            sampling: pen_gen_only,
+            seed: Some(7),
+            stop_tokens: Vec::new(),
+        },
+        &CancelFlag::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(cap_out.batched.outputs[0].tokens, plain_pen.tokens);
+
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::tiny_31b_assistant_greedy_text_image_and_batch_match_plain"
@@ -2080,28 +2252,97 @@ fn tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback() 
         );
     }
 
-    // 2. Seeded Monte Carlo goodness-of-fit test on single & batched stochastic decoding.
-    // Reduce into 6 grouped probability buckets so expected counts >= 15 across N=240 trials.
-    let mut sorted_bins: Vec<(usize, f32)> = p_vec.iter().copied().enumerate().collect();
-    sorted_bins.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let mut token_to_bucket = vec![5usize; vocab];
-    for (rank, &(tok, _)) in sorted_bins.iter().take(5).enumerate() {
-        token_to_bucket[tok] = rank;
+    // 2. Seeded Monte Carlo goodness-of-fit test on drafted/verified `tokens[1]` against exact
+    //    target 2-step marginal (`P_target(t1 = v) = sum_{t0} P(t0 | hist1) P(t1 = v | hist1, t0)`).
+    //    `tokens[1]` is emitted AFTER `Gemma4AssistantProposer::propose` + `accept_token`, never
+    //    the prefill token `tokens[0]`.
+    let mc_params = SamplingParams {
+        temperature: 0.9,
+        top_p: 1.0,
+        top_k: 4,
+        ..Default::default()
+    };
+    let p0_raw =
+        crate::primitives::sampler::shaped_candidates(&t1_logits, &hist1, &mc_params, None)
+            .unwrap();
+    let p0_sum: f64 = p0_raw.iter().map(|&(_, w)| f64::from(w)).sum();
+    let mut p1_exact = vec![0.0f64; vocab];
+    for &(tok0, w0) in &p0_raw {
+        let p0_i = f64::from(w0) / p0_sum;
+        let mut seq_i = hist1.clone();
+        seq_i.push(tok0);
+        let mut b_cache = target.new_cache_for(seq_i.len() + 1, 1).unwrap();
+        let b_out = target
+            .forward_step(&mut b_cache, StepRequest::last(&seq_i).as_prefill())
+            .unwrap();
+        let b_logits = b_out.logits.reshape((1, vocab)).unwrap();
+        let p1_cond =
+            crate::primitives::sampler::shaped_candidates(&b_logits, &seq_i, &mc_params, None)
+                .unwrap();
+        let cond_sum: f64 = p1_cond.iter().map(|&(_, w)| f64::from(w)).sum();
+        for (tok1, w1) in p1_cond {
+            p1_exact[tok1 as usize] += p0_i * (f64::from(w1) / cond_sum);
+        }
     }
-    let mut expected_prob = [0.0f64; 6];
-    for i in 0..vocab {
-        expected_prob[token_to_bucket[i]] += p_vec[i] as f64;
-    }
+    let total_p1: f64 = p1_exact.iter().sum();
+    assert!((total_p1 - 1.0).abs() < 1e-5, "p1_exact sum={total_p1}");
 
-    // Check sampled single-request generate_speculative starting after `[prompt_ids, cur_tok]`.
+    let mut pos_tokens: Vec<(usize, f64)> = p1_exact
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, p)| p > 0.0)
+        .collect();
+    pos_tokens.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut token_to_bucket = vec![usize::MAX; vocab];
+    let mut expected_prob: Vec<f64> = Vec::new();
+    let mut cur_mass = 0.0f64;
+    let mut cur_bin = Vec::new();
+    for (tok, p) in pos_tokens {
+        cur_bin.push(tok);
+        cur_mass += p;
+        if cur_mass >= 0.10 {
+            let bin_id = expected_prob.len();
+            for t in cur_bin.drain(..) {
+                token_to_bucket[t] = bin_id;
+            }
+            expected_prob.push(cur_mass);
+            cur_mass = 0.0;
+        }
+    }
+    if !cur_bin.is_empty() {
+        let bin_id = expected_prob.len().saturating_sub(1);
+        for t in cur_bin {
+            token_to_bucket[t] = bin_id;
+        }
+        expected_prob[bin_id] += cur_mass;
+    }
+    assert!(
+        expected_prob.len() >= 2,
+        "need >= 2 grouped bins for chi-square, got {:?}",
+        expected_prob
+    );
+    let crit = match expected_prob.len() - 1 {
+        1 => 10.83,
+        2 => 13.82,
+        3 => 16.27,
+        4 => 18.47,
+        5 => 20.52,
+        6 => 22.46,
+        7 => 24.32,
+        8 => 26.12,
+        df => 27.88 + 4.0 * (df.saturating_sub(9) as f64),
+    };
+
+    // Check sampled single-request `generate_speculative` starting from `hist1`.
     let prefix_with_cur = hist1.clone();
-    let mut single_counts = [0usize; 6];
+    let mut single_counts = vec![0usize; expected_prob.len()];
     let n_single = 240usize;
     for s in 0..n_single {
         let mut prop = crate::decode::Gemma4AssistantProposer::new(target, asst);
         let cfg = crate::decode::GenerationConfig {
-            max_new_tokens: 3,
-            sampling: params,
+            max_new_tokens: 4,
+            sampling: mc_params,
             seed: Some(10_000 + s as u64),
             stop_tokens: Vec::new(),
         };
@@ -2116,29 +2357,38 @@ fn tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback() 
             None,
         )
         .unwrap();
-        assert_eq!(run.output.tokens.len(), 3);
-        let first_gen = run.output.tokens[0] as usize;
-        assert!(first_gen < vocab);
-        single_counts[token_to_bucket[first_gen]] += 1;
+        assert_eq!(run.output.tokens.len(), 4);
+        assert!(
+            run.stats.proposed > 0,
+            "single-request sampled run must exercise assistant proposer"
+        );
+        let tok1 = run.output.tokens[1] as usize;
+        assert!(tok1 < vocab);
+        let bucket = token_to_bucket[tok1];
+        assert_ne!(
+            bucket,
+            usize::MAX,
+            "sampled token {tok1} had zero target prob"
+        );
+        single_counts[bucket] += 1;
     }
-    let chi2_single: f64 = (0..6)
+    let chi2_single: f64 = (0..expected_prob.len())
         .map(|b| {
             let exp = (n_single as f64) * expected_prob[b];
             let obs = single_counts[b] as f64;
             (obs - exp).powi(2) / exp.max(1e-9)
         })
         .sum();
-    // df=5, alpha=0.001 critical value = 20.515.
     assert!(
-        chi2_single < 20.5,
-        "single-request sampled distribution chi2={chi2_single} too high; counts={single_counts:?}, expected={expected_prob:?}"
+        chi2_single < crit,
+        "single-request sampled tokens[1] chi2={chi2_single} >= {crit}; counts={single_counts:?}, expected={expected_prob:?}"
     );
 
-    // Check batched stochastic sampling (`generate_gemma4_speculative_batch` & `generate_batch`)
-    // preserves target distribution via chi-square over N=120 paired runs (240 first-token draws).
+    // Check batched stochastic sampling (`generate_gemma4_speculative_batch`) on drafted/verified
+    // `tokens[1]` over N=120 paired runs (240 draws).
     let prefix_t = input_ids(&prefix_with_cur, dev).unwrap();
     let prefix_emb = target.embed(&prefix_t).unwrap().squeeze(0).unwrap();
-    let mut batch_counts = [0usize; 6];
+    let mut batch_counts = vec![0usize; expected_prob.len()];
     let n_pairs = 120usize;
     let dummy_cancels = [CancelFlag::new(), CancelFlag::new()];
     for pair_idx in 0..n_pairs {
@@ -2146,9 +2396,9 @@ fn tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback() 
             EmbedsBatchRequest {
                 request: BatchRequest {
                     prompt_ids: prefix_with_cur.clone(),
-                    sampling: params,
+                    sampling: mc_params,
                     seed: Some(20_000 + (pair_idx as u64) * 2),
-                    max_new_tokens: 3,
+                    max_new_tokens: 4,
                     stop_tokens: Vec::new(),
                 },
                 embeds: prefix_emb.clone(),
@@ -2157,9 +2407,9 @@ fn tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback() 
             EmbedsBatchRequest {
                 request: BatchRequest {
                     prompt_ids: prefix_with_cur.clone(),
-                    sampling: params,
+                    sampling: mc_params,
                     seed: Some(20_001 + (pair_idx as u64) * 2),
-                    max_new_tokens: 3,
+                    max_new_tokens: 4,
                     stop_tokens: Vec::new(),
                 },
                 embeds: prefix_emb.clone(),
@@ -2175,14 +2425,24 @@ fn tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback() 
             &mut |_, _| {},
         )
         .unwrap();
-        for o in &b_out.batched.outputs {
-            assert_eq!(o.tokens.len(), 3);
-            let tok0 = o.tokens[0] as usize;
-            assert!(tok0 < vocab);
-            batch_counts[token_to_bucket[tok0]] += 1;
+        for (slot, o) in b_out.batched.outputs.iter().enumerate() {
+            assert_eq!(o.tokens.len(), 4);
+            assert!(
+                b_out.speculative[slot].proposed > 0,
+                "batched sampled slot {slot} must exercise assistant proposer"
+            );
+            let tok1 = o.tokens[1] as usize;
+            assert!(tok1 < vocab);
+            let bucket = token_to_bucket[tok1];
+            assert_ne!(
+                bucket,
+                usize::MAX,
+                "batched sampled token {tok1} had zero target prob"
+            );
+            batch_counts[bucket] += 1;
         }
     }
-    let chi2_batch: f64 = (0..6)
+    let chi2_batch: f64 = (0..expected_prob.len())
         .map(|b| {
             let exp = ((n_pairs * 2) as f64) * expected_prob[b];
             let obs = batch_counts[b] as f64;
@@ -2190,8 +2450,8 @@ fn tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback() 
         })
         .sum();
     assert!(
-        chi2_batch < 20.5,
-        "batched sampled distribution chi2={chi2_batch} too high; counts={batch_counts:?}, expected={expected_prob:?}"
+        chi2_batch < crit,
+        "batched sampled tokens[1] chi2={chi2_batch} >= {crit}; counts={batch_counts:?}, expected={expected_prob:?}"
     );
 
     let mut sampled_req = TextLlmRequest {

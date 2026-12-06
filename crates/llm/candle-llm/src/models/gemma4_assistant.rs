@@ -103,10 +103,10 @@ impl Gemma4SharedKv {
         let dev = self.sliding_k.device();
         let index = Tensor::from_vec(idx, keep.len(), dev)?;
         Ok(Self {
-            sliding_k: self.sliding_k.index_select(&index, 0)?,
-            sliding_v: self.sliding_v.index_select(&index, 0)?,
-            full_k: self.full_k.index_select(&index, 0)?,
-            full_v: self.full_v.index_select(&index, 0)?,
+            sliding_k: self.sliding_k.contiguous()?.index_select(&index, 0)?,
+            sliding_v: self.sliding_v.contiguous()?.index_select(&index, 0)?,
+            full_k: self.full_k.contiguous()?.index_select(&index, 0)?,
+            full_v: self.full_v.contiguous()?.index_select(&index, 0)?,
         })
     }
 }
