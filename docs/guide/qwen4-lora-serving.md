@@ -67,9 +67,12 @@ is verified, admission actually omits native MTP on both loads, and both loads
 disable the prefix cache. The native runner sets a load-only budget just below
 the full load estimate and restores the separately guarded available capacity
 for generation. The receipt reports both scopes and uses the verified free VRAM
-or emulated Mac working set for the complete load and request sequence. Candle always keeps the untied token embedding in host
-RAM and stages vision. Both backends stream lookup-table rows from disk. These
-fixed placements also apply to the resident or mandatory-staged endpoint.
+or emulated Mac working set for the complete load and request sequence. Candle
+keeps the untied token embedding in host RAM and loads the vision encoder on the
+first image. It can retain the encoder when memory is available and evict it
+under pressure. The receipt records whether each load retained the encoder at
+both endpoints and verifies eviction at the optimized endpoint. Both backends
+stream lookup-table rows from disk at both endpoints.
 
 The oracle freezes its numeric tolerance before the native runs using eager vs
 SDPA rounding of the same pinned PEFT and Transformers BF16 model. Native runs
@@ -96,16 +99,23 @@ release/qwen4-lora-matrix.json` the detached evidence index. It contains
 and the `qwen38` archives keyed by `mlx-micro`, `mlx-real`, `candle-micro` and
 `candle-real`. Each archive entry names its ZIP path relative to the index, an
 optional `directory` inside the ZIP for the selected capacity row, and an
-`artifact` object. Use the successful GitHub run's attempt, artifact ID and
+`artifact` object. Use the original GitHub run's attempt, artifact ID and
 artifact SHA-256 as `run_id`, `run_attempt`, `artifact_id` and
 `artifact_sha256`. Supply IDs as decimal strings and omit the `sha256:` prefix. For each registered proof,
 include its original dispatch request as `proof_request`.
 
-The generator checks each successful run attempt and archive identity against
+The generator checks each run attempt and archive identity against
 the live read-only GitHub API. It rebuilds native summaries and uses the
-registered proof verifier for each tiny and Qwen 3.8 archive. Publish
-`qwen4-lora-matrix.json` as an asset of the release named in the matrix.
-Run `scripts/release/qwen4_lora.py --check-published-source <matrix>` to
-verify that asset's SHA-256 and prove that the published Git tag has the exact
-source tree used by the measurements. The consumer guide ships in the tagged
-source bundle.
+registered proof verifier for each tiny and Qwen 3.8 archive. For the frozen
+measurement commit, the generator can replay authenticated native records that
+hit a known verifier error. It requires a successful native process and guard,
+applies the full acceptance checks, and preserves the original failed GitHub
+verdict alongside the replay result.
+
+Publish `qwen4-lora-matrix.json` as an asset of the release named in the matrix.
+Run `scripts/release/qwen4_lora.py --check-published-source <matrix>` to verify the
+asset's SHA-256 and the actual published Git tag's tree. The matrix records the
+observed commit and tree and the exact tree to publish. For verifier-only replay,
+the publication candidate must descend from the frozen measurement commit and
+may differ only in the verifier, its tests and this guide. The runtime and
+workflows are identical to the measured source.

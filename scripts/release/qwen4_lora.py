@@ -674,10 +674,14 @@ def github_api(resource: str) -> dict:
     return json.loads(subprocess.check_output(
         ["gh", "api", f"repos/SceneWorks/inference/{resource}"], cwd=ROOT, timeout=30))
 
-# These observations come from the frozen SW-F395 dispatch. Only this model-free
-# receipt repair can bridge their runtime tree to the published candidate.
+# These observations come from the frozen SW-F395 dispatch. Only the model-free
+# verifier repair, its tests and the consumer guide can differ at publication.
 VERIFIER_REPLAY_SOURCE = "fa2eebcdd158fd58be3432f826e79021974b9f19"
-VERIFIER_REPLAY_PATHS = {"scripts/release/qwen4_lora.py", "scripts/tests/test_qwen4_lora.py"}
+VERIFIER_REPLAY_PATHS = {
+    "docs/guide/qwen4-lora-serving.md",
+    "scripts/release/qwen4_lora.py",
+    "scripts/tests/test_qwen4_lora.py",
+}
 VERIFIER_REPLAY_SCOPE = "qwen4-verifier-only"
 QWEN4_PROFILES = {"mlx": "qwen4-mlx", "candle": "qwen4-cuda"}
 QWEN4_JOBS = {
