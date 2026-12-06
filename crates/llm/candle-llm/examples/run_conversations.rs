@@ -25,6 +25,7 @@ use core_llm::{
     Error, LoadSpec, Message, Role, Sampling, Speculative, SpeculativeProposer, StreamEvent,
     TextLlm, TextLlmRequest, ThinkingMode,
 };
+use core_llm_testkit::conversations::ConversationRequestGuard;
 use core_llm_testkit::qwen4_lora;
 use core_llm_testkit::{run_reference_sequence, SequenceTrace};
 use serde_json::{json, Map};
@@ -90,27 +91,110 @@ mod high_water {
 /// free memory of the card the run is to be one of, for a process that holds nothing yet. Every admission
 /// reads the override anew and takes it as it is, so before a request it is lowered by what the process
 /// holds by then. Prefixes that a refused attempt of a request gives up are not added back for its next.
-#[cfg(feature = "cuda")]
 struct SmallCard {
+    settled: fn() -> Option<u64>,
     free: u64,
     told: std::cell::RefCell<Vec<u64>>,
 }
 
-#[cfg(feature = "cuda")]
 impl SmallCard {
+    #[cfg(feature = "cuda")]
     fn from_environment() -> Result<Option<Self>, String> {
         let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
         Ok(free.map(|free| Self {
+            settled: cuda_memory::settled_tensor_bytes,
             free,
             told: vec![free].into(),
         }))
     }
 
+    #[cfg(feature = "cuda")]
     fn before_request(&self) {
-        let held = cuda_memory::settled_tensor_bytes().unwrap_or(u64::MAX);
+        let held = (self.settled)().unwrap_or(u64::MAX);
         let free = self.free.saturating_sub(held);
         std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, free.to_string());
         self.told.borrow_mut().push(free);
+    }
+}
+
+/// Run a guarded optimized chat's actual image requests at the workspace its own provider
+/// requires after freeing the encoder. The external CUDA holder stays active across the run.
+struct VisionAdmission<'a> {
+    provider: &'a dyn TextLlm,
+    vision_loaded: &'a dyn Fn() -> Option<bool>,
+    card: &'a SmallCard,
+    probes: Vec<serde_json::Value>,
+}
+
+impl ConversationRequestGuard for VisionAdmission<'_> {
+    fn run<T>(
+        &mut self,
+        request: &TextLlmRequest,
+        observe: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !request
+            .messages
+            .iter()
+            .any(|m| m.has_image() || m.has_video())
+        {
+            let settled = (self.card.settled)().ok_or("missing settled CUDA allocation")?;
+            let residual = self.card.free.saturating_sub(settled);
+            self.card.told.borrow_mut().push(residual);
+            return qwen4_lora::load_with_budget(Some(residual), observe);
+        }
+        let index = self.card.told.borrow().len() - 1;
+        let loaded = || (self.vision_loaded)().ok_or("missing vision tower");
+        let before = loaded()?;
+        let mut events = 0;
+        let probe = qwen4_lora::load_with_budget(Some(1), || {
+            self.provider.generate(request, &mut |_| events += 1)
+        });
+        let refused = match probe {
+            Err(Error::RequestResourceExhausted(refused)) => refused,
+            Err(error) => {
+                return Err(format!(
+                    "request {index} returned the wrong probe error: {error}"
+                ))
+            }
+            Ok(_) => return Err(format!("request {index} ran under the one-byte probe")),
+        };
+        let after = loaded()?;
+        if events != 0
+            || after != before
+            || refused.available_bytes != 1
+            || refused.required_bytes <= 1
+        {
+            return Err(format!("request {index} changed state or produced invalid one-byte refusal: {refused}, events={events}, tower={before}->{after}"));
+        }
+        let settled = (self.card.settled)().ok_or("missing settled CUDA allocation")?;
+        let residual = self.card.free.saturating_sub(settled);
+        if refused.required_bytes > residual {
+            return Err(format!(
+                "request {index} requires {} bytes with only {residual} guarded bytes free",
+                refused.required_bytes
+            ));
+        }
+        self.card.told.borrow_mut().push(refused.required_bytes);
+        let reply = qwen4_lora::load_with_budget(Some(refused.required_bytes), observe)?;
+        let retained = loaded()?;
+        self.probes.push(json!({
+            "request_index": index,
+            "probe_available_bytes": refused.available_bytes,
+            "probe_error": "request_resource_exhausted",
+            "probe_stream_events": events,
+            "required_bytes": refused.required_bytes,
+            "settled_tensor_bytes": settled,
+            "physical_residual_bytes": residual,
+            "vision_loaded_before_probe": before,
+            "vision_loaded_after_probe": after,
+            "vision_loaded_after_request": retained
+        }));
+        if retained {
+            return Err(format!(
+                "native media request {index} retained its vision encoder"
+            ));
+        }
+        Ok(reply)
     }
 }
 
@@ -259,10 +343,12 @@ fn run(
 ) -> Result<LlamaProvider, String> {
     #[cfg(feature = "cuda")]
     let small_card = SmallCard::from_environment()?;
+    #[cfg(not(feature = "cuda"))]
+    let small_card: Option<SmallCard> = None;
     // Called right before each request.
     #[cfg(feature = "cuda")]
     let reset = || {
-        if let Some(card) = &small_card {
+        if let Some(card) = small_card.as_ref().filter(|_| !optimized) {
             card.before_request();
         }
         high_water::reset();
@@ -318,8 +404,26 @@ fn run(
         "driver_used_bytes_after_load".into(),
         json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
     );
-    let mut document =
-        core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?;
+    let mut document = if let Some(card) = small_card.as_ref().filter(|_| optimized) {
+        let mut guard = VisionAdmission {
+            provider: &provider,
+            vision_loaded: &|| provider.vision_encoder_loaded(),
+            card,
+            probes: Vec::new(),
+        };
+        let mut document = core_llm_testkit::conversations::run_conversations_with_guard(
+            &provider,
+            scenario,
+            record,
+            header,
+            memory.as_ref(),
+            &mut guard,
+        )?;
+        document["vision_admission_probes"] = json!(guard.probes);
+        document
+    } else {
+        core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?
+    };
     document["token_embedding_on_host"] = json!(provider
         .qwen35_model()
         .map(|model| model.token_embedding_device().is_cpu()));
@@ -715,4 +819,79 @@ fn small_kernel() -> candle_llm::Result<serde_json::Value> {
     device.synchronize()?;
     let us = |time: std::time::Duration| time.as_secs_f64() * 1e6 / RUNS as f64;
     Ok(json!({"issue": us(issued), "finished": us(started.elapsed())}))
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn vision_pressure_prices_inherited_images_without_exceeding_the_card() {
+        struct Refusal;
+        impl TextLlm for Refusal {
+            fn descriptor(&self) -> &core_llm::TextLlmDescriptor {
+                unreachable!()
+            }
+            fn validate(&self, _: &TextLlmRequest) -> core_llm::Result<()> {
+                Ok(())
+            }
+            fn generate(
+                &self,
+                request: &TextLlmRequest,
+                _: &mut dyn FnMut(StreamEvent),
+            ) -> core_llm::Result<core_llm::TextLlmOutput> {
+                assert_eq!(core_llm::operational_memory_override()?, Some(1));
+                Err(Error::RequestResourceExhausted(
+                    core_llm::RequestResourceExhausted {
+                        available_bytes: 1,
+                        required_bytes: 50,
+                        prompt_tokens: 4,
+                        max_new_tokens: request.max_new_tokens,
+                        max_context_tokens: 128,
+                    },
+                ))
+            }
+        }
+        let image = Message {
+            content: vec![core_llm::Content::Image(
+                core_llm::ImageRef::new(1, 1, vec![0; 3]).unwrap(),
+            )],
+            ..Message::text(Role::User, "")
+        };
+        let request = TextLlmRequest::new(vec![image, Message::text(Role::User, "as JSON")], 12);
+        let text = TextLlmRequest::new(vec![Message::text(Role::User, "tool")], 12);
+        // The outer guard restores the process-wide test override even on an unwinding assertion.
+        qwen4_lora::load_with_budget(Some(100), || -> Result<(), String> {
+            for (physical, fits) in [(100, true), (89, false)] {
+                let card = SmallCard { free: physical, settled: || Some(40), told: vec![physical].into() };
+                let loaded = std::cell::Cell::new(false);
+                let mut guard = VisionAdmission {
+                    provider: &Refusal, vision_loaded: &|| Some(loaded.get()), card: &card, probes: Vec::new()
+                };
+                guard.run(&text, || Ok(()))?;
+                assert!(guard.probes.is_empty());
+                let admission = guard.run(&request, || {
+                    assert_eq!(core_llm::operational_memory_override().unwrap(), Some(50));
+                    Ok(())
+                });
+                assert_eq!(core_llm::operational_memory_override().unwrap(), Some(100));
+                if fits {
+                    admission?;
+                    assert_eq!(guard.probes[0], json!({
+                        "request_index": 1, "probe_available_bytes": 1, "probe_error": "request_resource_exhausted",
+                        "probe_stream_events": 0, "required_bytes": 50, "settled_tensor_bytes": 40, "physical_residual_bytes": 60,
+                        "vision_loaded_before_probe": false, "vision_loaded_after_probe": false, "vision_loaded_after_request": false
+                    }));
+                    assert_eq!(*card.told.borrow(), [100, 60, 50]);
+                    assert!(guard.run(&request, || { loaded.set(true); Ok(()) }).is_err());
+                    assert_eq!(guard.probes[1]["vision_loaded_after_request"], true);
+                } else {
+                    assert!(admission.is_err());
+                    assert!(guard.probes.is_empty());
+                    assert_eq!(*card.told.borrow(), [89, 49]);
+                }
+            }
+            Ok(())
+        }).unwrap();
+    }
 }

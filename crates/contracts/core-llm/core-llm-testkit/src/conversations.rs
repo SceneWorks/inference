@@ -48,8 +48,40 @@ pub fn run_conversations(
     provider: &dyn TextLlm,
     scenario: &Path,
     output: &Path,
+    header: Map<String, Value>,
+    memory: Option<&BenchMemory<'_>>,
+) -> Result<Value, String> {
+    run_conversations_with_guard(provider, scenario, output, header, memory, &mut ())
+}
+
+/// Scope a qualification request's operational controls around exactly one ordinary reply.
+pub trait ConversationRequestGuard {
+    /// Prepare the exact request outside its timed sample and inspect the provider after it returns.
+    fn run<T>(
+        &mut self,
+        request: &TextLlmRequest,
+        observe: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String>;
+}
+
+impl ConversationRequestGuard for () {
+    fn run<T>(
+        &mut self,
+        _: &TextLlmRequest,
+        observe: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        observe()
+    }
+}
+
+/// Play the same scenario and measure its ordinary replies under an optional request guard.
+pub fn run_conversations_with_guard(
+    provider: &dyn TextLlm,
+    scenario: &Path,
+    output: &Path,
     mut header: Map<String, Value>,
     memory: Option<&BenchMemory<'_>>,
+    guard: &mut impl ConversationRequestGuard,
 ) -> Result<Value, String> {
     let spec = read_json(scenario)?;
     let conversations = spec["conversations"]
@@ -89,7 +121,7 @@ pub fn run_conversations(
             return Ok(record);
         };
         let mut replies = Vec::new();
-        let error = run_conversation(provider, conversation, memory, &mut replies).err();
+        let error = run_conversation(provider, conversation, memory, &mut replies, guard).err();
         done.push(json!({
             "id": conversation["id"],
             "speculative": conversation["speculative"],
@@ -239,6 +271,7 @@ fn run_conversation(
     spec: &Value,
     memory: Option<&BenchMemory<'_>>,
     replies: &mut Vec<Value>,
+    guard: &mut impl ConversationRequestGuard,
 ) -> Result<(), String> {
     let mut request = request(spec)?;
     if let Some(option) = spec.get("speculative") {
@@ -271,7 +304,8 @@ fn run_conversation(
         }
         request.messages.push(user_message(user)?);
         for round in 0.. {
-            let reply = observe_with(provider, &request, memory)
+            let reply = guard
+                .run(&request, || observe_with(provider, &request, memory))
                 .map_err(|e| format!("turn {turn} round {round}: {e}"))?;
             replies.push(reply_json(turn, round, &reply));
             let calls = reply.tool_calls.clone();
