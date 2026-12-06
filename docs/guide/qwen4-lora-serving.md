@@ -34,6 +34,10 @@ when it is safe. Generate, batch, stream, constrain output, or cancel through th
 existing LLM contract. The lookup-table files must remain available for the
 lifetime of the loaded model.
 
+An installed adapter uses one-token prompt steps so a cold request and a request
+resumed from a saved prefix use the same arithmetic. This can increase time to
+first token on long, uncached prompts. Base Qwen 4 uses grouped prompt processing.
+
 The matrix carries the measured resident or mandatory-staged endpoint and the
 measured lower-memory endpoint for each build. Both cover the same chat geometry
 and distinguish the base from the adapted load. Each optimized observation records
