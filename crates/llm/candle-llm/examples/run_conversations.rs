@@ -25,6 +25,7 @@ use core_llm::{
     Error, LoadSpec, Message, Role, Sampling, Speculative, SpeculativeProposer, StreamEvent,
     TextLlm, TextLlmRequest, ThinkingMode,
 };
+use core_llm_testkit::qwen4_lora;
 use core_llm_testkit::{run_reference_sequence, SequenceTrace};
 use serde_json::{json, Map};
 use std::collections::BTreeMap;
@@ -47,6 +48,7 @@ mod cuda_memory;
 mod high_water {
     use super::cuda_memory::{cuda_used_and_live_bytes, tensor_bytes};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Once;
 
     static PEAK: AtomicU64 = AtomicU64::new(0);
     static USED_PEAK: AtomicU64 = AtomicU64::new(0);
@@ -62,12 +64,17 @@ mod high_water {
     }
 
     pub fn start() {
-        std::thread::spawn(|| {
-            while let Some(live) = live() {
-                PEAK.fetch_max(live, Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+        static START: Once = Once::new();
+        START.call_once(|| {
+            std::thread::spawn(|| {
+                while let Some(live) = live() {
+                    PEAK.fetch_max(live, Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
         });
+        USED_PEAK.store(0, Relaxed);
+        reset();
     }
 
     pub fn reset() {
@@ -115,30 +122,33 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         ["run", snapshot, scenario, record] => {
-            run(&LoadSpec::dense(snapshot), scenario.as_ref(), record.as_ref()).map(|_| ())
+            run(&LoadSpec::dense(snapshot), scenario.as_ref(), record.as_ref(), false).map(|_| ())
         }
         ["run", snapshot, scenario, record, reference, output] => {
             let provider = run(
                 &LoadSpec::dense(snapshot),
                 scenario.as_ref(),
                 record.as_ref(),
+                false,
             )?;
             run_reference_sequence(
                 &|request, continuation, on_row| {
-                    let inputs = provider
-                        .sequence_logits(request, continuation, on_row)
-                        .map_err(|e| format!("sequence_logits: {e}"))?;
-                    Ok(SequenceTrace {
-                        ids: inputs.ids,
-                        positions: inputs.positions,
-                        pixels: inputs.pixels,
-                        image_features: inputs.image_features,
-                    })
+                    sequence(&provider, request, continuation, on_row)
                 },
                 scenario.as_ref(),
                 reference.as_ref(),
                 output.as_ref(),
             )
+        }
+        ["lora-estimate", snapshot, adapter, digest] => {
+            println!("{}", estimate(&qwen4_lora::adapted_spec(snapshot, adapter, digest))?);
+            Ok(())
+        }
+        ["lora-qualify", snapshot, adapter, digest, scenario, record] => {
+            qualify(snapshot, adapter, digest, scenario.as_ref(), record.as_ref())
+        }
+        ["lora-anchor", snapshot, adapter, digest, scenario, record] => {
+            measure_optimized(snapshot, adapter, digest, scenario.as_ref(), record.as_ref())
         }
         ["profile", snapshot, output] => profile(&LoadSpec::dense(snapshot), output.as_ref()),
         ["table-failure", snapshot, second, output] => core_llm_testkit::run_table_failure(
@@ -152,8 +162,82 @@ fn main() -> Result<(), String> {
             second.as_ref(),
             output.as_ref(),
         ),
-        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
+        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
     }
+}
+
+fn qualify(
+    snapshot: &str,
+    adapter: &str,
+    digest: &str,
+    scenario: &Path,
+    record: &Path,
+) -> Result<(), String> {
+    let receipt = qwen4_lora::qualify(
+        qwen4_lora::Qualification {
+            plain_spec: &LoadSpec::dense(snapshot),
+            adapted_spec: &qwen4_lora::adapted_spec(snapshot, adapter, digest),
+            digest,
+            scenario,
+        },
+        |spec| {
+            run(
+                spec,
+                scenario,
+                &record.with_file_name("lora-base-record.json"),
+                false,
+            )
+        },
+        |spec| run(spec, scenario, record, false),
+        |spec| LlamaProvider::load(spec).map_err(|e| format!("load: {e}")),
+        sequence,
+        || (),
+    )?;
+    std::fs::write(
+        record.with_file_name("lora-probe.json"),
+        receipt.to_string(),
+    )
+    .map_err(|e| format!("write LoRA probes: {e}"))
+}
+
+fn measure_optimized(
+    snapshot: &str,
+    adapter: &str,
+    digest: &str,
+    scenario: &Path,
+    record: &Path,
+) -> Result<(), String> {
+    let base_record = record.with_file_name("lora-base-record.json");
+    qwen4_lora::measure_optimized(
+        LoadSpec::dense(snapshot),
+        qwen4_lora::adapted_spec(snapshot, adapter, digest),
+        |spec, adapted| {
+            run(
+                spec,
+                scenario,
+                if adapted { record } else { &base_record },
+                true,
+            )
+        },
+        || (),
+    )
+}
+
+fn sequence(
+    provider: &LlamaProvider,
+    request: &TextLlmRequest,
+    continuation: &[u32],
+    on_row: &mut dyn FnMut(&[f32]),
+) -> Result<SequenceTrace, String> {
+    let inputs = provider
+        .sequence_logits(request, continuation, on_row)
+        .map_err(|e| format!("sequence_logits: {e}"))?;
+    Ok(SequenceTrace {
+        ids: inputs.ids,
+        positions: inputs.positions,
+        pixels: inputs.pixels,
+        image_features: inputs.image_features,
+    })
 }
 
 fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
@@ -167,7 +251,12 @@ fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
     }))
 }
 
-fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider, String> {
+fn run(
+    spec: &LoadSpec,
+    scenario: &Path,
+    record: &Path,
+    optimized: bool,
+) -> Result<LlamaProvider, String> {
     #[cfg(feature = "cuda")]
     let small_card = SmallCard::from_environment()?;
     // Called right before each request.
@@ -194,7 +283,19 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
 
     let mut header = Map::new();
     header.insert("backend".into(), json!("candle"));
-    header.insert("load_estimate".into(), estimate(spec)?);
+    let estimate = estimate(spec)?;
+    let physical = core_llm::operational_memory_override().map_err(|error| error.to_string())?;
+    let budget = if optimized {
+        let full = estimate["device_required_bytes"]
+            .as_u64()
+            .ok_or("missing estimated native load bytes")?;
+        Some(qwen4_lora::optimized_load_budget(full, physical)?)
+    } else {
+        physical
+    };
+    header.insert("load_estimate".into(), estimate);
+    header.insert("load_admission_cap_bytes".into(), json!(budget));
+    header.insert("physical_admission_cap_bytes".into(), json!(physical));
     header.insert("device_bytes_before_load".into(), json!(used()));
     #[cfg(feature = "cuda")]
     header.insert(
@@ -202,7 +303,8 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
         json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
     );
     let started = Instant::now();
-    let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
+    let provider = qwen4_lora::load_with_budget(budget, || LlamaProvider::load(spec))
+        .map_err(|e| format!("load: {e}"))?;
     header.insert(
         "load_seconds".into(),
         json!(started.elapsed().as_secs_f64()),

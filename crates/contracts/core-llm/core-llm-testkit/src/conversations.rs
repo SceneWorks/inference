@@ -10,7 +10,7 @@
 //! | key | meaning |
 //! |-----|---------|
 //! | `id` | its name in the record |
-//! | `turns` | user turns in order: `{"text", "images": [path, …]}` (`images` optional, placed before the text) |
+//! | `turns` | user turns in order: `{"text", "images": [path, …]}` (`images` optional, placed before the text). A turn can override `thinking`, `schema` or `constraint`, and set `disable_tools: true` for that turn. |
 //! | `max_new_tokens` | the budget of each reply |
 //! | `system` | optional system prompt |
 //! | `thinking` | optional [`BenchThinking`] spelling (default `default`) |
@@ -61,6 +61,12 @@ pub fn run_conversations(
             .load_report()
             .as_ref()
             .map_or(Value::Null, load_report_json),
+    );
+    header.insert(
+        "adapter_digest".into(),
+        json!(provider
+            .adapter_identity()
+            .map(|adapter| &adapter.adapter_digest)),
     );
     let capabilities = &provider.descriptor().capabilities;
     let proposers = SpeculativeProposer::ALL
@@ -244,7 +250,25 @@ fn run_conversation(
     let turns = spec["turns"]
         .as_array()
         .ok_or("a conversation needs a `turns` array")?;
+    let (thinking, effort) = (request.thinking, request.reasoning_effort);
+    let constraint = request.constraint.clone();
+    let tools = request.tools.clone();
     for (turn, user) in turns.iter().enumerate() {
+        (request.thinking, request.reasoning_effort) = (thinking, effort);
+        if let Some(mode) = user.get("thinking") {
+            BenchThinking::parse(mode.as_str().ok_or("turn thinking must be a string")?)?
+                .apply(&mut request);
+        }
+        request.constraint = if user.get("schema").is_some() || user.get("constraint").is_some() {
+            parse_constraint(user)?
+        } else {
+            constraint.clone()
+        };
+        match user.get("disable_tools") {
+            Some(Value::Bool(true)) => request.tools.clear(),
+            Some(Value::Bool(false)) | None => request.tools.clone_from(&tools),
+            _ => return Err("turn disable_tools must be a boolean".into()),
+        }
         request.messages.push(user_message(user)?);
         for round in 0.. {
             let reply = observe_with(provider, &request, memory)
@@ -274,7 +298,7 @@ fn run_conversation(
 }
 
 /// The conversation's request before its first user turn.
-fn request(spec: &Value) -> Result<TextLlmRequest, String> {
+pub(crate) fn request(spec: &Value) -> Result<TextLlmRequest, String> {
     let max_new_tokens = spec["max_new_tokens"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
@@ -294,17 +318,7 @@ fn request(spec: &Value) -> Result<TextLlmRequest, String> {
         request.sampling = core_llm::Sampling::greedy();
     }
     BenchThinking::parse(spec["thinking"].as_str().unwrap_or("default"))?.apply(&mut request);
-    if let Some(schema) = spec.get("schema") {
-        let schema = JsonSchema::compile(schema).map_err(|e| format!("schema: {e}"))?;
-        request.constraint = Some(Constraint::JsonSchema(schema));
-    }
-    match (spec.get("constraint"), &request.constraint) {
-        (None, _) => {}
-        (Some(constraint), None) if constraint == "json" => {
-            request.constraint = Some(Constraint::Json);
-        }
-        _ => return Err("`constraint` must be \"json\", without `schema`".into()),
-    }
+    request.constraint = parse_constraint(spec)?;
     for tool in spec["tools"].as_array().into_iter().flatten() {
         request.tools.push(ToolSpec::new(
             tool["name"].as_str().ok_or("a tool needs a `name`")?,
@@ -318,7 +332,18 @@ fn request(spec: &Value) -> Result<TextLlmRequest, String> {
     Ok(request)
 }
 
-fn user_message(turn: &Value) -> Result<Message, String> {
+fn parse_constraint(spec: &Value) -> Result<Option<Constraint>, String> {
+    match (spec.get("schema"), spec.get("constraint")) {
+        (Some(schema), None) => JsonSchema::compile(schema)
+            .map(|schema| Some(Constraint::JsonSchema(schema)))
+            .map_err(|e| format!("schema: {e}")),
+        (None, Some(constraint)) if constraint == "json" => Ok(Some(Constraint::Json)),
+        (None, None) => Ok(None),
+        _ => Err("`constraint` must be \"json\", without `schema`".into()),
+    }
+}
+
+pub(crate) fn user_message(turn: &Value) -> Result<Message, String> {
     let mut content = Vec::new();
     for path in turn["images"].as_array().into_iter().flatten() {
         let path = path.as_str().ok_or("an image must be a path")?;
@@ -460,7 +485,13 @@ mod tests {
                 "speculative": "auto",
                 "tools": [{"name": "lookup", "description": "d", "parameters": {"type": "object"}}],
                 "tool_results": {"lookup": "83.15"},
-                "turns": [{"text": "price?", "images": [picture]}, {"text": "thanks"}],
+                "turns": [
+                    {"text": "price?", "images": [picture]},
+                    {"text": "as JSON", "thinking": "off", "disable_tools": true,
+                     "schema": {"type": "object", "properties": {"price": {"type": "string"}},
+                                "required": ["price"], "additionalProperties": false}},
+                    {"text": "thanks"},
+                ],
             },
             {"id": "broken", "max_new_tokens": 9, "turns": [{"text": "x", "images": ["absent.png"]}]},
             {"id": "plain", "max_new_tokens": 1, "thinking": "off", "turns": [{"text": "hi"}]},
@@ -502,7 +533,7 @@ mod tests {
         let chat = &record["conversations"][0];
         assert_eq!(chat["error"], Value::Null);
         let at = |i: usize| (&chat["replies"][i]["turn"], &chat["replies"][i]["round"]);
-        assert_eq!(chat["replies"].as_array().unwrap().len(), 3);
+        assert_eq!(chat["replies"].as_array().unwrap().len(), 4);
         assert_eq!(at(1), (&json!(0), &json!(1)));
         assert_eq!(at(2), (&json!(1), &json!(0)));
         assert_eq!(
@@ -553,7 +584,16 @@ mod tests {
         );
         assert_eq!(seen[2].messages[2].thinking.as_deref(), Some("hm"));
         assert_eq!(seen[2].messages[2].tool_calls.len(), 1);
-        assert_eq!(seen[3].thinking, ThinkingMode::Disabled);
+        assert_eq!(seen[2].thinking, ThinkingMode::Disabled);
+        assert!(seen[2].tools.is_empty());
+        assert!(matches!(
+            seen[2].constraint,
+            Some(Constraint::JsonSchema(_))
+        ));
+        assert_eq!(seen[3].thinking, ThinkingMode::Enabled);
+        assert_eq!(seen[3].tools.len(), 1);
+        assert!(seen[3].constraint.is_none());
+        assert_eq!(seen[4].thinking, ThinkingMode::Disabled);
         let asked: Vec<_> = seen.iter().map(|request| request.speculative).collect();
         let (auto, head) = (
             Speculative::Auto,
@@ -561,7 +601,14 @@ mod tests {
         );
         assert_eq!(
             asked,
-            [Some(auto), Some(auto), Some(auto), None, Some(head)]
+            [
+                Some(auto),
+                Some(auto),
+                Some(auto),
+                Some(auto),
+                None,
+                Some(head)
+            ]
         );
     }
 
