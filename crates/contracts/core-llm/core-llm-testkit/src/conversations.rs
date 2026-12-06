@@ -485,7 +485,12 @@ mod tests {
                 "speculative": "auto",
                 "tools": [{"name": "lookup", "description": "d", "parameters": {"type": "object"}}],
                 "tool_results": {"lookup": "83.15"},
-                "turns": [{"text": "price?", "images": [picture]}, {"text": "thanks"}],
+                "turns": [
+                    {"text": "price?", "images": [picture]},
+                    {"text": "as JSON", "thinking": "off", "disable_tools": true,
+                     "schema": {"type": "object", "properties": {"price": {"type": "string"}}, "required": ["price"]}},
+                    {"text": "thanks"},
+                ],
             },
             {"id": "broken", "max_new_tokens": 9, "turns": [{"text": "x", "images": ["absent.png"]}]},
             {"id": "plain", "max_new_tokens": 1, "thinking": "off", "turns": [{"text": "hi"}]},
@@ -527,7 +532,7 @@ mod tests {
         let chat = &record["conversations"][0];
         assert_eq!(chat["error"], Value::Null);
         let at = |i: usize| (&chat["replies"][i]["turn"], &chat["replies"][i]["round"]);
-        assert_eq!(chat["replies"].as_array().unwrap().len(), 3);
+        assert_eq!(chat["replies"].as_array().unwrap().len(), 4);
         assert_eq!(at(1), (&json!(0), &json!(1)));
         assert_eq!(at(2), (&json!(1), &json!(0)));
         assert_eq!(
@@ -578,7 +583,16 @@ mod tests {
         );
         assert_eq!(seen[2].messages[2].thinking.as_deref(), Some("hm"));
         assert_eq!(seen[2].messages[2].tool_calls.len(), 1);
-        assert_eq!(seen[3].thinking, ThinkingMode::Disabled);
+        assert_eq!(seen[2].thinking, ThinkingMode::Disabled);
+        assert!(seen[2].tools.is_empty());
+        assert!(matches!(
+            seen[2].constraint,
+            Some(Constraint::JsonSchema(_))
+        ));
+        assert_eq!(seen[3].thinking, ThinkingMode::Enabled);
+        assert_eq!(seen[3].tools.len(), 1);
+        assert!(seen[3].constraint.is_none());
+        assert_eq!(seen[4].thinking, ThinkingMode::Disabled);
         let asked: Vec<_> = seen.iter().map(|request| request.speculative).collect();
         let (auto, head) = (
             Speculative::Auto,
@@ -586,7 +600,14 @@ mod tests {
         );
         assert_eq!(
             asked,
-            [Some(auto), Some(auto), Some(auto), None, Some(head)]
+            [
+                Some(auto),
+                Some(auto),
+                Some(auto),
+                Some(auto),
+                None,
+                Some(head)
+            ]
         );
     }
 
