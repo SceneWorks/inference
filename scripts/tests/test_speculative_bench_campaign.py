@@ -3376,9 +3376,31 @@ class Opt3ShadowLmHeadAndAutoTreeTests(unittest.TestCase):
             ("nvfp4 precision", {"id": "r", "snapshot": bf16_pin, "draft": dflash_pin, "runs": ["epic"], "draft_lm_head_quantize": "nvfp4"}),
             ("null precision", {"id": "r", "snapshot": bf16_pin, "draft": dflash_pin, "runs": ["epic"], "draft_lm_head_quantize": None}),
             ("int precision", {"id": "r", "snapshot": bf16_pin, "draft": dflash_pin, "runs": ["epic"], "draft_lm_head_quantize": 8}),
+            ("q8 on q8 format", {"id": "r", "snapshot": bf16_pin, "format": "q8", "draft": dflash_pin, "runs": ["epic"], "draft_lm_head_quantize": "q8"}),
+            ("q4 on q4 format", {"id": "r", "snapshot": bf16_pin, "format": "q4", "draft": dflash_pin, "runs": ["epic"], "draft_lm_head_quantize": "q4"}),
+            ("q8 on nvfp4 format", {"id": "r", "snapshot": bf16_pin, "format": "nvfp4", "draft": dflash_pin, "runs": ["epic"], "draft_lm_head_quantize": "q8"}),
         ):
             with self.subTest(name=name), self.assertRaises(campaign.MatrixError):
                 plan({"rows": [bad_row]}, env, "cuda")
+
+        # Explicit "none" remains allowed on quantized formats.
+        (quant_none,) = plan(
+            {
+                "rows": [
+                    {
+                        "id": "q4-none",
+                        "snapshot": bf16_pin,
+                        "format": "q4",
+                        "draft": dflash_pin,
+                        "draft_lm_head_quantize": "none",
+                        "runs": ["epic"],
+                    }
+                ]
+            },
+            env,
+            "cuda",
+        )["rows"]
+        self.assertEqual(quant_none["env"]["SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE"], "none")
 
     def test_auto_verify_option_plans_and_refuses_invalid_shapes(self) -> None:
         bf16_pin = "hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@739e3c5b89849f6c238ce1e5b70008612ae42cdd"
@@ -3415,6 +3437,30 @@ class Opt3ShadowLmHeadAndAutoTreeTests(unittest.TestCase):
             dflash = {"source": "/hub/dflash2", "format": "dflash2", "precision": "q8"}
             auto_tree_opt = {"mode": "auto", "verify": {"tree": {"max_rows": "max"}}}
 
+            # Plain `auto` / `auto:tree` without an attached block draft keep their legacy labels.
+            self.assertEqual(
+                campaign.path_label(
+                    path_row("code_edit", "predictable", "auto", tok_s=30.0, wall=9000.0, proposer="mtp"),
+                    "q8",
+                ),
+                "auto",
+            )
+            self.assertEqual(
+                campaign.path_label(
+                    path_row(
+                        "code_edit",
+                        "predictable",
+                        auto_tree_opt,
+                        tok_s=30.0,
+                        wall=9000.0,
+                        proposer="mtp",
+                        verify={"tree": {"max_rows": 8}},
+                    ),
+                    "q8",
+                ),
+                "auto:tree",
+            )
+
             def make_doc(shadow_head: str | None, block_tok_s: float) -> dict:
                 doc = paths_document(
                     [
@@ -3439,6 +3485,17 @@ class Opt3ShadowLmHeadAndAutoTreeTests(unittest.TestCase):
                             draft=dflash,
                             accepted=3.2,
                             draft_ms=800.0,
+                        ),
+                        path_row(
+                            "code_edit",
+                            "predictable",
+                            "auto",
+                            tok_s=block_tok_s * 0.98,
+                            wall=260000.0 / (block_tok_s * 0.98),
+                            proposer="block_draft",
+                            draft=dflash,
+                            accepted=3.1,
+                            draft_ms=805.0,
                         ),
                         path_row(
                             "code_edit",
@@ -3489,7 +3546,18 @@ class Opt3ShadowLmHeadAndAutoTreeTests(unittest.TestCase):
             by_path = {s["path"]: s for s in report["summary"]}
             self.assertIn("block_draft:dflash2:q8:linear@recommended", by_path)
             self.assertIn("block_draft:dflash2:q8:lm_head=q8:linear@recommended", by_path)
-            self.assertIn("auto:tree", by_path)
+            self.assertIn("auto:dflash2:q8", by_path)
+            self.assertIn("auto:dflash2:q8:lm_head=q8", by_path)
+            self.assertIn("auto:dflash2:q8:tree", by_path)
+            self.assertIn("auto:dflash2:q8:lm_head=q8:tree", by_path)
+            self.assertNotIn("auto", by_path)
+            self.assertNotIn("auto:tree", by_path)
+
+            # Non-block-draft paths never leak a shadow head from a sibling row.
+            self.assertIsNone(by_path["off"]["draft_lm_head_quantize"])
+            self.assertIsNone(by_path["mtp@recommended"]["draft_lm_head_quantize"])
+
+            # Block-draft and draft-qualified auto rows stay distinct with accurate rates and shadow_head.
             self.assertIsNone(by_path["block_draft:dflash2:q8:linear@recommended"]["draft_lm_head_quantize"])
             self.assertEqual(
                 by_path["block_draft:dflash2:q8:lm_head=q8:linear@recommended"]["draft_lm_head_quantize"],
@@ -3501,6 +3569,48 @@ class Opt3ShadowLmHeadAndAutoTreeTests(unittest.TestCase):
             self.assertAlmostEqual(
                 by_path["block_draft:dflash2:q8:lm_head=q8:linear@recommended"]["decode_tok_s"], 48.0
             )
+            self.assertIsNone(by_path["auto:dflash2:q8"]["draft_lm_head_quantize"])
+            self.assertEqual(by_path["auto:dflash2:q8:lm_head=q8"]["draft_lm_head_quantize"], "q8")
+            self.assertIsNone(by_path["auto:dflash2:q8:tree"]["draft_lm_head_quantize"])
+            self.assertEqual(by_path["auto:dflash2:q8:lm_head=q8:tree"]["draft_lm_head_quantize"], "q8")
+            self.assertAlmostEqual(by_path["auto:dflash2:q8:tree"]["decode_tok_s"], 37.8)
+            self.assertAlmostEqual(by_path["auto:dflash2:q8:lm_head=q8:tree"]["decode_tok_s"], 50.4)
+
+            # Even a shadow-head-only campaign never leaks "q8" into "off" or "mtp@recommended".
+            q8_only_dir = Path(td) / "bf16-shadow-only"
+            write_campaign(
+                q8_only_dir,
+                [
+                    {
+                        "id": "bf16-q8-only",
+                        "runs": ["epic"],
+                        "process_repeats": 1,
+                        "format": "bf16",
+                        "env": {
+                            "SPECULATIVE_BENCH_FORMAT": "bf16",
+                            "SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE": "q8",
+                        },
+                        "document": lambda _r, _k: make_doc("q8", 48.0),
+                    }
+                ],
+                lane="mlx",
+            )
+            q8_only_by_path = {s["path"]: s for s in campaign.paths_report([q8_only_dir])["summary"]}
+            self.assertIsNone(q8_only_by_path["off"]["draft_lm_head_quantize"])
+            self.assertIsNone(q8_only_by_path["mtp@recommended"]["draft_lm_head_quantize"])
+            self.assertEqual(q8_only_by_path["auto:dflash2:q8:lm_head=q8:tree"]["draft_lm_head_quantize"], "q8")
+
+            # Disagreeing entries in a manually combined bucket yield draft_lm_head_quantize=None.
+            sample_entries = [
+                e for e in report["entries"] if e["path"] == "block_draft:dflash2:q8:lm_head=q8:linear@recommended"
+            ]
+            conflicting = [
+                dict(sample_entries[0], draft_lm_head_quantize="q8"),
+                dict(sample_entries[0], draft_lm_head_quantize="q4", process=2),
+            ]
+            (conflicting_summary,) = campaign.summarize_paths(conflicting)
+            self.assertIsNone(conflicting_summary["draft_lm_head_quantize"])
+
             # Both dense-head and shadow-head block-draft rows are compared against mtp@recommended in auto_inputs.
             auto_paths = {item["path"]: item for item in report["auto_inputs"]}
             self.assertIn("block_draft:dflash2:q8:linear@recommended", auto_paths)
@@ -3509,6 +3619,129 @@ class Opt3ShadowLmHeadAndAutoTreeTests(unittest.TestCase):
                 auto_paths["block_draft:dflash2:q8:lm_head=q8:linear@recommended"]["decode_tok_s"]["vs_mtp"],
                 48.0 / 30.0,
             )
+
+    def test_paths_report_gates_shadow_head_to_bf16_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dflash = {"source": "/hub/dflash2", "format": "dflash2", "precision": "q8"}
+
+            def make_doc() -> dict:
+                doc = paths_document(
+                    [
+                        path_row("code_edit", "predictable", "off", tok_s=20.0, wall=13000.0),
+                        path_row(
+                            "code_edit",
+                            "predictable",
+                            REC_BLOCK,
+                            tok_s=40.0,
+                            wall=6500.0,
+                            proposer="block_draft",
+                            draft=dflash,
+                            accepted=3.0,
+                            draft_ms=800.0,
+                        ),
+                    ]
+                )
+                doc["draft_lm_head_quantize"] = "q8"
+                return doc
+
+            camp_dir = Path(td) / "quant-shadow-ignored"
+            write_campaign(
+                camp_dir,
+                [
+                    {
+                        "id": "q4-load-format",
+                        "runs": ["epic"],
+                        "process_repeats": 1,
+                        "format": "q4",
+                        "env": {
+                            "SPECULATIVE_BENCH_FORMAT": "q4",
+                            "SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE": "q8",
+                        },
+                        "document": lambda _r, _k: make_doc(),
+                    },
+                    {
+                        "id": "q8-prepared-tier",
+                        "runs": ["epic"],
+                        "process_repeats": 1,
+                        "format": "bf16",
+                        "snapshot": "/hub/models--SceneWorks--qwen3.8-27b-abliterated-mlx/snapshots/r/q8-full",
+                        "env": {
+                            "SPECULATIVE_BENCH_FORMAT": "bf16",
+                            "SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE": "q8",
+                        },
+                        "document": lambda _r, _k: make_doc(),
+                    },
+                ],
+                lane="mlx",
+            )
+            report = campaign.paths_report([camp_dir])
+            self.assertEqual(report["refusals"], [])
+            for item in report["summary"]:
+                self.assertIn(item["group"]["tier"], ("q4", "q8"))
+                self.assertNotIn("lm_head=", item["path"])
+                self.assertIsNone(item["draft_lm_head_quantize"])
+
+    def test_document_config_detects_shadow_head_mismatch_and_blocks_twin_pairing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) check_row_evidence refuses processes in the same row that disagree on
+            # `draft_lm_head_quantize` (even when env sets SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE).
+            mismatch_dir = write_campaign(
+                root / "mismatch",
+                [
+                    {
+                        "id": "bf16-drift",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "format": "bf16",
+                        "env": {
+                            "SPECULATIVE_BENCH_FORMAT": "bf16",
+                            "SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE": "q8",
+                        },
+                        "document": lambda run, k: {
+                            **document(run, value=lambda p, o, m: 50.0 + jitter(k)),
+                            "draft_lm_head_quantize": "q8" if k == 1 else None,
+                        },
+                    }
+                ],
+            )
+            with self.assertRaises(campaign.Refused) as ctx:
+                campaign.compare_campaigns([mismatch_dir], CAMPAIGN_DEFAULTS)
+            self.assertIn("draft_lm_head_quantize", str(ctx.exception))
+
+            # 2) compare_campaigns never pairs a dense-head row and a shadow-head row as switch twins.
+            def switch_row(row_id: str, state: bool, shadow_head: str | None, speed: float) -> dict:
+                env = {"SPECULATIVE_BENCH_FORMAT": "bf16"}
+                if shadow_head:
+                    env["SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE"] = shadow_head
+                return {
+                    "id": row_id,
+                    "runs": ["epic"],
+                    "format": "bf16",
+                    "env": env,
+                    "switches": {"CANDLE_LLM_CUDA_GRAPHS": "1" if state else "0"},
+                    "document": lambda run, k: {
+                        **document(
+                            run,
+                            effective={"CANDLE_LLM_CUDA_GRAPHS": state},
+                            value=lambda p, o, m: (speed if m == "decode_tok_s" else 100.0) + jitter(k),
+                        ),
+                        "draft_lm_head_quantize": shadow_head,
+                    },
+                }
+
+            unpaired_dir = write_campaign(
+                root / "no-cross-twin",
+                [
+                    switch_row("graphs-on-q8-head", True, "q8", 70.0),
+                    switch_row("graphs-off-dense", False, None, 50.0),
+                ],
+            )
+            report = campaign.compare_campaigns([unpaired_dir], CAMPAIGN_DEFAULTS)
+            graphs_decision = {d["entry"]: d for d in report["defaults"]}["CANDLE_CUDA.cuda_graphs"]
+            self.assertEqual(graphs_decision["outcome"], "unmeasured")
+            self.assertEqual(graphs_decision["pairs"], 0)
 
 
 
