@@ -306,11 +306,6 @@ fn validate_request(req: &TrainingRequest) -> Result<()> {
             "sd3 candle trainer does not yet support resume".into(),
         ));
     }
-    if cfg.gradient_checkpointing {
-        return Err(CandleError::Msg(
-            "sd3 candle trainer does not yet support gradient checkpointing".into(),
-        ));
-    }
     if cfg.sample_every > 0 && !cfg.sample_prompts.is_empty() {
         return Err(CandleError::Msg(
             "sd3 candle trainer does not yet support in-training previews".into(),
@@ -470,6 +465,62 @@ fn step_loss(
     combine_terms(diffusion, aux_term)
 }
 
+/// Checkpointed (and optionally 1-block-window streamed) micro-step (`SW-7433`).
+#[allow(clippy::too_many_arguments)]
+fn step_loss_and_grads_checkpointed(
+    transformer: &Sd3Transformer,
+    x0: &Tensor,
+    conditioning: &Sd3Conditioning,
+    noise: &Tensor,
+    sigma: f64,
+    dtype: DType,
+    mae: bool,
+    mask_weight: Option<&Tensor>,
+    aux: Option<&AuxStep<'_>>,
+    residency: gen_core_train::block_residency::ResolvedBlockResidency,
+    vars: &[candle_gen::candle_core::Var],
+) -> Result<(
+    f32,
+    candle_gen::candle_core::backprop::GradStore,
+    candle_gen::train::block_swap::BlockSwapDiagnostics,
+)> {
+    let device = x0.device();
+    let (x_t, target) = flow_match::build_batch(x0, noise, sigma)?;
+    let timestep = Tensor::new(&[(sigma * 1000.0) as f32], device)?.to_dtype(dtype)?;
+    let (diffusion_on, aux_on) = step_terms(aux);
+    let x_t_in = x_t.to_dtype(dtype)?;
+    let ctx_in = conditioning.context.to_dtype(dtype)?;
+    let pooled_in = conditioning.pooled.to_dtype(dtype)?;
+    transformer.checkpointed_backward_with_residency(
+        &x_t_in,
+        &ctx_in,
+        &pooled_in,
+        &timestep,
+        residency,
+        vars,
+        |prediction| {
+            let v = prediction.to_dtype(DType::F32)?;
+            let diffusion = if diffusion_on {
+                Some(weighted_velocity_loss(&v, &target, mask_weight, mae)?)
+            } else {
+                None
+            };
+            let aux_term = match aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 {
+                        sigma: sigma as f32,
+                    }
+                    .recover_x0(&x_t, &v)?;
+                    a.aux_loss(&x0_hat)?
+                }
+                _ => None,
+            };
+            let (loss, _) = combine_terms(diffusion, aux_term)?;
+            Ok(loss)
+        },
+    )
+}
+
 impl Sd3Trainer {
     fn train_impl(
         &mut self,
@@ -614,6 +665,13 @@ impl Sd3Trainer {
             conditioning.context = projected;
         }
         drop(prepared_contexts);
+        let budget = flow_match::device_training_budget_bytes(device, LABEL);
+        let aux_bytes = perceptual_footprint_bytes(cfg, req.items.len());
+        let residency_plan = transformer.block_residency_plan(cfg, aux_bytes, Some(budget))?;
+        let residency = residency_plan.residency;
+        if residency.is_streamed() {
+            transformer.offload_blocks_to_host()?;
+        }
         let accum = cfg.gradient_accumulation.max(1);
         let mut opt = TrainOptimizer::from_config(
             &cfg.optimizer,
@@ -669,19 +727,37 @@ impl Sd3Trainer {
                 device,
             )?;
             let (sigma, aux) = plan_sigma(&sample, sample_sigma(req, step))?;
-            let (loss, losses) = step_loss(
-                &transformer,
-                x0,
-                conditioning,
-                &noise,
-                sigma,
-                self.dtype,
-                flow_match::is_mae(cfg),
-                mask_weight.as_ref(),
-                aux.as_ref(),
-            )?;
-            last_loss = losses.total;
-            let grads = loss.backward()?;
+            let grads = if cfg.gradient_checkpointing || residency.is_streamed() {
+                let (loss_val, grads, _) = step_loss_and_grads_checkpointed(
+                    &transformer,
+                    x0,
+                    conditioning,
+                    &noise,
+                    sigma,
+                    self.dtype,
+                    flow_match::is_mae(cfg),
+                    mask_weight.as_ref(),
+                    aux.as_ref(),
+                    residency,
+                    &set.vars,
+                )?;
+                last_loss = loss_val;
+                grads
+            } else {
+                let (loss, losses) = step_loss(
+                    &transformer,
+                    x0,
+                    conditioning,
+                    &noise,
+                    sigma,
+                    self.dtype,
+                    flow_match::is_mae(cfg),
+                    mask_weight.as_ref(),
+                    aux.as_ref(),
+                )?;
+                last_loss = losses.total;
+                loss.backward()?
+            };
             accumulate_grads(&mut accumulated, grads, &set.vars)?;
             if step.is_multiple_of(accum) {
                 flow_match::apply_update(
@@ -923,7 +999,7 @@ mod tests {
 
         let mut checkpointed = request();
         checkpointed.config.gradient_checkpointing = true;
-        assert!(bf16.validate(&checkpointed).is_err());
+        assert!(bf16.validate(&checkpointed).is_ok());
 
         let mut conditioned = request();
         conditioned.items[0].control_image_path = Some("/control.png".into());
@@ -1572,6 +1648,194 @@ mod tests {
             cfg.perceptual_decoder_dir = Some(tmp.path().join("no-taesd3"));
             let e = load_perceptual_path(&cfg, &dev).err().unwrap().to_string();
             assert!(e.contains("TAESD3"), "{e}");
+        }
+    }
+
+    mod block_swap_tests {
+        use super::*;
+        use crate::config::Sd3Config;
+        use candle_gen::candle_nn::{VarBuilder, VarMap};
+        use candle_gen::gen_core::TrainerBlockResidency;
+        use gen_core_train::block_residency::{
+            ResolvedBlockResidency, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+        };
+
+        fn tiny_sd3_cfg() -> Sd3Config {
+            Sd3Config {
+                in_channels: 4,
+                patch_size: 2,
+                pos_embed_max_size: 4,
+                inner_dim: 16,
+                num_heads: 2,
+                head_dim: 8,
+                num_layers: 3,
+                mlp_ratio: 2.0,
+                qk_norm: true,
+                context_pre_only_last: true,
+                pooled_dim: 16,
+                joint_attention_dim: 16,
+                clip_l_dim: 8,
+                clip_g_dim: 8,
+                clip_concat_dim: 16,
+                clip_seq_len: 4,
+                t5_seq_len: 4,
+                t5_dim: 16,
+                timestep_channels: 16,
+                dual_attention_layers: vec![0],
+            }
+        }
+
+        fn build_tiny_transformer(cfg: &Sd3Config) -> Sd3Transformer {
+            let vm = VarMap::new();
+            let vb = VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu);
+            Sd3Transformer::new(cfg, vb).unwrap()
+        }
+
+        #[test]
+        fn block_residency_planner_accounts_for_sd3_1_block_plus_trunk() {
+            let sd3_cfg = tiny_sd3_cfg();
+            let model = build_tiny_transformer(&sd3_cfg);
+            let trunk = model.trunk_weight_bytes();
+            assert!(trunk > 0);
+
+            let mut cfg = TrainingConfig {
+                gradient_checkpointing: true,
+                block_residency: TrainerBlockResidency::Auto,
+                ..Default::default()
+            };
+            let resident = model
+                .block_residency_plan(&cfg, 1024, Some(100_000_000))
+                .unwrap();
+            assert_eq!(resident.residency, ResolvedBlockResidency::Resident);
+            assert_eq!(resident.window_blocks, sd3_cfg.num_layers);
+
+            let tight = resident.resident_estimated_device_bytes.saturating_sub(1);
+            let auto_streamed = model.block_residency_plan(&cfg, 1024, Some(tight)).unwrap();
+            assert_eq!(
+                auto_streamed.residency,
+                ResolvedBlockResidency::Streamed1Block
+            );
+            assert_eq!(auto_streamed.window_blocks, 1);
+            assert_eq!(
+                auto_streamed.peak_device_weight_bytes,
+                trunk + auto_streamed.max_block_weight_bytes
+            );
+
+            cfg.model_options.insert(
+                MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+                serde_json::Value::Bool(true),
+            );
+            let opt_streamed = model
+                .block_residency_plan(&cfg, 1024, Some(100_000_000))
+                .unwrap();
+            assert_eq!(
+                opt_streamed.residency,
+                ResolvedBlockResidency::Streamed1Block
+            );
+            assert_eq!(
+                opt_streamed.peak_device_weight_bytes,
+                trunk + opt_streamed.max_block_weight_bytes
+            );
+        }
+
+        #[test]
+        #[ignore = "model inference; explicit model-proof workflow"]
+        fn streamed_1_block_matches_resident_checkpointed_grads() {
+            let sd3_cfg = tiny_sd3_cfg();
+            let dev = Device::Cpu;
+            let vm = VarMap::new();
+            let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+            let mut resident = Sd3Transformer::new(&sd3_cfg, vb.clone()).unwrap();
+            let mut streamed = Sd3Transformer::new(&sd3_cfg, vb).unwrap();
+
+            let suffixes: Vec<String> = vec![
+                "to_q".into(),
+                "to_out.0".into(),
+                "add_q_proj".into(),
+                "context_embedder".into(),
+                "proj_out".into(),
+            ];
+            let set_res =
+                build_adapt_lora_targets(&mut resident, &suffixes, 4, 4.0, 42, &dev).unwrap();
+            let set_str =
+                build_adapt_lora_targets(&mut streamed, &suffixes, 4, 4.0, 42, &dev).unwrap();
+            streamed.offload_blocks_to_host().unwrap();
+
+            let x0 = Tensor::randn(0f32, 0.5, (1, sd3_cfg.in_channels, 4, 4), &dev).unwrap();
+            let noise = Tensor::randn(0f32, 0.5, (1, sd3_cfg.in_channels, 4, 4), &dev).unwrap();
+            let conditioning = Sd3Conditioning {
+                context: Tensor::randn(0f32, 0.5, (1, 4, sd3_cfg.joint_attention_dim), &dev)
+                    .unwrap(),
+                pooled: Tensor::randn(0f32, 0.5, (1, sd3_cfg.pooled_dim), &dev).unwrap(),
+            };
+
+            let (loss_res, grads_res, diag_res) = step_loss_and_grads_checkpointed(
+                &resident,
+                &x0,
+                &conditioning,
+                &noise,
+                0.4,
+                DType::F32,
+                false,
+                None,
+                None,
+                ResolvedBlockResidency::Resident,
+                &set_res.vars,
+            )
+            .unwrap();
+            assert_eq!(diag_res.block_stages, 0);
+
+            let (loss_str, grads_str, diag_str) = step_loss_and_grads_checkpointed(
+                &streamed,
+                &x0,
+                &conditioning,
+                &noise,
+                0.4,
+                DType::F32,
+                false,
+                None,
+                None,
+                ResolvedBlockResidency::Streamed1Block,
+                &set_str.vars,
+            )
+            .unwrap();
+            assert_eq!(diag_str.peak_live_blocks, 1);
+            assert_eq!(diag_str.block_stages, 2 * sd3_cfg.num_layers);
+            assert_eq!(diag_str.teardown_syncs, 1);
+            assert!(
+                (loss_res - loss_str).abs() <= 1e-5,
+                "loss mismatch: resident={loss_res} streamed={loss_str}"
+            );
+            for ((name, vr), (_, vs)) in set_res.named_vars().into_iter().zip(set_str.named_vars())
+            {
+                let gr = grads_res
+                    .get(vr.as_tensor())
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let gs = grads_str
+                    .get(vs.as_tensor())
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let max_diff = gr
+                    .iter()
+                    .zip(&gs)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    max_diff <= 1e-5,
+                    "grad mismatch for {name}: max_diff={max_diff}"
+                );
+            }
+            #[cfg(feature = "model-inference-proof")]
+            eprintln!(
+                "MODEL_INFERENCE_BODY_COMPLETED training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads"
+            );
         }
     }
 }

@@ -72,6 +72,11 @@ impl DenseGroupNorm {
         )?;
         Ok(())
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        candle_gen::train::block_swap::tensor_bytes(&self.weight)
+            .saturating_add(candle_gen::train::block_swap::tensor_bytes(&self.bias))
+    }
 }
 
 impl Module for DenseGroupNorm {

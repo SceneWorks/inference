@@ -111,6 +111,8 @@ pub struct ZImageTurboTrainer {
     text_encoder: Option<TextEncoder>,
     vae: Vae,
     transformer: ZImageTransformer,
+    /// Snapshot `transformer/` directory for re-opening 1-block-window weights (`SW-7433`).
+    transformer_dir: PathBuf,
     /// The training adapter (sc-25213) merged into `transformer`'s base by a run on this instance.
     /// The merge is destructive (the bare weights are not kept), so a later run on the same instance
     /// may only reuse the same adapter — anything else must reload the trainer.
@@ -198,6 +200,7 @@ fn load_weights(spec: &LoadSpec) -> Result<ZImageTurboTrainer> {
         text_encoder: Some(crate::loader::load_text_encoder(root)?),
         vae: crate::loader::load_vae(root)?,
         transformer: crate::loader::load_transformer(root)?,
+        transformer_dir: root.join("transformer"),
         training_adapter: None,
     })
 }
@@ -377,6 +380,38 @@ impl ZImageTurboTrainer {
             )?),
             None => None,
         };
+        // SW-7433: plan 1-block-window streaming across Z-Image main layers (skip when a merged
+        // training adapter has mutated resident base weights in place).
+        let mib = 1024u64 * 1024;
+        let per_blk_mib = if compute_dtype == Dtype::Float32 {
+            780
+        } else {
+            390
+        };
+        let residency_plan = mlx_gen::train::block_swap::plan_block_residency(
+            cfg,
+            350 * mib,
+            vec![per_blk_mib * mib; self.transformer.num_main_layers()],
+            0,
+            mlx_gen::memory::recommended_working_set_bytes(),
+        )?;
+        let stream_source = if use_checkpoint
+            && residency_plan.is_streamed()
+            && self.training_adapter.is_none()
+            && self.transformer_dir.exists()
+        {
+            let src =
+                mlx_gen::train::block_swap::LazyBlockWeights::from_dir(&self.transformer_dir)?;
+            let freed = self.transformer.release_resident_layers();
+            eprintln!(
+                "z_image training (mlx): 1-block-window streaming enabled ({freed} main layers released; peak weights {} MiB vs resident {} MiB)",
+                residency_plan.peak_device_weight_bytes / mib,
+                residency_plan.resident_estimated_device_bytes / mib,
+            );
+            Some(src)
+        } else {
+            None
+        };
         let mut family = ZImageLoop {
             transformer: &mut self.transformer,
             training_adapter: &mut self.training_adapter,
@@ -393,6 +428,7 @@ impl ZImageTurboTrainer {
             mae,
             compute_dtype,
             checkpoint_main: use_checkpoint.then_some(main_block_locals.as_slice()),
+            stream_source,
             sample_caps: &sample_caps,
             sample_scheduler: sample_scheduler.as_ref(),
             preview_size,
@@ -597,6 +633,7 @@ struct ZImageLoop<'a> {
     mae: bool,
     compute_dtype: Dtype,
     checkpoint_main: Option<&'a [Vec<String>]>,
+    stream_source: Option<mlx_gen::train::block_swap::LazyBlockWeights>,
     sample_caps: &'a [(String, Array)],
     sample_scheduler: Option<&'a FlowMatchEuler>,
     /// The preview canvas `(width, height)`: item 0's training canvas at the largest edge.
@@ -605,6 +642,38 @@ struct ZImageLoop<'a> {
 
 impl TrainLoopFamily for ZImageLoop<'_> {
     fn micro_step(&mut self, step: u32, params: &LoraParams) -> Result<(f32, LoraParams)> {
+        if let (Some(src), Some(locals)) = (self.stream_source.as_ref(), self.checkpoint_main) {
+            let cfg = &self.req.config;
+            let cache = self.cache;
+            let draw = draw_flow_step(self.aux.as_mut(), step, self.schedule, cfg, |entry| {
+                cache[entry].0.shape()
+            })?;
+            let (x0, cap, mask_weight) = &cache[draw.entry];
+            let aux = draw.aux.as_ref().map(|p| AuxStep {
+                path: p.path,
+                plan: &p.plan,
+                image: p.entry,
+            });
+            let (losses, grads, _diag) = compute_loss_grads_streamed(
+                self.transformer,
+                Some(src),
+                "",
+                params,
+                self.saver.adapter,
+                cfg.alpha,
+                cfg.rank as f32,
+                x0,
+                cap,
+                draw.t,
+                &draw.noise,
+                self.mae,
+                mask_weight.as_ref(),
+                locals,
+                self.compute_dtype,
+                aux,
+            )?;
+            return Ok((losses.total, grads));
+        }
         let (losses, grads) = run_train_step(
             self.transformer,
             params,
@@ -645,6 +714,19 @@ impl TrainLoopFamily for ZImageLoop<'_> {
             .sample_scheduler
             .expect("previews render only with a sample scheduler");
         let lora_dtype = (self.compute_dtype != Dtype::Float32).then_some(self.compute_dtype);
+        if self.stream_source.is_some() {
+            install_z_image_non_layer_adapters(
+                self.transformer,
+                self.saver.adapter,
+                params,
+                cfg.alpha,
+                cfg.rank as f32,
+                lora_dtype,
+            )?;
+            // Previews skip resident layer install while main layers are released;
+            // forward_streamed_train stages 1 layer at a time.
+            return Ok(());
+        }
         self.saver.adapter.install_as(
             self.transformer,
             params,
@@ -1152,6 +1234,201 @@ fn compute_loss_grads(
     Ok((losses, grads))
 }
 
+fn install_z_image_non_layer_adapters(
+    dit: &mut ZImageTransformer,
+    adapter: &TrainAdapter,
+    params: &LoraParams,
+    alpha: f32,
+    rank: f32,
+    lora_dtype: Option<Dtype>,
+) -> MlxResult<()> {
+    use mlx_gen::adapters::{AdaptableHost, Adapter};
+    let TrainAdapter::Lora { targets } = adapter else {
+        return Ok(());
+    };
+    for t in targets {
+        if t.path.starts_with("layers.") {
+            continue;
+        }
+        let ak = format!("{}.lora_a", t.path);
+        let bk = format!("{}.lora_b", t.path);
+        let a_raw = params
+            .get(ak.as_str())
+            .ok_or_else(|| Exception::custom(format!("LoRA param missing: {ak}")))?;
+        let b_raw = params
+            .get(bk.as_str())
+            .ok_or_else(|| Exception::custom(format!("LoRA param missing: {bk}")))?;
+        let a = match lora_dtype {
+            Some(dt) => a_raw.t().as_dtype(dt)?,
+            None => a_raw.t(),
+        };
+        let bb = b_raw
+            .t()
+            .multiply(Array::from_slice(&[alpha / rank], &[1]))?;
+        let bb = match lora_dtype {
+            Some(dt) => bb.as_dtype(dt)?,
+            None => bb,
+        };
+        let segs: Vec<&str> = t.path.split('.').collect();
+        dit.adaptable_mut(&segs)
+            .ok_or_else(|| Exception::custom(format!("LoRA target not found: {}", t.path)))?
+            .set_training_adapters(vec![Adapter::Lora {
+                a,
+                b: bb,
+                scale: 1.0,
+            }]);
+    }
+    Ok(())
+}
+
+/// 1-block-window streamed variant of [`compute_loss_grads`] (`SW-7433`): keeps at most 1 frozen
+/// Z-Image main layer materialized on device during checkpointed forward and reverse-order VJP
+/// backward while stitching pre-main refiner/embedder adapter gradients via
+/// [`mlx_gen::train::block_swap::upstream_vjp`].
+#[allow(clippy::too_many_arguments)]
+fn compute_loss_grads_streamed(
+    transformer: &mut ZImageTransformer,
+    source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+    weight_prefix: &str,
+    params: &LoraParams,
+    adapter: &TrainAdapter,
+    alpha: f32,
+    rank: f32,
+    x0: &Array,
+    cap: &Array,
+    sigma: f32,
+    noise: &Array,
+    mae: bool,
+    mask_weight: Option<&Array>,
+    main_block_locals: &[Vec<String>],
+    dtype: Dtype,
+    aux: Option<AuxStep<'_>>,
+) -> Result<(
+    StepLosses,
+    LoraParams,
+    mlx_gen::train::block_swap::BlockSwapDiagnostics,
+)> {
+    let (x_t_f32, target, timestep) = build_batch(x0, noise, sigma)?;
+    let x_t = x_t_f32.as_dtype(dtype)?;
+    let (diffusion_on, aux_on) = match &aux {
+        Some(a) => (a.plan.diffusion, !a.plan.aux.is_empty()),
+        None => (true, false),
+    };
+    let lora_dtype = (dtype != Dtype::Float32).then_some(dtype);
+    let num_layers = transformer.num_main_layers();
+    let prefixes: Vec<String> = (0..num_layers).map(|i| format!("layers.{i}.")).collect();
+    let (block_slices, upstream_slice) =
+        mlx_gen::train::block_swap::partition_params_by_prefix(params, &prefixes);
+
+    install_z_image_non_layer_adapters(transformer, adapter, params, alpha, rank, lora_dtype)?;
+    let sh = x_t.shape();
+    let prep = transformer
+        .prepare((sh[0], sh[1], sh[2], sh[3]), cap)
+        .and_then(|prep| {
+            if dtype == Dtype::Float32 {
+                Ok(prep)
+            } else {
+                prep.cast_floats(dtype)
+            }
+        })?;
+    let (unified0, t_emb, x_len) = transformer.train_pre_main(&prep, &x_t, timestep)?;
+    mlx_gen::exec_policy::materialize_all([&unified0, &t_emb])?;
+
+    let empty_tail = mlx_gen::train::block_swap::BlockParamSlice::default();
+    let d_val = std::cell::Cell::new(None);
+    let a_val = std::cell::Cell::new(None);
+    let dit_ref: &ZImageTransformer = transformer;
+    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp(
+        num_layers,
+        vec![unified0],
+        params,
+        &block_slices,
+        &empty_tail,
+        true,
+        |layer| dit_ref.load_train_layer(source, weight_prefix, layer),
+        |layer, blk, state, bparams| {
+            let locals = main_block_locals
+                .get(layer)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            ZImageTransformer::forward_train_layer(
+                layer,
+                blk,
+                state,
+                &prep.unified_freqs,
+                &t_emb,
+                locals,
+                bparams,
+                alpha,
+            )
+        },
+        |final_state, _tail| {
+            let v = dit_ref
+                .train_post_main(&final_state[0], &t_emb, x_len, &prep)
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            let diffusion = if diffusion_on {
+                let diff = subtract(&v, &target)?;
+                Some(reduce_loss(&diff, mask_weight, mae)?)
+            } else {
+                None
+            };
+            let aux_term = match &aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 { sigma }
+                        .recover_x0(&x_t_f32, &v.as_dtype(Dtype::Float32)?)
+                        .and_then(|x| crate::pipeline::unpack_latents(&x))
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    a.path
+                        .aux_loss(a.plan, a.image, &x0_hat)
+                        .map_err(|e| Exception::custom(e.to_string()))?
+                        .map(|t| t.weighted)
+                }
+                _ => None,
+            };
+            if let Some(ref d) = diffusion {
+                d_val.set(Some(d.item::<f32>()));
+            }
+            if let Some(ref a) = aux_term {
+                a_val.set(Some(a.item::<f32>()));
+            }
+            combine_step_loss(diffusion, aux_term).map_err(|e| Exception::custom(e.to_string()))
+        },
+    )?;
+
+    let mut grads = out.grads;
+    if !upstream_slice.is_empty() {
+        let up_grads = mlx_gen::train::block_swap::upstream_vjp(
+            params,
+            &upstream_slice,
+            &out.input_cotangents,
+            |up_params| {
+                install_z_image_non_layer_adapters(
+                    transformer,
+                    adapter,
+                    up_params,
+                    alpha,
+                    rank,
+                    lora_dtype,
+                )?;
+                let (unified_traced, _, _) = transformer
+                    .train_pre_main(&prep, &x_t, timestep)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Ok(vec![unified_traced])
+            },
+        )?;
+        for (k, v) in up_grads {
+            grads.insert(k, v);
+        }
+    }
+
+    let losses = StepLosses {
+        total: out.loss,
+        diffusion: diffusion_on.then(|| d_val.get().unwrap_or(out.loss)),
+        aux: aux_on.then(|| a_val.get().unwrap_or(0.0)),
+    };
+    Ok((losses, grads, out.diagnostics))
+}
+
 // ===========================================================================================
 // sc-4874 — first-step signal-9 repro/instrumentation (weight-gated, run as its own process).
 //
@@ -1315,6 +1592,7 @@ mod first_step_repro {
             text_encoder: Some(crate::loader::load_text_encoder(&root).unwrap()),
             vae: crate::loader::load_vae(&root).unwrap(),
             transformer: crate::loader::load_transformer(&root).unwrap(),
+            transformer_dir: root.join("transformer"),
             training_adapter: None,
         };
         let cfg = TrainingConfig {
@@ -3771,6 +4049,199 @@ mod training_adapter_tests {
         assert_eq!(
             slot.unwrap().paths.into_iter().collect::<BTreeSet<_>>(),
             targets.into_iter().collect::<BTreeSet<_>>()
+        );
+    }
+}
+
+#[cfg(test)]
+mod block_swap_tests {
+    use super::*;
+    use mlx_gen::train::block_swap::LazyBlockWeights;
+    use mlx_gen::train::lora::build_lora_targets;
+    use mlx_gen::weights::Weights;
+    use mlx_rs::ops::{multiply, subtract};
+    use mlx_rs::random;
+    use mlx_rs::transforms::eval;
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/z_transformer.safetensors"
+    );
+
+    fn tiny_cfg() -> crate::ZImageTransformerConfig {
+        crate::ZImageTransformerConfig {
+            patch_size: 2,
+            f_patch_size: 1,
+            in_channels: 4,
+            dim: 96,
+            n_layers: 2,
+            n_refiner_layers: 1,
+            n_heads: 4,
+            norm_eps: 1e-5,
+            cap_feat_dim: 32,
+            rope_theta: 256.0,
+            t_scale: 1000.0,
+            axes_dims: vec![8, 8, 8],
+            axes_lens: vec![64, 64, 64],
+            frequency_embedding_size: 256,
+        }
+    }
+
+    /// SW-7433 AC2: MLX Z-Image residency planner selects Resident when budget fits all 30 main
+    /// layers + trunk, and Streamed1Block (1 block + trunk) under tight budget.
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_z_image_1_block_plus_trunk() {
+        let mib = 1024u64 * 1024;
+        let trunk = 350 * mib;
+        let per_blk = 390 * mib;
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let resident = mlx_gen::train::block_swap::plan_block_residency(
+            &cfg,
+            trunk,
+            vec![per_blk; 30],
+            0,
+            Some(trunk + 30 * per_blk + mib),
+        )
+        .unwrap();
+        assert!(!resident.is_streamed());
+        assert_eq!(resident.peak_device_weight_bytes, trunk + 30 * per_blk);
+
+        let streamed = mlx_gen::train::block_swap::plan_block_residency(
+            &cfg,
+            trunk,
+            vec![per_blk; 30],
+            0,
+            Some(trunk + 4 * per_blk),
+        )
+        .unwrap();
+        assert!(streamed.is_streamed());
+        assert_eq!(streamed.peak_device_weight_bytes, trunk + per_blk);
+        assert_eq!(streamed.window_blocks, 1);
+    }
+
+    /// SW-7433 AC1: 1-block-window streaming over Z-Image main layers backed by `LazyBlockWeights`
+    /// matches resident checkpointed loss and adapter gradients across BOTH main layers AND
+    /// pre-main refiner adapters (`noise_refiner` + `context_refiner`).
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let mut dit_res =
+            ZImageTransformer::from_weights(&Weights::from_file(FIXTURE).unwrap(), "w", tiny_cfg())
+                .unwrap();
+        let cfg = TrainingConfig {
+            rank: 4,
+            alpha: 4.0,
+            train_dtype: "f32".into(),
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&dit_res, &cfg);
+        assert!(target_paths.iter().any(|p| p.starts_with("layers.")));
+        assert!(target_paths.iter().any(|p| p.starts_with("noise_refiner.")));
+        let (targets, params) = build_lora_targets(&mut dit_res, &target_paths, 4, 7).unwrap();
+        let scale = Array::from_slice(&[0.02f32], &[1]);
+        let params: LoraParams = params
+            .iter()
+            .enumerate()
+            .map(|(i, (k, v))| {
+                let r = random::normal::<f32>(
+                    v.shape(),
+                    None,
+                    None,
+                    Some(&random::key(100 + i as u64).unwrap()),
+                )
+                .unwrap();
+                (k.clone(), multiply(&r, &scale).unwrap())
+            })
+            .collect();
+        let adapter = TrainAdapter::Lora { targets };
+        let locals = block_local_targets(&target_paths, "layers.", dit_res.num_main_layers());
+        let x0 = random::normal::<f32>(&[4, 1, 4, 4], None, None, Some(&random::key(1).unwrap()))
+            .unwrap();
+        let cap =
+            random::normal::<f32>(&[8, 32], None, None, Some(&random::key(2).unwrap())).unwrap();
+        let noise =
+            random::normal::<f32>(&[4, 1, 4, 4], None, None, Some(&random::key(3).unwrap()))
+                .unwrap();
+
+        let (loss_res, g_res) = compute_loss_grads(
+            &mut dit_res,
+            &params,
+            &adapter,
+            4.0,
+            4.0,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            Some(locals.as_slice()),
+            Dtype::Float32,
+            None,
+        )
+        .unwrap();
+        eval(g_res.values()).unwrap();
+
+        let mut dit_stream =
+            ZImageTransformer::from_weights(&Weights::from_file(FIXTURE).unwrap(), "w", tiny_cfg())
+                .unwrap();
+        let freed = dit_stream.release_resident_layers();
+        assert_eq!(freed, 2);
+        let lazy = LazyBlockWeights::from_file(FIXTURE);
+        let (loss_stream, g_stream, diag) = compute_loss_grads_streamed(
+            &mut dit_stream,
+            Some(&lazy),
+            "w",
+            &params,
+            &adapter,
+            4.0,
+            4.0,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            locals.as_slice(),
+            Dtype::Float32,
+            None,
+        )
+        .unwrap();
+        eval(g_stream.values()).unwrap();
+
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.forward_stages, 2);
+        assert_eq!(diag.backward_stages, 2);
+        assert!(
+            (loss_res.total - loss_stream.total).abs() < 1e-4,
+            "z-image mlx loss parity: resident={} streamed={}",
+            loss_res.total,
+            loss_stream.total
+        );
+        assert_eq!(g_res.len(), g_stream.len());
+        for (k, gr) in &g_res {
+            let gs = g_stream
+                .get(k)
+                .unwrap_or_else(|| panic!("missing streamed grad for {k}"));
+            let diff = subtract(gr, gs)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>();
+            assert!(
+                diff < 1e-4,
+                "z-image mlx grad mismatch on {k}: max_abs_diff={diff}"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads"
         );
     }
 }

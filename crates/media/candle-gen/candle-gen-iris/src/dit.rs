@@ -447,7 +447,18 @@ impl IrisDiT {
         device: &Device,
         quant: Option<BackboneQuant>,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, device, cfg.in_channels, quant)
+        Self::build(w, cfg, compute, device, cfg.in_channels, quant, true)
+    }
+
+    /// [`Self::from_checkpoint`] loading only the always-resident trunk (no trunk or pixel blocks),
+    /// for 1-block-window streamed adapter training (`SW-7433`).
+    pub fn from_checkpoint_deferred(
+        w: &Checkpoint,
+        cfg: &ModelConfig,
+        compute: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::build(w, cfg, compute, device, cfg.in_channels, None, false)
     }
 
     /// [`Self::from_checkpoint`] for a backbone whose input projections were widened to
@@ -460,7 +471,96 @@ impl IrisDiT {
         device: &Device,
         input_channels: usize,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, device, input_channels, None)
+        Self::build(w, cfg, compute, device, input_channels, None, true)
+    }
+
+    fn load_trunk_block_inner(l: &Loader<'_>, cfg: &ModelConfig, i: usize) -> Result<Block> {
+        let eps = cfg.norm_eps as f32;
+        let gqa = cfg.num_kv_heads.is_some_and(|kv| kv != cfg.num_heads);
+        let p = |name: &str| format!("blocks.{i}.{name}");
+        let text_out = cfg.final_block_text == "keep" || i + 1 < cfg.depth;
+        let bias = |name: &str| -> Result<Modulation> {
+            Ok(Modulation {
+                bias: l.f32(&p(name))?,
+            })
+        };
+        if i < cfg.dual_depth {
+            let text = if text_out {
+                Some(DualText {
+                    norm2: l.norm(&p("norm_y2"), eps)?,
+                    proj: l.linear(&p("attn.proj_y"), true)?,
+                    gate: l.linear(&p("attn_gate_y"), false)?,
+                    attn_post_norm: l.norm(&p("attn_post_norm_y"), eps)?,
+                    mlp: SwiGlu::load(l, &p("mlp_y"))?,
+                    mlp_post_norm: l.norm(&p("mlp_post_norm_y"), eps)?,
+                })
+            } else {
+                None
+            };
+            Ok(Block::Dual(Box::new(DualBlock {
+                norm_x1: l.norm(&p("norm_x1"), eps)?,
+                norm_x2: l.norm(&p("norm_x2"), eps)?,
+                norm_y1: l.norm(&p("norm_y1"), eps)?,
+                qkv_x: Qkv::load(
+                    l,
+                    &p("attn.qkv_x"),
+                    &p("attn.q_proj_x"),
+                    &p("attn.k_proj_x"),
+                    &p("attn.v_proj_x"),
+                    gqa,
+                )?,
+                qkv_y: Qkv::load(
+                    l,
+                    &p("attn.qkv_y"),
+                    &p("attn.q_proj_y"),
+                    &p("attn.k_proj_y"),
+                    &p("attn.v_proj_y"),
+                    gqa,
+                )?,
+                q_norm_x: l.norm(&p("attn.q_norm_x"), eps)?,
+                k_norm_x: l.norm(&p("attn.k_norm_x"), eps)?,
+                q_norm_y: l.norm(&p("attn.q_norm_y"), eps)?,
+                k_norm_y: l.norm(&p("attn.k_norm_y"), eps)?,
+                proj_x: l.linear(&p("attn.proj_x"), true)?,
+                gate_x: l.linear(&p("attn_gate_x"), false)?,
+                attn_post_norm_x: l.norm(&p("attn_post_norm_x"), eps)?,
+                mlp_x: SwiGlu::load(l, &p("mlp_x"))?,
+                mlp_post_norm_x: l.norm(&p("mlp_post_norm_x"), eps)?,
+                text,
+                mod_img: bias("adaln_img.bias")?,
+                mod_txt: bias("adaln_txt.bias")?,
+            })))
+        } else {
+            Ok(Block::Single(Box::new(SingleBlock {
+                norm1: l.norm(&p("norm1"), eps)?,
+                norm2: l.norm(&p("norm2"), eps)?,
+                qkv: Qkv::load(l, &p("qkv"), &p("q_proj"), &p("k_proj"), &p("v_proj"), gqa)?,
+                q_norm: l.norm(&p("q_norm"), eps)?,
+                k_norm: l.norm(&p("k_norm"), eps)?,
+                attn_gate: l.linear(&p("attn_gate"), false)?,
+                attn_proj: l.linear(&p("attn_proj"), true)?,
+                attn_post_norm: l.norm(&p("attn_post_norm"), eps)?,
+                mlp: SwiGlu::load(l, &p("mlp"))?,
+                mlp_post_norm: l.norm(&p("mlp_post_norm"), eps)?,
+                modulation: bias("adaln.bias")?,
+                text_out,
+            })))
+        }
+    }
+
+    fn load_pixel_block_inner(l: &Loader<'_>, cfg: &ModelConfig, i: usize) -> Result<PitBlock> {
+        let eps = cfg.norm_eps as f32;
+        let p = |name: &str| format!("pixel_blocks.{i}.{name}");
+        Ok(PitBlock {
+            norm1: l.norm(&p("norm1"), eps)?,
+            norm2: l.norm(&p("norm2"), eps)?,
+            adaln: l.linear(&p("adaln"), true)?,
+            compress: l.linear(&p("compress"), true)?,
+            expand: l.linear(&p("expand"), true)?,
+            attn: SelfAttention::load(l, &p("attn"), cfg.pixel.num_heads, cfg.qk_norm, eps)?,
+            fc1: l.linear(&p("mlp.fc1"), true)?,
+            fc2: l.linear(&p("mlp.fc2"), true)?,
+        })
     }
 
     fn build(
@@ -470,6 +570,7 @@ impl IrisDiT {
         device: &Device,
         input_channels: usize,
         quant: Option<BackboneQuant>,
+        resident_blocks: bool,
     ) -> Result<Self> {
         let held_before = w.resident_bytes();
         let l = Loader {
@@ -478,83 +579,16 @@ impl IrisDiT {
             quant,
         };
         let eps = cfg.norm_eps as f32;
-        let gqa = cfg.num_kv_heads.is_some_and(|kv| kv != cfg.num_heads);
         let core_img = l.linear("modulation_cores.adaln_img", true)?;
         let core_txt = if cfg.dual_depth > 0 {
             Some(l.linear("modulation_cores.adaln_txt", true)?)
         } else {
             None
         };
-        let mut blocks = Vec::with_capacity(cfg.depth);
-        for i in 0..cfg.depth {
-            let p = |name: &str| format!("blocks.{i}.{name}");
-            let text_out = cfg.final_block_text == "keep" || i + 1 < cfg.depth;
-            let bias = |name: &str| -> Result<Modulation> {
-                Ok(Modulation {
-                    bias: l.f32(&p(name))?,
-                })
-            };
-            if i < cfg.dual_depth {
-                let text = if text_out {
-                    Some(DualText {
-                        norm2: l.norm(&p("norm_y2"), eps)?,
-                        proj: l.linear(&p("attn.proj_y"), true)?,
-                        gate: l.linear(&p("attn_gate_y"), false)?,
-                        attn_post_norm: l.norm(&p("attn_post_norm_y"), eps)?,
-                        mlp: SwiGlu::load(&l, &p("mlp_y"))?,
-                        mlp_post_norm: l.norm(&p("mlp_post_norm_y"), eps)?,
-                    })
-                } else {
-                    None
-                };
-                blocks.push(Block::Dual(Box::new(DualBlock {
-                    norm_x1: l.norm(&p("norm_x1"), eps)?,
-                    norm_x2: l.norm(&p("norm_x2"), eps)?,
-                    norm_y1: l.norm(&p("norm_y1"), eps)?,
-                    qkv_x: Qkv::load(
-                        &l,
-                        &p("attn.qkv_x"),
-                        &p("attn.q_proj_x"),
-                        &p("attn.k_proj_x"),
-                        &p("attn.v_proj_x"),
-                        gqa,
-                    )?,
-                    qkv_y: Qkv::load(
-                        &l,
-                        &p("attn.qkv_y"),
-                        &p("attn.q_proj_y"),
-                        &p("attn.k_proj_y"),
-                        &p("attn.v_proj_y"),
-                        gqa,
-                    )?,
-                    q_norm_x: l.norm(&p("attn.q_norm_x"), eps)?,
-                    k_norm_x: l.norm(&p("attn.k_norm_x"), eps)?,
-                    q_norm_y: l.norm(&p("attn.q_norm_y"), eps)?,
-                    k_norm_y: l.norm(&p("attn.k_norm_y"), eps)?,
-                    proj_x: l.linear(&p("attn.proj_x"), true)?,
-                    gate_x: l.linear(&p("attn_gate_x"), false)?,
-                    attn_post_norm_x: l.norm(&p("attn_post_norm_x"), eps)?,
-                    mlp_x: SwiGlu::load(&l, &p("mlp_x"))?,
-                    mlp_post_norm_x: l.norm(&p("mlp_post_norm_x"), eps)?,
-                    text,
-                    mod_img: bias("adaln_img.bias")?,
-                    mod_txt: bias("adaln_txt.bias")?,
-                })));
-            } else {
-                blocks.push(Block::Single(Box::new(SingleBlock {
-                    norm1: l.norm(&p("norm1"), eps)?,
-                    norm2: l.norm(&p("norm2"), eps)?,
-                    qkv: Qkv::load(&l, &p("qkv"), &p("q_proj"), &p("k_proj"), &p("v_proj"), gqa)?,
-                    q_norm: l.norm(&p("q_norm"), eps)?,
-                    k_norm: l.norm(&p("k_norm"), eps)?,
-                    attn_gate: l.linear(&p("attn_gate"), false)?,
-                    attn_proj: l.linear(&p("attn_proj"), true)?,
-                    attn_post_norm: l.norm(&p("attn_post_norm"), eps)?,
-                    mlp: SwiGlu::load(&l, &p("mlp"))?,
-                    mlp_post_norm: l.norm(&p("mlp_post_norm"), eps)?,
-                    modulation: bias("adaln.bias")?,
-                    text_out,
-                })));
+        let mut blocks = Vec::with_capacity(if resident_blocks { cfg.depth } else { 0 });
+        if resident_blocks {
+            for i in 0..cfg.depth {
+                blocks.push(Self::load_trunk_block_inner(&l, cfg, i)?);
             }
         }
         let mut layer_blocks = Vec::with_capacity(2);
@@ -586,19 +620,12 @@ impl IrisDiT {
             norm: l.norm("y_embedder.refiner.norm", eps)?,
         };
 
-        let mut pixel_blocks = Vec::with_capacity(cfg.pixel.depth);
-        for i in 0..cfg.pixel.depth {
-            let p = |name: &str| format!("pixel_blocks.{i}.{name}");
-            pixel_blocks.push(PitBlock {
-                norm1: l.norm(&p("norm1"), eps)?,
-                norm2: l.norm(&p("norm2"), eps)?,
-                adaln: l.linear(&p("adaln"), true)?,
-                compress: l.linear(&p("compress"), true)?,
-                expand: l.linear(&p("expand"), true)?,
-                attn: SelfAttention::load(&l, &p("attn"), cfg.pixel.num_heads, cfg.qk_norm, eps)?,
-                fc1: l.linear(&p("mlp.fc1"), true)?,
-                fc2: l.linear(&p("mlp.fc2"), true)?,
-            });
+        let mut pixel_blocks =
+            Vec::with_capacity(if resident_blocks { cfg.pixel.depth } else { 0 });
+        if resident_blocks {
+            for i in 0..cfg.pixel.depth {
+                pixel_blocks.push(Self::load_pixel_block_inner(&l, cfg, i)?);
+            }
         }
 
         let dit = Self {
@@ -883,7 +910,7 @@ impl IrisDiT {
             heads: cfg.num_heads,
             kv_heads: cfg.num_kv_heads.unwrap_or(cfg.num_heads),
         };
-        for i in 0..self.blocks.len() {
+        for i in 0..self.cfg.depth {
             (s, y) = hooks.trunk_block(self, i, &ctx, &s, &y, &core_img, core_txt.as_ref())?;
         }
 
@@ -918,7 +945,7 @@ impl IrisDiT {
             batch: b,
             n_patches,
         };
-        for i in 0..self.pixel_blocks.len() {
+        for i in 0..self.cfg.pixel.depth {
             pixels = hooks.pixel_block(self, i, &pctx, &pixels, &s_cond)?;
         }
         let out = self
@@ -1209,4 +1236,98 @@ impl IrisDiT {
             ctx.n_patches,
         )
     }
+
+    /// Load a single trunk block `i` from a 1-block [`Checkpoint`] (`SW-7433`).
+    pub fn load_trunk_block(
+        w: &Checkpoint,
+        cfg: &ModelConfig,
+        compute: DType,
+        i: usize,
+    ) -> Result<TrunkBlock> {
+        let l = Loader {
+            weights: w,
+            compute,
+            quant: None,
+        };
+        Ok(TrunkBlock(Self::load_trunk_block_inner(&l, cfg, i)?))
+    }
+
+    /// Load a single pixel block `i` from a 1-block [`Checkpoint`] (`SW-7433`).
+    pub fn load_pixel_block(
+        w: &Checkpoint,
+        cfg: &ModelConfig,
+        compute: DType,
+        i: usize,
+    ) -> Result<PixelBlock> {
+        let l = Loader {
+            weights: w,
+            compute,
+            quant: None,
+        };
+        Ok(PixelBlock(Self::load_pixel_block_inner(&l, cfg, i)?))
+    }
+
+    /// Run a caller-staged [`TrunkBlock`] (`SW-7433`).
+    pub fn run_external_trunk_block(
+        &self,
+        blk: &TrunkBlock,
+        ctx: &TrunkCtx,
+        s: &Tensor,
+        y: &Tensor,
+        core_img: &Tensor,
+        core_txt: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        match &blk.0 {
+            Block::Dual(b) => {
+                let core_txt = core_txt.ok_or_else(|| {
+                    Error::Msg("iris: a dual-stream block needs the text modulation core".into())
+                })?;
+                self.dual(
+                    b,
+                    s,
+                    y,
+                    core_img,
+                    core_txt,
+                    &ctx.rope_img,
+                    &ctx.rope_txt,
+                    ctx.heads,
+                    ctx.kv_heads,
+                )
+            }
+            Block::Single(b) => self.single(
+                b,
+                s,
+                y,
+                core_img,
+                &ctx.rope_img,
+                &ctx.rope_txt,
+                ctx.heads,
+                ctx.kv_heads,
+            ),
+        }
+    }
+
+    /// Run a caller-staged [`PixelBlock`] (`SW-7433`).
+    pub fn run_external_pixel_block(
+        &self,
+        blk: &PixelBlock,
+        ctx: &PixelCtx,
+        pixels: &Tensor,
+        s_cond: &Tensor,
+    ) -> Result<Tensor> {
+        self.pit(
+            &blk.0,
+            pixels,
+            s_cond,
+            &ctx.rope_pix,
+            ctx.batch,
+            ctx.n_patches,
+        )
+    }
 }
+
+/// Opaque single trunk block staged on demand during 1-block-window training (`SW-7433`).
+pub struct TrunkBlock(Block);
+
+/// Opaque single pixel block staged on demand during 1-block-window training (`SW-7433`).
+pub struct PixelBlock(PitBlock);

@@ -5,9 +5,13 @@ pub(crate) mod profile;
 pub(crate) mod runner;
 pub mod trainer;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use candle_gen::candle_core::{backprop::GradStore, DType, Tensor, Var};
+use candle_gen::candle_core::{backprop::GradStore, DType, Device, Tensor, Var};
+use candle_gen::train::block_swap::{
+    checkpointed_backward_with_block_swap, offload_blocks_to_host, tensor_bytes, HostBlockWindow,
+    SwappableBlock,
+};
 use candle_gen::train::gradient_checkpoint::{checkpointed_backward, Segment};
 use candle_gen::{CandleError, Result};
 use gen_backend::{OpMode, ParameterSet, TensorBackend as _, TrainableParam};
@@ -17,13 +21,64 @@ use gen_core_flux3::training::{
     policy::{plan_gradient_checkpointing, CheckpointSegment},
     LoraTarget,
 };
+use gen_core_train::block_residency::{
+    plan_trainer_block_residency, ResolvedBlockResidency, TrainerBlockResidencyInput,
+    TrainerBlockResidencyPlan,
+};
 use gen_model_flux3::{
     flow_matching_loss, flow_matching_loss_and_grads, flow_matching_loss_from_prediction,
-    Flux3TrainModel,
+    BlockParts, Flux3BlockId, Flux3TrainModel,
 };
 
 use crate::dit::CandleFlux3Backend;
+use crate::nn::Linear;
 use crate::{Flux3Dit, SampleTokens};
+
+struct Flux3SwappableBlock(BlockParts<Linear, Tensor>);
+
+impl SwappableBlock for Flux3SwappableBlock {
+    fn base_weight_bytes(&self) -> u64 {
+        self.0.q_proj.base_weight_bytes()
+            + self.0.k_proj.base_weight_bytes()
+            + self.0.v_proj.base_weight_bytes()
+            + self.0.mlp_in.base_weight_bytes()
+            + self.0.attn_out.base_weight_bytes()
+            + self.0.mlp_out.base_weight_bytes()
+            + tensor_bytes(&self.0.query_norm)
+            + tensor_bytes(&self.0.key_norm)
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.0.q_proj.offload_frozen_base_to_host()?;
+        self.0.k_proj.offload_frozen_base_to_host()?;
+        self.0.v_proj.offload_frozen_base_to_host()?;
+        self.0.mlp_in.offload_frozen_base_to_host()?;
+        self.0.attn_out.offload_frozen_base_to_host()?;
+        self.0.mlp_out.offload_frozen_base_to_host()?;
+        self.0.query_norm = self.0.query_norm.to_device(&Device::Cpu)?;
+        self.0.key_norm = self.0.key_norm.to_device(&Device::Cpu)?;
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self(BlockParts {
+            q_proj: self.0.q_proj.copy_base_to_device(device)?,
+            k_proj: self.0.k_proj.copy_base_to_device(device)?,
+            v_proj: self.0.v_proj.copy_base_to_device(device)?,
+            mlp_in: self.0.mlp_in.copy_base_to_device(device)?,
+            attn_out: self.0.attn_out.copy_base_to_device(device)?,
+            mlp_out: self.0.mlp_out.copy_base_to_device(device)?,
+            query_norm: self.0.query_norm.to_device(device)?,
+            key_norm: self.0.key_norm.to_device(device)?,
+        }))
+    }
+}
+
+struct HostFlux3Blocks {
+    blocks: Vec<Flux3SwappableBlock>,
+    index: HashMap<Flux3BlockId, usize>,
+    device: Device,
+}
 
 /// Master-f32 factors. The native graph keeps the SAME Var storage across updates.
 pub struct LoraFactors {
@@ -40,6 +95,7 @@ pub struct TrainingGraph {
     /// The configured global LoRA alpha, exported verbatim (never re-derived as `scale * rank`,
     /// which rounds, e.g. 29/7*7 = 29.000000000000004).
     pub alpha: f64,
+    host_blocks: Option<HostFlux3Blocks>,
 }
 
 impl TrainingGraph {
@@ -101,7 +157,87 @@ impl TrainingGraph {
             factors,
             scale,
             alpha,
+            host_blocks: None,
         })
+    }
+
+    /// Resident trunk frozen weight bytes outside early and single-stream blocks (`SW-7433`).
+    pub fn trunk_weight_bytes(&self) -> u64 {
+        self.dit
+            .inner()
+            .trunk_linears()
+            .into_iter()
+            .map(Linear::base_weight_bytes)
+            .sum()
+    }
+
+    /// Per-block frozen base weight bytes across every early and single-stream block (`SW-7433`).
+    pub fn block_weight_bytes(&self) -> Vec<u64> {
+        if let Some(ref host) = self.host_blocks {
+            return host
+                .blocks
+                .iter()
+                .map(SwappableBlock::base_weight_bytes)
+                .collect();
+        }
+        let mut sizes = Vec::new();
+        self.dit
+            .inner()
+            .visit_resident_blocks(|_, linears, qn, kn| {
+                let bytes: u64 = linears
+                    .into_iter()
+                    .map(Linear::base_weight_bytes)
+                    .sum::<u64>()
+                    + tensor_bytes(qn)
+                    + tensor_bytes(kn);
+                sizes.push(bytes);
+            });
+        sizes
+    }
+
+    /// Plan training block residency (`Resident` vs `Streamed1Block`, `SW-7433`).
+    pub fn plan_block_residency(
+        &self,
+        cfg: &candle_gen::gen_core::TrainingConfig,
+        budget_bytes: Option<u64>,
+    ) -> Result<TrainerBlockResidencyPlan> {
+        let input = TrainerBlockResidencyInput::from_config(
+            cfg,
+            self.trunk_weight_bytes(),
+            self.block_weight_bytes(),
+            0,
+            budget_bytes,
+        )?;
+        Ok(plan_trainer_block_residency(&input)?)
+    }
+
+    /// Offload all early and single-stream frozen base blocks to host CPU while keeping installed
+    /// trainable LoRA `Var`s resident on `self.dit.device()` (`SW-7433`).
+    pub fn offload_blocks_for_training(&mut self) -> Result<usize> {
+        if let Some(ref host) = self.host_blocks {
+            return Ok(host.blocks.len());
+        }
+        let device = self.dit.device().clone();
+        let taken = self.dit.inner_mut().take_all_blocks();
+        let mut blocks = Vec::with_capacity(taken.len());
+        let mut index = HashMap::with_capacity(taken.len());
+        for (slot, (id, parts)) in taken.into_iter().enumerate() {
+            index.insert(id, slot);
+            blocks.push(Flux3SwappableBlock(parts));
+        }
+        let _moved = offload_blocks_to_host(&mut blocks)?;
+        let count = blocks.len();
+        self.host_blocks = Some(HostFlux3Blocks {
+            blocks,
+            index,
+            device,
+        });
+        Ok(count)
+    }
+
+    /// Whether early and single-stream frozen blocks are host-offloaded (`SW-7433`).
+    pub fn is_block_swapped(&self) -> bool {
+        self.host_blocks.is_some()
     }
 
     pub fn vars(&self) -> Vec<Var> {
@@ -193,6 +329,98 @@ impl TrainingGraph {
             }
             let prepared = &prepared;
             let to_core = |e: CandleError| candle_gen::candle_core::Error::Msg(e.to_string());
+            let vars = self.vars();
+
+            if let Some(ref host) = self.host_blocks {
+                let window = HostBlockWindow::new(
+                    &host.blocks,
+                    host.device.clone(),
+                    ResolvedBlockResidency::Streamed1Block,
+                );
+                let window_ref = &window;
+                let mut segments: Vec<Segment<'_>> = Vec::with_capacity(plan.segments.len());
+                for segment in &plan.segments {
+                    match *segment {
+                        CheckpointSegment::EarlyBlock { mode, block } => {
+                            let slot = prepared.mode_slot(mode).ok_or_else(|| {
+                                CandleError::Msg(format!(
+                                    "flux3 checkpoint: planned mode {mode} missing from prepared forward"
+                                ))
+                            })?;
+                            let blk_slot = *host
+                                .index
+                                .get(&Flux3BlockId::Early { mode, block })
+                                .ok_or_else(|| {
+                                    CandleError::Msg(format!(
+                                        "flux3 block swap: missing early block mode={mode} idx={block}"
+                                    ))
+                                })?;
+                            segments.push(Box::new(move |state: &[Tensor]| {
+                                let staged = window_ref.stage_block(blk_slot).map_err(to_core)?;
+                                let updated = dit
+                                    .forward_early_block_parts(
+                                        prepared,
+                                        mode,
+                                        &staged.0,
+                                        &state[slot],
+                                    )
+                                    .map_err(to_core)?;
+                                let mut next = state.to_vec();
+                                next[slot] = updated;
+                                Ok(next)
+                            }));
+                        }
+                        CheckpointSegment::MergeStreams => {
+                            segments.push(Box::new(move |state: &[Tensor]| {
+                                let merged = prepared
+                                    .merge_streams(dit.backend(), state)
+                                    .map_err(to_core)?;
+                                Ok(vec![merged])
+                            }));
+                        }
+                        CheckpointSegment::SingleBlock { block } => {
+                            let blk_slot = *host
+                                .index
+                                .get(&Flux3BlockId::Single { block })
+                                .ok_or_else(|| {
+                                    CandleError::Msg(format!(
+                                        "flux3 block swap: missing single block idx={block}"
+                                    ))
+                                })?;
+                            segments.push(Box::new(move |state: &[Tensor]| {
+                                let staged = window_ref.stage_block(blk_slot).map_err(to_core)?;
+                                let out = dit
+                                    .forward_single_block_parts(prepared, &staged.0, &state[0])
+                                    .map_err(to_core)?;
+                                Ok(vec![out])
+                            }));
+                        }
+                        CheckpointSegment::FinalLoss => {
+                            segments.push(Box::new(move |state: &[Tensor]| {
+                                let pred = dit
+                                    .forward_final_layer(prepared, &state[0])
+                                    .map_err(to_core)?;
+                                let loss = flow_matching_loss_from_prediction(
+                                    dit.backend(),
+                                    pred,
+                                    target,
+                                    weight,
+                                )
+                                .map_err(to_core)?;
+                                Ok(vec![loss])
+                            }));
+                        }
+                    }
+                }
+                let (loss_val, grads, _cotangents, _diag) = checkpointed_backward_with_block_swap(
+                    &window,
+                    &segments,
+                    prepared.initial_streams(),
+                    &vars,
+                )?;
+                return Ok((loss_val, grads));
+            }
+
             let mut segments: Vec<Segment<'_>> = Vec::with_capacity(plan.segments.len());
             for segment in &plan.segments {
                 match *segment {
@@ -244,7 +472,6 @@ impl TrainingGraph {
                     }
                 }
             }
-            let vars = self.vars();
             checkpointed_backward(&segments, prepared.initial_streams(), &vars)
         })
     }

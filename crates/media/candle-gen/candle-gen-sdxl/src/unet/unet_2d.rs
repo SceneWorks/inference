@@ -77,16 +77,92 @@ impl Default for UNet2DConditionModelConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum UNetDownBlock {
     Basic(DownBlock2D),
     CrossAttn(CrossAttnDownBlock2D),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum UNetUpBlock {
     Basic(UpBlock2D),
     CrossAttn(CrossAttnUpBlock2D),
+}
+
+/// One macro-block of an SDXL/Kolors UNet (down, mid, or up) suitable for 1-block-window host
+/// offload and device staging (`SW-7433`).
+#[derive(Clone, Debug)]
+enum SwappableUNetBlock {
+    Down(UNetDownBlock),
+    Mid(Box<UNetMidBlock2DCrossAttn>),
+    Up(UNetUpBlock),
+}
+
+impl SwappableUNetBlock {
+    fn migrate_frozen_base(&mut self, device: &Device) -> candle_gen::Result<()> {
+        match self {
+            Self::Down(UNetDownBlock::Basic(b)) => {
+                b.visit_lora_mut(&mut |l| Ok(l.migrate_frozen_base(device)?))?;
+                b.visit_conv_lora_mut(&mut |c| Ok(c.migrate_frozen_base(device)?))?;
+                b.move_norms_to(device)?;
+            }
+            Self::Down(UNetDownBlock::CrossAttn(b)) => {
+                b.visit_attention_mut(&mut |a| {
+                    a.clear_training_caches();
+                    Ok(())
+                })?;
+                b.visit_lora_mut(&mut |l| Ok(l.migrate_frozen_base(device)?))?;
+                b.visit_conv_lora_mut(&mut |c| Ok(c.migrate_frozen_base(device)?))?;
+                b.move_norms_to(device)?;
+            }
+            Self::Mid(b) => {
+                b.visit_attention_mut(&mut |a| {
+                    a.clear_training_caches();
+                    Ok(())
+                })?;
+                b.visit_lora_mut(&mut |l| Ok(l.migrate_frozen_base(device)?))?;
+                b.visit_conv_lora_mut(&mut |c| Ok(c.migrate_frozen_base(device)?))?;
+                b.move_norms_to(device)?;
+            }
+            Self::Up(UNetUpBlock::Basic(b)) => {
+                b.visit_lora_mut(&mut |l| Ok(l.migrate_frozen_base(device)?))?;
+                b.visit_conv_lora_mut(&mut |c| Ok(c.migrate_frozen_base(device)?))?;
+                b.move_norms_to(device)?;
+            }
+            Self::Up(UNetUpBlock::CrossAttn(b)) => {
+                b.visit_attention_mut(&mut |a| {
+                    a.clear_training_caches();
+                    Ok(())
+                })?;
+                b.visit_lora_mut(&mut |l| Ok(l.migrate_frozen_base(device)?))?;
+                b.visit_conv_lora_mut(&mut |c| Ok(c.migrate_frozen_base(device)?))?;
+                b.move_norms_to(device)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl candle_gen::train::block_swap::SwappableBlock for SwappableUNetBlock {
+    fn base_weight_bytes(&self) -> u64 {
+        match self {
+            Self::Down(UNetDownBlock::Basic(b)) => b.base_weight_bytes(),
+            Self::Down(UNetDownBlock::CrossAttn(b)) => b.base_weight_bytes(),
+            Self::Mid(b) => b.base_weight_bytes(),
+            Self::Up(UNetUpBlock::Basic(b)) => b.base_weight_bytes(),
+            Self::Up(UNetUpBlock::CrossAttn(b)) => b.base_weight_bytes(),
+        }
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        self.migrate_frozen_base(&Device::Cpu)
+    }
+
+    fn stage_to_device(&self, device: &Device) -> candle_gen::Result<Self> {
+        let mut cloned = self.clone();
+        cloned.migrate_frozen_base(device)?;
+        Ok(cloned)
+    }
 }
 
 #[derive(Debug)]
@@ -646,6 +722,274 @@ impl UNet2DConditionModel {
         }
 
         segs
+    }
+
+    /// Public alias of [`instantid_temb`](Self::instantid_temb) for Kolors checkpointed/streamed
+    /// training (`SW-7433`): builds `time_embedding(time_proj(t)) + add_embedding(cat[pooled,
+    /// add_time_proj(time_ids)])`.
+    pub fn added_time_embed(
+        &self,
+        timestep: f64,
+        text_emb: &Tensor,
+        time_ids: &Tensor,
+        xs: &Tensor,
+    ) -> Result<Tensor> {
+        self.instantid_temb(timestep, text_emb, time_ids, xs)
+    }
+
+    /// Number of swappable macro-blocks (`down_blocks.len() + 1 + up_blocks.len()`).
+    pub fn num_swappable_blocks(&self) -> usize {
+        self.down_blocks.len() + 1 + self.up_blocks.len()
+    }
+
+    /// Frozen trunk (non-swapped) weight bytes for `SW-7433` block-residency planning.
+    pub fn trunk_weight_bytes(&self) -> u64 {
+        self.conv_in
+            .base_weight_bytes()
+            .saturating_add(self.time_embedding.base_weight_bytes())
+            .saturating_add(
+                self.add_embedding
+                    .as_ref()
+                    .map_or(0, TimestepEmbedding::base_weight_bytes),
+            )
+            .saturating_add(self.conv_norm_out.base_weight_bytes())
+            .saturating_add(self.conv_out.base_weight_bytes())
+    }
+
+    fn swappable_blocks(&self) -> Vec<SwappableUNetBlock> {
+        let mut out = Vec::with_capacity(self.num_swappable_blocks());
+        for b in &self.down_blocks {
+            out.push(SwappableUNetBlock::Down(b.clone()));
+        }
+        out.push(SwappableUNetBlock::Mid(Box::new(self.mid_block.clone())));
+        for b in &self.up_blocks {
+            out.push(SwappableUNetBlock::Up(b.clone()));
+        }
+        out
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    pub fn block_residency_plan(
+        &self,
+        cfg: &candle_gen::gen_core::TrainingConfig,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> candle_gen::Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let blocks = self.swappable_blocks();
+        candle_gen::train::block_swap::plan_swappable_blocks(
+            &blocks,
+            cfg,
+            self.trunk_weight_bytes(),
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    /// Offload frozen down/mid/up UNet block base weights to host (`Device::Cpu`) in place,
+    /// keeping trainable LoRA/LoKr adapter `Var`s resident on device (`SW-7433`).
+    pub fn offload_blocks_to_host(&mut self) -> candle_gen::Result<u64> {
+        let mut moved = 0u64;
+        for b in &mut self.down_blocks {
+            let mut slot = SwappableUNetBlock::Down(b.clone());
+            moved = moved.saturating_add(
+                candle_gen::train::block_swap::SwappableBlock::base_weight_bytes(&slot),
+            );
+            candle_gen::train::block_swap::SwappableBlock::offload_base_to_host(&mut slot)?;
+            if let SwappableUNetBlock::Down(offloaded) = slot {
+                *b = offloaded;
+            }
+        }
+        {
+            let mut slot = SwappableUNetBlock::Mid(Box::new(self.mid_block.clone()));
+            moved = moved.saturating_add(
+                candle_gen::train::block_swap::SwappableBlock::base_weight_bytes(&slot),
+            );
+            candle_gen::train::block_swap::SwappableBlock::offload_base_to_host(&mut slot)?;
+            if let SwappableUNetBlock::Mid(offloaded) = slot {
+                self.mid_block = *offloaded;
+            }
+        }
+        for b in &mut self.up_blocks {
+            let mut slot = SwappableUNetBlock::Up(b.clone());
+            moved = moved.saturating_add(
+                candle_gen::train::block_swap::SwappableBlock::base_weight_bytes(&slot),
+            );
+            candle_gen::train::block_swap::SwappableBlock::offload_base_to_host(&mut slot)?;
+            if let SwappableUNetBlock::Up(offloaded) = slot {
+                *b = offloaded;
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Restore all offloaded UNet blocks back onto `device` (e.g. before resident preview).
+    pub fn restore_blocks_to_device(&mut self, device: &Device) -> candle_gen::Result<u64> {
+        let mut moved = 0u64;
+        for b in &mut self.down_blocks {
+            let slot = SwappableUNetBlock::Down(b.clone());
+            let staged =
+                candle_gen::train::block_swap::SwappableBlock::stage_to_device(&slot, device)?;
+            moved = moved.saturating_add(
+                candle_gen::train::block_swap::SwappableBlock::base_weight_bytes(&staged),
+            );
+            if let SwappableUNetBlock::Down(restored) = staged {
+                *b = restored;
+            }
+        }
+        {
+            let slot = SwappableUNetBlock::Mid(Box::new(self.mid_block.clone()));
+            let staged =
+                candle_gen::train::block_swap::SwappableBlock::stage_to_device(&slot, device)?;
+            moved = moved.saturating_add(
+                candle_gen::train::block_swap::SwappableBlock::base_weight_bytes(&staged),
+            );
+            if let SwappableUNetBlock::Mid(restored) = staged {
+                self.mid_block = *restored;
+            }
+        }
+        for b in &mut self.up_blocks {
+            let slot = SwappableUNetBlock::Up(b.clone());
+            let staged =
+                candle_gen::train::block_swap::SwappableBlock::stage_to_device(&slot, device)?;
+            moved = moved.saturating_add(
+                candle_gen::train::block_swap::SwappableBlock::base_weight_bytes(&staged),
+            );
+            if let SwappableUNetBlock::Up(restored) = staged {
+                *b = restored;
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Per-macro-block gradient-checkpointed backward with optional 1-block-window streaming
+    /// (`SW-7433`). Threads UNet skip residuals through `[hidden, res...]` identically to
+    /// [`Self::block_segments`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn checkpointed_backward_with_residency(
+        &self,
+        xs: &Tensor,
+        emb: &Tensor,
+        ehs: &Tensor,
+        residency: gen_core_train::block_residency::ResolvedBlockResidency,
+        vars: &[candle_core::Var],
+        compute_loss: impl Fn(&Tensor) -> candle_gen::Result<Tensor>,
+    ) -> candle_gen::Result<(
+        f32,
+        candle_core::backprop::GradStore,
+        candle_gen::train::block_swap::BlockSwapDiagnostics,
+    )> {
+        use candle_gen::train::block_swap::{
+            checkpointed_backward_with_block_swap, HostBlockWindow,
+        };
+
+        let h0 = self.conv_in_forward(xs)?;
+        let blocks = self.swappable_blocks();
+        let n_down = self.down_blocks.len();
+        let n_up = self.up_blocks.len();
+        let window = HostBlockWindow::new(&blocks, xs.device().clone(), residency);
+        let mut segments: Vec<Segment<'_>> = Vec::with_capacity(blocks.len() + 1);
+
+        for i in 0..n_down {
+            let window = &window;
+            segments.push(Box::new(move |st: &[Tensor]| {
+                let blk = window
+                    .stage_block(i)
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                let (new_hidden, new_res) = match &*blk {
+                    SwappableUNetBlock::Down(UNetDownBlock::Basic(b)) => {
+                        b.forward(&st[0], Some(emb))?
+                    }
+                    SwappableUNetBlock::Down(UNetDownBlock::CrossAttn(b)) => {
+                        b.forward(&st[0], Some(emb), Some(ehs))?
+                    }
+                    _ => unreachable!("down slot index"),
+                };
+                let mut out = Vec::with_capacity(st.len() + new_res.len());
+                out.push(new_hidden);
+                out.extend_from_slice(&st[1..]);
+                out.extend(new_res);
+                Ok(out)
+            }));
+        }
+
+        {
+            let window = &window;
+            segments.push(Box::new(move |st: &[Tensor]| {
+                let blk = window
+                    .stage_block(n_down)
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                let new_hidden = match &*blk {
+                    SwappableUNetBlock::Mid(b) => b.forward(&st[0], Some(emb), Some(ehs))?,
+                    _ => unreachable!("mid slot index"),
+                };
+                let mut out = Vec::with_capacity(st.len());
+                out.push(new_hidden);
+                out.extend_from_slice(&st[1..]);
+                Ok(out)
+            }));
+        }
+
+        for j in 0..n_up {
+            let window = &window;
+            let slot_idx = n_down + 1 + j;
+            let n_skips = match &self.up_blocks[j] {
+                UNetUpBlock::Basic(b) => b.resnets.len(),
+                UNetUpBlock::CrossAttn(b) => b.upblock.resnets.len(),
+            };
+            segments.push(Box::new(move |st: &[Tensor]| {
+                let blk = window
+                    .stage_block(slot_idx)
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                let res = &st[1..];
+                let split = res.len() - n_skips;
+                let res_for_block = &res[split..];
+                let new_hidden = match &*blk {
+                    SwappableUNetBlock::Up(UNetUpBlock::Basic(b)) => {
+                        b.forward(&st[0], res_for_block, Some(emb), None)?
+                    }
+                    SwappableUNetBlock::Up(UNetUpBlock::CrossAttn(b)) => {
+                        b.forward(&st[0], res_for_block, Some(emb), None, Some(ehs))?
+                    }
+                    _ => unreachable!("up slot index"),
+                };
+                let mut out = Vec::with_capacity(1 + split);
+                out.push(new_hidden);
+                out.extend_from_slice(&res[..split]);
+                Ok(out)
+            }));
+        }
+
+        segments.push(Box::new(|st: &[Tensor]| {
+            let pred = self.head_out(&st[0])?;
+            let loss = compute_loss(&pred).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            Ok(vec![loss])
+        }));
+
+        let (loss, mut grads, input_cotangents, diag) = checkpointed_backward_with_block_swap(
+            &window,
+            &segments,
+            &[h0.clone(), h0.clone()],
+            vars,
+        )?;
+
+        if h0.track_op() {
+            let cot_sum = input_cotangents[0]
+                .detach()
+                .add(&input_cotangents[1].detach())?;
+            let up_grads = h0.mul(&cot_sum)?.sum_all()?.backward()?;
+            for v in vars {
+                if let Some(g) = up_grads.get(v.as_tensor()) {
+                    if let Some(existing) = grads.get(v.as_tensor()) {
+                        let sum = existing.add(g)?;
+                        grads.insert(v.as_tensor(), sum);
+                    } else {
+                        grads.insert(v.as_tensor(), g.clone());
+                    }
+                }
+            }
+        }
+
+        Ok((loss, grads, diag))
     }
 }
 

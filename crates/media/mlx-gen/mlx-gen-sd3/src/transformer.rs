@@ -1180,9 +1180,212 @@ impl Sd3Transformer {
     /// The number of joint `transformer_blocks` — the trainer's gradient-checkpoint bookkeeping
     /// indexes per block.
     pub fn num_blocks(&self) -> usize {
-        self.block_stream
-            .as_ref()
-            .map_or(self.blocks.len(), crate::residency::Sd3BlockStream::blocks)
+        self.block_stream.as_ref().map_or(
+            self.arch.num_layers,
+            crate::residency::Sd3BlockStream::blocks,
+        )
+    }
+
+    /// Per-block and trunk byte estimates derived from the SD3 architecture tensor table (`SW-7433`).
+    pub(crate) fn residency_weight_bytes(&self, dtype: Dtype) -> (u64, Vec<u64>) {
+        let elem_bytes = match dtype {
+            Dtype::Bfloat16 | Dtype::Float16 => 2u64,
+            _ => 4u64,
+        };
+        let mut trunk = 0u64;
+        let mut blocks = vec![0u64; self.arch.num_layers];
+        for entry in crate::convert::expected_transformer_tensors(&self.arch) {
+            let elems: u64 = entry.shape.iter().map(|&d| d as u64).product();
+            let bytes = elems.saturating_mul(elem_bytes);
+            if let Some(rest) = entry.key.strip_prefix("transformer_blocks.") {
+                if let Some((idx_str, _)) = rest.split_once('.') {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if idx < blocks.len() {
+                            blocks[idx] = blocks[idx].saturating_add(bytes);
+                            continue;
+                        }
+                    }
+                }
+            }
+            trunk = trunk.saturating_add(bytes);
+        }
+        (trunk, blocks)
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    pub(crate) fn block_residency_plan(
+        &self,
+        cfg: &mlx_gen::TrainingConfig,
+        dtype: Dtype,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let (trunk, blocks) = self.residency_weight_bytes(dtype);
+        mlx_gen::train::block_swap::plan_block_residency(
+            cfg,
+            trunk,
+            blocks,
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    /// Release resident joint blocks for 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn release_resident_blocks(&mut self) -> usize {
+        let count = self.blocks.len();
+        self.blocks.clear();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Load a single joint block from lazy disk weights (or clone resident block `index`).
+    pub(crate) fn load_train_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        index: usize,
+        dtype: Dtype,
+    ) -> Result<JointBlock> {
+        if let Some(src) = source {
+            let view = src.open_view()?;
+            let is_last = index + 1 == self.arch.num_layers;
+            let is_dual = self.arch.is_dual_attention_block(index);
+            let mut blk = JointBlock::from_weights(
+                &view,
+                index,
+                is_last,
+                is_dual,
+                self.arch.num_heads as i32,
+                self.arch.head_dim as i32,
+            )?;
+            if dtype == Dtype::Bfloat16 {
+                blk.cast_weights(dtype)?;
+            }
+            Ok(blk)
+        } else {
+            self.blocks.get(index).cloned().ok_or_else(|| {
+                Error::Msg(format!(
+                    "sd3: block {index} unavailable after resident blocks were released"
+                ))
+            })
+        }
+    }
+
+    /// Compute pre-block trunk activations `(img0, txt0, temb, ph, pw)` for 1-block streaming (`SW-7433`).
+    pub(crate) fn train_pre_blocks(
+        &self,
+        latent: &Array,
+        context: &Array,
+        pooled: &Array,
+        timestep: &Array,
+        dt: Dtype,
+    ) -> Result<(Array, Array, Array, i32, i32)> {
+        let latent = latent.as_dtype(dt)?;
+        let context = context.as_dtype(dt)?;
+        let (img0, ph, pw) = self.patch_embed.forward(&latent)?;
+        let temb = self.time_text_embed.forward(timestep, pooled)?;
+        let txt0 = self.context_embedder.forward(&context)?;
+        Ok((img0, txt0, temb, ph, pw))
+    }
+
+    /// Compute post-block trunk velocity output in f32 (`SW-7433`), installing any tail-trunk
+    /// (`norm_out.*`, `proj_out`) LoRA factors on a lightweight cloned head so `self` stays shared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_post_blocks_with_params(
+        &self,
+        img: &Array,
+        temb: &Array,
+        ph: i32,
+        pw: i32,
+        adapter: &mlx_gen::train::lora::TrainAdapter,
+        tail_params: &LoraParams,
+        alpha: f32,
+        lora_dtype: Option<Dtype>,
+    ) -> Result<Array> {
+        let mut norm_out = self.norm_out.clone();
+        let mut proj_out = self.proj_out.clone();
+        if !tail_params.is_empty() {
+            struct TailHost<'a> {
+                norm_out: &'a mut AdaLnContinuous,
+                proj_out: &'a mut AdaptableLinear,
+            }
+            impl AdaptableHost for TailHost<'_> {
+                fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+                    match path {
+                        ["norm_out", "linear"] => Some(&mut self.norm_out.linear),
+                        ["proj_out"] => Some(self.proj_out),
+                        _ => None,
+                    }
+                }
+                fn adaptable_paths(&self) -> Vec<String> {
+                    vec!["norm_out.linear".into(), "proj_out".into()]
+                }
+            }
+            let mut host = TailHost {
+                norm_out: &mut norm_out,
+                proj_out: &mut proj_out,
+            };
+            if let mlx_gen::train::lora::TrainAdapter::Lora { targets } = adapter {
+                for target_spec in targets {
+                    if target_spec.path == "norm_out.linear" || target_spec.path == "proj_out" {
+                        mlx_gen::train::lora::install_training_lora_as(
+                            &mut host,
+                            tail_params,
+                            std::slice::from_ref(target_spec),
+                            alpha,
+                            lora_dtype,
+                        )?;
+                    }
+                }
+            }
+        }
+        let (shift, scale) = norm_out.forward(temb)?;
+        let img = modulated_layer_norm(img, &shift, &scale)?;
+        let img = proj_out.forward(&img)?;
+        Ok(self.unpatchify(&img, ph, pw)?.as_dtype(Dtype::Float32)?)
+    }
+
+    /// Run one streamed joint block with block-local LoRA factors installed (`SW-7433`).
+    pub(crate) fn forward_train_block(
+        index: usize,
+        block: &mut JointBlock,
+        state: &[Array],
+        locals: &[String],
+        block_params: &LoraParams,
+        alpha: f32,
+    ) -> Result<Vec<Array>> {
+        let hdt = state[0].dtype();
+        for local in locals {
+            let ak = format!("transformer_blocks.{index}.{local}.lora_a");
+            let bk = format!("transformer_blocks.{index}.{local}.lora_b");
+            let a = block_params
+                .get(ak.as_str())
+                .ok_or_else(|| Error::Msg(format!("LoRA param missing: {ak}")))?
+                .t()
+                .as_dtype(hdt)?;
+            let rank = a.shape()[1] as f32;
+            let bb = block_params
+                .get(bk.as_str())
+                .ok_or_else(|| Error::Msg(format!("LoRA param missing: {bk}")))?
+                .t()
+                .multiply(Array::from_slice(&[alpha / rank], &[1]))?
+                .as_dtype(hdt)?;
+            let segs: Vec<&str> = local.split('.').collect();
+            block
+                .adaptable_mut(&segs)
+                .ok_or_else(|| Error::Msg(format!("streamed LoRA target not found: {local}")))?
+                .set_training_adapters(vec![Adapter::Lora {
+                    a,
+                    b: bb,
+                    scale: 1.0,
+                }]);
+        }
+        let (img_o, txt_o) = block.forward(
+            &state[0],
+            &state[1],
+            &state[2],
+            mlx_gen::attention::AttentionPlan::UNBOUNDED,
+        )?;
+        Ok(vec![img_o, txt_o, state[2].clone()])
     }
 
     pub(crate) fn with_block_stream(

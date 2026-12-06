@@ -693,6 +693,7 @@ impl Run {
                             kind,
                             targets,
                             base,
+                            block_source: None,
                         },
                     },
                     params,

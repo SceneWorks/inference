@@ -248,6 +248,7 @@ pub struct AnimaTrainer {
     text_encoder: Option<AnimaQwen3>,
     vae: QwenVae,
     dit: CosmosDiT,
+    dit_path: Option<PathBuf>,
     conditioner: AnimaTextConditioner,
 }
 
@@ -343,6 +344,12 @@ fn load_variant_trainer(spec: &LoadSpec, variant: Variant) -> Result<Box<dyn Tra
 /// The weight load behind [`load_variant_trainer`], run by [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer) on first need.
 fn load_weights(spec: &LoadSpec, variant: Variant) -> Result<AnimaTrainer> {
     let components = AnimaComponents::load(&spec.weights, variant)?;
+    let dit_path = match &spec.weights {
+        mlx_gen::WeightsSource::Dir(root) => {
+            Some(root.join("diffusion_models").join(variant.dit_filename()))
+        }
+        mlx_gen::WeightsSource::File(file) => Some(file.clone()),
+    };
     Ok(AnimaTrainer {
         descriptor: trainer_descriptor_for(variant),
         variant,
@@ -350,6 +357,7 @@ fn load_weights(spec: &LoadSpec, variant: Variant) -> Result<AnimaTrainer> {
         text_encoder: Some(components.text_encoder),
         vae: components.vae,
         dit: components.dit,
+        dit_path,
         conditioner: components.conditioner,
     })
 }
@@ -494,6 +502,40 @@ impl AnimaTrainer {
         let block_local_targets =
             collect_dit_block_local_targets(&target_paths, self.dit.config().num_layers);
         let use_checkpoint = self.configure_checkpointing(&adapter, cfg);
+
+        // SW-7433: plan resident vs 1-block-window streamed residency over DiT blocks.
+        let aux_bytes = (perceptual_footprint_gb(
+            cfg,
+            edges.iter().copied().max().unwrap_or(cfg.resolution),
+            cache.len(),
+        ) * (1024.0 * 1024.0 * 1024.0)) as u64;
+        let residency_plan = self.dit.block_residency_plan(
+            cfg,
+            compute_dtype,
+            aux_bytes,
+            mlx_gen::memory::recommended_working_set_bytes(),
+        )?;
+        let stream_source = if use_checkpoint && residency_plan.is_streamed() {
+            if let Some(ref dit_path) = self.dit_path {
+                if dit_path.exists() {
+                    let src =
+                        mlx_gen::train::block_swap::LazyBlockWeights::from_file(dit_path.clone());
+                    let freed = self.dit.release_resident_blocks();
+                    eprintln!(
+                        "anima training (mlx): 1-block-window streaming enabled ({freed} blocks released; peak weights {} MiB vs resident {} MiB)",
+                        residency_plan.peak_device_weight_bytes / (1024 * 1024),
+                        residency_plan.resident_estimated_device_bytes / (1024 * 1024),
+                    );
+                    Some(src)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let stem = adapter_stem(&req.file_name, "adapter");
         let start = resume(req, &stem, adapter_optimizer(cfg)?, params)?;
 
@@ -522,6 +564,7 @@ impl AnimaTrainer {
             schedule: &schedule,
             aux_driver,
             checkpoint_blocks: use_checkpoint.then_some(block_local_targets.as_slice()),
+            stream_source: stream_source.as_ref(),
             mae: mae_loss(&cfg.loss_type, LossTypeFold::Normalized),
             compute_dtype,
             previews_on,
@@ -784,6 +827,7 @@ struct AnimaLoop<'a> {
     schedule: &'a BucketSchedule,
     aux_driver: Option<AuxDriver>,
     checkpoint_blocks: Option<&'a [Vec<String>]>,
+    stream_source: Option<&'a mlx_gen::train::block_swap::LazyBlockWeights>,
     mae: bool,
     compute_dtype: Dtype,
     previews_on: bool,
@@ -829,24 +873,47 @@ impl TrainLoopFamily for AnimaLoop<'_> {
             plan: &p.plan,
             image: p.entry,
         });
-        let (losses, grads) = compute_step_loss_grads(
-            self.dit,
-            self.conditioner,
-            params,
-            self.adapter,
-            cfg.alpha,
-            cfg.rank as f32,
-            x0,
-            source,
-            t5_ids,
-            sigma,
-            &noise,
-            self.mae,
-            mask_weight.as_ref(),
-            self.checkpoint_blocks,
-            self.compute_dtype,
-            aux,
-        )?;
+        let (losses, grads) =
+            if let (Some(src), Some(blocks)) = (self.stream_source, self.checkpoint_blocks) {
+                let (losses, grads, _) = compute_step_loss_grads_streamed(
+                    self.dit,
+                    Some(src),
+                    self.conditioner,
+                    params,
+                    self.adapter,
+                    cfg.alpha,
+                    x0,
+                    source,
+                    t5_ids,
+                    sigma,
+                    &noise,
+                    self.mae,
+                    mask_weight.as_ref(),
+                    blocks,
+                    self.compute_dtype,
+                    aux,
+                )?;
+                (losses, grads)
+            } else {
+                compute_step_loss_grads(
+                    self.dit,
+                    self.conditioner,
+                    params,
+                    self.adapter,
+                    cfg.alpha,
+                    cfg.rank as f32,
+                    x0,
+                    source,
+                    t5_ids,
+                    sigma,
+                    &noise,
+                    self.mae,
+                    mask_weight.as_ref(),
+                    self.checkpoint_blocks,
+                    self.compute_dtype,
+                    aux,
+                )?
+            };
         Ok((losses.total, grads))
     }
 
@@ -898,6 +965,9 @@ impl TrainLoopFamily for AnimaLoop<'_> {
     ) -> Result<()> {
         let cfg = &self.req.config;
         let lora_dtype = (self.compute_dtype != Dtype::Float32).then_some(self.compute_dtype);
+        if let Some(src) = self.stream_source {
+            self.dit.restore_blocks_from_source(src)?;
+        }
         self.adapter.install_as(
             &mut AnimaAdapterHost {
                 dit: &mut *self.dit,
@@ -951,6 +1021,9 @@ impl TrainLoopFamily for AnimaLoop<'_> {
         // 2B DiT can push peak residency above the train steady state and SIGKILL a
         // tightly-budgeted run (sc-10576 memory focus). Preview path only — the training-step
         // working set is untouched.
+        if self.stream_source.is_some() {
+            self.dit.release_resident_blocks();
+        }
         mlx_rs::memory::clear_cache();
         Ok(())
     }
@@ -1468,6 +1541,189 @@ fn compute_step_loss_grads(
     Ok((losses, grads))
 }
 
+/// 1-block-window streamed checkpointed step (`SW-7433`): streams frozen DiT blocks one at a time
+/// from `source`, threads `encoder` explicitly through every block segment, and stitches exact
+/// cotangents back through the `llm_adapter` conditioner and trunk embedders via `upstream_vjp`.
+#[allow(clippy::too_many_arguments)]
+fn compute_step_loss_grads_streamed(
+    dit: &mut CosmosDiT,
+    source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+    conditioner: &mut AnimaTextConditioner,
+    params: &LoraParams,
+    adapter: &TrainAdapter,
+    alpha: f32,
+    x0: &Array,
+    source_hidden: &Array,
+    t5_ids: &Array,
+    sigma: f32,
+    noise: &Array,
+    mae: bool,
+    mask_weight: Option<&Array>,
+    block_locals: &[Vec<String>],
+    dtype: Dtype,
+    aux: Option<AuxStep<'_>>,
+) -> Result<(
+    StepLosses,
+    LoraParams,
+    mlx_gen::train::block_swap::BlockSwapDiagnostics,
+)> {
+    use mlx_gen::train::block_swap::{
+        mlx_exception, partition_params_by_prefix, streamed_checkpointed_vjp, upstream_vjp,
+        BlockParamSlice,
+    };
+
+    let (diffusion_on, aux_on) = match &aux {
+        Some(a) => (a.plan.diffusion, !a.plan.aux.is_empty()),
+        None => (true, false),
+    };
+    let (x_t_f32, target, timestep) = build_batch(x0, noise, sigma)?;
+    let x_t = x_t_f32.as_dtype(dtype)?;
+    let s = Array::from_slice(&[timestep], &[1]);
+    let lora_dtype = (dtype != Dtype::Float32).then_some(dtype);
+
+    let n_blocks = dit.config().num_layers;
+    let prefixes: Vec<String> = (0..n_blocks).map(|i| format!("blocks.{i}.")).collect();
+    let (block_slices, global_slice) = partition_params_by_prefix(params, &prefixes);
+
+    let mut pre_keys = Vec::new();
+    let mut tail_keys = Vec::new();
+    for k in &global_slice.keys {
+        if k.starts_with("final_layer.") {
+            tail_keys.push(k.clone());
+        } else {
+            pre_keys.push(k.clone());
+        }
+    }
+    let pre_slice = BlockParamSlice { keys: pre_keys };
+    let tail_slice = BlockParamSlice { keys: tail_keys };
+
+    let install_pre_targets = |dit_ref: &mut CosmosDiT,
+                               cond_ref: &mut AnimaTextConditioner,
+                               sub_params: &LoraParams|
+     -> MlxResult<()> {
+        if let TrainAdapter::Lora { targets } = adapter {
+            let mut host = AnimaAdapterHost {
+                dit: dit_ref,
+                conditioner: cond_ref,
+            };
+            for target_spec in targets {
+                if target_spec.path.starts_with("blocks.")
+                    || target_spec.path.starts_with("final_layer.")
+                {
+                    continue;
+                }
+                mlx_gen::train::lora::install_training_lora_as(
+                    &mut host,
+                    sub_params,
+                    std::slice::from_ref(target_spec),
+                    alpha,
+                    lora_dtype,
+                )?;
+            }
+        }
+        Ok(())
+    };
+
+    if !pre_slice.keys.is_empty() {
+        install_pre_targets(dit, conditioner, params)?;
+    }
+    let enc0 = conditioner.forward(source_hidden, t5_ids, dtype)?;
+    let (hidden0, temb0, embedded0, rope, pe) = dit.train_pre_blocks(&x_t, &s, dtype)?;
+    mlx_gen::exec_policy::materialize_all([
+        &hidden0, &enc0, &embedded0, &temb0, &rope.cos, &rope.sin,
+    ])?;
+
+    let mut diff_val: Option<f32> = None;
+    let mut aux_val: Option<f32> = None;
+    let out = streamed_checkpointed_vjp(
+        n_blocks,
+        vec![hidden0, enc0, embedded0, temb0],
+        params,
+        &block_slices,
+        &tail_slice,
+        true,
+        |i| dit.load_train_block(source, i),
+        |i, blk, state, blk_params| {
+            let locals = block_locals.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            CosmosDiT::forward_train_block(
+                i,
+                blk,
+                state,
+                (&rope.cos, &rope.sin),
+                locals,
+                blk_params,
+                alpha,
+            )
+            .map_err(mlx_exception)
+        },
+        |final_state, tail_params| {
+            let v = dit
+                .train_post_blocks_with_params(
+                    &final_state[0],
+                    &final_state[2],
+                    &final_state[3],
+                    pe,
+                    adapter,
+                    tail_params,
+                    alpha,
+                    lora_dtype,
+                )
+                .map_err(mlx_exception)?
+                .as_dtype(Dtype::Float32)?;
+            let diffusion = if diffusion_on {
+                let diff = subtract(&v, &target)?;
+                Some(reduce_loss(&diff, mask_weight, mae)?)
+            } else {
+                None
+            };
+            let aux_term = match &aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 { sigma }
+                        .recover_x0(&x_t_f32, &v)
+                        .and_then(|x| latent_frames_nchw(&x))
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    a.path
+                        .aux_loss(a.plan, a.image, &x0_hat)
+                        .map_err(|e| Exception::custom(e.to_string()))?
+                        .map(|t| t.weighted)
+                }
+                _ => None,
+            };
+            if let Some(d) = &diffusion {
+                diff_val = Some(d.item::<f32>());
+            }
+            if let Some(a_t) = &aux_term {
+                aux_val = Some(a_t.item::<f32>());
+            }
+            combine_step_loss(diffusion, aux_term).map_err(|e| Exception::custom(e.to_string()))
+        },
+    )?;
+
+    let mut grads = out.grads;
+    if !pre_slice.keys.is_empty() {
+        let up_grads = upstream_vjp(params, &pre_slice, &out.input_cotangents, |up_params| {
+            install_pre_targets(dit, conditioner, up_params)?;
+            let enc = conditioner
+                .forward(source_hidden, t5_ids, dtype)
+                .map_err(mlx_exception)?;
+            let (h0, te0, em0, _, _) = dit
+                .train_pre_blocks(&x_t, &s, dtype)
+                .map_err(mlx_exception)?;
+            Ok(vec![h0, enc, em0, te0])
+        })?;
+        for (k, g) in up_grads {
+            grads.insert(k, g);
+        }
+    }
+
+    let losses = StepLosses {
+        total: out.loss,
+        diffusion: diff_val,
+        aux: aux_val,
+    };
+    Ok((losses, grads, out.diagnostics))
+}
+
 /// sc-2127 × sc-24828: one item's clean latent per bucket edge's training canvas
 /// (`encode(canvas)`, item-major order), each paired with its subject-mask loss weight — the
 /// item's already-loaded mask (same dimensions as its image) cut to the image's own canvas source
@@ -1958,7 +2214,7 @@ mod tests {
                 dit: &mut dit,
                 conditioner: &mut cond,
             };
-            build_lora_targets(&mut host, &target_paths, 4, 7).unwrap()
+            mlx_gen::train::lora::build_lora_targets(&mut host, &target_paths, 4, 7).unwrap()
         };
         let blocks = collect_dit_block_local_targets(&target_paths, dcfg.num_layers);
         (
@@ -2947,7 +3203,6 @@ mod preflight_tests {
 mod depth_anchoring_tests {
     use super::*;
     use crate::config::{ConditionerConfig, DitConfig};
-    use mlx_gen::train::lora::build_lora_targets;
     use mlx_gen::train::perceptual::{AuxLoss, AuxLossSchedule};
     use mlx_gen::train::taehv::{synthetic_taehv_weights, TaehvDecoder};
     use mlx_gen_depth::anchor::{synthetic_weights, tiny_config, DepthAnchorLoss};
@@ -3036,7 +3291,7 @@ mod depth_anchoring_tests {
                 dit: &mut dit,
                 conditioner: &mut cond,
             };
-            build_lora_targets(&mut host, &target_paths, 4, 7).unwrap()
+            mlx_gen::train::lora::build_lora_targets(&mut host, &target_paths, 4, 7).unwrap()
         };
         let blocks = collect_dit_block_local_targets(&target_paths, dcfg.num_layers);
         let key = |k| Some(random::key(k).unwrap());
@@ -3350,5 +3605,341 @@ mod depth_anchoring_tests {
         let z = Array::zeros::<f32>(&[1, 16, 2, 3, 5]).unwrap();
         assert_eq!(latent_frames_nchw(&z).unwrap().shape(), &[2, 16, 3, 5]);
         assert!(latent_frames_nchw(&Array::zeros::<f32>(&[16, 3, 5]).unwrap()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod block_swap_tests {
+    use super::*;
+    use crate::config::{ConditionerConfig, DitConfig};
+    use gen_core_train::block_residency::{
+        ResolvedBlockResidency, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+    };
+    use mlx_gen::gen_core::TrainerBlockResidency;
+    use mlx_gen::train::block_swap::LazyBlockWeights;
+
+    fn tiny_dit_cfg() -> DitConfig {
+        DitConfig {
+            in_channels: 16,
+            out_channels: 16,
+            num_attention_heads: 2,
+            attention_head_dim: 6,
+            num_layers: 2,
+            mlp_ratio: 4.0,
+            text_embed_dim: 8,
+            adaln_lora_dim: 8,
+            max_size: (128, 120, 120),
+            patch_size: (1, 2, 2),
+            rope_scale: (1.0, 4.0, 4.0),
+            concat_padding_mask: true,
+        }
+    }
+
+    fn tiny_cond_cfg() -> ConditionerConfig {
+        ConditionerConfig {
+            source_dim: 8,
+            target_dim: 8,
+            model_dim: 8,
+            num_layers: 1,
+            num_attention_heads: 2,
+            mlp_ratio: 4.0,
+            target_vocab_size: 16,
+            min_sequence_length: 8,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+        }
+    }
+
+    fn build_tiny_dit_weights(cfg: &DitConfig) -> std::collections::HashMap<String, Array> {
+        let mut map = std::collections::HashMap::new();
+        let mut seed = 0x41a7_9b13_u64;
+        let mut next_arr = |shape: &[i32]| {
+            let n: usize = shape.iter().map(|&d| d as usize).product();
+            let data: Vec<f32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let u = ((seed >> 33) as f32) / (u32::MAX as f32);
+                    (u - 0.5) * 0.1
+                })
+                .collect();
+            Array::from_slice(&data, shape)
+        };
+        let add_norm = |map: &mut std::collections::HashMap<String, Array>, key: String, d: i32| {
+            map.insert(key, Array::from_slice(&vec![1.0f32; d as usize], &[d]));
+        };
+        let mut add =
+            |map: &mut std::collections::HashMap<String, Array>, key: String, shape: &[i32]| {
+                map.insert(key, next_arr(shape));
+            };
+        let h = cfg.hidden_size() as i32;
+        let hd = cfg.attention_head_dim as i32;
+        let adaln = cfg.adaln_lora_dim as i32;
+        let ctx = cfg.text_embed_dim as i32;
+        let ff = (cfg.mlp_ratio * h as f32).round() as i32;
+        let (pt, ph, pw) = cfg.patch_size;
+        let patch_in = cfg.patch_in_channels() as i32 * (pt * ph * pw) as i32;
+        let proj_out = (pt * ph * pw) as i32 * cfg.out_channels as i32;
+        add(
+            &mut map,
+            "net.x_embedder.proj.1.weight".into(),
+            &[h, patch_in],
+        );
+        add(&mut map, "net.t_embedder.1.linear_1.weight".into(), &[h, h]);
+        add(
+            &mut map,
+            "net.t_embedder.1.linear_2.weight".into(),
+            &[3 * h, h],
+        );
+        add_norm(&mut map, "net.t_embedding_norm.weight".into(), h);
+        add(
+            &mut map,
+            "net.final_layer.adaln_modulation.1.weight".into(),
+            &[adaln, h],
+        );
+        add(
+            &mut map,
+            "net.final_layer.adaln_modulation.2.weight".into(),
+            &[2 * h, adaln],
+        );
+        add(
+            &mut map,
+            "net.final_layer.linear.weight".into(),
+            &[proj_out, h],
+        );
+        for i in 0..cfg.num_layers {
+            let b = format!("net.blocks.{i}");
+            for m in ["self_attn", "cross_attn", "mlp"] {
+                add(
+                    &mut map,
+                    format!("{b}.adaln_modulation_{m}.1.weight"),
+                    &[adaln, h],
+                );
+                add(
+                    &mut map,
+                    format!("{b}.adaln_modulation_{m}.2.weight"),
+                    &[3 * h, adaln],
+                );
+            }
+            for p in ["q_proj", "k_proj", "v_proj", "output_proj"] {
+                add(&mut map, format!("{b}.self_attn.{p}.weight"), &[h, h]);
+            }
+            add_norm(&mut map, format!("{b}.self_attn.q_norm.weight"), hd);
+            add_norm(&mut map, format!("{b}.self_attn.k_norm.weight"), hd);
+            add(&mut map, format!("{b}.cross_attn.q_proj.weight"), &[h, h]);
+            add(&mut map, format!("{b}.cross_attn.k_proj.weight"), &[h, ctx]);
+            add(&mut map, format!("{b}.cross_attn.v_proj.weight"), &[h, ctx]);
+            add(
+                &mut map,
+                format!("{b}.cross_attn.output_proj.weight"),
+                &[h, h],
+            );
+            add_norm(&mut map, format!("{b}.cross_attn.q_norm.weight"), hd);
+            add_norm(&mut map, format!("{b}.cross_attn.k_norm.weight"), hd);
+            add(&mut map, format!("{b}.mlp.layer1.weight"), &[ff, h]);
+            add(&mut map, format!("{b}.mlp.layer2.weight"), &[h, ff]);
+        }
+        mlx_gen::exec_policy::materialize_all(map.values()).unwrap();
+        map
+    }
+
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_anima_1_block_plus_trunk() {
+        let dcfg = tiny_dit_cfg();
+        let dit = CosmosDiT::synthetic(dcfg, 42);
+        let (trunk, blocks) = dit.residency_weight_bytes(Dtype::Float32);
+        let max_blk = blocks.iter().copied().max().unwrap();
+        assert!(trunk > 0 && max_blk > 0);
+
+        let mut cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            block_residency: TrainerBlockResidency::Auto,
+            ..Default::default()
+        };
+        let resident = dit
+            .block_residency_plan(&cfg, Dtype::Float32, 1024, Some(100_000_000))
+            .unwrap();
+        assert_eq!(resident.residency, ResolvedBlockResidency::Resident);
+        assert_eq!(resident.window_blocks, dcfg.num_layers);
+
+        let tight = resident.resident_estimated_device_bytes.saturating_sub(1);
+        let auto_streamed = dit
+            .block_residency_plan(&cfg, Dtype::Float32, 1024, Some(tight))
+            .unwrap();
+        assert_eq!(
+            auto_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(auto_streamed.window_blocks, 1);
+        assert_eq!(auto_streamed.peak_device_weight_bytes, trunk + max_blk);
+
+        cfg.model_options.insert(
+            MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+            serde_json::Value::Bool(true),
+        );
+        let opt_streamed = dit
+            .block_residency_plan(&cfg, Dtype::Float32, 1024, Some(100_000_000))
+            .unwrap();
+        assert_eq!(
+            opt_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(opt_streamed.peak_device_weight_bytes, trunk + max_blk);
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let dcfg = tiny_dit_cfg();
+        let ccfg = tiny_cond_cfg();
+        let raw = build_tiny_dit_weights(&dcfg);
+        let tmp = tempfile::tempdir().unwrap();
+        let st_path = tmp.path().join("anima_tiny.safetensors");
+        Array::save_safetensors(raw.iter(), None, &st_path).unwrap();
+
+        let w = mlx_gen::weights::Weights::from_map(raw);
+        let mut dit_res = CosmosDiT::from_weights(&w, "net", dcfg).unwrap();
+        let mut dit_str = CosmosDiT::from_weights(&w, "net", dcfg).unwrap();
+        let mut cond_res = AnimaTextConditioner::synthetic(ccfg, 43);
+        let mut cond_str = AnimaTextConditioner::synthetic(ccfg, 43);
+        dit_res.set_sdpa_checkpoint(false);
+        dit_str.set_sdpa_checkpoint(false);
+        cond_res.set_sdpa_checkpoint(false);
+        cond_str.set_sdpa_checkpoint(false);
+
+        let tcfg = TrainingConfig {
+            rank: 4,
+            alpha: 4.0,
+            seed: 7,
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&dit_res, &cond_res, &tcfg);
+        let (targets, params) = {
+            let mut host = AnimaAdapterHost {
+                dit: &mut dit_res,
+                conditioner: &mut cond_res,
+            };
+            mlx_gen::train::lora::build_lora_targets(&mut host, &target_paths, 4, 7).unwrap()
+        };
+        let scale = Array::from_slice(&[0.05f32], &[1]);
+        let params: LoraParams = params
+            .iter()
+            .enumerate()
+            .map(|(i, (k, v))| {
+                let r = random::normal::<f32>(
+                    v.shape(),
+                    None,
+                    None,
+                    Some(&random::key(200 + i as u64).unwrap()),
+                )
+                .unwrap();
+                (k.clone(), multiply(&r, &scale).unwrap())
+            })
+            .collect();
+        mlx_gen::exec_policy::materialize_all(params.values()).unwrap();
+        let adapter = TrainAdapter::Lora { targets };
+        let locals = collect_dit_block_local_targets(&target_paths, dcfg.num_layers);
+
+        let lazy_src = LazyBlockWeights::from_file(st_path);
+        let freed = dit_str.release_resident_blocks();
+        assert_eq!(freed, dcfg.num_layers);
+
+        let x0 = random::normal::<f32>(
+            &[1, 16, 1, 4, 4],
+            None,
+            None,
+            Some(&random::key(1).unwrap()),
+        )
+        .unwrap();
+        let noise = random::normal::<f32>(
+            &[1, 16, 1, 4, 4],
+            None,
+            None,
+            Some(&random::key(2).unwrap()),
+        )
+        .unwrap();
+        let source =
+            random::normal::<f32>(&[1, 6, 8], None, None, Some(&random::key(3).unwrap())).unwrap();
+        let t5_ids = Array::from_slice(&[1i32, 5, 9, 3], &[1, 4]);
+        mlx_gen::exec_policy::materialize_all([&x0, &noise, &source, &t5_ids]).unwrap();
+
+        let (loss_res, grads_res) = compute_loss_grads(
+            &mut dit_res,
+            &mut cond_res,
+            &params,
+            &adapter,
+            4.0,
+            4.0,
+            &x0,
+            &source,
+            &t5_ids,
+            0.4,
+            &noise,
+            false,
+            None,
+            Some(&locals),
+            Dtype::Float32,
+        )
+        .unwrap();
+        mlx_gen::exec_policy::materialize_all(grads_res.values()).unwrap();
+
+        let (losses_str, grads_str, diag) = compute_step_loss_grads_streamed(
+            &mut dit_str,
+            Some(&lazy_src),
+            &mut cond_str,
+            &params,
+            &adapter,
+            4.0,
+            &x0,
+            &source,
+            &t5_ids,
+            0.4,
+            &noise,
+            false,
+            None,
+            &locals,
+            Dtype::Float32,
+            None,
+        )
+        .unwrap();
+        mlx_gen::exec_policy::materialize_all(grads_str.values()).unwrap();
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.forward_stages, dcfg.num_layers);
+        assert_eq!(diag.backward_stages, dcfg.num_layers);
+        assert!(
+            (loss_res - losses_str.total).abs() <= 1e-4,
+            "loss mismatch: resident={loss_res} streamed={}",
+            losses_str.total
+        );
+        let mut saw_llm_adapter = false;
+        for key in params.keys() {
+            if key.starts_with("llm_adapter.") {
+                saw_llm_adapter = true;
+            }
+            let gr: Vec<f32> = grads_res[key]
+                .as_dtype(Dtype::Float32)
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            let gs: Vec<f32> = grads_str[key]
+                .as_dtype(Dtype::Float32)
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            let max_diff = gr
+                .iter()
+                .zip(&gs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_diff <= 1e-4,
+                "grad mismatch for {key}: max_diff={max_diff}"
+            );
+        }
+        assert!(
+            saw_llm_adapter,
+            "parity test must cover llm_adapter conditioner gradients"
+        );
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads");
     }
 }

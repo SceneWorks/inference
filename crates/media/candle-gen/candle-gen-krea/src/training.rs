@@ -260,26 +260,45 @@ fn compute_conditioned_step_loss_grads(
         if use_checkpoint {
             // The breakdown of the final segment's last evaluation, kept for reporting.
             let breakdown = std::cell::Cell::new(None);
-            let mut segs = dit.main_layer_segments(&ctx)?;
-            // Final segment: the post-main head + the (raw-velocity) flow-match regression (and the
-            // step's aux term) -> [loss].
             let target_owned = target.clone();
             let ctx_ref = &ctx;
             let x_t_ref = &x_t_f32;
             let breakdown_ref = &breakdown;
-            segs.push(Box::new(move |st: &[Tensor]| {
-                let v = dit.velocity_out(&st[0], ctx_ref)?;
-                let (loss, losses) =
-                    step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
-                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
-                breakdown_ref.set(Some(losses));
-                Ok(vec![loss])
-            }));
             // Seed the checkpointed chain with the detached joint-sequence boundary (no adapters upstream).
             let combined_d = combined.detach();
-            let (loss_val, grads) =
-                checkpointed_backward(&segs, std::slice::from_ref(&combined_d), lora_vars)?;
-            drop(segs);
+            let (loss_val, grads) = if dit.is_block_swapped() {
+                let window = dit.host_block_window(device)?;
+                let mut segs = dit.main_layer_segments_windowed(&ctx, &window)?;
+                segs.push(Box::new(move |st: &[Tensor]| {
+                    let v = dit.velocity_out(&st[0], ctx_ref)?;
+                    let (loss, losses) =
+                        step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
+                            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    breakdown_ref.set(Some(losses));
+                    Ok(vec![loss])
+                }));
+                let (loss_val, grads, _cotangents, _diag) =
+                    candle_gen::train::block_swap::checkpointed_backward_with_block_swap(
+                        &window,
+                        &segs,
+                        std::slice::from_ref(&combined_d),
+                        lora_vars,
+                    )?;
+                (loss_val, grads)
+            } else {
+                let mut segs = dit.main_layer_segments(&ctx)?;
+                // Final segment: the post-main head + the (raw-velocity) flow-match regression (and the
+                // step's aux term) -> [loss].
+                segs.push(Box::new(move |st: &[Tensor]| {
+                    let v = dit.velocity_out(&st[0], ctx_ref)?;
+                    let (loss, losses) =
+                        step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
+                            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    breakdown_ref.set(Some(losses));
+                    Ok(vec![loss])
+                }));
+                checkpointed_backward(&segs, std::slice::from_ref(&combined_d), lora_vars)?
+            };
             let losses = breakdown.get().ok_or_else(|| {
                 CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
             })?;
@@ -776,12 +795,23 @@ impl FlowMatchTrainer for KreaTrainer {
         cache: &mut [Self::Cached],
         _aux: &mut (),
         req: &TrainingRequest,
-        _device: &Device,
+        device: &Device,
     ) -> Result<()> {
-        dit.prepare_training_projections()?;
         let started = std::time::Instant::now();
         let captions = prepare_training_cache(dit, cache, &req.cancel)?;
         eprintln!("krea training: prepared {captions} unique captions in {:?}; raw caption stacks released when frozen", started.elapsed());
+        let budget = flow_match::device_training_budget_bytes(device, LABEL);
+        let plan = dit.plan_block_residency(&req.config, 0, Some(budget))?;
+        if req.config.gradient_checkpointing && plan.is_streamed() {
+            let offloaded = dit.offload_blocks_for_training(device)?;
+            eprintln!(
+                "krea training: 1-block-window streaming enabled ({offloaded} blocks on host; peak weights {} MiB vs resident {} MiB)",
+                plan.peak_device_weight_bytes / (1024 * 1024),
+                plan.resident_estimated_device_bytes / (1024 * 1024),
+            );
+        } else {
+            dit.prepare_training_projections()?;
+        }
         Ok(())
     }
 
@@ -877,7 +907,11 @@ impl FlowMatchTrainer for KreaTrainer {
             None,
             |x, timestep| -> Result<Tensor> {
                 let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                let v_cond = dit.forward(x, &t, &ctx_pos)?;
+                let v_cond = if dit.is_block_swapped() {
+                    dit.forward_windowed(x, &t, &ctx_pos)?
+                } else {
+                    dit.forward(x, &t, &ctx_pos)?
+                };
                 // CFG via the shared [`krea_cfg_combine`] (reference `sampling.py:129`
                 // `v_cond + g·(v_cond − v_uncond)`, one source of truth with the Raw inference path).
                 // Prior to sc-9994 this used the standard `v_uncond + g·Δ` gated on `guidance > 1.0`,
@@ -885,7 +919,11 @@ impl FlowMatchTrainer for KreaTrainer {
                 // — zero effective CFG, the washed-out previews (the candle twin of mlx-gen sc-10009).
                 // `guidance ≤ 0` still collapses to the bare conditional velocity (one forward).
                 let v = if guidance > 0.0 {
-                    let v_uncond = dit.forward(x, &t, &ctx_neg)?;
+                    let v_uncond = if dit.is_block_swapped() {
+                        dit.forward_windowed(x, &t, &ctx_neg)?
+                    } else {
+                        dit.forward(x, &t, &ctx_neg)?
+                    };
                     krea_cfg_combine(&v_cond, &v_uncond, guidance)?
                 } else {
                     v_cond
@@ -1368,6 +1406,118 @@ mod tests {
         ok.config.timestep_type = "Weighted".into();
         ok.config.timestep_bias = "high-noise".into();
         assert!(t.validate(&ok).is_ok());
+    }
+
+    /// SW-7433 AC2: Krea residency planner selects Resident when budget fits all blocks + trunk
+    /// and Streamed1Block (1 block + trunk) under tight budget or explicit streaming mode.
+    #[test]
+    fn block_residency_planner_accounts_for_krea_1_block_plus_trunk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dit, _c, _path) = crate::testfix::tiny_dit_layers(&tmp, 2);
+        let blocks = dit.blocks().unwrap();
+        let trunk = dit.trunk_weight_bytes();
+        let max_blk = blocks
+            .iter()
+            .map(candle_gen::train::block_swap::SwappableBlock::base_weight_bytes)
+            .max()
+            .unwrap();
+        let all_blks: u64 = blocks
+            .iter()
+            .map(candle_gen::train::block_swap::SwappableBlock::base_weight_bytes)
+            .sum();
+        assert!(blocks.len() >= 2 && max_blk > 0 && all_blks > max_blk);
+
+        let auto_cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..TrainingConfig::default()
+        };
+        let resident = dit
+            .plan_block_residency(&auto_cfg, 0, Some(trunk + all_blks + 1024))
+            .unwrap();
+        assert!(!resident.is_streamed());
+        assert_eq!(resident.peak_device_weight_bytes, trunk + all_blks);
+
+        let streamed = dit
+            .plan_block_residency(&auto_cfg, 0, Some(trunk + max_blk + 1))
+            .unwrap();
+        assert!(streamed.is_streamed());
+        assert_eq!(streamed.peak_device_weight_bytes, trunk + max_blk);
+        assert_eq!(streamed.streamed_estimated_device_bytes, trunk + max_blk);
+    }
+
+    /// SW-7433 AC1: 1-block-window streaming matches resident checkpointed loss and adapter
+    /// gradients on the tiny synthetic Krea 2 DiT.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let dev = Device::Cpu;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut dit, c, _path) = crate::testfix::tiny_dit_layers(&tmp, 2);
+        let suffixes: Vec<String> = KREA_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        for (idx, v) in set.vars.iter().enumerate() {
+            let n: usize = v.as_tensor().dims().iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|j| (((idx * 31 + j * 13) % 19) as f32 - 9.0) * 0.01)
+                .collect();
+            v.set(&Tensor::from_vec(vals, v.as_tensor().dims(), &dev).unwrap())
+                .unwrap();
+        }
+        let (x0, cap, noise) = tiny_batch(&c);
+
+        let (loss_res, g_res) = compute_loss_grads(
+            &dit,
+            &set.vars,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            DType::F32,
+            true,
+        )
+        .unwrap();
+
+        let offloaded = dit.offload_blocks_for_training(&dev).unwrap();
+        assert_eq!(offloaded, dit.blocks().unwrap().len());
+        let (loss_stream, g_stream) = compute_loss_grads(
+            &dit,
+            &set.vars,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            DType::F32,
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            (loss_res - loss_stream).abs() < 1e-5,
+            "loss parity: resident={loss_res} streamed={loss_stream}"
+        );
+        for (idx, v) in set.vars.iter().enumerate() {
+            let diff = (g_res.get(v.as_tensor()).unwrap() - g_stream.get(v.as_tensor()).unwrap())
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                diff < 1e-5,
+                "krea streamed vs resident grad mismatch on var {idx}: {diff}"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
     }
 }
 

@@ -915,7 +915,7 @@ impl IrisDiT {
         compute: Dtype,
         input_channels: usize,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, input_channels, None, None, None)
+        Self::build(w, cfg, compute, input_channels, None, None, None, true)
     }
 
     /// The skeleton of a streamed backbone (rung 4): `w` holds every tensor but the four block
@@ -928,7 +928,28 @@ impl IrisDiT {
         input_channels: usize,
         stream: BlockStream,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, input_channels, None, None, Some(stream))
+        Self::build(
+            w,
+            cfg,
+            compute,
+            input_channels,
+            None,
+            None,
+            Some(stream),
+            false,
+        )
+    }
+
+    /// Trunk-only skeleton for 1-block-window streamed adapter training (`SW-7433`): keeps
+    /// `y_embedder` (layer + refiner blocks), embedders, modulation cores, and final layer
+    /// resident while leaving `blocks` and `pixel_blocks` empty to be streamed 1 block at a time.
+    pub(crate) fn from_weights_deferred_trunk(
+        w: &Weights,
+        cfg: &ModelConfig,
+        compute: Dtype,
+        adapted: Option<&AdaptedLinears>,
+    ) -> Result<Self> {
+        Self::build(w, cfg, compute, cfg.in_channels, adapted, None, None, false)
     }
 
     /// [`from_weights`](Self::from_weights) with the projections of an adapter install
@@ -954,7 +975,7 @@ impl IrisDiT {
         adapted: Option<&AdaptedLinears>,
         quant: Option<BackboneQuant>,
     ) -> Result<Self> {
-        let dit = Self::build(w, cfg, compute, cfg.in_channels, adapted, quant, None)?;
+        let dit = Self::build(w, cfg, compute, cfg.in_channels, adapted, quant, None, true)?;
         if let Some(adapted) = adapted {
             let orphans = adapted.unconsumed();
             if !orphans.is_empty() {
@@ -966,6 +987,7 @@ impl IrisDiT {
         Ok(dit)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         w: &Weights,
         cfg: &ModelConfig,
@@ -974,6 +996,7 @@ impl IrisDiT {
         adapted: Option<&AdaptedLinears>,
         quant: Option<BackboneQuant>,
         stream: Option<BlockStream>,
+        build_trunk_pixel_blocks: bool,
     ) -> Result<Self> {
         let adapter_facts = adapted
             .map(AdaptedLinears::adapter_facts)
@@ -994,18 +1017,38 @@ impl IrisDiT {
         };
         // A streamed backbone builds no stack here: each block is built per window by
         // `BlockStream::build`, through these same constructors.
-        let resident = stream.is_none();
-        let depth = |stack: Stack| if resident { stack.depth(cfg) } else { 0 };
-        let mut blocks = Vec::with_capacity(depth(Stack::Trunk));
-        for i in 0..depth(Stack::Trunk) {
+        let resident_text = stream.is_none();
+        let resident_blocks = stream.is_none() && build_trunk_pixel_blocks;
+        let trunk_depth = if resident_blocks {
+            Stack::Trunk.depth(cfg)
+        } else {
+            0
+        };
+        let layer_depth = if resident_text {
+            Stack::Layer.depth(cfg)
+        } else {
+            0
+        };
+        let refiner_depth = if resident_text {
+            Stack::Refiner.depth(cfg)
+        } else {
+            0
+        };
+        let pixel_depth = if resident_blocks {
+            Stack::Pixel.depth(cfg)
+        } else {
+            0
+        };
+        let mut blocks = Vec::with_capacity(trunk_depth);
+        for i in 0..trunk_depth {
             blocks.push(Self::load_block(&l, cfg, i, eps, gqa)?);
         }
-        let mut layer_blocks = Vec::with_capacity(depth(Stack::Layer));
-        for i in 0..depth(Stack::Layer) {
+        let mut layer_blocks = Vec::with_capacity(layer_depth);
+        for i in 0..layer_depth {
             layer_blocks.push(Self::load_layer_block(&l, cfg, i, eps)?);
         }
-        let mut adapter_blocks = Vec::with_capacity(depth(Stack::Refiner));
-        for i in 0..depth(Stack::Refiner) {
+        let mut adapter_blocks = Vec::with_capacity(refiner_depth);
+        for i in 0..refiner_depth {
             adapter_blocks.push(Self::load_refiner_block(&l, cfg, i, eps)?);
         }
         let y_embedder = TextAdapter {
@@ -1016,8 +1059,8 @@ impl IrisDiT {
             norm: l.norm("y_embedder.refiner.norm", eps)?,
         };
 
-        let mut pixel_blocks = Vec::with_capacity(depth(Stack::Pixel));
-        for i in 0..depth(Stack::Pixel) {
+        let mut pixel_blocks = Vec::with_capacity(pixel_depth);
+        for i in 0..pixel_depth {
             pixel_blocks.push(Self::load_pit(&l, cfg, i, eps)?);
         }
 

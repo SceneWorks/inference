@@ -1861,6 +1861,141 @@ impl Krea2Transformer {
         self.finalize(&combined, &j.t, &j)
     }
 
+    /// Release all resident single-stream blocks after switching to 1-block-window training
+    /// streaming (`SW-7433`), freeing their device allocations before the training loop begins.
+    pub(crate) fn release_resident_blocks(&mut self) -> usize {
+        let count = self.blocks.len();
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Run the pre-block preamble (`prepare` + `joint_inputs`) for 1-block-window streaming
+    /// training (`SW-7433`).
+    pub(crate) fn train_prepare(
+        &self,
+        latent: &Array,
+        timestep: &Array,
+        context: &Array,
+    ) -> Result<JointInputs> {
+        let prep = self.prepare(context, None, latent)?;
+        self.joint_inputs(latent, timestep, &prep)
+    }
+
+    /// Run the final output head after the block stack (`SW-7433`).
+    pub(crate) fn train_finalize(&self, combined: &Array, j: &JointInputs) -> Result<Array> {
+        self.finalize(combined, &j.t, j)
+    }
+
+    /// Load a single Krea 2 block on demand for 1-block-window streaming (`SW-7433`).
+    pub(crate) fn load_train_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        index: usize,
+    ) -> Result<SingleStreamBlock> {
+        if let Some(src) = source {
+            let mut view = src.open_view()?;
+            let mut block = SingleStreamBlock::from_weights(
+                &view,
+                &format!("transformer_blocks.{index}"),
+                self.cfg.num_attention_heads as i32,
+                self.cfg.num_kv_heads as i32,
+                self.cfg.attention_head_dim as i32,
+                self.cfg.hidden_size as i32,
+                self.cfg.norm_eps,
+            )?;
+            block.cast_weights(self.dtype)?;
+            view.materialize_accessed()?;
+            view.remove_accessed();
+            return Ok(block);
+        }
+        if let Some(stream) = &self.block_stream {
+            let mut view = stream.open()?;
+            let mut block = stream.materialize(&mut view, index)?;
+            block.cast_weights(self.dtype)?;
+            return Ok(block);
+        }
+        self.blocks.get(index).cloned().ok_or_else(|| {
+            mlx_gen::Error::Msg(format!(
+                "krea block swap: block {index} is neither streamed nor resident"
+            ))
+        })
+    }
+
+    /// Run one Krea 2 single-stream block with explicit trainable LoRA factors (`SW-7433`).
+    pub(crate) fn forward_train_block(
+        index: usize,
+        block: &mut SingleStreamBlock,
+        state: &[Array],
+        j: &JointInputs,
+        locals: &[String],
+        block_params: &LoraParams,
+        alpha: f32,
+    ) -> MlxResult<Vec<Array>> {
+        let dt = state[0].dtype();
+        for local in locals {
+            let ak = format!("transformer_blocks.{index}.{local}.lora_a");
+            let bk = format!("transformer_blocks.{index}.{local}.lora_b");
+            let a_raw = block_params
+                .get(ak.as_str())
+                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {ak}")))?;
+            let b_raw = block_params
+                .get(bk.as_str())
+                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {bk}")))?;
+            let a = a_raw.t().as_dtype(dt)?;
+            let rank = a.shape()[1] as f32;
+            let bb = b_raw
+                .t()
+                .multiply(Array::from_slice(&[alpha / rank], &[1]))?
+                .as_dtype(dt)?;
+            let segs: Vec<&str> = local.split('.').collect();
+            block
+                .adaptable_mut(&segs)
+                .ok_or_else(|| {
+                    Exception::custom(format!("checkpoint LoRA target not found: {local}"))
+                })?
+                .set_training_adapters(vec![Adapter::Lora {
+                    a,
+                    b: bb,
+                    scale: 1.0,
+                }]);
+        }
+        let out = block
+            .forward(&state[0], &j.tvec, &j.rcos, &j.rsin)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        Ok(vec![out])
+    }
+
+    /// Inference/preview forward staging 1 block at a time while resident blocks are released
+    /// (`SW-7433`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_streamed_train(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        latent: &Array,
+        timestep: &Array,
+        context: &Array,
+        params: &LoraParams,
+        block_locals: &[Vec<String>],
+        alpha: f32,
+    ) -> Result<Array> {
+        let j = self.train_prepare(latent, timestep, context)?;
+        let mut h = j.combined.clone();
+        for i in 0..self.cfg.num_layers {
+            let mut blk = self.load_train_block(source, i)?;
+            let locals = block_locals.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            let out = Self::forward_train_block(i, &mut blk, &[h], &j, locals, params, alpha)?;
+            h = out.into_iter().next().ok_or_else(|| {
+                mlx_gen::Error::Msg("krea streamed preview block produced no output".into())
+            })?;
+            mlx_gen::exec_policy::materialize(&h)?;
+            drop(blk);
+            mlx_rs::memory::clear_cache();
+        }
+        self.train_finalize(&h, &j)
+    }
+
     /// The step-invariant + value-dependent embed/fuse preamble shared by [`forward`](Self::forward)
     /// and [`forward_with_blocks_checkpointed`](Self::forward_with_blocks_checkpointed): image patch
     /// embed, timestep + shared modulation, text-fusion + text-in projection, the joint `[ctx; img]`

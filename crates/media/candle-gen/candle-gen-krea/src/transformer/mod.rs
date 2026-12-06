@@ -211,6 +211,10 @@ pub struct Krea2Transformer {
     /// ([`candle_gen::fused_attention::with_int8_attention_config`]) with that `P·V` mode instead
     /// of FlashAttention. `None` (the default) is off; see [`Self::set_int8_attention`].
     int8_attention: Option<PvPrecision>,
+    /// Target device for 1-block-window training block swap (`SW-7433`). When `Some(dev)`, the
+    /// frozen base weights of [`Self::blocks`] are resident on CPU host memory while trainable
+    /// adapter `Var`s stay resident on `dev`.
+    block_swap_device: Option<Device>,
 }
 
 thread_local! {
@@ -534,6 +538,7 @@ impl Krea2Transformer {
             phase_adapters: PhaseAdapterBindings::default(),
             rope_cache: RopeCache::new(ROPE_CACHE_CAP),
             int8_attention: None,
+            block_swap_device: None,
         })
     }
 
@@ -667,6 +672,7 @@ impl Krea2Transformer {
             phase_adapters: PhaseAdapterBindings::default(),
             rope_cache: RopeCache::new(ROPE_CACHE_CAP),
             int8_attention: None,
+            block_swap_device: None,
         })
     }
 
@@ -1155,6 +1161,121 @@ impl Krea2Transformer {
                 })
             })
             .collect())
+    }
+
+    /// 1-block-window streamed variant of [`Self::main_layer_segments`] (`SW-7433`): each segment
+    /// stages only its own frozen base block onto the training device for the forward/recompute
+    /// call and immediately drops it afterwards, keeping peak device block residency at 1 block.
+    pub(crate) fn main_layer_segments_windowed<'a>(
+        &'a self,
+        ctx: &'a MainCtx,
+        window: &'a candle_gen::train::block_swap::HostBlockWindow<'a, SingleStreamBlock>,
+    ) -> candle_gen::Result<Vec<Segment<'a>>> {
+        let count = self.blocks()?.len();
+        Ok((0..count)
+            .map(|i| -> Segment<'a> {
+                Box::new(move |st: &[Tensor]| {
+                    let blk = window
+                        .stage_block(i)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    Ok(vec![blk.forward(&st[0], &ctx.tvec, &ctx.rcos, &ctx.rsin)?])
+                })
+            })
+            .collect())
+    }
+
+    /// Resident frozen trunk bytes outside [`Self::blocks`] (`SW-7433`).
+    pub(crate) fn trunk_weight_bytes(&self) -> u64 {
+        self.img_in.base_weight_bytes()
+            + self.time_embed_l1.base_weight_bytes()
+            + self.time_embed_l2.base_weight_bytes()
+            + self.time_mod_proj.base_weight_bytes()
+            + self.txt_in_norm.weight_bytes()
+            + self.txt_in_l1.base_weight_bytes()
+            + self.txt_in_l2.base_weight_bytes()
+            + self.text_fusion.base_weight_bytes()
+            + self.final_norm.weight_bytes()
+            + self.final_linear.base_weight_bytes()
+            + candle_gen::train::block_swap::tensor_bytes(&self.final_sstable)
+    }
+
+    /// Plan training block residency (`Resident` vs `Streamed1Block`) for this Krea DiT (`SW-7433`).
+    pub(crate) fn plan_block_residency(
+        &self,
+        cfg: &candle_gen::gen_core::TrainingConfig,
+        extra_trunk_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> candle_gen::Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let blocks = self.blocks()?;
+        candle_gen::train::block_swap::plan_swappable_blocks(
+            blocks,
+            cfg,
+            self.trunk_weight_bytes().saturating_add(extra_trunk_bytes),
+            0,
+            budget_bytes,
+        )
+    }
+
+    /// Offload frozen single-stream block base weights to host CPU while keeping installed
+    /// trainable adapter `Var`s resident on `device` (`SW-7433`).
+    pub(crate) fn offload_blocks_for_training(
+        &mut self,
+        device: &Device,
+    ) -> candle_gen::Result<usize> {
+        let blocks = match &mut self.blocks {
+            TransformerBlocks::Resident(blocks) => blocks,
+            TransformerBlocks::Streamed(_) => {
+                return Err(candle_gen::CandleError::Msg(
+                    "Krea streamed blocks cannot be offloaded for training".into(),
+                ));
+            }
+        };
+        let count = blocks.len();
+        let _bytes = candle_gen::train::block_swap::offload_blocks_to_host(blocks)?;
+        self.block_swap_device = Some(device.clone());
+        Ok(count)
+    }
+
+    /// Whether [`Self::blocks`] are host-offloaded for 1-block-window streaming (`SW-7433`).
+    pub(crate) fn is_block_swapped(&self) -> bool {
+        self.block_swap_device.is_some()
+    }
+
+    /// Build a 1-block-window host stager targeting `device` (`SW-7433`).
+    pub(crate) fn host_block_window<'a>(
+        &'a self,
+        device: &Device,
+    ) -> candle_gen::Result<candle_gen::train::block_swap::HostBlockWindow<'a, SingleStreamBlock>>
+    {
+        let blocks = self.blocks()?;
+        let target = self.block_swap_device.as_ref().unwrap_or(device);
+        let residency = if self.block_swap_device.is_some() {
+            gen_core_train::block_residency::ResolvedBlockResidency::Streamed1Block
+        } else {
+            gen_core_train::block_residency::ResolvedBlockResidency::Resident
+        };
+        Ok(candle_gen::train::block_swap::HostBlockWindow::new(
+            blocks,
+            target.clone(),
+            residency,
+        ))
+    }
+
+    /// Forward pass staging 1 frozen block at a time (for previews while host-offloaded, `SW-7433`).
+    pub(crate) fn forward_windowed(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        context: &Tensor,
+    ) -> candle_gen::Result<Tensor> {
+        let (mut combined, ctx) = self.forward_pre_main(latent, timestep, context)?;
+        let window = self.host_block_window(latent.device())?;
+        let count = self.blocks()?.len();
+        for i in 0..count {
+            let blk = window.stage_block(i)?;
+            combined = blk.forward(&combined, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
+        }
+        Ok(self.velocity_out(&combined, &ctx)?)
     }
 
     /// The continuous-AdaLN output head: `LastLayer` (SimpleModulation on `t`) over the joint

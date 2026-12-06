@@ -427,7 +427,9 @@ impl LoraLinear {
                     *b = b.to_device(device)?;
                 }
                 AdditiveResidual::LokrStructured { factors, .. } => {
-                    *factors = factors.to_device(device)?;
+                    *factors = factors
+                        .to_device(device)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
                 }
             }
         }
@@ -739,6 +741,130 @@ impl LoraLinear {
         scales: &ScaleContext<'_>,
     ) -> candle_core::Result<Tensor> {
         self.apply_residuals_with_scales(x, self.base.forward(x)?, scales)
+    }
+
+    /// Whether a trainable LoRA/LoKr adapter is currently installed on this projection.
+    pub fn has_trainable_adapter(&self) -> bool {
+        self.adapter.is_some()
+    }
+
+    /// Frozen base weight bytes held by this projection (excluding trainable adapter `Var`s).
+    pub fn base_weight_bytes(&self) -> u64 {
+        let base_bytes = match &self.base {
+            SpineBase::Dense(l) => {
+                let w = (l.weight().elem_count() * l.weight().dtype().size_in_bytes()) as u64;
+                let b = l
+                    .bias()
+                    .map_or(0, |t| (t.elem_count() * t.dtype().size_in_bytes()) as u64);
+                w.saturating_add(b)
+            }
+            SpineBase::Packed(q) => q.resident_weight_bytes() as u64,
+            SpineBase::External { .. } => 0,
+            SpineBase::Nvfp4(_) => {
+                ((self.out_features.saturating_mul(self.in_features)) as u64) / 2
+            }
+            SpineBase::ConvRot(q) => q.resident_bytes(),
+            SpineBase::W4A8(q) => q.resident_bytes() as u64,
+            #[cfg(feature = "cuda")]
+            SpineBase::Fp8(q) => q.resident_bytes(),
+            #[cfg(feature = "cuda")]
+            SpineBase::Int8(q) => q.resident_bytes(),
+        };
+        let additive_bytes: u64 = self
+            .additive
+            .iter()
+            .map(|ar| match ar {
+                AdditiveResidual::MatrixDelta(d) => d.nbytes() as u64,
+                AdditiveResidual::Lora { a, b, .. } => {
+                    ((a.elem_count() * a.dtype().size_in_bytes())
+                        + (b.elem_count() * b.dtype().size_in_bytes())) as u64
+                }
+                AdditiveResidual::LokrStructured { factors, .. } => factors.nbytes() as u64,
+            })
+            .sum();
+        base_bytes.saturating_add(additive_bytes)
+    }
+
+    /// Move ONLY the frozen base weight (and frozen additive residuals) to `device` in place,
+    /// leaving any trainable `Var`-backed LoRA/LoKr adapter untouched on the training device
+    /// (`SW-7433` / OPT-6).
+    pub fn migrate_frozen_base(&mut self, device: &Device) -> candle_core::Result<()> {
+        match &mut self.base {
+            SpineBase::Dense(l) => {
+                let w = l.weight().to_device(device)?;
+                let b = match l.bias() {
+                    Some(b) => Some(b.to_device(device)?),
+                    None => None,
+                };
+                *l = Linear::new(w, b);
+            }
+            SpineBase::Packed(q) => q.to_device(device)?,
+            SpineBase::External { device: owner, .. } => {
+                if !owner.same_device(device) {
+                    candle_core::bail!("LoraLinear external base refuses cross-device migration");
+                }
+            }
+            SpineBase::Nvfp4(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!("LoraLinear NVFP4 base refuses cross-device migration");
+                }
+            }
+            SpineBase::ConvRot(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!("LoraLinear ConvRot base refuses cross-device migration");
+                }
+            }
+            SpineBase::W4A8(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!("LoraLinear W4A8 base refuses cross-device migration");
+                }
+            }
+            #[cfg(feature = "cuda")]
+            SpineBase::Fp8(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!("LoraLinear FP8 base refuses cross-device migration");
+                }
+            }
+            #[cfg(feature = "cuda")]
+            SpineBase::Int8(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!("LoraLinear INT8 base refuses cross-device migration");
+                }
+            }
+        }
+        for ar in &mut self.additive {
+            match ar {
+                AdditiveResidual::MatrixDelta(d) => *d = d.to_device(device)?,
+                AdditiveResidual::Lora { a, b, .. } => {
+                    *a = a.to_device(device)?;
+                    *b = b.to_device(device)?;
+                }
+                AdditiveResidual::LokrStructured { factors, .. } => {
+                    *factors = factors
+                        .to_device(device)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Offload ONLY the frozen base weight (and frozen additive residuals) to host RAM
+    /// (`Device::Cpu`), preserving trainable `Var`-backed LoRA/LoKr factors on device.
+    pub fn offload_frozen_base_to_host(&mut self) -> candle_core::Result<()> {
+        self.migrate_frozen_base(&Device::Cpu)
+    }
+
+    /// Stage a copy of the frozen base weight (and frozen additive residuals) onto `device` for a
+    /// 1-block execution window, preserving trainable `Var`-backed LoRA/LoKr factors on `device`
+    /// with their exact `Var::id()` identity (`SW-7433` / OPT-6).
+    pub fn copy_base_to_device(&self, device: &Device) -> candle_core::Result<Self> {
+        let mut copy = self.clone();
+        if let SpineBase::Packed(base) = &self.base {
+            copy.base = SpineBase::Packed(base.copy_to_device(device)?);
+        }
+        copy.migrate_frozen_base(device)?;
+        Ok(copy)
     }
 }
 

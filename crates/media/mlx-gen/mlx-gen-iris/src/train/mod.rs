@@ -882,6 +882,7 @@ fn adapter_model(
                 kind,
                 targets,
                 base,
+                block_source: None,
             },
         },
         params,
@@ -1444,8 +1445,28 @@ impl Run {
         let base_identity = backbone_identity(&trainer.backbone_dir, source.is_some())?;
         let adaln_zero_init = trainer.flow_defaults.adaln_zero_init;
 
-        let (model, mut params) =
+        let (mut model, mut params) =
             build_model(&config.model, compute, &plan, source, adaln_zero_init)?;
+        if matches!(model.trainable, Trainable::Adapter { .. }) {
+            let residency_plan = model.plan_block_residency(
+                &req.config,
+                plan.ac.active(),
+                mlx_gen::memory::recommended_working_set_bytes(),
+            )?;
+            let weights_file = trainer
+                .backbone_dir
+                .join(gen_core_iris::BACKBONE_WEIGHTS_FILE);
+            if plan.ac.active() && residency_plan.is_streamed() && weights_file.exists() {
+                let freed = model.enable_streamed_1_block(
+                    mlx_gen::train::block_swap::LazyBlockWeights::from_file(&weights_file),
+                );
+                eprintln!(
+                    "iris training (mlx): 1-block-window streaming enabled ({freed} block tensors released; peak weights {} MiB vs resident {} MiB)",
+                    residency_plan.peak_device_weight_bytes / (1024 * 1024),
+                    residency_plan.resident_estimated_device_bytes / (1024 * 1024),
+                );
+            }
+        }
         if let Some(r) = &plan.repa {
             params.extend(init_projector(r, plan.seed)?);
         }

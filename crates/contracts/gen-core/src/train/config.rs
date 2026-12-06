@@ -22,6 +22,54 @@ impl NetworkType {
     }
 }
 
+/// Where a checkpointed trainer keeps frozen transformer/UNet block weights during the training
+/// step (`SW-7433` / OPT-6, E11 `equiv-memory`).
+///
+/// Streaming frozen blocks through a 1-block device window is 100% numerically equivalent to
+/// resident checkpointed training while reducing peak device weight residency from all blocks to
+/// `1 block + trunk`. Trainable adapter parameters (`LoRA` / `LoKr` / `ControlNet` branches) stay
+/// resident on device in every mode.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainerBlockResidency {
+    /// Planner-selected: keep all blocks resident when the device budget covers them, and switch
+    /// to 1-block-window streaming when resident weights exceed budget or when optimized memory
+    /// composition is active.
+    #[default]
+    Auto,
+    /// Keep all frozen block weights resident on device.
+    Resident,
+    /// Stream frozen blocks through a 1-block device window during checkpointed forward and
+    /// reverse-order recompute backward.
+    Streamed1Block,
+}
+
+impl TrainerBlockResidency {
+    /// Parse the contract string (`auto` / `resident` / `streamed_1_block` / `streamed`,
+    /// case-insensitive); returns `None` for unrecognized values.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "resident" => Some(Self::Resident),
+            "streamed_1_block" | "streamed1block" | "streamed" | "1_block" => {
+                Some(Self::Streamed1Block)
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical snake_case representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Resident => "resident",
+            Self::Streamed1Block => "streamed_1_block",
+        }
+    }
+}
+
 /// Concrete training hyperparameters — the engine-side mirror of SceneWorks' `TrainingConfig`
 /// (with the typed equivalents of the fields its Python kernel reads out of the plan's `advanced`
 /// bag: LR schedule, warmup, timestep sampling, loss type, LoKr decompose factor, target modules).
@@ -309,6 +357,13 @@ pub struct TrainingConfig {
     /// weights) — see `gen_core_train::validate_training_techniques`. A file that cannot be read fails the run
     /// when the trainer loads it, naming the path.
     pub training_adapter: Option<PathBuf>,
+    /// Frozen block weight residency during checkpointed training (`SW-7433` / OPT-6).
+    ///
+    /// Defaults to [`TrainerBlockResidency::Auto`], keeping blocks resident when the device budget
+    /// covers them and streaming 1 block at a time when resident blocks exceed budget or in
+    /// optimized memory composition. Pure memory optimization (numerically equivalent to resident
+    /// checkpointed training); does not alter resume identity.
+    pub block_residency: TrainerBlockResidency,
 }
 
 /// Where [`IdentityLossConfig`]'s per-image target embedding comes from.
@@ -769,6 +824,9 @@ impl Default for TrainingConfig {
             latent_lpips: LatentLpipsConfig::default(),
             // No training adapter by default (sc-25213): the trainer trains on the bare base.
             training_adapter: None,
+            // Planner-selected block residency (SW-7433 / OPT-6): resident when budget covers it,
+            // 1-block-window streaming when resident exceeds budget or in optimized composition.
+            block_residency: TrainerBlockResidency::Auto,
         }
     }
 }

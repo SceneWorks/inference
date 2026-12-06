@@ -245,11 +245,6 @@ fn validate_request(req: &TrainingRequest) -> Result<()> {
             "{LABEL}: resume is not yet supported"
         )));
     }
-    if req.config.gradient_checkpointing {
-        return Err(CandleError::Msg(format!(
-            "{LABEL}: gradient checkpointing is not yet supported"
-        )));
-    }
     if req.config.sample_every > 0 && !req.config.sample_prompts.is_empty() {
         return Err(CandleError::Msg(format!(
             "{LABEL}: in-training previews are not yet supported"
@@ -498,6 +493,67 @@ fn kolors_step(
     Ok((losses, grads))
 }
 
+/// Checkpointed (and optionally 1-block-window streamed) Kolors micro-step (`SW-7433`).
+#[allow(clippy::too_many_arguments)]
+fn kolors_step_checkpointed(
+    unet: &UNet2DConditionModel,
+    schedule: &AlphaSchedule,
+    x0: &Tensor,
+    projected: &Tensor,
+    pooled: &Tensor,
+    time_ids: &Tensor,
+    timestep: usize,
+    noise: &Tensor,
+    mask_weight: Option<&Tensor>,
+    mae: bool,
+    dtype: DType,
+    aux: Option<&AuxStep<'_>>,
+    residency: gen_core_train::block_residency::ResolvedBlockResidency,
+    vars: &[candle_gen::candle_core::Var],
+) -> Result<(
+    StepLosses,
+    GradStore,
+    candle_gen::train::block_swap::BlockSwapDiagnostics,
+)> {
+    let noisy_f32 = ddpm_noise(schedule, x0, noise, timestep)?;
+    let noisy = noisy_f32.to_dtype(dtype)?;
+    let emb = unet
+        .added_time_embed(timestep as f64, &pooled.to_dtype(dtype)?, time_ids, &noisy)?
+        .detach();
+    let (diffusion_on, aux_on) = step_terms(aux);
+    let parts = std::cell::Cell::new(None);
+    let (_, grads, diag) = unet.checkpointed_backward_with_residency(
+        &noisy,
+        &emb,
+        projected,
+        residency,
+        vars,
+        |prediction| {
+            let diffusion = if diffusion_on {
+                Some(epsilon_loss(prediction, noise, mask_weight, mae)?)
+            } else {
+                None
+            };
+            let aux_term = match aux {
+                Some(a) if aux_on => {
+                    let alpha_bar = schedule.alphas_cumprod[timestep];
+                    let param = Parameterization::Epsilon { alpha_bar };
+                    let x0_hat = param.recover_x0(&noisy_f32, &prediction.to_dtype(DType::F32)?)?;
+                    a.aux_loss_gained(&x0_hat, param.aux_gain())?
+                }
+                _ => None,
+            };
+            let (loss, losses) = combine_terms(diffusion, aux_term)?;
+            parts.set(Some(losses));
+            Ok(loss)
+        },
+    )?;
+    let losses = parts.take().ok_or_else(|| {
+        CandleError::Msg("kolors trainer: the checkpointed loss segment never ran".into())
+    })?;
+    Ok((losses, grads, diag))
+}
+
 impl KolorsTrainer {
     fn train_impl(
         &mut self,
@@ -679,6 +735,13 @@ impl KolorsTrainer {
             BucketSchedule::new(cache.len() / edges.len(), &cfg.training_buckets(), cfg.seed);
         let mae = matches!(cfg.loss_type.to_ascii_lowercase().as_str(), "mae" | "l1");
         let stem = file_stem(&req.file_name).to_string();
+        let budget = flow_match::device_training_budget_bytes(device, LABEL);
+        let aux_bytes = perceptual_footprint_bytes(cfg, req.items.len());
+        let residency_plan = unet.block_residency_plan(cfg, aux_bytes, Some(budget))?;
+        let residency = residency_plan.residency;
+        if residency.is_streamed() {
+            unet.offload_blocks_to_host()?;
+        }
         // Epic 2123 E8: references per (item, bucket) entry once (the cached latent is already
         // TAESDXL's NCHW input), the alternation over the schedule's windows.
         // sc-24832: the job's subject masks (restricted normal loss) reach every reference,
@@ -725,20 +788,40 @@ impl KolorsTrainer {
                 })
                 .transpose()?;
             let projected = projected.as_ref().unwrap_or(context);
-            let (losses, grads) = kolors_step(
-                &unet,
-                &schedule,
-                x0,
-                projected,
-                pooled,
-                step_time_ids,
-                timestep,
-                &noise,
-                mask_weight.as_ref(),
-                mae,
-                dtype,
-                aux.as_ref(),
-            )?;
+            let (losses, grads) = if cfg.gradient_checkpointing || residency.is_streamed() {
+                let (losses, grads, _) = kolors_step_checkpointed(
+                    &unet,
+                    &schedule,
+                    x0,
+                    projected,
+                    pooled,
+                    step_time_ids,
+                    timestep,
+                    &noise,
+                    mask_weight.as_ref(),
+                    mae,
+                    dtype,
+                    aux.as_ref(),
+                    residency,
+                    &set.vars,
+                )?;
+                (losses, grads)
+            } else {
+                kolors_step(
+                    &unet,
+                    &schedule,
+                    x0,
+                    projected,
+                    pooled,
+                    step_time_ids,
+                    timestep,
+                    &noise,
+                    mask_weight.as_ref(),
+                    mae,
+                    dtype,
+                    aux.as_ref(),
+                )?
+            };
             last_loss = losses.total;
             accumulate_grads(&mut accumulated, grads, &set.vars)?;
             steps_run = step;
@@ -1491,6 +1574,205 @@ mod tests {
             cfg.perceptual_decoder_dir = Some(tmp.path().join("no-taesdxl"));
             let e = load_perceptual_path(&cfg, &dev).err().unwrap().to_string();
             assert!(e.contains("TAESDXL"), "{e}");
+        }
+    }
+
+    mod block_swap_tests {
+        use super::*;
+        use candle_gen::candle_nn::{VarBuilder, VarMap};
+        use candle_gen::gen_core::TrainerBlockResidency;
+        use candle_gen_sdxl::{BlockConfig, UNet2DConditionModelConfig};
+        use gen_core_train::block_residency::{
+            ResolvedBlockResidency, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+        };
+
+        fn tiny_kolors_unet(vb: VarBuilder) -> UNet2DConditionModel {
+            let cfg = UNet2DConditionModelConfig {
+                center_input_sample: false,
+                flip_sin_to_cos: true,
+                freq_shift: 0.,
+                blocks: vec![
+                    BlockConfig {
+                        out_channels: 32,
+                        use_cross_attn: None,
+                        attention_head_dim: 4,
+                    },
+                    BlockConfig {
+                        out_channels: 64,
+                        use_cross_attn: Some(1),
+                        attention_head_dim: 4,
+                    },
+                ],
+                layers_per_block: 1,
+                downsample_padding: 1,
+                mid_block_scale_factor: 1.,
+                norm_num_groups: 32,
+                norm_eps: 1e-5,
+                cross_attention_dim: 16,
+                use_linear_projection: true,
+            };
+            // Kolors micro-conditioning: pooled(16) + 6 * add_time_dim(4) = 40.
+            UNet2DConditionModel::new(vb.clone(), 4, 4, false, cfg)
+                .unwrap()
+                .with_add_embedding(vb, 4, 40)
+                .unwrap()
+        }
+
+        #[test]
+        fn block_residency_planner_accounts_for_kolors_1_block_plus_trunk() {
+            let dev = Device::Cpu;
+            let vm = VarMap::new();
+            let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+            let unet = tiny_kolors_unet(vb);
+            let trunk = unet.trunk_weight_bytes();
+            assert!(trunk > 0);
+
+            let mut cfg = TrainingConfig {
+                gradient_checkpointing: true,
+                block_residency: TrainerBlockResidency::Auto,
+                ..Default::default()
+            };
+            let resident = unet
+                .block_residency_plan(&cfg, 1024, Some(100_000_000))
+                .unwrap();
+            assert_eq!(resident.residency, ResolvedBlockResidency::Resident);
+            assert_eq!(resident.window_blocks, unet.num_swappable_blocks());
+
+            let tight = resident.resident_estimated_device_bytes.saturating_sub(1);
+            let auto_streamed = unet.block_residency_plan(&cfg, 1024, Some(tight)).unwrap();
+            assert_eq!(
+                auto_streamed.residency,
+                ResolvedBlockResidency::Streamed1Block
+            );
+            assert_eq!(auto_streamed.window_blocks, 1);
+            assert_eq!(
+                auto_streamed.peak_device_weight_bytes,
+                trunk + auto_streamed.max_block_weight_bytes
+            );
+
+            cfg.model_options.insert(
+                MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+                serde_json::Value::Bool(true),
+            );
+            let opt_streamed = unet
+                .block_residency_plan(&cfg, 1024, Some(100_000_000))
+                .unwrap();
+            assert_eq!(
+                opt_streamed.residency,
+                ResolvedBlockResidency::Streamed1Block
+            );
+            assert_eq!(
+                opt_streamed.peak_device_weight_bytes,
+                trunk + opt_streamed.max_block_weight_bytes
+            );
+        }
+
+        #[test]
+        #[ignore = "model inference; explicit model-proof workflow"]
+        fn streamed_1_block_matches_resident_checkpointed_grads() {
+            let dev = Device::Cpu;
+            let vm = VarMap::new();
+            let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+            let mut resident = tiny_kolors_unet(vb.clone());
+            let mut streamed = tiny_kolors_unet(vb);
+
+            let paths: Vec<String> = resident
+                .lora_target_paths()
+                .unwrap()
+                .into_iter()
+                .filter(|p| {
+                    SDXL_ATTN_TARGETS
+                        .iter()
+                        .any(|s| p.ends_with(&format!(".{s}")))
+                })
+                .collect();
+            let set_res = build_lora_targets(&mut resident, &paths, 4, 4.0, 42, &dev).unwrap();
+            let set_str = build_lora_targets(&mut streamed, &paths, 4, 4.0, 42, &dev).unwrap();
+            streamed.offload_blocks_to_host().unwrap();
+
+            let schedule = AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END);
+            let x0 = Tensor::randn(0f32, 0.5, (1, 4, 8, 8), &dev).unwrap();
+            let noise = Tensor::randn(0f32, 0.5, (1, 4, 8, 8), &dev).unwrap();
+            let projected = Tensor::randn(0f32, 0.5, (1, 4, 16), &dev).unwrap();
+            let pooled = Tensor::randn(0f32, 0.5, (1, 16), &dev).unwrap();
+            let time_ids =
+                Tensor::from_vec(vec![64.0f32, 64.0, 0.0, 0.0, 64.0, 64.0], (1, 6), &dev).unwrap();
+
+            let (loss_res, grads_res, diag_res) = kolors_step_checkpointed(
+                &resident,
+                &schedule,
+                &x0,
+                &projected,
+                &pooled,
+                &time_ids,
+                300,
+                &noise,
+                None,
+                false,
+                DType::F32,
+                None,
+                ResolvedBlockResidency::Resident,
+                &set_res.vars,
+            )
+            .unwrap();
+            assert_eq!(diag_res.block_stages, 0);
+
+            let (loss_str, grads_str, diag_str) = kolors_step_checkpointed(
+                &streamed,
+                &schedule,
+                &x0,
+                &projected,
+                &pooled,
+                &time_ids,
+                300,
+                &noise,
+                None,
+                false,
+                DType::F32,
+                None,
+                ResolvedBlockResidency::Streamed1Block,
+                &set_str.vars,
+            )
+            .unwrap();
+            assert_eq!(diag_str.peak_live_blocks, 1);
+            assert_eq!(diag_str.block_stages, 2 * streamed.num_swappable_blocks());
+            assert_eq!(diag_str.teardown_syncs, 1);
+            assert!(
+                (loss_res.total - loss_str.total).abs() <= 1e-5,
+                "loss mismatch: resident={} streamed={}",
+                loss_res.total,
+                loss_str.total
+            );
+            for ((name, vr), (_, vs)) in set_res.named_vars().into_iter().zip(set_str.named_vars())
+            {
+                let gr = grads_res
+                    .get(vr.as_tensor())
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let gs = grads_str
+                    .get(vs.as_tensor())
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let max_diff = gr
+                    .iter()
+                    .zip(&gs)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    max_diff <= 1e-5,
+                    "grad mismatch for {name}: max_diff={max_diff}"
+                );
+            }
+            #[cfg(feature = "model-inference-proof")]
+            eprintln!(
+                "MODEL_INFERENCE_BODY_COMPLETED training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads"
+            );
         }
     }
 }

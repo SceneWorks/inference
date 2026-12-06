@@ -848,6 +848,11 @@ pub(crate) fn probe_forward_conditioning(
     let mut report = Vec::with_capacity(residuals.len());
     let mut x = combined.clone();
     let blocks = dit.blocks()?;
+    let window = if dit.is_block_swapped() {
+        Some(dit.host_block_window(latent.device())?)
+    } else {
+        None
+    };
     for (j, blk) in blocks.iter().enumerate() {
         if let Some(r) = branch
             .residual_index_for_main_block(j)
@@ -861,14 +866,24 @@ pub(crate) fn probe_forward_conditioning(
             let img = (img + clamped)?;
             x = Tensor::cat(&[&txt, &img], 1)?;
         }
-        x = blk.forward(&x, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
+        x = if let Some(ref w) = window {
+            let b = w.stage_block(j)?;
+            b.forward(&x, &ctx.tvec, &ctx.rcos, &ctx.rsin)?
+        } else {
+            blk.forward(&x, &ctx.tvec, &ctx.rcos, &ctx.rsin)?
+        };
     }
     let v_branched = dit.velocity_out(&x, &ctx)?;
 
     // Un-branched base velocity over the SAME pre-main output.
     let mut xb = combined;
-    for blk in blocks {
-        xb = blk.forward(&xb, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
+    for (j, blk) in blocks.iter().enumerate() {
+        xb = if let Some(ref w) = window {
+            let b = w.stage_block(j)?;
+            b.forward(&xb, &ctx.tvec, &ctx.rcos, &ctx.rsin)?
+        } else {
+            blk.forward(&xb, &ctx.tvec, &ctx.rcos, &ctx.rsin)?
+        };
     }
     let v_base = dit.velocity_out(&xb, &ctx)?;
     Ok((report, v_branched, v_base))
@@ -993,6 +1008,80 @@ pub(crate) fn control_loss_grads_conditioning(
         let offset = branch.inject_offset;
         let blocks = dit.blocks()?;
         let ctx_ref = &ctx;
+        let seed = [combined.detach(), branch_input.detach()];
+        let vars = branch.vars();
+        let target_owned = target.clone();
+
+        if dit.is_block_swapped() {
+            let window = dit.host_block_window(device)?;
+            let window_ref = &window;
+            let mut segs: Vec<Segment> = Vec::with_capacity(blocks.len() + 1);
+            for j in 0..blocks.len() {
+                if j < offset {
+                    segs.push(Box::new(move |st: &[Tensor]| {
+                        let blk = window_ref
+                            .stage_block(j)
+                            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                        let mh =
+                            blk.forward(&st[0], &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin)?;
+                        Ok(vec![mh, st[1].clone()])
+                    }));
+                } else if let Some(i) = branch.residual_index_for_main_block(j) {
+                    let cblk = &branch.blocks[i];
+                    let drop_branch = i + 1 == n;
+                    segs.push(Box::new(move |st: &[Tensor]| {
+                        use candle_gen::candle_core::Error as CoreError;
+                        let (main_h, branch_h) = (&st[0], &st[1]);
+                        let bh = cblk
+                            .forward(branch_h, &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin, false)
+                            .map_err(CoreError::wrap)?;
+                        let bh_img = bh.narrow(1, ctx_ref.cap_len, ctx_ref.img_len)?;
+                        let res = cblk
+                            .proj_out
+                            .forward(&bh_img, false)
+                            .map_err(CoreError::wrap)?;
+                        let txt = main_h.narrow(1, 0, ctx_ref.cap_len)?;
+                        let img = main_h.narrow(1, ctx_ref.cap_len, ctx_ref.img_len)?;
+                        let res = branch
+                            .apply_clamp(&res.to_dtype(main_h.dtype())?, &img)
+                            .map_err(CoreError::wrap)?;
+                        let img = (img + res)?;
+                        let inj = Tensor::cat(&[&txt, &img], 1)?;
+                        let blk = window_ref
+                            .stage_block(j)
+                            .map_err(|e| CoreError::Msg(e.to_string()))?;
+                        let mh = blk.forward(&inj, &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin)?;
+                        if drop_branch {
+                            Ok(vec![mh])
+                        } else {
+                            Ok(vec![mh, bh])
+                        }
+                    }));
+                } else {
+                    segs.push(Box::new(move |st: &[Tensor]| {
+                        let blk = window_ref
+                            .stage_block(j)
+                            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                        Ok(vec![blk.forward(
+                            &st[0],
+                            &ctx_ref.tvec,
+                            &ctx_ref.rcos,
+                            &ctx_ref.rsin,
+                        )?])
+                    }));
+                }
+            }
+            segs.push(Box::new(move |st: &[Tensor]| {
+                let v = dit.velocity_out(&st[0], ctx_ref)?;
+                Ok(vec![velocity_loss(&v, &target_owned, mae)?])
+            }));
+            let (loss_val, grads, _cotangents, _diag) =
+                candle_gen::train::block_swap::checkpointed_backward_with_block_swap(
+                    &window, &segs, &seed, &vars,
+                )?;
+            return Ok((loss_val, grads));
+        }
+
         let mut segs: Vec<Segment> = Vec::with_capacity(blocks.len() + 1);
         for (j, blk) in blocks.iter().enumerate() {
             if j < offset {
@@ -1045,14 +1134,11 @@ pub(crate) fn control_loss_grads_conditioning(
             }
         }
         // Final segment: the output head + the flow-match regression -> [loss].
-        let target_owned = target.clone();
         segs.push(Box::new(move |st: &[Tensor]| {
             let v = dit.velocity_out(&st[0], ctx_ref)?;
             Ok(vec![velocity_loss(&v, &target_owned, mae)?])
         }));
 
-        let seed = [combined.detach(), branch_input.detach()];
-        let vars = branch.vars();
         checkpointed_backward(&segs, &seed, &vars)
     })
 }
@@ -1969,6 +2055,82 @@ mod tests {
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED control::tests::quantized_zero_init_is_identity"
+        );
+    }
+
+    /// SW-7433 AC1: 1-block-window streaming over the frozen Krea base DiT blocks matches
+    /// resident checkpointed loss and ControlBranch gradients on a tiny synthetic Krea 2 ControlNet.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_control_matches_resident_checkpointed_grads() {
+        let dev = Device::Cpu;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut dit, c, path) = tiny_dit_layers(&tmp, 3);
+        let w = Weights::from_file(&path, &dev, DType::F32).unwrap();
+        let branch = ControlBranch::from_base(&w, &c, 1, DType::F32, 1).unwrap();
+        for (idx, v) in branch.proj_vars().iter().enumerate() {
+            let n: usize = v.as_tensor().dims().iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|j| (((idx * 29 + j * 11) % 17) as f32 - 8.0) * 0.01)
+                .collect();
+            v.set(&Tensor::from_vec(vals, v.as_tensor().dims(), &dev).unwrap())
+                .unwrap();
+        }
+        let (x0, cap, noise) = tiny_batch(&c);
+        let ctrl = Tensor::randn(0f32, 1f32, x0.dims(), &dev).unwrap();
+
+        let (loss_res, g_res) = control_loss_grads(
+            &dit,
+            &branch,
+            &x0,
+            &ctrl,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            DType::F32,
+            true,
+        )
+        .unwrap();
+
+        let offloaded = dit.offload_blocks_for_training(&dev).unwrap();
+        assert_eq!(offloaded, dit.blocks().unwrap().len());
+        let (loss_stream, g_stream) = control_loss_grads(
+            &dit,
+            &branch,
+            &x0,
+            &ctrl,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            DType::F32,
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            (loss_res - loss_stream).abs() < 1e-5,
+            "control loss parity: resident={loss_res} streamed={loss_stream}"
+        );
+        for (idx, v) in branch.vars().iter().enumerate() {
+            let diff = (g_res.get(v.as_tensor()).unwrap() - g_stream.get(v.as_tensor()).unwrap())
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                diff < 1e-5,
+                "krea control streamed vs resident grad mismatch on var {idx}: {diff}"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED control::tests::streamed_1_block_control_matches_resident_checkpointed_grads"
         );
     }
 }

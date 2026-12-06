@@ -638,6 +638,7 @@ fn activation_checkpointing_adapter_gradients_equal_the_plain_graph_body() {
                     kind,
                     targets,
                     base,
+                    block_source: None,
                 },
             };
             let before = checkpointed_regions();

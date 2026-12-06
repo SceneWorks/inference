@@ -1400,6 +1400,175 @@ impl ZImageTransformer {
         Ok(out.multiply(Array::from_slice(&[-1.0f32], &[1]))?)
     }
 
+    /// Number of main transformer layers in the config (`SW-7433`).
+    pub(crate) fn num_main_layers(&self) -> usize {
+        self.cfg.n_layers
+    }
+
+    /// Release all resident main `layers` once 1-block-window training streaming is armed
+    /// (`SW-7433`).
+    pub(crate) fn release_resident_layers(&mut self) -> usize {
+        let count = self.layers.len();
+        self.layers.clear();
+        self.layers.shrink_to_fit();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Run pre-main embedders + `noise_refiner` + `context_refiner`, returning
+    /// `(unified, t_emb, x_len)` (`SW-7433`).
+    pub(crate) fn train_pre_main(
+        &self,
+        prep: &Prepared,
+        x: &Array,
+        timestep: f32,
+    ) -> Result<(Array, Array, i32)> {
+        let t = Array::from_slice(&[timestep * self.cfg.t_scale], &[1]);
+        let t_emb = self.t_embedder.forward(&t)?;
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let cancel = mlx_gen::CancelFlag::default();
+        let resident_cfg = BlockStackConfig::resident_default();
+
+        let x_tokens = self.patchify_image_tokens(x, prep.img_pad)?;
+        let mut x_emb = self.x_embedder.forward(&x_tokens)?;
+        x_emb = apply_pad(&x_emb, &prep.x_keep, &self.x_pad_token)?;
+        let x_emb = x_emb.expand_dims(0)?;
+        let x_emb = if self.noise_refiner.is_empty() {
+            x_emb
+        } else {
+            let group_idx = stack
+                .layout()
+                .group_index("noise_refiner")
+                .expect("z_image layout declares noise_refiner group");
+            let (out, _) = stack.run_resident(
+                group_idx,
+                &self.noise_refiner,
+                &resident_cfg,
+                &cancel,
+                x_emb,
+                &mut NoopBlockHooks,
+                |layer, state, _kv, _ctx| layer.forward(&state, &prep.x_freqs, &t_emb),
+            )?;
+            out
+        };
+        let cap_normed = rms_norm(&prep.cap_tokens, &self.cap_norm_w, self.cfg.norm_eps)?;
+        let mut cap_emb = self.cap_linear.forward(&cap_normed)?;
+        cap_emb = apply_pad(&cap_emb, &prep.cap_keep, &self.cap_pad_token)?;
+        let cap_emb = cap_emb.expand_dims(0)?;
+        let cap_emb = if self.context_refiner.is_empty() {
+            cap_emb
+        } else {
+            let group_idx = stack
+                .layout()
+                .group_index("context_refiner")
+                .expect("z_image layout declares context_refiner group");
+            let (out, _) = stack.run_resident(
+                group_idx,
+                &self.context_refiner,
+                &resident_cfg,
+                &cancel,
+                cap_emb,
+                &mut NoopBlockHooks,
+                |layer, state, _kv, _ctx| layer.forward(&state, &prep.cap_freqs),
+            )?;
+            out
+        };
+        let cap_emb = match self.train_unify_dtype {
+            Some(dt) => cap_emb.as_dtype(dt)?,
+            None => cap_emb,
+        };
+        let x_len = x_emb.shape()[1];
+        let unified = concatenate_axis(&[&x_emb, &cap_emb], 1)?;
+        Ok((unified, t_emb, x_len))
+    }
+
+    /// Run post-main `final_layer` + unpatchify + negate (`SW-7433`).
+    pub(crate) fn train_post_main(
+        &self,
+        unified: &Array,
+        t_emb: &Array,
+        x_len: i32,
+        prep: &Prepared,
+    ) -> Result<Array> {
+        let unified = self.final_layer.forward(unified, t_emb)?;
+        let embed_dim = unified.shape()[2];
+        let head = unified
+            .reshape(&[unified.shape()[1], embed_dim])?
+            .take_axis(row_indices(x_len), 0)?;
+        let out = self.unpatchify(&head, prep.x_size)?;
+        Ok(out.multiply(Array::from_slice(&[-1.0f32], &[1]))?)
+    }
+
+    /// Load a single Z-Image main layer on demand for 1-block-window streaming (`SW-7433`).
+    pub(crate) fn load_train_layer(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        weight_prefix: &str,
+        index: usize,
+    ) -> Result<ZImageTransformerBlock> {
+        if let Some(src) = source {
+            let mut view = src.open_view()?;
+            let key = if weight_prefix.is_empty() {
+                format!("layers.{index}")
+            } else {
+                format!("{weight_prefix}.layers.{index}")
+            };
+            let mut blk = ZImageTransformerBlock::from_weights(&view, &key, self.cfg.block_cfg())?;
+            if let Some(dt) = self.train_unify_dtype {
+                blk.cast_weights(dt)?;
+            }
+            view.materialize_accessed()?;
+            view.remove_accessed();
+            return Ok(blk);
+        }
+        self.layers.get(index).cloned().ok_or_else(|| {
+            mlx_gen::Error::Msg(format!(
+                "z-image block swap: layer {index} is neither streamed nor resident"
+            ))
+        })
+    }
+
+    /// Run one Z-Image main layer with explicit trainable LoRA factors (`SW-7433`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_layer(
+        index: usize,
+        blk: &mut ZImageTransformerBlock,
+        state: &[Array],
+        freqs: &Array,
+        t_emb: &Array,
+        locals: &[String],
+        bparams: &LoraParams,
+        alpha: f32,
+    ) -> MlxResult<Vec<Array>> {
+        let dt = state[0].dtype();
+        for local in locals {
+            let ak = format!("layers.{index}.{local}.lora_a");
+            let bk = format!("layers.{index}.{local}.lora_b");
+            let a_raw = bparams
+                .get(ak.as_str())
+                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {ak}")))?;
+            let b_raw = bparams
+                .get(bk.as_str())
+                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {bk}")))?;
+            let a = a_raw.t().as_dtype(dt)?;
+            let rank = a.shape()[1] as f32;
+            let b = b_raw
+                .t()
+                .multiply(Array::from_slice(&[alpha / rank], &[1]))?
+                .as_dtype(dt)?;
+            let segs: Vec<&str> = local.split('.').collect();
+            blk.adaptable_mut(&segs)
+                .ok_or_else(|| {
+                    Exception::custom(format!("checkpoint LoRA target not found: {local}"))
+                })?
+                .set_training_adapters(vec![Adapter::Lora { a, b, scale: 1.0 }]);
+        }
+        let out = blk
+            .forward(&state[0], freqs, t_emb)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        Ok(vec![out])
+    }
+
     /// `x`: latent `(C, F, H, W)`; `cap_feats`: `(cap_len, cap_feat_dim)`; `timestep` in `[0,1]`.
     /// Returns the latent-shaped velocity `(C, F, H, W)`. Single-shot convenience: builds the
     /// `Prepared` and runs one `forward_with` — bit-identical to caching

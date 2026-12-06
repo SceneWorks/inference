@@ -580,6 +580,44 @@ impl Linear {
         __model_proof_output!(Ok(y.reshape(shape)?))
     }
 
+    /// Frozen base weight bytes held by this dense projection (`SW-7433`).
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        match &self.base {
+            Base::Dense(weight) => candle_gen::train::block_swap::tensor_bytes(weight),
+            _ => 0,
+        }
+    }
+
+    /// Offload the frozen dense base weight to host CPU while keeping trainable adapter `Var`s
+    /// resident on the training device (`SW-7433`).
+    pub(crate) fn offload_frozen_base_to_host(&mut self) -> Result<()> {
+        if let Base::Dense(weight) = &mut self.base {
+            *weight = weight.to_device(&Device::Cpu)?;
+        }
+        if let Some(adapted) = &mut self.adapted {
+            adapted.offload_frozen_base_to_host()?;
+        }
+        Ok(())
+    }
+
+    /// Stage the frozen dense base weight onto `device` while sharing any device-resident
+    /// trainable adapter `Var`s (`SW-7433`).
+    pub(crate) fn copy_base_to_device(&self, device: &Device) -> Result<Self> {
+        let base = match &self.base {
+            Base::Dense(weight) => Base::Dense(weight.to_device(device)?),
+            _ => {
+                return Err(Error::Unsupported(
+                    "flux3 training block swap requires dense base projections".into(),
+                ));
+            }
+        };
+        let adapted = match &self.adapted {
+            Some(a) => Some(a.copy_base_to_device(device)?),
+            None => None,
+        };
+        Ok(Self { base, adapted })
+    }
+
     pub(crate) fn prepare_frozen_group(
         layers: &mut [&mut Self],
     ) -> Result<Option<candle_gen::train::projection::FrozenProjectionPack>> {

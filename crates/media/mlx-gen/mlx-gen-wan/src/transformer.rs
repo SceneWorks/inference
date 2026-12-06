@@ -1477,6 +1477,108 @@ impl WanTransformer {
         unpatchify(&xb, grid, self.cfg.out_dim, self.cfg.patch_size)
     }
 
+    /// Pre-block training prelude for 1-block-window streaming (`SW-7433`): patchify, embed, time
+    /// modulation, and RoPE tables — identical to [`Self::forward_train_checkpointed`].
+    #[cfg(feature = "training")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn train_prelude(
+        &self,
+        latent: &Array,
+        t: f32,
+    ) -> Result<(Array, Array, Array, Array, Array, (usize, usize, usize))> {
+        let (tokens, grid) = patchify(latent, self.cfg.patch_size)?;
+        let l = (grid.0 * grid.1 * grid.2) as i32;
+        let dim = self.cfg.dim as i32;
+        let x = bf16(&self.patch_embedding.forward(&tokens)?)?.reshape(&[1, l, dim])?;
+        let (e, e0) = self.time_embed(t)?;
+        let (cos_t, sin_t) = self.prepare_rope(grid)?;
+        Ok((x, e, e0, cos_t, sin_t, grid))
+    }
+
+    /// Post-block training head + unpatchify (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn train_head(
+        &self,
+        x: &Array,
+        e: &Array,
+        grid: (usize, usize, usize),
+    ) -> Result<Array> {
+        let l = (grid.0 * grid.1 * grid.2) as i32;
+        let x = self.apply_head(x, e)?;
+        let op = x.shape()[2];
+        let xb = x.reshape(&[l, op])?;
+        unpatchify(&xb, grid, self.cfg.out_dim, self.cfg.patch_size)
+    }
+
+    /// Load a single frozen block `layer` from a fresh lazy [`Weights`] view (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn load_train_block(&self, w: &Weights, layer: usize) -> Result<Block> {
+        let mut blk = Block::load(w, layer, &self.cfg)?;
+        blk.set_attention_budget(self.attn_budget);
+        Ok(blk)
+    }
+
+    /// Clone a resident block `layer` for in-memory streaming fallback when no lazy file backing
+    /// is attached.
+    #[cfg(feature = "training")]
+    pub(crate) fn clone_train_block(&self, layer: usize) -> Result<Block> {
+        self.blocks.get(layer).cloned().ok_or_else(|| {
+            Error::Msg(format!(
+                "wan trainer block swap: block {layer} not resident (deferred={})",
+                self.blocks_deferred
+            ))
+        })
+    }
+
+    /// Release resident blocks when switching an expert onto lazy 1-block-window streaming.
+    #[cfg(feature = "training")]
+    pub(crate) fn release_resident_blocks(&mut self) {
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+        self.blocks_deferred = true;
+    }
+
+    /// Execute one Wan block with the given block-local LoRA params installed (`SW-7433`).
+    #[cfg(feature = "training")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_block(
+        blk: &mut Block,
+        x: &Array,
+        e0: &Array,
+        context_embed: &Array,
+        cos: &Array,
+        sin: &Array,
+        refs: &[BlockLoraRef],
+        params: &LoraParams,
+        alpha: f32,
+    ) -> MlxResult<Array> {
+        for r in refs {
+            let a_raw = params.get(r.a_key.as_str()).ok_or_else(|| {
+                Exception::custom(format!("wan block swap: LoRA param missing: {}", r.a_key))
+            })?;
+            let b_raw = params.get(r.b_key.as_str()).ok_or_else(|| {
+                Exception::custom(format!("wan block swap: LoRA param missing: {}", r.b_key))
+            })?;
+            let a = a_raw.t();
+            let rank = a.shape()[1] as f32;
+            let b = b_raw.t().multiply(scalar(alpha / rank))?;
+            let seg_refs: Vec<&str> = r.local.iter().map(String::as_str).collect();
+            blk.adaptable_mut(&seg_refs)
+                .ok_or_else(|| {
+                    Exception::custom(format!(
+                        "wan block swap: LoRA target not found: {}",
+                        r.local.join(".")
+                    ))
+                })?
+                .set_training_adapters(vec![Adapter::Lora { a, b, scale: 1.0 }]);
+        }
+        let kv = blk
+            .prepare_kv(context_embed)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        blk.forward(x, e0, &kv, cos, sin)
+            .map_err(|e| Exception::custom(e.to_string()))
+    }
+
     /// Embed a single T5 prompt embedding `[L_text, text_dim]` → `[1, text_len, dim]` (bf16),
     /// zero-padded to `text_len`. Mirrors `WanModel.embed_text` for one prompt.
     pub fn embed_text(&self, t5_embed: &Array) -> Result<Array> {

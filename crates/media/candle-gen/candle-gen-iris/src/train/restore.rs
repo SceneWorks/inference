@@ -736,6 +736,7 @@ impl Run {
                             targets,
                             packs: super::model::prepare_adapter_projection_packs(&mut base)?,
                             base,
+                            host_blocks: None,
                         },
                     },
                     params,

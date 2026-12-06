@@ -16,8 +16,8 @@ use gen_backend::{DType, LayerBackend};
 use gen_core_flux3::DitConfig;
 
 pub use dit::{
-    check_ref_time_pair, BlockParts, Flux3Dit, Flux3DitParts, MlpParts, PreparedTrainingForward,
-    SampleTokens, REF_TIME_KEYS,
+    check_ref_time_pair, BlockParts, Flux3BlockId, Flux3Dit, Flux3DitParts, MlpParts,
+    PreparedTrainingForward, SampleTokens, REF_TIME_KEYS,
 };
 pub use pipeline::{
     flux3_driver_support, image_ids, Flux3BaseDriver, Flux3FlowMapDriver, Flux3FlowMapForward,

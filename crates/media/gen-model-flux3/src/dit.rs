@@ -199,6 +199,27 @@ pub struct BlockParts<L, T> {
     pub key_norm: T,
 }
 
+/// Identifies one streamable FLUX.3 transformer block across early per-mode and shared
+/// single-stream stacks (`SW-7433`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Flux3BlockId {
+    Early { mode: usize, block: usize },
+    Single { block: usize },
+}
+
+impl Flux3BlockId {
+    /// Canonical native safetensors key prefix for this block (without trailing dot).
+    pub fn prefix(self) -> String {
+        match self {
+            Self::Early { mode: 0, block } => format!("content_mode_blocks.image.{block}"),
+            Self::Early { mode: 1, block } => format!("content_mode_blocks.image_cond.{block}"),
+            Self::Early { mode: 2, block } => format!("txt_mode_blocks.{block}"),
+            Self::Early { mode, block } => format!("mode{mode}_blocks.{block}"),
+            Self::Single { block } => format!("single_blocks.{block}"),
+        }
+    }
+}
+
 struct Block<B: Flux3Backend> {
     projection_pack: Option<B::ProjectionPack>,
     q_proj: B::Flux3Linear,
@@ -229,6 +250,19 @@ impl<B: Flux3Backend> Block<B> {
             mlp_out: parts.mlp_out,
             query_norm: parts.query_norm,
             key_norm: parts.key_norm,
+        }
+    }
+
+    fn into_parts(self) -> BlockParts<B::Flux3Linear, B::Tensor> {
+        BlockParts {
+            q_proj: self.q_proj,
+            k_proj: self.k_proj,
+            v_proj: self.v_proj,
+            mlp_in: self.mlp_in,
+            attn_out: self.attn_out,
+            mlp_out: self.mlp_out,
+            query_norm: self.query_norm,
+            key_norm: self.key_norm,
         }
     }
 
@@ -1140,6 +1174,219 @@ impl<B: Flux3Backend> Flux3Dit<B> {
             self.compute,
             None,
         )
+    }
+
+    /// Execute one early block using caller-staged [`BlockParts`] (`SW-7433`).
+    pub fn forward_early_block_parts(
+        &self,
+        plan: &PreparedTrainingForward<B>,
+        mode: usize,
+        parts: &BlockParts<B::Flux3Linear, B::Tensor>,
+        x: &B::Tensor,
+    ) -> Result<B::Tensor, B::Error> {
+        let slot = plan.mode_slot(mode).ok_or_else(|| {
+            CoreError::Msg(format!(
+                "flux3: mode {mode} is inactive in prepared forward"
+            ))
+        })?;
+        let m = &plan.early_mods[slot];
+        forward_block_with_linears(
+            &self.backend,
+            [
+                &parts.q_proj,
+                &parts.k_proj,
+                &parts.v_proj,
+                &parts.mlp_in,
+                &parts.attn_out,
+                &parts.mlp_out,
+            ],
+            None,
+            &parts.query_norm,
+            &parts.key_norm,
+            x,
+            &plan.early_ropes[slot],
+            &plan.early_bounds[slot],
+            Modulation {
+                shift: &m[0],
+                scale: &m[1],
+                gate: &m[2],
+            },
+            self.cfg.heads,
+            self.compute,
+            None,
+        )
+    }
+
+    /// Execute one shared single-stream block using caller-staged [`BlockParts`] (`SW-7433`).
+    pub fn forward_single_block_parts(
+        &self,
+        plan: &PreparedTrainingForward<B>,
+        parts: &BlockParts<B::Flux3Linear, B::Tensor>,
+        h: &B::Tensor,
+    ) -> Result<B::Tensor, B::Error> {
+        forward_block_with_linears(
+            &self.backend,
+            [
+                &parts.q_proj,
+                &parts.k_proj,
+                &parts.v_proj,
+                &parts.mlp_in,
+                &parts.attn_out,
+                &parts.mlp_out,
+            ],
+            None,
+            &parts.query_norm,
+            &parts.key_norm,
+            h,
+            &plan.single_rope,
+            &plan.sample_bounds,
+            Modulation {
+                shift: &plan.single_mod[0],
+                scale: &plan.single_mod[1],
+                gate: &plan.single_mod[2],
+            },
+            self.cfg.heads,
+            self.compute,
+            None,
+        )
+    }
+
+    /// Always-resident trunk projections outside early and single-stream blocks (`SW-7433`).
+    pub fn trunk_linears(&self) -> Vec<&B::Flux3Linear> {
+        let mut out = vec![
+            &self.emb_in_image,
+            &self.emb_in_image_cond,
+            &self.txt_in,
+            &self.time_in.in_layer,
+            &self.time_in.out_layer,
+            &self.final_layer.linear,
+            &self.final_layer.adaln,
+        ];
+        if let Some(ref rt) = self.ref_time_in {
+            out.push(&rt.in_layer);
+            out.push(&rt.out_layer);
+        }
+        for m in &self.early_mod {
+            out.push(&m.lin);
+        }
+        for m in &self.single_mod {
+            out.push(&m.lin);
+        }
+        out
+    }
+
+    /// Inspect every resident block's 6 linear projections and 2 QK-norms (`SW-7433`).
+    pub fn visit_resident_blocks(
+        &self,
+        mut f: impl FnMut(Flux3BlockId, [&B::Flux3Linear; 6], &B::Tensor, &B::Tensor),
+    ) {
+        for (mode, vec) in [
+            (0usize, &self.image_blocks),
+            (1usize, &self.image_cond_blocks),
+            (2usize, &self.txt_blocks),
+        ] {
+            for (block, b) in vec.iter().enumerate() {
+                f(
+                    Flux3BlockId::Early { mode, block },
+                    [
+                        &b.q_proj,
+                        &b.k_proj,
+                        &b.v_proj,
+                        &b.mlp_in,
+                        &b.attn_out,
+                        &b.mlp_out,
+                    ],
+                    &b.query_norm,
+                    &b.key_norm,
+                );
+            }
+        }
+        for (block, b) in self.single_blocks.iter().enumerate() {
+            f(
+                Flux3BlockId::Single { block },
+                [
+                    &b.q_proj,
+                    &b.k_proj,
+                    &b.v_proj,
+                    &b.mlp_in,
+                    &b.attn_out,
+                    &b.mlp_out,
+                ],
+                &b.query_norm,
+                &b.key_norm,
+            );
+        }
+    }
+
+    /// Drain all resident early and single-stream blocks into owned `(Flux3BlockId, BlockParts)`
+    /// pairs (leaving the DiT's internal block vecs empty so host-window streaming owns them,
+    /// `SW-7433`).
+    #[allow(clippy::type_complexity)]
+    pub fn take_all_blocks(
+        &mut self,
+    ) -> Vec<(Flux3BlockId, BlockParts<B::Flux3Linear, B::Tensor>)> {
+        let mut out = Vec::with_capacity(
+            self.image_blocks.len()
+                + self.image_cond_blocks.len()
+                + self.txt_blocks.len()
+                + self.single_blocks.len(),
+        );
+        for (block, b) in self.image_blocks.drain(..).enumerate() {
+            out.push((Flux3BlockId::Early { mode: 0, block }, b.into_parts()));
+        }
+        for (block, b) in self.image_cond_blocks.drain(..).enumerate() {
+            out.push((Flux3BlockId::Early { mode: 1, block }, b.into_parts()));
+        }
+        for (block, b) in self.txt_blocks.drain(..).enumerate() {
+            out.push((Flux3BlockId::Early { mode: 2, block }, b.into_parts()));
+        }
+        for (block, b) in self.single_blocks.drain(..).enumerate() {
+            out.push((Flux3BlockId::Single { block }, b.into_parts()));
+        }
+        out
+    }
+
+    /// Release all resident blocks on MLX once lazy safetensors streaming is armed (`SW-7433`).
+    pub fn release_blocks(&mut self) -> usize {
+        let count = self.image_blocks.len()
+            + self.image_cond_blocks.len()
+            + self.txt_blocks.len()
+            + self.single_blocks.len();
+        self.image_blocks.clear();
+        self.image_cond_blocks.clear();
+        self.txt_blocks.clear();
+        self.single_blocks.clear();
+        count
+    }
+
+    /// Clone a single resident block into [`BlockParts`] (`SW-7433`).
+    pub fn clone_block_parts(
+        &self,
+        id: Flux3BlockId,
+    ) -> Result<BlockParts<B::Flux3Linear, B::Tensor>, B::Error>
+    where
+        B::Flux3Linear: Clone,
+        B::Tensor: Clone,
+    {
+        let block = match id {
+            Flux3BlockId::Early { mode, block } => self.early_block(mode, block)?,
+            Flux3BlockId::Single { block } => self.single_blocks.get(block).ok_or_else(|| {
+                CoreError::Msg(format!(
+                    "flux3: single block {block} out of range (depth_single {})",
+                    self.single_blocks.len()
+                ))
+            })?,
+        };
+        Ok(BlockParts {
+            q_proj: block.q_proj.clone(),
+            k_proj: block.k_proj.clone(),
+            v_proj: block.v_proj.clone(),
+            mlp_in: block.mlp_in.clone(),
+            attn_out: block.attn_out.clone(),
+            mlp_out: block.mlp_out.clone(),
+            query_norm: block.query_norm.clone(),
+            key_norm: block.key_norm.clone(),
+        })
     }
 
     fn forward_single_block_checkpointed(

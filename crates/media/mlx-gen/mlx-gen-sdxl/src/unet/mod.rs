@@ -151,6 +151,184 @@ pub(crate) fn cast_array(a: &mut Array, dtype: mlx_rs::Dtype) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "training")]
+pub(super) fn array_elems(a: &Array) -> u64 {
+    a.size() as u64
+}
+
+#[cfg(feature = "training")]
+pub(super) fn linear_elems(l: &AdaptableLinear) -> u64 {
+    l.base_arrays().into_iter().map(|a| a.size() as u64).sum()
+}
+
+#[cfg(feature = "training")]
+pub(super) fn conv_elems(c: &AdaptableConv2d) -> u64 {
+    let mut total = array_elems(c.weight());
+    if let Some(b) = c.bias() {
+        total = total.saturating_add(array_elems(b));
+    }
+    total
+}
+
+/// The U-Net bottleneck (`mid_block`): resnet0 → spatial transformer → resnet1.
+/// Held inside `Option<UNetMidBlock>` on [`UNet2DConditionModel`] so 1-block-window streamed
+/// training (`SW-7433`) can release all down/mid/up blocks from device memory while keeping the
+/// trunk resident.
+#[derive(Clone)]
+pub struct UNetMidBlock {
+    resnet0: ResnetBlock2D,
+    transformer: Transformer2D,
+    resnet1: ResnetBlock2D,
+}
+
+impl UNetMidBlock {
+    fn from_weights(w: &Weights, cfg: &UNetConfig) -> Result<Self> {
+        let boc = &cfg.block_out_channels;
+        Ok(Self {
+            resnet0: ResnetBlock2D::from_weights(w, "mid_block.resnets.0")?,
+            transformer: Transformer2D::from_weights(
+                w,
+                "mid_block.attentions.0",
+                *boc.last().unwrap(),
+                *cfg.num_attention_heads.last().unwrap(),
+                *cfg.transformer_layers_per_block.last().unwrap(),
+            )?,
+            resnet1: ResnetBlock2D::from_weights(w, "mid_block.resnets.1")?,
+        })
+    }
+
+    #[cfg(feature = "training")]
+    fn cast_weights(&mut self, dtype: Dtype) -> Result<()> {
+        self.resnet0.cast_weights(dtype)?;
+        self.transformer.cast_weights(dtype)?;
+        self.resnet1.cast_weights(dtype)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "training")]
+    fn weight_elems(&self) -> u64 {
+        self.resnet0
+            .weight_elems()
+            .saturating_add(self.transformer.weight_elems())
+            .saturating_add(self.resnet1.weight_elems())
+    }
+
+    #[cfg(feature = "training")]
+    fn forward_train(&self, x: &Array, encoder_x: &Array, temb: &Array) -> Result<Array> {
+        let x = self.resnet0.forward(x, Some(temb))?;
+        let x = self.transformer.forward_ip(
+            &x,
+            encoder_x,
+            None,
+            crate::plan::SdxlForwardPlan::UNBOUNDED,
+        )?;
+        self.resnet1.forward(&x, Some(temb))
+    }
+}
+
+impl AdaptableHost for UNetMidBlock {
+    fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+        match path {
+            ["attentions", "0", rest @ ..] => self.transformer.adaptable_mut(rest),
+            ["resnets", "0", rest @ ..] => self.resnet0.adaptable_mut(rest),
+            ["resnets", "1", rest @ ..] => self.resnet1.adaptable_mut(rest),
+            _ => None,
+        }
+    }
+
+    fn adaptable_conv_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableConv2d> {
+        match path {
+            ["resnets", "0", rest @ ..] => self.resnet0.adaptable_conv_mut(rest),
+            ["resnets", "1", rest @ ..] => self.resnet1.adaptable_conv_mut(rest),
+            _ => None,
+        }
+    }
+}
+
+/// One materialized macro-block (`down_blocks.{i}`, `mid_block`, or `up_blocks.{k}`) during
+/// 1-block-window streamed training (`SW-7433`).
+#[cfg(feature = "training")]
+pub enum StreamedUNetBlock {
+    Down(UNetBlock2D),
+    Mid(Box<UNetMidBlock>),
+    Up(UNetBlock2D),
+}
+
+#[cfg(feature = "training")]
+impl StreamedUNetBlock {
+    pub fn forward_down(
+        &self,
+        x: &Array,
+        encoder_x: &Array,
+        temb: &Array,
+    ) -> Result<(Array, Vec<Array>)> {
+        match self {
+            StreamedUNetBlock::Down(b) => b.forward_ip(
+                x,
+                encoder_x,
+                temb,
+                None,
+                None,
+                crate::plan::SdxlForwardPlan::UNBOUNDED,
+            ),
+            _ => Err(mlx_gen::Error::Msg(
+                "sdxl block swap: expected down block".into(),
+            )),
+        }
+    }
+
+    pub fn forward_mid(&self, x: &Array, encoder_x: &Array, temb: &Array) -> Result<Array> {
+        match self {
+            StreamedUNetBlock::Mid(b) => b.forward_train(x, encoder_x, temb),
+            _ => Err(mlx_gen::Error::Msg(
+                "sdxl block swap: expected mid block".into(),
+            )),
+        }
+    }
+
+    pub fn forward_up(
+        &self,
+        x: &Array,
+        encoder_x: &Array,
+        temb: &Array,
+        skips: &mut Vec<Array>,
+    ) -> Result<Array> {
+        match self {
+            StreamedUNetBlock::Up(b) => {
+                let (out, _) = b.forward_ip(
+                    x,
+                    encoder_x,
+                    temb,
+                    Some(skips),
+                    None,
+                    crate::plan::SdxlForwardPlan::UNBOUNDED,
+                )?;
+                Ok(out)
+            }
+            _ => Err(mlx_gen::Error::Msg(
+                "sdxl block swap: expected up block".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "training")]
+impl AdaptableHost for StreamedUNetBlock {
+    fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+        match self {
+            StreamedUNetBlock::Down(b) | StreamedUNetBlock::Up(b) => b.adaptable_mut(path),
+            StreamedUNetBlock::Mid(b) => b.adaptable_mut(path),
+        }
+    }
+
+    fn adaptable_conv_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableConv2d> {
+        match self {
+            StreamedUNetBlock::Down(b) | StreamedUNetBlock::Up(b) => b.adaptable_conv_mut(path),
+            StreamedUNetBlock::Mid(b) => b.adaptable_conv_mut(path),
+        }
+    }
+}
+
 /// Pure production block selector, shared by model construction and header target enumeration.
 fn adapter_block_spec<'a>(
     cfg: &UNetConfig,
@@ -249,6 +427,8 @@ pub(crate) fn adapter_target_paths_from_headers(
 
 /// The SDXL conditional U-Net.
 pub struct UNet2DConditionModel {
+    #[cfg(feature = "training")]
+    cfg: UNetConfig,
     /// Input conv stem (NHWC) — a conv-layer LoRA target (sc-2919).
     conv_in: AdaptableConv2d,
     timesteps: SinusoidalPositionalEncoding,
@@ -256,9 +436,7 @@ pub struct UNet2DConditionModel {
     add_time_proj: SinusoidalPositionalEncoding,
     add_embedding: TimestepEmbedding,
     down_blocks: Vec<UNetBlock2D>,
-    mid_resnet0: ResnetBlock2D,
-    mid_transformer: Transformer2D,
-    mid_resnet1: ResnetBlock2D,
+    mid_block: Option<UNetMidBlock>,
     up_blocks: Vec<UNetBlock2D>,
     conv_norm_out_w: Array,
     conv_norm_out_b: Array,
@@ -269,9 +447,23 @@ pub struct UNet2DConditionModel {
     /// ChatGLM3 context (4096) down to `cross_attention_dim` (2048) before cross-attention. SDXL has
     /// no such key, so this stays `None` and the forward is byte-identical to before.
     encoder_hid_proj: Option<AdaptableLinear>,
+    #[cfg(feature = "training")]
+    trunk_weight_elems: u64,
+    #[cfg(feature = "training")]
+    block_weight_elems: Vec<u64>,
+    #[cfg(feature = "training")]
+    up_skip_counts: Vec<usize>,
 }
 
 impl UNet2DConditionModel {
+    fn mid(&self) -> Result<&UNetMidBlock> {
+        self.mid_block.as_ref().ok_or_else(|| {
+            mlx_gen::Error::Msg(
+                "sdxl unet: resident mid_block was released for 1-block-window streaming".into(),
+            )
+        })
+    }
+
     /// Assemble the U-Net from a diffusers SDXL `unet/` checkpoint (keys read directly; conv weights
     /// transposed to NHWC on load). `cfg` is [`UNetConfig::sdxl_base`].
     pub fn from_weights(w: &Weights, cfg: &UNetConfig) -> Result<Self> {
@@ -290,15 +482,7 @@ impl UNet2DConditionModel {
         }
 
         // Mid: resnet, transformer, resnet (the vendored mid_blocks.0/1/2).
-        let mid_resnet0 = ResnetBlock2D::from_weights(w, "mid_block.resnets.0")?;
-        let mid_transformer = Transformer2D::from_weights(
-            w,
-            "mid_block.attentions.0",
-            *boc.last().unwrap(),
-            *cfg.num_attention_heads.last().unwrap(),
-            *cfg.transformer_layers_per_block.last().unwrap(),
-        )?;
-        let mid_resnet1 = ResnetBlock2D::from_weights(w, "mid_block.resnets.1")?;
+        let mid_block = UNetMidBlock::from_weights(w, cfg)?;
 
         let mut up_blocks = Vec::with_capacity(n);
         for k in 0..n {
@@ -309,43 +493,89 @@ impl UNet2DConditionModel {
             )?);
         }
 
+        let conv_in = AdaptableConv2d::new(
+            nchw_to_nhwc(w.require("conv_in.weight")?)?,
+            Some(w.require("conv_in.bias")?.clone()),
+        );
+        let timesteps = SinusoidalPositionalEncoding::timestep(temb_dim_src)?;
+        let time_embedding = TimestepEmbedding::from_weights(w, "time_embedding")?;
+        let add_time_proj =
+            SinusoidalPositionalEncoding::timestep(cfg.addition_time_embed_dim.unwrap_or(256))?;
+        let add_embedding = TimestepEmbedding::from_weights(w, "add_embedding")?;
+        let conv_norm_out_w = w.require("conv_norm_out.weight")?.clone();
+        let conv_norm_out_b = w.require("conv_norm_out.bias")?.clone();
+        let conv_out = AdaptableConv2d::new(
+            nchw_to_nhwc(w.require("conv_out.weight")?)?,
+            Some(w.require("conv_out.bias")?.clone()),
+        );
+        // Kolors `encoder_hid_proj` (4096→2048). Auto-detected: absent for SDXL → `None`.
+        // Packed-detect (sc-8746): quantized in [`Self::quantize`], and Kolors carries a bias, so
+        // load it packed-or-dense via `crate::quant::lin`. Presence is keyed on the dense
+        // `.weight` OR the packed `.scales` (a Q4/Q8 snapshot has no dense weight beyond codes).
+        let encoder_hid_proj = if w.get("encoder_hid_proj.weight").is_some()
+            || w.get("encoder_hid_proj.scales").is_some()
+        {
+            Some(crate::quant::lin(
+                w,
+                "encoder_hid_proj",
+                w.get("encoder_hid_proj.bias").is_some(),
+            )?)
+        } else {
+            None
+        };
+
+        #[cfg(feature = "training")]
+        let trunk_weight_elems = {
+            let mut total = conv_elems(&conv_in)
+                .saturating_add(timesteps.weight_elems())
+                .saturating_add(time_embedding.weight_elems())
+                .saturating_add(add_time_proj.weight_elems())
+                .saturating_add(add_embedding.weight_elems())
+                .saturating_add(array_elems(&conv_norm_out_w))
+                .saturating_add(array_elems(&conv_norm_out_b))
+                .saturating_add(conv_elems(&conv_out));
+            if let Some(proj) = &encoder_hid_proj {
+                total = total.saturating_add(linear_elems(proj));
+            }
+            total
+        };
+        #[cfg(feature = "training")]
+        let block_weight_elems = {
+            let mut blocks = Vec::with_capacity(down_blocks.len() + 1 + up_blocks.len());
+            for b in &down_blocks {
+                blocks.push(b.weight_elems());
+            }
+            blocks.push(mid_block.weight_elems());
+            for b in &up_blocks {
+                blocks.push(b.weight_elems());
+            }
+            blocks
+        };
+        #[cfg(feature = "training")]
+        let up_skip_counts: Vec<usize> =
+            up_blocks.iter().map(UNetBlock2D::num_skip_inputs).collect();
+
         Ok(Self {
-            conv_in: AdaptableConv2d::new(
-                nchw_to_nhwc(w.require("conv_in.weight")?)?,
-                Some(w.require("conv_in.bias")?.clone()),
-            ),
-            timesteps: SinusoidalPositionalEncoding::timestep(temb_dim_src)?,
-            time_embedding: TimestepEmbedding::from_weights(w, "time_embedding")?,
-            add_time_proj: SinusoidalPositionalEncoding::timestep(
-                cfg.addition_time_embed_dim.unwrap_or(256),
-            )?,
-            add_embedding: TimestepEmbedding::from_weights(w, "add_embedding")?,
+            #[cfg(feature = "training")]
+            cfg: cfg.clone(),
+            conv_in,
+            timesteps,
+            time_embedding,
+            add_time_proj,
+            add_embedding,
             down_blocks,
-            mid_resnet0,
-            mid_transformer,
-            mid_resnet1,
+            mid_block: Some(mid_block),
             up_blocks,
-            conv_norm_out_w: w.require("conv_norm_out.weight")?.clone(),
-            conv_norm_out_b: w.require("conv_norm_out.bias")?.clone(),
-            conv_out: AdaptableConv2d::new(
-                nchw_to_nhwc(w.require("conv_out.weight")?)?,
-                Some(w.require("conv_out.bias")?.clone()),
-            ),
-            // Kolors `encoder_hid_proj` (4096→2048). Auto-detected: absent for SDXL → `None`.
-            // Packed-detect (sc-8746): quantized in [`Self::quantize`], and Kolors carries a bias, so
-            // load it packed-or-dense via `crate::quant::lin`. Presence is keyed on the dense
-            // `.weight` OR the packed `.scales` (a Q4/Q8 snapshot has no dense weight beyond codes).
-            encoder_hid_proj: if w.get("encoder_hid_proj.weight").is_some()
-                || w.get("encoder_hid_proj.scales").is_some()
-            {
-                Some(crate::quant::lin(
-                    w,
-                    "encoder_hid_proj",
-                    w.get("encoder_hid_proj.bias").is_some(),
-                )?)
-            } else {
-                None
-            },
+            conv_norm_out_w,
+            conv_norm_out_b,
+            conv_out,
+            encoder_hid_proj,
+            #[cfg(feature = "training")]
+            trunk_weight_elems,
+            #[cfg(feature = "training")]
+            block_weight_elems,
+            #[cfg(feature = "training")]
+            up_skip_counts,
         })
     }
 
@@ -374,12 +604,14 @@ impl UNet2DConditionModel {
         for (index, b) in self.down_blocks.iter_mut().enumerate() {
             b.quantize_using(&format!("down_blocks.{index}"), bits, visit)?;
         }
-        self.mid_resnet0
-            .quantize_using("mid_block.resnets.0", bits, visit)?;
-        self.mid_transformer
-            .quantize_using("mid_block.attentions.0", bits, visit)?;
-        self.mid_resnet1
-            .quantize_using("mid_block.resnets.1", bits, visit)?;
+        if let Some(mid) = &mut self.mid_block {
+            mid.resnet0
+                .quantize_using("mid_block.resnets.0", bits, visit)?;
+            mid.transformer
+                .quantize_using("mid_block.attentions.0", bits, visit)?;
+            mid.resnet1
+                .quantize_using("mid_block.resnets.1", bits, visit)?;
+        }
         for (index, b) in self.up_blocks.iter_mut().enumerate() {
             b.quantize_using(&format!("up_blocks.{index}"), bits, visit)?;
         }
@@ -399,9 +631,11 @@ impl UNet2DConditionModel {
         for block in &self.down_blocks {
             block.materialize_weights()?;
         }
-        self.mid_resnet0.materialize_weights()?;
-        self.mid_transformer.materialize_weights()?;
-        self.mid_resnet1.materialize_weights()?;
+        if let Some(mid) = &self.mid_block {
+            mid.resnet0.materialize_weights()?;
+            mid.transformer.materialize_weights()?;
+            mid.resnet1.materialize_weights()?;
+        }
         for block in &self.up_blocks {
             block.materialize_weights()?;
         }
@@ -428,7 +662,9 @@ impl UNet2DConditionModel {
         for b in &mut self.down_blocks {
             b.set_sdpa_checkpoint(on);
         }
-        self.mid_transformer.set_sdpa_checkpoint(on);
+        if let Some(mid) = &mut self.mid_block {
+            mid.transformer.set_sdpa_checkpoint(on);
+        }
         for b in &mut self.up_blocks {
             b.set_sdpa_checkpoint(on);
         }
@@ -446,9 +682,11 @@ impl UNet2DConditionModel {
         for b in &mut self.down_blocks {
             b.cast_weights(dtype)?;
         }
-        self.mid_resnet0.cast_weights(dtype)?;
-        self.mid_transformer.cast_weights(dtype)?;
-        self.mid_resnet1.cast_weights(dtype)?;
+        if let Some(mid) = &mut self.mid_block {
+            mid.resnet0.cast_weights(dtype)?;
+            mid.transformer.cast_weights(dtype)?;
+            mid.resnet1.cast_weights(dtype)?;
+        }
         for b in &mut self.up_blocks {
             b.cast_weights(dtype)?;
         }
@@ -497,12 +735,14 @@ impl UNet2DConditionModel {
         for (i, block) in self.down_blocks.iter_mut().enumerate() {
             block.arm_block_streams(source, &format!("down_blocks.{i}"), dtype, quant_bits);
         }
-        self.mid_transformer.arm_block_stream(
-            source.clone(),
-            "mid_block.attentions.0",
-            dtype,
-            quant_bits,
-        );
+        if let Some(mid) = &mut self.mid_block {
+            mid.transformer.arm_block_stream(
+                source.clone(),
+                "mid_block.attentions.0",
+                dtype,
+                quant_bits,
+            );
+        }
         for (k, block) in self.up_blocks.iter_mut().enumerate() {
             block.arm_block_streams(source, &format!("up_blocks.{k}"), dtype, quant_bits);
         }
@@ -513,7 +753,9 @@ impl UNet2DConditionModel {
         for block in &mut self.down_blocks {
             block.disarm_block_streams();
         }
-        self.mid_transformer.disarm_block_stream();
+        if let Some(mid) = &mut self.mid_block {
+            mid.transformer.disarm_block_stream();
+        }
         for block in &mut self.up_blocks {
             block.disarm_block_streams();
         }
@@ -527,7 +769,10 @@ impl UNet2DConditionModel {
         self.down_blocks
             .iter()
             .all(UNetBlock2D::block_streams_armed)
-            && self.mid_transformer.can_stream_blocks()
+            && self
+                .mid_block
+                .as_ref()
+                .is_some_and(|mid| mid.transformer.can_stream_blocks())
             && self.up_blocks.iter().all(UNetBlock2D::block_streams_armed)
     }
 
@@ -535,7 +780,9 @@ impl UNet2DConditionModel {
         for block in self.down_blocks.iter_mut().chain(self.up_blocks.iter_mut()) {
             block.bind_source_inventory(guard);
         }
-        self.mid_transformer.bind_source_inventory(guard);
+        if let Some(mid) = &mut self.mid_block {
+            mid.transformer.bind_source_inventory(guard);
+        }
     }
 
     /// Every windowable sub-stack's depth, in forward order — `down_blocks` → `mid` → `up_blocks`.
@@ -549,7 +796,9 @@ impl UNet2DConditionModel {
         for block in &self.down_blocks {
             depths.extend(block.attention_depths());
         }
-        depths.push(self.mid_transformer.depth());
+        if let Some(mid) = &self.mid_block {
+            depths.push(mid.transformer.depth());
+        }
         for block in &self.up_blocks {
             depths.extend(block.attention_depths());
         }
@@ -572,7 +821,9 @@ impl UNet2DConditionModel {
         for b in &mut self.up_blocks {
             b.install_ip(&mut it)?;
         }
-        self.mid_transformer.install_ip(&mut it)?;
+        if let Some(mid) = &mut self.mid_block {
+            mid.transformer.install_ip(&mut it)?;
+        }
         let leftover = it.count();
         if leftover != 0 {
             return Err(mlx_gen::Error::Msg(format!(
@@ -856,13 +1107,10 @@ impl UNet2DConditionModel {
         }
 
         // Mid.
-        x = self
-            .mid_resnet0
-            .forward_quantum(&x, None, Some(&temb), plan)?;
-        x = self.mid_transformer.forward_ip(&x, encoder_x, ip, plan)?;
-        x = self
-            .mid_resnet1
-            .forward_quantum(&x, None, Some(&temb), plan)?;
+        let mid = self.mid()?;
+        x = mid.resnet0.forward_quantum(&x, None, Some(&temb), plan)?;
+        x = mid.transformer.forward_ip(&x, encoder_x, ip, plan)?;
+        x = mid.resnet1.forward_quantum(&x, None, Some(&temb), plan)?;
         // ControlNet: add the (scaled) control mid residual to the mid output.
         if let Some(control) = control {
             control.diagnostic_ownership("control-before-mid-injection", 0);
@@ -1060,12 +1308,11 @@ impl UNet2DConditionModel {
                 )?;
             }
         }
-        for (index, (resnet, attention)) in [
-            (&self.mid_resnet0, Some(&self.mid_transformer)),
-            (&self.mid_resnet1, None),
-        ]
-        .into_iter()
-        .enumerate()
+        let mid = self.mid()?;
+        for (index, (resnet, attention)) in
+            [(&mid.resnet0, Some(&mid.transformer)), (&mid.resnet1, None)]
+                .into_iter()
+                .enumerate()
         {
             out.push((
                 crate::quantum::UNET_RESNET,
@@ -1304,14 +1551,15 @@ impl UNet2DConditionModel {
 
         // Mid — dense (lowest-resolution block, cheap to retain; its LoRA trains via the adapters the
         // caller installed on `self`).
-        x = self.mid_resnet0.forward(&x, Some(&temb))?;
-        x = self.mid_transformer.forward_ip(
+        let mid = self.mid()?;
+        x = mid.resnet0.forward(&x, Some(&temb))?;
+        x = mid.transformer.forward_ip(
             &x,
             encoder_x,
             None,
             crate::plan::SdxlForwardPlan::UNBOUNDED,
         )?;
-        x = self.mid_resnet1.forward(&x, Some(&temb))?;
+        x = mid.resnet1.forward(&x, Some(&temb))?;
 
         // Up path — each block checkpointed; its skip residuals are peeled off the stack (in push
         // order) and threaded as explicit inputs so the block's recompute consumes them.
@@ -1394,18 +1642,22 @@ impl UNet2DConditionModel {
         let mut out = self.lora_target_paths();
         // mid_block attention + proj (the +82 the vendored path can't reach) and the two mid resnet
         // `time_emb_proj`s (symmetric with the down/up resnet time_emb already in the faithful 515).
-        self.mid_resnet0
-            .lora_target_paths("mid_block.resnets.0", &mut out);
-        self.mid_transformer
-            .lora_target_paths("mid_block.attentions.0", &mut out);
-        self.mid_resnet1
-            .lora_target_paths("mid_block.resnets.1", &mut out);
+        if let Some(mid) = &self.mid_block {
+            mid.resnet0
+                .lora_target_paths("mid_block.resnets.0", &mut out);
+            mid.transformer
+                .lora_target_paths("mid_block.attentions.0", &mut out);
+            mid.resnet1
+                .lora_target_paths("mid_block.resnets.1", &mut out);
+        }
         // GEGLU feed-forward across every cross-attention transformer.
         for (i, b) in self.down_blocks.iter().enumerate() {
             b.lora_target_paths_ff(&format!("down_blocks.{i}"), &mut out);
         }
-        self.mid_transformer
-            .lora_target_paths_ff("mid_block.attentions.0", &mut out);
+        if let Some(mid) = &self.mid_block {
+            mid.transformer
+                .lora_target_paths_ff("mid_block.attentions.0", &mut out);
+        }
         for (k, b) in self.up_blocks.iter().enumerate() {
             b.lora_target_paths_ff(&format!("up_blocks.{k}"), &mut out);
         }
@@ -1424,14 +1676,252 @@ impl UNet2DConditionModel {
         for (i, b) in self.down_blocks.iter().enumerate() {
             b.conv_target_paths(&format!("down_blocks.{i}"), &mut out);
         }
-        self.mid_resnet0
-            .conv_target_paths("mid_block.resnets.0", &mut out);
-        self.mid_resnet1
-            .conv_target_paths("mid_block.resnets.1", &mut out);
+        if let Some(mid) = &self.mid_block {
+            mid.resnet0
+                .conv_target_paths("mid_block.resnets.0", &mut out);
+            mid.resnet1
+                .conv_target_paths("mid_block.resnets.1", &mut out);
+        }
         for (k, b) in self.up_blocks.iter().enumerate() {
             b.conv_target_paths(&format!("up_blocks.{k}"), &mut out);
         }
         out
+    }
+
+    /// Exact `(trunk_weight_bytes, per_block_weight_bytes)` at `dtype` for the shared SW-7433
+    /// residency planner: trunk (`conv_in`, time/`text_time` embeddings, `conv_norm_out`, `conv_out`,
+    /// optional Kolors `encoder_hid_proj`) plus each swappable macro-block in execution order
+    /// (`down_blocks.0..n`, `mid_block`, `up_blocks.0..n`). Works even after
+    /// [`Self::release_resident_blocks`].
+    #[cfg(feature = "training")]
+    pub fn residency_weight_bytes(&self, dtype: Dtype) -> (u64, Vec<u64>) {
+        let elem_bytes = match dtype {
+            Dtype::Bfloat16 | Dtype::Float16 => 2u64,
+            _ => 4u64,
+        };
+        let trunk = self.trunk_weight_elems.saturating_mul(elem_bytes);
+        let blocks = self
+            .block_weight_elems
+            .iter()
+            .map(|&e| e.saturating_mul(elem_bytes))
+            .collect();
+        (trunk, blocks)
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub fn block_residency_plan(
+        &self,
+        cfg: &mlx_gen::TrainingConfig,
+        dtype: Dtype,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let (trunk, blocks) = self.residency_weight_bytes(dtype);
+        mlx_gen::train::block_swap::plan_block_residency(
+            cfg,
+            trunk,
+            blocks,
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    #[cfg(feature = "training")]
+    pub fn num_down_blocks(&self) -> usize {
+        self.cfg.num_blocks()
+    }
+
+    #[cfg(feature = "training")]
+    pub fn num_swappable_blocks(&self) -> usize {
+        self.cfg.num_blocks() * 2 + 1
+    }
+
+    #[cfg(feature = "training")]
+    pub fn up_block_skip_counts(&self) -> &[usize] {
+        &self.up_skip_counts
+    }
+
+    /// Dotted module prefixes for each swappable stage in execution order:
+    /// `["down_blocks.0.", ..., "mid_block.", "up_blocks.0.", ...]`.
+    #[cfg(feature = "training")]
+    pub fn block_prefixes(&self) -> Vec<String> {
+        let n = self.cfg.num_blocks();
+        let mut out = Vec::with_capacity(n * 2 + 1);
+        for i in 0..n {
+            out.push(format!("down_blocks.{i}."));
+        }
+        out.push("mid_block.".to_string());
+        for k in 0..n {
+            out.push(format!("up_blocks.{k}."));
+        }
+        out
+    }
+
+    /// Whether the resident down/mid/up macro-blocks are currently loaded on `self`.
+    #[cfg(feature = "training")]
+    pub fn has_resident_blocks(&self) -> bool {
+        !self.down_blocks.is_empty() && self.mid_block.is_some() && !self.up_blocks.is_empty()
+    }
+
+    /// Release all resident down/mid/up macro-blocks from device memory for 1-block-window
+    /// streamed training (`SW-7433`), keeping the trunk (`conv_in`, embeddings, `conv_out`,
+    /// optional `encoder_hid_proj`) resident.
+    #[cfg(feature = "training")]
+    pub fn release_resident_blocks(&mut self) -> usize {
+        let count =
+            self.down_blocks.len() + usize::from(self.mid_block.is_some()) + self.up_blocks.len();
+        self.down_blocks.clear();
+        self.mid_block = None;
+        self.up_blocks.clear();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Rebuild resident down/mid/up macro-blocks from `source` at `dtype` (used for periodic
+    /// preview sampling or post-training restoration after [`Self::release_resident_blocks`]).
+    #[cfg(feature = "training")]
+    pub fn restore_blocks_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+        dtype: Dtype,
+    ) -> Result<()> {
+        if self.has_resident_blocks() {
+            return Ok(());
+        }
+        let n = self.cfg.num_blocks();
+        let mut down = Vec::with_capacity(n);
+        for i in 0..n {
+            let StreamedUNetBlock::Down(b) = self.load_streamed_block(i, Some(source), dtype)?
+            else {
+                unreachable!()
+            };
+            down.push(b);
+        }
+        let StreamedUNetBlock::Mid(mid) = self.load_streamed_block(n, Some(source), dtype)? else {
+            unreachable!()
+        };
+        let mut up = Vec::with_capacity(n);
+        for k in 0..n {
+            let StreamedUNetBlock::Up(b) =
+                self.load_streamed_block(n + 1 + k, Some(source), dtype)?
+            else {
+                unreachable!()
+            };
+            up.push(b);
+        }
+        self.down_blocks = down;
+        self.mid_block = Some(*mid);
+        self.up_blocks = up;
+        Ok(())
+    }
+
+    /// Materialize exactly one macro-block (`stage`: `0..n` = down, `n` = mid, `n+1..2n+1` = up)
+    /// from lazy disk weights (when `source` is `Some`), or clone the resident block (when `source`
+    /// is `None`, used by weights-free tests or fallback).
+    #[cfg(feature = "training")]
+    pub fn load_streamed_block(
+        &self,
+        stage: usize,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        dtype: Dtype,
+    ) -> Result<StreamedUNetBlock> {
+        let n = self.cfg.num_blocks();
+        let total = n * 2 + 1;
+        if stage >= total {
+            return Err(mlx_gen::Error::Msg(format!(
+                "sdxl block swap: stage {stage} out of range (total {total})"
+            )));
+        }
+        if let Some(src) = source {
+            let view = src.open_view()?;
+            if stage < n {
+                let prefix = format!("down_blocks.{stage}");
+                let mut block = UNetBlock2D::from_weights(
+                    &view,
+                    &adapter_block_spec(&self.cfg, stage, false, &prefix),
+                )?;
+                block.cast_weights(dtype)?;
+                block.materialize_weights()?;
+                Ok(StreamedUNetBlock::Down(block))
+            } else if stage == n {
+                let mut mid = UNetMidBlock::from_weights(&view, &self.cfg)?;
+                mid.cast_weights(dtype)?;
+                mid.resnet0.materialize_weights()?;
+                mid.transformer.materialize_weights()?;
+                mid.resnet1.materialize_weights()?;
+                Ok(StreamedUNetBlock::Mid(Box::new(mid)))
+            } else {
+                let k = stage - (n + 1);
+                let prefix = format!("up_blocks.{k}");
+                let mut block = UNetBlock2D::from_weights(
+                    &view,
+                    &adapter_block_spec(&self.cfg, k, true, &prefix),
+                )?;
+                block.cast_weights(dtype)?;
+                block.materialize_weights()?;
+                Ok(StreamedUNetBlock::Up(block))
+            }
+        } else if stage < n {
+            let block = self.down_blocks.get(stage).ok_or_else(|| {
+                mlx_gen::Error::Msg(format!(
+                    "sdxl block swap: resident down_blocks.{stage} not loaded and no weight source"
+                ))
+            })?;
+            Ok(StreamedUNetBlock::Down(block.clone()))
+        } else if stage == n {
+            Ok(StreamedUNetBlock::Mid(Box::new(self.mid()?.clone())))
+        } else {
+            let k = stage - (n + 1);
+            let block = self.up_blocks.get(k).ok_or_else(|| {
+                mlx_gen::Error::Msg(format!(
+                    "sdxl block swap: resident up_blocks.{k} not loaded and no weight source"
+                ))
+            })?;
+            Ok(StreamedUNetBlock::Up(block.clone()))
+        }
+    }
+
+    /// Run the resident pre-block trunk (`encoder_hid_proj` if Kolors, `text_time_temb`, `conv_in`),
+    /// returning `(h0, temb, effective_encoder_x)` for 1-block-window streamed training (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub fn train_pre_blocks(
+        &self,
+        x: &Array,
+        timestep: f32,
+        encoder_x: &Array,
+        text_emb: &Array,
+        time_ids: &Array,
+    ) -> Result<(Array, Array, Array)> {
+        let batch = x.shape()[0];
+        let dtype = x.dtype();
+        let (h0, temb, projected) = self.stem(
+            x,
+            timestep,
+            encoder_x,
+            text_emb,
+            time_ids,
+            crate::plan::SdxlForwardPlan::UNBOUNDED,
+            batch,
+            dtype,
+        )?;
+        let effective_encoder_x = projected.unwrap_or_else(|| encoder_x.clone());
+        Ok((h0, temb, effective_encoder_x))
+    }
+
+    /// Run the resident post-block output head (`conv_norm_out` → SiLU → `conv_out`) for
+    /// 1-block-window streamed training (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub fn train_post_blocks(&self, x: &Array) -> Result<Array> {
+        let x = group_norm(
+            x,
+            &self.conv_norm_out_w,
+            &self.conv_norm_out_b,
+            GN_GROUPS,
+            GN_EPS,
+        )?;
+        let x = silu_glue(&x)?;
+        conv2d(&x, self.conv_out.weight(), self.conv_out.bias(), 1, 1)
     }
 }
 
@@ -1510,9 +2000,7 @@ impl AdaptableHost for UNet2DConditionModel {
             // mid_block (sc-2671 complete coverage). Routable here, but the vendored coverage path
             // gates mid_block/ff keys out so the faithful 515-module merge is unaffected; only the
             // opt-in complete coverage actually merges into these.
-            ["mid_block", "attentions", "0", rest @ ..] => self.mid_transformer.adaptable_mut(rest),
-            ["mid_block", "resnets", "0", rest @ ..] => self.mid_resnet0.adaptable_mut(rest),
-            ["mid_block", "resnets", "1", rest @ ..] => self.mid_resnet1.adaptable_mut(rest),
+            ["mid_block", rest @ ..] => self.mid_block.as_mut()?.adaptable_mut(rest),
             _ => None,
         }
     }
@@ -1532,8 +2020,7 @@ impl AdaptableHost for UNet2DConditionModel {
                 .up_blocks
                 .get_mut(k.parse::<usize>().ok()?)?
                 .adaptable_conv_mut(rest),
-            ["mid_block", "resnets", "0", rest @ ..] => self.mid_resnet0.adaptable_conv_mut(rest),
-            ["mid_block", "resnets", "1", rest @ ..] => self.mid_resnet1.adaptable_conv_mut(rest),
+            ["mid_block", rest @ ..] => self.mid_block.as_mut()?.adaptable_conv_mut(rest),
             _ => None,
         }
     }

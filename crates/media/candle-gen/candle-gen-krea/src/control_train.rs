@@ -119,6 +119,8 @@ pub struct ControlTrainConfig {
     /// checkpoint/overlay meta `kind` (`"{control_type}_control_branch"`) so registration describes it
     /// correctly rather than a hardcoded label. `None` ⇒ `"pose"` (the first control type).
     pub control_type: Option<String>,
+    /// Base-DiT block residency mode (`Auto`, `Resident`, or `Streamed1Block`, `SW-7433`).
+    pub block_residency: candle_gen::gen_core::TrainerBlockResidency,
 }
 
 impl Default for ControlTrainConfig {
@@ -138,6 +140,7 @@ impl Default for ControlTrainConfig {
             save_every: 100,
             resolution: 512,
             control_type: None,
+            block_residency: candle_gen::gen_core::TrainerBlockResidency::Auto,
         }
     }
 }
@@ -342,6 +345,25 @@ impl ControlTrainer {
             .sum();
         eprintln!("krea control training: prepared {} unique captions, {caption_bytes} CPU bytes in {:?}; one active control item bounds device residency", captions.len(), prepare_start.elapsed());
         let vars = branch.vars();
+        let branch_bytes: u64 = vars
+            .iter()
+            .map(|v| candle_gen::train::block_swap::tensor_bytes(v.as_tensor()))
+            .sum();
+        let residency_cfg = candle_gen::gen_core::TrainingConfig {
+            gradient_checkpointing: cfg.grad_checkpoint,
+            block_residency: cfg.block_residency,
+            ..Default::default()
+        };
+        let budget = flow_match::device_training_budget_bytes(&device, LABEL);
+        let plan = dit.plan_block_residency(&residency_cfg, branch_bytes, Some(budget))?;
+        if cfg.grad_checkpoint && plan.is_streamed() {
+            let offloaded = dit.offload_blocks_for_training(&device)?;
+            eprintln!(
+                "krea control training: 1-block-window streaming enabled ({offloaded} base blocks on host; peak weights {} MiB vs resident {} MiB)",
+                plan.peak_device_weight_bytes / (1024 * 1024),
+                plan.resident_estimated_device_bytes / (1024 * 1024),
+            );
+        }
         // Two optimizer groups (run-3 fix): the branch-block bodies at the full lr with no decay, and
         // the injection projections at a reduced lr WITH decoupled weight decay — magnitude control on
         // the injection gain must be structural (AdamW's normalized steps otherwise regrow a zero-init

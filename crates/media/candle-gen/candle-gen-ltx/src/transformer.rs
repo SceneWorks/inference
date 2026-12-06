@@ -19,6 +19,9 @@ use candle_gen::gen_core::{phase::ScaleContext, CancelFlag};
 use crate::config::{AvConfig, TransformerConfig};
 use crate::quant::{qlinear, QLinear, TrainingProjectionPacks};
 use crate::rope::{apply_split_rope, precompute_split_freqs_nd, time_axis};
+use candle_gen::train::block_swap::{
+    opt_tensor_bytes, tensor_bytes, HostBlockWindow, SwappableBlock,
+};
 use candle_gen::train::gradient_checkpoint::Segment;
 use candle_gen::train::lora::{LoraHost, LoraLinear};
 
@@ -335,6 +338,46 @@ impl Attention {
             .reshape((b, s, inner))?;
         self.to_out.forward_with_scales(&out, scales)
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.to_q
+            .base_weight_bytes()
+            .saturating_add(self.to_k.base_weight_bytes())
+            .saturating_add(self.to_v.base_weight_bytes())
+            .saturating_add(self.to_out.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.q_norm))
+            .saturating_add(tensor_bytes(&self.k_norm))
+            .saturating_add(self.gate.base_weight_bytes())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            training_packs: TrainingProjectionPacks::default(),
+            to_q: self.to_q.copy_base_to_device(device)?,
+            to_k: self.to_k.copy_base_to_device(device)?,
+            to_v: self.to_v.copy_base_to_device(device)?,
+            to_out: self.to_out.copy_base_to_device(device)?,
+            q_norm: self.q_norm.to_device(device)?,
+            k_norm: self.k_norm.to_device(device)?,
+            gate: self.gate.copy_base_to_device(device)?,
+            heads: self.heads,
+            dim_head: self.dim_head,
+            eps: self.eps,
+            attn_budget: self.attn_budget,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.training_packs = TrainingProjectionPacks::default();
+        self.to_q.offload_frozen_base_to_host()?;
+        self.to_k.offload_frozen_base_to_host()?;
+        self.to_v.offload_frozen_base_to_host()?;
+        self.to_out.offload_frozen_base_to_host()?;
+        self.q_norm = self.q_norm.to_device(&Device::Cpu)?;
+        self.k_norm = self.k_norm.to_device(&Device::Cpu)?;
+        self.gate.offload_frozen_base_to_host()?;
+        Ok(())
+    }
 }
 
 struct FeedForward {
@@ -359,6 +402,25 @@ impl FeedForward {
         // tanh-approx gelu.
         let hidden = self.proj_in.forward_with_scales(x, scales)?.gelu()?;
         self.proj_out.forward_with_scales(&hidden, scales)
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.proj_in
+            .base_weight_bytes()
+            .saturating_add(self.proj_out.base_weight_bytes())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            proj_in: self.proj_in.copy_base_to_device(device)?,
+            proj_out: self.proj_out.copy_base_to_device(device)?,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.proj_in.offload_frozen_base_to_host()?;
+        self.proj_out.offload_frozen_base_to_host()?;
+        Ok(())
     }
 
     fn visit_adaptable_mut(
@@ -2567,6 +2629,98 @@ pub(crate) struct AvBlock {
     eps: f64,
 }
 
+impl AvBlockAudio {
+    fn base_weight_bytes(&self) -> u64 {
+        self.a_attn1
+            .base_weight_bytes()
+            .saturating_add(self.a_attn2.base_weight_bytes())
+            .saturating_add(self.a_ff.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.a_sst))
+            .saturating_add(tensor_bytes(&self.a_pst))
+            .saturating_add(self.a2v.base_weight_bytes())
+            .saturating_add(self.v2a.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.ca_audio_ss))
+            .saturating_add(tensor_bytes(&self.ca_audio_gate))
+            .saturating_add(tensor_bytes(&self.ca_video_ss))
+            .saturating_add(tensor_bytes(&self.ca_video_gate))
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            a_attn1: self.a_attn1.stage_to_device(device)?,
+            a_attn2: self.a_attn2.stage_to_device(device)?,
+            a_ff: self.a_ff.stage_to_device(device)?,
+            a_sst: self.a_sst.to_device(device)?,
+            a_pst: self.a_pst.to_device(device)?,
+            a2v: self.a2v.stage_to_device(device)?,
+            v2a: self.v2a.stage_to_device(device)?,
+            ca_audio_ss: self.ca_audio_ss.to_device(device)?,
+            ca_audio_gate: self.ca_audio_gate.to_device(device)?,
+            ca_video_ss: self.ca_video_ss.to_device(device)?,
+            ca_video_gate: self.ca_video_gate.to_device(device)?,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.a_attn1.offload_base_to_host()?;
+        self.a_attn2.offload_base_to_host()?;
+        self.a_ff.offload_base_to_host()?;
+        self.a_sst = self.a_sst.to_device(&Device::Cpu)?;
+        self.a_pst = self.a_pst.to_device(&Device::Cpu)?;
+        self.a2v.offload_base_to_host()?;
+        self.v2a.offload_base_to_host()?;
+        self.ca_audio_ss = self.ca_audio_ss.to_device(&Device::Cpu)?;
+        self.ca_audio_gate = self.ca_audio_gate.to_device(&Device::Cpu)?;
+        self.ca_video_ss = self.ca_video_ss.to_device(&Device::Cpu)?;
+        self.ca_video_gate = self.ca_video_gate.to_device(&Device::Cpu)?;
+        Ok(())
+    }
+}
+
+impl SwappableBlock for AvBlock {
+    fn base_weight_bytes(&self) -> u64 {
+        self.attn1
+            .base_weight_bytes()
+            .saturating_add(self.attn2.base_weight_bytes())
+            .saturating_add(self.ff.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.v_sst))
+            .saturating_add(tensor_bytes(&self.v_pst))
+            .saturating_add(
+                self.audio
+                    .as_ref()
+                    .map_or(0, AvBlockAudio::base_weight_bytes),
+            )
+    }
+
+    fn stage_to_device(&self, device: &Device) -> candle_gen::Result<Self> {
+        Ok(Self {
+            attn1: self.attn1.stage_to_device(device)?,
+            attn2: self.attn2.stage_to_device(device)?,
+            ff: self.ff.stage_to_device(device)?,
+            v_sst: self.v_sst.to_device(device)?,
+            v_pst: self.v_pst.to_device(device)?,
+            audio: self
+                .audio
+                .as_ref()
+                .map(|a| a.stage_to_device(device))
+                .transpose()?,
+            eps: self.eps,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        self.attn1.offload_base_to_host()?;
+        self.attn2.offload_base_to_host()?;
+        self.ff.offload_base_to_host()?;
+        self.v_sst = self.v_sst.to_device(&Device::Cpu)?;
+        self.v_pst = self.v_pst.to_device(&Device::Cpu)?;
+        if let Some(a) = &mut self.audio {
+            a.offload_base_to_host()?;
+        }
+        Ok(())
+    }
+}
+
 impl AvBlock {
     pub(crate) fn load(vb: VarBuilder, cfg: &AvConfig) -> Result<Self> {
         let eps = cfg.video.norm_eps;
@@ -4137,6 +4291,78 @@ impl AvDiT {
                 })
             })
             .collect())
+    }
+
+    /// Borrow the resident/host block slice for shared trainer block-swap planning (`SW-7433`).
+    pub(crate) fn train_blocks(&self) -> Result<&[AvBlock]> {
+        match &self.blocks {
+            AvBlocks::Resident(blocks) => Ok(blocks),
+            AvBlocks::Streamed(_) => Err(candle_gen::candle_core::Error::Msg(
+                "ltx: trainer block swap expects materialized/host-swappable blocks".into(),
+            )),
+        }
+    }
+
+    /// Mutable access to the block slice for host offload / device restore (`SW-7433`).
+    pub(crate) fn train_blocks_mut(&mut self) -> Result<&mut [AvBlock]> {
+        match &mut self.blocks {
+            AvBlocks::Resident(blocks) => Ok(blocks),
+            AvBlocks::Streamed(_) => Err(candle_gen::candle_core::Error::Msg(
+                "ltx: trainer block swap expects materialized/host-swappable blocks".into(),
+            )),
+        }
+    }
+
+    /// Approximate frozen trunk weight bytes (embedders, output heads, tables) that stay
+    /// device-resident when blocks stream 1 at a time (`SW-7433`).
+    pub fn trunk_weight_bytes(&self) -> u64 {
+        let stream_bytes = |s: &AvStream| {
+            s.patchify
+                .base_weight_bytes()
+                .saturating_add(tensor_bytes(&s.scale_shift_table))
+                .saturating_add(s.proj_out.base_weight_bytes())
+                .saturating_add(opt_tensor_bytes(s.keyframes_embedding.as_ref()))
+        };
+        stream_bytes(&self.video).saturating_add(self.audio.as_ref().map_or(0, stream_bytes))
+    }
+
+    /// Per-block video checkpoint segments driven through [`HostBlockWindow`] so frozen blocks
+    /// stage 1 at a time onto device during forward and reverse-order backward (`SW-7433`).
+    pub(crate) fn video_main_block_segments_windowed<'a>(
+        window: &'a HostBlockWindow<'a, AvBlock>,
+        ctx: &'a VideoMainCtx,
+    ) -> Vec<Segment<'a>> {
+        (0..window.len())
+            .map(|layer| -> Segment<'a> {
+                Box::new(move |state: &[Tensor]| {
+                    let blk = window
+                        .stage_block(layer)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    Ok(vec![Self::forward_video_block(&blk, &state[0], ctx)?])
+                })
+            })
+            .collect()
+    }
+
+    /// Video-only inference forward staging host-offloaded blocks 1 at a time (used for preview
+    /// renders during streamed training without promoting all blocks back to device, `SW-7433`).
+    pub(crate) fn forward_video_only_windowed(
+        &self,
+        video_latent: &Tensor,
+        sigma: f64,
+        video_context: &Tensor,
+        video_grid: &Tensor,
+        window: &HostBlockWindow<'_, AvBlock>,
+    ) -> Result<Tensor> {
+        let (mut vx, ctx) =
+            self.forward_video_pre_main(video_latent, sigma, video_context, video_grid)?;
+        for layer in 0..window.len() {
+            let blk = window
+                .stage_block(layer)
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            vx = Self::forward_video_block(&blk, &vx, &ctx)?;
+        }
+        self.video_velocity_out(&vx, &ctx)
     }
 
     /// Final affine-free LayerNorm, two-row adaLN modulation and video velocity projection.

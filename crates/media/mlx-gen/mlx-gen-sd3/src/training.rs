@@ -210,6 +210,7 @@ pub struct Sd3LoraTrainer {
     /// training (every caption is cached) yet a multi-GB resident (T5-XXL dominates).
     encoders: Option<Sd3TextEncoders>,
     transformer: Sd3Transformer,
+    transformer_dir: PathBuf,
     vae: Vae,
     /// The compute dtype (bf16 production / f32 tight-gate), fixed at load from `spec.precision`.
     dtype: Dtype,
@@ -333,6 +334,7 @@ fn load_weights(spec: &LoadSpec, variant: Sd3Variant) -> Result<Sd3LoraTrainer> 
         t5_tokenizer,
         encoders: Some(encoders),
         transformer,
+        transformer_dir: root.join("transformer"),
         vae,
         dtype,
     })
@@ -504,6 +506,33 @@ impl Sd3LoraTrainer {
         // the per-block SDPA flag goes OFF (the block recompute already covers attention).
         self.transformer.set_sdpa_checkpoint(!use_checkpoint);
 
+        // SW-7433: plan resident vs 1-block-window streamed residency over joint blocks.
+        let aux_bytes =
+            (perceptual_footprint_gb(cfg, preflight_edge(&edges), req.items.len() * edges.len())
+                * (1024.0 * 1024.0 * 1024.0)) as u64;
+        let residency_plan = self.transformer.block_residency_plan(
+            cfg,
+            compute_dtype,
+            aux_bytes,
+            mlx_gen::memory::recommended_working_set_bytes(),
+        )?;
+        let stream_source = if use_checkpoint
+            && residency_plan.is_streamed()
+            && self.transformer_dir.exists()
+        {
+            let src =
+                mlx_gen::train::block_swap::LazyBlockWeights::from_dir(&self.transformer_dir)?;
+            let freed = self.transformer.release_resident_blocks();
+            eprintln!(
+                "sd3 training (mlx): 1-block-window streaming enabled ({freed} blocks released; peak weights {} MiB vs resident {} MiB)",
+                residency_plan.peak_device_weight_bytes / (1024 * 1024),
+                residency_plan.resident_estimated_device_bytes / (1024 * 1024),
+            );
+            Some(src)
+        } else {
+            None
+        };
+
         // --- resume (F-125): continue from the latest snapshot of THIS adapter in output_dir, if any ---
         let stem = adapter_stem(&req.file_name, "lora");
         let start = LoopStart::fresh(adapter_optimizer(cfg)?, params).resume_latest(
@@ -543,6 +572,7 @@ impl Sd3LoraTrainer {
             compute_dtype,
             lora_dtype,
             checkpoint_blocks: use_checkpoint.then_some(block_local_targets.as_slice()),
+            stream_source: stream_source.as_ref(),
         };
         // No preview cadence on this trainer, so the loop never reports a preview warning.
         run_train_loop(&mut family, req, &stem, start, on_progress, &mut Vec::new())
@@ -684,6 +714,7 @@ struct Sd3Loop<'a> {
     compute_dtype: Dtype,
     lora_dtype: Option<Dtype>,
     checkpoint_blocks: Option<&'a [Vec<String>]>,
+    stream_source: Option<&'a mlx_gen::train::block_swap::LazyBlockWeights>,
 }
 
 impl Sd3Loop<'_> {
@@ -712,6 +743,7 @@ impl TrainLoopFamily for Sd3Loop<'_> {
             self.compute_dtype,
             self.lora_dtype,
             self.checkpoint_blocks,
+            self.stream_source,
         )?;
         Ok((losses.total, grads))
     }
@@ -1160,6 +1192,176 @@ fn compute_step_loss_grads(
     Ok((losses, grads))
 }
 
+/// 1-block-window streamed checkpointed step (`SW-7433`): streams frozen joint blocks one at a
+/// time from `source` while keeping LoRA factors resident on device and stitching any adapted
+/// upstream (`context_embedder`, `time_text_embed`) or tail (`norm_out`, `proj_out`) trunk
+/// projections.
+#[allow(clippy::too_many_arguments)]
+fn compute_step_loss_grads_streamed(
+    transformer: &mut Sd3Transformer,
+    source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+    params: &LoraParams,
+    adapter: &TrainAdapter,
+    alpha: f32,
+    x0: &Array,
+    cond: &Sd3Conditioning,
+    t: f32,
+    noise: &Array,
+    mae: bool,
+    mask_weight: Option<&Array>,
+    dtype: Dtype,
+    lora_dtype: Option<Dtype>,
+    block_locals: &[Vec<String>],
+    aux: Option<AuxStep<'_>>,
+) -> Result<(
+    StepLosses,
+    LoraParams,
+    mlx_gen::train::block_swap::BlockSwapDiagnostics,
+)> {
+    use mlx_gen::train::block_swap::{
+        mlx_exception, partition_params_by_prefix, streamed_checkpointed_vjp, upstream_vjp,
+        BlockParamSlice,
+    };
+
+    let (x_t_f32, target) = build_batch(x0, noise, t)?;
+    let x_t = x_t_f32.as_dtype(dtype)?;
+    let (diffusion_on, aux_on) = match &aux {
+        Some(a) => (a.plan.diffusion, !a.plan.aux.is_empty()),
+        None => (true, false),
+    };
+    let timestep = Array::from_slice(&[t * NUM_TRAIN_TIMESTEPS], &[1]);
+    let context = cond.context.clone();
+    let pooled = cond.pooled.clone();
+    let n_blocks = transformer.num_blocks();
+    let prefixes: Vec<String> = (0..n_blocks)
+        .map(|i| format!("transformer_blocks.{i}."))
+        .collect();
+    let (block_slices, global_slice) = partition_params_by_prefix(params, &prefixes);
+
+    let mut pre_keys = Vec::new();
+    let mut tail_keys = Vec::new();
+    for k in &global_slice.keys {
+        if k.starts_with("norm_out.") || k.starts_with("proj_out.") {
+            tail_keys.push(k.clone());
+        } else {
+            pre_keys.push(k.clone());
+        }
+    }
+    let pre_slice = BlockParamSlice { keys: pre_keys };
+    let tail_slice = BlockParamSlice { keys: tail_keys };
+
+    // Helper to install ONLY a selected subset of global LoRA targets on the trunk without touching
+    // released `transformer_blocks.*`.
+    let install_global_subset =
+        |dit: &mut Sd3Transformer, sub_params: &LoraParams, want_tail: bool| -> MlxResult<()> {
+            if let TrainAdapter::Lora { targets } = adapter {
+                for target_spec in targets {
+                    if target_spec.path.starts_with("transformer_blocks.") {
+                        continue;
+                    }
+                    let is_tail = target_spec.path.starts_with("norm_out.")
+                        || target_spec.path == "proj_out"
+                        || target_spec.path.starts_with("proj_out.");
+                    if is_tail != want_tail {
+                        continue;
+                    }
+                    mlx_gen::train::lora::install_training_lora_as(
+                        dit,
+                        sub_params,
+                        std::slice::from_ref(target_spec),
+                        alpha,
+                        lora_dtype,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+
+    if !pre_slice.keys.is_empty() {
+        install_global_subset(transformer, params, false)?;
+    }
+    let (img0, txt0, temb, ph, pw) =
+        transformer.train_pre_blocks(&x_t, &context, &pooled, &timestep, dtype)?;
+    MlxExecPolicy::new().materialize_all([&img0, &txt0, &temb])?;
+
+    let mut diff_val: Option<f32> = None;
+    let mut aux_val: Option<f32> = None;
+    let out = streamed_checkpointed_vjp(
+        n_blocks,
+        vec![img0, txt0, temb],
+        params,
+        &block_slices,
+        &tail_slice,
+        true,
+        |i| transformer.load_train_block(source, i, dtype),
+        |i, blk, state, blk_params| {
+            let locals = block_locals.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            Sd3Transformer::forward_train_block(i, blk, state, locals, blk_params, alpha)
+                .map_err(mlx_exception)
+        },
+        |final_state, tail_params| {
+            let v = transformer
+                .train_post_blocks_with_params(
+                    &final_state[0],
+                    &final_state[2],
+                    ph,
+                    pw,
+                    adapter,
+                    tail_params,
+                    alpha,
+                    lora_dtype,
+                )
+                .map_err(mlx_exception)?;
+            let diffusion = if diffusion_on {
+                let diff = subtract(&v, &target)?;
+                Some(reduce_loss(&diff, mask_weight, mae)?)
+            } else {
+                None
+            };
+            let aux_term = match &aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 { sigma: t }
+                        .recover_x0(&x_t_f32, &v.as_dtype(Dtype::Float32)?)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    a.path
+                        .aux_loss(a.plan, a.entry, &x0_hat)
+                        .map_err(|e| Exception::custom(e.to_string()))?
+                        .map(|term| term.weighted)
+                }
+                _ => None,
+            };
+            if let Some(d) = &diffusion {
+                diff_val = Some(d.item::<f32>());
+            }
+            if let Some(a_t) = &aux_term {
+                aux_val = Some(a_t.item::<f32>());
+            }
+            combine_step_loss(diffusion, aux_term).map_err(|e| Exception::custom(e.to_string()))
+        },
+    )?;
+
+    let mut grads = out.grads;
+    if !pre_slice.keys.is_empty() {
+        let up_grads = upstream_vjp(params, &pre_slice, &out.input_cotangents, |up_params| {
+            install_global_subset(transformer, up_params, false)?;
+            let (i0, t0, te, _, _) = transformer
+                .train_pre_blocks(&x_t, &context, &pooled, &timestep, dtype)
+                .map_err(mlx_exception)?;
+            Ok(vec![i0, t0, te])
+        })?;
+        for (k, g) in up_grads {
+            grads.insert(k, g);
+        }
+    }
+
+    let losses = StepLosses {
+        total: out.loss,
+        diffusion: diff_val,
+        aux: aux_val,
+    };
+    Ok((losses, grads, out.diagnostics))
+}
+
 /// SD3's x0 decoder for the shared aux-loss builder (epic 2123 E8): TAESD3 (`madebyollin/taesd3`,
 /// the SD3 16-channel latent API).
 fn taesd3_decoder() -> mlx_gen_perceptual::DecoderSpec {
@@ -1236,6 +1438,7 @@ fn run_train_step(
     dtype: Dtype,
     lora_dtype: Option<Dtype>,
     checkpoint_blocks: Option<&[Vec<String>]>,
+    stream_source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
 ) -> Result<(StepLosses, LoraParams)> {
     let sample = step_sample(perceptual, step, schedule);
     let entry = sample.entry;
@@ -1262,23 +1465,44 @@ fn run_train_step(
         plan: &p.plan,
         entry: p.entry,
     });
-    compute_step_loss_grads(
-        transformer,
-        params,
-        adapter,
-        cfg.alpha,
-        cfg.rank as f32,
-        x0,
-        cond,
-        t,
-        &noise,
-        mae,
-        mask_weight.as_ref(),
-        dtype,
-        lora_dtype,
-        checkpoint_blocks,
-        aux,
-    )
+    if let (Some(src), Some(locals)) = (stream_source, checkpoint_blocks) {
+        let (losses, grads, _) = compute_step_loss_grads_streamed(
+            transformer,
+            Some(src),
+            params,
+            adapter,
+            cfg.alpha,
+            x0,
+            cond,
+            t,
+            &noise,
+            mae,
+            mask_weight.as_ref(),
+            dtype,
+            lora_dtype,
+            locals,
+            aux,
+        )?;
+        Ok((losses, grads))
+    } else {
+        compute_step_loss_grads(
+            transformer,
+            params,
+            adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            x0,
+            cond,
+            t,
+            &noise,
+            mae,
+            mask_weight.as_ref(),
+            dtype,
+            lora_dtype,
+            checkpoint_blocks,
+            aux,
+        )
+    }
 }
 
 /// sc-2127 × sc-24828: one item's clean latent per bucket edge (`encode(edge)`, item-major
@@ -2585,6 +2809,7 @@ mod depth_anchoring_tests {
             Dtype::Float32,
             None,
             ckpt.then_some(locals.as_slice()),
+            None,
         )
         .unwrap();
         eval(g.values()).unwrap();
@@ -2991,5 +3216,261 @@ mod depth_anchoring_tests {
             .expect("must fail")
             .to_string();
         assert!(err.contains("TAESD3"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod block_swap_tests {
+    use super::*;
+    use gen_core_train::block_residency::{
+        ResolvedBlockResidency, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+    };
+    use mlx_gen::gen_core::TrainerBlockResidency;
+    use mlx_gen::train::block_swap::LazyBlockWeights;
+
+    fn tiny_sd3_arch() -> crate::config::Sd3Arch {
+        crate::config::Sd3Arch {
+            num_layers: 3,
+            head_dim: 8,
+            num_heads: 2,
+            patch_size: 2,
+            in_channels: 16,
+            out_channels: 16,
+            joint_attention_dim: 24,
+            pooled_projection_dim: 20,
+            caption_projection_dim: 16,
+            pos_embed_max_size: 8,
+            time_proj_dim: 16,
+            dual_attention_layers: 1,
+        }
+    }
+
+    fn build_tiny_sd3_map(
+        arch: &crate::config::Sd3Arch,
+    ) -> std::collections::HashMap<String, Array> {
+        let key = random::key(7).unwrap();
+        let scale = Array::from_slice(&[0.02f32], &[1]);
+        let mut map = std::collections::HashMap::new();
+        for e in crate::convert::expected_transformer_tensors(arch) {
+            let shape: Vec<i32> = e.shape.iter().map(|&d| d as i32).collect();
+            let t = multiply(
+                random::normal::<f32>(&shape, None, None, Some(&key)).unwrap(),
+                &scale,
+            )
+            .unwrap();
+            map.insert(e.key, t);
+        }
+        MlxExecPolicy::new().materialize_all(map.values()).unwrap();
+        map
+    }
+
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_sd3_1_block_plus_trunk() {
+        let arch = tiny_sd3_arch();
+        let raw = build_tiny_sd3_map(&arch);
+        let w = mlx_gen::weights::Weights::from_map(raw);
+        let dit = Sd3Transformer::from_weights(&w, &arch).unwrap();
+        let (trunk, blocks) = dit.residency_weight_bytes(Dtype::Float32);
+        let max_blk = blocks.iter().copied().max().unwrap();
+        assert!(trunk > 0 && max_blk > 0);
+
+        let mut cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            block_residency: TrainerBlockResidency::Auto,
+            ..Default::default()
+        };
+        let resident = dit
+            .block_residency_plan(&cfg, Dtype::Float32, 1024, Some(100_000_000))
+            .unwrap();
+        assert_eq!(resident.residency, ResolvedBlockResidency::Resident);
+        assert_eq!(resident.window_blocks, arch.num_layers);
+
+        let tight = resident.resident_estimated_device_bytes.saturating_sub(1);
+        let auto_streamed = dit
+            .block_residency_plan(&cfg, Dtype::Float32, 1024, Some(tight))
+            .unwrap();
+        assert_eq!(
+            auto_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(auto_streamed.window_blocks, 1);
+        assert_eq!(auto_streamed.peak_device_weight_bytes, trunk + max_blk);
+
+        cfg.model_options.insert(
+            MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+            serde_json::Value::Bool(true),
+        );
+        let opt_streamed = dit
+            .block_residency_plan(&cfg, Dtype::Float32, 1024, Some(100_000_000))
+            .unwrap();
+        assert_eq!(
+            opt_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(opt_streamed.peak_device_weight_bytes, trunk + max_blk);
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let arch = tiny_sd3_arch();
+        let raw = build_tiny_sd3_map(&arch);
+        let tmp = tempfile::tempdir().unwrap();
+        let st_path = tmp.path().join("sd3_tiny.safetensors");
+        Array::save_safetensors(raw.iter(), None, &st_path).unwrap();
+
+        let w = mlx_gen::weights::Weights::from_map(raw);
+        let mut resident = Sd3Transformer::from_weights(&w, &arch).unwrap();
+        let mut streamed = Sd3Transformer::from_weights(&w, &arch).unwrap();
+
+        let cfg = TrainingConfig {
+            rank: 4,
+            alpha: 4.0,
+            seed: 42,
+            gradient_checkpointing: true,
+            lora_target_modules: vec![
+                "to_q".into(),
+                "to_out.0".into(),
+                "add_q_proj".into(),
+                "context_embedder".into(),
+                "proj_out".into(),
+            ],
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&resident, &cfg);
+        let (targets, params) =
+            mlx_gen::train::lora::build_lora_targets(&mut resident, &target_paths, 4, 42).unwrap();
+        let scale = Array::from_slice(&[0.05f32], &[1]);
+        let params: LoraParams = params
+            .iter()
+            .enumerate()
+            .map(|(i, (k, v))| {
+                let r = random::normal::<f32>(
+                    v.shape(),
+                    None,
+                    None,
+                    Some(&random::key(100 + i as u64).unwrap()),
+                )
+                .unwrap();
+                (k.clone(), multiply(&r, &scale).unwrap())
+            })
+            .collect();
+        MlxExecPolicy::new()
+            .materialize_all(params.values())
+            .unwrap();
+        let adapter = TrainAdapter::Lora { targets };
+        let locals = block_local_targets(&target_paths, "transformer_blocks.", arch.num_layers);
+
+        let lazy_src = LazyBlockWeights::from_file(st_path);
+        let freed = streamed.release_resident_blocks();
+        assert_eq!(freed, arch.num_layers);
+
+        let x0 = random::normal::<f32>(
+            &[1, arch.in_channels as i32, 4, 4],
+            None,
+            None,
+            Some(&random::key(1).unwrap()),
+        )
+        .unwrap();
+        let noise = random::normal::<f32>(
+            &[1, arch.in_channels as i32, 4, 4],
+            None,
+            None,
+            Some(&random::key(2).unwrap()),
+        )
+        .unwrap();
+        let cond = Sd3Conditioning {
+            context: random::normal::<f32>(
+                &[1, 4, arch.joint_attention_dim as i32],
+                None,
+                None,
+                Some(&random::key(3).unwrap()),
+            )
+            .unwrap(),
+            pooled: random::normal::<f32>(
+                &[1, arch.pooled_projection_dim as i32],
+                None,
+                None,
+                Some(&random::key(4).unwrap()),
+            )
+            .unwrap(),
+        };
+        MlxExecPolicy::new()
+            .materialize_all([&x0, &noise, &cond.context, &cond.pooled])
+            .unwrap();
+
+        let (loss_res, grads_res) = compute_loss_grads(
+            &mut resident,
+            &params,
+            &adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            &x0,
+            &cond,
+            0.4,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            None,
+            Some(&locals),
+        )
+        .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all(grads_res.values())
+            .unwrap();
+
+        let (losses_str, grads_str, diag) = compute_step_loss_grads_streamed(
+            &mut streamed,
+            Some(&lazy_src),
+            &params,
+            &adapter,
+            cfg.alpha,
+            &x0,
+            &cond,
+            0.4,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            None,
+            &locals,
+            None,
+        )
+        .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all(grads_str.values())
+            .unwrap();
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.forward_stages, arch.num_layers);
+        assert_eq!(diag.backward_stages, arch.num_layers);
+        assert!(
+            (loss_res - losses_str.total).abs() <= 1e-4,
+            "loss mismatch: resident={loss_res} streamed={}",
+            losses_str.total
+        );
+        for key in params.keys() {
+            let gr: Vec<f32> = grads_res[key]
+                .as_dtype(Dtype::Float32)
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            let gs: Vec<f32> = grads_str[key]
+                .as_dtype(Dtype::Float32)
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            let max_diff = gr
+                .iter()
+                .zip(&gs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_diff <= 1e-4,
+                "grad mismatch for {key}: max_diff={max_diff}"
+            );
+        }
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads");
     }
 }

@@ -168,6 +168,27 @@ impl UNetBlock2D {
         Ok(())
     }
 
+    #[cfg(feature = "training")]
+    pub(crate) fn weight_elems(&self) -> u64 {
+        let mut total = self
+            .resnets
+            .iter()
+            .map(ResnetBlock2D::weight_elems)
+            .fold(0u64, u64::saturating_add);
+        if let Some(attns) = &self.attentions {
+            for a in attns {
+                total = total.saturating_add(a.weight_elems());
+            }
+        }
+        if let Some(c) = &self.downsample {
+            total = total.saturating_add(super::conv_elems(c));
+        }
+        if let Some(c) = &self.upsample {
+            total = total.saturating_add(super::conv_elems(c));
+        }
+        total
+    }
+
     /// Run the block. `residuals` is `Some` on the up path (each resnet pops one skip tensor and
     /// concatenates it onto `x` first). Returns the block output plus the per-step output states
     /// (the down path pushes these onto the residual stack). Threads the IP-Adapter tokens + scale

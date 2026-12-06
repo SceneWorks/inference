@@ -100,6 +100,10 @@ use candle_gen::gen_core::{
     RgbaImage,
 };
 use candle_gen::quant::AdaptLinear;
+use candle_gen::train::block_swap::{
+    checkpointed_backward_with_block_swap, offload_blocks_to_host, plan_swappable_blocks,
+    restore_blocks_to_device, BlockSwapDiagnostics, HostBlockWindow,
+};
 use candle_gen::train::checkpoint::{
     checkpoint_filename, file_stem, find_latest_resume, load_resume, save_resume,
 };
@@ -1955,6 +1959,7 @@ struct StepInputs<'a> {
 /// the boundaries, and the head + loss as the final segment. The recovered boundary cotangent is
 /// then stitched back through the retained pre-block forward. Numerically the dense grads (the
 /// `checkpointed_grads_match_dense_for_lora_and_lokr` gate).
+#[cfg(test)]
 fn compute_loss_grads(
     dit: &QwenImage21Transformer,
     vars: &[Var],
@@ -1962,6 +1967,25 @@ fn compute_loss_grads(
     mae: bool,
     checkpoint: bool,
 ) -> Result<(StepLosses, GradStore)> {
+    let (losses, grads, _) = compute_loss_grads_with_residency(
+        dit,
+        vars,
+        step,
+        mae,
+        checkpoint,
+        gen_core_train::ResolvedBlockResidency::Resident,
+    )?;
+    Ok((losses, grads))
+}
+
+fn compute_loss_grads_with_residency(
+    dit: &QwenImage21Transformer,
+    vars: &[Var],
+    step: &StepInputs<'_>,
+    mae: bool,
+    checkpoint: bool,
+    residency: gen_core_train::ResolvedBlockResidency,
+) -> Result<(StepLosses, GradStore, Option<BlockSwapDiagnostics>)> {
     let StepInputs {
         x0,
         text,
@@ -1979,7 +2003,7 @@ fn compute_loss_grads(
         let v = dit.forward_train_joint(text, &images, t, layout)?;
         let (loss, losses) =
             target_step_loss(&v, &target, &x_t_f32, t, layout, mask_weight, mae, aux)?;
-        return Ok((losses, loss.backward()?));
+        return Ok((losses, loss.backward()?, None));
     }
 
     let prelude = dit.train_prelude_joint(text, &images, t, layout)?;
@@ -1993,12 +2017,19 @@ fn compute_loss_grads(
     // The final segment's loss breakdown is read back through `parts` (declared before the
     // segments, which borrow it).
     let parts = std::cell::Cell::new(None);
+    let window = HostBlockWindow::new(dit.train_blocks()?, x_t.device().clone(), residency);
     let mut segments: Vec<Segment> = Vec::with_capacity(dit.num_blocks() + 1);
     for index in 0..dit.num_blocks() {
+        let window_ref = &window;
         segments.push(Box::new(move |state: &[Tensor]| {
-            let x = dit
-                .train_block(index, &state[0], &state[1], geometry)
-                .map_err(to_core)?;
+            let x = if residency.is_streamed() {
+                QwenImage21Transformer::train_block_windowed(
+                    window_ref, index, &state[0], &state[1], geometry,
+                )
+            } else {
+                dit.train_block(index, &state[0], &state[1], geometry)
+            }
+            .map_err(to_core)?;
             Ok(vec![x, state[1].clone(), state[2].clone()])
         }));
     }
@@ -2013,8 +2044,14 @@ fn compute_loss_grads(
         parts_ref.set(Some(losses));
         Ok(vec![loss])
     }));
-    let (_, mut grads, cotangents) =
-        checkpointed_backward_with_input_grad(&segments, &inputs, vars)?;
+    let (_, mut grads, cotangents, diag) = if residency.is_streamed() {
+        let (l, g, c, d) =
+            checkpointed_backward_with_block_swap(&window, &segments, &inputs, vars)?;
+        (l, g, c, Some(d))
+    } else {
+        let (l, g, c) = checkpointed_backward_with_input_grad(&segments, &inputs, vars)?;
+        (l, g, c, None)
+    };
     drop(segments);
     let losses = parts
         .take()
@@ -2043,7 +2080,7 @@ fn compute_loss_grads(
             }
         }
     }
-    Ok((losses, grads))
+    Ok((losses, grads, diag))
 }
 
 /// Render a preview from the in-progress (frozen — graph-free) adapter through the crate's own
@@ -2577,6 +2614,17 @@ impl QwenImage21Trainer {
         let mut pending = 0u32;
         let mut last_loss = 0.0f32;
         let mut steps_run = start_step;
+        let residency_plan = plan_swappable_blocks(
+            dit.train_blocks()?,
+            cfg,
+            dit.trunk_weight_bytes(),
+            0,
+            cfg.memory_limit_bytes,
+        )?;
+        let block_residency = residency_plan.residency;
+        if block_residency.is_streamed() {
+            offload_blocks_to_host(dit.train_blocks_mut()?)?;
+        }
         // A checkpoint cadence may fall mid-accumulation; its resume bundle is deferred to the next
         // completed optimizer-update boundary, so resuming from it is always exact.
         let mut resume_due = false;
@@ -2598,7 +2646,7 @@ impl QwenImage21Trainer {
                 &device,
             )?;
             let (t, aux) = plan_t(&picked, t)?;
-            let (losses, grads) = compute_loss_grads(
+            let (losses, grads, _) = compute_loss_grads_with_residency(
                 &dit,
                 &set.vars,
                 &StepInputs {
@@ -2613,6 +2661,7 @@ impl QwenImage21Trainer {
                 },
                 mae,
                 checkpointed,
+                block_residency,
             )?;
             last_loss = losses.total;
             steps_run = step;
@@ -2650,6 +2699,9 @@ impl QwenImage21Trainer {
             // are frozen to detached views so the multi-step denoise builds no autograd graph, and
             // thawed afterwards whatever happened, so training resumes with live leaves.
             if let (Some(vae), true) = (vae.as_ref(), step % cfg.sample_every.max(1) == 0) {
+                if block_residency.is_streamed() {
+                    restore_blocks_to_device(dit.train_blocks_mut()?, &device)?;
+                }
                 set_frozen(&mut dit, true)?;
                 let total = sample_caps.len() as u32;
                 // Edit previews condition on the first item's cached reference latents.
@@ -2695,6 +2747,9 @@ impl QwenImage21Trainer {
                     }
                 }
                 set_frozen(&mut dit, false)?;
+                if block_residency.is_streamed() {
+                    offload_blocks_to_host(dit.train_blocks_mut()?)?;
+                }
             }
 
             if cfg.save_every > 0 && step % cfg.save_every == 0 && step != cfg.steps {
@@ -4261,6 +4316,116 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED training::tests::checkpointed_grads_match_dense_for_lora_and_lokr");
+    }
+
+    #[test]
+    fn block_residency_planner_accounts_for_qwen_image_1_block_plus_trunk() {
+        let mib = 1u64 << 20;
+        let trunk = 512 * mib;
+        let per_block = 650 * mib;
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..TrainingConfig::default()
+        };
+        let input = gen_core_train::TrainerBlockResidencyInput::from_config(
+            &cfg,
+            trunk,
+            vec![per_block; 60],
+            4096 * mib,
+            Some(16 * 1024 * mib),
+        )
+        .unwrap();
+        let plan = gen_core_train::plan_trainer_block_residency(&input).unwrap();
+        assert_eq!(
+            plan.residency,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(plan.window_blocks, 1);
+        assert_eq!(plan.peak_device_weight_bytes, trunk + per_block);
+        assert!(plan.fits_budget);
+    }
+
+    /// SW-7433 (AC1): tiny synthetic Qwen-Image 2.1 DiT 1-step parity between resident
+    /// checkpointed training and 1-block-window host-swapped streaming (including global targets).
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let with_globals: Vec<String> = [
+            "attn.to_q",
+            "img_mlp.out",
+            "img_in",
+            "txt_in.in_layer",
+            "modulation.1",
+            "norm_out.linear",
+            "proj_out",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut dit = dit_at(DType::F32);
+        let set = install(&mut dit, NetworkType::Lora, 4, with_globals);
+        perturb(&set);
+        let (x0, ctx, noise) = fixed_batch(&dit);
+        let layout = t2i_layout();
+        let step = StepInputs {
+            x0: &x0,
+            text: &ctx,
+            layout: &layout,
+            references: &[],
+            noise: &noise,
+            t: 0.4,
+            mask_weight: None,
+            aux: None,
+        };
+
+        let (loss_res, g_res, diag_res) = compute_loss_grads_with_residency(
+            &dit,
+            &set.vars,
+            &step,
+            false,
+            true,
+            gen_core_train::ResolvedBlockResidency::Resident,
+        )
+        .unwrap();
+        assert!(diag_res.is_none());
+
+        let offloaded = offload_blocks_to_host(dit.train_blocks_mut().unwrap()).unwrap();
+        assert!(offloaded > 0);
+        let (loss_str, g_str, diag_str) = compute_loss_grads_with_residency(
+            &dit,
+            &set.vars,
+            &step,
+            false,
+            true,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block,
+        )
+        .unwrap();
+        let diag = diag_str.expect("streamed step must emit diagnostics");
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.block_stages, 2 * dit.num_blocks());
+        assert_eq!(diag.teardown_syncs, 1);
+
+        assert!(
+            (loss_res.total - loss_str.total).abs() <= 1e-5 * loss_res.total.abs().max(1.0),
+            "qwen loss parity: resident {} vs streamed {}",
+            loss_res.total,
+            loss_str.total
+        );
+        let mut max_rel = 0f32;
+        for v in &set.vars {
+            let (a, b) = (grad_values(&g_res, v), grad_values(&g_str, v));
+            let scale = a.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
+            for (x, y) in a.iter().zip(&b) {
+                max_rel = max_rel.max((x - y).abs() / scale);
+            }
+            assert!(a.iter().any(|x| *x != 0.0), "a factor got a zero gradient");
+        }
+        assert!(max_rel < 1e-4, "qwen grad max rel {max_rel:.2e}");
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
     }
 
     /// The bf16-GPU vs f32-CPU trap, on the CPU lane: candle's CPU backend has no BF16 matmul, so

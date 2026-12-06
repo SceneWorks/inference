@@ -14,6 +14,7 @@ use candle_gen::candle_core::{DType, Device, Result, Tensor, TensorId, D};
 use candle_gen::candle_nn::ops::{softmax, softmax_last_dim};
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::runtime::CancelFlag;
+use candle_gen::train::block_swap::{tensor_bytes, HostBlockWindow, SwappableBlock};
 use candle_gen::train::gradient_checkpoint::Segment;
 use candle_gen::train::lora::AdaptLoraHost;
 use candle_gen::train::projection::FrozenProjectionPack;
@@ -265,6 +266,44 @@ struct Attention {
     num_heads: usize,
     head_dim: usize,
     eps: f64,
+}
+
+impl Attention {
+    fn base_weight_bytes(&self) -> u64 {
+        self.to_q
+            .base_weight_bytes()
+            .saturating_add(self.to_k.base_weight_bytes())
+            .saturating_add(self.to_v.base_weight_bytes())
+            .saturating_add(self.to_out.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.norm_q))
+            .saturating_add(tensor_bytes(&self.norm_k))
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            projection_pack: None,
+            to_q: self.to_q.copy_base_to_device(device)?,
+            to_k: self.to_k.copy_base_to_device(device)?,
+            to_v: self.to_v.copy_base_to_device(device)?,
+            to_out: self.to_out.copy_base_to_device(device)?,
+            norm_q: self.norm_q.to_device(device)?,
+            norm_k: self.norm_k.to_device(device)?,
+            num_heads: self.num_heads,
+            head_dim: self.head_dim,
+            eps: self.eps,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.projection_pack = None;
+        self.to_q.offload_frozen_base_to_host()?;
+        self.to_k.offload_frozen_base_to_host()?;
+        self.to_v.offload_frozen_base_to_host()?;
+        self.to_out.offload_frozen_base_to_host()?;
+        self.norm_q = self.norm_q.to_device(&Device::Cpu)?;
+        self.norm_k = self.norm_k.to_device(&Device::Cpu)?;
+        Ok(())
+    }
 }
 
 /// Request-scoped K/V heads for one block's cross-attention.  These depend only on the projected
@@ -660,6 +699,25 @@ impl Ffn {
         f(&format!("{prefix}.net.2"), &mut self.out)?;
         Ok(())
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.proj
+            .base_weight_bytes()
+            .saturating_add(self.out.base_weight_bytes())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            proj: self.proj.copy_base_to_device(device)?,
+            out: self.out.copy_base_to_device(device)?,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.proj.offload_frozen_base_to_host()?;
+        self.out.offload_frozen_base_to_host()?;
+        Ok(())
+    }
 }
 
 pub(crate) struct Block {
@@ -670,6 +728,39 @@ pub(crate) struct Block {
     attn2: Attention,
     ffn: Ffn,
     eps: f64,
+}
+
+impl SwappableBlock for Block {
+    fn base_weight_bytes(&self) -> u64 {
+        tensor_bytes(&self.scale_shift_table)
+            .saturating_add(self.attn1.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.norm2_w))
+            .saturating_add(tensor_bytes(&self.norm2_b))
+            .saturating_add(self.attn2.base_weight_bytes())
+            .saturating_add(self.ffn.base_weight_bytes())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> candle_gen::Result<Self> {
+        Ok(Self {
+            scale_shift_table: self.scale_shift_table.to_device(device)?,
+            attn1: self.attn1.stage_to_device(device)?,
+            norm2_w: self.norm2_w.to_device(device)?,
+            norm2_b: self.norm2_b.to_device(device)?,
+            attn2: self.attn2.stage_to_device(device)?,
+            ffn: self.ffn.stage_to_device(device)?,
+            eps: self.eps,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        self.scale_shift_table = self.scale_shift_table.to_device(&Device::Cpu)?;
+        self.attn1.offload_base_to_host()?;
+        self.norm2_w = self.norm2_w.to_device(&Device::Cpu)?;
+        self.norm2_b = self.norm2_b.to_device(&Device::Cpu)?;
+        self.attn2.offload_base_to_host()?;
+        self.ffn.offload_base_to_host()?;
+        Ok(())
+    }
 }
 
 impl Block {
@@ -1173,6 +1264,53 @@ impl WanTransformer {
             .iter()
             .map(|blk| -> Segment<'a> {
                 Box::new(move |st: &[Tensor]| {
+                    Ok(vec![blk.forward_with_context(
+                        &st[0], &ctx.temb6, context, cos, sin,
+                    )?])
+                })
+            })
+            .collect()
+    }
+
+    /// Borrow the resident/host block slice for shared trainer block-swap planning (`SW-7433`).
+    pub(crate) fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    /// Mutable access to the block slice for host offload / device restore (`SW-7433`).
+    pub(crate) fn blocks_mut(&mut self) -> &mut [Block] {
+        &mut self.blocks
+    }
+
+    /// Approximate frozen trunk weight bytes (embedders, time/text projections, output head)
+    /// that stay device-resident when blocks stream 1 at a time (`SW-7433`).
+    pub fn trunk_weight_bytes(&self) -> u64 {
+        tensor_bytes(&self.patch_w)
+            .saturating_add(tensor_bytes(&self.patch_b))
+            .saturating_add(self.text_l1.base_weight_bytes())
+            .saturating_add(self.text_l2.base_weight_bytes())
+            .saturating_add(self.time_l1.base_weight_bytes())
+            .saturating_add(self.time_l2.base_weight_bytes())
+            .saturating_add(self.time_proj.base_weight_bytes())
+            .saturating_add(self.proj_out.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.scale_shift_table))
+    }
+
+    /// Per-block checkpoint segments driven through [`HostBlockWindow`] so frozen blocks stage
+    /// 1 at a time onto device during forward and reverse-order backward (`SW-7433`).
+    pub(crate) fn main_block_segments_windowed<'a>(
+        window: &'a HostBlockWindow<'a, Block>,
+        ctx: &'a MainCtx,
+        context: &'a Tensor,
+        cos: &'a Tensor,
+        sin: &'a Tensor,
+    ) -> Vec<Segment<'a>> {
+        (0..window.len())
+            .map(|layer| -> Segment<'a> {
+                Box::new(move |st: &[Tensor]| {
+                    let blk = window
+                        .stage_block(layer)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
                     Ok(vec![blk.forward_with_context(
                         &st[0], &ctx.temb6, context, cos, sin,
                     )?])

@@ -400,6 +400,7 @@ fn adapter_model(
             packs: candle_gen_iris::train::model::prepare_adapter_projection_packs(&mut base)
                 .unwrap(),
             base,
+            host_blocks: None,
         },
     };
     (model, params, init, owner)
@@ -471,6 +472,7 @@ fn adapter_case(kind_name: &str, opt_kind: OptimizerKind, tol: f32) {
                 targets: targets.clone(),
                 base: base.clone(),
                 packs: BTreeMap::new(),
+                host_blocks: None,
             },
         }
     } else {

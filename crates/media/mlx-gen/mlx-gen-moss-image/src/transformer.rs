@@ -72,6 +72,9 @@ struct Norm {
     weight: Array,
 }
 impl Norm {
+    fn bytes(&self) -> u64 {
+        self.weight.nbytes() as u64
+    }
     fn load(w: &Weights, key: &str, n: i32) -> Result<Self> {
         Ok(Self {
             weight: shaped(w, key, &[n])?,
@@ -121,6 +124,10 @@ impl Projection {
     }
     fn dtype(&self) -> Dtype {
         self.native_compute.unwrap_or_else(|| self.weight.dtype())
+    }
+    fn base_weight_bytes(&self) -> u64 {
+        (self.weight.nbytes() as u64)
+            .saturating_add(self.bias.as_ref().map_or(0, |b| b.nbytes() as u64))
     }
     pub(crate) fn forward(&self, x: &Array) -> Result<Array> {
         let cast = x.as_dtype(self.dtype())?;
@@ -455,9 +462,21 @@ impl TextBlock {
         };
         Ok(add(&x, self.down.forward(&activated)?)?)
     }
+    fn base_weight_bytes(&self) -> u64 {
+        self.n1
+            .bytes()
+            .saturating_add(self.n2.bytes())
+            .saturating_add(self.qn.bytes())
+            .saturating_add(self.kn.bytes())
+            .saturating_add(self.qkv.base_weight_bytes())
+            .saturating_add(self.proj.base_weight_bytes())
+            .saturating_add(self.up.base_weight_bytes())
+            .saturating_add(self.gate.base_weight_bytes())
+            .saturating_add(self.down.base_weight_bytes())
+    }
 }
 #[derive(Clone)]
-struct Block {
+pub(crate) struct Block {
     n1: Norm,
     n2: Norm,
     qn: Norm,
@@ -611,6 +630,124 @@ impl Block {
             multiply(self.projections[5].forward(&situ(&hidden, &gate)?)?, m(5)?)?,
         )?)
     }
+
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        let projs: u64 = self
+            .projections
+            .iter()
+            .map(Projection::base_weight_bytes)
+            .sum();
+        self.n1
+            .bytes()
+            .saturating_add(self.n2.bytes())
+            .saturating_add(self.qn.bytes())
+            .saturating_add(self.kn.bytes())
+            .saturating_add(projs)
+    }
+
+    pub(crate) fn cast(&mut self, dtype: Dtype, cancel: &CancelFlag) -> Result<()> {
+        for norm in [&mut self.n1, &mut self.n2, &mut self.qn, &mut self.kn] {
+            check(cancel)?;
+            norm.weight = norm.weight.as_dtype(dtype)?;
+        }
+        for p in &mut self.projections {
+            check(cancel)?;
+            p.cast(dtype)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_training_adapter(
+        &mut self,
+        index: usize,
+        adapter: &mlx_gen::train::lora::TrainAdapter,
+        params: &mlx_gen::train::lora::LoraParams,
+        alpha: f32,
+        rank: f32,
+    ) -> Result<()> {
+        if !rank.is_finite() || rank <= 0. || !alpha.is_finite() {
+            return Err(Error::Unsupported(
+                "MOSS training adapter scaling is invalid".into(),
+            ));
+        }
+        let prefix = format!("layers.{index}.proj.");
+        match adapter {
+            mlx_gen::train::lora::TrainAdapter::Lora { targets } => {
+                for t in targets {
+                    if let Some(name) = t.path.strip_prefix(&prefix) {
+                        if let Some(slot) = ["q", "k", "v", "o", "ffn_up_gate", "ffn_down"]
+                            .iter()
+                            .position(|n| *n == name)
+                        {
+                            self.projections[slot].lokr.clear();
+                        }
+                    }
+                }
+                struct BlockHost<'a> {
+                    index: usize,
+                    block: &'a mut Block,
+                }
+                impl AdaptableHost for BlockHost<'_> {
+                    fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+                        match path {
+                            ["layers", idx, "proj", name]
+                                if idx.parse::<usize>().ok() == Some(self.index) =>
+                            {
+                                let slot = ["q", "k", "v", "o", "ffn_up_gate", "ffn_down"]
+                                    .iter()
+                                    .position(|n| n == name)?;
+                                self.block.projections.get_mut(slot).map(|p| &mut p.custom)
+                            }
+                            _ => None,
+                        }
+                    }
+                    fn adaptable_paths(&self) -> Vec<String> {
+                        ["q", "k", "v", "o", "ffn_up_gate", "ffn_down"]
+                            .into_iter()
+                            .map(|name| format!("layers.{}.proj.{name}", self.index))
+                            .collect()
+                    }
+                    fn lycoris_dtype(&self) -> Dtype {
+                        Dtype::Float32
+                    }
+                }
+                let mut host = BlockHost { index, block: self };
+                for t in targets {
+                    if t.path.starts_with(&prefix) {
+                        mlx_gen::train::lora::install_training_lora_as(
+                            &mut host,
+                            params,
+                            std::slice::from_ref(t),
+                            alpha,
+                            Some(Dtype::Float32),
+                        )?;
+                    }
+                }
+            }
+            mlx_gen::train::lora::TrainAdapter::Lokr { .. } => {
+                for path in adapter.paths() {
+                    let Some(name) = path.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    let slot = ["q", "k", "v", "o", "ffn_up_gate", "ffn_down"]
+                        .iter()
+                        .position(|n| *n == name)
+                        .ok_or_else(|| Error::Msg("MOSS training path disappeared".into()))?;
+                    let projection = &mut self.projections[slot];
+                    let mut group = std::collections::BTreeMap::new();
+                    for suffix in mlx_gen::gen_core::weightsmeta::LOKR_SUFFIXES {
+                        if let Some(array) = params.get(format!("{path}{suffix}").as_str()) {
+                            group.insert(suffix.trim_start_matches('.').to_owned(), array.clone());
+                        }
+                    }
+                    let lokr = Lokr::from_group(&group, projection.weight.shape(), alpha / rank)?;
+                    projection.custom.set_training_adapters(Vec::new());
+                    projection.lokr = vec![lokr];
+                }
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Transformer {
@@ -657,6 +794,208 @@ impl Transformer {
             blocks,
             g,
         })
+    }
+
+    pub(crate) fn geometry(&self) -> &Geometry {
+        &self.g
+    }
+
+    pub(crate) fn has_resident_blocks(&self) -> bool {
+        !self.blocks.is_empty()
+    }
+
+    pub(crate) fn block_weight_bytes(&self) -> Vec<u64> {
+        self.blocks.iter().map(Block::base_weight_bytes).collect()
+    }
+
+    pub(crate) fn trunk_weight_bytes(&self) -> u64 {
+        let text_blocks: u64 = self
+            .text_blocks
+            .iter()
+            .map(TextBlock::base_weight_bytes)
+            .sum();
+        self.video
+            .base_weight_bytes()
+            .saturating_add(self.text.base_weight_bytes())
+            .saturating_add(text_blocks)
+            .saturating_add(self.time1.base_weight_bytes())
+            .saturating_add(self.time2.base_weight_bytes())
+            .saturating_add(self.modulation.base_weight_bytes())
+            .saturating_add(self.head.base_weight_bytes())
+            .saturating_add(self.norm.bytes())
+            .saturating_add(self.output.base_weight_bytes())
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    pub(crate) fn block_residency_plan(
+        &self,
+        cfg: &mlx_gen::TrainingConfig,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        mlx_gen::train::block_swap::plan_block_residency(
+            cfg,
+            self.trunk_weight_bytes(),
+            self.block_weight_bytes(),
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    /// Release resident transformer blocks for 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn release_blocks_for_streaming(&mut self) {
+        self.blocks.clear();
+        mlx_rs::memory::clear_cache();
+    }
+
+    /// Reload all transformer blocks from disk (e.g. before resident preview rendering).
+    pub(crate) fn restore_blocks_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+        dtype: Dtype,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        let view = source.open_view()?;
+        let mut blocks = Vec::with_capacity(self.g.layers);
+        for i in 0..self.g.layers {
+            check(cancel)?;
+            let mut blk = Block::load(&view, i, &self.g)?;
+            blk.cast(dtype, cancel)?;
+            blocks.push(blk);
+        }
+        self.blocks = blocks;
+        self.materialize_owned(cancel)
+    }
+
+    /// Load a single transformer block from lazy disk weights (or clone resident block `index`).
+    pub(crate) fn load_streamed_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        index: usize,
+        dtype: Dtype,
+        cancel: &CancelFlag,
+    ) -> Result<Block> {
+        if let Some(src) = source {
+            let view = src.open_view()?;
+            let mut blk = Block::load(&view, index, &self.g)?;
+            blk.cast(dtype, cancel)?;
+            Ok(blk)
+        } else {
+            self.blocks.get(index).cloned().ok_or_else(|| {
+                Error::Msg(format!(
+                    "MOSS block {index} unavailable: resident blocks released without lazy source"
+                ))
+            })
+        }
+    }
+
+    /// Compute trunk pre-block activations `(x, rope, modulation, head, h, w, video_len)` for
+    /// 1-block-window streamed training (`SW-7433`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn train_pre_blocks(
+        &self,
+        latents: &Array,
+        time_val: f32,
+        context: &Array,
+        cancel: &CancelFlag,
+    ) -> Result<(Array, Array, Array, Array, i32, i32, i32)> {
+        check(cancel)?;
+        let g = &self.g;
+        let shape = latents.shape();
+        if shape.len() != 4 || shape[0] != 1 || shape[1] != g.channels {
+            return Err(Error::Msg(
+                "MOSS streamed training latent shape mismatch".into(),
+            ));
+        }
+        let (h, w) = (shape[2], shape[3]);
+        let video_len = h * w;
+        let features = if g.freq == 256 {
+            moss_time_features(time_val)?.to_vec()
+        } else {
+            let half = g.freq / 2;
+            let mut f = Vec::with_capacity(g.freq as usize);
+            for sin in [false, true] {
+                for i in 0..half {
+                    let phase = time_val as f64 * 10000_f64.powf(-(i as f64) / half as f64);
+                    f.push(if sin {
+                        phase.sin() as f32
+                    } else {
+                        phase.cos() as f32
+                    });
+                }
+            }
+            f
+        };
+        let time = self
+            .time1
+            .forward(&Array::from_slice(&features, &[1, g.freq]))?;
+        let time = self
+            .time2
+            .forward(&ordinary_time_silu(&time, true)?)?
+            .as_dtype(Dtype::Float32)?;
+        let modulation = self.modulation.forward(&time)?.reshape(&[1, 6, g.dim])?;
+        let head = self.head.forward(&time)?.reshape(&[1, 2, g.dim])?;
+        let video = slice_axis(latents, 0, 0, 1)?
+            .transpose_axes(&[0, 2, 3, 1])?
+            .reshape(&[1, video_len, g.channels])?;
+        let video = self.video.forward(&video)?;
+        let context_len = context.shape()[1];
+        let rope = rope(h, w, context_len, g.dim / g.heads)?.as_dtype(video.dtype())?;
+        let text_rope = slice_axis(&rope, 1, video_len, context_len)?;
+        let mut text = self.text.forward(context)?;
+        for block in &self.text_blocks {
+            check(cancel)?;
+            text = block.forward(&text, &text_rope, g, cancel, true)?;
+        }
+        let x = concatenate_axis(&[&video, &text], 1)?;
+        Ok((x, rope, modulation, head, h, w, video_len))
+    }
+
+    /// Compute trunk post-block velocity prediction from the final block hidden state (`SW-7433`).
+    pub(crate) fn train_post_blocks(
+        &self,
+        x: &Array,
+        head: &Array,
+        h: i32,
+        w: i32,
+        video_len: i32,
+    ) -> Result<Array> {
+        let g = &self.g;
+        let x = self
+            .norm
+            .forward(&slice_axis(x, 1, 0, video_len)?.as_dtype(self.norm.weight.dtype())?)?;
+        let scale_head = slice_axis(head, 1, 1, 1)?;
+        let shift_head = slice_axis(head, 1, 0, 1)?;
+        let x = add(
+            multiply(x, add(&scale_head, constant(1.0, head.dtype())?)?)?,
+            shift_head,
+        )?;
+        Ok(self
+            .output
+            .forward(&x)?
+            .reshape(&[1, h, w, g.channels])?
+            .transpose_axes(&[0, 3, 1, 2])?)
+    }
+
+    /// Execute one streamed transformer block with its block-local trainable adapter factors
+    /// installed (`SW-7433`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_block(
+        index: usize,
+        block: &mut Block,
+        state: &[Array],
+        rope: &Array,
+        modulation: &Array,
+        g: &Geometry,
+        adapter: &mlx_gen::train::lora::TrainAdapter,
+        block_params: &mlx_gen::train::lora::LoraParams,
+        alpha: f32,
+        rank: f32,
+        cancel: &CancelFlag,
+    ) -> Result<Vec<Array>> {
+        block.install_training_adapter(index, adapter, block_params, alpha, rank)?;
+        let out = block.forward(&state[0], rope, modulation, g, cancel, true, None)?;
+        Ok(vec![out])
     }
     fn projection_mut(&mut self, path: &[&str]) -> Option<&mut Projection> {
         match path {

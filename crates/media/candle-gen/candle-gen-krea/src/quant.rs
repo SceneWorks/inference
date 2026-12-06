@@ -289,6 +289,34 @@ impl QLinear {
         }
     }
 
+    /// Frozen base weight bytes held by this projection (`SW-7433`).
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        match self {
+            Self::Adapt(linear) => linear.base_weight_bytes(),
+            Self::Nvfp4(_) | Self::Probed(_) => 0,
+        }
+    }
+
+    /// Offload frozen base weights to host CPU while keeping trainable adapter `Var`s resident on
+    /// the training device (`SW-7433`).
+    pub(crate) fn offload_frozen_base_to_host(&mut self) -> Result<()> {
+        match self {
+            Self::Adapt(linear) => linear.offload_frozen_base_to_host(),
+            Self::Nvfp4(_) | Self::Probed(_) => Ok(()),
+        }
+    }
+
+    /// Copy the frozen base onto `device` while sharing any device-resident trainable adapter `Var`s
+    /// (`SW-7433`).
+    pub(crate) fn copy_base_to_device(&self, device: &Device) -> Result<Self> {
+        match self {
+            Self::Adapt(linear) => Ok(Self::Adapt(linear.copy_base_to_device(device)?)),
+            Self::Nvfp4(_) | Self::Probed(_) => candle_gen::candle_core::bail!(
+                "Krea training block swap requires dense/adaptable projections"
+            ),
+        }
+    }
+
     /// The NVFP4 leg, when this projection is served through [`candle_gen::quant::Nvfp4Linear`] — the
     /// accounting seam [`crate::transformer::Krea2Transformer::nvfp4_report`] walks for SC#6/SC#4.
     pub(crate) fn nvfp4(&self) -> Option<&candle_gen::quant::Nvfp4Linear> {

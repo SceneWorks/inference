@@ -98,16 +98,35 @@ impl AdapterTarget {
     }
 }
 
+fn iris_block_slot(key: &str, trunk_depth: usize, pixel_depth: usize) -> Option<usize> {
+    if let Some(rest) = key.strip_prefix("blocks.") {
+        let idx: usize = rest.split_once('.')?.0.parse().ok()?;
+        return (idx < trunk_depth).then_some(idx);
+    }
+    if let Some(rest) = key.strip_prefix("pixel_blocks.") {
+        let idx: usize = rest.split_once('.')?.0.parse().ok()?;
+        return (idx < pixel_depth).then_some(trunk_depth + idx);
+    }
+    None
+}
+
+fn array_bytes(a: &Array) -> u64 {
+    a.nbytes() as u64
+}
+
 /// What a run trains.
 pub enum Trainable {
     /// Every backbone tensor (the trainable map holds them all, f32).
     Full,
     /// Factors over frozen Linears; `base` holds every backbone tensor at the provider's load
-    /// dtypes (matrices in the compute dtype, vectors f32).
+    /// dtypes (matrices in the compute dtype, vectors f32). When `block_source` is `Some`, all
+    /// `blocks.*` and `pixel_blocks.*` tensors have been released from `base` and are streamed
+    /// 1 block at a time (`SW-7433`).
     Adapter {
         kind: AdapterKind,
         targets: Vec<AdapterTarget>,
         base: HashMap<String, Array>,
+        block_source: Option<mlx_gen::train::block_swap::LazyBlockWeights>,
     },
 }
 
@@ -211,14 +230,28 @@ impl TrainModel {
                 kind,
                 targets,
                 base,
+                block_source,
             } => {
+                let mut full_base = base.clone();
+                if let Some(src) = block_source {
+                    let view = src.open_view()?;
+                    for k in view.keys() {
+                        if !full_base.contains_key(k) {
+                            if let Some(a) = view.get(k) {
+                                full_base.insert(k.to_owned(), provider_dtype(k, a, self.compute)?);
+                            }
+                        }
+                    }
+                }
                 let mut linears = BTreeMap::new();
                 let mut adapted = BTreeSet::new();
                 for t in targets {
-                    let w = base.get(&format!("{}.weight", t.path)).ok_or_else(|| {
-                        Error::Msg(format!("iris adapter: base has no {}.weight", t.path))
-                    })?;
-                    let bias = base
+                    let w = full_base
+                        .get(&format!("{}.weight", t.path))
+                        .ok_or_else(|| {
+                            Error::Msg(format!("iris adapter: base has no {}.weight", t.path))
+                        })?;
+                    let bias = full_base
                         .get(&format!("{}.bias", t.path))
                         .map(|b| b.as_dtype(self.compute))
                         .transpose()?;
@@ -229,13 +262,173 @@ impl TrainModel {
                 }
                 let adapted = AdaptedLinears::new(linears, adapted);
                 IrisDiT::from_weights_adapted(
-                    &Weights::from_map(base.clone()),
+                    &Weights::from_map(full_base),
                     &self.cfg,
                     self.compute,
                     Some(&adapted),
                 )
             }
         }
+    }
+
+    /// Frozen trunk bytes and per-block frozen base bytes across all trunk + pixel blocks
+    /// (`SW-7433`). Returns `None` for full fine-tune runs.
+    pub fn block_residency_weights(&self) -> Option<(u64, Vec<u64>)> {
+        let Trainable::Adapter { base, .. } = &self.trainable else {
+            return None;
+        };
+        let total = self.cfg.depth + self.cfg.pixel.depth;
+        let mut trunk = 0u64;
+        let mut per_block = vec![0u64; total];
+        for (k, v) in base {
+            let bytes = array_bytes(v);
+            if let Some(slot) = iris_block_slot(k, self.cfg.depth, self.cfg.pixel.depth) {
+                per_block[slot] = per_block[slot].saturating_add(bytes);
+            } else {
+                trunk = trunk.saturating_add(bytes);
+            }
+        }
+        Some((trunk, per_block))
+    }
+
+    /// Plan training block residency (`Resident` vs `Streamed1Block`) for Iris adapter training
+    /// (`SW-7433`).
+    pub fn plan_block_residency(
+        &self,
+        cfg: &mlx_gen::gen_core::TrainingConfig,
+        checkpointed: bool,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let (trunk, per_block) = self.block_residency_weights().unwrap_or((0, Vec::new()));
+        let mut effective_cfg = cfg.clone();
+        effective_cfg.gradient_checkpointing = checkpointed;
+        effective_cfg.full_finetune = matches!(self.trainable, Trainable::Full);
+        mlx_gen::train::block_swap::plan_block_residency(
+            &effective_cfg,
+            trunk,
+            per_block,
+            0,
+            budget_bytes,
+        )
+    }
+
+    /// Release all `blocks.*` and `pixel_blocks.*` tensors from `base` and arm lazy 1-block-window
+    /// streaming backed by `source` (`SW-7433`).
+    pub fn enable_streamed_1_block(
+        &mut self,
+        source: mlx_gen::train::block_swap::LazyBlockWeights,
+    ) -> usize {
+        let Trainable::Adapter {
+            base, block_source, ..
+        } = &mut self.trainable
+        else {
+            return 0;
+        };
+        let before = base.len();
+        base.retain(|k, _| iris_block_slot(k, self.cfg.depth, self.cfg.pixel.depth).is_none());
+        let removed = before.saturating_sub(base.len());
+        *block_source = Some(source);
+        mlx_rs::memory::clear_cache();
+        removed
+    }
+
+    /// Whether 1-block-window streaming is armed on this adapter model (`SW-7433`).
+    pub fn is_block_swapped(&self) -> bool {
+        matches!(
+            &self.trainable,
+            Trainable::Adapter {
+                block_source: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn dit_deferred_trunk(&self, trainable: &HashMap<Rc<str>, Array>) -> Result<IrisDiT> {
+        let Trainable::Adapter {
+            kind,
+            targets,
+            base,
+            ..
+        } = &self.trainable
+        else {
+            return self.dit(trainable);
+        };
+        let mut linears = BTreeMap::new();
+        let mut adapted = BTreeSet::new();
+        for t in targets {
+            if iris_block_slot(&t.path, self.cfg.depth, self.cfg.pixel.depth).is_none() {
+                let w = base.get(&format!("{}.weight", t.path)).ok_or_else(|| {
+                    Error::Msg(format!("iris adapter: base has no {}.weight", t.path))
+                })?;
+                let bias = base
+                    .get(&format!("{}.bias", t.path))
+                    .map(|b| b.as_dtype(self.compute))
+                    .transpose()?;
+                let mut lin = AdaptableLinear::dense(w.as_dtype(self.compute)?, bias);
+                lin.set_adapters(vec![provider_adapter(self.compute, *kind, t, trainable)?]);
+                linears.insert(t.path.clone(), lin);
+                adapted.insert(t.path.clone());
+            }
+        }
+        let adapted = (!linears.is_empty()).then(|| AdaptedLinears::new(linears, adapted));
+        IrisDiT::from_weights_deferred_trunk(
+            &Weights::from_map(base.clone()),
+            &self.cfg,
+            self.compute,
+            adapted.as_ref(),
+        )
+    }
+
+    fn load_streamed_block_weights(
+        &self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+        prefix: &str,
+    ) -> Result<HashMap<String, Array>> {
+        let mut view = source.open_view()?;
+        let keys: Vec<String> = view
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .map(str::to_owned)
+            .collect();
+        let mut out = HashMap::with_capacity(keys.len());
+        for k in keys {
+            if let Some(a) = view.get(&k) {
+                out.insert(k.clone(), provider_dtype(&k, a, self.compute)?);
+            }
+        }
+        view.materialize_accessed()?;
+        view.remove_accessed();
+        Ok(out)
+    }
+
+    fn block_adapted(
+        &self,
+        block_weights: &HashMap<String, Array>,
+        prefix: &str,
+        trainable: &HashMap<Rc<str>, Array>,
+    ) -> Result<Option<AdaptedLinears>> {
+        let Trainable::Adapter { kind, targets, .. } = &self.trainable else {
+            return Ok(None);
+        };
+        let mut linears = BTreeMap::new();
+        let mut adapted = BTreeSet::new();
+        for t in targets {
+            if !t.path.starts_with(prefix) {
+                continue;
+            }
+            let w = block_weights
+                .get(&format!("{}.weight", t.path))
+                .ok_or_else(|| Error::Msg(format!("iris block swap: missing {}.weight", t.path)))?;
+            let bias = block_weights
+                .get(&format!("{}.bias", t.path))
+                .map(|b| b.as_dtype(self.compute))
+                .transpose()?;
+            let mut lin = AdaptableLinear::dense(w.as_dtype(self.compute)?, bias);
+            lin.set_adapters(vec![provider_adapter(self.compute, *kind, t, trainable)?]);
+            linears.insert(t.path.clone(), lin);
+            adapted.insert(t.path.clone());
+        }
+        Ok((!linears.is_empty()).then(|| AdaptedLinears::new(linears, adapted)))
     }
 }
 
@@ -502,6 +695,7 @@ impl TrainModel {
                 kind,
                 targets,
                 base,
+                ..
             } => {
                 let factors: HashMap<Rc<str>, Array> = keys
                     .iter()
@@ -841,6 +1035,18 @@ pub fn loss_and_grads_ext(
     repa: Option<&RepaTargets>,
     grad_scale: f32,
 ) -> Result<(f32, Option<f32>, Params)> {
+    if let Trainable::Adapter {
+        block_source: Some(src),
+        ..
+    } = &model.trainable
+    {
+        if extras.ac.active() {
+            let (flow, rl, grads, _diag) = loss_and_grads_streamed(
+                model, src, trainable, batch, obj, extras, repa, grad_scale,
+            )?;
+            return Ok((flow, rl, grads));
+        }
+    }
     let loss_fn = |p: HashMap<Rc<str>, Array>, _: i32| -> mlx_rs::error::Result<Vec<Array>> {
         let (flow, rl) = forward_losses(model, &p, batch, obj, extras, repa).map_err(to_exc)?;
         let total = match (&rl, &extras.repa) {
@@ -869,6 +1075,217 @@ pub fn loss_and_grads_ext(
     Ok((super::scalar_f32(&flow)?, rl, grads))
 }
 
+/// 1-block-window streamed checkpointed forward + reverse-order VJP backward for Iris adapter
+/// training (`SW-7433`): keeps at most 1 frozen trunk or pixel block materialized on device at
+/// a time while all trainable adapter factors stay resident.
+#[allow(clippy::too_many_arguments)]
+pub fn loss_and_grads_streamed(
+    model: &TrainModel,
+    source: &mlx_gen::train::block_swap::LazyBlockWeights,
+    trainable: &Params,
+    batch: &StepBatch,
+    obj: &FlowObjective,
+    extras: &TrainExtras,
+    repa: Option<&RepaTargets>,
+    grad_scale: f32,
+) -> Result<(
+    f32,
+    Option<f32>,
+    Params,
+    mlx_gen::train::block_swap::BlockSwapDiagnostics,
+)> {
+    let cfg = &model.cfg;
+    let trunk_depth = cfg.depth;
+    let pixel_depth = cfg.pixel.depth;
+    let total_blocks = trunk_depth + pixel_depth;
+
+    let one_minus = Array::from_f32(1.0).subtract(&batch.sigma)?;
+    let x_t = one_minus
+        .multiply(&batch.x0)?
+        .add(&batch.sigma.multiply(&batch.noise)?)?;
+    let target = batch.noise.subtract(&batch.x0)?;
+    let sh = x_t.shape();
+    let (b_dim, h_dim, w_dim) = (sh[0], sh[2], sh[3]);
+    let p = cfg.patch_size as i32;
+    let (hp, wp) = (h_dim / p, w_dim / p);
+
+    let dit = model.dit_deferred_trunk(trainable)?;
+    let emb = dit.embed_body(&x_t, &batch.t)?;
+    let y0 = dit.text_positions(&dit.text_adapter(&TextBatch {
+        states: &batch.states,
+        mask: &batch.masks,
+    })?)?;
+    let n_txt = y0.shape()[1];
+    let mut pre_arrays = vec![&emb.s, &y0, &emb.t_emb, &emb.core_img];
+    if let Some(ref ct) = emb.core_txt {
+        pre_arrays.push(ct);
+    }
+    materialize_all(pre_arrays)?;
+
+    let tctx = dit.trunk_ctx(hp, wp, n_txt, mlx_gen::AttentionPlan::UNBOUNDED);
+    let pctx = dit.pixel_ctx(b_dim, hp, wp, mlx_gen::AttentionPlan::UNBOUNDED);
+
+    let mut prefixes: Vec<String> = Vec::with_capacity(total_blocks);
+    for i in 0..trunk_depth {
+        prefixes.push(format!("blocks.{i}."));
+    }
+    for j in 0..pixel_depth {
+        prefixes.push(format!("pixel_blocks.{j}."));
+    }
+    let (block_slices, residual_slice) =
+        mlx_gen::train::block_swap::partition_params_by_prefix(trainable, &prefixes);
+
+    let mut tail_slice = mlx_gen::train::block_swap::BlockParamSlice::default();
+    let mut upstream_slice = mlx_gen::train::block_swap::BlockParamSlice::default();
+    for key in residual_slice.keys {
+        if key.starts_with(PROJECTOR_PREFIX) || key.starts_with("final_layer.") {
+            tail_slice.keys.push(key);
+        } else {
+            upstream_slice.keys.push(key);
+        }
+    }
+
+    let capture_layer = extras.repa.as_ref().map(|r| r.layer);
+    let flow_val = std::cell::Cell::new(0.0f32);
+    let repa_val = std::cell::Cell::new(None::<f32>);
+
+    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp(
+        total_blocks,
+        vec![emb.s.clone(), y0.clone()],
+        trainable,
+        &block_slices,
+        &tail_slice,
+        true,
+        |layer| model.load_streamed_block_weights(source, &prefixes[layer]),
+        |layer, block_weights, state, bparams| {
+            let prefix = &prefixes[layer];
+            let adapted = model
+                .block_adapted(block_weights, prefix, bparams)
+                .map_err(to_exc)?;
+            let w = Weights::from_map(block_weights.clone());
+            if layer < trunk_depth {
+                let blk =
+                    IrisDiT::load_trunk_block(&w, cfg, model.compute, layer, adapted.as_ref())
+                        .map_err(to_exc)?;
+                let (so, yo) = blk
+                    .run(
+                        &tctx,
+                        &state[0],
+                        &state[1],
+                        &emb.core_img,
+                        emb.core_txt.as_ref(),
+                    )
+                    .map_err(to_exc)?;
+                let captured = if capture_layer == Some(layer + 1) {
+                    Some(so.clone())
+                } else {
+                    state.get(2).cloned()
+                };
+                if layer + 1 == trunk_depth {
+                    let (s_cond, pixels0) = dit
+                        .pixel_embed_body(&x_t, &emb.t_emb, &so)
+                        .map_err(to_exc)?;
+                    let mut next = vec![pixels0, s_cond];
+                    if let Some(c) = captured {
+                        next.push(c);
+                    }
+                    Ok(next)
+                } else {
+                    let mut next = vec![so, yo];
+                    if let Some(c) = captured {
+                        next.push(c);
+                    }
+                    Ok(next)
+                }
+            } else {
+                let pix_idx = layer - trunk_depth;
+                let blk =
+                    IrisDiT::load_pixel_block(&w, cfg, model.compute, pix_idx, adapted.as_ref())
+                        .map_err(to_exc)?;
+                let pixels = blk.run(&pctx, &state[0], &state[1]).map_err(to_exc)?;
+                let mut next = vec![pixels, state[1].clone()];
+                if let Some(c) = state.get(2) {
+                    next.push(c.clone());
+                }
+                Ok(next)
+            }
+        },
+        |final_state, tail_params| {
+            let pred_raw = dit
+                .output_body(&final_state[0], b_dim, h_dim, w_dim)
+                .map_err(to_exc)?;
+            let pred = match obj.prediction {
+                Prediction::Velocity => pred_raw,
+                Prediction::Clean => {
+                    let floor = Array::from_f32(obj.x_pred_sigma_min as f32);
+                    x_t.subtract(&pred_raw)?
+                        .divide(&maximum(&batch.sigma, &floor)?)?
+                }
+            };
+            let err = pred.subtract(&target)?.square()?;
+            let flow = mean_axes(&err, &[1, 2, 3], false)?.mean(None)?;
+            let repa_l = match (&extras.repa, repa) {
+                (Some(plan), Some(t)) => {
+                    let feats = final_state.get(2).ok_or_else(|| {
+                        to_exc(format!("iris repa: block {} was never reached", plan.layer))
+                    })?;
+                    Some(repa_loss(plan, tail_params, feats, t).map_err(to_exc)?)
+                }
+                (Some(_), None) => {
+                    return Err(to_exc(
+                        "iris repa: the micro-batch carries no teacher targets",
+                    ));
+                }
+                _ => None,
+            };
+            flow_val.set(flow.item::<f32>());
+            if let Some(ref rl) = repa_l {
+                repa_val.set(Some(rl.item::<f32>()));
+            }
+            let total = match (&repa_l, &extras.repa) {
+                (Some(r), Some(plan)) => {
+                    flow.add(&r.multiply(Array::from_f32(plan.weight as f32))?)?
+                }
+                _ => flow,
+            };
+            total.multiply(Array::from_f32(grad_scale))
+        },
+    )?;
+
+    let mut grads = out.grads;
+    if !upstream_slice.is_empty() {
+        let up_grads = mlx_gen::train::block_swap::upstream_vjp(
+            trainable,
+            &upstream_slice,
+            &out.input_cotangents,
+            |up_params| {
+                let dit_up = model.dit_deferred_trunk(up_params).map_err(to_exc)?;
+                let emb_up = dit_up.embed_body(&x_t, &batch.t).map_err(to_exc)?;
+                let y_up = dit_up
+                    .text_positions(
+                        &dit_up
+                            .text_adapter(&TextBatch {
+                                states: &batch.states,
+                                mask: &batch.masks,
+                            })
+                            .map_err(to_exc)?,
+                    )
+                    .map_err(to_exc)?;
+                Ok(vec![emb_up.s, y_up])
+            },
+        )?;
+        for (k, v) in up_grads {
+            grads.insert(k, v);
+        }
+    }
+    for (k, v) in trainable {
+        if !grads.contains_key(k) {
+            grads.insert(k.clone(), Array::zeros::<f32>(v.shape())?);
+        }
+    }
+    Ok((flow_val.get(), repa_val.get(), grads, out.diagnostics))
+}
+
 /// PyTorch-default init of the REPA projector (`U(±1/√fan_in)` weights and biases), from MLX's RNG
 /// keyed on `mix_seed(seed, fnv(key))`.
 pub fn init_projector(plan: &RepaPlan, seed: u64) -> Result<Params> {
@@ -882,4 +1299,220 @@ pub fn init_projector(plan: &RepaPlan, seed: u64) -> Result<Params> {
         out.insert(Rc::from(key.as_str()), a);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod block_swap_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// SW-7433 AC2: MLX Iris adapter residency planner selects Resident when budget covers all
+    /// trunk + pixel blocks + trunk, and Streamed1Block (1 block + trunk) under tight budget.
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_iris_1_block_plus_trunk() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-snapshot/iris");
+        let cfg = gen_core_iris::IrisConfig::from_dir(&dir).unwrap().model;
+        let weights = random_init(&cfg, 0, false).unwrap();
+        let base: HashMap<String, Array> = weights
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let model = TrainModel {
+            cfg,
+            compute: Dtype::Float32,
+            trainable: Trainable::Adapter {
+                kind: AdapterKind::Lora {
+                    rank: 2,
+                    alpha: 4.0,
+                },
+                targets: Vec::new(),
+                base,
+                block_source: None,
+            },
+        };
+        let (trunk, blocks) = model.block_residency_weights().unwrap();
+        let max_blk = *blocks.iter().max().unwrap();
+        let all_blks: u64 = blocks.iter().sum();
+        assert!(blocks.len() >= 2 && max_blk > 0 && all_blks > max_blk);
+
+        let train_cfg = mlx_gen::gen_core::TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let resident = model
+            .plan_block_residency(&train_cfg, true, Some(trunk + all_blks + 1024))
+            .unwrap();
+        assert!(!resident.is_streamed());
+        assert_eq!(resident.peak_device_weight_bytes, trunk + all_blks);
+
+        let streamed = model
+            .plan_block_residency(&train_cfg, true, Some(trunk + max_blk + 1))
+            .unwrap();
+        assert!(streamed.is_streamed());
+        assert_eq!(streamed.peak_device_weight_bytes, trunk + max_blk);
+        assert_eq!(streamed.window_blocks, 1);
+    }
+
+    /// SW-7433 AC1: 1-block-window streaming over deferred Iris trunk + pixel blocks backed by
+    /// `LazyBlockWeights` matches resident checkpointed loss and adapter gradients on MLX.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_adapter_matches_resident_checkpointed_grads() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-snapshot/iris");
+        let cfg = gen_core_iris::IrisConfig::from_dir(&dir).unwrap().model;
+        let weights = random_init(&cfg, 7, false).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ckpt_path = tmp.path().join("tiny_iris.safetensors");
+        let pairs: Vec<(String, Array)> = weights
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        save_safetensors_atomic(&ckpt_path, &pairs, &BTreeMap::new()).unwrap();
+
+        let base: HashMap<String, Array> = weights
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let kind = AdapterKind::Lora {
+            rank: 2,
+            alpha: 4.0,
+        };
+        let targets: Vec<AdapterTarget> = base
+            .iter()
+            .filter_map(|(k, v)| {
+                let path = k.strip_suffix(".weight")?;
+                if v.shape().len() == 2
+                    && (path.starts_with("blocks.") || path.starts_with("pixel_blocks."))
+                    && (path.ends_with("proj_x")
+                        || path.ends_with("attn_proj")
+                        || path.ends_with("compress"))
+                {
+                    let sh = v.shape();
+                    Some(AdapterTarget {
+                        path: path.to_owned(),
+                        out_f: sh[0],
+                        in_f: sh[1],
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(!targets.is_empty());
+
+        let mut params = Params::new();
+        for (idx, t) in targets.iter().enumerate() {
+            let a_vals: Vec<f32> = (0..(2 * t.in_f as usize))
+                .map(|j| (((idx * 17 + j * 11) % 19) as f32 - 9.0) * 0.01)
+                .collect();
+            let b_vals: Vec<f32> = (0..(t.out_f as usize * 2))
+                .map(|j| (((idx * 23 + j * 7) % 17) as f32 - 8.0) * 0.01)
+                .collect();
+            params.insert(
+                Rc::from(format!("{}.lora_A.weight", t.path)),
+                Array::from_slice(&a_vals, &[2, t.in_f]),
+            );
+            params.insert(
+                Rc::from(format!("{}.lora_B.weight", t.path)),
+                Array::from_slice(&b_vals, &[t.out_f, 2]),
+            );
+        }
+
+        let mut model = TrainModel {
+            cfg: cfg.clone(),
+            compute: Dtype::Float32,
+            trainable: Trainable::Adapter {
+                kind,
+                targets,
+                base,
+                block_source: None,
+            },
+        };
+        let p = cfg.patch_size as i32;
+        let (h, w) = (p * 2, p * 2);
+        let batch = StepBatch {
+            x0: random::normal::<f32>(
+                &[1, cfg.in_channels as i32, h, w],
+                None,
+                None,
+                Some(&random::key(11).unwrap()),
+            )
+            .unwrap(),
+            noise: random::normal::<f32>(
+                &[1, cfg.in_channels as i32, h, w],
+                None,
+                None,
+                Some(&random::key(12).unwrap()),
+            )
+            .unwrap(),
+            sigma: Array::from_slice(&[0.5f32], &[1, 1, 1, 1]),
+            t: Array::from_slice(&[500.0f32], &[1]),
+            states: random::normal::<f32>(
+                &[
+                    1,
+                    cfg.text_len as i32,
+                    cfg.text_lap_num_layers as i32,
+                    cfg.text_dim as i32,
+                ],
+                None,
+                None,
+                Some(&random::key(13).unwrap()),
+            )
+            .unwrap(),
+            masks: vec![vec![1i32; cfg.text_len]],
+        };
+        let obj = FlowObjective {
+            num_train_timesteps: 1000,
+            shift: 1.0,
+            base_shift: 1.0,
+            shift_law: "fixed".into(),
+            shift_base_tokens: 256,
+            sampler: gen_core_iris::train::TimestepSampler::Uniform,
+            prediction: Prediction::Velocity,
+            x_pred_sigma_min: 0.05,
+        };
+        let extras = TrainExtras {
+            repa: None,
+            ac: AcPolicy::Full,
+        };
+
+        let (loss_res, _, g_res) =
+            loss_and_grads_ext(&model, &params, &batch, &obj, &extras, None, 1.0).unwrap();
+
+        let lazy = mlx_gen::train::block_swap::LazyBlockWeights::from_file(&ckpt_path);
+        let removed = model.enable_streamed_1_block(lazy.clone());
+        assert!(removed > 0 && model.is_block_swapped());
+
+        let (loss_stream, _, g_stream, diag) =
+            loss_and_grads_streamed(&model, &lazy, &params, &batch, &obj, &extras, None, 1.0)
+                .unwrap();
+
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.forward_stages, cfg.depth + cfg.pixel.depth);
+        assert_eq!(diag.backward_stages, cfg.depth + cfg.pixel.depth);
+        assert!(
+            (loss_res - loss_stream).abs() < 1e-4,
+            "iris mlx loss parity: resident={loss_res} streamed={loss_stream}"
+        );
+        for (k, gr) in &g_res {
+            let gs = &g_stream[k];
+            let diff = gr
+                .subtract(gs)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>();
+            assert!(
+                diff < 1e-4,
+                "iris mlx grad mismatch on {k}: max_abs_diff={diff}"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads"
+        );
+    }
 }

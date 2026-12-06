@@ -262,6 +262,7 @@ impl KreaControlTrainer {
             save_every: req.config.save_every,
             resolution: edge,
             control_type: req.config.control_type.clone(),
+            block_residency: req.config.block_residency,
             ..ControlTrainConfig::default()
         };
 

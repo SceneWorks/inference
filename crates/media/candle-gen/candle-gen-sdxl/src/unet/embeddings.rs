@@ -51,6 +51,12 @@ impl TimestepEmbedding {
         f(&mut self.linear_2)?;
         Ok(())
     }
+
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        self.linear_1
+            .base_weight_bytes()
+            .saturating_add(self.linear_2.base_weight_bytes())
+    }
 }
 
 impl Module for TimestepEmbedding {

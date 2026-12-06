@@ -478,13 +478,23 @@ fn execute(
                 .to_device(&device)?,
             );
         }
-        let graph = TrainingGraph::new(
+        let mut graph = TrainingGraph::new(
             dit,
             req.config.rank as usize,
             req.config.alpha as f64,
             &req.config.lora_target_modules,
             initial,
         )?;
+        let budget = candle_gen::train::flow_match::device_training_budget_bytes(&device, "flux3");
+        let residency_plan = graph.plan_block_residency(&req.config, Some(budget))?;
+        if opts.gradient_checkpointing && residency_plan.is_streamed() {
+            let offloaded = graph.offload_blocks_for_training()?;
+            eprintln!(
+                "flux3 training: 1-block-window streaming enabled ({offloaded} blocks on host; peak weights {} MiB vs resident {} MiB)",
+                residency_plan.peak_device_weight_bytes / (1024 * 1024),
+                residency_plan.resident_estimated_device_bytes / (1024 * 1024),
+            );
+        }
         let optimizer = TrainOptimizer::from_config(
             "adamw",
             graph.vars(),

@@ -397,3 +397,171 @@ fn gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows() {
         },
     );
 }
+
+/// SW-7433 AC2: MLX FLUX3 residency planner selects Resident when budget fits all blocks + trunk
+/// and Streamed1Block (1 block + trunk) when resident exceeds budget.
+#[test]
+fn block_residency_planner_accounts_for_mlx_flux3_1_block_plus_trunk() {
+    let mib = 1024u64 * 1024;
+    let trunk = 256 * mib;
+    let per_blk = 220 * mib;
+    let total_blocks = 3 * 5 + 20;
+    let cfg = mlx_gen::gen_core::TrainingConfig {
+        gradient_checkpointing: true,
+        ..Default::default()
+    };
+    let resident = mlx_gen::train::block_swap::plan_block_residency(
+        &cfg,
+        trunk,
+        vec![per_blk; total_blocks],
+        0,
+        Some(trunk + total_blocks as u64 * per_blk + mib),
+    )
+    .unwrap();
+    assert!(!resident.is_streamed());
+    assert_eq!(
+        resident.peak_device_weight_bytes,
+        trunk + total_blocks as u64 * per_blk
+    );
+
+    let streamed = mlx_gen::train::block_swap::plan_block_residency(
+        &cfg,
+        trunk,
+        vec![per_blk; total_blocks],
+        0,
+        Some(trunk + 2 * per_blk),
+    )
+    .unwrap();
+    assert!(streamed.is_streamed());
+    assert_eq!(streamed.peak_device_weight_bytes, trunk + per_blk);
+    assert_eq!(streamed.window_blocks, 1);
+}
+
+/// SW-7433 AC1: 1-block-window streaming backed by `LazyBlockWeights` matches resident
+/// checkpointed loss and adapter gradients across both FLUX3 workflows on MLX.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows() {
+    use gen_core_flux3::training::options::Workflow;
+    use mlx_gen::train::block_swap::LazyBlockWeights;
+
+    cpu_process(
+        "training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+        || {
+            on_cpu(|| {
+                let config = tiny_base_config();
+                let model_path = tiny_package().join("model.safetensors");
+                let load_graph_and_params = || {
+                    let mut weights = Weights::from_file(&model_path).unwrap();
+                    let remove = weights
+                        .keys()
+                        .filter(|key| key.starts_with("ref_time_in."))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    for key in remove {
+                        weights.remove(&key);
+                    }
+                    let dit =
+                        Flux3Dit::from_weights(&weights, &config.dit, Dtype::Float32).unwrap();
+                    let graph = TrainingGraph::new(dit, 3, 1.5, &[]).unwrap();
+                    let golden = fixture("flux3_training_golden.safetensors");
+                    let mut params = LoraParams::new();
+                    for target in lora_targets(&config.dit, &[]).unwrap() {
+                        for suffix in ["lora_A.weight", "lora_B.weight"] {
+                            let name = format!("{}.{}", target.native, suffix);
+                            params.insert(
+                                name.clone().into(),
+                                golden.require(&format!("initial/{name}")).unwrap().clone(),
+                            );
+                        }
+                    }
+                    (graph, params)
+                };
+
+                let golden = fixture("flux3_training_golden.safetensors");
+                let get = |key: &str| golden.require(key).unwrap();
+                let clean = get("clean");
+                let noise = get("noise");
+                let target = noise.subtract(clean).unwrap();
+                let text_ids = ids_of(get("text_ids"));
+                let image_ids = ids_of(get("image_ids"));
+                let reference_ids = ids_of(get("reference_ids"));
+
+                for workflow in [Workflow::PairedEdit, Workflow::Captioned] {
+                    let (mut res, mut params_res) = load_graph_and_params();
+                    let (mut streamed, mut params_stream) = load_graph_and_params();
+                    let freed =
+                        streamed.enable_streamed_1_block(LazyBlockWeights::from_file(&model_path));
+                    assert!(freed >= 2 && streamed.is_block_swapped());
+                    let mut opt_res = SourceAdamW::new(0.0003, 0.0001).unwrap();
+                    let mut opt_stream = SourceAdamW::new(0.0003, 0.0001).unwrap();
+
+                    for step in 0..2 {
+                        let sigma = host_f32(get(&format!("step{step}/sigma")))[0];
+                        let image = clean
+                            .multiply(Array::from_f32(1.0 - sigma))
+                            .unwrap()
+                            .add(noise.multiply(Array::from_f32(sigma)).unwrap())
+                            .unwrap();
+                        let image_cond = (workflow == Workflow::PairedEdit)
+                            .then(|| (get("reference"), reference_ids.as_slice()));
+                        let samples = [SampleTokens {
+                            text: get("text"),
+                            text_ids: &text_ids,
+                            image: &image,
+                            image_ids: &image_ids,
+                            image_cond,
+                            timestep: sigma,
+                            target_timestep: None,
+                        }];
+
+                        let (loss_res, grads_res) = res
+                            .loss_and_grads_with_checkpointing(
+                                &params_res,
+                                &samples,
+                                &target,
+                                1.0,
+                                true,
+                            )
+                            .unwrap();
+                        let (loss_stream, grads_stream, diag) = streamed
+                            .loss_and_grads_streamed(&params_stream, &samples, &target, 1.0)
+                            .unwrap();
+                        assert_eq!(diag.peak_live_blocks, 1);
+                        assert!(
+                            (loss_res - loss_stream).abs() <= 1e-6,
+                            "{workflow:?} step {step}: loss mismatch streamed={loss_stream} vs res={loss_res}"
+                        );
+                        assert_eq!(grads_stream.len(), grads_res.len());
+
+                        for (name, gr) in &grads_res {
+                            let gs = grads_stream
+                                .get(name)
+                                .unwrap_or_else(|| panic!("streamed missing {name}"));
+                            numeric(
+                                &format!("{workflow:?} step {step} {name}"),
+                                gs,
+                                gr,
+                                1e-6,
+                                1e-5,
+                            );
+                        }
+
+                        let step_res: LoraParams = grads_res
+                            .into_iter()
+                            .filter(|(k, _)| workflow.trains(k))
+                            .collect();
+                        let step_stream: LoraParams = grads_stream
+                            .into_iter()
+                            .filter(|(k, _)| workflow.trains(k))
+                            .collect();
+                        opt_res.step(&mut params_res, &step_res).unwrap();
+                        opt_stream.step(&mut params_stream, &step_stream).unwrap();
+                    }
+                }
+                #[cfg(feature = "model-inference-proof")]
+                println!("\nMODEL_INFERENCE_BODY_COMPLETED training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows");
+            })
+        },
+    );
+}

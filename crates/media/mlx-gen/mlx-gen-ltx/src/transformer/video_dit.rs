@@ -397,6 +397,116 @@ impl LtxDiT {
         self.output_head(&h, &p.emb_ts)
     }
 
+    /// Load ONLY the LtxDiT trunk (no transformer blocks materialized), for lazy 1-block-window
+    /// training (`SW-7433`).
+    pub fn from_weights_deferred(w: &Weights, cfg: &LtxConfig, prec: Precision) -> Result<Self> {
+        let dit = Self {
+            patchify_proj: Linear::load(w, "patchify_proj", prec)?,
+            adaln: AdaLayerNormSingle::load(w, "adaln_single", prec)?,
+            prompt_adaln: if cfg.apply_gated_attention {
+                Some(AdaLayerNormSingle::load(w, "prompt_adaln_single", prec)?)
+            } else {
+                None
+            },
+            blocks: Vec::new(),
+            scale_shift_table: param(w, "scale_shift_table", prec)?,
+            proj_out: Linear::load(w, "proj_out", prec)?,
+            keyframes_embedding: cfg
+                .use_keyframes_abs_pos_embedding
+                .then(|| param(w, "keyframes_abs_pos_embedding", prec))
+                .transpose()?,
+            cfg: cfg.clone(),
+            prec,
+            rope_memo: RopeMemo::default(),
+            rope_epoch: Cell::new(0),
+        };
+        w.materialize_accessed()?;
+        Ok(dit)
+    }
+
+    pub(crate) fn num_blocks(&self) -> usize {
+        self.cfg.num_layers as usize
+    }
+
+    pub(crate) fn train_preprocess(
+        &self,
+        latent: &Array,
+        timestep: &Array,
+        context: &Array,
+        positions: &Array,
+    ) -> Result<Preprocessed> {
+        self.preprocess(latent, timestep, context, positions, None, None)
+    }
+
+    pub(crate) fn train_output_head(&self, h: &Array, emb_ts: &Array) -> Result<Array> {
+        self.output_head(h, emb_ts)
+    }
+
+    pub(crate) fn load_train_block(&self, w: &Weights, layer: usize) -> Result<VideoBlock> {
+        let mut blk = VideoBlock::load(
+            w,
+            &format!("transformer_blocks.{layer}"),
+            &self.cfg,
+            self.prec,
+        )?;
+        let target_dt = self.compute_dtype();
+        if target_dt != self.prec.dtype() {
+            blk.cast_weights(target_dt)?;
+        }
+        Ok(blk)
+    }
+
+    pub(crate) fn clone_train_block(&self, layer: usize) -> Result<VideoBlock> {
+        self.blocks.get(layer).cloned().ok_or_else(|| {
+            Error::Msg(format!(
+                "ltx trainer block swap: block {layer} is not resident"
+            ))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_block(
+        blk: &mut VideoBlock,
+        x: &Array,
+        p: &Preprocessed,
+        mask: Option<&Array>,
+        refs: &[BlockLoraRef],
+        params: &LoraParams,
+        alpha: f32,
+    ) -> MlxResult<Array> {
+        let dt = x.dtype();
+        for r in refs {
+            let a_raw = params.get(r.a_key.as_str()).ok_or_else(|| {
+                Exception::custom(format!("ltx block swap: LoRA param missing: {}", r.a_key))
+            })?;
+            let b_raw = params.get(r.b_key.as_str()).ok_or_else(|| {
+                Exception::custom(format!("ltx block swap: LoRA param missing: {}", r.b_key))
+            })?;
+            let a = a_raw.t().as_dtype(dt)?;
+            let rank = a.shape()[1] as f32;
+            let b = b_raw.t().multiply(scalar(alpha / rank))?.as_dtype(dt)?;
+            let seg_refs: Vec<&str> = r.local.iter().map(String::as_str).collect();
+            blk.adaptable_mut(&seg_refs)
+                .ok_or_else(|| {
+                    Exception::custom(format!(
+                        "ltx block swap: LoRA target not found: {}",
+                        r.local.join(".")
+                    ))
+                })?
+                .set_train_lora(a, b);
+        }
+        blk.forward(
+            x,
+            &p.ts_emb,
+            p.prompt_ts.as_ref(),
+            &p.context,
+            mask,
+            &p.cos,
+            &p.sin,
+        )
+        .map_err(|e| Exception::custom(e.to_string()))
+    }
+
     /// Diagnostic: run the preprocessor + the first `n` blocks and return the hidden state (for the
     /// per-block bisection of the e2e residual). `n == blocks.len()` is the full pre-output hidden.
     #[doc(hidden)]
@@ -427,14 +537,14 @@ impl LtxDiT {
 }
 
 /// The [`LtxDiT::preprocess`] outputs threaded into the block stack + output head.
-pub(super) struct Preprocessed {
-    pub(super) x: Array,
-    pub(super) ts_emb: Array,
-    pub(super) emb_ts: Array,
-    pub(super) prompt_ts: Option<Array>,
-    pub(super) context: Array,
-    pub(super) cos: Array,
-    pub(super) sin: Array,
+pub(crate) struct Preprocessed {
+    pub(crate) x: Array,
+    pub(crate) ts_emb: Array,
+    pub(crate) emb_ts: Array,
+    pub(crate) prompt_ts: Option<Array>,
+    pub(crate) context: Array,
+    pub(crate) cos: Array,
+    pub(crate) sin: Array,
 }
 
 impl LtxDiT {

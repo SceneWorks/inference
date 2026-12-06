@@ -779,6 +779,25 @@ impl Adapter {
         }
         Ok(())
     }
+
+    /// Migrate ONLY frozen inference residuals to `device`, leaving trainable `Var`-backed
+    /// adapters untouched on their training device so `Var::id()` identity is preserved across
+    /// 1-block-window host/device swaps (`SW-7433` / OPT-6).
+    fn migrate_frozen_to(&mut self, device: &Device) -> candle_core::Result<()> {
+        match self {
+            Adapter::MatrixDelta(delta) => *delta = delta.to_device(device)?,
+            Adapter::Lora { a, b, prepared, .. } => {
+                *a = a.to_device(device)?;
+                *b = b.to_device(device)?;
+                prepared.clear()?;
+            }
+            Adapter::LokrStructured { factors } => {
+                factors.migrate_to(device)?;
+            }
+            Adapter::TrainableLora { .. } | Adapter::TrainableLokr { .. } => {}
+        }
+        Ok(())
+    }
 }
 
 /// The two small Kronecker factors of a LoKr delta, kept **unmaterialized** for a deferred structured
@@ -2324,6 +2343,126 @@ impl AdaptLinear {
             ad.migrate_to(device)?;
         }
         Ok(())
+    }
+
+    /// Approximate frozen base weight bytes held by this projection (excluding trainable adapter
+    /// factors, which remain resident on the training device).
+    pub fn base_weight_bytes(&self) -> u64 {
+        let base_bytes = match &self.base {
+            Base::Dense(l) => {
+                let w = tensor_bytes(l.weight()) as u64;
+                let b = l.bias().map_or(0, |t| tensor_bytes(t) as u64);
+                w.saturating_add(b)
+            }
+            Base::External { .. } => 0,
+            Base::Packed(q) => q.resident_weight_bytes() as u64,
+            Base::Nvfp4(_) => {
+                // 4-bit weights (~0.5 B/param) + block scales.
+                ((self.out_features.saturating_mul(self.in_features)) as u64) / 2
+            }
+            Base::ConvRot(q) => q.resident_bytes(),
+            Base::W4A8(q) => q.resident_bytes() as u64,
+            #[cfg(feature = "cuda")]
+            Base::Fp8(q) => q.resident_bytes(),
+            #[cfg(feature = "cuda")]
+            Base::Int8(q) => q.resident_bytes(),
+        };
+        base_bytes.saturating_add(self.frozen_adapter_bytes() as u64)
+    }
+
+    /// Move ONLY the frozen base weight (and any frozen inference residuals) to `device` in place,
+    /// keeping trainable `Var`-backed LoRA/LoKr factors untouched on the training device (`SW-7433`
+    /// / OPT-6). Used to offload frozen blocks to `Device::Cpu` before 1-block-window streaming.
+    pub fn migrate_frozen_base(&mut self, device: &Device) -> candle_core::Result<()> {
+        match &mut self.base {
+            Base::Dense(l) => {
+                let w = l.weight().to_device(device)?;
+                let b = match l.bias() {
+                    Some(b) => Some(b.to_device(device)?),
+                    None => None,
+                };
+                *l = CandleNnLinear::new(w, b);
+            }
+            Base::External { device: owner, .. } => {
+                if !owner.same_device(device) {
+                    return Err(external_base_refusal(
+                        "migrate the caller-owned weight to another device",
+                    ));
+                }
+            }
+            Base::Packed(q) => q.to_device(device)?,
+            Base::Nvfp4(q) => {
+                if !q.device().same_device(device) {
+                    return Err(candle_core::Error::Msg(format!(
+                        "NVFP4 base: refusing to migrate a staged NVFP4 projection from {:?} to \
+                         {:?}; the packed weight would have to be re-staged",
+                        q.device().location(),
+                        device.location(),
+                    )));
+                }
+            }
+            Base::ConvRot(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!(
+                        "ConvRot INT8 refuses cross-device migration of its staged base"
+                    );
+                }
+            }
+            Base::W4A8(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!("W4A8 refuses cross-device migration of its packed base");
+                }
+            }
+            #[cfg(feature = "cuda")]
+            Base::Fp8(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!("FP8 refuses cross-device migration of its staged base");
+                }
+            }
+            #[cfg(feature = "cuda")]
+            Base::Int8(q) => {
+                if !q.device().same_device(device) {
+                    candle_core::bail!("INT8 refuses cross-device migration of its staged base");
+                }
+            }
+        }
+        for ad in &mut self.adapters {
+            ad.migrate_frozen_to(device)?;
+        }
+        Ok(())
+    }
+
+    /// Offload ONLY the frozen base weight (and frozen inference residuals) to host RAM
+    /// (`Device::Cpu`), keeping trainable `Var`-backed LoRA/LoKr factors resident on device.
+    pub fn offload_frozen_base_to_host(&mut self) -> candle_core::Result<()> {
+        self.migrate_frozen_base(&Device::Cpu)
+    }
+
+    /// Stage a copy of the frozen base weight (and frozen inference residuals) onto `device` for a
+    /// 1-block execution window, while keeping trainable `Var`-backed LoRA/LoKr factors shared by
+    /// reference on `device` with their exact `Var::id()` identity (`SW-7433` / OPT-6).
+    pub fn copy_base_to_device(&self, device: &Device) -> candle_core::Result<Self> {
+        let mut copy = self.clone();
+        for adapter in &mut copy.adapters {
+            match adapter {
+                Adapter::Lora { prepared, .. } => {
+                    *prepared = if prepared.preserves_precision() {
+                        PreparedLora::preserving_precision()
+                    } else {
+                        PreparedLora::default()
+                    };
+                }
+                Adapter::LokrStructured { factors } => factors.prepared = Arc::default(),
+                Adapter::MatrixDelta(_)
+                | Adapter::TrainableLora { .. }
+                | Adapter::TrainableLokr { .. } => {}
+            }
+        }
+        if let Base::Packed(base) = &self.base {
+            copy.base = Base::Packed(base.copy_to_device(device)?);
+        }
+        copy.migrate_frozen_base(device)?;
+        Ok(copy)
     }
 }
 

@@ -90,6 +90,8 @@ struct KolorsHooks {
     /// Discrete DDPM `alphas_cumprod` over the Kolors `scaled_linear` schedule
     /// (`num_train_timesteps = 1100`); training noises `x0` with `√ᾱ_t·x0 + √(1−ᾱ_t)·noise`.
     schedule: AlphaSchedule,
+    /// Exact U-Net safetensors file for 1-block-window streamed training (`SW-7433`).
+    unet_file: Option<PathBuf>,
 }
 
 impl SdxlFamilyHooks for KolorsHooks {
@@ -198,6 +200,10 @@ impl SdxlFamilyHooks for KolorsHooks {
             unet, vae, context, pooled, guidance, seed, size, steps, dtype,
         )
     }
+
+    fn unet_weight_file(&self) -> Option<&std::path::Path> {
+        self.unet_file.as_deref()
+    }
 }
 
 /// LoRA/LoKr trainer for Kolors, implementing the core [`Trainer`] surface: a frozen f32 base
@@ -303,6 +309,7 @@ fn load_weights(spec: &LoadSpec) -> Result<KolorsTrainer> {
         ChatGlmModel::from_weights(&te_w, ChatGlmConfig::chatglm3_6b(), None, Dtype::Bfloat16)?;
     // Materialize at load (sc-24245; see `mlx_gen_qwen_image::loader::load_transformer_with`).
     te_w.materialize_accessed()?;
+    let unet_file = mlx_gen_sdxl::resolve_unet_weight_file(root, dtype)?;
     Ok(KolorsTrainer {
         descriptor: trainer_descriptor(),
         vae: load_vae(root)?, // SDXL VAE (sdxl-vae-fp16-fix), f32
@@ -311,6 +318,7 @@ fn load_weights(spec: &LoadSpec) -> Result<KolorsTrainer> {
             tokenizer: KolorsTokenizer::from_dir(root.join("tokenizer"))?,
             chatglm: Some(chatglm),
             schedule: AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END),
+            unet_file: Some(unet_file),
         },
     })
 }
@@ -600,6 +608,7 @@ mod first_step_repro {
                         .unwrap(),
                 ),
                 schedule: AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END),
+                unet_file: None,
             },
         };
         let cfg = TrainingConfig {
@@ -978,6 +987,7 @@ mod depth_anchoring_tests {
             tokenizer: KolorsTokenizer::from_file(&json, 8).unwrap(),
             chatglm: None,
             schedule: AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END),
+            unet_file: None,
         }
     }
 
@@ -1252,5 +1262,301 @@ mod depth_anchoring_tests {
             .expect("must fail")
             .to_string();
         assert!(err.contains("TAESDXL") && err.contains("kolors"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod block_swap_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    use gen_core_train::block_residency::{
+        ResolvedBlockResidency, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+    };
+    use mlx_gen::exec_policy::MlxExecPolicy;
+    use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+    use mlx_gen::gen_core::TrainerBlockResidency;
+    use mlx_gen::train::block_swap::LazyBlockWeights;
+    use mlx_gen::train::lora::{build_lora_targets, TrainAdapter};
+    use mlx_gen::TrainingConfig;
+    use mlx_gen_sdxl::training::family::{
+        compute_step_loss_grads, compute_step_loss_grads_streamed, resolve_target_paths,
+        test_support::{tiny_unet_config, tiny_unet_weights, TINY_CONTEXT_DIM, TINY_POOLED_DIM},
+    };
+
+    const TINY_CHATGLM_DIM: i32 = 24;
+
+    fn test_hooks() -> KolorsHooks {
+        let tmp = tempfile::tempdir().unwrap();
+        let json = tmp.path().join("tokenizer.json");
+        std::fs::write(
+            &json,
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],
+               "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,
+               "decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1},
+               "unk_token":"[UNK]"}}"#,
+        )
+        .unwrap();
+        KolorsHooks {
+            tokenizer: KolorsTokenizer::from_file(&json, 8).unwrap(),
+            chatglm: None,
+            schedule: AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END),
+            unet_file: None,
+        }
+    }
+
+    fn tiny_kolors_weights(seed: u64) -> Weights {
+        let mut w = tiny_unet_weights(seed).unwrap();
+        // Add Kolors ChatGLM -> cross_attention_dim context projection (`encoder_hid_proj`).
+        let proj_w = multiply(
+            random::normal::<f32>(
+                &[TINY_CONTEXT_DIM, TINY_CHATGLM_DIM],
+                None,
+                None,
+                Some(&random::key(seed.wrapping_add(701)).unwrap()),
+            )
+            .unwrap(),
+            Array::from_f32((1.0 / TINY_CHATGLM_DIM as f32).sqrt()),
+        )
+        .unwrap();
+        let proj_b = multiply(
+            random::normal::<f32>(
+                &[TINY_CONTEXT_DIM],
+                None,
+                None,
+                Some(&random::key(seed.wrapping_add(702)).unwrap()),
+            )
+            .unwrap(),
+            Array::from_f32(0.02),
+        )
+        .unwrap();
+        w.insert("encoder_hid_proj.weight", proj_w);
+        w.insert("encoder_hid_proj.bias", proj_b);
+        w
+    }
+
+    fn save_weights_safetensors(w: &Weights, path: &std::path::Path) {
+        let map: HashMap<String, Array> = w
+            .keys()
+            .map(|k| (k.to_string(), w.get(k).unwrap().clone()))
+            .collect();
+        MlxExecPolicy::new().materialize_all(map.values()).unwrap();
+        Array::save_safetensors(map.iter(), None, path).unwrap();
+    }
+
+    /// AC2 (`SW-7433`): shared residency planner for Kolors (including `encoder_hid_proj` in the
+    /// resident trunk) selects resident when budget covers it and 1-block-window streaming under
+    /// tight budget or optimized composition, with peak weights = `1 largest macro-block + trunk`.
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_kolors_1_block_plus_trunk() {
+        let sdxl_w = tiny_unet_weights(13).unwrap();
+        let kolors_w = tiny_kolors_weights(13);
+        let sdxl_unet = UNet2DConditionModel::from_weights(&sdxl_w, &tiny_unet_config()).unwrap();
+        let kolors_unet =
+            UNet2DConditionModel::from_weights(&kolors_w, &tiny_unet_config()).unwrap();
+
+        let (sdxl_trunk, _) = sdxl_unet.residency_weight_bytes(Dtype::Float32);
+        let (trunk, blocks) = kolors_unet.residency_weight_bytes(Dtype::Float32);
+        // Kolors trunk includes `encoder_hid_proj` (`[16, 24]` weight + `[16]` bias in f32).
+        let proj_bytes = ((TINY_CONTEXT_DIM * TINY_CHATGLM_DIM + TINY_CONTEXT_DIM) * 4) as u64;
+        assert_eq!(trunk, sdxl_trunk + proj_bytes);
+
+        let max_block = blocks.iter().copied().max().unwrap();
+        let all_blocks: u64 = blocks.iter().copied().sum();
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let roomy = trunk + all_blocks + 1024 * 1024;
+        let resident = kolors_unet
+            .block_residency_plan(&cfg, Dtype::Float32, 0, Some(roomy))
+            .unwrap();
+        assert_eq!(resident.residency, ResolvedBlockResidency::Resident);
+        assert_eq!(resident.peak_device_weight_bytes, trunk + all_blocks);
+
+        let mut opt_cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        opt_cfg.model_options.insert(
+            MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+            serde_json::Value::Bool(true),
+        );
+        let opt_plan = kolors_unet
+            .block_residency_plan(&opt_cfg, Dtype::Float32, 0, Some(roomy))
+            .unwrap();
+        assert_eq!(opt_plan.residency, ResolvedBlockResidency::Streamed1Block);
+        assert_eq!(opt_plan.peak_device_weight_bytes, trunk + max_block);
+
+        let explicit_cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            block_residency: TrainerBlockResidency::Streamed1Block,
+            ..Default::default()
+        };
+        let explicit = kolors_unet
+            .block_residency_plan(&explicit_cfg, Dtype::Float32, 0, Some(roomy))
+            .unwrap();
+        assert_eq!(explicit.residency, ResolvedBlockResidency::Streamed1Block);
+        assert_eq!(explicit.peak_device_weight_bytes, trunk + max_block);
+    }
+
+    /// AC1 (`SW-7433`): 1-block-window streamed training on a tiny synthetic Kolors UNet (with
+    /// `encoder_hid_proj` + direct DDPM schedule, resident blocks released and streamed 1-at-a-time
+    /// from safetensors) matches resident checkpointed loss and every down/mid/up adapter grad.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let cfg_unet = tiny_unet_config();
+        let w = tiny_kolors_weights(29);
+        let tmp = tempfile::tempdir().unwrap();
+        let st_path = tmp.path().join("kolors_tiny_unet.safetensors");
+        save_weights_safetensors(&w, &st_path);
+
+        let mut resident = UNet2DConditionModel::from_weights(&w, &cfg_unet).unwrap();
+        let mut streamed = UNet2DConditionModel::from_weights(&w, &cfg_unet).unwrap();
+
+        let cfg = TrainingConfig {
+            rank: 4,
+            alpha: 4.0,
+            seed: 23,
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&resident, &cfg);
+        let (targets, mut params) =
+            build_lora_targets(&mut resident, &target_paths, cfg.rank as i32, cfg.seed).unwrap();
+        for (idx, (k, v)) in params.iter_mut().enumerate() {
+            if k.ends_with(".lora_b") {
+                let key = random::key(20_000 + idx as u64).unwrap();
+                *v = multiply(
+                    random::normal::<f32>(v.shape(), None, None, Some(&key)).unwrap(),
+                    Array::from_f32(0.05),
+                )
+                .unwrap();
+            }
+        }
+        MlxExecPolicy::new()
+            .materialize_all(params.values())
+            .unwrap();
+        let adapter = TrainAdapter::Lora { targets };
+
+        let lazy_src = LazyBlockWeights::from_file(st_path);
+        let released = streamed.release_resident_blocks();
+        assert_eq!(released, streamed.num_swappable_blocks());
+        assert!(!streamed.has_resident_blocks());
+
+        let x0 = random::normal::<f32>(&[1, 4, 4, 4], None, None, Some(&random::key(11).unwrap()))
+            .unwrap();
+        let noise =
+            random::normal::<f32>(&[1, 4, 4, 4], None, None, Some(&random::key(12).unwrap()))
+                .unwrap();
+        let cond = random::normal::<f32>(
+            &[1, 4, TINY_CHATGLM_DIM],
+            None,
+            None,
+            Some(&random::key(13).unwrap()),
+        )
+        .unwrap();
+        let pooled = random::normal::<f32>(
+            &[1, TINY_POOLED_DIM],
+            None,
+            None,
+            Some(&random::key(14).unwrap()),
+        )
+        .unwrap();
+        let time_ids = kolors_train_time_ids(1, 32, 32);
+        MlxExecPolicy::new()
+            .materialize_all([&x0, &noise, &cond, &pooled, &time_ids])
+            .unwrap();
+
+        let h = test_hooks();
+        let t = TrainTimestep::Index(300);
+
+        let (res_losses, res_grads) = compute_step_loss_grads(
+            &h,
+            &mut resident,
+            &params,
+            &adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            &x0,
+            &cond,
+            &pooled,
+            &time_ids,
+            t,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            Some(target_paths.clone()),
+            None,
+        )
+        .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all(res_grads.values())
+            .unwrap();
+
+        let (str_losses, str_grads, diag) = compute_step_loss_grads_streamed(
+            &h,
+            &streamed,
+            Some(&lazy_src),
+            &params,
+            &adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            &x0,
+            &cond,
+            &pooled,
+            &time_ids,
+            t,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            None,
+            true,
+        )
+        .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all(str_grads.values())
+            .unwrap();
+
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.forward_stages, streamed.num_swappable_blocks());
+        assert_eq!(diag.backward_stages, streamed.num_swappable_blocks());
+        assert!(
+            (res_losses.total - str_losses.total).abs() <= 1e-4 * res_losses.total.abs().max(1.0),
+            "loss mismatch: resident={} streamed={}",
+            res_losses.total,
+            str_losses.total
+        );
+        assert_eq!(res_grads.len(), str_grads.len());
+        let mut nonzero_checked = 0usize;
+        for (k, rv) in &res_grads {
+            let sv = str_grads
+                .get(k)
+                .unwrap_or_else(|| panic!("missing streamed grad for {k}"));
+            let max_diff = rv
+                .subtract(sv)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>();
+            let max_ref = rv.abs().unwrap().max(None).unwrap().item::<f32>();
+            if max_ref > 1e-6 {
+                nonzero_checked += 1;
+            }
+            assert!(
+                max_diff <= 1e-4 * max_ref.max(1.0),
+                "grad mismatch for {k}: max_diff={max_diff} max_ref={max_ref}"
+            );
+        }
+        assert!(nonzero_checked > 0, "expected non-zero gradients");
+        crate::model_inference_device::record_model_inference_device();
+        println!(
+            "MODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
     }
 }

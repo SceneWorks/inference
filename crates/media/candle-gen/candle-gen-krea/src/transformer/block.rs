@@ -261,6 +261,17 @@ impl RmsScale {
         self.weight = self.weight.to_device(device)?;
         Ok(())
     }
+
+    pub(crate) fn weight_bytes(&self) -> u64 {
+        candle_gen::train::block_swap::tensor_bytes(&self.weight)
+    }
+
+    pub(crate) fn copy_to_device(&self, device: &candle_gen::candle_core::Device) -> Result<Self> {
+        Ok(Self {
+            weight: self.weight.to_device(device)?,
+            eps: self.eps,
+        })
+    }
 }
 
 /// Test-only mutation switch for the AdaLN parity proof (SW-6127): with it set on this thread,
@@ -698,6 +709,51 @@ impl GatedAttention {
         self.norm_q.move_to_device(device)?;
         self.norm_k.move_to_device(device)
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.q.base_weight_bytes()
+            + self.k.base_weight_bytes()
+            + self.v.base_weight_bytes()
+            + self.gate.base_weight_bytes()
+            + self.o.base_weight_bytes()
+            + self.norm_q.weight_bytes()
+            + self.norm_k.weight_bytes()
+    }
+
+    fn offload_frozen_base_to_host(&mut self) -> Result<()> {
+        self.projections = None;
+        for projection in [
+            &mut self.q,
+            &mut self.k,
+            &mut self.v,
+            &mut self.gate,
+            &mut self.o,
+        ] {
+            projection.offload_frozen_base_to_host()?;
+        }
+        self.norm_q
+            .move_to_device(&candle_gen::candle_core::Device::Cpu)?;
+        self.norm_k
+            .move_to_device(&candle_gen::candle_core::Device::Cpu)
+    }
+
+    fn copy_base_to_device(&self, device: &candle_gen::candle_core::Device) -> Result<Self> {
+        Ok(Self {
+            projections: None,
+            q: self.q.copy_base_to_device(device)?,
+            k: self.k.copy_base_to_device(device)?,
+            v: self.v.copy_base_to_device(device)?,
+            gate: self.gate.copy_base_to_device(device)?,
+            o: self.o.copy_base_to_device(device)?,
+            norm_q: self.norm_q.copy_to_device(device)?,
+            norm_k: self.norm_k.copy_to_device(device)?,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            scale: self.scale,
+            attn_budget: self.attn_budget,
+        })
+    }
 }
 
 // ── SwiGLU feed-forward (reference `SwiGLU`: `down(silu(gate(x)) * up(x))`) ──────────────────
@@ -783,6 +839,24 @@ impl SwiGlu {
         self.gate.quantize_onto(quant, device)?;
         self.up.quantize_onto(quant, device)?;
         self.down.quantize_onto(quant, device)
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.gate.base_weight_bytes() + self.up.base_weight_bytes() + self.down.base_weight_bytes()
+    }
+
+    fn offload_frozen_base_to_host(&mut self) -> Result<()> {
+        self.gate.offload_frozen_base_to_host()?;
+        self.up.offload_frozen_base_to_host()?;
+        self.down.offload_frozen_base_to_host()
+    }
+
+    fn copy_base_to_device(&self, device: &candle_gen::candle_core::Device) -> Result<Self> {
+        Ok(Self {
+            gate: self.gate.copy_base_to_device(device)?,
+            up: self.up.copy_base_to_device(device)?,
+            down: self.down.copy_base_to_device(device)?,
+        })
     }
 }
 
@@ -903,6 +977,13 @@ impl TextFusionBlock {
         self.postnorm.move_to_device(device)?;
         self.attn.quantize_onto(quant, device)?;
         self.mlp.quantize_onto(quant, device)
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.prenorm.weight_bytes()
+            + self.postnorm.weight_bytes()
+            + self.attn.base_weight_bytes()
+            + self.mlp.base_weight_bytes()
     }
 }
 
@@ -1201,6 +1282,42 @@ impl SingleStreamBlock {
     }
 }
 
+impl candle_gen::train::block_swap::SwappableBlock for SingleStreamBlock {
+    fn base_weight_bytes(&self) -> u64 {
+        candle_gen::train::block_swap::tensor_bytes(&self.scale_shift_table)
+            + self.prenorm.weight_bytes()
+            + self.postnorm.weight_bytes()
+            + self.attn.base_weight_bytes()
+            + self.mlp.base_weight_bytes()
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        self.scale_shift_table = self
+            .scale_shift_table
+            .to_device(&candle_gen::candle_core::Device::Cpu)?;
+        self.prenorm
+            .move_to_device(&candle_gen::candle_core::Device::Cpu)?;
+        self.postnorm
+            .move_to_device(&candle_gen::candle_core::Device::Cpu)?;
+        self.attn.offload_frozen_base_to_host()?;
+        self.mlp.offload_frozen_base_to_host()?;
+        Ok(())
+    }
+
+    fn stage_to_device(
+        &self,
+        device: &candle_gen::candle_core::Device,
+    ) -> candle_gen::Result<Self> {
+        Ok(Self {
+            scale_shift_table: self.scale_shift_table.to_device(device)?,
+            prenorm: self.prenorm.copy_to_device(device)?,
+            postnorm: self.postnorm.copy_to_device(device)?,
+            attn: self.attn.copy_base_to_device(device)?,
+            mlp: self.mlp.copy_base_to_device(device)?,
+        })
+    }
+}
+
 // ── TextFusionTransformer (reference `TextFusionTransformer`) ────────────────────────────────
 /// Aggregates the `num_layers` stacked Qwen3-VL hidden states into one conditioning stream:
 /// `layerwise_blocks` attend across the layer axis (per token) → `projector` collapses `num_layers→1`
@@ -1348,6 +1465,12 @@ impl TextFusionTransformer {
             blk.visit_adaptable_mut(&format!("text_fusion.refiner_blocks.{i}"), f)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        let lw: u64 = self.layerwise.iter().map(|b| b.base_weight_bytes()).sum();
+        let rf: u64 = self.refiner.iter().map(|b| b.base_weight_bytes()).sum();
+        lw + rf + self.projector.base_weight_bytes()
     }
 }
 

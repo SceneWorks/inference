@@ -556,17 +556,39 @@ fn execute(
             "dataset/base/component bytes changed during frozen caching; refusing training",
         ));
     }
-    let dit = crate::model::load_dit(
-        &base.resources.package_dir.join(DIT_WEIGHTS_FILE),
-        &base.cfg,
-        dtype,
-    )?;
-    let graph = TrainingGraph::new(
+    let dit_path = base.resources.package_dir.join(DIT_WEIGHTS_FILE);
+    let dit = crate::model::load_dit(&dit_path, &base.cfg, dtype)?;
+    let mut graph = TrainingGraph::new(
         dit,
         req.config.rank as usize,
         req.config.alpha as f64,
         &req.config.lora_target_modules,
     )?;
+    // SW-7433: plan 1-block-window streaming across FLUX.3 early + single blocks.
+    let n_blocks = 3 * base.cfg.dit.depth + base.cfg.dit.depth_single;
+    let mib = 1024u64 * 1024;
+    let per_block_bytes = if dtype == Dtype::Float32 {
+        440 * mib
+    } else {
+        220 * mib
+    };
+    let residency_plan = mlx_gen::train::block_swap::plan_block_residency(
+        &req.config,
+        256 * mib,
+        vec![per_block_bytes; n_blocks],
+        0,
+        mlx_gen::memory::recommended_working_set_bytes(),
+    )?;
+    if opts.gradient_checkpointing && residency_plan.is_streamed() {
+        let freed = graph.enable_streamed_1_block(
+            mlx_gen::train::block_swap::LazyBlockWeights::from_file(&dit_path),
+        );
+        eprintln!(
+            "flux3 training (mlx): 1-block-window streaming enabled ({freed} blocks released; peak weights {} MiB vs resident {} MiB)",
+            residency_plan.peak_device_weight_bytes / mib,
+            residency_plan.resident_estimated_device_bytes / mib,
+        );
+    }
     let params = init_lora_params(&graph, req)?;
     let mut session = MlxSession::new(
         graph,

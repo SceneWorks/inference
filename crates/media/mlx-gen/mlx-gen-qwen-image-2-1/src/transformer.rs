@@ -471,11 +471,11 @@ impl Trace<'_> {
 /// Per-token modulation rows for one forward: `[1, S, inner]` each, already selected between the
 /// sampled-timestep row (target tokens) and the `t = 0` row (prefix tokens).
 #[derive(Clone)]
-struct Modulation {
-    scale1: Array,
-    gate1: Array,
-    scale2: Array,
-    gate2: Array,
+pub(crate) struct Modulation {
+    pub(crate) scale1: Array,
+    pub(crate) gate1: Array,
+    pub(crate) scale2: Array,
+    pub(crate) gate2: Array,
 }
 
 /// How one block's attention runs: the block-causal prefill over the whole joint sequence
@@ -493,7 +493,7 @@ enum BlockAttention<'a> {
 }
 
 #[derive(Clone)]
-struct Block {
+pub(crate) struct Block {
     attn: Attention,
     mlp: FeedForward,
     eps: f32,
@@ -687,16 +687,16 @@ pub struct CheckpointedTrainables<'a> {
 }
 
 /// Everything the block stack and the output head consume, built once per forward.
-struct JointInputs {
-    x: Array,
-    m: Modulation,
-    out_scale: Array,
-    cos: Array,
-    sin: Array,
-    prefix_segments: Vec<(usize, usize, bool)>,
-    prefix_len: usize,
-    seq: i32,
-    target: i32,
+pub(crate) struct JointInputs {
+    pub(crate) x: Array,
+    pub(crate) m: Modulation,
+    pub(crate) out_scale: Array,
+    pub(crate) cos: Array,
+    pub(crate) sin: Array,
+    pub(crate) prefix_segments: Vec<(usize, usize, bool)>,
+    pub(crate) prefix_len: usize,
+    pub(crate) seq: i32,
+    pub(crate) target: i32,
 }
 
 /// A fresh, exactly-sized buffer holding `x`'s values.
@@ -1980,6 +1980,98 @@ impl QwenImage21Transformer {
             })?;
         }
         self.head(&x, &j, &mut trace)
+    }
+
+    pub(crate) fn train_embed_joint(
+        &self,
+        text: &Array,
+        images: &[&Array],
+        timestep: f32,
+        layout: &JointLayout,
+    ) -> Result<JointInputs> {
+        self.embed_joint(text, images, timestep, layout, &mut Trace(None))
+    }
+
+    pub(crate) fn train_head_joint(&self, x: &Array, j: &JointInputs) -> Result<Array> {
+        self.head(x, j, &mut Trace(None))
+    }
+
+    /// Materialize ONLY block `index` for 1-block-window streamed training (`SW-7433`): opens a
+    /// fresh view from `source` when provided, falls back to the transformer's own `stream` if
+    /// deferred, or clones the resident block for in-memory fixtures.
+    pub(crate) fn load_train_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        index: usize,
+    ) -> Result<Block> {
+        if let Some(src) = source {
+            let mut view = src.open_view()?;
+            let prefix = format!("transformer_blocks.{index}");
+            let block = Block::from_weights(&view, &prefix, &self.cfg)?;
+            view.materialize_accessed()?;
+            view.remove_accessed();
+            return Ok(block);
+        }
+        if let Some(stream) = &self.block_stream {
+            let mut view = stream.open()?;
+            return stream.materialize(&mut view, index);
+        }
+        self.blocks.get(index).cloned().ok_or_else(|| {
+            Error::Msg(format!(
+                "qwen_image_2_1 block swap: block {index} is neither streamed nor resident"
+            ))
+        })
+    }
+
+    /// Run one Qwen-Image 2.1 block with `block_params` installed via [`BlockHost`] (`SW-7433`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_block(
+        index: usize,
+        block: &mut Block,
+        state: &[Array],
+        j: &JointInputs,
+        trainable: &BlockTrainables,
+        block_params: &LoraParams,
+        alpha: f32,
+        rank: f32,
+        lora_dtype: Option<Dtype>,
+        lokr_dtype: Dtype,
+    ) -> MlxResult<Vec<Array>> {
+        if let Some(adapter) = trainable.adapter.as_deref() {
+            adapter.install_as(
+                &mut BlockHost { index, block },
+                block_params,
+                alpha,
+                rank,
+                lora_dtype,
+                lokr_dtype,
+            )?;
+        }
+        let m = Modulation {
+            scale1: state[1].clone(),
+            gate1: state[2].clone(),
+            scale2: state[3].clone(),
+            gate2: state[4].clone(),
+        };
+        let out = block
+            .forward(
+                index,
+                &state[0],
+                &m,
+                &j.cos,
+                &j.sin,
+                &j.prefix_segments,
+                j.prefix_len,
+                &mut Trace(None),
+            )
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        Ok(vec![
+            out,
+            state[1].clone(),
+            state[2].clone(),
+            state[3].clone(),
+            state[4].clone(),
+        ])
     }
 }
 

@@ -682,6 +682,7 @@ pub struct CosmosDiT {
     /// a rung-4 request on an eagerly materialized generator is a typed rejection rather than a
     /// silent resident execution. See [`crate::residency`].
     block_stream: Option<crate::residency::AnimaBlockStream>,
+    dit_prefix: String,
     norm_out: AdaLayerNorm,
     proj_out: AdaptableLinear, // final_layer.linear
     cfg: DitConfig,
@@ -703,6 +704,7 @@ impl CosmosDiT {
             time_embed: TimeEmbed::from_weights(w, prefix, &cfg)?,
             blocks,
             block_stream: None,
+            dit_prefix: prefix.to_string(),
             norm_out: AdaLayerNorm::from_weights(
                 w,
                 &join(prefix, "final_layer.adaln_modulation"),
@@ -1321,6 +1323,261 @@ impl CosmosDiT {
         self.unpatchify(&hidden, pe_t, pe_h, pe_w)
     }
 
+    /// Approximate trunk + per-block weight bytes derived from `self.cfg` for `SW-7433` planning.
+    #[cfg(feature = "training")]
+    pub(crate) fn residency_weight_bytes(&self, dtype: Dtype) -> (u64, Vec<u64>) {
+        let elem = match dtype {
+            Dtype::Bfloat16 | Dtype::Float16 => 2u64,
+            _ => 4u64,
+        };
+        let h = self.cfg.hidden_size() as u64;
+        let hd = self.cfg.attention_head_dim as u64;
+        let text = self.cfg.text_embed_dim as u64;
+        let adaln = self.cfg.adaln_lora_dim as u64;
+        let ff = (self.cfg.mlp_ratio * h as f32).round() as u64;
+        let (pt, ph, pw) = self.cfg.patch_size;
+        let patch_in = self.cfg.patch_in_channels() as u64 * (pt * ph * pw) as u64;
+        let patch_out = (pt * ph * pw) as u64 * self.cfg.out_channels as u64;
+
+        let trunk_elems = h * patch_in // patch_embed
+            + h * h + 3 * h * h + h // time_embed
+            + adaln * h + 2 * h * adaln // norm_out
+            + patch_out * h; // proj_out
+        let block_elems = 3 * (adaln * h + 3 * h * adaln) // norm1, norm2, norm3
+            + 4 * h * h + 2 * hd // self_attn
+            + (h * h + 2 * h * text + h * h) + 2 * hd // cross_attn
+            + 2 * h * ff; // mlp
+        (
+            trunk_elems.saturating_mul(elem),
+            vec![block_elems.saturating_mul(elem); self.cfg.num_layers],
+        )
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn block_residency_plan(
+        &self,
+        cfg: &mlx_gen::TrainingConfig,
+        dtype: Dtype,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let (trunk, blocks) = self.residency_weight_bytes(dtype);
+        mlx_gen::train::block_swap::plan_block_residency(
+            cfg,
+            trunk,
+            blocks,
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    /// Release resident DiT blocks for 1-block-window streamed training (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn release_resident_blocks(&mut self) -> usize {
+        let count = self.blocks.len();
+        self.blocks.clear();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Reload all DiT blocks from disk (e.g. before resident preview rendering).
+    #[cfg(feature = "training")]
+    pub(crate) fn restore_blocks_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+    ) -> Result<()> {
+        let view = source.open_view()?;
+        let mut blocks = Vec::with_capacity(self.cfg.num_layers);
+        for i in 0..self.cfg.num_layers {
+            blocks.push(Block::from_weights(
+                &view,
+                &join(&self.dit_prefix, &format!("blocks.{i}")),
+                &self.cfg,
+            )?);
+        }
+        self.blocks = blocks;
+        Ok(())
+    }
+
+    /// Load a single DiT block from lazy disk weights (or clone resident block `index`).
+    #[cfg(feature = "training")]
+    pub(crate) fn load_train_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        index: usize,
+    ) -> Result<Block> {
+        if let Some(src) = source {
+            let view = src.open_view()?;
+            Block::from_weights(
+                &view,
+                &join(&self.dit_prefix, &format!("blocks.{index}")),
+                &self.cfg,
+            )
+        } else {
+            self.blocks.get(index).cloned().ok_or_else(|| {
+                mlx_gen::Error::Msg(format!(
+                    "anima: block {index} unavailable after resident blocks were released"
+                ))
+            })
+        }
+    }
+
+    /// Pre-block trunk activations `(hidden0, temb, embedded, rope, (pe_t, pe_h, pe_w))` for
+    /// 1-block-window streamed training (`SW-7433`).
+    #[cfg(feature = "training")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn train_pre_blocks(
+        &self,
+        latents: &Array,
+        sigma: &Array,
+        dtype: Dtype,
+    ) -> Result<(
+        Array,
+        Array,
+        Array,
+        crate::rope::CosmosRope,
+        (i32, i32, i32),
+    )> {
+        let latents = latents.as_dtype(dtype)?;
+        let sh = latents.shape();
+        let (b, _c, t, hl, wl) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
+        let (pt, ph, pw) = self.cfg.patch_size;
+        let (pe_t, pe_h, pe_w) = (t / pt as i32, hl / ph as i32, wl / pw as i32);
+        let hidden = if self.cfg.concat_padding_mask {
+            let pad = zeros_dtype(&[b, 1, t, hl, wl], dtype)?;
+            concatenate_axis(&[&latents, &pad], 1)?
+        } else {
+            latents
+        };
+        let rope = cosmos_image_rope(&self.cfg, pe_t as usize, pe_h as usize, pe_w as usize)?;
+        let hidden0 = self.patch_embed.forward(&self.patchify(&hidden)?)?;
+        let (temb, embedded) = self.time_embed.forward(sigma, dtype)?;
+        Ok((hidden0, temb, embedded, rope, (pe_t, pe_h, pe_w)))
+    }
+
+    /// Post-block trunk output (`norm_out -> proj_out -> unpatchify`), installing any tail-trunk
+    /// (`final_layer.*`) LoRA factors on a lightweight cloned head (`SW-7433`).
+    #[cfg(feature = "training")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_post_blocks_with_params(
+        &self,
+        hidden: &Array,
+        embedded: &Array,
+        temb: &Array,
+        pe: (i32, i32, i32),
+        adapter: &mlx_gen::train::lora::TrainAdapter,
+        tail_params: &LoraParams,
+        alpha: f32,
+        lora_dtype: Option<Dtype>,
+    ) -> Result<Array> {
+        let mut norm_out = self.norm_out.clone();
+        let mut proj_out = self.proj_out.clone();
+        if !tail_params.is_empty() {
+            struct TailHost<'a> {
+                norm_out: &'a mut AdaLayerNorm,
+                proj_out: &'a mut AdaptableLinear,
+            }
+            impl AdaptableHost for TailHost<'_> {
+                fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+                    match path {
+                        ["final_layer", "adaln_modulation", "1"] => {
+                            Some(&mut self.norm_out.linear_1)
+                        }
+                        ["final_layer", "adaln_modulation", "2"] => {
+                            Some(&mut self.norm_out.linear_2)
+                        }
+                        ["final_layer", "linear"] => Some(self.proj_out),
+                        _ => None,
+                    }
+                }
+                fn adaptable_paths(&self) -> Vec<String> {
+                    vec![
+                        "final_layer.adaln_modulation.1".into(),
+                        "final_layer.adaln_modulation.2".into(),
+                        "final_layer.linear".into(),
+                    ]
+                }
+            }
+            let mut host = TailHost {
+                norm_out: &mut norm_out,
+                proj_out: &mut proj_out,
+            };
+            if let mlx_gen::train::lora::TrainAdapter::Lora { targets } = adapter {
+                for target_spec in targets {
+                    if target_spec.path.starts_with("final_layer.") {
+                        mlx_gen::train::lora::install_training_lora_as(
+                            &mut host,
+                            tail_params,
+                            std::slice::from_ref(target_spec),
+                            alpha,
+                            lora_dtype,
+                        )?;
+                    }
+                }
+            }
+        }
+        let hidden = norm_out.forward(hidden, embedded, temb)?;
+        let hidden = proj_out.forward(&hidden)?;
+        self.unpatchify(&hidden, pe.0, pe.1, pe.2)
+    }
+
+    /// Execute one streamed DiT block (`state = [hidden, encoder, embedded, temb]`), installing
+    /// block-local LoRA factors and threading `encoder` for exact conditioner gradients (`SW-7433`).
+    #[cfg(feature = "training")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_block(
+        index: usize,
+        blk: &mut Block,
+        state: &[Array],
+        rope: (&Array, &Array),
+        locals: &[String],
+        block_params: &LoraParams,
+        alpha: f32,
+    ) -> Result<Vec<Array>> {
+        let dt = state[0].dtype();
+        for local in locals {
+            let ak = format!("blocks.{index}.{local}.lora_a");
+            let bk = format!("blocks.{index}.{local}.lora_b");
+            let a = block_params
+                .get(ak.as_str())
+                .ok_or_else(|| mlx_gen::Error::Msg(format!("LoRA param missing: {ak}")))?
+                .t()
+                .as_dtype(dt)?;
+            let rank = a.shape()[1] as f32;
+            let bmat = block_params
+                .get(bk.as_str())
+                .ok_or_else(|| mlx_gen::Error::Msg(format!("LoRA param missing: {bk}")))?
+                .t()
+                .multiply(Array::from_slice(&[alpha / rank], &[1]))?
+                .as_dtype(dt)?;
+            let segs: Vec<&str> = local.split('.').collect();
+            blk.adaptable_mut(&segs)
+                .ok_or_else(|| {
+                    mlx_gen::Error::Msg(format!("streamed LoRA target not found: {local}"))
+                })?
+                .set_training_adapters(vec![Adapter::Lora {
+                    a,
+                    b: bmat,
+                    scale: 1.0,
+                }]);
+        }
+        let out = blk.forward(
+            &state[0],
+            &state[1],
+            &state[2],
+            &state[3],
+            rope,
+            mlx_gen::attention::AttentionPlan::UNBOUNDED,
+        )?;
+        Ok(vec![
+            out,
+            state[1].clone(),
+            state[2].clone(),
+            state[3].clone(),
+        ])
+    }
+
     /// Test-only sibling of `forward_with_main_checkpointed`
     /// that deliberately CAPTURES `encoder` instead of threading it — the sc-10522 inert-conditioner
     /// bug. Used only by the grad-parity mutation test to prove the conditioner factors receive zero
@@ -1638,6 +1895,7 @@ mod structural {
                 },
                 blocks,
                 block_stream: None,
+                dit_prefix: "net".to_string(),
                 norm_out: AdaLayerNorm {
                     linear_1: ph_lin(),
                     linear_2: ph_lin(),
@@ -1761,6 +2019,7 @@ pub(crate) mod synthetic {
                 },
                 blocks,
                 block_stream: None,
+                dit_prefix: "net".to_string(),
                 norm_out: AdaLayerNorm {
                     linear_1: r.lin(adaln, h),
                     linear_2: r.lin(2 * h, adaln), // shift|scale (2·hidden)
