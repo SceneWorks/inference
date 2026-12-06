@@ -754,13 +754,242 @@ mod tests {
 
         // State checkpoint round-trip keeps slots on CPU and reproduces the next step identically.
         let saved: HashMap<String, Tensor> = opt_cpu.state_tensors().unwrap().into_iter().collect();
+        let p_restored: Params = p_cpu
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    Var::from_tensor(&v.as_tensor().detach().copy().unwrap()).unwrap(),
+                )
+            })
+            .collect();
         let mut restored =
-            IrisOptimizer::new_with_offload(&plan, &p_cpu, OptimizerOffload::Cpu, |_, _| {
+            IrisOptimizer::new_with_offload(&plan, &p_restored, OptimizerOffload::Cpu, |_, _| {
                 ParamRoute::AdamW
             })
             .unwrap();
         restored.load_state(&saved).unwrap();
         assert!(restored.all_states_on_cpu());
         assert_eq!(restored.t, opt_res.t);
+
+        let mut next_g = Tensors::new();
+        next_g.insert(
+            "w".into(),
+            Tensor::from_vec(vec![-0.15f32, 0.22, -0.31, 0.18, -0.09, 0.27], (2, 3), &dev).unwrap(),
+        );
+        next_g.insert(
+            "b".into(),
+            Tensor::from_vec(vec![-0.06f32, 0.11], (2,), &dev).unwrap(),
+        );
+        opt_res.step(&p_res, &next_g, plan.lr).unwrap();
+        opt_cpu.step(&p_cpu, &next_g, plan.lr).unwrap();
+        restored.step(&p_restored, &next_g, plan.lr).unwrap();
+        assert!(restored.all_states_on_cpu());
+        assert_eq!(restored.t, opt_res.t);
+        for k in ["w", "b"] {
+            let a = p_res[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let b = p_cpu[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let c = p_restored[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for ((x, y), z) in a.iter().zip(&b).zip(&c) {
+                assert!((x - y).abs() < 1e-6, "next-step cpu {k}: {x} vs {y}");
+                assert!((x - z).abs() < 1e-6, "next-step restored {k}: {x} vs {z}");
+            }
+        }
+    }
+
+    /// CPU-offloaded hybrid Muon (both unsplit and row-block-split Muon matrices plus AdamW
+    /// fallback and frozen tensors) keeps every optimizer slot on `Device::Cpu`, matches resident
+    /// weights within 1e-6 across multiple steps, and round-trips through `state_tensors` /
+    /// `load_state`.
+    #[test]
+    fn cpu_offloaded_muon_matches_resident_and_round_trips() {
+        let dev = Device::Cpu;
+        let plan = OptimizerPlan {
+            kind: OptimizerKind::Muon,
+            base_lr: 1e-2,
+            lr: 1e-2,
+            weight_decay: 0.05,
+            betas: (0.9, 0.95),
+            muon_momentum: 0.95,
+            muon_nesterov: true,
+            muon_adjust_lr: MuonAdjustLr::RmsNorm,
+            auto_lr: "none".into(),
+            base_batch_size: 256,
+        };
+        let route = |k: &str, rank: usize| match k {
+            "proj" => ParamRoute::Muon { split: None },
+            "qkv" => ParamRoute::Muon { split: Some(3) },
+            "frozen" => ParamRoute::Frozen,
+            _ if rank == 1 => ParamRoute::AdamW,
+            _ => ParamRoute::AdamW,
+        };
+        let make_matrix = |rows: usize, cols: usize, salt: usize| -> Tensor {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    let v = ((i * 17 + salt * 31) % 23) as f32 - 11.0;
+                    v * 0.08
+                })
+                .collect();
+            Tensor::from_vec(vals, (rows, cols), &dev).unwrap()
+        };
+        let make_params = || -> Params {
+            let mut m = Params::new();
+            m.insert(
+                "proj".into(),
+                Var::from_tensor(&make_matrix(4, 6, 1)).unwrap(),
+            );
+            m.insert(
+                "qkv".into(),
+                Var::from_tensor(&make_matrix(6, 4, 2)).unwrap(),
+            );
+            m.insert(
+                "bias".into(),
+                Var::from_tensor(
+                    &Tensor::from_vec(vec![0.15f32, -0.25, 0.35, -0.05], (4,), &dev).unwrap(),
+                )
+                .unwrap(),
+            );
+            m.insert(
+                "frozen".into(),
+                Var::from_tensor(&Tensor::from_vec(vec![1.25f32, -0.75], (2,), &dev).unwrap())
+                    .unwrap(),
+            );
+            m
+        };
+        let p_res = make_params();
+        let p_cpu = make_params();
+        let mut opt_res = IrisOptimizer::new(&plan, &p_res, route).unwrap();
+        let mut opt_cpu =
+            IrisOptimizer::new_with_offload(&plan, &p_cpu, OptimizerOffload::Cpu, route).unwrap();
+        assert_eq!(opt_cpu.kind(), OptimizerKind::Muon);
+        assert_eq!(opt_cpu.offload(), OptimizerOffload::Cpu);
+        assert!(opt_cpu.all_states_on_cpu());
+
+        let make_grads = |step: usize| -> Tensors {
+            let mut g = Tensors::new();
+            g.insert("proj".into(), make_matrix(4, 6, 10 + step));
+            g.insert("qkv".into(), make_matrix(6, 4, 20 + step));
+            g.insert(
+                "bias".into(),
+                Tensor::from_vec(
+                    vec![
+                        0.05 * (step as f32 + 1.0),
+                        -0.08 * (step as f32 + 1.0),
+                        0.03 * (step as f32 + 1.0),
+                        -0.04 * (step as f32 + 1.0),
+                    ],
+                    (4,),
+                    &dev,
+                )
+                .unwrap(),
+            );
+            g.insert(
+                "frozen".into(),
+                Tensor::from_vec(vec![0.5f32, -0.5], (2,), &dev).unwrap(),
+            );
+            g
+        };
+
+        for step in 0..3 {
+            let g = make_grads(step);
+            opt_res.step(&p_res, &g, plan.lr).unwrap();
+            opt_cpu.step(&p_cpu, &g, plan.lr).unwrap();
+        }
+        assert!(opt_cpu.all_states_on_cpu());
+
+        for k in ["proj", "qkv", "bias", "frozen"] {
+            let a = p_res[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let b = p_cpu[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (x, y) in a.iter().zip(&b) {
+                assert!((x - y).abs() < 1e-6, "muon param {k}: {x} vs {y}");
+            }
+        }
+        assert_eq!(
+            p_cpu["frozen"].as_tensor().to_vec1::<f32>().unwrap(),
+            vec![1.25f32, -0.75]
+        );
+
+        let saved: HashMap<String, Tensor> = opt_cpu.state_tensors().unwrap().into_iter().collect();
+        assert!(saved.contains_key("proj::momentum"));
+        assert!(saved.contains_key("qkv::momentum"));
+        assert!(saved.contains_key("bias::m"));
+        assert!(saved.contains_key("bias::v"));
+        assert!(!saved.contains_key("frozen::momentum"));
+
+        let p_restored: Params = p_cpu
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    Var::from_tensor(&v.as_tensor().detach().copy().unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        let mut restored =
+            IrisOptimizer::new_with_offload(&plan, &p_restored, OptimizerOffload::Cpu, route)
+                .unwrap();
+        restored.load_state(&saved).unwrap();
+        assert!(restored.all_states_on_cpu());
+        assert_eq!(restored.t, opt_res.t);
+
+        let next_g = make_grads(3);
+        opt_res.step(&p_res, &next_g, plan.lr).unwrap();
+        opt_cpu.step(&p_cpu, &next_g, plan.lr).unwrap();
+        restored.step(&p_restored, &next_g, plan.lr).unwrap();
+        assert!(restored.all_states_on_cpu());
+        assert_eq!(restored.t, opt_res.t);
+
+        for k in ["proj", "qkv", "bias", "frozen"] {
+            let a = p_res[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let b = p_cpu[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let c = p_restored[k]
+                .as_tensor()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for ((x, y), z) in a.iter().zip(&b).zip(&c) {
+                assert!((x - y).abs() < 1e-6, "muon next-step cpu {k}: {x} vs {y}");
+                assert!(
+                    (x - z).abs() < 1e-6,
+                    "muon next-step restored {k}: {x} vs {z}"
+                );
+            }
+        }
     }
 }

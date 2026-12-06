@@ -471,50 +471,58 @@ impl RepaSource {
         let Some(repa) = &plan.repa else {
             return Ok(Self::disabled());
         };
-        let teacher = Teacher::load(
-            &resolve_teacher_path(&trainer.teacher_dir, repa)?,
-            repa.teacher.clone(),
-        )?;
+        let teacher_path = resolve_teacher_path(&trainer.teacher_dir, repa)?;
+        let teacher = match Teacher::load(&teacher_path, repa.teacher.clone()) {
+            Ok(teacher) => teacher,
+            Err(err) => {
+                mlx_rs::memory::clear_cache();
+                return Err(err);
+            }
+        };
         if plan.repa_conditioning == RepaConditioningMode::OnTheFly {
             return Ok(Self {
                 teacher: Some(teacher),
                 memo: HashMap::new(),
             });
         }
-        let mut memo = HashMap::new();
-        for &item_idx in &pipeline.train {
-            if memo.contains_key(&item_idx) {
-                continue;
+        let cache_res: Result<HashMap<usize, CachedRepaTarget>> = (|| {
+            let mut memo = HashMap::new();
+            for &item_idx in &pipeline.train {
+                if memo.contains_key(&item_idx) {
+                    continue;
+                }
+                if req.cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                let item = &req.items[item_idx];
+                let img = preprocess_file_to_shape(&item.image_path, &pipeline.policy)?;
+                let student_grid = (img.height / patch_size, img.width / patch_size);
+                let teacher_grid = repa.teacher_grid(student_grid);
+                let x0 = Array::from_slice(&img.chw, &[1, 3, img.height as i32, img.width as i32]);
+                let mut t = teacher.tokens(&x0, teacher_grid)?;
+                if repa.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
+                    t = spatial_normalize(&t, repa.spatial_norm_gamma)?;
+                }
+                materialize(&t)?;
+                memo.insert(
+                    item_idx,
+                    CachedRepaTarget {
+                        tokens: t,
+                        student_grid,
+                        teacher_grid,
+                    },
+                );
             }
             if req.cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
-            let item = &req.items[item_idx];
-            let img = preprocess_file_to_shape(&item.image_path, &pipeline.policy)?;
-            let student_grid = (img.height / patch_size, img.width / patch_size);
-            let teacher_grid = repa.teacher_grid(student_grid);
-            let x0 = Array::from_slice(&img.chw, &[1, 3, img.height as i32, img.width as i32]);
-            let mut t = teacher.tokens(&x0, teacher_grid)?;
-            if repa.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
-                t = spatial_normalize(&t, repa.spatial_norm_gamma)?;
-            }
-            materialize(&t)?;
-            memo.insert(
-                item_idx,
-                CachedRepaTarget {
-                    tokens: t,
-                    student_grid,
-                    teacher_grid,
-                },
-            );
-        }
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        // Drop the frozen FP32 DINOv2 teacher and reclaim MLX cache before backbone/optimizer
-        // allocation and before step 0.
+            Ok(memo)
+        })();
+        // Drop the frozen FP32 DINOv2 teacher and reclaim MLX cache on both success and
+        // cancel/error exit before backbone/optimizer allocation (or caller cleanup).
         drop(teacher);
         mlx_rs::memory::clear_cache();
+        let memo = cache_res?;
         Ok(Self {
             teacher: None,
             memo,
@@ -952,35 +960,67 @@ fn prepare_text(
 ) -> Result<PreparedText> {
     let mut te_cfg: TextEncoderConfig = config.text_encoder.clone();
     te_cfg.on_caption_overflow = plan.on_caption_overflow.clone();
-    let encoder = IrisTextEncoder::load(&trainer.text_encoder_dir, &te_cfg)?;
+    let encoder = match IrisTextEncoder::load(&trainer.text_encoder_dir, &te_cfg) {
+        Ok(encoder) => encoder,
+        Err(err) => {
+            mlx_rs::memory::clear_cache();
+            return Err(err);
+        }
+    };
     let mut text = TextSource {
         encoder: Some(encoder),
         memo: HashMap::new(),
         policy: plan.on_caption_overflow.clone(),
         max_length: config.text_encoder.max_length,
     };
-    let null = text.encode("")?;
-    let mut preview = Vec::new();
-    let mut preview_negative = None;
-    if plan.preview.every > 0 && is_main {
-        for p in &plan.preview.prompts {
-            preview.push((p.clone(), text.encode(p)?));
+    struct EncodedPrompts {
+        null: Encoded,
+        preview: Vec<(String, Encoded)>,
+        preview_negative: Option<Encoded>,
+    }
+    let stage_res: Result<EncodedPrompts> = (|| {
+        let null = text.encode("")?;
+        let mut preview = Vec::new();
+        let mut preview_negative = None;
+        if plan.preview.every > 0 && is_main {
+            for p in &plan.preview.prompts {
+                preview.push((p.clone(), text.encode(p)?));
+            }
+            if plan.preview.cfg_scale != 1.0 {
+                preview_negative = Some(text.encode(&plan.preview.negative_prompt)?);
+            }
         }
-        if plan.preview.cfg_scale != 1.0 {
-            preview_negative = Some(text.encode(&plan.preview.negative_prompt)?);
+        cache_captions(&mut text, plan, req, on_progress)?;
+        Ok(EncodedPrompts {
+            null,
+            preview,
+            preview_negative,
+        })
+    })();
+    match stage_res {
+        Ok(EncodedPrompts {
+            null,
+            preview,
+            preview_negative,
+        }) => {
+            if plan.text_conditioning == TextConditioningMode::Cached {
+                text.encoder = None;
+                mlx_rs::memory::clear_cache();
+            }
+            Ok(PreparedText {
+                text,
+                null,
+                preview,
+                preview_negative,
+            })
+        }
+        Err(err) => {
+            text.encoder = None;
+            drop(text);
+            mlx_rs::memory::clear_cache();
+            Err(err)
         }
     }
-    cache_captions(&mut text, plan, req, on_progress)?;
-    if plan.text_conditioning == TextConditioningMode::Cached {
-        text.encoder = None;
-        mlx_rs::memory::clear_cache();
-    }
-    Ok(PreparedText {
-        text,
-        null,
-        preview,
-        preview_negative,
-    })
 }
 
 /// The dataset pass (one `Caching` event per item): every image must decode as an image, every

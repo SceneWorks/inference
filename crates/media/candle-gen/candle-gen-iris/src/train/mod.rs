@@ -43,6 +43,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use candle_gen::candle_core::{DType, Device, Tensor, Var};
+use candle_gen::exec_policy::CandleExecPolicy;
+use candle_gen::gen_core::exec_policy::ExecPolicy;
 use candle_gen::gen_core::train::{
     Trainer, TrainerDescriptor, TrainingOutput, TrainingProgress, TrainingRequest,
 };
@@ -557,49 +559,59 @@ impl RepaSource {
         let Some(repa) = &plan.repa else {
             return Ok(Self::disabled());
         };
-        let teacher = Teacher::load(
-            &resolve_teacher_path(&trainer.teacher_dir, repa)?,
-            repa.teacher.clone(),
-            device,
-        )?;
+        let teacher_path = resolve_teacher_path(&trainer.teacher_dir, repa)?;
+        let teacher = match Teacher::load(&teacher_path, repa.teacher.clone(), device) {
+            Ok(teacher) => teacher,
+            Err(err) => {
+                let _ = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
+                return Err(err);
+            }
+        };
         if plan.repa_conditioning == RepaConditioningMode::OnTheFly {
             return Ok(Self {
                 teacher: Some(teacher),
                 memo: HashMap::new(),
             });
         }
-        let mut memo = HashMap::new();
-        for &item_idx in &pipeline.train {
-            if memo.contains_key(&item_idx) {
-                continue;
+        let cache_res: Result<HashMap<usize, CachedRepaTarget>> = (|| {
+            let mut memo = HashMap::new();
+            for &item_idx in &pipeline.train {
+                if memo.contains_key(&item_idx) {
+                    continue;
+                }
+                if req.cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                let item = &req.items[item_idx];
+                let img = preprocess_file_to_shape(&item.image_path, &pipeline.policy)?;
+                let student_grid = (img.height / patch_size, img.width / patch_size);
+                let teacher_grid = repa.teacher_grid(student_grid);
+                let x0 = Tensor::from_vec(img.chw, (1, 3, img.height, img.width), device)?;
+                let mut t = teacher.tokens(&x0, teacher_grid)?;
+                if repa.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
+                    t = spatial_normalize(&t, repa.spatial_norm_gamma)?;
+                }
+                memo.insert(
+                    item_idx,
+                    CachedRepaTarget {
+                        tokens: t.detach().to_device(&Device::Cpu)?,
+                        student_grid,
+                        teacher_grid,
+                    },
+                );
             }
             if req.cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
-            let item = &req.items[item_idx];
-            let img = preprocess_file_to_shape(&item.image_path, &pipeline.policy)?;
-            let student_grid = (img.height / patch_size, img.width / patch_size);
-            let teacher_grid = repa.teacher_grid(student_grid);
-            let x0 = Tensor::from_vec(img.chw, (1, 3, img.height, img.width), device)?;
-            let mut t = teacher.tokens(&x0, teacher_grid)?;
-            if repa.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
-                t = spatial_normalize(&t, repa.spatial_norm_gamma)?;
-            }
-            memo.insert(
-                item_idx,
-                CachedRepaTarget {
-                    tokens: t.detach().to_device(&Device::Cpu)?,
-                    student_grid,
-                    teacher_grid,
-                },
-            );
-        }
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        // Drop the frozen FP32 DINOv2 teacher completely before backbone/optimizer allocation and
-        // before step 0.
+            Ok(memo)
+        })();
+        // Drop the frozen FP32 DINOv2 teacher and synchronize the device on both success and
+        // cancel/error exit so freed pages return to the pool before backbone/optimizer
+        // allocation (and before step 0 or caller cleanup).
         drop(teacher);
+        let sync_res = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
+        let memo = cache_res?;
+        sync_res?;
         Ok(Self {
             teacher: None,
             memo,
@@ -943,61 +955,98 @@ impl Run {
         // ---- stage 1: text conditioning (drops Qwen3-VL before REPA/backbone when Cached) --
         let mut te_cfg: TextEncoderConfig = config.text_encoder.clone();
         te_cfg.on_caption_overflow = plan.on_caption_overflow.clone();
-        let encoder = IrisTextEncoder::load(&trainer.text_encoder_dir, &te_cfg, &device)?;
+        let encoder = match IrisTextEncoder::load(&trainer.text_encoder_dir, &te_cfg, &device) {
+            Ok(encoder) => encoder,
+            Err(err) => {
+                let _ = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
+                return Err(err);
+            }
+        };
         let mut text = TextSource {
             encoder: Some(encoder),
             memo: HashMap::new(),
             policy: plan.on_caption_overflow.clone(),
             max_length: config.text_encoder.max_length,
         };
-        let null = text.encode("")?;
-        let mut preview = Vec::new();
-        let mut preview_negative = None;
-        let is_main_rank = plan.dist.world.rank == 0;
-        if plan.preview.every > 0 && is_main_rank {
-            for p in &plan.preview.prompts {
-                preview.push((p.clone(), text.encode(p)?));
-            }
-            if plan.preview.cfg_scale != 1.0 {
-                preview_negative = Some(text.encode(&plan.preview.negative_prompt)?);
-            }
+        struct EncodedPrompts {
+            null: Encoded,
+            preview: Vec<(String, Encoded)>,
+            preview_negative: Option<Encoded>,
         }
-        let total = req.items.len() as u32;
-        for (i, item) in req.items.iter().enumerate() {
+        let is_main_rank = plan.dist.world.rank == 0;
+        let text_stage_res: Result<EncodedPrompts> = (|| {
+            let null = text.encode("")?;
+            let mut preview = Vec::new();
+            let mut preview_negative = None;
+            if plan.preview.every > 0 && is_main_rank {
+                for p in &plan.preview.prompts {
+                    preview.push((p.clone(), text.encode(p)?));
+                }
+                if plan.preview.cfg_scale != 1.0 {
+                    preview_negative = Some(text.encode(&plan.preview.negative_prompt)?);
+                }
+            }
+            let total = req.items.len() as u32;
+            for (i, item) in req.items.iter().enumerate() {
+                if req.cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                image::image_dimensions(&item.image_path).map_err(|e| {
+                    Error::Msg(format!(
+                        "iris training: item {} is not a readable image: {e}",
+                        item.image_path.display()
+                    ))
+                })?;
+                let variants = contract::item_caption_variants(
+                    item,
+                    &plan.caption_field,
+                    &plan.caption_fields,
+                );
+                if variants.is_empty() {
+                    return Err(Error::Msg(format!(
+                        "iris training: item {} carries no caption field {:?}",
+                        item.image_path.display(),
+                        plan.caption_field
+                    )));
+                }
+                if plan.text_conditioning == TextConditioningMode::Cached {
+                    for c in &variants {
+                        text.remember(c)?;
+                    }
+                }
+                on_progress(TrainingProgress::Caching {
+                    current: i as u32 + 1,
+                    total,
+                });
+            }
             if req.cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
-            image::image_dimensions(&item.image_path).map_err(|e| {
-                Error::Msg(format!(
-                    "iris training: item {} is not a readable image: {e}",
-                    item.image_path.display()
-                ))
-            })?;
-            let variants =
-                contract::item_caption_variants(item, &plan.caption_field, &plan.caption_fields);
-            if variants.is_empty() {
-                return Err(Error::Msg(format!(
-                    "iris training: item {} carries no caption field {:?}",
-                    item.image_path.display(),
-                    plan.caption_field
-                )));
-            }
-            if plan.text_conditioning == TextConditioningMode::Cached {
-                for c in &variants {
-                    text.remember(c)?;
+            Ok(EncodedPrompts {
+                null,
+                preview,
+                preview_negative,
+            })
+        })();
+        let EncodedPrompts {
+            null,
+            preview,
+            preview_negative,
+        } = match text_stage_res {
+            Ok(encoded) => {
+                if plan.text_conditioning == TextConditioningMode::Cached {
+                    text.encoder = None;
+                    ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()))?;
                 }
+                encoded
             }
-            on_progress(TrainingProgress::Caching {
-                current: i as u32 + 1,
-                total,
-            });
-        }
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        if plan.text_conditioning == TextConditioningMode::Cached {
-            text.encoder = None;
-        }
+            Err(err) => {
+                text.encoder = None;
+                drop(text);
+                let _ = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
+                return Err(err);
+            }
+        };
 
         // ---- stage 2: data pipeline --------------------------------------------------------
         let world = plan.dist.world.clone();
@@ -1583,13 +1632,6 @@ impl Run {
             .into_iter()
             .filter(|(k, _)| !k.starts_with(PROJECTOR_PREFIX))
             .collect())
-    }
-
-    /// Like [`Self::selected_full`], guaranteed to reside on `self.model.device` (for preview
-    /// rendering / holdout forward).
-    fn selected_full_on_device(&mut self, which: WeightsSelect) -> Result<Tensors> {
-        let full = self.selected_full(which)?;
-        tensors_to_device(&full, &self.model.device)
     }
 
     fn batch(
@@ -2439,10 +2481,11 @@ impl Run {
         on_progress: &mut dyn FnMut(TrainingProgress),
     ) -> Result<()> {
         let pv = self.plan.preview.clone();
-        let weights = self.selected_full_on_device(pv.weights)?;
+        let weights = self.selected_full(pv.weights)?;
         if !self.topo.is_main() {
             return Ok(());
         }
+        let weights = tensors_to_device(&weights, &self.model.device)?;
         let dit = self.model.dit(&weights)?;
         let total = self.preview.len() as u32;
         for (i, (prompt, enc)) in self.preview.iter().enumerate() {

@@ -738,8 +738,9 @@ fn cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss_
                 let va = a[key].as_f64().unwrap();
                 let vb = b[key].as_f64().unwrap();
                 assert!(
-                    (va - vb).abs() <= 1e-5,
-                    "{variant} {key}: on_the_fly={va} vs cached={vb}"
+                    (va - vb).abs() <= 1e-6,
+                    "{variant} {key}: on_the_fly={va} vs cached={vb} (|Δ|={:.3e})",
+                    (va - vb).abs()
                 );
             }
         }
@@ -768,7 +769,7 @@ fn cached_repa_and_text_drop_both_encoders_before_step_zero_with_identical_loss_
                     .zip(&b)
                     .map(|(x, y)| (x - y).abs())
                     .fold(0f32, f32::max);
-                assert!(worst <= 1e-5, "{variant} {f} {k}: max |Δ| = {worst:.3e}");
+                assert!(worst <= 1e-6, "{variant} {f} {k}: max |Δ| = {worst:.3e}");
             }
         }
     }

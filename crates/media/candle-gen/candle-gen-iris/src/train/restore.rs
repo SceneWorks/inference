@@ -1266,8 +1266,11 @@ impl Run {
                 .map(|(k, v)| Ok((k, v.to_dtype(DType::F32)?)))
                 .collect::<Result<_>>()?,
             Trainable::Adapter { kind, targets, .. } => {
-                let tensors = tensors_to_device(&tensors, &self.device)?;
-                let mut base = load_source(&self.init_weights, None, &self.device)?;
+                // Merge in host RAM (`Device::Cpu`): `export()` immediately moves merged tensors
+                // to CPU for serialization anyway, and loading the full FP32 3B base backbone onto
+                // `self.device` would spike GPU VRAM (especially under `optimizer_offload: cpu`).
+                let tensors = tensors_to_device(&tensors, &Device::Cpu)?;
+                let mut base = load_source(&self.init_weights, None, &Device::Cpu)?;
                 for t in targets {
                     let key = format!("{}.weight", t.path);
                     let w = base.get(&key).ok_or_else(|| {
