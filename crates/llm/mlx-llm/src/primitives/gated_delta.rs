@@ -446,6 +446,22 @@ fn try_fused_gdn_qkv_prep(
     Ok(Some((q, k, v)))
 }
 
+/// Pick the 1D Metal threadgroup width for `total` work items (`1..=256`).
+///
+/// Computed in unsigned `usize` rather than a cascading signed `i32` `if/else if/else .max(1)`
+/// chain, which `rustc 1.96.0` (LLVM 22 AArch64) miscompiles under `-O` by eliding both upper
+/// clamps (`>= 256` and `>= 64`) and returning `total.max(1)` directly — triggering a Metal
+/// `threadgroup > 1024` launch failure on prefill shapes such as `[1, 226, 48] = 10848`.
+#[inline]
+pub(crate) fn gdn_1d_threadgroup(total: usize) -> i32 {
+    match total {
+        256.. => 256,
+        64..=255 => 64,
+        1..=63 => total as i32,
+        0 => 1,
+    }
+}
+
 fn try_fused_gdn_gates_prep(
     a_in: &Array,
     b_in: &Array,
@@ -494,13 +510,7 @@ fn try_fused_gdn_gates_prep(
             })
             .as_ref()
             .map_err(|e| Error::Msg(format!("gdn_gates_prep kernel: {e}")))?;
-        let tg = if total_elems >= 256 {
-            256
-        } else if total_elems >= 64 {
-            64
-        } else {
-            total_elems.max(1)
-        };
+        let tg = gdn_1d_threadgroup(a_in.size());
         let grid_x = ((total_elems + tg - 1) / tg) * tg;
         Ok(kernel
             .apply()
@@ -1862,13 +1872,7 @@ fn try_fused_gdn_tree_conv1d(
             })
             .as_ref()
             .map_err(|e| Error::Msg(format!("gdn_tree_conv1d kernel: {e}")))?;
-        let tg = if c >= 256 {
-            256
-        } else if c >= 64 {
-            64
-        } else {
-            c
-        };
+        let tg = gdn_1d_threadgroup(c as usize);
         let grid_x = ((c + tg - 1) / tg) * tg;
         Ok(kernel
             .apply()
@@ -4597,5 +4601,25 @@ mod tests {
             crate::model_inference_device::record_model_inference_device();
             println!("\nMODEL_INFERENCE_BODY_COMPLETED primitives::gated_delta::tests::single_dispatch_gdn_tree_kernel_matches_sequential_branch_replay");
         });
+    }
+
+    #[test]
+    fn gdn_1d_threadgroup_clamps_under_release_opt() {
+        for &(total, expected_tg) in &[
+            (0usize, 1i32),
+            (1, 1),
+            (48, 48),
+            (63, 63),
+            (64, 64),
+            (128, 64),
+            (255, 64),
+            (256, 256),
+            (4096, 256),
+            (10848, 256),
+        ] {
+            let tg = gdn_1d_threadgroup(std::hint::black_box(total));
+            assert_eq!(tg, expected_tg, "total={total}");
+            assert!((1..=256).contains(&tg), "total={total} tg={tg}");
+        }
     }
 }
