@@ -6,12 +6,16 @@
 //! run_conversations estimate <snapshot>
 //! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
 //! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations profile <snapshot> <profile.json>
+//! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations table-failure <snapshot> <second snapshot> <record.json>
 //! ```
 //!
 //! `estimate` prints what a load is admitted against, read from the headers alone. With a reference
 //! directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
 //! a decode step ([`mlx_llm::decode::step_profile`]) and counts the kernels they run.
+//! `table-failure` truncates the Qwen4 lookup table of a snapshot the run owns in the middle of a
+//! reply, and then loads and serves the second snapshot ([`core_llm_testkit::run_table_failure`],
+//! SW-7389).
 //! `RUN_CONVERSATIONS_DRAFT=<directory>` loads that block draft beside the model.
 
 #[cfg(target_os = "macos")]
@@ -58,7 +62,20 @@ fn main() -> Result<(), String> {
             ["profile", snapshot, output] => {
                 return profile::run(snapshot, output.as_ref())
             }
-            _ => return Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
+            ["table-failure", snapshot, second, output] => {
+                return core_llm_testkit::run_table_failure(
+                    &|path| {
+                        LlamaProvider::load(&LoadSpec::dense(path.to_string_lossy()))
+                            .map(|provider| Box::new(provider) as Box<dyn TextLlm>)
+                            .map_err(|e| e.to_string())
+                    },
+                    &|| memory::clear_cache(),
+                    snapshot.as_ref(),
+                    second.as_ref(),
+                    output.as_ref(),
+                )
+            }
+            _ => return Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
         };
     let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
     if let Ok(limit) = std::env::var(MLX_LIMIT) {

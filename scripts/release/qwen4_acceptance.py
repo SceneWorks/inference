@@ -27,6 +27,12 @@ whose keys are all optional::
                     for, or what a conversation of the scenario file names itself,
      "reference_run": the id of the workflow run that recorded the transformers reference,
      "profile": true to time the parts of a decode step instead of playing conversations,
+     "table_read_failure": true to cut the n-gram table short in the middle of a reply instead of playing
+                           conversations (SW-7389): the reply must end with the error that names the table file,
+                           and the same process must then load `second_model` and reply. It truncates the
+                           table files, so it runs only on a copy the run owns (`prepare` or `local_copy`),
+     "second_model": the model `table_read_failure` loads next, a `hub:` pin or an absolute directory
+                     (by default Qwen3-VL-4B-Instruct, which the runners hold already),
      "memory_cap_gib": the process footprint at which the MLX run is stopped,
      "card_free_gib": 22.5 or [23.5, 22.5], to play the scenario with only so much of the CUDA card free,
      "mac_memory_gib": 32 or [32, 36, 48], to play the scenario as Macs with so much memory would,
@@ -84,6 +90,11 @@ REQUEST_ENV = "QWEN4_REQUEST"
 SNAPSHOT_ENV = "QWEN4_SNAPSHOT"
 #: Where the draft of a request with `draft` is staged, and how `run_conversations` is told of it.
 DRAFT_SNAPSHOT_ENV, DRAFT_ENV = "QWEN4_DRAFT_SNAPSHOT", "RUN_CONVERSATIONS_DRAFT"
+#: Where the `second_model` of a `table_read_failure` request is staged.
+SECOND_SNAPSHOT_ENV = "QWEN4_SECOND_SNAPSHOT"
+#: The model a `table_read_failure` run loads after the cut, unless the request names another: small, and in
+#: the Hub cache of both runners already (the Iris text encoder).
+SECOND_MODEL = "hub:Qwen/Qwen3-VL-4B-Instruct@ebb281ec70b05090aa6165b016eac8ec08e71b17"
 #: The switches a request's `env` may set on the MLX run, to "0" or "1".
 RUN_SWITCHES = ("MLX_LLM_KERNEL_TRACE", "MLX_LLM_GDN_KERNEL", "MLX_LLM_PIPELINING", "MLX_LLM_DEVICE_SAMPLER",
                 "MLX_LLM_FUSED_ROTATION")
@@ -281,7 +292,7 @@ def step_output(name: str, value: str) -> None:
 def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """The validated plan and scenario of ``$QWEN4_REQUEST``."""
     request = read_request(environ, {
-        "local_copy", "draft", "env",
+        "local_copy", "draft", "env", "table_read_failure", "second_model",
         "model", "prepare", "conversations", "scenario_file", "speculative", "reference_run", "profile",
         "memory_cap_gib", "card_free_gib", "mac_memory_gib"})
     model = request.get("model", OFFICIAL)
@@ -329,6 +340,29 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             "conversations", "scenario_file", "speculative", "reference_run"}:
         raise RequestError("profile must be true or false, and a profile plays no conversation")
 
+    failure = request.get("table_read_failure", False)
+    if type(failure) is not bool:
+        raise RequestError("table_read_failure must be true or false")
+    if failure and set(request) & {"conversations", "scenario_file", "speculative", "reference_run", "profile",
+                                   "card_free_gib", "mac_memory_gib", "draft"}:
+        raise RequestError("table_read_failure plays no conversation, and takes no profile, draft or size")
+    if failure and "prepare" not in request and request.get("local_copy") is not True:
+        raise RequestError("table_read_failure truncates the table, so it runs on a copy the run owns: "
+                           "`prepare` or `local_copy`")
+    if "second_model" in request and not failure:
+        raise RequestError("second_model is of a table_read_failure run")
+    second, second_source = (request.get("second_model", SECOND_MODEL), None) if failure else (None, None)
+    if second is not None:
+        if not isinstance(second, str) or any(ord(c) < 32 for c in second):
+            raise RequestError("second_model must be a one-line string")
+        try:
+            second_pin = speculative_bench_campaign.hub_pin(second, environ, "second_model")
+        except speculative_bench_campaign.MatrixError as error:
+            raise RequestError(str(error)) from error
+        if second_pin is None and not absolute(second):
+            raise RequestError(f"second_model must be a hub: pin or an absolute directory, got {second!r}")
+        second, second_source = second_pin or (second, None)
+
     cap = request.get("memory_cap_gib")
     if cap is not None and (type(cap) not in (int, float) or not 8 <= cap <= 110):
         raise RequestError("memory_cap_gib must be a number from 8 to 110")
@@ -371,6 +405,8 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         document["env"] = switches
     if profile:
         document["profile"] = True
+    if failure:
+        document |= {"table_read_failure": True, "second_model": second}
     if cap is not None:
         document["memory_cap_gib"] = cap
     if "prepare" in request:
@@ -385,7 +421,8 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         if model != OFFICIAL or "prepare" in request or "describe" not in names:
             raise RequestError("the reference is of the official bf16 checkpoint's `describe` conversation")
         document["reference_run"] = run_id(request, "reference_run")
-    staged = {name: pin for name, pin in ((SNAPSHOT_ENV, source), (DRAFT_SNAPSHOT_ENV, draft_source)) if pin}
+    staged = {name: pin for name, pin in ((SNAPSHOT_ENV, source), (DRAFT_SNAPSHOT_ENV, draft_source),
+                                          (SECOND_SNAPSHOT_ENV, second_source)) if pin}
     if staged:
         # The shape scripts/ci/stage_pinned_hub_snapshots.py stages.
         document |= {"asset_setup": "hub-snapshots", "hub_snapshots": staged}
@@ -1158,7 +1195,7 @@ def run(output: Path, snapshot: Path, binary: Path, wait_minutes: float, run_min
     result = run_on_card("run", run_command(output, binary, snapshot), output,
                          estimate["device_required_bytes"] + DEVICE_MARGIN_BYTES,
                          wait_minutes, run_minutes, **receipt)
-    if read_json(output / "plan.json").get("profile"):
+    if {"profile", "table_read_failure"} & set(read_json(output / "plan.json")):
         print((output / "run.stdout.log").read_text(encoding="utf-8", errors="replace"), flush=True)
     return finish(output, result["returncode"])
 
@@ -1173,8 +1210,12 @@ def folder_of_size(output: Path, name: str) -> Path:
 
 
 def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
-    if read_json(output / "plan.json").get("profile"):
+    document = read_json(output / "plan.json")
+    if document.get("profile"):
         return [str(binary), "profile", str(snapshot), str(output / "profile.json")]
+    if document.get("table_read_failure"):
+        return [str(binary), "table-failure", str(snapshot), document["second_model"],
+                str(output / TABLE_FAILURE_RECORD)]
     command = [str(binary), "run", str(snapshot), str(output / "scenario.json"), str(output / "record.json")]
     if (output / "reference").is_dir():
         (output / "trace").mkdir()
@@ -1185,9 +1226,37 @@ def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
 def finish(output: Path, returncode: int) -> bool:
     if read_json(output / "plan.json").get("profile"):
         return returncode == 0
+    if read_json(output / "plan.json").get("table_read_failure"):
+        return summarize_table_failure(output) and returncode == 0
     if returncode != 0 and not (output / "record.json").is_file() and not load_refusal(output):
         return False
     return summarize(output) and returncode == 0
+
+
+#: What `run_conversations table-failure` writes (`core_llm_testkit::table_failure`).
+TABLE_FAILURE_RECORD = "table-failure.json"
+
+
+def summarize_table_failure(output: Path) -> bool:
+    """Whether the cut ended the reply with the error that names the file and the next model replied; writes
+    what happened to the step summary."""
+    path = output / TABLE_FAILURE_RECORD
+    record = read_json(path) if path.is_file() else {"passed": False, "failures": ["the run wrote no record"]}
+    before, after, second = (record.get(key) or {} for key in ("before_cut", "after_cut", "second_reply"))
+    lines = ["## Qwen4 lookup table cut in the middle of a reply (SW-7389)", "",
+             f"- passed: {answer(record.get('passed'))}",
+             f"- decode before the cut: {before.get('decode_tok_s')} tokens/s",
+             f"- tokens streamed before the cut: {record.get('streamed_tokens')}",
+             f"- the reply after the cut: {after.get('error', 'no error')}",
+             f"- the second model ({record.get('second_model')}): {second.get('text', second.get('error'))!r}"]
+    lines += [f"- failure: {failure}" for failure in record.get("failures", [])]
+    text = "\n".join(lines) + "\n"
+    (output / "summary.md").write_text(text, encoding="utf-8", newline="\n")
+    sys.stdout.write(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+    return record.get("passed") is True
 
 
 def run_mlx(output: Path, snapshot: Path, binary: Path, run_minutes: float) -> bool:

@@ -36,15 +36,13 @@ sha2 = { workspace = true }
 minijinja = { version = "2", features = ["json", "preserve_order", "fuel"] }
 # Python-compatible str methods (.strip()/.startswith()/…) that HF templates rely on.
 minijinja-contrib = { version = "2", features = ["pycompat"] }
-# Reads rows of Qwen4's 41 GB n-gram lookup table from the checkpoint without loading it.
-memmap2 = "0.9"
 # The `f16` block scales of that table in a Q4 or Q8 tier.
 half = "2"
 
 # NO tensor dependency and NO gen-ai dependency — this crate must build standalone on any platform.
 
 # In-process host-availability probes for request/load admission (sc-27306, sc-27311, sc-27317)
-# and volume identity for persisted seal digests (`seal.rs`), and asking for the pages of several
+# and volume identity for persisted seal digests (`seal.rs`), and asking the file cache for several
 # Qwen4 lookup rows at once (`qwen4/table.rs`):
 # the Mach VM statistics query and statfs/getattrlist on macOS, statvfs on other Unix, and
 # GlobalMemoryStatusEx on Windows, instead of spawning `vm_stat` / `powershell.exe` by bare name.

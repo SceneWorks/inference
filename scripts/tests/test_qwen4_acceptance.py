@@ -148,6 +148,28 @@ class PlanTests(unittest.TestCase):
             with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
                 plan(request)
 
+    def test_a_table_read_failure_runs_on_a_copy_the_run_owns_and_stages_the_second_model(self):
+        document, _ = plan({"table_read_failure": True, "prepare": "q4"})
+        self.assertIs(document["table_read_failure"], True)
+        self.assertTrue(document["second_model"].endswith(
+            "models--Qwen--Qwen3-VL-4B-Instruct/snapshots/ebb281ec70b05090aa6165b016eac8ec08e71b17"))
+        self.assertEqual(document["hub_snapshots"][acceptance.SECOND_SNAPSHOT_ENV],
+                         {"repository": "Qwen/Qwen3-VL-4B-Instruct",
+                          "revision": "ebb281ec70b05090aa6165b016eac8ec08e71b17", "subfolder": ""})
+        document, _ = plan({"model": "/tiers/q4", "local_copy": True, "table_read_failure": True,
+                            "second_model": "/models/small"})
+        self.assertEqual(document["second_model"], "/models/small")
+        self.assertNotIn("hub_snapshots", document)
+        self.assertNotIn("table_read_failure", plan({"table_read_failure": False})[0])
+        for request in ({"table_read_failure": True}, {"model": "/tiers/q4", "table_read_failure": True},
+                        {"table_read_failure": 1, "prepare": "q4"}, {"second_model": "/models/small"},
+                        {"table_read_failure": True, "prepare": "q4", "profile": True},
+                        {"table_read_failure": True, "prepare": "q4", "conversations": ["chat"]},
+                        {"table_read_failure": True, "prepare": "q4", "mac_memory_gib": 32},
+                        {"table_read_failure": True, "prepare": "q4", "second_model": "a/b"}):
+            with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
+                plan(request)
+
     def test_a_bad_request_is_refused_before_anything_is_downloaded(self):
         for request in ("not json", "[]", {"modle": "x"}, {"model": "Qwen/Qwen4-35B-A3B"},
                         {"model": "hub:a/b@main"}, {"model": "/a\nb"}, {"model": 3},
@@ -369,6 +391,34 @@ class MlxTests(unittest.TestCase):
         self.assertEqual(command[6:8], ["binary", "profile"])
         self.assertTrue(command[9].endswith("profile.json"))
         self.assertIsNone(summary)
+
+    def test_a_table_read_failure_passes_only_with_the_record_s_verdict(self):
+        request = {"model": "/tiers/q4", "local_copy": True, "table_read_failure": True,
+                   "second_model": "/models/small"}
+        for verdict in (True, False):
+            document, _ = plan(request)
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder)
+                acceptance.write_json(output / "plan.json", {**document, "snapshot": folder})
+                commands = []
+
+                def guarded(command, stdout, stderr, env):
+                    commands.append(command)
+                    stdout.write(b"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes=90\n")
+                    acceptance.write_json(output / acceptance.TABLE_FAILURE_RECORD, {
+                        "passed": verdict, "failures": [] if verdict else ["the reply after the cut succeeded"],
+                        "streamed_tokens": 8, "before_cut": {"decode_tok_s": 50.0},
+                        "after_cut": {"error": "model file unreadable: cannot read /t/ngram-table-00001.safetensors"},
+                        "second_model": "/models/small", "second_reply": {"text": "Blue."}})
+                    return mock.Mock(returncode=0 if verdict else 1)
+                with mock.patch.object(acceptance.subprocess, "run", guarded), \
+                        mock.patch.object(acceptance, "snapshot_bytes", return_value=RUN), \
+                        mock.patch.dict("os.environ", clear=True), mock.patch("sys.stdout"):
+                    passed = acceptance.run_mlx(output, output, Path("binary"), 90)
+                self.assertIs(passed, verdict)
+                self.assertEqual(commands[0][6:9], ["binary", "table-failure", folder])
+                self.assertEqual(commands[0][9:], ["/models/small", str(output / acceptance.TABLE_FAILURE_RECORD)])
+                self.assertIn("ngram-table-00001", (output / "summary.md").read_text(encoding="utf-8"))
 
     def test_a_downloaded_reference_is_passed_to_the_binary(self):
         with tempfile.TemporaryDirectory() as folder:

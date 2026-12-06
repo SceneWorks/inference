@@ -1,66 +1,106 @@
 //! Reads rows of a Qwen4 lookup table from the checkpoint's files.
 //!
-//! The table of `Qwen/Qwen4-35B-A3B` is 41 GB and a token needs 2 KB of it. [`NgramTable`] maps the
-//! table's tensors and decodes only the rows asked for, so the rest of the table is never read. The
-//! operating system keeps recently used pages in its file cache and drops them under pressure.
+//! The table of `Qwen/Qwen4-35B-A3B` is 41 GB and a token needs 2 KB of it. [`NgramTable`] keeps the
+//! table's files open and reads only the rows asked for, with positioned reads, so the rest of the
+//! table is never read. The operating system keeps recently read pages in its file cache and drops
+//! them under pressure.
+//!
+//! The table is never memory-mapped (SW-7389): a mapped page whose file was truncated, or whose drive
+//! went away, kills the process when it is touched (`SIGBUS`, or an in-page exception on Windows),
+//! and the runtime lives inside the applications that embed it. A read that fails is
+//! [`Error::FileUnreadable`], naming the file, and ends only the request that needed the rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use half::f16;
-use memmap2::{Mmap, MmapOptions};
 use serde_json::Value;
 
 use super::{NgramHasher, Qwen4Moe};
-use crate::error::{Error, Result};
+use crate::error::{Error, FileUnreadable, Result};
 use crate::request::Quantize;
 
 /// One lookup table, open for reading. It is `Sync`: every sequence of a model shares one.
 #[derive(Debug)]
 pub struct NgramTable {
+    /// The files that hold the shards, open since the table was.
+    files: Vec<TableFile>,
     shards: Vec<Shard>,
     row_width: usize,
     rows: u64,
     rounding: Option<RowBlocks>,
 }
 
+#[derive(Debug)]
+struct TableFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl TableFile {
+    /// Fill `out` from the file's bytes at `offset`. A file that ends first is an error, never a
+    /// row of zeros.
+    fn read_at(&self, out: &mut [u8], offset: u64) -> Result<()> {
+        read_exact_at(&self.file, out, offset)
+            .map_err(|e| Error::FileUnreadable(FileUnreadable::new(&self.path, &e)))
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, out: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, out, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut out: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !out.is_empty() {
+        match file.seek_read(out, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                out = &mut out[read..];
+                offset += read as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Consecutive rows of the table, as one checkpoint tensor holds them.
 #[derive(Debug)]
 struct Shard {
     first_row: u64,
+    /// Index into [`NgramTable::files`].
+    file: usize,
+    /// Where the tensor's bytes start in that file.
+    start: u64,
     rows: Rows,
 }
 
 /// How a shard stores its rows. Callers of [`NgramTable`] see `f32` values whichever it is.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Rows {
-    Bf16(Mmap),
-    Blocks(RowBlocks, Mmap),
+    Bf16,
+    Blocks(RowBlocks),
 }
 
 impl Rows {
-    /// Where `row`, of `width` values, lies in the shard's mapping.
-    fn stored(&self, row: usize, width: usize) -> (&Mmap, Range<usize>) {
-        let (map, len) = match self {
-            Rows::Bf16(map) => (map, width * 2),
-            Rows::Blocks(format, map) => (map, format.row_bytes(width)),
-        };
-        (map, row * len..(row + 1) * len)
+    /// Stored bytes of a row of `width` values.
+    fn row_bytes(self, width: usize) -> usize {
+        match self {
+            Rows::Bf16 => width * 2,
+            Rows::Blocks(format) => format.row_bytes(width),
+        }
     }
 
-    fn decode(&self, row: usize, out: &mut [f32]) {
+    fn decode(self, bytes: &[u8], out: &mut [f32]) {
         match self {
-            Rows::Bf16(bytes) => {
-                let len = out.len() * 2;
-                decode_bf16(&bytes[row * len..][..len], out);
-            }
-            Rows::Blocks(format, bytes) => {
-                let len = format.row_bytes(out.len());
-                format.decode(&bytes[row * len..][..len], out);
-            }
+            Rows::Bf16 => decode_bf16(bytes, out),
+            Rows::Blocks(format) => format.decode(bytes, out),
         }
     }
 }
@@ -164,48 +204,68 @@ impl RowBlocks {
     }
 }
 
-/// Reads at least this many rows are split over threads.
+/// Reads of at least this many rows are split over threads.
 const PARALLEL_ROWS: usize = 256;
 /// Enough threads to keep an SSD busy. Almost all of a cold prompt's time here is waiting for the
 /// disk, so this does not follow the core count.
 const READ_THREADS: usize = 16;
-/// Rows whose pages one thread asks for before it waits for the first of them.
-const READ_AHEAD_ROWS: usize = 256;
+/// Reads one thread asks the operating system for before it waits for the first of them.
+const READ_AHEAD_RUNS: usize = 256;
 
-/// Ask the operating system to read these parts of the mappings, all at once and without waiting.
-/// Touching a page that is not in memory reads that page alone and waits for it, so the rows of a
-/// token would take one disk access after the other. This only saves time: a refusal changes
-/// nothing about what a later access reads.
-#[cfg(unix)]
-fn start_reading<'a>(parts: impl Iterator<Item = (&'a Mmap, Range<usize>)>) {
-    for (map, bytes) in parts {
-        let _ = map.advise_range(memmap2::Advice::WillNeed, bytes.start, bytes.len());
+/// Rows next to each other in one shard, read with one call.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    shard: usize,
+    /// The first row's index in the shard.
+    first: u64,
+    rows: u64,
+    /// Where its bytes go in the read buffer.
+    at: usize,
+    len: usize,
+}
+
+/// Ask the operating system to read these parts of the files into its cache, all at once and
+/// without waiting. A read of a part that is not cached waits for the disk, so the rows of a token
+/// would take one disk access after the other. This only saves time: a refusal changes nothing
+/// about what the reads that follow return, and those report any failure.
+#[cfg(target_vendor = "apple")]
+fn start_reading<'a>(parts: impl Iterator<Item = (&'a File, u64, usize)>) {
+    use std::os::fd::AsRawFd;
+    for (file, offset, len) in parts {
+        let advice = libc::radvisory {
+            ra_offset: offset as libc::off_t,
+            ra_count: len.min(libc::c_int::MAX as usize) as libc::c_int,
+        };
+        // SAFETY: `advice` is a valid `radvisory` for the call's duration; the call reads it only.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice) };
     }
 }
 
-#[cfg(windows)]
-fn start_reading<'a>(parts: impl Iterator<Item = (&'a Mmap, Range<usize>)>) {
-    use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    let ranges: Vec<_> = parts
-        .map(|(map, bytes)| WIN32_MEMORY_RANGE_ENTRY {
-            VirtualAddress: map[bytes.clone()].as_ptr() as *mut _,
-            NumberOfBytes: bytes.len(),
-        })
-        .collect();
-    // SAFETY: `ranges` holds as many entries as the call is told, each inside a live mapping, and
-    // the call only reads them.
-    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn start_reading<'a>(parts: impl Iterator<Item = (&'a File, u64, usize)>) {
+    use std::os::fd::AsRawFd;
+    for (file, offset, len) in parts {
+        // SAFETY: plain integer arguments; the call only advises the kernel's page cache.
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                offset as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            )
+        };
+    }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn start_reading<'a>(_: impl Iterator<Item = (&'a Mmap, Range<usize>)>) {}
+/// Windows has no advice for a range of a file that is read, not mapped: a large read is spread
+/// over threads instead, like on every other system.
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn start_reading<'a>(_: impl Iterator<Item = (&'a File, u64, usize)>) {}
 
 impl NgramTable {
     /// Open the table of the `table`-th entry of [`NgramConfig::layers`](super::NgramConfig) in the
     /// snapshot `dir`. Refuses a table whose shape, or whose stored hash constants, disagree with
-    /// the config.
+    /// the config, or whose files end before its rows do.
     pub fn open(dir: &Path, config: &Qwen4Moe, table: usize) -> Result<Self> {
         let hasher = NgramHasher::new(config, table);
         let row_width = config.ngram.row_width();
@@ -232,6 +292,7 @@ impl NgramTable {
             }
         }
 
+        let mut files: Vec<TableFile> = Vec::new();
         let mut shards = Vec::with_capacity(config.ngram.shards);
         let mut rows = 0;
         for index in 0..config.ngram.shards {
@@ -245,10 +306,10 @@ impl NgramTable {
                         format.block_bytes() as u64,
                     ]
             };
-            let stored = match tensor.dtype.as_str() {
-                "BF16" if row_shape == [row_width as u64] => Rows::Bf16(tensor.map(2)?),
+            let (stored, element_bytes) = match tensor.dtype.as_str() {
+                "BF16" if row_shape == [row_width as u64] => (Rows::Bf16, 2),
                 "U8" => match [RowBlocks::Q4, RowBlocks::Q8].into_iter().find(blocks) {
-                    Some(format) => Rows::Blocks(format, tensor.map(1)?),
+                    Some(format) => (Rows::Blocks(format), 1),
                     None => return Err(tensor.unexpected_rows(row_width)),
                 },
                 "BF16" => return Err(tensor.unexpected_rows(row_width)),
@@ -259,8 +320,21 @@ impl NgramTable {
                     )))
                 }
             };
+            let file = match files.iter().position(|file| file.path == tensor.path) {
+                Some(file) => file,
+                None => {
+                    files.push(TableFile {
+                        file: File::open(&tensor.path)?,
+                        path: tensor.path.clone(),
+                    });
+                    files.len() - 1
+                }
+            };
+            tensor.check_in_file(&files[file].file, element_bytes)?;
             shards.push(Shard {
                 first_row: rows,
+                file,
+                start: tensor.start,
                 rows: stored,
             });
             rows += tensor.shape[0];
@@ -278,6 +352,7 @@ impl NgramTable {
             &tensors.files(),
         );
         Ok(Self {
+            files,
             shards,
             row_width,
             rows,
@@ -297,11 +372,17 @@ impl NgramTable {
         self.row_width
     }
 
+    /// The files the table reads, for a caller that reports or checks them.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|file| file.path.as_path())
+    }
+
     /// Read `rows` in order, back to back: `rows.len() * row_width()` values. Pass what
     /// [`NgramHasher::rows`] returned; consecutive rows of one token then form its lookup.
     ///
     /// The disk reads them together, so pass the rows of everything the next forward runs in one
-    /// call. Each lies in one page, or rarely two.
+    /// call. A row asked for twice is read once, and neighbouring rows with one call. A file that
+    /// cannot be read, or that ends before a row, is [`Error::FileUnreadable`] naming it.
     pub fn read(&self, rows: &[u64]) -> Result<Vec<f32>> {
         if let Some(row) = rows.iter().find(|&&row| row >= self.rows) {
             return Err(Error::Msg(format!(
@@ -309,47 +390,115 @@ impl NgramTable {
                 self.rows
             )));
         }
-        let mut values = vec![0.0; rows.len() * self.row_width];
+        // Each distinct row once, in the order of the files, and where each asked one lies.
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_unstable_by_key(|&at| rows[at]);
+        let mut runs: Vec<Run> = Vec::new();
+        // Per distinct row: its shard and where its bytes lie in `bytes`.
+        let mut places: Vec<(usize, usize)> = Vec::new();
+        let mut place_of = vec![0; rows.len()];
+        let mut previous = None;
+        let mut len = 0;
+        for at in order {
+            let row = rows[at];
+            if previous != Some(row) {
+                previous = Some(row);
+                let shard = self.shards.partition_point(|shard| shard.first_row <= row) - 1;
+                let first = row - self.shards[shard].first_row;
+                let bytes = self.shards[shard].rows.row_bytes(self.row_width);
+                match runs.last_mut() {
+                    Some(run) if run.shard == shard && run.first + run.rows == first => {
+                        run.rows += 1;
+                        run.len += bytes;
+                    }
+                    _ => runs.push(Run {
+                        shard,
+                        first,
+                        rows: 1,
+                        at: len,
+                        len: bytes,
+                    }),
+                }
+                places.push((shard, len));
+                len += bytes;
+            }
+            place_of[at] = places.len() - 1;
+        }
+
+        let mut bytes = vec![0; len];
         if rows.len() < PARALLEL_ROWS {
-            self.decode(rows, &mut values);
+            self.read_runs(&runs, &mut bytes)?;
+        } else {
+            let share = runs.len().div_ceil(READ_THREADS);
+            std::thread::scope(|scope| {
+                let mut rest = &mut bytes[..];
+                let mut readers = Vec::new();
+                for runs in runs.chunks(share) {
+                    let end = runs.last().map_or(0, |run| run.at + run.len) - runs[0].at;
+                    let (mine, after) = std::mem::take(&mut rest).split_at_mut(end);
+                    rest = after;
+                    readers.push(scope.spawn(move || self.read_runs(runs, mine)));
+                }
+                readers.into_iter().try_for_each(|reader| {
+                    reader
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+                })
+            })?;
+        }
+
+        let mut values = vec![0.0; rows.len() * self.row_width];
+        let decode = |place_of: &[usize], values: &mut [f32]| {
+            for (&place, out) in place_of.iter().zip(values.chunks_exact_mut(self.row_width)) {
+                let (shard, at) = places[place];
+                let stored = self.shards[shard].rows;
+                stored.decode(&bytes[at..][..stored.row_bytes(self.row_width)], out);
+                if let (Some(format), Rows::Bf16) = (self.rounding, stored) {
+                    let mut blocks = vec![0; format.row_bytes(out.len())];
+                    format.encode(out, &mut blocks);
+                    format.decode(&blocks, out);
+                }
+            }
+        };
+        if rows.len() < PARALLEL_ROWS {
+            decode(&place_of, &mut values);
         } else {
             let share = rows.len().div_ceil(READ_THREADS);
             std::thread::scope(|scope| {
-                for (rows, values) in rows
+                for (place_of, values) in place_of
                     .chunks(share)
                     .zip(values.chunks_mut(share * self.row_width))
                 {
-                    scope.spawn(move || self.decode(rows, values));
+                    scope.spawn(move || decode(place_of, values));
                 }
             });
         }
         Ok(values)
     }
 
-    fn decode(&self, rows: &[u64], values: &mut [f32]) {
-        let find = |row: u64| {
-            let shard = self.shards.partition_point(|shard| shard.first_row <= row) - 1;
-            let shard = &self.shards[shard];
-            (&shard.rows, (row - shard.first_row) as usize)
+    /// Read `runs` into `bytes`, which starts where the first run's bytes go.
+    fn read_runs(&self, runs: &[Run], bytes: &mut [u8]) -> Result<()> {
+        let Some(base) = runs.first().map(|run| run.at) else {
+            return Ok(());
         };
-        for (rows, values) in rows
-            .chunks(READ_AHEAD_ROWS)
-            .zip(values.chunks_mut(READ_AHEAD_ROWS * self.row_width))
-        {
-            start_reading(rows.iter().map(|&row| {
-                let (shard, row) = find(row);
-                shard.stored(row, self.row_width)
-            }));
-            for (&row, out) in rows.iter().zip(values.chunks_exact_mut(self.row_width)) {
-                let (shard, row) = find(row);
-                shard.decode(row, out);
-                if let (Some(format), Rows::Bf16(_)) = (self.rounding, shard) {
-                    let mut blocks = vec![0; format.row_bytes(out.len())];
-                    format.encode(out, &mut blocks);
-                    format.decode(&blocks, out);
-                }
+        let place = |run: &Run| {
+            let shard = &self.shards[run.shard];
+            let offset = run.first * shard.rows.row_bytes(self.row_width) as u64;
+            (&self.files[shard.file], shard.start + offset)
+        };
+        for runs in runs.chunks(READ_AHEAD_RUNS) {
+            if runs.len() > 1 {
+                start_reading(runs.iter().map(|run| {
+                    let (file, offset) = place(run);
+                    (&file.file, offset, run.len)
+                }));
+            }
+            for run in runs {
+                let (file, offset) = place(run);
+                file.read_at(&mut bytes[run.at - base..][..run.len], offset)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -673,7 +822,11 @@ impl Snapshot {
         if tensor.dtype != "I64" {
             return Err(Error::Load(format!("{name} is {}, not I64", tensor.dtype)));
         }
-        let bytes = tensor.map(8)?;
+        let mut file = File::open(&tensor.path)?;
+        tensor.check_in_file(&file, 8)?;
+        let mut bytes = vec![0; tensor.len as usize];
+        file.seek(SeekFrom::Start(tensor.start))?;
+        file.read_exact(&mut bytes)?;
         Ok(bytes
             .chunks_exact(8)
             .map(|b| i64::from_le_bytes(b.try_into().expect("eight-byte chunks")))
@@ -708,26 +861,14 @@ impl Tensor {
         Ok(())
     }
 
-    /// Map the tensor's own bytes, after checking that its file holds all of them.
-    fn map(&self, element_bytes: u64) -> Result<Mmap> {
+    /// Check that the tensor's bytes are its shape's and that `file`, its file, holds all of them.
+    fn check_in_file(&self, file: &File, element_bytes: u64) -> Result<()> {
         self.check_len(element_bytes)?;
-        let file = File::open(&self.path)?;
         let end = self.start.checked_add(self.len);
         if end.is_none_or(|end| file.metadata().is_ok_and(|meta| meta.len() < end)) {
             return Err(self.damaged("runs past the end of the file".into()));
         }
-        // SAFETY: the mapping is read-only, and snapshot files are written once and then left alone,
-        // the same assumption every other mapped checkpoint reader makes.
-        let map = unsafe {
-            MmapOptions::new()
-                .offset(self.start)
-                .len(self.len as usize)
-                .map(&file)
-        }?;
-        // Rows are scattered over the table, so reading past one only fills memory.
-        #[cfg(unix)]
-        map.advise(memmap2::Advice::Random)?;
-        Ok(map)
+        Ok(())
     }
 }
 

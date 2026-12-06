@@ -19,6 +19,7 @@ pub(crate) fn to_core(e: crate::Error) -> core_llm::Error {
         crate::Error::MissingTensor(m) => core_llm::Error::Load(format!("missing tensor: {m}")),
         crate::Error::Config(m) => core_llm::Error::Load(m),
         crate::Error::Io(e) => core_llm::Error::Io(e),
+        crate::Error::FileUnreadable(e) => core_llm::Error::FileUnreadable(e),
         // A static KV cache's capacity bound is a request-level refusal, never an opaque backend
         // failure. A request's decode maps it with the request's geometry
         // (`LlamaProvider::request_error`: `RequestResourceExhausted`); without one it is still
@@ -55,5 +56,24 @@ mod tests {
             to_core(Error::Canceled),
             core_llm::Error::Canceled
         ));
+    }
+
+    /// SW-7389: a model file that became unreadable mid-request reaches the contract typed, with
+    /// the file's path in its message.
+    #[test]
+    fn an_unreadable_model_file_stays_typed_and_named() {
+        let path = std::path::Path::new("/models/q/ngram-table-00001-of-00010.safetensors");
+        let unreadable = core_llm::FileUnreadable::new(
+            path,
+            &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+        );
+        match to_core(Error::from(unreadable.clone())) {
+            core_llm::Error::FileUnreadable(e) => {
+                assert_eq!(e, unreadable);
+                let message = core_llm::Error::FileUnreadable(e).to_string();
+                assert!(message.contains(&path.display().to_string()), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -93,6 +93,12 @@ pub enum Error {
     #[error("{0}")]
     ResourceExhausted(core_llm::RequestResourceExhausted),
 
+    /// A file of the loaded model became unreadable while a request ran (SW-7389): its drive went
+    /// away, or it was truncated or replaced. Kept typed so the provider surfaces core-llm's
+    /// `FileUnreadable`, naming the file, rather than a backend failure.
+    #[error("model file unreadable: {0}")]
+    FileUnreadable(#[from] core_llm::FileUnreadable),
+
     /// Anything else, with a human-readable message.
     #[error("{0}")]
     Msg(String),

@@ -1667,7 +1667,10 @@ impl Decoder {
                 .flat_map(|(state, ids)| hasher.rows(&mut hasher.history_after(&state.recent), ids))
                 .collect::<Vec<_>>();
             let timed = part("n-gram table read from disk", device);
-            let values = table.read(&wanted).map_err(|e| Error::Msg(e.to_string()))?;
+            let values = table.read(&wanted).map_err(|e| match e {
+                core_llm::Error::FileUnreadable(e) => Error::FileUnreadable(e),
+                e => Error::Msg(e.to_string()),
+            })?;
             drop(timed);
             let _timed = part("n-gram rows upload", device);
             let shape = (ids.len(), ids[0].len(), ());
