@@ -7,6 +7,7 @@
 
 pub mod block_draft;
 pub mod deepstack;
+pub mod gemma4_assistant;
 pub mod gemma4_mm;
 pub mod gemma4_vision;
 pub mod llama;
@@ -27,6 +28,12 @@ pub use block_draft::{
     DSpineDraft, DraftSource,
 };
 pub use deepstack::MropePositions;
+pub use gemma4_assistant::{
+    auto_prefers_gemma4_assistant, gemma4_assistant_load_memory_estimate,
+    gemma4_assistant_request_bytes, gemma4_shared_kv_donor_layers, is_gemma4_assistant_dir,
+    is_gemma4_assistant_json, Gemma4Assistant, Gemma4AssistantConfig,
+    Gemma4AssistantMaskedEmbedder, Gemma4AssistantStepOutput, Gemma4SharedKv,
+};
 pub use gemma4_mm::{
     Gemma4AudioConfig, Gemma4AudioEmbedder, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
     Gemma4VisionConfig, Gemma4VisionEmbedder,

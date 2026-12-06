@@ -1149,3 +1149,1492 @@ fn batch_gemma4_admission_defers_vit_validates_video_and_honors_mid_flight_cance
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::batch_gemma4_admission_defers_vit_validates_video_and_honors_mid_flight_cancel"
     );
 }
+
+fn spec_with_draft(source: &std::path::Path, draft: &std::path::Path) -> LoadSpec {
+    LoadSpec {
+        draft_source: Some(draft.display().to_string()),
+        ..spec_at(source, None)
+    }
+}
+
+fn load_tiny_31b_with_assistant() -> LlamaProvider {
+    LlamaProvider::load(&spec_with_draft(
+        &gemma4_testdata("tiny_31b"),
+        &gemma4_testdata("tiny_31b_assistant"),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn tiny_31b_assistant_config_compatibility_and_load_oom_refusal() {
+    let target_dir = gemma4_testdata("tiny_31b");
+    let asst_dir = gemma4_testdata("tiny_31b_assistant");
+    assert!(crate::models::is_gemma4_assistant_dir(&asst_dir));
+    assert!(!crate::models::is_gemma4_assistant_dir(&target_dir));
+
+    // Verify load memory pricing for tiny assistant across CPU and CUDA without loading weights.
+    let draft_spec = spec_at(&asst_dir, None);
+    let cpu_est = crate::models::gemma4_assistant_load_memory_estimate(&draft_spec, false, None)
+        .expect("assistant dir priced")
+        .expect("valid CPU estimate");
+    let cuda_est = crate::models::gemma4_assistant_load_memory_estimate(&draft_spec, true, None)
+        .expect("assistant dir priced")
+        .expect("valid CUDA estimate");
+    assert!(cpu_est.host_required_bytes > 0);
+    assert!(cuda_est.device_required_bytes.unwrap_or(0) > 0);
+    assert!(
+        cuda_est.device_required_bytes.unwrap() < cpu_est.host_required_bytes,
+        "BF16 CUDA resident estimate should be tighter than F32 CPU estimate"
+    );
+
+    // E9: Google vs huihui-ai config neutrality for compatibility & auto preference.
+    let g_cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(gemma4_testdata("google_31b_config.json")).unwrap(),
+    )
+    .unwrap();
+    let h_cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(gemma4_testdata("huihui_31b_config.json")).unwrap(),
+    )
+    .unwrap();
+    let g_model = ModelConfig::from_json(&g_cfg).unwrap();
+    let h_model = ModelConfig::from_json(&h_cfg).unwrap();
+    assert_eq!(g_model.hidden_size, h_model.hidden_size);
+    assert!(crate::models::auto_prefers_gemma4_assistant(
+        core_llm::DecodeBackend::CandleCuda,
+        &g_model,
+        Some("bf16")
+    ));
+    assert!(crate::models::auto_prefers_gemma4_assistant(
+        core_llm::DecodeBackend::CandleCuda,
+        &h_model,
+        Some("bf16")
+    ));
+
+    // Load-time OOM admission refuses assistant cleanly while leaving target admitted (CPU & CUDA).
+    let target_spec = spec_with_draft(&target_dir, &asst_dir);
+    let (_, cpu_refusal) = LlamaProvider::admit_draft(
+        &target_spec,
+        false,
+        (10_000, 10_000 + cpu_est.host_required_bytes - 1),
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("named draft checked");
+    assert!(
+        cpu_refusal.is_err(),
+        "tight CPU budget must refuse assistant"
+    );
+
+    let dev_req = cuda_est.device_required_bytes.unwrap();
+    let (_, cuda_refusal) = LlamaProvider::admit_draft(
+        &target_spec,
+        true,
+        (10_000, u64::MAX),
+        Some((10_000, 10_000 + dev_req - 1)),
+        None,
+    )
+    .unwrap()
+    .expect("named draft checked");
+    assert!(
+        cuda_refusal.is_err(),
+        "tight CUDA VRAM budget must refuse assistant"
+    );
+}
+
+#[test]
+fn tiny_31b_assistant_auto_fallback_without_draft_and_oom_withdrawal_policy() {
+    // Missing draft capability -> `resolve_auto_candidates` falls back cleanly without DraftModel.
+    let no_draft_caps = core_llm::TextLlmCapabilities {
+        max_context_tokens: 4096,
+        ..Default::default()
+    };
+    let no_draft_plan = core_llm::resolve_auto_candidates(
+        &no_draft_caps,
+        core_llm::AutoCandidateContext {
+            prompt_tokens: 64,
+            max_new_tokens: 32,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !no_draft_plan.kinds().contains(&ProposerKind::DraftModel),
+        "absent draft must never enter auto candidates"
+    );
+
+    // Installed compatible draft -> `DraftModel` ranks ahead of `PromptLookup` & `None`.
+    let mut with_draft_caps = no_draft_caps;
+    with_draft_caps
+        .speculative
+        .push(core_llm::ProposerCapabilities {
+            proposer: core_llm::SpeculativeProposer::DraftModel,
+            recommended_depth: 4,
+            max_depth: 7,
+        });
+    let with_draft_plan = core_llm::resolve_auto_candidates(
+        &with_draft_caps,
+        core_llm::AutoCandidateContext {
+            draft_context: 131_072,
+            prompt_tokens: 64,
+            max_new_tokens: 32,
+            ..Default::default()
+        },
+    );
+    assert_eq!(with_draft_plan.primary().proposer, ProposerKind::DraftModel);
+    assert_eq!(with_draft_plan.primary().recommended_depth, 4);
+
+    // Request OOM triggers clean `withdraws_auto_draft_model` + second resolution without DraftModel.
+    let oom_err = CoreError::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+        prompt_tokens: 64,
+        max_new_tokens: 32,
+        max_context_tokens: 4096,
+        required_bytes: 1000,
+        available_bytes: 500,
+    });
+    assert!(core_llm::withdraws_auto_draft_model(
+        Speculative::Auto,
+        ProposerKind::DraftModel,
+        &oom_err
+    ));
+    let withdrawn_plan = core_llm::resolve_auto_candidates(
+        &with_draft_caps,
+        core_llm::AutoCandidateContext {
+            draft_model_withheld: true,
+            draft_context: 131_072,
+            prompt_tokens: 64,
+            max_new_tokens: 32,
+            ..Default::default()
+        },
+    );
+    assert_ne!(withdrawn_plan.primary().proposer, ProposerKind::DraftModel);
+    assert!(
+        withdrawn_plan
+            .fallbacks
+            .iter()
+            .any(|f| f == core_llm::AUTO_DRAFT_MODEL_NOT_ADMITTED),
+        "{:?}",
+        withdrawn_plan.fallbacks
+    );
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn tiny_31b_assistant_forward_and_ordered_head_match_transformers() {
+    let provider = load_tiny_31b_with_assistant();
+    assert!(
+        provider
+            .descriptor
+            .capabilities
+            .speculative
+            .iter()
+            .any(|s| { s.proposer == core_llm::SpeculativeProposer::DraftModel }),
+        "assistant draft should advertise DraftModel capability"
+    );
+    let is_cuda = provider.model.device().is_cuda();
+    let dev = provider.model.device();
+    let Decoder::Causal(target) = &provider.model else {
+        panic!("expected CausalLm");
+    };
+    let asst = &provider
+        .gemma4_assistant
+        .as_ref()
+        .expect("assistant loaded")
+        .model;
+
+    let refs_asst = candle_core::safetensors::load(
+        gemma4_testdata("tiny_31b_assistant_reference.safetensors"),
+        dev,
+    )
+    .unwrap();
+    let refs_tgt = load_reference_tensors(dev);
+    let meta: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(gemma4_testdata("tiny_31b_assistant_meta.json")).unwrap(),
+    )
+    .unwrap();
+
+    // 1. vision_draft (seq_len=111, 4 draft steps, constant pos=111) + shared-KV ablation.
+    let vis_sk = refs_asst["vision_draft.shared_kv.sliding_k"]
+        .unsqueeze(0)
+        .unwrap();
+    let vis_sv = refs_asst["vision_draft.shared_kv.sliding_v"]
+        .unsqueeze(0)
+        .unwrap();
+    let vis_fk = refs_asst["vision_draft.shared_kv.full_k"]
+        .unsqueeze(0)
+        .unwrap();
+    let vis_fv = refs_asst["vision_draft.shared_kv.full_v"]
+        .unsqueeze(0)
+        .unwrap();
+    let vis_kv = crate::models::Gemma4SharedKv {
+        sliding_k: vis_sk,
+        sliding_v: vis_sv,
+        full_k: vis_fk,
+        full_v: vis_fv,
+    };
+    let vis_kv_len = vis_kv.full_k.dim(2).unwrap() as i32;
+    assert_eq!(vis_kv_len, 111);
+
+    let mut cur_tok = tensor_to_i32_vec(&refs_asst["vision_draft.anchor_token_id"])[0];
+    let mut cur_hid = refs_asst["vision_draft.last_hidden_state"]
+        .unsqueeze(0)
+        .unwrap();
+    let want_vis_drafts: Vec<i32> = meta["cases"]["vision_draft"]["draft_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap() as i32)
+        .collect();
+    let mut got_vis_drafts = Vec::with_capacity(4);
+    for step in 0..4 {
+        let tok_t = input_ids(&[cur_tok], dev).unwrap();
+        let tok_emb = target.embed(&tok_t).unwrap();
+        let step_in =
+            crate::models::Gemma4Assistant::concat_step_inputs(&tok_emb, &cur_hid).unwrap();
+        let ref_in = refs_asst["vision_draft.step_inputs_embeds"]
+            .i(step)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let in_diff = max_abs_diff(&step_in, &ref_in);
+        assert!(
+            in_diff < if is_cuda { 0.05 } else { 1e-4 },
+            "vision_draft step {step} inputs_embeds diff={in_diff}"
+        );
+
+        let out = asst
+            .forward_step_embeds(&step_in, &[vis_kv_len], &vis_kv, None)
+            .unwrap();
+        let ref_pre = refs_asst["vision_draft.step_pre_projected"]
+            .i(step)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let ref_post = refs_asst["vision_draft.step_post_projected"]
+            .i(step)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let ref_logits = refs_asst["vision_draft.step_logits"]
+            .i(step)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let tol = if is_cuda { 0.25 } else { 5e-4 };
+        assert!(
+            max_abs_diff(&out.pre_projected, &ref_pre) < tol,
+            "vision_draft step {step} pre_projected diff={}",
+            max_abs_diff(&out.pre_projected, &ref_pre)
+        );
+        assert!(
+            max_abs_diff(&out.last_hidden_state, &ref_post) < tol,
+            "vision_draft step {step} post_projected diff={}",
+            max_abs_diff(&out.last_hidden_state, &ref_post)
+        );
+        let ldiff = max_abs_diff(&out.logits, &ref_logits);
+        assert!(ldiff < tol, "vision_draft step {step} logits diff={ldiff}");
+
+        let next_id = crate::primitives::sampler::argmax_rows_tensor(
+            &out.logits.reshape((1, asst.config().vocab_size)).unwrap(),
+        )
+        .unwrap()
+        .to_vec1::<u32>()
+        .unwrap()[0] as i32;
+        got_vis_drafts.push(next_id);
+        cur_tok = next_id;
+        cur_hid = out.last_hidden_state;
+    }
+    assert_eq!(got_vis_drafts, want_vis_drafts);
+
+    // Ablation: zeroing shared KV substantially shifts assistant logits.
+    let zero_kv = crate::models::Gemma4SharedKv {
+        sliding_k: vis_kv.sliding_k.zeros_like().unwrap(),
+        sliding_v: vis_kv.sliding_v.zeros_like().unwrap(),
+        full_k: vis_kv.full_k.zeros_like().unwrap(),
+        full_v: vis_kv.full_v.zeros_like().unwrap(),
+    };
+    let tok0 = input_ids(
+        &[tensor_to_i32_vec(&refs_asst["vision_draft.anchor_token_id"])[0]],
+        dev,
+    )
+    .unwrap();
+    let hid0 = refs_asst["vision_draft.last_hidden_state"]
+        .unsqueeze(0)
+        .unwrap();
+    let in0 =
+        crate::models::Gemma4Assistant::concat_step_inputs(&target.embed(&tok0).unwrap(), &hid0)
+            .unwrap();
+    let ablated = asst
+        .forward_step_embeds(&in0, &[vis_kv_len], &zero_kv, None)
+        .unwrap();
+    let sens = max_abs_diff(
+        &ablated.logits.squeeze(0).unwrap().squeeze(0).unwrap(),
+        &refs_asst["vision_draft.step_logits"].i(0).unwrap(),
+    );
+    assert!(sens > 0.05, "shared_kv ablation diff={sens} too small");
+
+    // 2. long_context_draft (seq_len=1040 > sliding_window=1024): captures live donor KV from target.
+    let long_ids = tensor_to_i32_vec(&refs_tgt["long_context.input_ids"]);
+    assert_eq!(long_ids.len(), 1040);
+    let mut lc_cache = target.new_cache_for(long_ids.len() + 8, 1).unwrap();
+    let lc_pre = target
+        .forward_step(
+            &mut lc_cache,
+            StepRequest::last(&long_ids).as_prefill().with_hidden(true),
+        )
+        .unwrap();
+    let lc_kv = target
+        .gemma4_shared_kv_from_step_cache(&lc_cache)
+        .unwrap()
+        .expect("target shared_kv captured");
+    assert_eq!(lc_kv.sliding_k.dim(2).unwrap(), 1040);
+    let mut lc_tok = tensor_to_i32_vec(&refs_asst["long_context_draft.anchor_token_id"])[0];
+    let mut lc_hid = lc_pre
+        .hidden
+        .unwrap()
+        .narrow(1, long_ids.len() - 1, 1)
+        .unwrap();
+    let want_lc_drafts: Vec<i32> = meta["cases"]["long_context_draft"]["draft_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap() as i32)
+        .collect();
+    let mut got_lc_drafts = Vec::with_capacity(4);
+    for step in 0..4 {
+        let t = input_ids(&[lc_tok], dev).unwrap();
+        let e =
+            crate::models::Gemma4Assistant::concat_step_inputs(&target.embed(&t).unwrap(), &lc_hid)
+                .unwrap();
+        let out = asst.forward_step_embeds(&e, &[1040], &lc_kv, None).unwrap();
+        let ref_l = refs_asst["long_context_draft.step_logits"]
+            .i(step)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let diff = max_abs_diff(&out.logits, &ref_l);
+        assert!(
+            diff < if is_cuda { 0.35 } else { 5e-4 },
+            "long_context_draft step {step} logits diff={diff}"
+        );
+        let next_id = crate::primitives::sampler::argmax_rows_tensor(
+            &out.logits.reshape((1, asst.config().vocab_size)).unwrap(),
+        )
+        .unwrap()
+        .to_vec1::<u32>()
+        .unwrap()[0] as i32;
+        got_lc_drafts.push(next_id);
+        lc_tok = next_id;
+        lc_hid = out.last_hidden_state;
+    }
+    assert_eq!(got_lc_drafts, want_lc_drafts);
+
+    // 3. batch_pair_draft (left-padded batch req0=93 vision+text, req1=29 text) using live target
+    //    multimodal batch donor KV.
+    let bp0_ids = tensor_to_i32_vec(&refs_tgt["batch_pair.req0.input_ids"]);
+    let bp1_ids = tensor_to_i32_vec(&refs_tgt["batch_pair.req1.input_ids"]);
+    let max_bp = bp0_ids.len().max(bp1_ids.len());
+    assert_eq!((bp0_ids.len(), bp1_ids.len(), max_bp), (93, 29, 93));
+    let vis = provider.gemma4_vision.as_ref().unwrap();
+    let bp_img0 = tensor_to_image_ref(&refs_tgt["batch_pair.req0.raw_rgb"]);
+    let (bp_proj0, _) = vis
+        .encode_image(&bp_img0, Some(ImageSoftTokenBudget::B70))
+        .unwrap();
+    let img_tok_id = vis.tokens().image_token_id.unwrap();
+    let bp0_blk = gemma4_vision_block_ids(&bp0_ids, img_tok_id, vis.tokens().video_token_id);
+    let bp1_blk = vec![-1i32; bp1_ids.len()];
+    let mut bp_cache = target.new_cache();
+    let mut b_pos = vec![0i32; 2 * max_bp];
+    let mut b_full = vec![crate::primitives::attention::MASK_NEG; 2 * max_bp * max_bp];
+    let mut valid_kv = vec![false; 2 * max_bp];
+    let pad0 = max_bp - bp0_ids.len();
+    let pad1 = max_bp - bp1_ids.len();
+    for (row, pad) in [pad0, pad1].into_iter().enumerate() {
+        for q in 0..max_bp {
+            b_pos[row * max_bp + q] = if q < pad { 0 } else { (q - pad) as i32 };
+            let off = (row * max_bp + q) * max_bp;
+            if q < pad {
+                b_full[off + q] = 0.0;
+            } else {
+                valid_kv[row * max_bp + q] = true;
+                for k in pad..=q {
+                    b_full[off + k] = 0.0;
+                }
+            }
+        }
+    }
+    let bp_embeds_0 = splice_embeddings(target, &bp0_ids, &bp_proj0, img_tok_id);
+    let pad1_z = Tensor::zeros(
+        (1, pad1, target.config().hidden_size as usize),
+        bp_embeds_0.dtype(),
+        dev,
+    )
+    .unwrap();
+    let bp_embeds_1 = Tensor::cat(
+        &[
+            &pad1_z,
+            &target.embed(&input_ids(&bp1_ids, dev).unwrap()).unwrap(),
+        ],
+        1,
+    )
+    .unwrap();
+    let bp_embeds = Tensor::cat(&[&bp_embeds_0, &bp_embeds_1], 0).unwrap();
+    let bp_full_m = Tensor::from_vec(b_full, (2, 1, max_bp, max_bp), dev)
+        .unwrap()
+        .to_dtype(bp_embeds.dtype())
+        .unwrap();
+    let bp_sliding_m = target
+        .gemma4_sliding_mask(&[&bp0_blk[..], &bp1_blk[..]], &[pad0, pad1], max_bp)
+        .unwrap();
+    let bp_tables = target.rope_tables(&b_pos, 2, max_bp as i32).unwrap();
+    let (_, bp_hid_opt) = target
+        .decode_logits_from_embeds_vision_with_hidden(
+            &bp_embeds,
+            &mut bp_cache,
+            &bp_tables,
+            crate::primitives::attention::AttnMask::Additive(&bp_full_m),
+            bp_sliding_m.as_ref(),
+            true,
+        )
+        .unwrap();
+    let bp_hid_all = bp_hid_opt.unwrap();
+    let mut bp_cur_hid = bp_hid_all
+        .narrow(1, max_bp - 1, 1)
+        .unwrap()
+        .contiguous()
+        .unwrap();
+    let bp_kv = target.gemma4_shared_kv_from_cache(&bp_cache).unwrap();
+    let anchor_pair = tensor_to_i32_vec(&refs_asst["batch_pair_draft.anchor_token_ids"]);
+
+    // Verify batched assistant vs single-request Candle assistant (`< 1e-4` CPU) independently
+    // of upstream ViT resize rounding, and verify against PyTorch reference & argmax draft IDs.
+    let mut bp0_single_cache = target.new_cache_for(bp0_ids.len() + 4, 1).unwrap();
+    let bp0_single_sliding = target
+        .gemma4_sliding_mask(&[&bp0_blk[..]], &[0], bp0_ids.len())
+        .unwrap();
+    let (_, bp0_single_h) = target
+        .step_prefill_from_embeds_vision_with_hidden(
+            &bp_embeds_0,
+            &mut bp0_single_cache,
+            bp0_single_sliding.as_ref(),
+            true,
+        )
+        .unwrap();
+    let bp0_single_kv = target.shared_kv(&bp0_single_cache).unwrap().unwrap();
+    let mut bp0_s_hid = bp0_single_h
+        .unwrap()
+        .narrow(1, bp0_ids.len() - 1, 1)
+        .unwrap();
+    let mut bp0_s_tok = anchor_pair[0];
+
+    let mut bp1_single_cache = target.new_cache_for(bp1_ids.len() + 4, 1).unwrap();
+    let bp1_single_pre = target
+        .forward_step(
+            &mut bp1_single_cache,
+            StepRequest::last(&bp1_ids).as_prefill().with_hidden(true),
+        )
+        .unwrap();
+    let bp1_single_kv = target.shared_kv(&bp1_single_cache).unwrap().unwrap();
+    let mut bp1_s_hid = bp1_single_pre
+        .hidden
+        .unwrap()
+        .narrow(1, bp1_ids.len() - 1, 1)
+        .unwrap();
+    let mut bp1_s_tok = anchor_pair[1];
+
+    let mut bp_tok = [anchor_pair[0], anchor_pair[1]];
+    let want_bp0: Vec<i32> = meta["cases"]["batch_pair_draft"]["req0_draft_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap() as i32)
+        .collect();
+    let want_bp1: Vec<i32> = meta["cases"]["batch_pair_draft"]["req1_draft_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap() as i32)
+        .collect();
+    let mut got_bp0 = Vec::with_capacity(4);
+    let mut got_bp1 = Vec::with_capacity(4);
+    for step in 0..4 {
+        let tok_t =
+            Tensor::from_vec(vec![bp_tok[0] as u32, bp_tok[1] as u32], (2, 1), dev).unwrap();
+        let step_in = crate::models::Gemma4Assistant::concat_step_inputs(
+            &target.embed(&tok_t).unwrap(),
+            &bp_cur_hid,
+        )
+        .unwrap();
+        let out = asst
+            .forward_step_embeds(&step_in, &[93, 29], &bp_kv, Some(&valid_kv))
+            .unwrap();
+        let logits_step = out.logits.squeeze(1).unwrap();
+
+        let s0_in = crate::models::Gemma4Assistant::concat_step_inputs(
+            &target
+                .embed(&input_ids(&[bp0_s_tok], dev).unwrap())
+                .unwrap(),
+            &bp0_s_hid,
+        )
+        .unwrap();
+        let s0_out = asst
+            .forward_step_embeds(&s0_in, &[93], &bp0_single_kv, None)
+            .unwrap();
+        let s1_in = crate::models::Gemma4Assistant::concat_step_inputs(
+            &target
+                .embed(&input_ids(&[bp1_s_tok], dev).unwrap())
+                .unwrap(),
+            &bp1_s_hid,
+        )
+        .unwrap();
+        let s1_out = asst
+            .forward_step_embeds(&s1_in, &[29], &bp1_single_kv, None)
+            .unwrap();
+
+        let b_vs_s0 = max_abs_diff(
+            &logits_step.i(0).unwrap(),
+            &s0_out.logits.squeeze(0).unwrap().squeeze(0).unwrap(),
+        );
+        let b_vs_s1 = max_abs_diff(
+            &logits_step.i(1).unwrap(),
+            &s1_out.logits.squeeze(0).unwrap().squeeze(0).unwrap(),
+        );
+        let single_tol = if is_cuda { 0.05 } else { 1e-4 };
+        assert!(
+            b_vs_s0 < single_tol,
+            "batch_pair req0 batched vs single step {step} diff={b_vs_s0}"
+        );
+        assert!(
+            b_vs_s1 < single_tol,
+            "batch_pair req1 batched vs single step {step} diff={b_vs_s1}"
+        );
+
+        let ref_s0 = refs_asst["batch_pair_draft.batched_step_logits"]
+            .i((0, step))
+            .unwrap();
+        let ref_s1 = refs_asst["batch_pair_draft.batched_step_logits"]
+            .i((1, step))
+            .unwrap();
+        let d0 = max_abs_diff(&logits_step.i(0).unwrap(), &ref_s0);
+        let d1 = max_abs_diff(&logits_step.i(1).unwrap(), &ref_s1);
+        let next_pair = crate::primitives::sampler::argmax_rows_tensor(&logits_step)
+            .unwrap()
+            .to_vec1::<u32>()
+            .unwrap();
+        // `req0` runs live Candle ViT preprocess+encode from `raw_rgb` (same upstream PIL-vs-Rust
+        // resize rounding documented in `vision_non_square_matches_transformers_and_decodes`); at
+        // step 0 it agrees within `0.2` and picks `want_bp0[0] == 83`, while at step 1 `0.45`
+        // ViT-originated drift can exceed the `0.074` random-seed top-2 margin `[218, 179]` and
+        // diverge at step 2+. Meanwhile `b_vs_s0 < 1e-4` proves exact batched-vs-single Candle
+        // parity on all 4 steps, and `req1` (text-only) matches PyTorch `< 5e-4` on all 4 steps.
+        if step == 0 {
+            assert!(
+                d0 < if is_cuda { 0.35 } else { 0.2 },
+                "batch_pair_draft req0 step 0 diff={d0}"
+            );
+            assert_eq!(next_pair[0] as i32, want_bp0[0]);
+        }
+        assert!(
+            d1 < if is_cuda { 0.35 } else { 5e-4 },
+            "batch_pair_draft req1 step {step} diff={d1}"
+        );
+
+        got_bp0.push(next_pair[0] as i32);
+        got_bp1.push(next_pair[1] as i32);
+        bp_tok = [next_pair[0] as i32, next_pair[1] as i32];
+        bp_cur_hid = out.last_hidden_state;
+        bp0_s_tok = next_pair[0] as i32;
+        bp0_s_hid = s0_out.last_hidden_state;
+        bp1_s_tok = next_pair[1] as i32;
+        bp1_s_hid = s1_out.last_hidden_state;
+    }
+    assert_eq!(got_bp0[0], want_bp0[0]);
+    assert_eq!(got_bp1, want_bp1);
+
+    // 4. ordered_head (`Gemma4AssistantMaskedEmbedder`) matches `ordered_head.*` reference tensors.
+    let ord_hidden = refs_asst["ordered_head.hidden"]
+        .unsqueeze(0)
+        .unwrap()
+        .to_dtype(asst.dtype())
+        .unwrap();
+    let ord_centroids = refs_asst["ordered_head.centroids_weight"].clone();
+    let ord_perm = &refs_asst["ordered_head.token_ordering"];
+    let asst_weights =
+        crate::primitives::Weights::from_dir(gemma4_testdata("tiny_31b_assistant"), dev).unwrap();
+    let lm_head_w = asst_weights
+        .require("model.embed_tokens.weight")
+        .unwrap()
+        .to_dtype(asst.dtype())
+        .unwrap();
+    let me = crate::models::Gemma4AssistantMaskedEmbedder::from_tensors(
+        ord_centroids,
+        ord_perm,
+        16,
+        4,
+        256,
+        asst.config().hidden_size,
+        asst.dtype(),
+        dev,
+    )
+    .unwrap();
+    let (c_logits, topk_c, sel_can, masked_logits) =
+        me.forward_detailed(&ord_hidden, &lm_head_w).unwrap();
+    assert!(
+        max_abs_diff(
+            &c_logits.squeeze(0).unwrap(),
+            &refs_asst["ordered_head.centroid_logits"]
+        ) < if is_cuda { 0.05 } else { 1e-4 }
+    );
+    assert_eq!(
+        tensor_to_i32_vec(&topk_c),
+        tensor_to_i32_vec(&refs_asst["ordered_head.topk_centroids"])
+    );
+    assert_eq!(
+        tensor_to_i32_vec(&sel_can),
+        tensor_to_i32_vec(&refs_asst["ordered_head.selected_canonical"])
+    );
+    let ord_diff = max_abs_diff(
+        &masked_logits.squeeze(0).unwrap(),
+        &refs_asst["ordered_head.logits"],
+    );
+    assert!(
+        ord_diff < if is_cuda { 0.1 } else { 1e-4 },
+        "ordered_head logits diff={ord_diff}"
+    );
+    let top_ord =
+        crate::primitives::sampler::argmax_rows_tensor(&masked_logits.squeeze(1).unwrap())
+            .unwrap()
+            .to_vec1::<u32>()
+            .unwrap()[0];
+    assert_eq!(
+        top_ord as i64,
+        meta["cases"]["ordered_head"]["top_token_id"]
+            .as_i64()
+            .unwrap()
+    );
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::tiny_31b_assistant_forward_and_ordered_head_match_transformers"
+    );
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn tiny_31b_assistant_greedy_text_image_and_batch_match_plain() {
+    let plain_provider = load_tiny_31b();
+    let asst_provider = load_tiny_31b_with_assistant();
+    let dev = plain_provider.model.device();
+    let refs_tgt = load_reference_tensors(dev);
+    let meta_asst: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(gemma4_testdata("tiny_31b_assistant_meta.json")).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Raw token sequence greedy parity against plain & transformers verified_text_seq.
+    let txt_ids = tensor_to_i32_vec(&refs_tgt["batch_pair.req1.input_ids"]);
+    let want_seq: Vec<i32> = meta_asst["cases"]["vision_draft"]["verified_text_seq"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap() as i32)
+        .collect();
+    let Decoder::Causal(target) = &asst_provider.model else {
+        panic!("expected CausalLm");
+    };
+    let asst = &asst_provider.gemma4_assistant.as_ref().unwrap().model;
+    let mut proposer = crate::decode::Gemma4AssistantProposer::new(target, asst);
+    let gen_cfg = crate::decode::GenerationConfig {
+        max_new_tokens: 8,
+        sampling: SamplingParams::default(),
+        seed: Some(0),
+        stop_tokens: Vec::new(),
+    };
+    let spec_run = crate::decode::generate_speculative(
+        target,
+        &mut proposer,
+        crate::decode::SpeculativePrompt::Tokens(&txt_ids),
+        &gen_cfg,
+        4,
+        &CancelFlag::new(),
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+    let mut full_got = txt_ids.clone();
+    full_got.extend_from_slice(&spec_run.output.tokens);
+    assert_eq!(
+        full_got, want_seq,
+        "verified_text_seq mismatch vs transformers"
+    );
+    assert!(proposer.draft_forwards() > 0);
+    assert!(spec_run.stats.proposed > 0);
+
+    // 2. End-to-end TextLlm::generate (`Speculative::Auto` vs `Speculative::Off`) on text + image.
+    let text_req_plain =
+        greedy_request(vec![Content::text("Compare dense and sparse layers.")], 10);
+    let mut text_req_auto = text_req_plain.clone();
+    text_req_auto.speculative = Some(Speculative::Auto);
+    let out_txt_plain = plain_provider
+        .generate(&text_req_plain, &mut |_| {})
+        .unwrap();
+    let out_txt_auto = asst_provider.generate(&text_req_auto, &mut |_| {}).unwrap();
+    assert_eq!(out_txt_auto.text, out_txt_plain.text);
+    assert_eq!(out_txt_auto.usage, out_txt_plain.usage);
+    let rep_txt = out_txt_auto.decode.as_ref().unwrap();
+    assert_eq!(rep_txt.proposer, ProposerKind::DraftModel);
+    assert!(rep_txt.proposed_tokens > 0);
+
+    let img = tensor_to_image_ref(&refs_tgt["vision_non_square.raw_rgb"]);
+    let img_req_plain = TextLlmRequest {
+        image_soft_token_budget: Some(ImageSoftTokenBudget::B70),
+        ..greedy_request(
+            vec![
+                Content::text("Tag "),
+                Content::Image(img.clone()),
+                Content::text("!"),
+            ],
+            // Beyond `PLAIN_PROBE_MAX_STEPS` (7 plain probe steps after step 0) so `auto` drafts.
+            12,
+        )
+    };
+    let mut img_req_auto = img_req_plain.clone();
+    img_req_auto.speculative = Some(Speculative::Auto);
+    let out_img_plain = plain_provider
+        .generate(&img_req_plain, &mut |_| {})
+        .unwrap();
+    let out_img_auto = asst_provider.generate(&img_req_auto, &mut |_| {}).unwrap();
+    assert_eq!(out_img_auto.text, out_img_plain.text);
+    assert_eq!(out_img_auto.usage, out_img_plain.usage);
+    let rep_img = out_img_auto.decode.as_ref().unwrap();
+    assert_eq!(rep_img.proposer, ProposerKind::DraftModel);
+    if out_img_plain.usage.generated_tokens > 1 {
+        assert!(
+            rep_img.proposed_tokens > 0,
+            "expected proposed_tokens > 0 when generated_tokens={} > 1; decode={rep_img:?}, text={:?}",
+            out_img_plain.usage.generated_tokens,
+            out_img_plain.text
+        );
+    }
+
+    // 3. Multi-request batched greedy speculative decode (`generate_batch`) mixes text + image
+    //    and matches single-request plain outputs 100%.
+    let mut text_short = greedy_request(vec![Content::text("Hi")], 10);
+    text_short.speculative = Some(Speculative::Auto);
+    let mut text_short_plain = text_short.clone();
+    text_short_plain.speculative = Some(Speculative::Off);
+    let out_short_plain = plain_provider
+        .generate(&text_short_plain, &mut |_| {})
+        .unwrap();
+
+    let batch_reqs = [text_req_auto, img_req_auto, text_short];
+    let batch_res = asst_provider.generate_batch(&batch_reqs, &mut |_, _| {});
+    assert_eq!(batch_res.len(), 3);
+    for (slot, (got, want_plain)) in batch_res
+        .iter()
+        .zip([&out_txt_plain, &out_img_plain, &out_short_plain])
+        .enumerate()
+    {
+        let out = got.as_ref().expect("batched speculative output");
+        assert_eq!(out.text, want_plain.text, "batch slot {slot} text mismatch");
+        assert_eq!(
+            out.usage, want_plain.usage,
+            "batch slot {slot} usage mismatch"
+        );
+        let rep = out.decode.as_ref().unwrap();
+        assert_eq!(rep.path, "batched_speculative");
+        assert_eq!(rep.proposer, ProposerKind::DraftModel);
+        if want_plain.usage.generated_tokens > 1 {
+            assert!(rep.proposed_tokens > 0);
+        }
+    }
+
+    // 4. Penalized greedy (`temperature == 0` with repetition + generated-only presence penalty)
+    //    and heterogeneous `max_new_tokens` inside `!all_greedy` mixed batches (Findings 1, 2, 3).
+    let pen_sampling = Sampling {
+        temperature: 0.0,
+        repetition_penalty: 1.35,
+        repetition_context: 16,
+        presence_penalty: 0.9,
+        presence_penalty_generated_only: true,
+        ..Sampling::greedy()
+    };
+    let pen_txt_plain = TextLlmRequest {
+        sampling: pen_sampling,
+        ..greedy_request(vec![Content::text("alpha beta alpha beta alpha")], 10)
+    };
+    let mut pen_txt_auto = pen_txt_plain.clone();
+    pen_txt_auto.speculative = Some(Speculative::Auto);
+    let want_pen_txt = plain_provider
+        .generate(&pen_txt_plain, &mut |_| {})
+        .unwrap();
+
+    let short_budget_plain = greedy_request(vec![Content::text("Hi")], 2);
+    let mut short_budget_auto = short_budget_plain.clone();
+    short_budget_auto.speculative = Some(Speculative::Auto);
+    let want_short_budget = plain_provider
+        .generate(&short_budget_plain, &mut |_| {})
+        .unwrap();
+
+    let pen_img_plain = TextLlmRequest {
+        image_soft_token_budget: Some(ImageSoftTokenBudget::B70),
+        sampling: pen_sampling,
+        ..greedy_request(
+            vec![
+                Content::text("Tag "),
+                Content::Image(img.clone()),
+                Content::text(" Tag!"),
+            ],
+            10,
+        )
+    };
+    let mut pen_img_auto = pen_img_plain.clone();
+    pen_img_auto.speculative = Some(Speculative::Auto);
+    let want_pen_img = plain_provider
+        .generate(&pen_img_plain, &mut |_| {})
+        .unwrap();
+
+    let mut mixed_sampled = TextLlmRequest {
+        sampling: Sampling {
+            temperature: 0.85,
+            top_k: 4,
+            top_p: 1.0,
+            ..Sampling::greedy()
+        },
+        seed: Some(42),
+        ..greedy_request(vec![Content::text("Sample alongside penalized")], 8)
+    };
+    mixed_sampled.speculative = Some(Speculative::Auto);
+
+    let mixed_batch = asst_provider.generate_batch(
+        &[pen_txt_auto, short_budget_auto, mixed_sampled, pen_img_auto],
+        &mut |_, _| {},
+    );
+    assert_eq!(mixed_batch.len(), 4);
+    let b_pen_txt = mixed_batch[0].as_ref().unwrap();
+    let b_short = mixed_batch[1].as_ref().unwrap();
+    let b_samp = mixed_batch[2].as_ref().unwrap();
+    let b_pen_img = mixed_batch[3].as_ref().unwrap();
+    assert_eq!(b_pen_txt.text, want_pen_txt.text);
+    assert_eq!(b_pen_txt.usage, want_pen_txt.usage);
+    assert!(b_pen_txt.decode.as_ref().unwrap().proposed_tokens > 0);
+    assert_eq!(b_short.text, want_short_budget.text);
+    assert_eq!(b_short.usage, want_short_budget.usage);
+    assert_eq!(b_short.decode.as_ref().unwrap().proposed_tokens, 0);
+    assert_eq!(b_samp.usage.generated_tokens, 8);
+    assert!(b_samp.decode.as_ref().unwrap().proposed_tokens > 0);
+    assert_eq!(b_pen_img.text, want_pen_img.text);
+    assert_eq!(b_pen_img.usage, want_pen_img.usage);
+    assert!(b_pen_img.decode.as_ref().unwrap().proposed_tokens > 0);
+
+    // Also verify `for_prompt` + per-lane `lane_draft_caps` (`max_new_tokens == 3 < 1 + 4`) cleanly.
+    let Decoder::Causal(target_model) = &asst_provider.model else {
+        panic!("expected CausalLm");
+    };
+    let asst_model = &asst_provider.gemma4_assistant.as_ref().unwrap().model;
+    let prompt_p = tensor_to_i32_vec(
+        &load_reference_tensors(target_model.device())["batch_pair.req1.input_ids"],
+    );
+    let emb_p = target_model
+        .embed_input_ids(&input_ids(&prompt_p, target_model.device()).unwrap())
+        .unwrap()
+        .squeeze(0)
+        .unwrap();
+    let mut pen_gen_only = SamplingParams {
+        temperature: 0.0,
+        repetition_penalty: 1.25,
+        repetition_context: 16,
+        presence_penalty: 1.5,
+        presence_penalty_generated_only: true,
+        ..Default::default()
+    };
+    let sampled_k = SamplingParams {
+        temperature: 0.9,
+        top_k: 4,
+        top_p: 1.0,
+        ..Default::default()
+    };
+    let cap_reqs = [
+        EmbedsBatchRequest {
+            request: BatchRequest {
+                prompt_ids: prompt_p.clone(),
+                sampling: pen_gen_only,
+                seed: Some(7),
+                max_new_tokens: 3,
+                stop_tokens: Vec::new(),
+            },
+            embeds: emb_p.clone(),
+            block_ids: vec![-1i32; prompt_p.len()],
+        },
+        EmbedsBatchRequest {
+            request: BatchRequest {
+                prompt_ids: prompt_p.clone(),
+                sampling: sampled_k,
+                seed: Some(8),
+                max_new_tokens: 2,
+                stop_tokens: Vec::new(),
+            },
+            embeds: emb_p.clone(),
+            block_ids: vec![-1i32; prompt_p.len()],
+        },
+        EmbedsBatchRequest {
+            request: BatchRequest {
+                prompt_ids: prompt_p.clone(),
+                sampling: sampled_k,
+                seed: Some(9),
+                max_new_tokens: 6,
+                stop_tokens: Vec::new(),
+            },
+            embeds: emb_p,
+            block_ids: vec![-1i32; prompt_p.len()],
+        },
+    ];
+    let cancels = [CancelFlag::new(), CancelFlag::new(), CancelFlag::new()];
+    let cap_out = crate::decode::generate_gemma4_speculative_batch(
+        target_model,
+        asst_model,
+        &cap_reqs,
+        &cancels,
+        4,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(cap_out.batched.outputs[0].tokens.len(), 3);
+    assert!(cap_out.speculative[0].proposed <= 2);
+    assert_eq!(cap_out.batched.outputs[1].tokens.len(), 2);
+    assert_eq!(cap_out.speculative[1].proposed, 0);
+    assert_eq!(cap_out.batched.outputs[2].tokens.len(), 6);
+    assert!(cap_out.speculative[2].proposed > 0);
+    pen_gen_only = pen_gen_only.for_prompt(prompt_p.len());
+    let plain_pen = crate::decode::generate(
+        target_model,
+        &prompt_p,
+        &crate::decode::GenerationConfig {
+            max_new_tokens: 3,
+            sampling: pen_gen_only,
+            seed: Some(7),
+            stop_tokens: Vec::new(),
+        },
+        &CancelFlag::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(cap_out.batched.outputs[0].tokens, plain_pen.tokens);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::tiny_31b_assistant_greedy_text_image_and_batch_match_plain"
+    );
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback() {
+    let asst_dir = gemma4_testdata("tiny_31b_assistant");
+    let tgt_dir = gemma4_testdata("tiny_31b");
+    let plain_provider = load_tiny_31b();
+    let asst_provider = load_tiny_31b_with_assistant();
+    let dev = asst_provider.model.device();
+    let Decoder::Causal(target) = &asst_provider.model else {
+        panic!("expected CausalLm");
+    };
+    let asst = &asst_provider.gemma4_assistant.as_ref().unwrap().model;
+    let refs_tgt = load_reference_tensors(dev);
+    let prompt_ids = tensor_to_i32_vec(&refs_tgt["batch_pair.req1.input_ids"]);
+
+    // 1. Exact rejection-sampling conservation theorem over target & assistant next-token dists.
+    let mut cache = target.new_cache_for(prompt_ids.len() + 4, 1).unwrap();
+    let out_t = target
+        .forward_step(
+            &mut cache,
+            StepRequest::last(&prompt_ids)
+                .as_prefill()
+                .with_hidden(true),
+        )
+        .unwrap();
+    let shared_kv = target.shared_kv(&cache).unwrap().unwrap();
+    let first_logits = out_t
+        .logits
+        .reshape((1, target.config().vocab_size as usize))
+        .unwrap();
+    let params = SamplingParams {
+        temperature: 0.9,
+        top_p: 1.0,
+        ..Default::default()
+    };
+    let target_dist =
+        crate::primitives::sampler::shaped_candidates(&first_logits, &prompt_ids, &params, None)
+            .unwrap();
+    let cur_tok = target_dist[0].0;
+    let step_in = crate::models::Gemma4Assistant::concat_step_inputs(
+        &target.embed(&input_ids(&[cur_tok], dev).unwrap()).unwrap(),
+        &out_t
+            .hidden
+            .unwrap()
+            .narrow(1, prompt_ids.len() - 1, 1)
+            .unwrap(),
+    )
+    .unwrap();
+    let asst_out = asst
+        .forward_step_embeds(&step_in, &[prompt_ids.len() as i32], &shared_kv, None)
+        .unwrap();
+    let next_cache_pos = prompt_ids.len() as i32;
+    let out_t1 = target
+        .forward_step(&mut cache, StepRequest::last(&[cur_tok]).with_hidden(true))
+        .unwrap();
+    assert_eq!(
+        crate::primitives::decode_cache::DecodeCache::len(&cache),
+        next_cache_pos + 1
+    );
+    let t1_logits = out_t1
+        .logits
+        .reshape((1, target.config().vocab_size as usize))
+        .unwrap();
+    let mut hist1 = prompt_ids.clone();
+    hist1.push(cur_tok);
+    let p_dist =
+        crate::primitives::sampler::shaped_candidates(&t1_logits, &hist1, &params, None).unwrap();
+    let a_logits = asst_out
+        .logits
+        .reshape((1, asst.config().vocab_size))
+        .unwrap();
+    let q_dist =
+        crate::primitives::sampler::shaped_candidates(&a_logits, &hist1, &params, None).unwrap();
+
+    let vocab = target.config().vocab_size as usize;
+    let p_sum: f32 = p_dist.iter().map(|&(_, w)| w).sum();
+    let q_sum: f32 = q_dist.iter().map(|&(_, w)| w).sum();
+    let mut p_vec = vec![0.0f32; vocab];
+    let mut q_vec = vec![0.0f32; vocab];
+    for &(id, w) in &p_dist {
+        p_vec[id as usize] = w / p_sum;
+    }
+    for &(id, w) in &q_dist {
+        q_vec[id as usize] = w / q_sum;
+    }
+    let mut residual = vec![0.0f32; vocab];
+    let mut p_reject = 0.0f32;
+    for i in 0..vocab {
+        let a_i = if q_vec[i] > 0.0 {
+            (p_vec[i] / q_vec[i]).min(1.0)
+        } else {
+            1.0
+        };
+        p_reject += q_vec[i] * (1.0 - a_i);
+        residual[i] = (p_vec[i] - q_vec[i]).max(0.0);
+    }
+    let res_sum: f32 = residual.iter().sum();
+    for i in 0..vocab {
+        let a_i = if q_vec[i] > 0.0 {
+            (p_vec[i] / q_vec[i]).min(1.0)
+        } else {
+            1.0
+        };
+        let marginal = q_vec[i] * a_i
+            + if res_sum > 0.0 {
+                p_reject * (residual[i] / res_sum)
+            } else {
+                0.0
+            };
+        assert!(
+            (marginal - p_vec[i]).abs() < 1e-5,
+            "marginal distribution skew at token {i}: got {marginal} vs {}",
+            p_vec[i]
+        );
+    }
+
+    // 2. Seeded Monte Carlo goodness-of-fit test on drafted/verified `tokens[1]` against exact
+    //    target 2-step marginal (`P_target(t1 = v) = sum_{t0} P(t0 | hist1) P(t1 = v | hist1, t0)`).
+    //    `tokens[1]` is emitted AFTER `Gemma4AssistantProposer::propose` + `accept_token`, never
+    //    the prefill token `tokens[0]`.
+    let mc_params = SamplingParams {
+        temperature: 0.9,
+        top_p: 1.0,
+        top_k: 4,
+        ..Default::default()
+    };
+    let p0_raw =
+        crate::primitives::sampler::shaped_candidates(&t1_logits, &hist1, &mc_params, None)
+            .unwrap();
+    let p0_sum: f64 = p0_raw.iter().map(|&(_, w)| f64::from(w)).sum();
+    let mut p1_exact = vec![0.0f64; vocab];
+    for &(tok0, w0) in &p0_raw {
+        let p0_i = f64::from(w0) / p0_sum;
+        let mut seq_i = hist1.clone();
+        seq_i.push(tok0);
+        let mut b_cache = target.new_cache_for(seq_i.len() + 1, 1).unwrap();
+        let b_out = target
+            .forward_step(&mut b_cache, StepRequest::last(&seq_i).as_prefill())
+            .unwrap();
+        let b_logits = b_out.logits.reshape((1, vocab)).unwrap();
+        let p1_cond =
+            crate::primitives::sampler::shaped_candidates(&b_logits, &seq_i, &mc_params, None)
+                .unwrap();
+        let cond_sum: f64 = p1_cond.iter().map(|&(_, w)| f64::from(w)).sum();
+        for (tok1, w1) in p1_cond {
+            p1_exact[tok1 as usize] += p0_i * (f64::from(w1) / cond_sum);
+        }
+    }
+    let total_p1: f64 = p1_exact.iter().sum();
+    assert!((total_p1 - 1.0).abs() < 1e-5, "p1_exact sum={total_p1}");
+
+    let mut pos_tokens: Vec<(usize, f64)> = p1_exact
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, p)| p > 0.0)
+        .collect();
+    pos_tokens.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut token_to_bucket = vec![usize::MAX; vocab];
+    let mut expected_prob: Vec<f64> = Vec::new();
+    let mut cur_mass = 0.0f64;
+    let mut cur_bin = Vec::new();
+    for (tok, p) in pos_tokens {
+        cur_bin.push(tok);
+        cur_mass += p;
+        if cur_mass >= 0.10 {
+            let bin_id = expected_prob.len();
+            for t in cur_bin.drain(..) {
+                token_to_bucket[t] = bin_id;
+            }
+            expected_prob.push(cur_mass);
+            cur_mass = 0.0;
+        }
+    }
+    if !cur_bin.is_empty() {
+        let bin_id = expected_prob.len().saturating_sub(1);
+        for t in cur_bin {
+            token_to_bucket[t] = bin_id;
+        }
+        expected_prob[bin_id] += cur_mass;
+    }
+    assert!(
+        expected_prob.len() >= 2,
+        "need >= 2 grouped bins for chi-square, got {:?}",
+        expected_prob
+    );
+    let crit = match expected_prob.len() - 1 {
+        1 => 10.83,
+        2 => 13.82,
+        3 => 16.27,
+        4 => 18.47,
+        5 => 20.52,
+        6 => 22.46,
+        7 => 24.32,
+        8 => 26.12,
+        df => 27.88 + 4.0 * (df.saturating_sub(9) as f64),
+    };
+
+    // Check sampled single-request `generate_speculative` starting from `hist1`.
+    let prefix_with_cur = hist1.clone();
+    let mut single_counts = vec![0usize; expected_prob.len()];
+    let n_single = 240usize;
+    for s in 0..n_single {
+        let mut prop = crate::decode::Gemma4AssistantProposer::new(target, asst);
+        let cfg = crate::decode::GenerationConfig {
+            max_new_tokens: 4,
+            sampling: mc_params,
+            seed: Some(10_000 + s as u64),
+            stop_tokens: Vec::new(),
+        };
+        let run = crate::decode::generate_speculative(
+            target,
+            &mut prop,
+            crate::decode::SpeculativePrompt::Tokens(&prefix_with_cur),
+            &cfg,
+            4,
+            &CancelFlag::new(),
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(run.output.tokens.len(), 4);
+        assert!(
+            run.stats.proposed > 0,
+            "single-request sampled run must exercise assistant proposer"
+        );
+        let tok1 = run.output.tokens[1] as usize;
+        assert!(tok1 < vocab);
+        let bucket = token_to_bucket[tok1];
+        assert_ne!(
+            bucket,
+            usize::MAX,
+            "sampled token {tok1} had zero target prob"
+        );
+        single_counts[bucket] += 1;
+    }
+    let chi2_single: f64 = (0..expected_prob.len())
+        .map(|b| {
+            let exp = (n_single as f64) * expected_prob[b];
+            let obs = single_counts[b] as f64;
+            (obs - exp).powi(2) / exp.max(1e-9)
+        })
+        .sum();
+    assert!(
+        chi2_single < crit,
+        "single-request sampled tokens[1] chi2={chi2_single} >= {crit}; counts={single_counts:?}, expected={expected_prob:?}"
+    );
+
+    // Check batched stochastic sampling (`generate_gemma4_speculative_batch`) on drafted/verified
+    // `tokens[1]` over N=120 paired runs (240 draws).
+    let prefix_t = input_ids(&prefix_with_cur, dev).unwrap();
+    let prefix_emb = target.embed(&prefix_t).unwrap().squeeze(0).unwrap();
+    let mut batch_counts = vec![0usize; expected_prob.len()];
+    let n_pairs = 120usize;
+    let dummy_cancels = [CancelFlag::new(), CancelFlag::new()];
+    for pair_idx in 0..n_pairs {
+        let b_reqs = [
+            EmbedsBatchRequest {
+                request: BatchRequest {
+                    prompt_ids: prefix_with_cur.clone(),
+                    sampling: mc_params,
+                    seed: Some(20_000 + (pair_idx as u64) * 2),
+                    max_new_tokens: 4,
+                    stop_tokens: Vec::new(),
+                },
+                embeds: prefix_emb.clone(),
+                block_ids: vec![-1i32; prefix_with_cur.len()],
+            },
+            EmbedsBatchRequest {
+                request: BatchRequest {
+                    prompt_ids: prefix_with_cur.clone(),
+                    sampling: mc_params,
+                    seed: Some(20_001 + (pair_idx as u64) * 2),
+                    max_new_tokens: 4,
+                    stop_tokens: Vec::new(),
+                },
+                embeds: prefix_emb.clone(),
+                block_ids: vec![-1i32; prefix_with_cur.len()],
+            },
+        ];
+        let b_out = crate::decode::generate_gemma4_speculative_batch(
+            target,
+            asst,
+            &b_reqs,
+            &dummy_cancels,
+            4,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        for (slot, o) in b_out.batched.outputs.iter().enumerate() {
+            assert_eq!(o.tokens.len(), 4);
+            assert!(
+                b_out.speculative[slot].proposed > 0,
+                "batched sampled slot {slot} must exercise assistant proposer"
+            );
+            let tok1 = o.tokens[1] as usize;
+            assert!(tok1 < vocab);
+            let bucket = token_to_bucket[tok1];
+            assert_ne!(
+                bucket,
+                usize::MAX,
+                "batched sampled token {tok1} had zero target prob"
+            );
+            batch_counts[bucket] += 1;
+        }
+    }
+    let chi2_batch: f64 = (0..expected_prob.len())
+        .map(|b| {
+            let exp = ((n_pairs * 2) as f64) * expected_prob[b];
+            let obs = batch_counts[b] as f64;
+            (obs - exp).powi(2) / exp.max(1e-9)
+        })
+        .sum();
+    assert!(
+        chi2_batch < crit,
+        "batched sampled tokens[1] chi2={chi2_batch} >= {crit}; counts={batch_counts:?}, expected={expected_prob:?}"
+    );
+
+    let mut sampled_req = TextLlmRequest {
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![Content::text("Count carefully")],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }],
+        sampling: Sampling {
+            temperature: 0.9,
+            top_p: 1.0,
+            ..Sampling::greedy()
+        },
+        max_new_tokens: 4,
+        seed: Some(1),
+        thinking: ThinkingMode::Disabled,
+        speculative: Some(Speculative::Auto),
+        ..Default::default()
+    };
+    let mut batch_draws_ok = 0usize;
+    for s in 0..4usize {
+        sampled_req.seed = Some(500 + s as u64 * 2);
+        let mut req_b = sampled_req.clone();
+        req_b.messages = vec![Message {
+            role: Role::User,
+            content: vec![Content::text("Short")],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }];
+        req_b.seed = Some(501 + s as u64 * 2);
+        let res = asst_provider.generate_batch(&[sampled_req.clone(), req_b], &mut |_, _| {});
+        for r in res {
+            let out = r.unwrap();
+            assert_eq!(out.usage.generated_tokens, 4);
+            assert_eq!(
+                out.decode.as_ref().unwrap().proposer,
+                ProposerKind::DraftModel
+            );
+            assert!(out.decode.as_ref().unwrap().proposed_tokens > 0);
+            batch_draws_ok += 1;
+        }
+    }
+    assert_eq!(batch_draws_ok, 8);
+
+    // 3. AC2 + E9: `speculative: auto` without draft, mismatched draft, & OOM fallback.
+    let probe_req = greedy_request(vec![Content::text("Hello")], 6);
+    let plain_res = plain_provider.generate(&probe_req, &mut |_| {}).unwrap();
+    let mut auto_no_draft = probe_req.clone();
+    auto_no_draft.speculative = Some(Speculative::Auto);
+    let no_draft_res = plain_provider
+        .generate(&auto_no_draft, &mut |_| {})
+        .unwrap();
+    assert_eq!(no_draft_res.text, plain_res.text);
+    assert_ne!(
+        no_draft_res.decode.as_ref().unwrap().proposer,
+        ProposerKind::DraftModel
+    );
+
+    // Incompatible assistant in tempdir -> target loads safely without assistant and serves auto!
+    let bad_asst = tempfile::tempdir().unwrap();
+    let mut bad_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(asst_dir.join("config.json")).unwrap())
+            .unwrap();
+    bad_cfg["backbone_hidden_size"] = serde_json::json!(999);
+    std::fs::write(bad_asst.path().join("config.json"), bad_cfg.to_string()).unwrap();
+    std::fs::copy(
+        asst_dir.join("model.safetensors"),
+        bad_asst.path().join("model.safetensors"),
+    )
+    .unwrap();
+    let refused_asst_provider =
+        LlamaProvider::load(&spec_with_draft(&tgt_dir, bad_asst.path())).unwrap();
+    assert!(refused_asst_provider.gemma4_assistant.is_none());
+    assert!(
+        !refused_asst_provider.load_record().fallbacks.is_empty(),
+        "incompatible assistant refusal should be logged"
+    );
+    let fallback_out = refused_asst_provider
+        .generate(&auto_no_draft, &mut |_| {})
+        .unwrap();
+    assert_eq!(fallback_out.text, plain_res.text);
+
+    // E9 neutrality: target copy with huihui-like metadata loads and accepts assistant identically.
+    let h_tgt = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&tgt_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), h_tgt.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let mut h_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(h_tgt.path().join("config.json")).unwrap())
+            .unwrap();
+    h_cfg["_name_or_path"] = serde_json::json!("huihui-ai/gemma-4-31B-it-abliterated");
+    std::fs::write(h_tgt.path().join("config.json"), h_cfg.to_string()).unwrap();
+    let huihui_provider = LlamaProvider::load(&spec_with_draft(h_tgt.path(), &asst_dir)).unwrap();
+    assert!(huihui_provider.gemma4_assistant.is_some());
+    let huihui_out = huihui_provider
+        .generate(&auto_no_draft, &mut |_| {})
+        .unwrap();
+    assert_eq!(huihui_out.text, plain_res.text);
+    assert_eq!(
+        huihui_out.decode.as_ref().unwrap().proposer,
+        ProposerKind::DraftModel
+    );
+
+    // OOM fallback: tight MemoryOverride forces request withdrawal of DraftModel under Speculative::Auto,
+    // both on single requests and batched Gemma 4 runs.
+    let rendered_prompt_len = asst_provider
+        .render_request_with_segments(&auto_no_draft, &auto_no_draft.messages)
+        .unwrap()
+        .1
+        .len();
+    let fallback_req_bytes = asst_provider
+        .request_bytes(
+            DecodeRoute::Engine {
+                proposer: ProposerKind::PromptLookup,
+                drafts: 4,
+            },
+            rendered_prompt_len,
+            6,
+            0,
+        )
+        .unwrap();
+    let draft_req_bytes = asst_provider
+        .request_bytes(
+            DecodeRoute::Engine {
+                proposer: ProposerKind::DraftModel,
+                drafts: 4,
+            },
+            rendered_prompt_len,
+            6,
+            0,
+        )
+        .unwrap();
+    assert!(draft_req_bytes > fallback_req_bytes);
+    {
+        let _tight = MemoryOverride::set(fallback_req_bytes);
+        let oom_fallback = asst_provider.generate(&auto_no_draft, &mut |_| {}).unwrap();
+        assert_eq!(oom_fallback.text, plain_res.text);
+        let rep = oom_fallback.decode.as_ref().unwrap();
+        assert_ne!(rep.proposer, ProposerKind::DraftModel);
+        assert!(
+            rep.fallbacks
+                .iter()
+                .any(|f| f == core_llm::AUTO_DRAFT_MODEL_NOT_ADMITTED),
+            "{:?}",
+            rep.fallbacks
+        );
+    }
+    let plain_batch_bytes = asst_provider
+        .gemma4_batch_required_bytes(
+            target,
+            &[
+                (rendered_prompt_len, 6, false),
+                (rendered_prompt_len, 6, false),
+            ],
+            0,
+        )
+        .unwrap();
+    {
+        let _tight_batch = MemoryOverride::set(plain_batch_bytes);
+        let batch_oom =
+            asst_provider.generate_batch(&[auto_no_draft.clone(), auto_no_draft], &mut |_, _| {});
+        assert_eq!(batch_oom.len(), 2);
+        for item in batch_oom {
+            let out = item.unwrap();
+            assert_eq!(out.text, plain_res.text);
+            let rep = out.decode.as_ref().unwrap();
+            assert_ne!(rep.proposer, ProposerKind::DraftModel);
+            assert!(
+                rep.fallbacks
+                    .iter()
+                    .any(|f| f == core_llm::AUTO_DRAFT_MODEL_NOT_ADMITTED),
+                "{:?}",
+                rep.fallbacks
+            );
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback"
+    );
+}

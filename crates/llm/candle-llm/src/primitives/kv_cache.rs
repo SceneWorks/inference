@@ -250,7 +250,10 @@ impl KvCache for ContiguousKvCache {
             if let Some((k, v)) = slot.take() {
                 let idx: Vec<u32> = keep.iter().map(|&i| i as u32).collect();
                 let idx = Tensor::from_vec(idx, (keep.len(),), k.device())?;
-                *slot = Some((k.index_select(&idx, 0)?, v.index_select(&idx, 0)?));
+                *slot = Some((
+                    k.contiguous()?.index_select(&idx, 0)?,
+                    v.contiguous()?.index_select(&idx, 0)?,
+                ));
             }
         }
         Ok(())

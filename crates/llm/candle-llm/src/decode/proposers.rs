@@ -17,7 +17,7 @@ use core_llm::{ngram_propose_tree, DraftTree, ProposerKind};
 use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Proposer};
 use crate::decode::step::{StepModel, StepRequest};
 use crate::error::{Error, Result};
-use crate::models::{Qwen35Mtp, Qwen35MtpCache};
+use crate::models::{CausalLm, Gemma4Assistant, Gemma4SharedKv, Qwen35Mtp, Qwen35MtpCache};
 use crate::primitives::decode_cache::DecodeCache;
 use crate::primitives::sampler::argmax_rows_tensor;
 
@@ -733,5 +733,179 @@ impl<D: StepModel> DraftModelProposer<'_, D> {
             dists,
             device_draft_logits,
         })
+    }
+}
+
+/// Google KV-sharing speculative assistant proposer over [`Gemma4Assistant`] paired with the
+/// Gemma 4 target decoder (`SW-7412`).
+pub struct Gemma4AssistantProposer<'a> {
+    target: &'a CausalLm,
+    assistant: &'a Gemma4Assistant,
+    shared_kv: Option<Gemma4SharedKv>,
+    draft_forwards: u64,
+}
+
+impl<'a> Gemma4AssistantProposer<'a> {
+    pub fn new(target: &'a CausalLm, assistant: &'a Gemma4Assistant) -> Self {
+        Self {
+            target,
+            assistant,
+            shared_kv: None,
+            draft_forwards: 0,
+        }
+    }
+
+    pub fn draft_forwards(&self) -> u64 {
+        self.draft_forwards
+    }
+}
+
+impl Proposer for Gemma4AssistantProposer<'_> {
+    fn kind(&self) -> ProposerKind {
+        ProposerKind::DraftModel
+    }
+
+    fn wants_hidden(&self) -> bool {
+        true
+    }
+
+    fn wants_shared_kv(&self) -> bool {
+        true
+    }
+
+    fn set_shared_kv(&mut self, shared_kv: Option<Gemma4SharedKv>) -> Result<()> {
+        self.shared_kv = shared_kv;
+        Ok(())
+    }
+
+    fn vocab_size(&self) -> Option<usize> {
+        Some(self.assistant.config().vocab_size)
+    }
+
+    fn warm(&mut self, _prompt: &[i32], _prompt_hidden: Option<&Tensor>) -> Result<()> {
+        Ok(())
+    }
+
+    fn propose(
+        &mut self,
+        ctx: &ProposeContext<'_>,
+        sampler: &mut DraftSampler<'_, '_>,
+    ) -> Result<Proposal> {
+        let k = ctx.max_drafts;
+        if k == 0 {
+            return Ok(Proposal::default());
+        }
+        let prev_hidden = ctx.previous_hidden.ok_or_else(|| {
+            Error::Msg("Gemma4AssistantProposer: missing target last_hidden_state".into())
+        })?;
+        let mut hidden = match prev_hidden.rank() {
+            3 => {
+                let s = prev_hidden.dim(1)?;
+                if s > 1 {
+                    prev_hidden.narrow(1, s - 1, 1)?.contiguous()?
+                } else {
+                    prev_hidden.clone()
+                }
+            }
+            2 => prev_hidden.unsqueeze(1)?,
+            1 => prev_hidden.unsqueeze(0)?.unsqueeze(0)?,
+            r => {
+                return Err(Error::Msg(format!(
+                    "Gemma4AssistantProposer: unexpected previous_hidden rank {r}"
+                )));
+            }
+        };
+        let shared_kv = self.shared_kv.as_ref().ok_or_else(|| {
+            Error::Msg("Gemma4AssistantProposer: missing target shared KV tensors".into())
+        })?;
+        let full_kv_len = shared_kv.full_k.dim(2)?;
+        let sliding_kv_len = shared_kv.sliding_k.dim(2)?;
+        let pos_id = i32::try_from(full_kv_len)
+            .map_err(|_| Error::Msg("Gemma4AssistantProposer: kv length overflow".into()))?;
+        let (full_mask, sliding_mask) =
+            self.assistant
+                .build_attention_masks(1, full_kv_len, sliding_kv_len, None, None)?;
+        let vocab = self.assistant.config().vocab_size;
+
+        if sampler.device_greedy() {
+            let mut drafts: Vec<Tensor> = Vec::with_capacity(k);
+            let mut cur_tok_ids = ctx.cur_ids.reshape((1, 1))?;
+            for step in 0..k {
+                let tok_emb = self.target.embed(&cur_tok_ids)?;
+                let step_in = Gemma4Assistant::concat_step_inputs(&tok_emb, &hidden)?;
+                let out = self.assistant.forward_step_embeds_with_masks(
+                    &step_in,
+                    &[pos_id],
+                    shared_kv,
+                    full_mask.as_ref(),
+                    sliding_mask.as_ref(),
+                )?;
+                self.draft_forwards += 1;
+                let step_logits = out.logits.reshape((1, vocab))?;
+                let next_id = argmax_rows_tensor(&step_logits)?.reshape((1, 1))?;
+                drafts.push(next_id.clone());
+                if step + 1 < k {
+                    cur_tok_ids = next_id;
+                    hidden = out.last_hidden_state;
+                }
+            }
+            let refs: Vec<&Tensor> = drafts.iter().collect();
+            return Ok(Proposal {
+                drafts: Some(Drafts::Device(Tensor::cat(&refs, 1)?)),
+                dists: Vec::new(),
+                device_draft_logits: Vec::new(),
+            });
+        }
+
+        let mut drafts = Vec::with_capacity(k);
+        let mut dists = Vec::with_capacity(k);
+        let mut device_draft_logits = Vec::with_capacity(k);
+        let mut draft_history = ctx.history.to_vec();
+        let mut cur_tok_ids = crate::primitives::input_ids(&[ctx.cur], self.target.device())?;
+        for step in 0..k {
+            let tok_emb = self.target.embed(&cur_tok_ids)?;
+            let step_in = Gemma4Assistant::concat_step_inputs(&tok_emb, &hidden)?;
+            let out = self.assistant.forward_step_embeds_with_masks(
+                &step_in,
+                &[pos_id],
+                shared_kv,
+                full_mask.as_ref(),
+                sliding_mask.as_ref(),
+            )?;
+            self.draft_forwards += 1;
+            let step_logits = out.logits.reshape((1, vocab))?;
+            let (d, dist, dev_logits) =
+                sampler.sample_draft_for_verify(&step_logits, &draft_history)?;
+            if let Some(dist) = dist {
+                dists.push(dist);
+            }
+            if let Some(dl) = dev_logits {
+                device_draft_logits.push(dl);
+            }
+            drafts.push(d);
+            draft_history.push(d);
+            if sampler.is_stop(d) {
+                break;
+            }
+            if step + 1 < k {
+                cur_tok_ids = crate::primitives::input_ids(&[d], self.target.device())?;
+                hidden = out.last_hidden_state;
+            }
+        }
+        Ok(Proposal {
+            drafts: Some(Drafts::Host(drafts)),
+            dists,
+            device_draft_logits,
+        })
+    }
+
+    fn commit(
+        &mut self,
+        _cur: i32,
+        _accepted: &[i32],
+        _hidden: Option<&Tensor>,
+        _next_pos: i32,
+    ) -> Result<()> {
+        Ok(())
     }
 }

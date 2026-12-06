@@ -1009,6 +1009,13 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
             self.model.forward_tree(cache, tree)
         }
     }
+
+    fn shared_kv(
+        &self,
+        cache: &M::Cache,
+    ) -> Result<Option<crate::models::gemma4_assistant::Gemma4SharedKv>> {
+        self.model.shared_kv(cache)
+    }
 }
 
 /// **Evidence only** (sc-24134), not serving API: record one step of `model` on `cache` as a

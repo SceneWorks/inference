@@ -38,9 +38,9 @@ use crate::decode::{
     graph_workspace_admission_bytes_with_hidden_row, prefill_restored_with_plan,
     tree_extra_positions, AdaptiveEngineConfig, BlockDraftProposer, Boundary, ConstraintMask,
     CountingDecode, Decode, DecodePath, DecodeRecord, DraftModelProposer, FinishReason,
-    GenerationConfig, GraphRunner, GraphTally, MtpProposer, NgramProposer, NoProposer, PrefixCache,
-    PrefixRestoreOutcome, PrefixStats, Proposer, RequestSpan, RewindableConstraintMask,
-    SpeculativePrompt, StepModel, StreamEvent, TappedQwen35,
+    Gemma4AssistantProposer, GenerationConfig, GraphRunner, GraphTally, MtpProposer, NgramProposer,
+    NoProposer, PrefixCache, PrefixRestoreOutcome, PrefixStats, Proposer, RequestSpan,
+    RewindableConstraintMask, SpeculativePrompt, StepModel, StreamEvent, TappedQwen35,
 };
 use crate::device::select_device;
 use crate::error::to_core;
@@ -50,9 +50,10 @@ use crate::models::gemma4_mm;
 use crate::models::gemma4_vision;
 use crate::models::qwen35::qwen4::SmallPieces;
 use crate::models::{
-    BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
-    Gemma4VisionModel, Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35VisionConfig,
-    Qwen35VisionModel, VlmDecode,
+    gemma4_assistant_load_memory_estimate, gemma4_assistant_request_bytes, is_gemma4_assistant_dir,
+    BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Gemma4Assistant, Gemma4AssistantConfig,
+    Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Gemma4VisionModel, Qwen35Cache, Qwen35Config,
+    Qwen35Model, Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
 };
 use crate::primitives::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
 use crate::primitives::nn::input_ids;
@@ -258,6 +259,7 @@ fn priced_request_bytes(
 /// A `block_draft` route's verify steps stage the tapped layers' outputs, `tap_width`
 /// (`layers × hidden`) elements per row, not one hidden row (SW-7197); `None` prices them at
 /// `hidden_size`.
+#[cfg(test)]
 fn priced_request_bytes_tapped(
     model: &Decoder,
     route: DecodeRoute,
@@ -267,17 +269,41 @@ fn priced_request_bytes_tapped(
     cuda_graphs: bool,
     tap_width: Option<u64>,
 ) -> Option<u64> {
+    priced_request_bytes_full(
+        model,
+        route,
+        admitted_prompt,
+        max_new_tokens,
+        vision_workspace,
+        cuda_graphs,
+        tap_width,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn priced_request_bytes_full(
+    model: &Decoder,
+    route: DecodeRoute,
+    admitted_prompt: usize,
+    max_new_tokens: u32,
+    vision_workspace: u64,
+    cuda_graphs: bool,
+    tap_width: Option<u64>,
+    assistant_hidden: bool,
+) -> Option<u64> {
     let graph_workspace = match route {
         DecodeRoute::Engine { proposer, drafts } => {
             let positions = u64::try_from(admitted_prompt)
                 .ok()?
                 .checked_add(u64::from(max_new_tokens))?;
-            // An MTP head's and a block draft's steps ask for hidden rows (a block draft's: its
-            // tapped rows, `tap_width` wide), a captured shape of their own.
+            // An MTP head's, a block draft's, and a Gemma 4 assistant's steps ask for hidden
+            // rows, a captured shape of their own.
             let hidden = model.step_memory_geometry(drafts as usize).hidden_size;
             let hidden_row = match proposer {
                 ProposerKind::Mtp => Some(hidden),
                 ProposerKind::BlockDraft => Some(tap_width.unwrap_or(hidden)),
+                ProposerKind::DraftModel if assistant_hidden => Some(hidden),
                 _ => None,
             };
             engine_graph_workspace(model, drafts, positions, cuda_graphs, hidden_row)?
@@ -445,15 +471,25 @@ fn engine_graph_workspace(
 /// overshoot of `drafts` positions (a prompt-lookup plan, sc-24433; `0` with no proposer), plus —
 /// when the CUDA-graph runner wraps the engine (`cuda_graphs`) — its graph workspace over the
 /// same reach (sc-24140), and the device-positions step buffers (sc-24441). `None` on overflow.
+#[cfg(test)]
 fn spliced_prompt_bytes(
     model: &Decoder,
     capacity: usize,
     drafts: u32,
     cuda_graphs: bool,
 ) -> Option<u64> {
+    spliced_prompt_bytes_with_hidden_row(model, capacity, drafts, cuda_graphs, None)
+}
+
+fn spliced_prompt_bytes_with_hidden_row(
+    model: &Decoder,
+    capacity: usize,
+    drafts: u32,
+    cuda_graphs: bool,
+    hidden_row: Option<u64>,
+) -> Option<u64> {
     let positions = u64::try_from(capacity).ok()?;
-    // The Gemma 4 splice runs prompt lookup or no proposer: no hidden-row steps.
-    let graphs = engine_graph_workspace(model, drafts, positions, cuda_graphs, None)?;
+    let graphs = engine_graph_workspace(model, drafts, positions, cuda_graphs, hidden_row)?;
     let preallocated = capacity.checked_add(usize::try_from(drafts).ok()?)?;
     u64::try_from(model.static_kv_bytes(preallocated))
         .ok()?
@@ -1221,6 +1257,8 @@ pub struct LlamaProvider {
     /// then. A second decoder on the target's device, driven by the engine as a
     /// [`DraftModelProposer`] with its own static cache per request.
     draft: Option<ResidentDraft>,
+    /// Google's KV-sharing Gemma 4 assistant draft (`Gemma4AssistantForCausalLM`, SW-7412).
+    gemma4_assistant: Option<ResidentGemma4Assistant>,
     /// The resident block draft for `block_draft` speculation (SW-F360, SW-7197), present iff the
     /// load's named draft is a block draft (its `architectures`) that fits this Qwen3.5/3.8 or
     /// Qwen4 target; `block_draft` is advertised exactly then.
@@ -1277,6 +1315,12 @@ struct ResidentDraft {
     width: usize,
     /// The draft's own context window (`0`: unbounded): a request reaching past it runs `auto`
     /// instead ([`core_llm::fit_draft_context`], E2).
+    context: usize,
+}
+
+/// Google's KV-sharing Gemma 4 assistant draft resident beside its target (`SW-7412`).
+struct ResidentGemma4Assistant {
+    model: Gemma4Assistant,
     context: usize,
 }
 
@@ -2010,7 +2054,9 @@ impl LlamaProvider {
             SpeculativePlan::Run {
                 proposer: SpeculativeProposer::DraftModel,
                 ..
-            } if self.draft.is_none() => (plain, Some(core_llm::DRAFT_MODEL_NOT_LOADED.into())),
+            } if self.draft.is_none() && self.gemma4_assistant.is_none() => {
+                (plain, Some(core_llm::DRAFT_MODEL_NOT_LOADED.into()))
+            }
             SpeculativePlan::Run {
                 proposer: SpeculativeProposer::BlockDraft,
                 ..
@@ -2356,6 +2402,7 @@ impl LlamaProvider {
         device: Option<&Device>,
     ) -> CoreResult<LoadMemoryEstimate> {
         block_draft_load_estimate(spec, cuda)
+            .or_else(|| gemma4_assistant_load_memory_estimate(spec, cuda, device))
             .unwrap_or_else(|| Self::load_memory_estimate_for_device(spec, cuda, false, device))
     }
 
@@ -2485,6 +2532,9 @@ impl LlamaProvider {
         if let Some(format) = core_llm::BlockDraftFormat::of_dir(path) {
             return self.attach_block_draft(spec, format);
         }
+        if is_gemma4_assistant_dir(path) {
+            return self.attach_gemma4_assistant(spec, device);
+        }
         let source = path.to_string_lossy().into_owned();
         let target_logits = self.model.memory_geometry().vocab_size as usize;
         let early = core_llm::draft_tokenizer_refusal(&self.tokenizer, path).or_else(|| {
@@ -2533,6 +2583,48 @@ impl LlamaProvider {
         self.draft_report = Some(report);
     }
 
+    /// Attach a `Gemma4AssistantForCausalLM` draft beside a Gemma 4 `CausalLm` target (`SW-7412`).
+    fn attach_gemma4_assistant(&mut self, spec: &LoadSpec, device: &Device) {
+        let path = spec.source_path();
+        let source = path.to_string_lossy().into_owned();
+        let mut recommended_depth = None;
+        let outcome = match core_llm::draft_tokenizer_refusal(&self.tokenizer, path) {
+            Some(why) => Err(why),
+            None => (|| -> std::result::Result<ResidentGemma4Assistant, String> {
+                let Decoder::Causal(target) = &self.model else {
+                    return Err(
+                        "gemma4_assistant: requires a Gemma 4 CausalLm target decoder".into(),
+                    );
+                };
+                if !target.config().is_gemma4() || target.gemma4_shared_kv_donors().is_none() {
+                    return Err(
+                        "gemma4_assistant: target lacks Gemma 4 sliding/full KV-donor layers"
+                            .into(),
+                    );
+                }
+                let cfg = Gemma4AssistantConfig::from_dir(path).map_err(|e| e.to_string())?;
+                cfg.validate_target_compatibility(target, self.tokenizer.vocab_size())?;
+                recommended_depth = cfg.default_num_assistant_tokens;
+                let context = cfg.context_window();
+                let model = Gemma4Assistant::load_dir(path, device).map_err(|e| e.to_string())?;
+                Ok(ResidentGemma4Assistant { model, context })
+            })(),
+        };
+        let mut depths = *recommended_depths(self.model.device());
+        if let Some(k) = recommended_depth {
+            depths.draft_model = k;
+        }
+        let (assistant, report) = core_llm::settle_draft(
+            source,
+            outcome,
+            &mut self.descriptor.capabilities,
+            &mut self.load_record.fallbacks,
+            &depths,
+        );
+        self.gemma4_assistant = assistant;
+        self.draft_report = Some(report);
+    }
+
     /// The tapped row width a `proposer`'s tree rows carry past the logit and hidden rows
     /// ([`tree_request_bytes`]): a resident block draft's `layers × hidden` (SW-7198), else `0`.
     fn tree_tap_width(&self, proposer: ProposerKind) -> u64 {
@@ -2562,7 +2654,7 @@ impl LlamaProvider {
         max_new_tokens: u32,
         vision_workspace: u64,
     ) -> Option<u64> {
-        priced_request_bytes_tapped(
+        priced_request_bytes_full(
             &self.model,
             route,
             prompt,
@@ -2572,6 +2664,7 @@ impl LlamaProvider {
             self.block_draft
                 .as_ref()
                 .map(|d| d.model.config().tap_width() as u64),
+            self.gemma4_assistant.is_some(),
         )?
         .checked_add(self.draft_bytes(route, prompt, max_new_tokens)?)
     }
@@ -2586,11 +2679,19 @@ impl LlamaProvider {
         prompt: usize,
         max_new_tokens: u32,
     ) -> Option<u64> {
-        spliced_prompt_bytes(
+        let hidden_row = (route.proposer() == ProposerKind::DraftModel
+            && self.gemma4_assistant.is_some())
+        .then(|| {
+            self.model
+                .step_memory_geometry(route.drafts() as usize)
+                .hidden_size
+        });
+        spliced_prompt_bytes_with_hidden_row(
             &self.model,
             prompt.checked_add(usize::try_from(max_new_tokens).ok()?)?,
             route.drafts(),
             cuda_graphs_enabled(),
+            hidden_row,
         )?
         .checked_add(self.draft_bytes(route, prompt, max_new_tokens)?)
     }
@@ -2598,19 +2699,29 @@ impl LlamaProvider {
     /// What a request on `route` holds for the resident draft beside the target (E7, sc-24436):
     /// [`draft_request_bytes`] on a `draft_model` route, `0` otherwise. `None` on overflow.
     fn draft_bytes(&self, route: DecodeRoute, prompt: usize, max_new_tokens: u32) -> Option<u64> {
-        match (route, self.draft.as_ref()) {
+        match (route, self.draft.as_ref(), self.gemma4_assistant.as_ref()) {
             (
                 DecodeRoute::Engine {
                     proposer: ProposerKind::DraftModel,
                     drafts,
                 },
                 Some(draft),
+                _,
             ) => draft_request_bytes(&draft.model, prompt, max_new_tokens, drafts),
+            (
+                DecodeRoute::Engine {
+                    proposer: ProposerKind::DraftModel,
+                    ..
+                },
+                None,
+                Some(assistant),
+            ) => gemma4_assistant_request_bytes(&assistant.model),
             (
                 DecodeRoute::Engine {
                     proposer: ProposerKind::BlockDraft,
                     drafts,
                 },
+                _,
                 _,
             ) => {
                 let Decoder::Qwen35(target) = &self.model else {
@@ -2643,7 +2754,11 @@ impl LlamaProvider {
 
     /// The resident draft's context window (`0`: no draft, or an unbounded one).
     fn draft_context(&self) -> usize {
-        self.draft.as_ref().map_or(0, |draft| draft.context)
+        self.draft
+            .as_ref()
+            .map(|draft| draft.context)
+            .or_else(|| self.gemma4_assistant.as_ref().map(|a| a.context))
+            .unwrap_or(0)
     }
 
     /// The `draft_model` proposer over the resident draft for a request of at most `capacity`
@@ -2666,9 +2781,14 @@ impl LlamaProvider {
             }) => Ok(Box::new(
                 DraftModelProposer::new(draft, capacity, drafts).with_vocab(*proposable, *width),
             )),
-            None => Err(CoreError::Load(
-                "`draft_model` was routed without a resident draft".into(),
-            )),
+            None => match (self.gemma4_assistant.as_ref(), &self.model) {
+                (Some(assistant), Decoder::Causal(target)) => Ok(Box::new(
+                    Gemma4AssistantProposer::new(target, &assistant.model),
+                )),
+                _ => Err(CoreError::Load(
+                    "`draft_model` was routed without a resident draft".into(),
+                )),
+            },
         }
     }
 
@@ -2895,10 +3015,10 @@ impl LlamaProvider {
         // Qwen3.5 snapshot configuring one) or a companion — which the graph runner captures as
         // shapes of their own (sc-24446).
         let mut hidden_steps = spec.mtp_head_source.is_some()
-            || spec
-                .draft_source
-                .as_deref()
-                .is_some_and(|d| core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some());
+            || spec.draft_source.as_deref().is_some_and(|d| {
+                core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some()
+                    || is_gemma4_assistant_dir(Path::new(d))
+            });
         let mut working = if crate::gguf::is_gguf_file_path(source) {
             if crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).map_err(to_core)? {
                 // Prism GGUF: packed blocks the loader wraps, never re-quantized.
@@ -3490,6 +3610,7 @@ impl LlamaProvider {
             speculative_default: crate::device::decode_defaults(device).speculative,
             prefix_checkpoints_default: crate::device::decode_defaults(device).prefix_checkpoints,
             draft: None,
+            gemma4_assistant: None,
             block_draft: None,
             draft_report: None,
             kv_family: kv_family_of(arch, &cfg_value),
@@ -3621,6 +3742,7 @@ impl LlamaProvider {
                 prefix_checkpoints_default: crate::device::decode_defaults(device)
                     .prefix_checkpoints,
                 draft: None,
+                gemma4_assistant: None,
                 block_draft: None,
                 draft_report: None,
                 // The Prism/Bonsai hybrid has no table family.
@@ -3689,6 +3811,7 @@ impl LlamaProvider {
             speculative_default: crate::device::decode_defaults(device).speculative,
             prefix_checkpoints_default: crate::device::decode_defaults(device).prefix_checkpoints,
             draft: None,
+            gemma4_assistant: None,
             block_draft: None,
             draft_report: None,
             // No table family: the HF identity is reconstructed from `general.architecture`, and
@@ -3850,6 +3973,7 @@ impl LlamaProvider {
             speculative_default: backend.defaults().speculative,
             prefix_checkpoints_default: backend.defaults().prefix_checkpoints,
             draft: None,
+            gemma4_assistant: None,
             block_draft: None,
             draft_report: None,
             constraint_table: OnceCell::new(),

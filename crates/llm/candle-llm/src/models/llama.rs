@@ -48,6 +48,7 @@ use crate::error::{Error, Result};
 use crate::models::deepstack::{
     self, add_visual_features, deepstack_fused_decoder_layers, MropePositions,
 };
+use crate::models::gemma4_assistant::{gemma4_shared_kv_donor_layers, Gemma4SharedKv};
 use crate::primitives::attention::{
     sdpa, sdpa_gqa, sdpa_gqa_causal, sliding_bidirectional_mask, AttnFormulation, AttnMask,
 };
@@ -2493,6 +2494,50 @@ impl CausalLm {
         self.step_prefill_from_embeds_vision(embeds, cache, None)
     }
 
+    /// Donor `(sliding_layer, full_layer)` indices for Google Gemma 4 assistant shared-KV capture.
+    pub fn gemma4_shared_kv_donors(&self) -> Option<(usize, usize)> {
+        self.cfg
+            .gemma4
+            .as_deref()
+            .and_then(gemma4_shared_kv_donor_layers)
+    }
+
+    /// Capture post-RoPE/post-`k_norm` `K` and post-`v_norm` `V` from the target's last caching
+    /// `sliding_attention` and `full_attention` layers stored in `cache`.
+    pub fn gemma4_shared_kv_from_step_cache(
+        &self,
+        cache: &StepKvCache,
+    ) -> Result<Option<Gemma4SharedKv>> {
+        let Some((sliding_layer, full_layer)) = self.gemma4_shared_kv_donors() else {
+            return Ok(None);
+        };
+        let (Some((sliding_k, sliding_v)), Some((full_k, full_v))) =
+            (cache.layer_kv(sliding_layer)?, cache.layer_kv(full_layer)?)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Gemma4SharedKv {
+            sliding_k,
+            sliding_v,
+            full_k,
+            full_v,
+        }))
+    }
+
+    /// Batched variant of [`gemma4_shared_kv_from_step_cache`](Self::gemma4_shared_kv_from_step_cache)
+    /// reading the full padded `[B, Hkv, cache_width, D]` donor tensors from a contiguous cache.
+    pub fn gemma4_shared_kv_from_cache(&self, cache: &ContiguousKvCache) -> Option<Gemma4SharedKv> {
+        let (sliding_layer, full_layer) = self.gemma4_shared_kv_donors()?;
+        let (sliding_k, sliding_v) = cache.peek(sliding_layer)?.clone();
+        let (full_k, full_v) = cache.peek(full_layer)?.clone();
+        Some(Gemma4SharedKv {
+            sliding_k,
+            sliding_v,
+            full_k,
+            full_v,
+        })
+    }
+
     /// Prefill precomputed `embeds` `[1, S, hidden]` into a step-seam cache with an optional Gemma 4
     /// bidirectional-vision additive mask applied **only** to `sliding_attention` layers (`full_attention`
     /// layers stay strictly causal), returning the last-position logits `[1, vocab]`.
@@ -2502,6 +2547,19 @@ impl CausalLm {
         cache: &mut StepKvCache,
         sliding_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.step_prefill_from_embeds_vision_with_hidden(embeds, cache, sliding_mask, false)
+            .map(|(logits, _)| logits)
+    }
+
+    /// Same as [`step_prefill_from_embeds_vision`](Self::step_prefill_from_embeds_vision), also
+    /// returning post-`model.norm` hidden states `[1, S, hidden]` when `want_hidden` is true.
+    pub fn step_prefill_from_embeds_vision_with_hidden(
+        &self,
+        embeds: &Tensor,
+        cache: &mut StepKvCache,
+        sliding_mask: Option<&Tensor>,
+        want_hidden: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let (b, s, _) = embeds.dims3()?;
         let _prefill = crate::primitives::prefill_scope(true);
         let h = match sliding_mask {
@@ -2527,9 +2585,16 @@ impl CausalLm {
             None => self.step_hidden(embeds, cache)?,
         };
         let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
-        Ok(self
+        let logits = self
             .project_logits(&last_h)?
-            .reshape((b, self.cfg.vocab_size as usize))?)
+            .reshape((b, self.cfg.vocab_size as usize))?;
+        let hidden = if want_hidden {
+            let norm = self.require_norm()?;
+            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+        } else {
+            None
+        };
+        Ok((logits, hidden))
     }
 
     /// The decoder stack over `embeds` at the cache's position (length + RoPE delta), in the
@@ -3594,7 +3659,7 @@ impl CausalLm {
     /// Forward precomputed `embeds` `[B, S, hidden]` under per-sequence `tables` and Gemma 4
     /// per-layer-type prefill masks (`full_mask` on `full_attention` layers, optional bidirectional
     /// `sliding_mask` on `sliding_attention` layers), returning last-position logits `[B, vocab]`.
-    pub fn decode_logits_from_embeds_vision(
+    fn decode_stack_from_embeds_vision(
         &self,
         embeds: &Tensor,
         cache: &mut dyn KvCache,
@@ -3603,7 +3668,6 @@ impl CausalLm {
         sliding_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
         self.require_causal_capable("decode_logits_from_embeds_vision")?;
-        let (b, s, _) = embeds.dims3()?;
         let stack_mask = match sliding_mask {
             Some(sliding) => StackMask::Gemma4Vision {
                 full: full_mask,
@@ -3614,7 +3678,7 @@ impl CausalLm {
                 narrowing: MaskNarrowing::Causal,
             },
         };
-        let h = self.run_decoder_stack_with_mask(
+        self.run_decoder_stack_with_mask(
             embeds,
             cache,
             tables,
@@ -3623,11 +3687,78 @@ impl CausalLm {
             self.attn_formulation,
             false,
             false,
-        )?;
+        )
+    }
+
+    pub fn decode_logits_from_embeds_vision(
+        &self,
+        embeds: &Tensor,
+        cache: &mut dyn KvCache,
+        tables: &RopeTables,
+        full_mask: AttnMask<'_>,
+        sliding_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b, s, _) = embeds.dims3()?;
+        let h =
+            self.decode_stack_from_embeds_vision(embeds, cache, tables, full_mask, sliding_mask)?;
         let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
         Ok(self
             .project_logits(&last_h)?
             .reshape((b, self.cfg.vocab_size as usize))?)
+    }
+
+    /// Same as [`decode_logits_from_embeds_vision`](Self::decode_logits_from_embeds_vision), also
+    /// returning post-`model.norm` hidden states `[B, S, hidden]` when `want_hidden` is true.
+    pub fn decode_logits_from_embeds_vision_with_hidden(
+        &self,
+        embeds: &Tensor,
+        cache: &mut dyn KvCache,
+        tables: &RopeTables,
+        full_mask: AttnMask<'_>,
+        sliding_mask: Option<&Tensor>,
+        want_hidden: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (b, s, _) = embeds.dims3()?;
+        let h =
+            self.decode_stack_from_embeds_vision(embeds, cache, tables, full_mask, sliding_mask)?;
+        let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
+        let logits = self
+            .project_logits(&last_h)?
+            .reshape((b, self.cfg.vocab_size as usize))?;
+        let hidden = if want_hidden {
+            let norm = self.require_norm()?;
+            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+        } else {
+            None
+        };
+        Ok((logits, hidden))
+    }
+
+    /// Batched all-position verify forward `[B, S, vocab]` from token ids with explicit full and
+    /// sliding additive masks and optional post-norm hidden states `[B, S, hidden]`.
+    pub fn decode_logits_verify_explicit(
+        &self,
+        input_ids: &Tensor,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: AttnMask<'_>,
+        sliding_mask: Option<&Tensor>,
+        want_hidden: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        self.require_causal_capable("decode_logits_verify_explicit")?;
+        let (b, s) = input_ids.dims2()?;
+        let embeds = self.embed(input_ids)?;
+        let tables = self.rope_tables(positions, b as i32, s as i32)?;
+        let h =
+            self.decode_stack_from_embeds_vision(&embeds, cache, &tables, full_mask, sliding_mask)?;
+        let logits = self.project_logits(&h)?;
+        let hidden = if want_hidden {
+            let norm = self.require_norm()?;
+            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+        } else {
+            None
+        };
+        Ok((logits, hidden))
     }
 
     /// All-position logits `[1, S, vocab]` from precomputed `embeds` with optional Gemma 4
@@ -4392,6 +4523,10 @@ impl StepModel for CausalLm {
             step: StepOutput { logits, hidden },
             mask_bytes,
         })
+    }
+
+    fn shared_kv(&self, cache: &StepKvCache) -> Result<Option<Gemma4SharedKv>> {
+        self.gemma4_shared_kv_from_step_cache(cache)
     }
 }
 
