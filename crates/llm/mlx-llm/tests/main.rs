@@ -58,6 +58,9 @@ mod gemma4_real_weights;
 #[path = "gemma4_sequential_residency.rs"]
 mod gemma4_sequential_residency;
 
+#[path = "gemma4_vision.rs"]
+mod gemma4_vision;
+
 #[path = "gguf.rs"]
 mod gguf;
 

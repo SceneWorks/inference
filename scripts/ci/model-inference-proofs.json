@@ -313280,5 +313280,203 @@
       "source_identity": "crates/llm/candle-llm/src/provider/tests/gemma4_31b.rs::provider::tests::gemma4_31b::batch_gemma4_admission_defers_vit_validates_video_and_honors_mid_flight_cancel",
       "requirements": []
     }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::gemma4_vision::tests::vision_tower_and_projector_match_tiny_31b_reference",
+    "source": "crates/llm/mlx-llm/src/models/gemma4_vision.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/gemma4_vision.rs::models::gemma4_vision::tests::vision_tower_and_projector_match_tiny_31b_reference; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/gemma4/tiny_31b",
+    "configuration_source": "crates/llm/mlx-llm/src/models/gemma4_vision.rs::models::gemma4_vision::tests::vision_tower_and_projector_match_tiny_31b_reference",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/gemma4_vision.rs::models::gemma4_vision::tests::vision_tower_and_projector_match_tiny_31b_reference",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_vision::vision_non_square_and_budget_alt_match_transformers",
+    "source": "crates/llm/mlx-llm/tests/gemma4_vision.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::vision_non_square_and_budget_alt_match_transformers; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/gemma4/tiny_31b",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::vision_non_square_and_budget_alt_match_transformers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::vision_non_square_and_budget_alt_match_transformers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_vision::multi_image_separate_spans_match_transformers",
+    "source": "crates/llm/mlx-llm/tests/gemma4_vision.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::multi_image_separate_spans_match_transformers; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/gemma4/tiny_31b",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::multi_image_separate_spans_match_transformers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::multi_image_separate_spans_match_transformers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_vision::video_frames_match_transformers",
+    "source": "crates/llm/mlx-llm/tests/gemma4_vision.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::video_frames_match_transformers; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/gemma4/tiny_31b",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::video_frames_match_transformers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::video_frames_match_transformers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_vision::long_context_past_sliding_window_matches_transformers",
+    "source": "crates/llm/mlx-llm/tests/gemma4_vision.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::long_context_past_sliding_window_matches_transformers; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/gemma4/tiny_31b",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::long_context_past_sliding_window_matches_transformers",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::long_context_past_sliding_window_matches_transformers",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "gemma4_vision::mixed_batch_pair_matches_single_requests",
+    "source": "crates/llm/mlx-llm/tests/gemma4_vision.rs",
+    "fixture_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::mixed_batch_pair_matches_single_requests; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/gemma4/tiny_31b",
+    "configuration_source": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::mixed_batch_pair_matches_single_requests",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/gemma4_vision.rs::gemma4_vision::mixed_batch_pair_matches_single_requests",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
   }
 ]
