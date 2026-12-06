@@ -53447,15 +53447,32 @@
       "source_identity": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
       "requirements": [
         {
-          "slot": "ltx25-clip-native-encoders",
-          "role": "tensor-input",
+          "slot": "ltx25-clip-video-encoder",
+          "role": "model-weights",
           "readers": [
-            "candle-core::safetensors::MmapedSafetensors::multi"
+            "gen-core-ltx::Ltx25ClipAssets::read_video"
           ],
-          "minimum_collections": 2,
+          "minimum_collections": 1,
           "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
+          "required_grade": "validated-content",
+          "scope": "case",
+          "expected_sha256": [
+            "0124009dd40370a08672c71ab7918cbafeb3eb4a99fab1bfdfa65bce476a1f1a"
+          ]
+        },
+        {
+          "slot": "ltx25-clip-audio-encoder",
+          "role": "model-weights",
+          "readers": [
+            "gen-core-ltx::Ltx25ClipAssets::read_audio"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "expected_sha256": [
+            "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5"
+          ]
         }
       ]
     },
@@ -176802,15 +176819,32 @@
       "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
       "requirements": [
         {
-          "slot": "ltx25-clip-native-encoders",
+          "slot": "ltx25-clip-video-encoder",
           "role": "model-weights",
           "readers": [
-            "mlx-gen::Weights::from_file"
+            "gen-core-ltx::Ltx25ClipAssets::read_video"
           ],
-          "minimum_collections": 2,
+          "minimum_collections": 1,
           "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
+          "required_grade": "validated-content",
+          "scope": "case",
+          "expected_sha256": [
+            "0124009dd40370a08672c71ab7918cbafeb3eb4a99fab1bfdfa65bce476a1f1a"
+          ]
+        },
+        {
+          "slot": "ltx25-clip-audio-encoder",
+          "role": "model-weights",
+          "readers": [
+            "gen-core-ltx::Ltx25ClipAssets::read_audio"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "expected_sha256": [
+            "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5"
+          ]
         }
       ]
     },

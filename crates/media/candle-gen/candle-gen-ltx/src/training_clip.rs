@@ -97,17 +97,15 @@ impl Ltx25ClipEncoder {
         expected: [usize; 5],
     ) -> candle_gen::Result<Vec<f32>> {
         if self.video_encoder.is_none() {
-            let path = self.assets.video_path();
-            let vb = if self.converted {
-                ltx25_vae_encoder_vb(path, DType::F32, &self.device)?.pp("vae")
-            } else {
-                candle_gen::mmap_var_builder(&[path.to_path_buf()], DType::F32, &self.device)?
-            };
-            self.video_encoder = Some(LtxVideoVae::new_encoder_only(
-                vb,
-                crate::config::LATENT_CHANNELS,
-                4,
-            )?);
+            self.video_encoder = Some(self.assets.read_video(|path| {
+                let vb = if self.converted {
+                    ltx25_vae_encoder_vb(path, DType::F32, &self.device)?.pp("vae")
+                } else {
+                    candle_gen::mmap_var_builder(&[path.to_path_buf()], DType::F32, &self.device)?
+                };
+                LtxVideoVae::new_encoder_only(vb, crate::config::LATENT_CHANNELS, 4)
+                    .map_err(candle_gen::CandleError::from)
+            })?);
         }
         let geometry = clip.geometry;
         let rgb8 = Tensor::from_slice(
@@ -148,14 +146,13 @@ impl Ltx25ClipEncoder {
     ) -> candle_gen::Result<Vec<f32>> {
         let mel = audio_encoder_mel(clip, cancel)?;
         if self.audio_encoder.is_none() {
-            let vb = candle_gen::mmap_var_builder(
-                &[self.assets.audio_path().to_path_buf()],
-                DType::F32,
-                &self.device,
-            )?
-            .pp("audio_vae");
             let config = AudioVaeConfig::from_ddconfig(self.assets.audio_ddconfig());
-            self.audio_encoder = Some(AudioEncoder::load(&vb, &config)?);
+            self.audio_encoder = Some(self.assets.read_audio(|path| {
+                let vb =
+                    candle_gen::mmap_var_builder(&[path.to_path_buf()], DType::F32, &self.device)?
+                        .pp("audio_vae");
+                AudioEncoder::load(&vb, &config).map_err(candle_gen::CandleError::from)
+            })?);
         }
         let mel = Tensor::from_vec(mel.values, (1, 2, mel.frames, mel.bins), &self.device)?;
         let encoded = __model_proof_output!(self

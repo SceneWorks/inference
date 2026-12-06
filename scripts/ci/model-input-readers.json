@@ -1755,6 +1755,18 @@
         "reader-binding"
       ]
     },
+    "gen-core-ltx::Ltx25ClipAssets::read_audio": {
+      "role": "model-weights",
+      "grades": [
+        "validated-content"
+      ]
+    },
+    "gen-core-ltx::Ltx25ClipAssets::read_video": {
+      "role": "model-weights",
+      "grades": [
+        "validated-content"
+      ]
+    },
     "gen-core::LoadSpec::read_prepared_files_unchanged": {
       "role": "artifact-input",
       "grades": [

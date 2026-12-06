@@ -113,13 +113,13 @@ pub(super) fn prove_clip_preparation(
     let altered = prepare(
         &Ltx25ClipInput {
             audio: Some(&altered_audio),
-            workflow: Ltx25ClipWorkflow::ImageToVideo,
             ..clip
         },
         &altered_output,
         cancel,
     )
-    .expect("prepare the image-conditioned example with a different right audio channel");
+    .expect("prepare the same example with a different right audio channel");
+    assert_eq!(receipt.workflow, altered.workflow);
     assert_ne!(receipt.fingerprint, altered.fingerprint);
     let first_bytes = std::fs::read(&output).unwrap();
     let second_bytes = std::fs::read(&altered_output).unwrap();
@@ -154,13 +154,14 @@ pub(super) fn prove_clip_preparation(
         audio_max_delta > 1e-4,
         "changing the waveform must change the audio latent"
     );
-    for (workflow, bundle) in [
-        (receipt.workflow, &output),
-        (altered.workflow, &altered_output),
-    ] {
-        let mut item = TrainingItem::captioned(bundle.clone(), clip.caption.into());
+    let admitted_workflows = [
+        Ltx25ClipWorkflow::TextToVideo,
+        Ltx25ClipWorkflow::ImageToVideo,
+    ];
+    for workflow in admitted_workflows {
+        let mut item = TrainingItem::captioned(output.clone(), clip.caption.into());
         item.model_options
-            .insert("ltxPreparedBundlePath".into(), serde_json::json!(bundle));
+            .insert("ltxPreparedBundlePath".into(), serde_json::json!(output));
         let mut config = TrainingConfig {
             rank: 4,
             alpha: 4.0,
@@ -188,6 +189,7 @@ pub(super) fn prove_clip_preparation(
         "proofDtype": "F32",
         "base": receipt,
         "altered": altered,
+        "admittedWorkflows": admitted_workflows.map(Ltx25ClipWorkflow::trainer_id),
         "maxAudioDelta": audio_max_delta,
         "elapsedMillis": started.elapsed().as_millis(),
     });

@@ -15,11 +15,16 @@ use mlx_rs::{
     Array, Dtype,
 };
 
-use crate::{audio_vae::AudioEncoder, config::AudioVaeConfig, vae::LtxVideoVae};
+use crate::{
+    audio_vae::AudioEncoder,
+    config::{AudioVaeConfig, LtxVaeConfig},
+    vae::LtxVideoVae,
+};
 
 pub struct Ltx25ClipEncoder {
     assets: Ltx25ClipAssets,
-    video_encoder: LtxVideoVae,
+    video_config: LtxVaeConfig,
+    video_encoder: Option<LtxVideoVae>,
     audio_encoder: Option<AudioEncoder>,
 }
 
@@ -46,12 +51,11 @@ impl Ltx25ClipEncoder {
         let component_root = component_path.parent().unwrap_or(root);
         let path = crate::model::ltx25_encoder_path(component_root, component, component_path);
         let assets = Ltx25ClipAssets::load(&path, video.config()?, audio_encoder, cancel)?;
-        let config = crate::config::LtxVaeConfig::from_bundle(&bundle, component)?;
-        let video_encoder =
-            LtxVideoVae::encoder_only_lazy(assets.video_path().to_path_buf(), &config)?;
+        let video_config = LtxVaeConfig::from_bundle(&bundle, component)?;
         Ok(Self {
             assets,
-            video_encoder,
+            video_config,
+            video_encoder: None,
             audio_encoder: None,
         })
     }
@@ -80,10 +84,17 @@ impl Ltx25ClipEncoder {
     }
 
     fn encode_video(
-        &self,
+        &mut self,
         clip: &Ltx25ClipInput<'_>,
         expected: [usize; 5],
     ) -> mlx_gen::Result<Vec<f32>> {
+        if self.video_encoder.is_none() {
+            self.video_encoder = Some(self.assets.read_video(|path| {
+                let weights = Weights::from_file(path)?;
+                weights.materialize()?;
+                LtxVideoVae::encoder_only(&weights, &self.video_config)
+            })?);
+        }
         let g = clip.geometry;
         let shape = [
             1,
@@ -98,7 +109,11 @@ impl Ltx25ClipEncoder {
             &multiply(&video, Array::from_f32(1.0 / 127.5))?,
             Array::from_f32(1.0),
         )?;
-        let encoded = self.video_encoder.encode(&video)?;
+        let encoded = self
+            .video_encoder
+            .as_ref()
+            .expect("encoder loaded")
+            .encode(&video)?;
         host_values(encoded, &expected, "video")
     }
 
@@ -110,9 +125,11 @@ impl Ltx25ClipEncoder {
     ) -> mlx_gen::Result<Vec<f32>> {
         let mel = audio_encoder_mel(clip, cancel)?;
         if self.audio_encoder.is_none() {
-            let weights = Weights::from_file(self.assets.audio_path())?;
             let config = AudioVaeConfig::from_ddconfig(self.assets.audio_ddconfig());
-            self.audio_encoder = Some(AudioEncoder::from_weights(&weights, &config)?);
+            self.audio_encoder = Some(self.assets.read_audio(|path| {
+                let weights = Weights::from_file(path)?;
+                AudioEncoder::from_weights(&weights, &config)
+            })?);
         }
         let mel = Array::from_slice(
             &mel.values,

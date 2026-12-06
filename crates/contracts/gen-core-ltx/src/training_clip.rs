@@ -529,6 +529,19 @@ impl Ltx25ClipAssets {
         {
             return Err(invalid("audio encoder metadata must declare stereo"));
         }
+        for (key, expected) in [
+            ("causality_axis", serde_json::json!("height")),
+            ("norm_type", serde_json::json!("pixel")),
+            ("attn_resolutions", serde_json::json!([])),
+            ("mid_block_add_attention", serde_json::json!(false)),
+            ("double_z", serde_json::json!(true)),
+        ] {
+            if ddconfig.get(key) != Some(&expected) {
+                return Err(invalid(format!(
+                    "audio encoder ddconfig {key} must be {expected} for the supported LTX-2.5 encoder"
+                )));
+            }
+        }
         check_clip_cancel(cancel)?;
         let video = gen_core::ArtifactSeal::pin_with_check(video, || check_clip_cancel(cancel))?;
         audio.ensure_unchanged()?;
@@ -543,12 +556,28 @@ impl Ltx25ClipAssets {
         })
     }
 
-    pub fn video_path(&self) -> &Path {
-        self.video.canonical_target_path()
+    /// Load the video encoder under its retained content seal.
+    pub fn read_video<T, E: From<Error>>(
+        &self,
+        read: impl FnOnce(&Path) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        read_encoder(
+            &self.video,
+            "gen-core-ltx::Ltx25ClipAssets::read_video",
+            read,
+        )
     }
 
-    pub fn audio_path(&self) -> &Path {
-        self.audio.canonical_target_path()
+    /// Load the audio encoder under its retained content seal.
+    pub fn read_audio<T, E: From<Error>>(
+        &self,
+        read: impl FnOnce(&Path) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        read_encoder(
+            &self.audio,
+            "gen-core-ltx::Ltx25ClipAssets::read_audio",
+            read,
+        )
     }
 
     pub fn audio_ddconfig(&self) -> &serde_json::Value {
@@ -568,6 +597,26 @@ impl Ltx25ClipAssets {
             backend,
         })
     }
+}
+
+fn read_encoder<T, E: From<Error>>(
+    seal: &gen_core::ArtifactSeal,
+    _reader: &str,
+    read: impl FnOnce(&Path) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let encoder = seal.read_unchanged(read)?;
+    #[cfg(feature = "model-inference-proof")]
+    gen_core::model_input_proof::record_inputs(
+        _reader,
+        gen_core::model_input_proof::InputRole::ModelWeights,
+        &[gen_core::model_input_proof::InputIdentity::validated(
+            seal.loader_path(),
+            *seal.require_content_sha256()?,
+            "gen-core::ArtifactSeal",
+            "successful encoder load with the retained content seal and pre/post path checks",
+        )],
+    );
+    Ok(encoder)
 }
 
 #[cfg(test)]
@@ -605,6 +654,58 @@ mod tests {
             sample_rate: 16_000,
             channels: 2,
             stems: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn audio_asset_rejects_changes_to_the_encoder_topology() {
+        let reference: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../docs/reference/sc-18756-headers/vae/ltx-2.5-audio-vae-bf16.safetensors.json"
+        )))
+        .unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(reference["metadata"]["config"].as_str().unwrap()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let video = directory.path().join("video.safetensors");
+        std::fs::write(&video, b"unused video encoder placeholder").unwrap();
+        let audio = directory.path().join("audio.safetensors");
+        let write_audio_header = |value: &serde_json::Value| {
+            let metadata = HashMap::from([
+                (
+                    "model_version".into(),
+                    reference["metadata"]["model_version"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                ),
+                ("config".into(), value.to_string()),
+            ]);
+            safetensors::serialize_to_file(
+                std::iter::empty::<(&str, TensorView<'_>)>(),
+                &Some(metadata),
+                &audio,
+            )
+            .unwrap();
+        };
+        let cancel = CancelFlag::new();
+        let video_config = serde_json::json!({});
+        write_audio_header(&config);
+        assert!(Ltx25ClipAssets::load(&video, &video_config, &audio, &cancel).is_ok());
+        for (key, bad) in [
+            ("causality_axis", serde_json::json!("width")),
+            ("norm_type", serde_json::json!("group")),
+            ("attn_resolutions", serde_json::json!([32])),
+            ("mid_block_add_attention", serde_json::json!(true)),
+            ("double_z", serde_json::json!(false)),
+        ] {
+            let mut modified = config.clone();
+            modified["audio_vae"]["model"]["params"]["ddconfig"][key] = bad;
+            write_audio_header(&modified);
+            assert!(matches!(
+                Ltx25ClipAssets::load(&video, &video_config, &audio, &cancel),
+                Err(Error::Unsupported(message)) if message.contains(key)
+            ));
         }
     }
 
