@@ -123,9 +123,12 @@ SUPPORTED_BUDGETS = (70, 140, 280, 560, 1120)
 DEFAULT_BUDGET = 560
 MAX_MLX_CAP_GIB = 110
 
-#: Fallback text produced when a speculative proposer or request is omitted due to tight memory.
+#: Fallback text produced when a speculative proposer, prefix cache, or request is omitted due to
+#: tight memory admission.
 ADMISSION_FALLBACK = re.compile(
-    r"did not fit|not admitted|insufficient.*memory|requires an estimated", re.IGNORECASE
+    r"did not fit|not admitted|insufficient.*memory|requires an estimated"
+    r"|left no headroom beside the model|needs an estimated .* bytes beside",
+    re.IGNORECASE,
 )
 
 
@@ -1258,6 +1261,18 @@ def finish(output: Path, returncode: int) -> bool:
     return passed and returncode == 0
 
 
+def cuda_required_bytes(
+    estimate: dict[str, Any],
+    draft: Path | None = None,
+    block_draft: Path | None = None,
+) -> int:
+    """Card VRAM required for `run_on_card`: target estimate plus any staged draft shards and margin."""
+    draft_bytes = sum(
+        shard_bytes(path) for path in (draft, block_draft) if path is not None and path.is_dir()
+    )
+    return int(estimate["device_required_bytes"]) + draft_bytes + DEVICE_MARGIN_BYTES
+
+
 def run(output: Path, snapshot: Path, binary: Path, wait_minutes: float, run_minutes: float) -> bool:
     document = read_json(output / "plan.json")
     draft_path, block_draft_path = _draft_paths(document)
@@ -1298,7 +1313,7 @@ def run(output: Path, snapshot: Path, binary: Path, wait_minutes: float, run_min
             "run",
             run_command(output, binary, snapshot),
             output,
-            estimate["device_required_bytes"] + DEVICE_MARGIN_BYTES,
+            cuda_required_bytes(estimate, draft_path, block_draft_path),
             wait_minutes,
             run_minutes,
             **receipt,

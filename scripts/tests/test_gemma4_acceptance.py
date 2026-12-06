@@ -9,11 +9,18 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
 from scripts.release import gemma4_acceptance as acc  # noqa: E402
-from scripts.release.qwen4_acceptance import GIB, MAC_SYSTEM_BYTES, RequestError, working_set_bytes  # noqa: E402
+from scripts.release.qwen4_acceptance import (  # noqa: E402
+    DEVICE_MARGIN_BYTES,
+    GIB,
+    MAC_SYSTEM_BYTES,
+    RequestError,
+    working_set_bytes,
+)
 
 
 def _env(request: dict[str, Any], hub_root: str = "/hub") -> dict[str, str]:
@@ -460,6 +467,106 @@ class StrictCheckAndCompareTests(unittest.TestCase):
         res_bad = acc.check(rec_bad, run)
         self.assertFalse(res_bad["passed"])
         self.assertTrue(any(not c["passed"] and "block_draft greedy tokens match" in c["check"] for c in res_bad["checks"]))
+
+    def test_tight_memory_load_fallbacks_tolerated_only_under_card_or_mac_runs(self) -> None:
+        verbatim_fallbacks = [
+            "prefix_cache: disabled because load admission left no headroom beside the model; running without prefix cache",
+            "draft model: its load needs an estimated 4294967296 bytes beside the target's 32212254720 bytes",
+        ]
+        # Normal run: MUST reject both fallbacks.
+        normal_run = {"returncode": 0, "weight_bytes": 10 * GIB, "shard_bytes": 10 * GIB}
+        for fb in verbatim_fallbacks:
+            rec = _base_record(
+                [{"id": "describe", "speculative": "off", "replies": [_describe_reply()], "error": None}],
+                load_fallbacks=[fb],
+            )
+            res = acc.check(rec, normal_run)
+            self.assertFalse(res["passed"], f"normal run should reject {fb!r}")
+            fb_check = next(c for c in res["checks"] if c["check"] == "load: no unexpected fallbacks")
+            self.assertFalse(fb_check["passed"])
+
+        # Tight Mac anchor run: MUST tolerate both verbatim core_llm admission fallbacks.
+        mem = 32 * GIB
+        mac_run = {
+            "returncode": 0,
+            "weight_bytes": 10 * GIB,
+            "shard_bytes": 10 * GIB,
+            "mac": {
+                "memory_bytes": mem,
+                "available_bytes": mem - MAC_SYSTEM_BYTES,
+                "working_set_bytes": working_set_bytes(mem),
+            },
+            "guard": {"max_process_lifetime_max_bytes": 14 * GIB},
+        }
+        rec_mac = _base_record(
+            [{"id": "describe", "speculative": "off", "replies": [_describe_reply()], "error": None}],
+            load_fallbacks=verbatim_fallbacks,
+            mlx=True,
+        )
+        res_mac = acc.check(rec_mac, mac_run)
+        self.assertTrue(res_mac["passed"], res_mac["checks"])
+
+        # Tight CUDA card anchor run: MUST also tolerate both verbatim admission fallbacks.
+        asked = 24 * GIB
+        card_run = {
+            "returncode": 0,
+            "weight_bytes": 10 * GIB,
+            "shard_bytes": 10 * GIB,
+            "card": {
+                "asked_bytes": asked,
+                "free_before_bytes": 90 * GIB,
+                "told_bytes": asked - 512 * 1024**2,
+                "right_before": {"free_bytes": asked, "held_bytes": 60 * GIB, "lowest_held_on_card_bytes": 60 * GIB},
+                "during": {"lowest_free_bytes": 4 * GIB, "lowest_held_on_card_bytes": 60 * GIB},
+                "right_after": {"free_bytes": asked, "held_bytes": 60 * GIB, "lowest_held_on_card_bytes": 60 * GIB},
+            },
+            "windows_memory": {"dedicated_peak_bytes": 12 * GIB, "shared_peak_bytes": 128 * 1024**2},
+        }
+        rec_card = _base_record(
+            [{"id": "describe", "speculative": "off", "replies": [_describe_reply()], "error": None}],
+            load_fallbacks=verbatim_fallbacks,
+        )
+        res_card = acc.check(rec_card, card_run)
+        self.assertTrue(res_card["passed"], res_card["checks"])
+
+    def test_cuda_required_bytes_and_run_include_draft_and_block_draft_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snap, draft, block, out = root / "target", root / "draft", root / "block", root / "out"
+            for folder in (snap, draft, block, out):
+                folder.mkdir()
+            with (snap / "model.safetensors").open("wb") as f:
+                f.truncate(60 * GIB)
+            with (draft / "model.safetensors").open("wb") as f:
+                f.truncate(4 * GIB)
+            with (block / "model.safetensors").open("wb") as f:
+                f.truncate(2 * GIB)
+            estimate = {"device_required_bytes": 64 * GIB}
+            expected_req = 64 * GIB + 4 * GIB + 2 * GIB + DEVICE_MARGIN_BYTES
+            self.assertEqual(acc.cuda_required_bytes(estimate, draft, block), expected_req)
+            self.assertEqual(acc.cuda_required_bytes(estimate, None, None), 64 * GIB + DEVICE_MARGIN_BYTES)
+
+            # Verify acc.run() passes expected_req directly into run_on_card().
+            acc.write_json(
+                out / "plan.json",
+                {"model": acc.OFFICIAL_31B, "snapshot": str(snap), "draft": str(draft), "block_draft": str(block)},
+            )
+            acc.write_json(out / "scenario.json", {"conversations": []})
+            captured: dict[str, Any] = {}
+
+            def fake_run_on_card(name, command, output, required_bytes, *args, **kwargs):
+                captured["required_bytes"] = required_bytes
+                return {"returncode": 0}
+
+            fake_proc = mock.MagicMock(stdout=json.dumps(estimate))
+            with (
+                mock.patch.object(acc.subprocess, "run", return_value=fake_proc),
+                mock.patch.object(acc.local_snapshot, "storage", return_value={}),
+                mock.patch.object(acc, "run_on_card", side_effect=fake_run_on_card),
+                mock.patch.object(acc, "finish", return_value=True),
+            ):
+                self.assertTrue(acc.run(out, snap, root / "run_conversations", 60, 90))
+            self.assertEqual(captured["required_bytes"], expected_req)
 
 
 if __name__ == "__main__":

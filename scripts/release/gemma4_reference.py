@@ -162,9 +162,13 @@ def reference(model, snapshot: Path, conversation: dict, max_tokens: int, budget
         text=rendered,
         images=[image],
         return_tensors="pt",
+        text_kwargs={"add_special_tokens": False},
         images_kwargs={"max_soft_tokens": budget},
     )
     ids = processed["input_ids"][0].tolist()
+    bos_id = getattr(processor.tokenizer, "bos_token_id", None)
+    if bos_id is not None and ids[:2] == [bos_id, bos_id]:
+        raise SystemExit(f"rendered prompt has duplicate BOS tokens: {ids[:4]}")
     pixel_values = processed["pixel_values"]
     image_position_ids = processed["image_position_ids"]
     image_token_id = model.config.image_token_id
@@ -219,7 +223,8 @@ def reference(model, snapshot: Path, conversation: dict, max_tokens: int, budget
 
     f32_tower = copy.deepcopy(model.model.vision_tower).float()
     f32_embed = copy.deepcopy(model.model.embed_vision).float()
-    f32_hidden = f32_tower(pixel_values=pv_dev.float(), pixel_position_ids=pos_dev).last_hidden_state
+    f32_pv = pixel_values.to(device=model.device, dtype=torch.float32)
+    f32_hidden = f32_tower(pixel_values=f32_pv, pixel_position_ids=pos_dev).last_hidden_state
     features = f32_embed(inputs_embeds=f32_hidden).reshape(-1, stored.shape[-1])
     if features.shape != stored.shape:
         raise SystemExit(f"vision feature shape mismatch: float32 {tuple(features.shape)} vs bf16 {tuple(stored.shape)}")
