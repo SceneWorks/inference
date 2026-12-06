@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import math
 import shutil
 from pathlib import Path
 
@@ -34,6 +35,10 @@ ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 GATED_DELTA = ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
 SHARED_EXPERT = ("gate_proj", "up_proj", "down_proj")
 ROUTED_EXPERTS = ("gate_up_proj", "down_proj")
+# Adopt the Qwen4 tiny parity suite's f32 limits. A mismatch in the reference's own
+# cached execution must fail fixture generation and must never relax the native limit.
+ORACLE_CACHE_MAX_ABS = 1e-4
+NATIVE_LOGIT_MAX_ABS = 5e-4
 
 
 def fixture_config(config):
@@ -169,7 +174,7 @@ def generate(destination):
     import generate_tiny_checkpoint as tiny
     import peft
     import torch
-    from safetensors.torch import save_file
+    from safetensors.torch import load_file, save_file
 
     torch.manual_seed(SEED)
     torch.use_deterministic_algorithms(True)
@@ -189,21 +194,27 @@ def generate(destination):
             path = destination / identity
             rank = spec["ranks"][identity]
             write_adapter(path, base, model, rank, SEED + rank, spec, torch, peft)
-            model = peft.PeftModel.from_pretrained(load_base(base, tiny, torch), path).eval()
+            model = peft.PeftModel.from_pretrained(
+                load_base(base, tiny, torch), path, strict_adapter_check="error",
+            ).eval()
+            saved = load_file(path / "adapter_model.safetensors")
+            reloaded = peft.get_peft_model_state_dict(model, save_embedding_layers=False)
+            if saved.keys() != reloaded.keys() or any(
+                not torch.equal(weight, reloaded[name]) for name, weight in saved.items()
+            ):
+                raise ValueError(f"PEFT did not reload all exported factors exactly: {identity}")
         for name, values in ids.items():
             key = f"bf16.{identity}.{name}.logits"
             reference[key], rounding[key] = reference_logits(model, values, torch)
+            if not torch.isfinite(reference[key]).all() or not math.isfinite(rounding[key]):
+                raise ValueError(f"nonfinite PEFT oracle: {key}")
             if identity != "base":
                 delta = (reference[key] - reference[f"bf16.base.{name}.logits"]).abs().max().item()
                 if delta <= 0.01:
                     raise ValueError(f"{key} is insensitive to the adapter: {delta}")
                 deltas[key] = delta
-    # Use the existing tiny Qwen4 parity tolerance as a floor, and allow four times
-    # the independently measured Transformers+PEFT change from partitioning the
-    # exact same tokens into cache steps. Bound it away from each adapter signal.
-    tolerance = max(5e-4, 4 * max(rounding.values()))
-    if tolerance >= min(deltas.values()) / 10:
-        raise ValueError(f"reference rounding {tolerance} obscures the adapter signal")
+    if max(rounding.values()) > ORACLE_CACHE_MAX_ABS:
+        raise ValueError(f"the oracle's prefill and cached logits disagree: {rounding}")
     save_file(reference, destination / "reference.safetensors")
     files = {name.relative_to(destination).as_posix(): digest(name)
              for name in sorted(destination.rglob("*")) if name.is_file()}
@@ -215,7 +226,8 @@ def generate(destination):
         "checkpoint_dtype": "bfloat16",
         "prefill_vs_cached_max_abs": rounding,
         "adapter_delta_max_abs": deltas,
-        "parity_max_abs_tolerance": tolerance,
+        "oracle_cache_max_abs_tolerance": ORACLE_CACHE_MAX_ABS,
+        "parity_max_abs_tolerance": NATIVE_LOGIT_MAX_ABS,
         "files": files,
     })
 

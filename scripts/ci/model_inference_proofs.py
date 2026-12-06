@@ -637,8 +637,9 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
         raise ValueError('parent-only helper is not a standalone proof; select its registered parent cases')
     candidates = tuple(row for row in candidates if not row.get('parent_only_helper'))
     # These cases require the paired source-oracle stage; package/all selectors do not have it.
-    candidates = tuple(row for row in candidates
-                       if identity(row) not in SENSENOVA_PROOFS.values() or selection == identity(row))
+    candidates = tuple(row for row in candidates if selection == identity(row) or (
+        identity(row) not in SENSENOVA_PROOFS.values()
+        and 'SCENEWORKS_QWEN4_LORA_FIXTURE' not in row.get('required_environment', [])))
     if configuration is not None and not any('configurations' in row for row in candidates):
         raise ValueError('selected cases declare no named configurations')
     effective = tuple(configured_case(row, configuration) for row in candidates)
