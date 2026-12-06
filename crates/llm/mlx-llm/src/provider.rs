@@ -31,6 +31,7 @@ use core_llm::{
     PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 
+use core_llm::gemma4::Gemma4ChatTemplate;
 use core_llm::merged_frame_timestamps;
 use core_llm::qwen4::{Qwen4ChatTemplate, Qwen4Moe};
 use core_llm::DraftReport;
@@ -2549,9 +2550,9 @@ impl LlamaProvider {
             supports_preserve_thinking,
             supports_tools,
             tool_call_format,
-        ) = match &qwen4 {
+        ) = match (&qwen4, arch == Architecture::Gemma4) {
             // Its snapshot carries no Jinja template.
-            Some(q) => (
+            (Some(q), _) => (
                 Box::new(Qwen4ChatTemplate::new(q.temporal_patch_size)) as Box<dyn ChatTemplate>,
                 true,
                 true,
@@ -2559,7 +2560,16 @@ impl LlamaProvider {
                 true,
                 Some(ToolCallFormat::Tagged),
             ),
-            None => load_chat_template(dir),
+            // Canonical Gemma 4 segment renderer keeps control tokens out of caller text.
+            (None, true) => (
+                Box::new(Gemma4ChatTemplate::new()) as Box<dyn ChatTemplate>,
+                true,
+                false,
+                true,
+                true,
+                None,
+            ),
+            (None, false) => load_chat_template(dir),
         };
         descriptor.capabilities.supports_thinking = supports_thinking;
         descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;
@@ -3491,8 +3501,15 @@ pub(crate) fn campaign_preflight_request_tokens(
     request: &TextLlmRequest,
 ) -> CoreResult<u64> {
     let tokenizer = Tokenizer::from_file(snapshot.join("tokenizer.json"))?;
-    let (template, ..) = load_chat_template(snapshot);
-    let prompt = template.render_with(
+    let is_gemma4 = read_json(snapshot, "config.json")
+        .and_then(|v| Architecture::from_config(&v).ok())
+        == Some(Architecture::Gemma4);
+    let template: Box<dyn ChatTemplate> = if is_gemma4 {
+        Box::new(Gemma4ChatTemplate::new())
+    } else {
+        load_chat_template(snapshot).0
+    };
+    let segments = template.render_segments(
         &request.messages,
         &RenderOptions {
             add_generation_prompt: true,
@@ -3503,7 +3520,7 @@ pub(crate) fn campaign_preflight_request_tokens(
             date_string: Some(crate::campaign::CAMPAIGN_CHAT_TEMPLATE_DATE_STRING),
         },
     )?;
-    u64::try_from(tokenizer.encode(&prompt, false)?.len())
+    u64::try_from(tokenizer.encode_segments(&segments)?.len())
         .ok()
         .and_then(|tokens| tokens.checked_add(u64::from(request.max_new_tokens)))
         .ok_or_else(|| {
@@ -8416,6 +8433,7 @@ pub fn provider_descriptor() -> TextLlmDescriptor {
                 supports_hybrid_boundaries: true,
             }),
             supports_lora_adapter: true,
+            image_soft_token_budgets: Vec::new(),
         },
     }
 }
@@ -8427,6 +8445,9 @@ fn descriptor_for(cfg: &ModelConfig) -> TextLlmDescriptor {
     d.family = cfg.architecture.family().to_string();
     d.capabilities.supports_lora_adapter = false;
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
+    if let Some(budgets) = cfg.gemma4_vision().map(|v| v.supported_budgets()) {
+        d.capabilities.image_soft_token_budgets = budgets;
+    }
     d.capabilities.speculative = vec![prompt_lookup_capabilities(speculative_max_depth(
         causal_attention_geometries(cfg),
     ))];

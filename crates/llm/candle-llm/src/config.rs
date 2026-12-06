@@ -14,6 +14,10 @@ use crate::primitives::Rope;
 // The tensor-free half of the config lives in `core_llm::model_config` (sc-27255, sc-27308), shared
 // with mlx-llm; this module keeps the Candle-specific assembly: `ModelConfig` (which carries the
 // Candle `QuantSpec`) and the `Rope` builders.
+pub use core_llm::gemma4::{
+    Gemma4DecoderConfig, Gemma4Descriptor, Gemma4MoeConfig, Gemma4SpecialTokens,
+    Gemma4VisionConfig, Gemma4VisionRopeType, ImageSoftTokenBudget,
+};
 pub use core_llm::model_config::{
     Architecture, BidirectionalAttention, Gemma3Config, Gemma4Config, LayerAttention,
     LayerAttentionType, MlaConfig, ModelConfigError, MoeConfig, RawQuantization, RopeScaling,
@@ -120,6 +124,39 @@ impl ModelConfig {
         } else {
             top
         };
+        if architecture == Architecture::Gemma4 {
+            let desc = Gemma4Descriptor::from_json(top)?
+                .ok_or_else(|| Error::Config("gemma4: expected Gemma 4 descriptor".into()))?;
+            let quantization = RawQuantization::from_config(top, v)
+                .and_then(|q| QuantSpec::from_bits_and_group_size(q.bits, q.group_size));
+            let gemma4 = Box::new(desc.to_gemma4_config());
+            let d = desc.decoder;
+            return Ok(Self {
+                hidden_size: d.hidden_size,
+                intermediate_size: d.intermediate_size,
+                num_layers: d.num_hidden_layers,
+                num_heads: d.num_attention_heads,
+                num_kv_heads: d.sliding.num_kv_heads,
+                head_dim: d.sliding.head_dim,
+                vocab_size: d.vocab_size,
+                rms_norm_eps: d.rms_norm_eps,
+                rope_theta: d.sliding.rope_theta,
+                rope_scaling: None,
+                tie_word_embeddings: d.tie_word_embeddings,
+                architecture,
+                max_position_embeddings: d.max_position_embeddings,
+                quantization,
+                moe: None,
+                attn_logit_softcap: None,
+                final_logit_softcap: d.final_logit_softcapping,
+                query_pre_attn_scalar: None,
+                partial_rotary_factor: d.sliding.partial_rotary_factor,
+                mla: None,
+                yarn: None,
+                mrope_section: None,
+                gemma4: Some(gemma4),
+            });
+        }
         // Normalize only Qwen3-VL's modern spelling through shared tensor-neutral policy.
         // Gemma 4's per-layer map and every unrelated architecture retain their own parser.
         let normalized_rope = if architecture.is_qwen3_vl() {
@@ -305,6 +342,16 @@ impl ModelConfig {
     /// Whether this is a Gemma 4 decoder (and therefore carries a [`Gemma4Config`] table).
     pub fn is_gemma4(&self) -> bool {
         self.architecture.is_gemma4()
+    }
+
+    /// Gemma 4 Mixture-of-Experts settings when `enable_moe_block` is true (26B-A4B).
+    pub fn gemma4_moe(&self) -> Option<&Gemma4MoeConfig> {
+        self.gemma4.as_ref().and_then(|g| g.moe.as_ref())
+    }
+
+    /// Gemma 4 ViT tower settings (`gemma4_vision`) when configured.
+    pub fn gemma4_vision(&self) -> Option<&Gemma4VisionConfig> {
+        self.gemma4.as_ref().and_then(|g| g.vision.as_ref())
     }
 
     /// The attention descriptor for decoder layer `i`.
@@ -1064,5 +1111,108 @@ mod tests {
         let rope = cfg.build_rope();
         assert_eq!(rope.dim(), 64);
         assert!(rope.interleaved());
+    }
+
+    #[test]
+    fn parses_published_gemma4_31b_and_26b_a4b_configs_into_unified_descriptor() {
+        let cases = [
+            (
+                "google_31b",
+                include_str!("../../testdata/gemma4/google_31b_config.json"),
+                false,
+                5376,
+                21504,
+                60,
+                32,
+                16,
+                4,
+            ),
+            (
+                "huihui_31b",
+                include_str!("../../testdata/gemma4/huihui_31b_config.json"),
+                false,
+                5376,
+                21504,
+                60,
+                32,
+                16,
+                4,
+            ),
+            (
+                "google_26b",
+                include_str!("../../testdata/gemma4/google_26b_config.json"),
+                true,
+                2816,
+                2112,
+                30,
+                16,
+                8,
+                2,
+            ),
+            (
+                "huihui_26b",
+                include_str!("../../testdata/gemma4/huihui_26b_config.json"),
+                true,
+                2816,
+                2112,
+                30,
+                16,
+                8,
+                2,
+            ),
+        ];
+
+        for (name, raw, has_moe, h, inter, layers, heads, kv, g_kv) in cases {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            let cfg = ModelConfig::from_json(&v).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(cfg.architecture, Architecture::Gemma4, "{name}");
+            assert!(cfg.is_gemma4(), "{name}");
+            assert!(
+                !cfg.is_moe(),
+                "{name}: Gemma 4 MoE stays separate from Qwen2-MoE"
+            );
+            assert_eq!(cfg.hidden_size, h, "{name}");
+            assert_eq!(cfg.intermediate_size, inter, "{name}");
+            assert_eq!(cfg.num_layers, layers, "{name}");
+            assert_eq!(cfg.num_heads, heads, "{name}");
+            assert_eq!(cfg.num_kv_heads, kv, "{name}");
+            assert_eq!(cfg.head_dim, 256, "{name}");
+            assert_eq!(cfg.final_logit_softcap, Some(30.0), "{name}");
+            assert_eq!(cfg.layer_attention(5).num_kv_heads, g_kv, "{name}");
+            assert_eq!(cfg.layer_attention(5).head_dim, 512, "{name}");
+            assert!(cfg.layer_attention(5).k_eq_v, "{name}");
+            if has_moe {
+                assert_eq!(
+                    cfg.gemma4_moe(),
+                    Some(&Gemma4MoeConfig {
+                        num_experts: 128,
+                        top_k_experts: 8,
+                        moe_intermediate_size: 704,
+                    }),
+                    "{name}"
+                );
+            } else {
+                assert_eq!(cfg.gemma4_moe(), None, "{name}");
+            }
+            let vision = cfg.gemma4_vision().expect("gemma4_vision");
+            assert_eq!(vision.num_hidden_layers, 27, "{name}");
+            assert_eq!(vision.patch_size, 16, "{name}");
+            assert_eq!(vision.pooling_kernel_size, 3, "{name}");
+            assert_eq!(
+                vision.supported_budgets(),
+                ImageSoftTokenBudget::SUPPORTED.to_vec(),
+                "{name}"
+            );
+        }
+
+        let mut bad: Value =
+            serde_json::from_str(include_str!("../../testdata/gemma4/google_26b_config.json"))
+                .unwrap();
+        bad["text_config"]["hidden_size_per_layer_input"] = json!(256);
+        let err = ModelConfig::from_json(&bad).unwrap_err();
+        assert!(
+            err.to_string().contains("hidden_size_per_layer_input"),
+            "{err}"
+        );
     }
 }

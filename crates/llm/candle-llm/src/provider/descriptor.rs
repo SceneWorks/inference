@@ -110,6 +110,7 @@ pub(super) fn provider_descriptor_on(backend: core_llm::DecodeBackend) -> TextLl
                 supports_hybrid_boundaries: true,
             }),
             supports_lora_adapter: true,
+            image_soft_token_budgets: Vec::new(),
         },
     }
 }
@@ -121,6 +122,9 @@ pub(super) fn descriptor_for(cfg: &ModelConfig, device: &Device) -> TextLlmDescr
     d.family = cfg.architecture.family().to_string();
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
     d.capabilities.supports_lora_adapter = false;
+    if let Some(budgets) = cfg.gemma4_vision().map(|v| v.supported_budgets()) {
+        d.capabilities.image_soft_token_budgets = budgets;
+    }
     d
 }
 

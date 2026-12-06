@@ -14,7 +14,9 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::message::{merged_frame_timestamps, Content, Message, Role};
 use crate::request::ReasoningEffort;
-use crate::template::{ChatTemplate, PromptSegment, RenderOptions};
+use crate::template::{
+    format_python_f64, is_python_space, ChatTemplate, PromptSegment, RenderOptions,
+};
 use crate::tokenizer::Tokenizer;
 use crate::tool::{ToolCall, ToolSpec};
 
@@ -261,11 +263,6 @@ impl Prompt {
     }
 }
 
-/// What Python's `str.strip` removes: Unicode whitespace plus the four ASCII separators.
-fn is_python_space(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
-}
-
 /// `json.dumps(value, ensure_ascii=False)`.
 fn python_json(value: &Value) -> Result<String> {
     let mut out = Vec::new();
@@ -303,16 +300,8 @@ impl serde_json::ser::Formatter for PythonJson {
 
     /// `repr(float)`: the shortest digits that round-trip, in exponent form outside `1e-4..1e16`.
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        let scientific = format!("{value:e}");
-        let (digits, exponent) = scientific.split_once('e').expect("exponent form");
-        let exponent: i32 = exponent.parse().expect("exponent");
-        if value != 0.0 && !(-4..16).contains(&exponent) {
-            let sign = if exponent < 0 { '-' } else { '+' };
-            write!(writer, "{digits}e{sign}{:02}", exponent.abs())
-        } else if value.fract() == 0.0 {
-            write!(writer, "{value:.1}")
-        } else {
-            write!(writer, "{value}")
-        }
+        let mut s = String::new();
+        format_python_f64(&mut s, value);
+        writer.write_all(s.as_bytes())
     }
 }

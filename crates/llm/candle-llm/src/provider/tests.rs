@@ -8446,3 +8446,20 @@ fn weights_source_only_load_spec_routes_through_can_load_estimate_and_load_entry
         "LlamaProvider::load should resolve weights_source dir and open its safetensors shard: {load_err}"
     );
 }
+
+#[test]
+fn gemma4_31b_and_26b_descriptors_advertise_supported_soft_token_budgets() {
+    for raw in [
+        include_str!("../../../testdata/gemma4/google_31b_config.json"),
+        include_str!("../../../testdata/gemma4/google_26b_config.json"),
+    ] {
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let cfg = crate::config::ModelConfig::from_json(&v).unwrap();
+        let desc = super::descriptor::descriptor_for(&cfg, &candle_core::Device::Cpu);
+        assert_eq!(desc.family, "gemma4");
+        assert_eq!(
+            desc.capabilities.image_soft_token_budgets,
+            core_llm::ImageSoftTokenBudget::SUPPORTED.to_vec()
+        );
+    }
+}

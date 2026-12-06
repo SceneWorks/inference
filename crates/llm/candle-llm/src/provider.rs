@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use candle_core::{DType, Device, Tensor};
+use core_llm::gemma4::Gemma4ChatTemplate;
 use core_llm::merged_frame_timestamps;
 use core_llm::qwen4::{Qwen4ChatTemplate, Qwen4Moe};
 use core_llm::DraftReport;
@@ -3342,14 +3343,22 @@ impl LlamaProvider {
             supports_reasoning_effort,
             supports_preserve_thinking,
             supports_tools,
-        ) = match qwen4 {
+        ) = match (qwen4, arch == Architecture::Gemma4) {
             // The format is the model's own; its repository has no chat template file.
-            Some(qwen4) => {
+            (Some(qwen4), _) => {
                 let template = Qwen4ChatTemplate::new(qwen4.temporal_patch_size);
                 let template: Box<dyn ChatTemplate> = Box::new(template);
                 (template, true, true, true, true)
             }
-            None => load_chat_template(dir),
+            // Canonical Gemma 4 segment renderer keeps control tokens out of caller text.
+            (None, true) => (
+                Box::new(Gemma4ChatTemplate::new()) as Box<dyn ChatTemplate>,
+                true,
+                false,
+                true,
+                true,
+            ),
+            (None, false) => load_chat_template(dir),
         };
         descriptor.capabilities.supports_thinking = supports_thinking;
         descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;

@@ -131,6 +131,10 @@ pub struct TextLlmCapabilities {
     /// Whether this provider supports loading an external validated PEFT LoRA adapter alongside a
     /// dense base checkpoint (`LoadSpec::adapter`, SW-F382).
     pub supports_lora_adapter: bool,
+    /// Soft-token budgets supported per image by this model (SW-F397 E2, e.g. Gemma 4's
+    /// `[70, 140, 280, 560, 1120]`). Empty ⇒ custom `image_soft_token_budget` overrides are
+    /// unsupported.
+    pub image_soft_token_budgets: Vec<crate::gemma4::ImageSoftTokenBudget>,
 }
 
 impl TextLlmCapabilities {
@@ -257,6 +261,19 @@ impl TextLlmCapabilities {
             return Err(Error::Unsupported(format!(
                 "[{id}] provider does not support the preserve_thinking template control"
             )));
+        }
+
+        if let Some(budget) = req.image_soft_token_budget {
+            if self.image_soft_token_budgets.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "[{id}] provider does not support configurable image_soft_token_budget"
+                )));
+            }
+            if !self.image_soft_token_budgets.contains(&budget) {
+                return reject(format!(
+                    "image_soft_token_budget `{budget}` is not supported by this model"
+                ));
+            }
         }
 
         if req.thinking == crate::request::ThinkingMode::Disabled && req.reasoning_effort.is_some()

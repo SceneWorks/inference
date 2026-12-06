@@ -658,6 +658,9 @@ pub struct TextLlmRequest {
     /// Exact multi-boundary prefix-checkpoint policy (feature SW-F356). `None` defers to the
     /// backend's [`DecodeDefaults::prefix_checkpoints`](crate::DecodeDefaults::prefix_checkpoints).
     pub prefix_checkpoints: Option<PrefixCheckpointPolicy>,
+    /// Requested image soft-token budget (SW-F397 E2: `70`, `140`, `280`, `560`, or `1120` for
+    /// Gemma 4). `None` uses the loaded vision processor's default (`280` for images).
+    pub image_soft_token_budget: Option<crate::gemma4::ImageSoftTokenBudget>,
 }
 
 impl TextLlmRequest {

@@ -68,6 +68,7 @@ pub mod defaults;
 pub mod detok;
 pub mod error;
 pub mod execution_identity;
+pub mod gemma4;
 pub mod json_schema;
 pub mod kv_compression;
 /// Shared request-local I/O progress contract (`sceneworks-load-progress`, XL-2 axis 3).
@@ -145,6 +146,10 @@ pub use execution_identity::{
     ExecutionDraw, ExecutionFact, ExecutionIdentity, ExecutionRandomness, ExecutionReplaySupport,
     ExecutionUnavailable, NumericScheduleDigest, ResolvedExecutionIdentity,
     EXECUTION_IDENTITY_VERSION,
+};
+pub use gemma4::{
+    Gemma4ChatTemplate, Gemma4DecoderConfig, Gemma4Descriptor, Gemma4MoeConfig,
+    Gemma4SpecialTokens, Gemma4VisionConfig, Gemma4VisionRopeType, ImageSoftTokenBudget,
 };
 pub use json_schema::{JsonSchema, SchemaState};
 pub use kv_compression::{

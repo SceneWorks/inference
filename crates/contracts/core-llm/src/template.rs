@@ -167,6 +167,26 @@ impl ChatTemplate for Llama3Template {
     }
 }
 
+/// What Python's `str.strip` removes: Unicode whitespace plus the four ASCII separators.
+pub(crate) fn is_python_space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
+}
+
+/// Write an `f64` using Python `repr(float)` / `str(float)` spelling (shared by Qwen4 and Gemma 4).
+pub(crate) fn format_python_f64<W: std::fmt::Write + ?Sized>(writer: &mut W, value: f64) {
+    let scientific = format!("{value:e}");
+    let (digits, exponent) = scientific.split_once('e').expect("exponent form");
+    let exponent: i32 = exponent.parse().expect("exponent");
+    if value != 0.0 && !(-4..16).contains(&exponent) {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        let _ = write!(writer, "{digits}e{sign}{:02}", exponent.abs());
+    } else if value.fract() == 0.0 {
+        let _ = write!(writer, "{value:.1}");
+    } else {
+        let _ = write!(writer, "{value}");
+    }
+}
+
 /// The ChatML format (`<|im_start|>role … <|im_end|>`), used by Qwen and others.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChatMlTemplate;

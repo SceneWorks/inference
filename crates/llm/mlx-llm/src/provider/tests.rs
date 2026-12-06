@@ -1861,6 +1861,8 @@ fn the_advertised_depth_is_the_attention_geometrys() {
                 bidirectional: None,
                 num_kv_shared_layers: 0,
                 use_double_wide_mlp: false,
+                moe: None,
+                vision: None,
             })),
             num_layers: 2,
             ..crate::decode::engine::tests::tiny_llama(8).config().clone()
@@ -9113,4 +9115,21 @@ fn weights_source_only_load_spec_routes_through_can_load_memory_and_load_entry()
         matches!(budget_err, CoreError::InvalidRequest(ref msg) if msg.contains("load admission")),
         "LlamaProvider::load should price weights_source snapshot and hit load admission: {budget_err}"
     );
+}
+
+#[test]
+fn gemma4_31b_and_26b_descriptors_advertise_supported_soft_token_budgets() {
+    for raw in [
+        include_str!("../../../testdata/gemma4/google_31b_config.json"),
+        include_str!("../../../testdata/gemma4/google_26b_config.json"),
+    ] {
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let cfg = ModelConfig::from_json(&v).unwrap();
+        let desc = descriptor_for(&cfg);
+        assert_eq!(desc.family, "gemma4");
+        assert_eq!(
+            desc.capabilities.image_soft_token_budgets,
+            core_llm::ImageSoftTokenBudget::SUPPORTED.to_vec()
+        );
+    }
 }
