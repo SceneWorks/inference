@@ -276,9 +276,11 @@ fn delta_weight(
         .unwrap()
 }
 
-fn projection_parity(provider: &LlamaProvider, v: &ValidatedLlmAdapter) {
+fn projection_parity(provider: &LlamaProvider, v: &ValidatedLlmAdapter, tier: &str) {
     let m = provider.qwen35_model().unwrap();
     let weights = Weights::from_file(&v.weights_path, m.device()).unwrap();
+    let mut max_gap = 0f32;
+    let mut weakest_signal = f32::INFINITY;
     for p in &v.projections {
         let layer = &m.layers[p.layer];
         let a = weights.require(&p.lora_a_key).unwrap();
@@ -384,16 +386,19 @@ fn projection_parity(provider: &LlamaProvider, v: &ValidatedLlmAdapter) {
                 .unwrap();
             let expected = (&base + &residual).unwrap();
             let gap = max_abs((&actual - &expected).unwrap());
-            let signal = max_abs(residual);
+            let signal = max_abs((&expected - &base).unwrap());
+            max_gap = max_gap.max(gap);
+            weakest_signal = weakest_signal.min(signal);
             let bound = (max_abs(expected) * 0.01).max(1e-5);
             assert!(
-                signal > 0. && gap <= bound,
+                gap < signal && gap <= bound,
                 "{} {} expert {e} effective-base residual error {gap} > {bound} (signal {signal})",
                 p.layer,
                 p.projection.peft_suffix()
             );
         }
     }
+    eprintln!("{tier} effective-base projection maximum error {max_gap}, weakest observable residual {weakest_signal}");
 }
 
 #[test]
@@ -475,7 +480,7 @@ fn qwen4_lora_peft_and_runtime_candle_cuda() {
                 let validated = core_llm::adapter::validate_qwen_adapter_load(&spec)
                     .unwrap()
                     .unwrap();
-                projection_parity(&provider, &validated);
+                projection_parity(&provider, &validated, name);
                 graph(&provider, &short);
                 let (baseline, base_tokens): &([Tensor; 2], Vec<Vec<u32>>) =
                     original.as_ref().unwrap();
