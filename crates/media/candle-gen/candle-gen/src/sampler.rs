@@ -1071,6 +1071,7 @@ pub fn run_av_curated_sampler(
 ) -> Result<AvLatents> {
     use gen_core::sampling::{denoise as gc_denoise, FlowModelSampling};
 
+    crate::step_cache::reset_cache();
     let ops = CandleAvLatentOps;
     let ms = FlowModelSampling::new(TimestepConvention::Sigma);
     let total = sigmas.len().saturating_sub(1).max(1) as u32;
@@ -1692,6 +1693,9 @@ where
 
         self.support.validate_slice(&input, state)?;
         state.enter_slice(&input)?;
+        if input.span.start == 0 {
+            crate::step_cache::reset_cache();
+        }
 
         let ops = CandleLatentOps;
         let sigmas = self.pass.schedule.sigmas();

@@ -1463,6 +1463,7 @@ pub fn run_av_curated_sampler(
         denoise as gc_denoise, sampler_by_name, Euler, FlowModelSampling, Sampler,
     };
 
+    crate::step_cache::reset_cache();
     let SamplerRun {
         sampler_name,
         sigmas,
@@ -2171,6 +2172,9 @@ where
 
         self.support.validate_slice(&input, state)?;
         state.enter_slice(&input)?;
+        if input.span.start == 0 {
+            crate::step_cache::reset_cache();
+        }
 
         let ops = MlxLatentOps;
         let sigmas = self.pass.schedule.sigmas();

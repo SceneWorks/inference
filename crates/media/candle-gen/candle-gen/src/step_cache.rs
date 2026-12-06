@@ -1426,4 +1426,647 @@ mod tests {
         assert!(flux_tel.skipped_steps > 0);
         assert_eq!(single_group_runs, flux_tel.evaluated_steps as usize);
     }
+
+    #[test]
+    fn candle_r4_run_streamed_skips_materializing_tail_blocks_on_cache_hit() {
+        let dev = Device::Cpu;
+        let layout = BlockStackLayout::single_group(
+            "candle_r4_step_cache_test",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 4)
+                .with_streamable(true),
+        );
+        let stack = crate::block_stack::CandleBlockStack::new(layout).unwrap();
+        let cancel = CancelFlag::default();
+        let cfg = StepCacheConfig::first_block_cache(0.15);
+        let streamed_cfg = BlockStackConfig::windowed(2);
+
+        let mut load_calls = 0usize;
+        let mut total_materialized = 0u64;
+        let total = 6usize;
+        let (_, tel) = with_step_cache(Some(cfg), || {
+            let mut x = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], (1, 2, 2), &dev).unwrap();
+            for step in 0..total {
+                begin_step(step, total);
+                let mut hooks = StepCacheSingleBlockHooks::new(NoopBlockHooks);
+                let (next_x, diag) = crate::block_stack::run_streamed(
+                    &stack,
+                    &dev,
+                    0,
+                    &streamed_cfg,
+                    &cancel,
+                    x,
+                    &mut hooks,
+                    || Ok(()),
+                    |_view, idx| {
+                        load_calls += 1;
+                        Ok(idx)
+                    },
+                    |&idx, state, _kv, _ctx| {
+                        let delta = if idx == 0 {
+                            1.0 + 0.01 * step as f64
+                        } else {
+                            0.1 * idx as f64
+                        };
+                        Ok((state + delta)?)
+                    },
+                )
+                .unwrap();
+                total_materialized += diag.blocks_materialized;
+                x = next_x;
+            }
+        });
+        let tel = tel.expect("telemetry must be recorded");
+        assert!(tel.skipped_steps > 0, "expected R4 streamed skips: {tel:?}");
+        assert_eq!(total_materialized, load_calls as u64);
+        assert!(
+            total_materialized < (total * 4) as u64,
+            "streamed materializations must drop strictly on cache hits: {total_materialized}"
+        );
+        assert_eq!(
+            total_materialized,
+            (tel.evaluated_steps as u64) * 4 + (tel.skipped_steps as u64),
+            "skipped steps must materialize ONLY block 0 and never blocks[1..]"
+        );
+    }
+
+    #[test]
+    fn candle_pair_first_hooks_and_run_pair_primary_zero_and_positive_threshold() {
+        let dev = Device::Cpu;
+        let layout = BlockStackLayout::single_group(
+            "candle_pair_first_test",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::DoubleStream, 4),
+        );
+        let stack = crate::block_stack::CandleBlockStack::new(layout).unwrap();
+        let blocks = [0usize, 1, 2, 3];
+        let cancel = CancelFlag::default();
+        let total = 6usize;
+
+        // 1. run_pair_primary: None vs 0.0 exact match, positive threshold skips tail.
+        let run_primary =
+            |cfg: Option<StepCacheConfig>| -> (Tensor, Option<StepCacheTelemetry>, usize) {
+                let mut tail_calls = 0usize;
+                let (out, tel) = with_step_cache(cfg, || {
+                    let mut img =
+                        Tensor::from_slice(&[1.0f32, -1.5, 2.0, 0.5], (1, 2, 2), &dev).unwrap();
+                    let txt =
+                        Tensor::from_slice(&[0.25f32, 0.75, -0.5, 1.0], (1, 2, 2), &dev).unwrap();
+                    for step in 0..total {
+                        begin_step(step, total);
+                        img = run_pair_primary(
+                            4,
+                            img,
+                            txt.clone(),
+                            |p, a| Ok(((p + (1.0 + 0.01 * step as f64))?, (a + 0.1)?)),
+                            |p, a| {
+                                tail_calls += 1;
+                                let mut cur = p;
+                                for idx in 1..4 {
+                                    cur = (cur + (0.05 * idx as f64))?;
+                                }
+                                cur + (a * 0.01)?
+                            },
+                            |e| e,
+                        )
+                        .unwrap();
+                    }
+                    img
+                });
+                (out, tel, tail_calls)
+            };
+
+        let (base_p, base_p_tel, base_p_tails) = run_primary(None);
+        let (zero_p, zero_p_tel, zero_p_tails) =
+            run_primary(Some(StepCacheConfig::first_block_cache(0.0)));
+        let (_pos_p, pos_p_tel, pos_p_tails) =
+            run_primary(Some(StepCacheConfig::first_block_cache(0.15)));
+        assert!(base_p_tel.is_none());
+        assert_eq!(base_p_tails, total);
+        let zero_p_tel = zero_p_tel.unwrap();
+        assert_eq!(zero_p_tel.skipped_steps, 0);
+        assert_eq!(zero_p_tel.evaluated_steps, total as u32);
+        assert_eq!(zero_p_tails, total);
+        assert_eq!(max_abs_diff(&base_p, &zero_p), 0.0);
+        let pos_p_tel = pos_p_tel.unwrap();
+        assert!(
+            pos_p_tel.skipped_steps > 0,
+            "expected run_pair_primary skips"
+        );
+        assert_eq!(pos_p_tails, pos_p_tel.evaluated_steps as usize);
+
+        // 2. StepCachePairFirstBlockHooks: None vs 0.0 exact match, positive threshold skips tail.
+        let run_hooks =
+            |cfg: Option<StepCacheConfig>| -> (Tensor, Option<StepCacheTelemetry>, usize) {
+                let mut tail_blocks = 0usize;
+                let (out, tel) = with_step_cache(cfg, || {
+                    let mut img =
+                        Tensor::from_slice(&[1.0f32, -1.5, 2.0, 0.5], (1, 2, 2), &dev).unwrap();
+                    let mut txt =
+                        Tensor::from_slice(&[0.25f32, 0.75, -0.5, 1.0], (1, 2, 2), &dev).unwrap();
+                    for step in 0..total {
+                        begin_step(step, total);
+                        let mut hooks = StepCachePairFirstBlockHooks::new(NoopBlockHooks);
+                        let ((next_img, next_txt), _) = stack
+                            .run_resident(
+                                0,
+                                &blocks,
+                                &BlockStackConfig::resident_default(),
+                                &cancel,
+                                (img, txt),
+                                &mut hooks,
+                                |&idx, (p, a), _kv, _ctx| {
+                                    if idx > 0 {
+                                        tail_blocks += 1;
+                                    }
+                                    let dp = if idx == 0 {
+                                        1.0 + 0.01 * step as f64
+                                    } else {
+                                        0.08 * idx as f64
+                                    };
+                                    Ok(((p + dp)?, (a + 0.05)?))
+                                },
+                            )
+                            .unwrap();
+                        img = next_img;
+                        txt = next_txt;
+                    }
+                    img
+                });
+                (out, tel, tail_blocks)
+            };
+
+        let (base_h, _, base_h_tails) = run_hooks(None);
+        let (zero_h, zero_h_tel, zero_h_tails) =
+            run_hooks(Some(StepCacheConfig::first_block_cache(0.0)));
+        let (_pos_h, pos_h_tel, pos_h_tails) =
+            run_hooks(Some(StepCacheConfig::first_block_cache(0.15)));
+        assert_eq!(base_h_tails, total * 3);
+        let zero_h_tel = zero_h_tel.unwrap();
+        assert_eq!(zero_h_tel.skipped_steps, 0);
+        assert_eq!(zero_h_tel.evaluated_steps, total as u32);
+        assert_eq!(zero_h_tails, total * 3);
+        assert_eq!(max_abs_diff(&base_h, &zero_h), 0.0);
+        let pos_h_tel = pos_h_tel.unwrap();
+        assert!(pos_h_tel.skipped_steps > 0);
+        assert_eq!(pos_h_tails, (pos_h_tel.evaluated_steps as usize) * 3);
+    }
+
+    #[test]
+    fn candle_zero_threshold_all_block_hooks_match_uncached_exactly() {
+        let dev = Device::Cpu;
+        let single_stack =
+            crate::block_stack::CandleBlockStack::new(BlockStackLayout::single_group(
+                "candle_zero_single",
+                BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 3),
+            ))
+            .unwrap();
+        let dual_stack = crate::block_stack::CandleBlockStack::new(BlockStackLayout::single_group(
+            "candle_zero_dual",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::DoubleStream, 3),
+        ))
+        .unwrap();
+        let blocks = [0usize, 1, 2];
+        let cancel = CancelFlag::default();
+        let zero_cfg = Some(StepCacheConfig::first_block_cache(0.0));
+
+        // StepCacheSingleBlockHooks
+        let run_single = |cfg| {
+            with_step_cache(cfg, || {
+                let mut x = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 3.0], (1, 2, 2), &dev).unwrap();
+                for step in 0..5 {
+                    begin_step(step, 5);
+                    let mut hooks = StepCacheSingleBlockHooks::new(NoopBlockHooks);
+                    let (nx, _) = single_stack
+                        .run_resident(
+                            0,
+                            &blocks,
+                            &BlockStackConfig::resident_default(),
+                            &cancel,
+                            x,
+                            &mut hooks,
+                            |&idx, s, _kv, _ctx| Ok((s + (0.25 * (idx + 1) as f64))?),
+                        )
+                        .unwrap();
+                    x = nx;
+                }
+                x
+            })
+        };
+        let (b_s, _) = run_single(None);
+        let (z_s, z_s_tel) = run_single(zero_cfg);
+        assert_eq!(max_abs_diff(&b_s, &z_s), 0.0);
+        assert_eq!(z_s_tel.unwrap().skipped_steps, 0);
+
+        // StepCachePairBothBlockHooks
+        let run_pair_both = |cfg| {
+            with_step_cache(cfg, || {
+                let mut a = Tensor::from_slice(&[1.0f32, 2.0], (1, 2), &dev).unwrap();
+                let mut b = Tensor::from_slice(&[-0.5f32, 1.5], (1, 2), &dev).unwrap();
+                for step in 0..5 {
+                    begin_step(step, 5);
+                    let mut inner = NoopBlockHooks;
+                    let mut hooks = StepCachePairBothBlockHooks::new(&mut inner);
+                    let ((na, nb), _) = dual_stack
+                        .run_resident(
+                            0,
+                            &blocks,
+                            &BlockStackConfig::resident_default(),
+                            &cancel,
+                            (a, b),
+                            &mut hooks,
+                            |&idx, (va, vb), _kv, _ctx| {
+                                Ok(((va + (0.1 * (idx + 1) as f64))?, (vb + 0.05)?))
+                            },
+                        )
+                        .unwrap();
+                    a = na;
+                    b = nb;
+                }
+                (a, b)
+            })
+        };
+        let ((ba, bb), _) = run_pair_both(None);
+        let ((za, zb), z_pb_tel) = run_pair_both(zero_cfg);
+        assert_eq!(max_abs_diff(&ba, &za), 0.0);
+        assert_eq!(max_abs_diff(&bb, &zb), 0.0);
+        assert_eq!(z_pb_tel.unwrap().skipped_steps, 0);
+
+        // StepCacheDeferredTailPairSecondHooks
+        let run_deferred = |cfg| {
+            with_step_cache(cfg, || {
+                let mut img = Tensor::from_slice(&[2.0f32, -1.0], (1, 2), &dev).unwrap();
+                let txt = Tensor::from_slice(&[0.5f32, 0.25], (1, 2), &dev).unwrap();
+                for step in 0..5 {
+                    begin_step(step, 5);
+                    let mut hooks = StepCacheDeferredTailPairSecondHooks::new(NoopBlockHooks);
+                    let ((_t, next_img), _) = dual_stack
+                        .run_resident(
+                            0,
+                            &blocks,
+                            &BlockStackConfig::resident_default(),
+                            &cancel,
+                            (txt.clone(), img),
+                            &mut hooks,
+                            |&idx, (t, i), _kv, _ctx| Ok((t, (i + (0.2 * (idx + 1) as f64))?)),
+                        )
+                        .unwrap();
+                    assert!(!hooks.was_skipped());
+                    let final_img = (next_img + 0.3).unwrap();
+                    hooks.capture_final(&final_img).unwrap();
+                    img = final_img;
+                }
+                img
+            })
+        };
+        let (b_d, _) = run_deferred(None);
+        let (z_d, z_d_tel) = run_deferred(zero_cfg);
+        assert_eq!(max_abs_diff(&b_d, &z_d), 0.0);
+        assert_eq!(z_d_tel.unwrap().skipped_steps, 0);
+    }
+
+    #[test]
+    fn candle_panic_unwind_cleans_up_thread_local_scope() {
+        assert!(!is_active());
+        let caught = std::panic::catch_unwind(|| {
+            let _ = with_step_cache(Some(StepCacheConfig::first_block_cache(0.15)), || {
+                assert!(is_active());
+                assert!(is_skipping_enabled());
+                begin_step(0, 4);
+                record_uncached_eval();
+                panic!("synthetic panic inside step_cache scope");
+            });
+        });
+        assert!(caught.is_err());
+        assert!(!is_active(), "ScopePopGuard must pop scope on panic unwind");
+        assert!(!is_skipping_enabled());
+
+        // Subsequent scope starts completely clean.
+        let (_, tel) = with_step_cache(Some(StepCacheConfig::first_block_cache(0.15)), || {
+            record_uncached_eval();
+        });
+        let tel = tel.unwrap();
+        assert_eq!(tel.skipped_steps, 0);
+        assert_eq!(tel.evaluated_steps, 1);
+    }
+
+    #[test]
+    fn candle_execution_capture_propagates_and_merges_step_cache_telemetry() {
+        use gen_core::generator::{Capabilities, ExecutionFact, ModelDescriptor};
+        use gen_core::{GenerationOutput, GenerationReport, Image, Modality};
+
+        let descriptor = ModelDescriptor {
+            id: "candle-step-cache-fixture",
+            family: "fixture",
+            backend: "candle",
+            modality: Modality::Image,
+            encoder_contract: None,
+            denoiser_output_latent_space: None,
+            control_kinds: None,
+            required_components: &[],
+            capabilities: Capabilities::default(),
+        };
+        let dev = Device::Cpu;
+        let cfg = StepCacheConfig::first_block_cache(0.2);
+
+        let completed =
+            crate::execution::capture_direct_report(&descriptor, &CancelFlag::default(), || {
+                crate::execution::rng_scheme("synthetic");
+                crate::execution::draw("init_noise", 42, 0);
+                crate::execution::schedule("euler", &[1.0, 0.5, 0.0], "flow");
+                crate::execution::runtime(&dev, candle_core::DType::F32);
+
+                let mut tails1 = 0usize;
+                let (_, tel1) = with_step_cache(Some(cfg), || {
+                    let mut x = Tensor::from_slice(&[1.0f32, 2.0], (1, 2), &dev).unwrap();
+                    for step in 0..4 {
+                        begin_step(step, 4);
+                        x = synthetic_single_step(&x, 1.0 + 0.01 * step as f32, &mut tails1)
+                            .unwrap();
+                    }
+                });
+                let mut tails2 = 0usize;
+                let (_, tel2) = with_step_cache(Some(cfg), || {
+                    let mut x = Tensor::from_slice(&[2.0f32, 3.0], (1, 2), &dev).unwrap();
+                    for step in 0..5 {
+                        begin_step(step, 5);
+                        x = synthetic_single_step(&x, 1.0 + 0.01 * step as f32, &mut tails2)
+                            .unwrap();
+                    }
+                });
+                let t1 = tel1.unwrap();
+                let t2 = tel2.unwrap();
+                assert!(t1.skipped_steps > 0 && t2.skipped_steps > 0);
+                Ok(GenerationReport::from_output(GenerationOutput::Images(
+                    vec![Image {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![0; 3],
+                    }],
+                )))
+            })
+            .unwrap();
+
+        let merged = completed
+            .generation
+            .step_cache
+            .expect("GenerationReport::step_cache must be populated");
+        assert!(
+            merged.skipped_steps >= 3,
+            "expected merged skips: {merged:?}"
+        );
+        assert_eq!(merged.total_steps(), 9);
+        let identity = completed
+            .execution
+            .resolved()
+            .expect("expected resolved execution identity");
+        let ExecutionFact::Resolved { value: qp } = &identity.quality_policy else {
+            panic!("expected resolved execution quality_policy");
+        };
+        let sc_policy = qp
+            .get("operations")
+            .and_then(|ops| ops.get("step_cache"))
+            .expect("step_cache policy");
+        assert_eq!(
+            sc_policy["skipped_steps"],
+            serde_json::json!(merged.skipped_steps)
+        );
+        assert_eq!(
+            sc_policy["evaluated_steps"],
+            serde_json::json!(merged.evaluated_steps)
+        );
+    }
+
+    #[test]
+    fn candle_wired_samplers_and_chained_driver_step_cache_equivalence_skip_and_reset() {
+        use gen_core::sampling::{FlowModelSampling, TimestepConvention};
+        use gen_core::{
+            resolve_chained_denoise_plan, ChainedDenoisePassDefaults, ChainedDenoisePassEntry,
+            ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode, ChainedPassRunnerPlan,
+        };
+
+        let dev = Device::Cpu;
+        let cancel = CancelFlag::default();
+        let sigmas = [1.0f32, 0.8, 0.6, 0.4, 0.2, 0.0];
+        let x0 = Tensor::from_slice(&[1.0f32, -0.5, 0.25, 2.0], (1, 2, 2), &dev).unwrap();
+        let zero_cfg = Some(StepCacheConfig::first_block_cache(0.0));
+        let pos_cfg = Some(StepCacheConfig::first_block_cache(0.25));
+
+        // 1. run_flow_sampler: None vs 0.0 exact match, > 0.0 skips + resets between calls.
+        let run_flow = |cfg| {
+            let mut tails = 0usize;
+            let mut second_stage_step0_tail = false;
+            let (out, tel) = with_step_cache(cfg, || {
+                let mut prog = |_: gen_core::Progress| {};
+                let out1 = crate::sampler::run_flow_sampler(
+                    Some("euler"),
+                    TimestepConvention::Sigma,
+                    &sigmas,
+                    x0.clone(),
+                    7,
+                    &cancel,
+                    &mut prog,
+                    None,
+                    |x, _t| synthetic_single_step(x, 1.0, &mut tails).map_err(Into::into),
+                )
+                .unwrap();
+                let mut call_idx = 0usize;
+                crate::sampler::run_flow_sampler(
+                    Some("euler"),
+                    TimestepConvention::Sigma,
+                    &sigmas,
+                    out1,
+                    8,
+                    &cancel,
+                    &mut prog,
+                    None,
+                    |x, _t| {
+                        let before = tails;
+                        let y = synthetic_single_step(x, 1.0, &mut tails)?;
+                        if call_idx == 0 {
+                            second_stage_step0_tail = tails > before;
+                        }
+                        call_idx += 1;
+                        Ok(y)
+                    },
+                )
+                .unwrap()
+            });
+            (out, tel, tails, second_stage_step0_tail)
+        };
+        let (base_f, _, _, _) = run_flow(None);
+        let (zero_f, zero_f_tel, zero_f_tails, _) = run_flow(zero_cfg);
+        let (_, pos_f_tel, pos_f_tails, second_reset_eval) = run_flow(pos_cfg);
+        assert_eq!(max_abs_diff(&base_f, &zero_f), 0.0);
+        assert_eq!(zero_f_tel.unwrap().skipped_steps, 0);
+        assert_eq!(zero_f_tails, 10);
+        let pos_f_tel = pos_f_tel.unwrap();
+        assert!(pos_f_tel.skipped_steps > 0);
+        assert_eq!(pos_f_tails, pos_f_tel.evaluated_steps as usize);
+        assert!(
+            second_reset_eval,
+            "second run_flow_sampler must reset cache"
+        );
+
+        // 2. run_av_curated_sampler: None vs 0.0 exact match, > 0.0 skips + resets at entry.
+        let av_init = crate::sampler::AvLatents {
+            video: x0.clone(),
+            audio: Tensor::from_slice(&[0.5f32, -1.0, 1.5, -0.25], (1, 2, 2), &dev).unwrap(),
+        };
+        let av_stack = crate::block_stack::CandleBlockStack::new(BlockStackLayout::single_group(
+            "candle_av_wired",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::DoubleStream, 3),
+        ))
+        .unwrap();
+        let av_blocks = [0usize, 1, 2];
+        let run_av = |cfg| {
+            let tail_blocks = std::cell::Cell::new(0usize);
+            let mut stage2_step0_ran_tail = false;
+            let (out, tel) = with_step_cache(cfg, || {
+                let mut prog = |_: gen_core::Progress| {};
+                let step_fn =
+                    |av: &crate::sampler::AvLatents| -> crate::Result<crate::sampler::AvLatents> {
+                        let mut inner = NoopBlockHooks;
+                        let mut hooks = StepCachePairBothBlockHooks::new(&mut inner);
+                        let ((v, a), _) = av_stack.run_resident(
+                            0,
+                            &av_blocks,
+                            &BlockStackConfig::resident_default(),
+                            &cancel,
+                            (av.video.clone(), av.audio.clone()),
+                            &mut hooks,
+                            |&idx, (v, a), _kv, _ctx| {
+                                if idx > 0 {
+                                    tail_blocks.set(tail_blocks.get() + 1);
+                                }
+                                Ok(((v + 0.5)?, (a + 0.25)?))
+                            },
+                        )?;
+                        Ok(crate::sampler::AvLatents { video: v, audio: a })
+                    };
+                let s1 = crate::sampler::run_av_curated_sampler(
+                    Some("euler"),
+                    &sigmas,
+                    av_init.clone(),
+                    11,
+                    &cancel,
+                    &mut prog,
+                    |av, _t| step_fn(av),
+                )
+                .unwrap();
+                let mut idx2 = 0usize;
+                crate::sampler::run_av_curated_sampler(
+                    Some("euler"),
+                    &sigmas,
+                    s1,
+                    12,
+                    &cancel,
+                    &mut prog,
+                    |av, _t| {
+                        let before = tail_blocks.get();
+                        let res = step_fn(av)?;
+                        if idx2 == 0 {
+                            stage2_step0_ran_tail = tail_blocks.get() > before;
+                        }
+                        idx2 += 1;
+                        Ok(res)
+                    },
+                )
+                .unwrap()
+            });
+            (out, tel, tail_blocks.get(), stage2_step0_ran_tail)
+        };
+        let (base_av, _, _, _) = run_av(None);
+        let (zero_av, zero_av_tel, _, _) = run_av(zero_cfg);
+        let (_, pos_av_tel, pos_av_tails, stage2_av_reset) = run_av(pos_cfg);
+        assert_eq!(max_abs_diff(&base_av.video, &zero_av.video), 0.0);
+        assert_eq!(max_abs_diff(&base_av.audio, &zero_av.audio), 0.0);
+        assert_eq!(zero_av_tel.unwrap().skipped_steps, 0);
+        let pos_av_tel = pos_av_tel.unwrap();
+        assert!(pos_av_tel.skipped_steps > 0);
+        assert_eq!(pos_av_tails, (pos_av_tel.evaluated_steps as usize) * 2);
+        assert!(
+            stage2_av_reset,
+            "second run_av_curated_sampler must reset cache at entry"
+        );
+
+        // 3. Multi-pass ChainedDenoise (CandleCuratedPassDriver::run_slice): 0.0 exact match + pass-boundary reset.
+        let chain_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry {
+                steps: Some(4),
+                sampler: Some("euler".into()),
+                denoise: Some(1.0),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(4),
+                sampler: Some("euler".into()),
+                denoise: Some(1.0),
+                transition: Some(ChainedDenoiseTransitionMode::Continue),
+                ..Default::default()
+            },
+        ]);
+        let resolved = resolve_chained_denoise_plan(
+            "candle_step_cache_chained",
+            &chain_spec,
+            99,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &ChainedDenoisePassDefaults::new(4, "euler", "normal"),
+            |pass_idx, _, _| {
+                if pass_idx == 0 {
+                    Ok(vec![1.0, 0.875, 0.75, 0.625, 0.5])
+                } else {
+                    Ok(vec![0.5, 0.375, 0.25, 0.125, 0.0])
+                }
+            },
+        )
+        .unwrap();
+        let runner_plan = ChainedPassRunnerPlan::compile_from_resolved(&resolved).unwrap();
+        let ms = FlowModelSampling::new(TimestepConvention::Sigma);
+        let run_chained = |cfg| {
+            let mut tails = 0usize;
+            let mut pass1_step0_eval = false;
+            let mut pass1_seen = 0usize;
+            let (out, tel) = with_step_cache(cfg, || {
+                let mut cb = crate::sampler::NoopCandleChainedPassCallbacks;
+                crate::sampler::run_candle_chained_denoise_plan(
+                    &runner_plan,
+                    &ms,
+                    x0.clone(),
+                    &cancel,
+                    &[],
+                    &mut |_| {},
+                    &mut cb,
+                    |pass, x, _t| {
+                        let before = tails;
+                        let y = synthetic_single_step(x, 1.0, &mut tails)?;
+                        if pass.pass_index == 1 && pass1_seen == 0 {
+                            pass1_step0_eval = tails > before;
+                        }
+                        if pass.pass_index == 1 {
+                            pass1_seen += 1;
+                        }
+                        Ok(y)
+                    },
+                )
+                .unwrap()
+                .0
+            });
+            (out, tel, tails, pass1_step0_eval)
+        };
+        let (base_c, _, _, _) = run_chained(None);
+        let (zero_c, zero_c_tel, _, _) = run_chained(zero_cfg);
+        let (_, pos_c_tel, pos_c_tails, pass1_reset) = run_chained(pos_cfg);
+        assert_eq!(max_abs_diff(&base_c, &zero_c), 0.0);
+        assert_eq!(zero_c_tel.unwrap().skipped_steps, 0);
+        let pos_c_tel = pos_c_tel.unwrap();
+        assert!(pos_c_tel.skipped_steps > 0);
+        assert_eq!(pos_c_tails, pos_c_tel.evaluated_steps as usize);
+        assert!(
+            pass1_reset,
+            "CandleCuratedPassDriver::run_slice must reset cache at pass boundary (span.start == 0)"
+        );
+    }
 }

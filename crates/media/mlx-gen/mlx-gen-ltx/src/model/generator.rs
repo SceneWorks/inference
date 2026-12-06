@@ -93,12 +93,9 @@ impl Generator for Ltx25 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        mlx_gen::step_cache::with_step_cache(req.step_cache, || {
-            mlx_gen::video_execution::without_capture(|| {
-                self.generate_execution_attempt(req, on_progress)
-            })
+        mlx_gen::video_execution::without_capture(|| {
+            self.generate_execution_attempt(req, on_progress)
         })
-        .0
     }
 
     fn generate_with_report(

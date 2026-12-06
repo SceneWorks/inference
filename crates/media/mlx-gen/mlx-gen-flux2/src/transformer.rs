@@ -1309,19 +1309,28 @@ impl Flux2Transformer {
         };
 
         let ctrl_is_inert = ctrl_injector.is_inert();
+        let kv_extracting =
+            cache.is_some_and(|c| c.mode() == Some(crate::kv_cache::CacheMode::Extract));
+        if kv_extracting && mlx_gen::step_cache::is_active() {
+            mlx_gen::step_cache::record_uncached_eval();
+        }
+        let step_cache_active = mlx_gen::step_cache::is_active() && !kv_extracting;
         let mut step_cache_hooks =
-            mlx_gen::step_cache::StepCacheDeferredTailPairSecondHooks::new(MlxPostBlockHook::new(
-                move |(txt, mut img): (Array, Array), ctx| -> Result<(Array, Array)> {
-                    let idx = ctx.local_index;
-                    if !ctrl_is_inert {
-                        img = ctrl_injector.apply_to_hidden(idx, img)?;
-                    }
-                    if mem.evaluates_after_block(idx) {
-                        mlx_gen::exec_policy::materialize_all([&img, &txt])?;
-                    }
-                    Ok((txt, img))
-                },
-            ));
+            mlx_gen::step_cache::StepCacheDeferredTailPairSecondHooks::new_if(
+                MlxPostBlockHook::new(
+                    move |(txt, mut img): (Array, Array), ctx| -> Result<(Array, Array)> {
+                        let idx = ctx.local_index;
+                        if !ctrl_is_inert {
+                            img = ctrl_injector.apply_to_hidden(idx, img)?;
+                        }
+                        if mem.evaluates_after_block(idx) {
+                            mlx_gen::exec_policy::materialize_all([&img, &txt])?;
+                        }
+                        Ok((txt, img))
+                    },
+                ),
+                !kv_extracting,
+            );
         let (txt, img) = match (effective_window, &stack, double_group) {
             (_, None, _) | (_, _, None) => (txt, img),
             (None, Some(stack), Some(double_group)) => {
@@ -1345,8 +1354,7 @@ impl Flux2Transformer {
                         ctx.perturbation.is_active().then_some(target_seq),
                     )
                 };
-                if !mlx_gen::step_cache::is_active() && ctrl_is_inert && mem.eval_cadence.is_none()
-                {
+                if !step_cache_active && ctrl_is_inert && mem.eval_cadence.is_none() {
                     let (out, _) = stack.run_resident(
                         double_group,
                         &self.double_blocks,
@@ -1403,7 +1411,7 @@ impl Flux2Transformer {
                         ctx.perturbation.is_active().then_some(target_seq),
                     )
                 };
-                if !mlx_gen::step_cache::is_active() && ctrl_is_inert {
+                if !step_cache_active && ctrl_is_inert {
                     let (out, _) = stack.run_streamed(
                         double_group,
                         &streamed_cfg,

@@ -168,17 +168,23 @@ pub fn chained_denoise(report: crate::gen_core::ChainedDenoiseExecutionReport) {
 pub fn step_cache(telemetry: crate::gen_core::StepCacheTelemetry) {
     CURRENT.with(|current| {
         if let Some(observed) = current.borrow_mut().as_mut() {
-            match &mut observed.step_cache {
-                Some(existing) => existing.merge(telemetry),
-                None => observed.step_cache = Some(telemetry),
-            }
+            let merged = match &mut observed.step_cache {
+                Some(existing) => {
+                    existing.merge(telemetry);
+                    *existing
+                }
+                None => {
+                    observed.step_cache = Some(telemetry);
+                    telemetry
+                }
+            };
             observed.policies.insert(
                 "step_cache".into(),
                 json!({
-                    "strategy": telemetry.strategy.as_str(),
-                    "threshold": telemetry.threshold,
-                    "skipped_steps": telemetry.skipped_steps,
-                    "evaluated_steps": telemetry.evaluated_steps,
+                    "strategy": merged.strategy.as_str(),
+                    "threshold": merged.threshold,
+                    "skipped_steps": merged.skipped_steps,
+                    "evaluated_steps": merged.evaluated_steps,
                 }),
             );
         }

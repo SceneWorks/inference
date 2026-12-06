@@ -296,6 +296,7 @@ pub(crate) fn denoise_moe_curated_prepared(
     let time = VideoModelCoordinate::TruncatedTimestep {
         num_train_timesteps,
     };
+    let mut last_slot: Option<MoeExpert> = None;
     mlx_gen::sampler::run_video_flow_sampler(
         phase,
         None,
@@ -303,6 +304,10 @@ pub(crate) fn denoise_moe_curated_prepared(
         cancel,
         on_progress,
         |x, sigma, slot| {
+            if last_slot != Some(slot) {
+                mlx_gen::step_cache::reset_cache();
+                last_slot = Some(slot);
+            }
             let t = time.at_sigma(sigma);
             let (e, cache) = match slot {
                 MoeExpert::High => (high, &high_cache),
@@ -326,6 +331,7 @@ pub(super) fn select_curated_expert<'a, E>(
         return Err(Error::Canceled);
     }
     if active.as_ref().is_none_or(|(current, _)| *current != slot) {
+        mlx_gen::step_cache::reset_cache();
         if let Some((_, outgoing)) = active.take() {
             release(outgoing);
         }
@@ -1014,5 +1020,186 @@ mod swap_cancel_tests {
                 vec!["load-high", "drop-high", "evict", "load-low", "drop-low"]
             );
         }
+    }
+
+    #[test]
+    fn select_curated_expert_resets_step_cache_on_expert_switch() {
+        use mlx_gen::gen_core::StepCacheConfig;
+
+        let cancel = CancelFlag::new();
+        let cfg = StepCacheConfig::first_block_cache(0.25);
+        let x0 = Array::from_slice(&[1.0f32, 2.0, -1.0, 0.5], &[1, 2, 2]);
+        let mut tail_calls = 0usize;
+        let run_step = |x: &Array, tails: &mut usize| -> Array {
+            mlx_gen::step_cache::run_single_stream(
+                4,
+                x.clone(),
+                |h| Ok(mlx_rs::ops::add(&h, Array::from_f32(1.0))?),
+                |h| {
+                    *tails += 1;
+                    Ok(mlx_rs::ops::add(&h, Array::from_f32(0.25))?)
+                },
+            )
+            .unwrap()
+        };
+
+        let (_, tel) = mlx_gen::step_cache::with_step_cache(Some(cfg), || {
+            let mut active: Option<(MoeExpert, &'static str)> = None;
+            let mut x = x0.clone();
+
+            // Step 0 (High): initial selection -> resets cache, evaluates full stack.
+            mlx_gen::step_cache::begin_step(0, 6);
+            let ex = select_curated_expert(
+                &mut active,
+                MoeExpert::High,
+                &cancel,
+                |_| {},
+                |_| Ok("high"),
+            )
+            .unwrap();
+            assert_eq!(*ex, "high");
+            x = run_step(&x, &mut tail_calls);
+            assert_eq!(tail_calls, 1);
+
+            // Step 1 (High -> same expert): must NOT reset cache, so step 1 skips!
+            mlx_gen::step_cache::begin_step(1, 6);
+            let ex = select_curated_expert(
+                &mut active,
+                MoeExpert::High,
+                &cancel,
+                |_| {},
+                |_| unreachable!("must reuse active High expert"),
+            )
+            .unwrap();
+            assert_eq!(*ex, "high");
+            x = run_step(&x, &mut tail_calls);
+            assert_eq!(tail_calls, 1, "same expert must reuse step cache and skip");
+
+            // Step 2 (High -> Low switch): select_curated_expert MUST call reset_cache(),
+            // so even with identical block-0 residual, Low step 2 must evaluate instead of
+            // reusing High's cached tail!
+            mlx_gen::step_cache::begin_step(2, 6);
+            let ex =
+                select_curated_expert(&mut active, MoeExpert::Low, &cancel, |_| {}, |_| Ok("low"))
+                    .unwrap();
+            assert_eq!(*ex, "low");
+            x = run_step(&x, &mut tail_calls);
+            assert_eq!(
+                tail_calls, 2,
+                "High->Low expert switch must reset step cache and force evaluation"
+            );
+
+            // Step 3 (Low -> same expert): reuses Low's freshly cached residual and skips!
+            mlx_gen::step_cache::begin_step(3, 6);
+            let ex = select_curated_expert(
+                &mut active,
+                MoeExpert::Low,
+                &cancel,
+                |_| {},
+                |_| unreachable!("must reuse active Low expert"),
+            )
+            .unwrap();
+            assert_eq!(*ex, "low");
+            let _ = run_step(&x, &mut tail_calls);
+            assert_eq!(
+                tail_calls, 2,
+                "Low expert must skip on step 3 after priming"
+            );
+        });
+        let tel = tel.expect("telemetry must be recorded");
+        assert_eq!(tel.evaluated_steps, 2);
+        assert_eq!(tel.skipped_steps, 2);
+    }
+
+    #[test]
+    fn curated_moe_video_flow_sampler_expert_switch_resets_cache_and_zero_matches_uncached() {
+        use mlx_gen::gen_core::StepCacheConfig;
+
+        // 8-step descending sigma schedule crossing High (>= 0.5) -> Low (< 0.5) at step 4.
+        let sigmas = vec![1.0f32, 0.875, 0.75, 0.625, 0.45, 0.35, 0.25, 0.125, 0.0];
+        let x0 = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0], &[1, 1, 2, 2]);
+        let phase = curated_phase(
+            "euler",
+            sigmas,
+            42,
+            x0.shape(),
+            WanVae::VAE_TILING,
+            0,
+            wan_expert_rule(1000, 500.0),
+        )
+        .unwrap();
+        let cancel = CancelFlag::new();
+
+        let run_curated = |cfg: Option<StepCacheConfig>| {
+            let mut tail_calls = 0usize;
+            let mut first_low_evaluated = false;
+            let mut seen_low = false;
+            let (out, tel) = mlx_gen::step_cache::with_step_cache(cfg, || {
+                let mut last_slot: Option<MoeExpert> = None;
+                let mut prog = |_: Progress| {};
+                mlx_gen::sampler::run_video_flow_sampler(
+                    &phase,
+                    None,
+                    x0.clone(),
+                    &cancel,
+                    &mut prog,
+                    |x, _sigma, slot| {
+                        if last_slot != Some(slot) {
+                            mlx_gen::step_cache::reset_cache();
+                            last_slot = Some(slot);
+                        }
+                        let before = tail_calls;
+                        let out = mlx_gen::step_cache::run_single_stream(
+                            4,
+                            x.clone(),
+                            |h| Ok(mlx_rs::ops::add(&h, Array::from_f32(1.0))?),
+                            |h| {
+                                tail_calls += 1;
+                                let expert_bias = match slot {
+                                    MoeExpert::High => 0.2,
+                                    MoeExpert::Low => -0.3,
+                                };
+                                Ok(mlx_rs::ops::add(&h, Array::from_f32(expert_bias))?)
+                            },
+                        )?;
+                        if slot == MoeExpert::Low && !seen_low {
+                            seen_low = true;
+                            first_low_evaluated = tail_calls > before;
+                        }
+                        Ok(out)
+                    },
+                )
+                .unwrap()
+            });
+            (out, tel, tail_calls, first_low_evaluated)
+        };
+
+        let (base, base_tel, base_tails, _) = run_curated(None);
+        let (zero, zero_tel, zero_tails, _) =
+            run_curated(Some(StepCacheConfig::first_block_cache(0.0)));
+        let (_pos, pos_tel, pos_tails, first_low_eval) =
+            run_curated(Some(StepCacheConfig::first_block_cache(0.25)));
+
+        assert!(base_tel.is_none());
+        assert_eq!(base_tails, 8);
+        let diff = mlx_rs::ops::max(
+            mlx_rs::ops::abs(mlx_rs::ops::subtract(&base, &zero).unwrap()).unwrap(),
+            None,
+        )
+        .unwrap();
+        mlx_gen::exec_policy::materialize(&diff).unwrap();
+        assert_eq!(diff.item::<f32>(), 0.0);
+        let zero_tel = zero_tel.unwrap();
+        assert_eq!(zero_tel.skipped_steps, 0);
+        assert_eq!(zero_tel.evaluated_steps, 8);
+        assert_eq!(zero_tails, 8);
+
+        let pos_tel = pos_tel.unwrap();
+        assert!(pos_tel.skipped_steps > 0, "expected MoE skips: {pos_tel:?}");
+        assert_eq!(pos_tails, pos_tel.evaluated_steps as usize);
+        assert!(
+            first_low_eval,
+            "first Low-expert step after High->Low transition must evaluate after reset_cache"
+        );
     }
 }

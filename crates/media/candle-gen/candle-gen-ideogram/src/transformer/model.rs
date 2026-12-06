@@ -663,13 +663,20 @@ impl Ideogram4Transformer {
                         Ok(cur_h)
                     };
                 if streamed.config.num_layers > 0 {
-                    h = candle_gen::step_cache::run_single_stream(
-                        streamed.config.num_layers,
-                        h,
-                        |cur_h| run_streamed_range(cur_h, 0, 1),
-                        |cur_h| run_streamed_range(cur_h, 1, streamed.config.num_layers),
-                        |e| e,
-                    )?;
+                    if candle_gen::step_cache::is_skipping_enabled() {
+                        h = candle_gen::step_cache::run_single_stream(
+                            streamed.config.num_layers,
+                            h,
+                            |cur_h| run_streamed_range(cur_h, 0, 1),
+                            |cur_h| run_streamed_range(cur_h, 1, streamed.config.num_layers),
+                            |e| e,
+                        )?;
+                    } else {
+                        if candle_gen::step_cache::is_active() {
+                            candle_gen::step_cache::record_uncached_eval();
+                        }
+                        h = run_streamed_range(h, 0, streamed.config.num_layers)?;
+                    }
                 }
             }
         }

@@ -175,9 +175,9 @@ impl MlxStepCache {
             &x_after_b0.as_dtype(Dtype::Float32)?,
             &x_in.as_dtype(Dtype::Float32)?,
         )?;
-        // Materialize block-0 residual immediately so we never keep block-0 weights live in a
-        // lazy graph across steps (preserves R4 block streaming).
-        crate::exec_policy::materialize(&cur_r0)?;
+        // Materialize block-0 residual and post-block-0 activation immediately so neither keeps
+        // block-0 weights live in a lazy graph across steps/blocks (preserves R4 block streaming).
+        crate::exec_policy::materialize_all([&cur_r0, x_after_b0])?;
 
         let rel_l1 = match self.branches.get(&branch_id) {
             Some(BranchTensors {
@@ -272,7 +272,7 @@ impl MlxStepCache {
             &b_after_b0.as_dtype(Dtype::Float32)?,
             &b_in.as_dtype(Dtype::Float32)?,
         )?;
-        crate::exec_policy::materialize_all([&cur_r0_a, &cur_r0_b])?;
+        crate::exec_policy::materialize_all([&cur_r0_a, &cur_r0_b, a_after_b0, b_after_b0])?;
 
         let rel_l1 = match self.branches.get(&branch_id) {
             Some(BranchTensors {
@@ -1006,7 +1006,13 @@ pub struct StepCacheDeferredTailPairSecondHooks<H> {
 
 impl<H> StepCacheDeferredTailPairSecondHooks<H> {
     pub fn new(inner: H) -> Self {
-        let active = is_active();
+        Self::new_if(inner, true)
+    }
+
+    /// Construct the hooks with an explicit caller-side gate (e.g. `false` during FLUX.2 KV-cache
+    /// extraction so `blocks[1..]` are never skipped while extracting reference K/V).
+    pub fn new_if(inner: H, allow_step_cache: bool) -> Self {
+        let active = allow_step_cache && is_active();
         let skipping_enabled = active && is_skipping_enabled();
         Self {
             inner,
@@ -1409,5 +1415,704 @@ mod tests {
         let flux_tel = flux_tel.unwrap();
         assert!(flux_tel.skipped_steps > 0);
         assert_eq!(single_group_runs, flux_tel.evaluated_steps as usize);
+    }
+
+    #[test]
+    fn mlx_r4_run_streamed_skips_materializing_tail_blocks_on_cache_hit() {
+        let layout = BlockStackLayout::single_group(
+            "mlx_r4_step_cache_test",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 4)
+                .with_streamable(true),
+        );
+        let stack = crate::block_stack::MlxBlockStack::new(layout).unwrap();
+        let cancel = CancelFlag::default();
+        let cfg = StepCacheConfig::first_block_cache(0.15);
+        let streamed_cfg = BlockStackConfig::windowed(2);
+
+        let mut load_calls = 0usize;
+        let mut total_materialized = 0u64;
+        let total = 6usize;
+        let (_, tel) = with_step_cache(Some(cfg), || {
+            let mut x = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[1, 2, 2]);
+            for step in 0..total {
+                begin_step(step, total);
+                let mut hooks = StepCacheSingleBlockHooks::new(NoopBlockHooks);
+                let (next_x, diag) = stack
+                    .run_streamed(
+                        0,
+                        &streamed_cfg,
+                        &cancel,
+                        x,
+                        &mut hooks,
+                        || Ok(()),
+                        |_view, idx| {
+                            load_calls += 1;
+                            Ok(idx)
+                        },
+                        crate::exec_policy::materialize,
+                        |&idx, state, _kv, _ctx| {
+                            let delta = if idx == 0 {
+                                1.0 + 0.01 * step as f32
+                            } else {
+                                0.1 * idx as f32
+                            };
+                            Ok(ops::add(&state, Array::from_f32(delta))?)
+                        },
+                    )
+                    .unwrap();
+                total_materialized += diag.blocks_materialized;
+                x = next_x;
+            }
+        });
+        let tel = tel.expect("telemetry must be recorded");
+        assert!(tel.skipped_steps > 0, "expected R4 streamed skips: {tel:?}");
+        assert_eq!(total_materialized, load_calls as u64);
+        assert!(
+            total_materialized < (total * 4) as u64,
+            "streamed materializations must drop strictly on cache hits: {total_materialized}"
+        );
+        assert_eq!(
+            total_materialized,
+            (tel.evaluated_steps as u64) * 4 + (tel.skipped_steps as u64),
+            "skipped steps must materialize ONLY block 0 and never blocks[1..]"
+        );
+    }
+
+    #[test]
+    fn mlx_pair_first_hooks_and_run_pair_primary_zero_and_positive_threshold() {
+        let layout = BlockStackLayout::single_group(
+            "mlx_pair_first_test",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::DoubleStream, 4),
+        );
+        let stack = crate::block_stack::MlxBlockStack::new(layout).unwrap();
+        let blocks = [0usize, 1, 2, 3];
+        let cancel = CancelFlag::default();
+        let total = 6usize;
+
+        // 1. run_pair_primary: None vs 0.0 exact match, positive threshold skips tail.
+        let run_primary =
+            |cfg: Option<StepCacheConfig>| -> (Array, Option<StepCacheTelemetry>, usize) {
+                let mut tail_calls = 0usize;
+                let (out, tel) = with_step_cache(cfg, || {
+                    let mut img = Array::from_slice(&[1.0f32, -1.5, 2.0, 0.5], &[1, 2, 2]);
+                    let txt = Array::from_slice(&[0.25f32, 0.75, -0.5, 1.0], &[1, 2, 2]);
+                    for step in 0..total {
+                        begin_step(step, total);
+                        img = run_pair_primary(
+                            4,
+                            img,
+                            txt.clone(),
+                            |p, a| {
+                                Ok((
+                                    ops::add(&p, Array::from_f32(1.0 + 0.01 * step as f32))?,
+                                    ops::add(&a, Array::from_f32(0.1))?,
+                                ))
+                            },
+                            |p, a| {
+                                tail_calls += 1;
+                                let mut cur = p;
+                                for idx in 1..4 {
+                                    cur = ops::add(&cur, Array::from_f32(0.05 * idx as f32))?;
+                                }
+                                let scaled_a = ops::multiply(&a, Array::from_f32(0.01))?;
+                                Ok(ops::add(&cur, &scaled_a)?)
+                            },
+                        )
+                        .unwrap();
+                    }
+                    img
+                });
+                (out, tel, tail_calls)
+            };
+
+        let (base_p, base_p_tel, base_p_tails) = run_primary(None);
+        let (zero_p, zero_p_tel, zero_p_tails) =
+            run_primary(Some(StepCacheConfig::first_block_cache(0.0)));
+        let (_pos_p, pos_p_tel, pos_p_tails) =
+            run_primary(Some(StepCacheConfig::first_block_cache(0.15)));
+        assert!(base_p_tel.is_none());
+        assert_eq!(base_p_tails, total);
+        let zero_p_tel = zero_p_tel.unwrap();
+        assert_eq!(zero_p_tel.skipped_steps, 0);
+        assert_eq!(zero_p_tel.evaluated_steps, total as u32);
+        assert_eq!(zero_p_tails, total);
+        assert_eq!(max_abs_diff(&base_p, &zero_p), 0.0);
+        let pos_p_tel = pos_p_tel.unwrap();
+        assert!(
+            pos_p_tel.skipped_steps > 0,
+            "expected run_pair_primary skips"
+        );
+        assert_eq!(pos_p_tails, pos_p_tel.evaluated_steps as usize);
+
+        // 2. StepCachePairFirstBlockHooks: None vs 0.0 exact match, positive threshold skips tail.
+        let run_hooks =
+            |cfg: Option<StepCacheConfig>| -> (Array, Option<StepCacheTelemetry>, usize) {
+                let mut tail_blocks = 0usize;
+                let (out, tel) = with_step_cache(cfg, || {
+                    let mut img = Array::from_slice(&[1.0f32, -1.5, 2.0, 0.5], &[1, 2, 2]);
+                    let mut txt = Array::from_slice(&[0.25f32, 0.75, -0.5, 1.0], &[1, 2, 2]);
+                    for step in 0..total {
+                        begin_step(step, total);
+                        let mut hooks = StepCachePairFirstBlockHooks::new(NoopBlockHooks);
+                        let ((next_img, next_txt), _) = stack
+                            .run_resident(
+                                0,
+                                &blocks,
+                                &BlockStackConfig::resident_default(),
+                                &cancel,
+                                (img, txt),
+                                &mut hooks,
+                                |&idx, (p, a), _kv, _ctx| {
+                                    if idx > 0 {
+                                        tail_blocks += 1;
+                                    }
+                                    let dp = if idx == 0 {
+                                        1.0 + 0.01 * step as f32
+                                    } else {
+                                        0.08 * idx as f32
+                                    };
+                                    Ok((
+                                        ops::add(&p, Array::from_f32(dp))?,
+                                        ops::add(&a, Array::from_f32(0.05))?,
+                                    ))
+                                },
+                            )
+                            .unwrap();
+                        img = next_img;
+                        txt = next_txt;
+                    }
+                    img
+                });
+                (out, tel, tail_blocks)
+            };
+
+        let (base_h, _, base_h_tails) = run_hooks(None);
+        let (zero_h, zero_h_tel, zero_h_tails) =
+            run_hooks(Some(StepCacheConfig::first_block_cache(0.0)));
+        let (_pos_h, pos_h_tel, pos_h_tails) =
+            run_hooks(Some(StepCacheConfig::first_block_cache(0.15)));
+        assert_eq!(base_h_tails, total * 3);
+        let zero_h_tel = zero_h_tel.unwrap();
+        assert_eq!(zero_h_tel.skipped_steps, 0);
+        assert_eq!(zero_h_tel.evaluated_steps, total as u32);
+        assert_eq!(zero_h_tails, total * 3);
+        assert_eq!(max_abs_diff(&base_h, &zero_h), 0.0);
+        let pos_h_tel = pos_h_tel.unwrap();
+        assert!(pos_h_tel.skipped_steps > 0);
+        assert_eq!(pos_h_tails, (pos_h_tel.evaluated_steps as usize) * 3);
+    }
+
+    #[test]
+    fn mlx_zero_threshold_all_block_hooks_match_uncached_exactly() {
+        let single_stack = crate::block_stack::MlxBlockStack::new(BlockStackLayout::single_group(
+            "mlx_zero_single",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 3),
+        ))
+        .unwrap();
+        let dual_stack = crate::block_stack::MlxBlockStack::new(BlockStackLayout::single_group(
+            "mlx_zero_dual",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::DoubleStream, 3),
+        ))
+        .unwrap();
+        let blocks = [0usize, 1, 2];
+        let cancel = CancelFlag::default();
+        let zero_cfg = Some(StepCacheConfig::first_block_cache(0.0));
+
+        // StepCacheSingleBlockHooks
+        let run_single = |cfg| {
+            with_step_cache(cfg, || {
+                let mut x = Array::from_slice(&[1.0f32, -2.0, 0.5, 3.0], &[1, 2, 2]);
+                for step in 0..5 {
+                    begin_step(step, 5);
+                    let mut hooks = StepCacheSingleBlockHooks::new(NoopBlockHooks);
+                    let (nx, _) = single_stack
+                        .run_resident(
+                            0,
+                            &blocks,
+                            &BlockStackConfig::resident_default(),
+                            &cancel,
+                            x,
+                            &mut hooks,
+                            |&idx, s, _kv, _ctx| {
+                                Ok(ops::add(&s, Array::from_f32(0.25 * (idx + 1) as f32))?)
+                            },
+                        )
+                        .unwrap();
+                    x = nx;
+                }
+                x
+            })
+        };
+        let (b_s, _) = run_single(None);
+        let (z_s, z_s_tel) = run_single(zero_cfg);
+        assert_eq!(max_abs_diff(&b_s, &z_s), 0.0);
+        assert_eq!(z_s_tel.unwrap().skipped_steps, 0);
+
+        // StepCachePairBothBlockHooks
+        let run_pair_both = |cfg| {
+            with_step_cache(cfg, || {
+                let mut a = Array::from_slice(&[1.0f32, 2.0], &[1, 2]);
+                let mut b = Array::from_slice(&[-0.5f32, 1.5], &[1, 2]);
+                for step in 0..5 {
+                    begin_step(step, 5);
+                    let mut inner = NoopBlockHooks;
+                    let mut hooks = StepCachePairBothBlockHooks::new(&mut inner);
+                    let ((na, nb), _) = dual_stack
+                        .run_resident(
+                            0,
+                            &blocks,
+                            &BlockStackConfig::resident_default(),
+                            &cancel,
+                            (a, b),
+                            &mut hooks,
+                            |&idx, (va, vb), _kv, _ctx| {
+                                Ok((
+                                    ops::add(&va, Array::from_f32(0.1 * (idx + 1) as f32))?,
+                                    ops::add(&vb, Array::from_f32(0.05))?,
+                                ))
+                            },
+                        )
+                        .unwrap();
+                    a = na;
+                    b = nb;
+                }
+                (a, b)
+            })
+        };
+        let ((ba, bb), _) = run_pair_both(None);
+        let ((za, zb), z_pb_tel) = run_pair_both(zero_cfg);
+        assert_eq!(max_abs_diff(&ba, &za), 0.0);
+        assert_eq!(max_abs_diff(&bb, &zb), 0.0);
+        assert_eq!(z_pb_tel.unwrap().skipped_steps, 0);
+
+        // StepCacheDeferredTailPairSecondHooks (including new_if(..., false) KV-extract gate)
+        let run_deferred = |cfg, allow: bool| {
+            with_step_cache(cfg, || {
+                let mut img = Array::from_slice(&[2.0f32, -1.0], &[1, 2]);
+                let txt = Array::from_slice(&[0.5f32, 0.25], &[1, 2]);
+                for step in 0..5 {
+                    begin_step(step, 5);
+                    let mut hooks =
+                        StepCacheDeferredTailPairSecondHooks::new_if(NoopBlockHooks, allow);
+                    let ((_t, next_img), _) = dual_stack
+                        .run_resident(
+                            0,
+                            &blocks,
+                            &BlockStackConfig::resident_default(),
+                            &cancel,
+                            (txt.clone(), img),
+                            &mut hooks,
+                            |&idx, (t, i), _kv, _ctx| {
+                                Ok((t, ops::add(&i, Array::from_f32(0.2 * (idx + 1) as f32))?))
+                            },
+                        )
+                        .unwrap();
+                    assert!(!hooks.was_skipped());
+                    let final_img = ops::add(&next_img, Array::from_f32(0.3)).unwrap();
+                    hooks.capture_final(&final_img).unwrap();
+                    img = final_img;
+                }
+                img
+            })
+        };
+        let (b_d, _) = run_deferred(None, true);
+        let (z_d, z_d_tel) = run_deferred(zero_cfg, true);
+        let (gated_d, gated_tel) =
+            run_deferred(Some(StepCacheConfig::first_block_cache(0.5)), false);
+        assert_eq!(max_abs_diff(&b_d, &z_d), 0.0);
+        assert_eq!(z_d_tel.unwrap().skipped_steps, 0);
+        assert_eq!(max_abs_diff(&b_d, &gated_d), 0.0);
+        assert_eq!(gated_tel.unwrap().skipped_steps, 0);
+    }
+
+    #[test]
+    fn mlx_panic_unwind_cleans_up_thread_local_scope() {
+        assert!(!is_active());
+        let caught = std::panic::catch_unwind(|| {
+            let _ = with_step_cache(Some(StepCacheConfig::first_block_cache(0.15)), || {
+                assert!(is_active());
+                assert!(is_skipping_enabled());
+                begin_step(0, 4);
+                record_uncached_eval();
+                panic!("synthetic panic inside mlx step_cache scope");
+            });
+        });
+        assert!(caught.is_err());
+        assert!(!is_active(), "ScopePopGuard must pop scope on panic unwind");
+        assert!(!is_skipping_enabled());
+
+        let (_, tel) = with_step_cache(Some(StepCacheConfig::first_block_cache(0.15)), || {
+            record_uncached_eval();
+        });
+        let tel = tel.unwrap();
+        assert_eq!(tel.skipped_steps, 0);
+        assert_eq!(tel.evaluated_steps, 1);
+    }
+
+    #[test]
+    fn mlx_execution_capture_propagates_and_merges_step_cache_telemetry() {
+        use gen_core::generator::{Capabilities, ExecutionFact, ModelDescriptor};
+        use gen_core::sampling::TimestepConvention;
+        use gen_core::{GenerationOutput, GenerationReport, Image, Modality};
+
+        let descriptor = ModelDescriptor {
+            id: "mlx-step-cache-fixture",
+            family: "fixture",
+            backend: "mlx",
+            modality: Modality::Image,
+            encoder_contract: None,
+            denoiser_output_latent_space: None,
+            control_kinds: None,
+            required_components: &[],
+            capabilities: Capabilities::default(),
+        };
+        let cfg = StepCacheConfig::first_block_cache(0.2);
+
+        // 1. Image execution capture: merges multi-call telemetry into BOTH report.step_cache AND policies["step_cache"].
+        let img_completed = crate::image_execution::complete_image_report_attempt(
+            &descriptor,
+            &CancelFlag::default(),
+            || {
+                crate::image_execution::policy("decode", serde_json::json!("native"));
+                crate::image_execution::sampled_flow(
+                    Some("euler"),
+                    TimestepConvention::Sigma,
+                    Dtype::Float32,
+                    &[1.0, 0.5, 0.0],
+                    42,
+                );
+
+                let mut tails1 = 0usize;
+                let (_, tel1) = with_step_cache(Some(cfg), || {
+                    let mut x = Array::from_slice(&[1.0f32, 2.0], &[1, 2]);
+                    for step in 0..4 {
+                        begin_step(step, 4);
+                        x = synthetic_single_step(&x, 1.0 + 0.01 * step as f32, &mut tails1)
+                            .unwrap();
+                    }
+                });
+                let mut tails2 = 0usize;
+                let (_, tel2) = with_step_cache(Some(cfg), || {
+                    let mut x = Array::from_slice(&[2.0f32, 3.0], &[1, 2]);
+                    for step in 0..5 {
+                        begin_step(step, 5);
+                        x = synthetic_single_step(&x, 1.0 + 0.01 * step as f32, &mut tails2)
+                            .unwrap();
+                    }
+                });
+                assert!(tel1.unwrap().skipped_steps > 0 && tel2.unwrap().skipped_steps > 0);
+                Ok(GenerationReport::from_output(GenerationOutput::Images(
+                    vec![Image {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![0; 3],
+                    }],
+                )))
+            },
+        )
+        .unwrap();
+
+        let merged = img_completed
+            .generation
+            .step_cache
+            .expect("image GenerationReport::step_cache must be populated");
+        assert!(
+            merged.skipped_steps >= 3,
+            "expected merged skips: {merged:?}"
+        );
+        assert_eq!(merged.total_steps(), 9);
+        let identity = img_completed
+            .execution
+            .resolved()
+            .expect("expected resolved MLX image execution identity");
+        let ExecutionFact::Resolved { value: policies } = &identity.quality_policy else {
+            panic!("expected resolved MLX image execution quality_policy");
+        };
+        let sc_policy = policies.get("step_cache").expect("step_cache policy");
+        assert_eq!(
+            sc_policy["skipped_steps"],
+            serde_json::json!(merged.skipped_steps)
+        );
+        assert_eq!(
+            sc_policy["evaluated_steps"],
+            serde_json::json!(merged.evaluated_steps)
+        );
+
+        // 2. Video execution capture: propagates merged telemetry into GenerationReport::step_cache.
+        let vid_completed =
+            crate::video_execution::complete(&descriptor, &CancelFlag::default(), || {
+                crate::video_execution::sampling("test", "euler", "flow", serde_json::json!({}));
+                crate::video_execution::schedule("test", &[1.0, 0.5, 0.0]);
+                crate::video_execution::draw(0, "noise", 7);
+                let mut tails = 0usize;
+                for stage_steps in [4usize, 5usize] {
+                    let _ = with_step_cache(Some(cfg), || {
+                        let mut x = Array::from_slice(&[1.0f32, 2.0], &[1, 2]);
+                        for step in 0..stage_steps {
+                            begin_step(step, stage_steps);
+                            x = synthetic_single_step(&x, 1.0 + 0.01 * step as f32, &mut tails)
+                                .unwrap();
+                        }
+                    });
+                }
+                Ok(GenerationReport::from_output(GenerationOutput::Images(
+                    vec![Image {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![0; 3],
+                    }],
+                )))
+            })
+            .unwrap();
+        let vid_merged = vid_completed
+            .generation
+            .step_cache
+            .expect("video GenerationReport::step_cache must be populated");
+        assert_eq!(vid_merged.skipped_steps, merged.skipped_steps);
+        assert_eq!(vid_merged.evaluated_steps, merged.evaluated_steps);
+    }
+
+    #[test]
+    fn mlx_wired_samplers_and_chained_driver_step_cache_equivalence_skip_and_reset() {
+        use gen_core::sampling::{FlowModelSampling, TimestepConvention};
+        use gen_core::{
+            resolve_chained_denoise_plan, ChainedDenoisePassDefaults, ChainedDenoisePassEntry,
+            ChainedDenoisePassesSpec, ChainedDenoiseTransitionMode, ChainedPassRunnerPlan,
+        };
+
+        let cancel = CancelFlag::default();
+        let sigmas = [1.0f32, 0.8, 0.6, 0.4, 0.2, 0.0];
+        let x0 = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0], &[1, 2, 2]);
+        let zero_cfg = Some(StepCacheConfig::first_block_cache(0.0));
+        let pos_cfg = Some(StepCacheConfig::first_block_cache(0.25));
+
+        // 1. run_flow_sampler: None vs 0.0 exact match, > 0.0 skips + resets between calls.
+        let run_flow = |cfg| {
+            let mut tails = 0usize;
+            let mut second_stage_step0_tail = false;
+            let (out, tel) = with_step_cache(cfg, || {
+                let mut prog = |_: gen_core::Progress| {};
+                let out1 = crate::sampler::run_flow_sampler(
+                    crate::sampler::SamplerRun {
+                        sampler_name: Some("euler"),
+                        sigmas: &sigmas,
+                        seed: 7,
+                        cancel: &cancel,
+                        on_progress: &mut prog,
+                    },
+                    TimestepConvention::Sigma,
+                    x0.clone(),
+                    |x, _t| synthetic_single_step(x, 1.0, &mut tails),
+                )
+                .unwrap();
+                let mut call_idx = 0usize;
+                crate::sampler::run_flow_sampler(
+                    crate::sampler::SamplerRun {
+                        sampler_name: Some("euler"),
+                        sigmas: &sigmas,
+                        seed: 8,
+                        cancel: &cancel,
+                        on_progress: &mut prog,
+                    },
+                    TimestepConvention::Sigma,
+                    out1,
+                    |x, _t| {
+                        let before = tails;
+                        let y = synthetic_single_step(x, 1.0, &mut tails)?;
+                        if call_idx == 0 {
+                            second_stage_step0_tail = tails > before;
+                        }
+                        call_idx += 1;
+                        Ok(y)
+                    },
+                )
+                .unwrap()
+            });
+            (out, tel, tails, second_stage_step0_tail)
+        };
+        let (base_f, _, _, _) = run_flow(None);
+        let (zero_f, zero_f_tel, zero_f_tails, _) = run_flow(zero_cfg);
+        let (_, pos_f_tel, pos_f_tails, second_reset_eval) = run_flow(pos_cfg);
+        assert_eq!(max_abs_diff(&base_f, &zero_f), 0.0);
+        assert_eq!(zero_f_tel.unwrap().skipped_steps, 0);
+        assert_eq!(zero_f_tails, 10);
+        let pos_f_tel = pos_f_tel.unwrap();
+        assert!(pos_f_tel.skipped_steps > 0);
+        assert_eq!(pos_f_tails, pos_f_tel.evaluated_steps as usize);
+        assert!(
+            second_reset_eval,
+            "second run_flow_sampler must reset cache"
+        );
+
+        // 2. run_av_curated_sampler: None vs 0.0 exact match, > 0.0 skips + resets at entry.
+        let av_init = crate::sampler::AvLatents {
+            video: x0.clone(),
+            audio: Array::from_slice(&[0.5f32, -1.0, 1.5, -0.25], &[1, 2, 2]),
+        };
+        let av_stack = crate::block_stack::MlxBlockStack::new(BlockStackLayout::single_group(
+            "mlx_av_wired",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::DoubleStream, 3),
+        ))
+        .unwrap();
+        let av_blocks = [0usize, 1, 2];
+        let run_av = |cfg| {
+            let tail_blocks = std::cell::Cell::new(0usize);
+            let mut stage2_step0_ran_tail = false;
+            let (out, tel) = with_step_cache(cfg, || {
+                let mut prog = |_: gen_core::Progress| {};
+                let step_fn =
+                    |av: &crate::sampler::AvLatents| -> Result<crate::sampler::AvLatents> {
+                        let mut inner = NoopBlockHooks;
+                        let mut hooks = StepCachePairBothBlockHooks::new(&mut inner);
+                        let ((v, a), _) = av_stack.run_resident(
+                            0,
+                            &av_blocks,
+                            &BlockStackConfig::resident_default(),
+                            &cancel,
+                            (av.video.clone(), av.audio.clone()),
+                            &mut hooks,
+                            |&idx, (v, a), _kv, _ctx| {
+                                if idx > 0 {
+                                    tail_blocks.set(tail_blocks.get() + 1);
+                                }
+                                Ok((
+                                    ops::add(&v, Array::from_f32(0.5))?,
+                                    ops::add(&a, Array::from_f32(0.25))?,
+                                ))
+                            },
+                        )?;
+                        Ok(crate::sampler::AvLatents { video: v, audio: a })
+                    };
+                let s1 = crate::sampler::run_av_curated_sampler(
+                    crate::sampler::SamplerRun {
+                        sampler_name: Some("euler"),
+                        sigmas: &sigmas,
+                        seed: 11,
+                        cancel: &cancel,
+                        on_progress: &mut prog,
+                    },
+                    av_init.clone(),
+                    |av, _t| step_fn(av),
+                )
+                .unwrap();
+                let mut idx2 = 0usize;
+                crate::sampler::run_av_curated_sampler(
+                    crate::sampler::SamplerRun {
+                        sampler_name: Some("euler"),
+                        sigmas: &sigmas,
+                        seed: 12,
+                        cancel: &cancel,
+                        on_progress: &mut prog,
+                    },
+                    s1,
+                    |av, _t| {
+                        let before = tail_blocks.get();
+                        let res = step_fn(av)?;
+                        if idx2 == 0 {
+                            stage2_step0_ran_tail = tail_blocks.get() > before;
+                        }
+                        idx2 += 1;
+                        Ok(res)
+                    },
+                )
+                .unwrap()
+            });
+            (out, tel, tail_blocks.get(), stage2_step0_ran_tail)
+        };
+        let (base_av, _, _, _) = run_av(None);
+        let (zero_av, zero_av_tel, _, _) = run_av(zero_cfg);
+        let (_, pos_av_tel, pos_av_tails, stage2_av_reset) = run_av(pos_cfg);
+        assert_eq!(max_abs_diff(&base_av.video, &zero_av.video), 0.0);
+        assert_eq!(max_abs_diff(&base_av.audio, &zero_av.audio), 0.0);
+        assert_eq!(zero_av_tel.unwrap().skipped_steps, 0);
+        let pos_av_tel = pos_av_tel.unwrap();
+        assert!(pos_av_tel.skipped_steps > 0);
+        assert_eq!(pos_av_tails, (pos_av_tel.evaluated_steps as usize) * 2);
+        assert!(
+            stage2_av_reset,
+            "second run_av_curated_sampler must reset cache at entry"
+        );
+
+        // 3. Multi-pass ChainedDenoise (MlxCuratedPassDriver::run_slice): 0.0 exact match + pass-boundary reset.
+        let chain_spec = ChainedDenoisePassesSpec::new(vec![
+            ChainedDenoisePassEntry {
+                steps: Some(4),
+                sampler: Some("euler".into()),
+                denoise: Some(1.0),
+                ..Default::default()
+            },
+            ChainedDenoisePassEntry {
+                steps: Some(4),
+                sampler: Some("euler".into()),
+                denoise: Some(1.0),
+                transition: Some(ChainedDenoiseTransitionMode::Continue),
+                ..Default::default()
+            },
+        ]);
+        let resolved = resolve_chained_denoise_plan(
+            "mlx_step_cache_chained",
+            &chain_spec,
+            99,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &ChainedDenoisePassDefaults::new(4, "euler", "normal"),
+            |pass_idx, _, _| {
+                if pass_idx == 0 {
+                    Ok(vec![1.0, 0.875, 0.75, 0.625, 0.5])
+                } else {
+                    Ok(vec![0.5, 0.375, 0.25, 0.125, 0.0])
+                }
+            },
+        )
+        .unwrap();
+        let runner_plan = ChainedPassRunnerPlan::compile_from_resolved(&resolved).unwrap();
+        let ms = FlowModelSampling::new(TimestepConvention::Sigma);
+        let run_chained = |cfg| {
+            let mut tails = 0usize;
+            let mut pass1_step0_eval = false;
+            let mut pass1_seen = 0usize;
+            let (out, tel) = with_step_cache(cfg, || {
+                let mut cb = crate::sampler::NoopMlxChainedPassCallbacks;
+                crate::sampler::run_mlx_chained_denoise_plan(
+                    &runner_plan,
+                    &ms,
+                    x0.clone(),
+                    false,
+                    &cancel,
+                    &[],
+                    &mut |_| {},
+                    &mut cb,
+                    |pass, x, _t| {
+                        let before = tails;
+                        let y = synthetic_single_step(x, 1.0, &mut tails)?;
+                        if pass.pass_index == 1 && pass1_seen == 0 {
+                            pass1_step0_eval = tails > before;
+                        }
+                        if pass.pass_index == 1 {
+                            pass1_seen += 1;
+                        }
+                        Ok(y)
+                    },
+                )
+                .unwrap()
+                .0
+            });
+            (out, tel, tails, pass1_step0_eval)
+        };
+        let (base_c, _, _, _) = run_chained(None);
+        let (zero_c, zero_c_tel, _, _) = run_chained(zero_cfg);
+        let (_, pos_c_tel, pos_c_tails, pass1_reset) = run_chained(pos_cfg);
+        assert_eq!(max_abs_diff(&base_c, &zero_c), 0.0);
+        assert_eq!(zero_c_tel.unwrap().skipped_steps, 0);
+        let pos_c_tel = pos_c_tel.unwrap();
+        assert!(pos_c_tel.skipped_steps > 0);
+        assert_eq!(pos_c_tails, pos_c_tel.evaluated_steps as usize);
+        assert!(
+            pass1_reset,
+            "MlxCuratedPassDriver::run_slice must reset cache at pass boundary (span.start == 0)"
+        );
     }
 }

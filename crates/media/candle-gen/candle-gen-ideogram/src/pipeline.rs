@@ -950,6 +950,9 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Tensor> for IdeogramEulerDriver<F>
     ) -> gen_core::Result<gen_core::BoundaryState<Tensor>> {
         self.support.validate_slice(&input, state)?;
         state.enter_slice(&input)?;
+        if input.span.start == 0 {
+            candle_gen::step_cache::reset_cache();
+        }
         let total_run = self.total_steps();
         if input.span.end > total_run {
             return Err(gen_core::Error::Unsupported(format!(
@@ -2137,6 +2140,172 @@ mod tests {
                     total: 4
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn ideogram_euler_driver_step_cache_zero_equivalence_skip_and_image_boundary_reset() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct StepCacheMockForward {
+            tail_calls: AtomicUsize,
+            second_image_step0_eval: AtomicBool,
+            in_second_image: AtomicBool,
+            second_image_calls: AtomicUsize,
+        }
+
+        impl IdeogramVelocityForward for StepCacheMockForward {
+            fn predict_cond(
+                &self,
+                z: &Tensor,
+                _t_val: f32,
+                _step_idx: usize,
+                _cancel: &CancelFlag,
+            ) -> CResult<Tensor> {
+                let before = self.tail_calls.load(Ordering::Relaxed);
+                let out = candle_gen::step_cache::run_single_stream(
+                    4,
+                    z.clone(),
+                    |x| x + 1.0,
+                    |x| {
+                        self.tail_calls.fetch_add(1, Ordering::Relaxed);
+                        x + 0.25
+                    },
+                    |e| e,
+                )?;
+                if self.in_second_image.load(Ordering::Relaxed)
+                    && self.second_image_calls.fetch_add(1, Ordering::Relaxed) == 0
+                {
+                    self.second_image_step0_eval.store(
+                        self.tail_calls.load(Ordering::Relaxed) > before,
+                        Ordering::Relaxed,
+                    );
+                }
+                Ok(out)
+            }
+
+            fn predict_uncond(
+                &self,
+                z: &Tensor,
+                _t_val: f32,
+                _step_idx: usize,
+                _cancel: &CancelFlag,
+            ) -> CResult<Option<Tensor>> {
+                let out = candle_gen::step_cache::run_single_stream(
+                    4,
+                    z.clone(),
+                    |x| x + 0.5,
+                    |x| {
+                        self.tail_calls.fetch_add(1, Ordering::Relaxed);
+                        x + 0.1
+                    },
+                    |e| e,
+                )?;
+                Ok(Some(out))
+            }
+        }
+
+        let num_steps = 5usize;
+        let run_from = 0usize;
+        let (mu, std) = preset_mu_std(num_steps);
+        let schedule = LogitNormalSchedule::for_resolution(512, 512, mu, std);
+        let si = make_step_intervals(num_steps);
+        let cancel = CancelFlag::new();
+        let z0 =
+            Tensor::from_slice(&[1.0f32, -0.5, 0.25, 2.0], (1, 1, 2, 2), &Device::Cpu).unwrap();
+
+        let run_two_images = |cfg: Option<gen_core::StepCacheConfig>| {
+            let driver = IdeogramEulerDriver::new(
+                "candle_ideogram_step_cache_test",
+                schedule,
+                si.clone(),
+                num_steps,
+                run_from,
+                4.0,
+                StepCacheMockForward {
+                    tail_calls: AtomicUsize::new(0),
+                    second_image_step0_eval: AtomicBool::new(false),
+                    in_second_image: AtomicBool::new(false),
+                    second_image_calls: AtomicUsize::new(0),
+                },
+            )
+            .unwrap();
+            let (out, tel) = candle_gen::step_cache::with_step_cache(cfg, || {
+                let mut s1 = DriverRunState::new();
+                let mut p1 = |_: Progress| {};
+                let mut h1 = StepHooks::new(&mut p1);
+                let out1 = run_candle_driver_slices(
+                    &driver,
+                    [SliceSpec::full(num_steps)],
+                    gen_core::BoundaryState::XSigma(z0.clone()),
+                    num_steps,
+                    1,
+                    &cancel,
+                    None,
+                    &mut s1,
+                    &mut h1,
+                    |_, out, _| Ok(out),
+                )
+                .unwrap();
+                let z1 = match out1 {
+                    gen_core::BoundaryState::XSigma(x) => x,
+                    _ => panic!("expected XSigma"),
+                };
+                driver
+                    .forward
+                    .in_second_image
+                    .store(true, Ordering::Relaxed);
+                let mut s2 = DriverRunState::new();
+                let mut p2 = |_: Progress| {};
+                let mut h2 = StepHooks::new(&mut p2);
+                let out2 = run_candle_driver_slices(
+                    &driver,
+                    [SliceSpec::full(num_steps)],
+                    gen_core::BoundaryState::XSigma(z1),
+                    num_steps,
+                    2,
+                    &cancel,
+                    None,
+                    &mut s2,
+                    &mut h2,
+                    |_, out, _| Ok(out),
+                )
+                .unwrap();
+                match out2 {
+                    gen_core::BoundaryState::XSigma(x) => x,
+                    _ => panic!("expected XSigma"),
+                }
+            });
+            (
+                out,
+                tel,
+                driver.forward.tail_calls.load(Ordering::Relaxed),
+                driver
+                    .forward
+                    .second_image_step0_eval
+                    .load(Ordering::Relaxed),
+            )
+        };
+
+        let (base, base_tel, base_tails, _) = run_two_images(None);
+        let (zero, zero_tel, zero_tails, _) =
+            run_two_images(Some(gen_core::StepCacheConfig::first_block_cache(0.0)));
+        let (_pos, pos_tel, pos_tails, second_img_reset) =
+            run_two_images(Some(gen_core::StepCacheConfig::first_block_cache(0.25)));
+
+        assert!(base_tel.is_none());
+        assert_eq!(base_tails, num_steps * 4);
+        assert!(candle_tensors_bit_equal(&base, &zero));
+        let zero_tel = zero_tel.unwrap();
+        assert_eq!(zero_tel.skipped_steps, 0);
+        assert_eq!(zero_tel.evaluated_steps, (num_steps * 4) as u32);
+        assert_eq!(zero_tails, num_steps * 4);
+        let pos_tel = pos_tel.unwrap();
+        assert!(pos_tel.skipped_steps > 0);
+        assert_eq!(pos_tails, pos_tel.evaluated_steps as usize);
+        assert!(
+            second_img_reset,
+            "second image run (span.start == 0) must reset step cache"
         );
     }
 }

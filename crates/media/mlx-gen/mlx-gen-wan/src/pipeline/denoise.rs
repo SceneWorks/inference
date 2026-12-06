@@ -237,6 +237,7 @@ pub fn denoise_approx(
     let grid = transformer.patch_grid(init_noise);
     let cache = build_cache(transformer, ctx_cond, ctx_uncond, grid)?;
 
+    mlx_gen::step_cache::reset_cache();
     let forward = WanMutForward::new(|latents: &Array, i: usize, t: f32| {
         mlx_gen::step_cache::begin_step(i, steps);
         // Declare the step to the feature cache before the forward: the step index lives here, in the
@@ -533,13 +534,15 @@ pub fn denoise_ti2v(
     let one_minus_mask = subtract(scalar(1.0), mask)?;
     let frozen = multiply(&one_minus_mask, z_img)?;
 
+    mlx_gen::step_cache::reset_cache();
     let driver = WanNativeDriver::new(
         "wan_native_ti2v",
         kind,
         num_train_timesteps,
         steps,
         shift,
-        |latents: &Array, _step: usize, t: f32| {
+        |latents: &Array, step: usize, t: f32| {
+            mlx_gen::step_cache::begin_step(step, steps);
             // Per-token timesteps: 0 for the first-frame tokens (frozen), `t` for the rest. (The 5B's
             // seq_len equals the patch count, so no padding is needed — matches the reference.)
             let t_tokens = multiply(mask_tokens, scalar(t))?;
@@ -586,5 +589,129 @@ pub fn denoise_ti2v(
             latent: latents, ..
         }
         | mlx_gen::gen_core::BoundaryState::RouteSpecific { state: latents, .. } => Ok(latents),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlx_gen::gen_core::StepCacheConfig;
+
+    /// Pure-synthetic weights-free verification of the `denoise_ti2v` `WanNativeDriver` seam:
+    /// verifies `reset_cache()` + `begin_step(step, steps)` resets per-step CFG branch slots so
+    /// cond/uncond branches reuse slots `0`/`1`, honors protected first/last steps, reproduces
+    /// exact uncached output at `threshold == 0.0`, and skips at `threshold > 0.0`.
+    #[test]
+    fn ti2v_native_driver_step_cache_branch_reuse_and_zero_threshold_equivalence() {
+        let steps = 6usize;
+        let cancel = CancelFlag::new();
+        let init_latents = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0], &[1, 2, 2]);
+        let frozen = Array::from_slice(&[0.5f32, 0.5, 0.0, 0.0], &[1, 2, 2]);
+        let mask = Array::from_slice(&[0.0f32, 0.0, 1.0, 1.0], &[1, 2, 2]);
+
+        let run_ti2v_driver = |cfg: Option<StepCacheConfig>| {
+            let cond_tails = std::cell::Cell::new(0usize);
+            let uncond_tails = std::cell::Cell::new(0usize);
+            let (out, tel) = mlx_gen::step_cache::with_step_cache(cfg, || {
+                mlx_gen::step_cache::reset_cache();
+                let driver = WanNativeDriver::new(
+                    "wan_native_ti2v_test",
+                    SolverKind::Euler,
+                    1000,
+                    steps,
+                    3.0,
+                    |latents: &Array, step: usize, _t: f32| {
+                        mlx_gen::step_cache::begin_step(step, steps);
+                        // Branch 0 (cond): slowly varying -> skips interior steps when threshold > 0.
+                        let cond = mlx_gen::step_cache::run_single_stream(
+                            4,
+                            latents.clone(),
+                            |h| Ok(add(&h, scalar(1.0 + 0.01 * step as f32))?),
+                            |h| {
+                                cond_tails.set(cond_tails.get() + 1);
+                                Ok(add(&h, scalar(0.2))?)
+                            },
+                        )?;
+                        // Branch 1 (uncond): wildly varying -> never skips, proves branch isolation.
+                        let uncond_delta = if step.is_multiple_of(2) { 0.5 } else { 4.0 };
+                        let uncond = mlx_gen::step_cache::run_single_stream(
+                            4,
+                            latents.clone(),
+                            |h| Ok(add(&h, scalar(uncond_delta))?),
+                            |h| {
+                                uncond_tails.set(uncond_tails.get() + 1);
+                                Ok(add(&h, scalar(0.1))?)
+                            },
+                        )?;
+                        Ok(mlx_gen::gen_core::guidance::cfg(
+                            &mlx_gen::MlxLatentOps,
+                            &cond,
+                            &uncond,
+                            5.0,
+                        )?)
+                    },
+                );
+                let mut state = mlx_gen::driver::DriverRunState::new();
+                let mut on_progress = |_: Progress| {};
+                let mut blend_hook = |_info: &mlx_gen::driver::DriverStepInfo, latents: Array| {
+                    let masked = multiply(&mask, &latents)
+                        .map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
+                    add(&frozen, &masked).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))
+                };
+                let mut hooks = mlx_gen::driver::StepHooks::new(&mut on_progress);
+                hooks.on_post_step = Some(&mut blend_hook);
+                let out = mlx_gen::driver::run_mlx_driver_slices(
+                    &driver,
+                    [mlx_gen::driver::SliceSpec::full(steps)],
+                    mlx_gen::gen_core::BoundaryState::XSigma(init_latents.clone()),
+                    steps,
+                    0,
+                    &cancel,
+                    None,
+                    &mut state,
+                    &mut hooks,
+                    |_, out, _| Ok(out),
+                )
+                .unwrap();
+                match out {
+                    mlx_gen::gen_core::BoundaryState::XSigma(x)
+                    | mlx_gen::gen_core::BoundaryState::CleanEstimate { latent: x, .. }
+                    | mlx_gen::gen_core::BoundaryState::RouteSpecific { state: x, .. } => x,
+                }
+            });
+            (out, tel, cond_tails.get(), uncond_tails.get())
+        };
+
+        let (base, base_tel, base_c, base_u) = run_ti2v_driver(None);
+        let (zero, zero_tel, zero_c, zero_u) =
+            run_ti2v_driver(Some(StepCacheConfig::first_block_cache(0.0)));
+        let (_pos, pos_tel, pos_c, pos_u) =
+            run_ti2v_driver(Some(StepCacheConfig::first_block_cache(0.2)));
+
+        assert!(base_tel.is_none());
+        assert_eq!((base_c, base_u), (steps, steps));
+        let diff = mlx_rs::ops::max(
+            mlx_rs::ops::abs(subtract(&base, &zero).unwrap()).unwrap(),
+            None,
+        )
+        .unwrap();
+        mlx_gen::exec_policy::materialize(&diff).unwrap();
+        assert_eq!(diff.item::<f32>(), 0.0);
+        let zero_tel = zero_tel.unwrap();
+        assert_eq!(zero_tel.skipped_steps, 0);
+        assert_eq!(zero_tel.evaluated_steps, (steps * 2) as u32);
+        assert_eq!((zero_c, zero_u), (steps, steps));
+
+        // With begin_step(step, steps): cond branch reuses slot 0 and skips interior steps
+        // (step 0 kept, steps 1..2 skip, step 3 forced by max_consecutive_skips=2, step 4 skip,
+        // step 5 kept => 3 cond evals + 3 cond skips), while uncond slot 1 always evaluates (6).
+        let pos_tel = pos_tel.unwrap();
+        assert_eq!(
+            pos_c, 3,
+            "cond branch must skip interior steps via begin_step"
+        );
+        assert_eq!(pos_u, steps, "uncond branch must remain isolated from cond");
+        assert_eq!(pos_tel.skipped_steps, 3);
+        assert_eq!(pos_tel.evaluated_steps, 9);
     }
 }

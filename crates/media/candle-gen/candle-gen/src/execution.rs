@@ -329,17 +329,23 @@ pub fn chained_denoise(report: gen_core::ChainedDenoiseExecutionReport) {
 /// capture scope; multiple stages in one request merge their counts.
 pub fn step_cache(telemetry: gen_core::StepCacheTelemetry) {
     observe(|attempt| {
-        match &mut attempt.step_cache {
-            Some(existing) => existing.merge(telemetry),
-            None => attempt.step_cache = Some(telemetry),
-        }
+        let merged = match &mut attempt.step_cache {
+            Some(existing) => {
+                existing.merge(telemetry);
+                *existing
+            }
+            None => {
+                attempt.step_cache = Some(telemetry);
+                telemetry
+            }
+        };
         attempt.policies.insert(
             "step_cache".into(),
             json!({
-                "strategy": telemetry.strategy.as_str(),
-                "threshold": telemetry.threshold,
-                "skipped_steps": telemetry.skipped_steps,
-                "evaluated_steps": telemetry.evaluated_steps,
+                "strategy": merged.strategy.as_str(),
+                "threshold": merged.threshold,
+                "skipped_steps": merged.skipped_steps,
+                "evaluated_steps": merged.evaluated_steps,
             }),
         );
     });

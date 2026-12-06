@@ -499,6 +499,77 @@ impl WanVaceGenerator {
             pipe.load_components()
         })?)
     }
+
+    fn generate_inner(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        crate::sc20686_observer::observe("process-start", 0, 0, 0);
+        self.validate(req)?;
+        if let Some(prepared) = &self.i2v_memory {
+            crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
+        }
+        let frames = req
+            .control_clip()
+            .map(|clip| clip.frames.len() as u32)
+            .ok_or_else(|| gen_core::Error::Msg("missing control clip".into()))?;
+        let (latent_frames, latent_height, latent_width) =
+            crate::wan14b::latent_dims(frames, req.width, req.height);
+        let reference_count = u32::try_from(
+            req.conditioning
+                .iter()
+                .filter(|conditioning| matches!(conditioning, Conditioning::Reference { .. }))
+                .count(),
+        )
+        .map_err(|_| gen_core::Error::Msg("too many reference images".into()))?;
+        let _campaign = crate::sc20686_observer::activate_requested(
+            &self.root,
+            &req.cancel,
+            MODEL_ID_VACE,
+            1,
+            frames,
+            req.width,
+            req.height,
+            latent_frames as u32,
+            latent_height as u32,
+            latent_width as u32,
+            &req.prompt,
+            req.guidance,
+            reference_count,
+        )
+        .map_err(|error| gen_core::Error::Msg(format!("campaign activation: {error}")))?;
+        let pipe = Pipeline::load(&self.root, &self.device);
+        let render_result = if crate::i2v_memory_strategy::staged(req) {
+            {
+                let mut cached = candle_gen::lock_recover(&self.components);
+                if cached.is_some() {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                    .map_err(gen_core::Error::from)?;
+                    drop(cached.take());
+                }
+            }
+            pipe.render_staged(req, on_progress)
+        } else {
+            let components = self.components(&pipe)?;
+            pipe.render(req, &components, on_progress)
+        };
+        let (frames, fps) = match render_result {
+            Ok(result) => result,
+            Err(error) => {
+                crate::sc20686_observer::observe_cancelled();
+                return Err(error.into());
+            }
+        };
+        crate::sc20686_observer::observe("post-run-release", 0, 0, 0);
+        Ok(GenerationOutput::Video {
+            frames,
+            fps,
+            audio: None,
+        })
+    }
 }
 
 impl Generator for WanVaceGenerator {
@@ -623,6 +694,19 @@ impl Generator for WanVaceGenerator {
         Ok(())
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        });
+        let mut report = gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -636,70 +720,10 @@ impl Generator for WanVaceGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        crate::sc20686_observer::observe("process-start", 0, 0, 0);
-        self.validate(req)?;
-        if let Some(prepared) = &self.i2v_memory {
-            crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
-        }
-        let frames = req
-            .control_clip()
-            .map(|clip| clip.frames.len() as u32)
-            .ok_or_else(|| gen_core::Error::Msg("missing control clip".into()))?;
-        let (latent_frames, latent_height, latent_width) =
-            crate::wan14b::latent_dims(frames, req.width, req.height);
-        let reference_count = u32::try_from(
-            req.conditioning
-                .iter()
-                .filter(|conditioning| matches!(conditioning, Conditioning::Reference { .. }))
-                .count(),
-        )
-        .map_err(|_| gen_core::Error::Msg("too many reference images".into()))?;
-        let _campaign = crate::sc20686_observer::activate_requested(
-            &self.root,
-            &req.cancel,
-            MODEL_ID_VACE,
-            1,
-            frames,
-            req.width,
-            req.height,
-            latent_frames as u32,
-            latent_height as u32,
-            latent_width as u32,
-            &req.prompt,
-            req.guidance,
-            reference_count,
-        )
-        .map_err(|error| gen_core::Error::Msg(format!("campaign activation: {error}")))?;
-        let pipe = Pipeline::load(&self.root, &self.device);
-        let render_result = if crate::i2v_memory_strategy::staged(req) {
-            {
-                let mut cached = candle_gen::lock_recover(&self.components);
-                if cached.is_some() {
-                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-                    )
-                    .map_err(gen_core::Error::from)?;
-                    drop(cached.take());
-                }
-            }
-            pipe.render_staged(req, on_progress)
-        } else {
-            let components = self.components(&pipe)?;
-            pipe.render(req, &components, on_progress)
-        };
-        let (frames, fps) = match render_result {
-            Ok(result) => result,
-            Err(error) => {
-                crate::sc20686_observer::observe_cancelled();
-                return Err(error.into());
-            }
-        };
-        crate::sc20686_observer::observe("post-run-release", 0, 0, 0);
-        Ok(GenerationOutput::Video {
-            frames,
-            fps,
-            audio: None,
+        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
         })
+        .0
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {

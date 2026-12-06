@@ -492,9 +492,9 @@ impl WanVaceTransformer {
         }
 
         // Main blocks driven by shared CandleBlockStack + VaceHintInjector (`SW-7007` / `SW-7008` / `SW-7440`).
-        let mut vace_hook =
-            VaceHintInjector::new(self.cfg.vace_layers.clone(), hints, scales.to_vec())
-                .map_err(|e| CoreError::Msg(e.to_string()))?;
+        let vace_hook = VaceHintInjector::new(self.cfg.vace_layers.clone(), hints, scales.to_vec())
+            .map_err(|e| CoreError::Msg(e.to_string()))?;
+        let mut step_cache_hook = candle_gen::step_cache::StepCacheSingleBlockHooks::new(vace_hook);
         let stack = CandleBlockStack::new(self.block_stack_layout())
             .map_err(|e| CoreError::Msg(e.to_string()))?;
         let (x, _) = if let Some(stream) = &self.block_stream {
@@ -511,7 +511,7 @@ impl WanVaceTransformer {
                 &BlockStackConfig::windowed(stream.window),
                 &stream.cancel,
                 x_tokens,
-                &mut vace_hook,
+                &mut step_cache_hook,
                 || Ok(stream.blocks_vb.clone()),
                 |vb, idx| Ok(Block::new(&self.cfg.base, vb.pp(idx))?),
                 |blk, state, _kv, _ctx| {
@@ -533,7 +533,7 @@ impl WanVaceTransformer {
                     &BlockStackConfig::resident_default(),
                     &cancel,
                     x_tokens,
-                    &mut vace_hook,
+                    &mut step_cache_hook,
                     |blk, state, _kv, ctx| {
                         let kv = &cross_kv.main_blocks[ctx.local_index];
                         Ok(blk.forward_prepared(&state, &temb6, kv, cos, sin)?)
@@ -876,12 +876,14 @@ pub fn denoise_vace_slice(
         .map(|context| transformer.prepare_cross_kv(context))
         .transpose()?;
 
+    candle_gen::step_cache::reset_cache();
     let driver = WanNativeDriver::new(
         "wan_candle_vace",
         sampler,
         total_steps,
         shift,
-        |latents: &Tensor, _step: usize, timestep: f64| -> CResult<Tensor> {
+        |latents: &Tensor, step: usize, timestep: f64| -> CResult<Tensor> {
+            candle_gen::step_cache::begin_step(step, total_steps);
             let cond = transformer
                 .forward_cached_prepared(latents, timestep, &control_emb, &pos_kv, scales, cos, sin)
                 .map_err(|err| crate::map_forward_err(err, cancel))?;
