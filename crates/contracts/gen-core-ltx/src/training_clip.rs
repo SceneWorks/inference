@@ -500,22 +500,34 @@ impl Ltx25ClipAssets {
         let ddconfig = block
             .pointer("/model/params/ddconfig")
             .ok_or_else(|| invalid("audio encoder is missing its ddconfig"))?;
-        let correct_rate = block
-            .pointer("/preprocessing/audio/sampling_rate")
-            .and_then(serde_json::Value::as_u64)
-            == Some(u64::from(LTX25_CLIP_AUDIO_RATE));
-        let correct_fft = block
-            .pointer("/preprocessing/stft/filter_length")
-            .and_then(serde_json::Value::as_u64)
-            == Some(FFT as u64);
-        let correct_hop = block
-            .pointer("/preprocessing/stft/hop_length")
-            .and_then(serde_json::Value::as_u64)
-            == Some(HOP as u64);
-        let correct_mels = ddconfig.get("mel_bins").and_then(serde_json::Value::as_u64)
-            == Some(ENCODER_MEL_BINS as u64);
-        if !(correct_rate && correct_fft && correct_hop && correct_mels) {
-            return Err(invalid("audio encoder configuration disagrees with the supported 16 kHz, FFT 1024, hop 160, 64-mel frontend"));
+        for (key, expected) in [
+            (
+                "/preprocessing/audio/sampling_rate",
+                u64::from(LTX25_CLIP_AUDIO_RATE),
+            ),
+            ("/preprocessing/stft/filter_length", FFT as u64),
+            ("/preprocessing/stft/win_length", FFT as u64),
+            ("/preprocessing/stft/hop_length", HOP as u64),
+            ("/preprocessing/mel/n_mel_channels", ENCODER_MEL_BINS as u64),
+            ("/preprocessing/mel/mel_fmin", 0),
+            (
+                "/preprocessing/mel/mel_fmax",
+                u64::from(LTX25_CLIP_AUDIO_RATE / 2),
+            ),
+            ("/model/params/ddconfig/mel_bins", ENCODER_MEL_BINS as u64),
+        ] {
+            if block.pointer(key).and_then(serde_json::Value::as_u64) != Some(expected) {
+                return Err(invalid(format!(
+                    "audio encoder metadata {key} must be {expected} for the canonical frontend"
+                )));
+            }
+        }
+        if block
+            .pointer("/preprocessing/audio/stereo")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            return Err(invalid("audio encoder metadata must declare stereo"));
         }
         check_clip_cancel(cancel)?;
         let video = gen_core::ArtifactSeal::pin_with_check(video, || check_clip_cancel(cancel))?;
