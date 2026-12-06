@@ -134,6 +134,7 @@ pub mod safetensors_stream;
 pub mod sampler;
 pub mod sc20686;
 pub mod scheduler;
+pub mod step_cache;
 pub mod text_sample;
 // Shared L2 text & vision encoder towers (SW-7004): T5/UMT5, CLIP text, and CLIP/OpenCLIP vision.
 pub mod towers;

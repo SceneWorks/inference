@@ -1304,13 +1304,15 @@ impl QwenImage21Transformer {
         }
         match &self.blocks {
             TransformerBlocks::Resident(blocks) => {
+                let mut hooks =
+                    candle_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
                 let (out, _) = stack.run_resident(
                     0,
                     blocks,
                     &stack_config,
                     cancel,
                     init,
-                    &mut NoopBlockHooks,
+                    &mut hooks,
                     |block, x, _kv, ctx| {
                         run_block(block, ctx.local_index, x, ctx.perturbation.is_active())
                     },
@@ -1324,6 +1326,8 @@ impl QwenImage21Transformer {
                 let streamed_cfg = stack_config
                     .with_window(Some(window))
                     .with_cancel_per_block(true);
+                let mut hooks =
+                    candle_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
                 let (out, _) = candle_gen::block_stack::run_streamed(
                     &stack,
                     &self.device,
@@ -1331,7 +1335,7 @@ impl QwenImage21Transformer {
                     &streamed_cfg,
                     cancel,
                     init,
-                    &mut NoopBlockHooks,
+                    &mut hooks,
                     || Ok(weights.clone()),
                     |view, index| {
                         Block::new(config, &view.pp(format!("transformer_blocks.{index}")))

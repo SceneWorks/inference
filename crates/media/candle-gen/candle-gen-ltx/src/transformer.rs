@@ -3983,6 +3983,7 @@ impl AvDiT {
         let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
             .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
         let (branch, policy) = perturbation.to_block_stack_policy();
+        let mut step_hooks = candle_gen::step_cache::StepCachePairBothBlockHooks::new(hooks);
         let ((vx, ax), diag) = match &self.blocks {
             AvBlocks::Resident(blocks) => {
                 let cfg = stack_config.unwrap_or_else(|| {
@@ -3997,7 +3998,7 @@ impl AvDiT {
                         &cfg,
                         &self.cancel,
                         (vx, ax),
-                        hooks,
+                        &mut step_hooks,
                         |block, (vx, ax), _kv, ctx| {
                             let attn_plan = AvAttentionPlan {
                                 run_self: ctx.perturbation.run_self_attention(),
@@ -4026,7 +4027,7 @@ impl AvDiT {
                     &cfg,
                     &self.cancel,
                     (vx, ax),
-                    hooks,
+                    &mut step_hooks,
                     || stream.open(),
                     |view: &mut VarBuilder<'static>, index| stream.materialize(view, index),
                     |block, (vx, ax), _kv, ctx| {
@@ -4419,6 +4420,9 @@ impl AvDiT {
                 let cfg = candle_gen::block_stack::BlockStackConfig::resident_default()
                     .with_branch(branch)
                     .with_perturbation(policy);
+                let mut hooks = candle_gen::step_cache::StepCacheSingleBlockHooks::new(
+                    candle_gen::block_stack::NoopBlockHooks,
+                );
                 let (out, _) = stack
                     .run_resident(
                         0,
@@ -4426,7 +4430,7 @@ impl AvDiT {
                         &cfg,
                         &self.cancel,
                         vx,
-                        &mut candle_gen::block_stack::NoopBlockHooks,
+                        &mut hooks,
                         |block, vx, _kv, ctx| {
                             let vx = block.self_and_text(
                                 &vx,
@@ -4449,6 +4453,9 @@ impl AvDiT {
                     .with_branch(branch)
                     .with_perturbation(policy)
                     .with_cancel_per_block(false);
+                let mut hooks = candle_gen::step_cache::StepCacheSingleBlockHooks::new(
+                    candle_gen::block_stack::NoopBlockHooks,
+                );
                 let (out, _) = candle_gen::block_stack::run_streamed(
                     &stack,
                     &self.device,
@@ -4456,7 +4463,7 @@ impl AvDiT {
                     &cfg,
                     &self.cancel,
                     vx,
-                    &mut candle_gen::block_stack::NoopBlockHooks,
+                    &mut hooks,
                     || stream.open(),
                     |view: &mut VarBuilder<'static>, index| stream.materialize(view, index),
                     |block, vx, _kv, ctx| {

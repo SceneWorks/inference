@@ -78,6 +78,10 @@ pub struct GenerationRequest {
     // --- Execution / memory / approximation ---
     pub memory: Option<GenerationMemory>,
     pub approximation: Option<ApproximationRequest>,
+    /// Explicit user-selected diffusion step caching (First-Block Cache / TeaCache,
+    /// `SW-7444` / `OPT-17`). OFF by default (`None`); separate from [`GenerationMemory`] and
+    /// NEVER auto-selected by admission or memory strategy planners.
+    pub step_cache: Option<crate::StepCacheConfig>,
 
     // --- Audio (Option; consumed by `Modality::Audio` models) ---
     pub audio: Option<AudioParams>,
@@ -134,6 +138,7 @@ impl Default for GenerationRequest {
             prompt_enhancement: PromptEnhancementSink::default(),
             memory: None,
             approximation: None,
+            step_cache: None,
             audio: None,
             features: FeatureParams::default(),
             extensions: FamilyExtensions::default(),
@@ -261,6 +266,7 @@ impl GenerationRequest {
             prompt_enhancement: _,
             memory: _,
             approximation: _,
+            step_cache,
             audio,
             features,
             extensions,
@@ -286,6 +292,12 @@ impl GenerationRequest {
             return Some(nonfinite);
         }
         if let Some(nonfinite) = features.first_nonfinite_float() {
+            return Some(nonfinite);
+        }
+        if let Some(nonfinite) = step_cache
+            .as_ref()
+            .and_then(crate::StepCacheConfig::first_nonfinite_float)
+        {
             return Some(nonfinite);
         }
 

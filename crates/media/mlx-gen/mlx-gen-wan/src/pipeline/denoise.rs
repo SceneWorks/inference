@@ -238,6 +238,7 @@ pub fn denoise_approx(
     let cache = build_cache(transformer, ctx_cond, ctx_uncond, grid)?;
 
     let forward = WanMutForward::new(|latents: &Array, i: usize, t: f32| {
+        mlx_gen::step_cache::begin_step(i, steps);
         // Declare the step to the feature cache before the forward: the step index lives here, in the
         // only loop that has one, so the cache never has to derive it from a timestep (sc-18322).
         if let Some(trunk_cache) = trunk.as_deref_mut() {

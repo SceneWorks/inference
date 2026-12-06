@@ -815,8 +815,12 @@ impl Generator for Flux2DevControl {
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
         }
-        self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
-            .map_err(Into::into)
+        let (report_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
+        });
+        let mut report = report_res?;
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {

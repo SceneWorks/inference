@@ -316,6 +316,7 @@ fn step_gate(
         return Err(gen_core::Error::Canceled);
     }
     let current = (sigmas.iter().filter(|&&s| s > sigma).count() as u32 + 1).min(total);
+    crate::step_cache::begin_step(current.saturating_sub(1) as usize, total as usize);
     on_progress(Progress::Step { current, total });
     // The progress callback is also the worker's phase-boundary cancellation seam. Re-check after
     // it returns so a cancel requested at `Step` stops before the next expensive model evaluation
@@ -818,6 +819,7 @@ pub fn run_curated_sampler_with_phase_transition_spans(
     let mut evaluations = 0u64;
 
     let mut out = latents;
+    crate::step_cache::reset_cache();
     for (phase, span) in spans.iter().enumerate() {
         if let Some(run) = phase_scope {
             run.begin_denoise_phase(phase).map_err(crate::Error::from)?;
@@ -2247,6 +2249,7 @@ where
                 if input.cancel.is_cancelled() {
                     return Err(gen_core::Error::Canceled);
                 }
+                crate::step_cache::begin_step(step, input.total_steps);
                 step_eval(&[cur]).map_err(gen_core::Error::from)?;
                 if !emitted_preview_for_step {
                     emitted_preview_for_step = true;

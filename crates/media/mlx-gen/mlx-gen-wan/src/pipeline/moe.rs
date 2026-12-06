@@ -75,6 +75,8 @@ pub fn denoise_expert_slice(
     if range.is_empty() {
         return Ok(());
     }
+    // Never carry cached block-0 / tail residuals across an MoE high→low expert swap.
+    mlx_gen::step_cache::reset_cache();
     let cache = build_cache(e.transformer, &e.ctx_cond, e.ctx_uncond.as_ref(), grid)?;
     let driver = WanNativeDriver::new(
         "wan_native_moe",
@@ -82,7 +84,10 @@ pub fn denoise_expert_slice(
         num_train_timesteps,
         total_steps,
         shift,
-        |x: &Array, _step: usize, t: f32| predict(e.transformer, x, t, &cache, e.guidance, y),
+        |x: &Array, step: usize, t: f32| {
+            mlx_gen::step_cache::begin_step(step, total_steps);
+            predict(e.transformer, x, t, &cache, e.guidance, y)
+        },
     );
     let (transition, history) = if range.start == 0 {
         (

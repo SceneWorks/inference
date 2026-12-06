@@ -195,6 +195,7 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Array> for IdeogramEulerDriver<F> 
             if input.cancel.is_cancelled() {
                 return Err(gen_core::Error::Canceled);
             }
+            mlx_gen::step_cache::begin_step(outer_step, input.total_steps);
             // Ideogram walks `i = num_run - 1` down to `run_from` (inverted clean-fraction).
             let i = self.num_run - 1 - outer_step;
             let t_val = self.schedule.eval(self.step_intervals[i + 1]);

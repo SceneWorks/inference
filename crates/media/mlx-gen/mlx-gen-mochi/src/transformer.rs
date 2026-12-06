@@ -1168,13 +1168,15 @@ impl MochiTransformer3DModel {
         let stack_config = BlockStackConfig::resident_default();
         let (hs, _enc_stream) = match &self.blocks {
             MochiBlocks::Resident(blocks) => {
+                let mut hooks =
+                    mlx_gen::step_cache::StepCachePairFirstBlockHooks::new(NoopBlockHooks);
                 let (out, diag) = stack.run_resident(
                     0,
                     blocks,
                     &stack_config,
                     cancel,
                     (hs, enc_stream),
-                    &mut NoopBlockHooks,
+                    &mut hooks,
                     |block, (h_in, e_in), _kv, _ctx| {
                         block.forward(&h_in, &e_in, &temb, &rope, &joint_mask)
                     },
@@ -1194,12 +1196,14 @@ impl MochiTransformer3DModel {
                     .with_window(Some(window))
                     .with_cancel_per_block(true);
                 let attn_budget = self.attn_budget;
+                let mut hooks =
+                    mlx_gen::step_cache::StepCachePairFirstBlockHooks::new(NoopBlockHooks);
                 let (out, diag) = stack.run_streamed(
                     0,
                     &streamed_cfg,
                     cancel,
                     (hs, enc_stream),
-                    &mut NoopBlockHooks,
+                    &mut hooks,
                     || stream.open(),
                     |view, index| stream.materialize(view, index, attn_budget),
                     |(h_state, e_state)| mlx_gen::exec_policy::materialize_all([h_state, e_state]),

@@ -884,7 +884,8 @@ impl Pipeline {
                     knobs.sampler,
                     steps,
                     shift,
-                    |latents: &Tensor, _step: usize, t: f64| -> CResult<Tensor> {
+                    |latents: &Tensor, step: usize, t: f64| -> CResult<Tensor> {
+                        candle_gen::step_cache::begin_step(step, steps);
                         let timestep_tokens = ti2v
                             .map(|conditioning| conditioning.mask_tokens.affine(t, 0.0))
                             .transpose()?;
@@ -1588,6 +1589,19 @@ impl Generator for WanGenerator {
         validate_dense_request(&self.descriptor, req)
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_with_observer(req, None, on_progress)
+        });
+        let mut report = gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -1608,8 +1622,12 @@ impl Generator for WanGenerator {
         }
         candle_gen::execution::capture_generation(self.descriptor(), req, on_progress, |progress| {
             record_wan_adapters(self.adapters.len());
-            self.generate_with_observer(req, observer, progress)
-                .map(gen_core::GenerationReport::from_output)
+            let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+                self.generate_with_observer(req, observer, progress)
+            });
+            let mut report = gen_core::GenerationReport::from_output(out?);
+            report.step_cache = step_cache;
+            Ok(report)
         })
     }
 
@@ -1618,7 +1636,10 @@ impl Generator for WanGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_with_observer(req, None, on_progress)
+        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_with_observer(req, None, on_progress)
+        })
+        .0
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {

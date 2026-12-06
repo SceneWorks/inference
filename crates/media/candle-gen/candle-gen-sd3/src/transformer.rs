@@ -1328,7 +1328,7 @@ impl Sd3Transformer {
         let (mut img, h, w) = self.pos_embed.forward(latent)?; // [B, h*w, inner]
                                                                // Run the whole DiT in the image stream's (loaded weight) dtype so every joint matmul agrees
                                                                // — the context arrives in f32 (aggregator) and must be cast to match (sc-7881, C6).
-        let mut txt = if let Some((_, base_id)) = self
+        let txt = if let Some((_, base_id)) = self
             .prepared_context_ids
             .iter()
             .find(|(id, _)| *id == context.id())
@@ -1353,6 +1353,9 @@ impl Sd3Transformer {
             } else {
                 streamed.device.clone()
             };
+            let mut hooks = candle_gen::step_cache::StepCachePairFirstBlockHooks::new(
+                candle_gen::block_stack::NoopBlockHooks,
+            );
             let ((out_img, _out_txt), _diag) = candle_gen::block_stack::run_streamed(
                 &streamed.stack,
                 &streamed.device,
@@ -1360,7 +1363,7 @@ impl Sd3Transformer {
                 &candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size),
                 cancel,
                 (img, txt),
-                &mut candle_gen::block_stack::NoopBlockHooks,
+                &mut hooks,
                 || candle_gen::mmap_var_builder(&streamed.files, streamed.dtype, &vb_device),
                 |vb, idx| {
                     let pre_only = self.cfg.context_pre_only_last && idx == self.cfg.num_layers - 1;
@@ -1381,12 +1384,24 @@ impl Sd3Transformer {
                 },
             )?;
             img = out_img;
-        } else {
-            for block in &self.blocks {
-                let (i, t) = block.forward(&img, &txt, &temb, scores_budget)?;
-                img = i;
-                txt = t;
-            }
+        } else if let Some((first_block, rest_blocks)) = self.blocks.split_first() {
+            img = candle_gen::step_cache::run_pair_primary(
+                self.blocks.len(),
+                img,
+                txt,
+                |cur_img, cur_txt| {
+                    Ok(first_block.forward(&cur_img, &cur_txt, &temb, scores_budget)?)
+                },
+                |mut cur_img, mut cur_txt| {
+                    for block in rest_blocks {
+                        let (i, t) = block.forward(&cur_img, &cur_txt, &temb, scores_budget)?;
+                        cur_img = i;
+                        cur_txt = t;
+                    }
+                    Ok(cur_img)
+                },
+                candle_gen::CandleError::from,
+            )?;
         }
 
         let img = self.norm_out.forward(&img, &temb)?;

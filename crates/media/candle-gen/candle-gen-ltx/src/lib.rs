@@ -2739,6 +2739,19 @@ impl Generator for LtxGenerator {
         Ok(())
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        });
+        let mut report = gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -2752,36 +2765,10 @@ impl Generator for LtxGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.validate(req)?;
-        let pipe = Pipeline::load(
-            &self.root,
-            &self.device,
-            self.gemma_override.clone(),
-            self.upsampler_override.clone(),
-        );
-        let execution = memory_strategy_2_5::transformer_execution_for_provider(
-            MODEL_ID,
-            req,
-            self.memory_strategy.as_ref(),
-            false,
-        )?;
-        let stage_residency = self.offload_policy == gen_core::OffloadPolicy::Sequential
-            || req.memory.as_ref().is_some_and(|m| m.stage_residency);
-        let (frames, fps, audio) = if stage_residency {
-            // Release any previously cached resident components before staged execution.
-            if candle_gen::lock_recover(&self.components).take().is_some() {
-                pipe.sync_device()?;
-            }
-            pipe.render_staged(req, &self.adapters, execution, on_progress)?
-        } else {
-            let key = LtxComponentsKey {
-                with_vae_encoder: needs_ltx_vae_encoder(req),
-                execution,
-            };
-            let components = self.components(&pipe, key, &req.cancel)?;
-            pipe.render(req, &components, on_progress)?
-        };
-        Ok(GenerationOutput::Video { frames, fps, audio })
+        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        })
+        .0
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -2816,6 +2803,45 @@ impl Generator for LtxGenerator {
             return Ok(None);
         };
         memory_strategy::prepare_execution(contract, tier, self.device.clone(), context)
+    }
+}
+
+impl LtxGenerator {
+    fn generate_inner(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.validate(req)?;
+        let pipe = Pipeline::load(
+            &self.root,
+            &self.device,
+            self.gemma_override.clone(),
+            self.upsampler_override.clone(),
+        );
+        let execution = memory_strategy_2_5::transformer_execution_for_provider(
+            MODEL_ID,
+            req,
+            self.memory_strategy.as_ref(),
+            false,
+        )?;
+        let stage_residency = self.offload_policy == gen_core::OffloadPolicy::Sequential
+            || req.memory.as_ref().is_some_and(|m| m.stage_residency);
+        let (frames, fps, audio) = if stage_residency {
+            // Release any previously cached resident components before staged execution.
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                pipe.sync_device()?;
+            }
+            pipe.render_staged(req, &self.adapters, execution, on_progress)?
+        } else {
+            let key = LtxComponentsKey {
+                with_vae_encoder: needs_ltx_vae_encoder(req),
+                execution,
+            };
+            let components = self.components(&pipe, key, &req.cancel)?;
+            pipe.render(req, &components, on_progress)?
+        };
+        Ok(GenerationOutput::Video { frames, fps, audio })
     }
 }
 
@@ -3622,6 +3648,19 @@ impl Generator for Ltx25Generator {
         Ok(())
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        });
+        let mut report = gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -3631,6 +3670,61 @@ impl Generator for Ltx25Generator {
     }
 
     fn generate(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        })
+        .0
+    }
+
+    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
+        self.memory_strategy.as_ref()
+    }
+
+    fn memory_strategy_safety_check(
+        &self,
+        context: &gen_core::MemoryRunContext,
+    ) -> gen_core::MemorySafetyDecision {
+        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
+            return if context.selection.strategy == gen_core::MemoryStrategy::Resident {
+                gen_core::MemorySafetyDecision::Accept
+            } else {
+                gen_core::MemorySafetyDecision::Reject {
+                    reason: format!(
+                        "{MODEL_25_ID}: loaded route has no CUDA memory-strategy contract"
+                    ),
+                }
+            };
+        };
+        let overlay = gen_core::adapter_stack_identity(&self.adapters);
+        memory_strategy_2_5::safety_check(contract, tier, overlay.as_deref(), context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
+            return Ok(None);
+        };
+        let overlay = gen_core::adapter_stack_identity(&self.adapters);
+        memory_strategy_2_5::prepare_execution(
+            contract,
+            tier,
+            overlay.as_deref(),
+            self.device.clone(),
+            context,
+        )
+    }
+}
+
+impl Ltx25Generator {
+    fn generate_inner(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
@@ -3689,48 +3783,6 @@ impl Generator for Ltx25Generator {
             pipe.render(req, &components, on_progress)?
         };
         Ok(GenerationOutput::Video { frames, fps, audio })
-    }
-
-    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
-        self.memory_strategy.as_ref()
-    }
-
-    fn memory_strategy_safety_check(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::MemorySafetyDecision {
-        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
-            return if context.selection.strategy == gen_core::MemoryStrategy::Resident {
-                gen_core::MemorySafetyDecision::Accept
-            } else {
-                gen_core::MemorySafetyDecision::Reject {
-                    reason: format!(
-                        "{MODEL_25_ID}: loaded route has no CUDA memory-strategy contract"
-                    ),
-                }
-            };
-        };
-        let overlay = gen_core::adapter_stack_identity(&self.adapters);
-        memory_strategy_2_5::safety_check(contract, tier, overlay.as_deref(), context)
-    }
-
-    fn prepare_memory_execution(
-        &self,
-        _request: &GenerationRequest,
-        context: &gen_core::MemoryRunContext,
-        _plan: Option<&gen_core::RenderPlan>,
-    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
-        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
-            return Ok(None);
-        };
-        let overlay = gen_core::adapter_stack_identity(&self.adapters);
-        memory_strategy_2_5::prepare_execution(
-            contract,
-            tier,
-            overlay.as_deref(),
-            self.device.clone(),
-            context,
-        )
     }
 }
 

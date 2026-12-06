@@ -388,10 +388,13 @@ impl Generator for Sd3Large {
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
         }
-        let output =
-            self.generate_planned_with_observer(req, plan, execution, observer, on_progress)?;
+        let (output_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
+        });
+        let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_mmdit")?;
+        report.step_cache = step_cache;
         Ok(report)
     }
 

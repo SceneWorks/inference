@@ -1370,6 +1370,9 @@ impl WanTransformer {
                 .to_dtype(DType::F32)?;
             let config = candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
             let cancel = candle_gen::gen_core::CancelFlag::default();
+            let mut hooks = candle_gen::step_cache::StepCacheSingleBlockHooks::new(
+                candle_gen::block_stack::NoopBlockHooks,
+            );
             let (hidden, _diag) = candle_gen::block_stack::run_streamed(
                 &streamed.stack,
                 &self.device,
@@ -1377,7 +1380,7 @@ impl WanTransformer {
                 &config,
                 &cancel,
                 tokens.clone(),
-                &mut candle_gen::block_stack::NoopBlockHooks,
+                &mut hooks,
                 || candle_gen::mmap_var_builder(&streamed.files, streamed.dtype, &self.device),
                 |vb, idx| {
                     let src = WeightSrc::dense(vb.clone());
@@ -1439,10 +1442,10 @@ impl WanTransformer {
                 )
             })?;
             self.run_blocks_streamed(stream, tokens.clone(), &temb6, context, cos, sin)?
-        } else {
-            let mut hidden = tokens.clone();
-            for (blk, kv) in self.blocks.iter().zip(&cross_kv.blocks) {
-                hidden = blk.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
+        } else if let Some(((first_blk, rest_blks), (first_kv, rest_kvs))) =
+            self.blocks.split_first().zip(cross_kv.blocks.split_first())
+        {
+            let sync_if_offload = || -> Result<()> {
                 // sc-12768: on the sequential-offload path, drain the stream after each block so the deep
                 // async denoise pipeline cannot race candle's churned cudarc caching pool (the freed TE /
                 // inactive-expert pages the next expert's weights + full-res activations reuse) — the
@@ -1457,8 +1460,27 @@ impl WanTransformer {
                         other => candle_gen::candle_core::Error::Msg(other.to_string()),
                     })?;
                 }
-            }
-            hidden
+                Ok(())
+            };
+            candle_gen::step_cache::run_single_stream(
+                self.blocks.len(),
+                tokens.clone(),
+                |h_in| {
+                    let h = first_blk.forward_prepared(&h_in, &temb6, first_kv, cos, sin)?;
+                    sync_if_offload()?;
+                    Ok(h)
+                },
+                |mut hidden| {
+                    for (blk, kv) in rest_blks.iter().zip(rest_kvs.iter()) {
+                        hidden = blk.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
+                        sync_if_offload()?;
+                    }
+                    Ok(hidden)
+                },
+                |e| e,
+            )?
+        } else {
+            tokens.clone()
         };
 
         // Head: norm_out (non-affine) modulated by scale_shift_table + temb.
@@ -1529,10 +1551,10 @@ impl WanTransformer {
                 )
             })?;
             self.run_blocks_streamed(stream, tokens, &temb6, context, cos, sin)?
-        } else {
-            let mut hidden = tokens;
-            for (block, kv) in self.blocks.iter().zip(&cross_kv.blocks) {
-                hidden = block.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
+        } else if let Some(((first_blk, rest_blks), (first_kv, rest_kvs))) =
+            self.blocks.split_first().zip(cross_kv.blocks.split_first())
+        {
+            let sync_if_offload = || -> Result<()> {
                 if self.bounded_offload {
                     candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                         &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
@@ -1542,8 +1564,27 @@ impl WanTransformer {
                         other => candle_gen::candle_core::Error::Msg(other.to_string()),
                     })?;
                 }
-            }
-            hidden
+                Ok(())
+            };
+            candle_gen::step_cache::run_single_stream(
+                self.blocks.len(),
+                tokens,
+                |h_in| {
+                    let h = first_blk.forward_prepared(&h_in, &temb6, first_kv, cos, sin)?;
+                    sync_if_offload()?;
+                    Ok(h)
+                },
+                |mut hidden| {
+                    for (block, kv) in rest_blks.iter().zip(rest_kvs.iter()) {
+                        hidden = block.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
+                        sync_if_offload()?;
+                    }
+                    Ok(hidden)
+                },
+                |e| e,
+            )?
+        } else {
+            tokens
         };
 
         let head_mod = self
@@ -1569,6 +1610,7 @@ impl WanTransformer {
     ) -> Result<Tensor> {
         let stack = CandleBlockStack::new(self.block_stack_layout())
             .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+        let mut hooks = candle_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
         let (out, _) = candle_gen::block_stack::run_streamed(
             &stack,
             &self.device,
@@ -1576,7 +1618,7 @@ impl WanTransformer {
             &BlockStackConfig::windowed(stream.window),
             &stream.cancel,
             hidden,
-            &mut NoopBlockHooks,
+            &mut hooks,
             || Ok(stream.blocks_vb.clone()),
             |vb, idx| Ok(Block::build(&self.cfg, WeightSrc::dense(vb.pp(idx)))?),
             |blk, state, _kv, _ctx| {

@@ -1251,7 +1251,7 @@ impl Flux2Transformer {
         // VACE control hints (sc-2292): computed once from the post-embedder image+caption streams,
         // before the base double-block loop (the fork's `forward_control`), then injected via the
         // shared `ControlNetResidualInjector` (`SW-7008` / `COMP-5`).
-        let mut ctrl_injector = match control {
+        let ctrl_injector = match control {
             Some((branch, cc, scale)) => {
                 let hints = branch.forward_control_with_attention(
                     &img,
@@ -1308,6 +1308,20 @@ impl Flux2Transformer {
             None => None,
         };
 
+        let ctrl_is_inert = ctrl_injector.is_inert();
+        let mut step_cache_hooks =
+            mlx_gen::step_cache::StepCacheDeferredTailPairSecondHooks::new(MlxPostBlockHook::new(
+                move |(txt, mut img): (Array, Array), ctx| -> Result<(Array, Array)> {
+                    let idx = ctx.local_index;
+                    if !ctrl_is_inert {
+                        img = ctrl_injector.apply_to_hidden(idx, img)?;
+                    }
+                    if mem.evaluates_after_block(idx) {
+                        mlx_gen::exec_policy::materialize_all([&img, &txt])?;
+                    }
+                    Ok((txt, img))
+                },
+            ));
         let (txt, img) = match (effective_window, &stack, double_group) {
             (_, None, _) | (_, _, None) => (txt, img),
             (None, Some(stack), Some(double_group)) => {
@@ -1331,7 +1345,8 @@ impl Flux2Transformer {
                         ctx.perturbation.is_active().then_some(target_seq),
                     )
                 };
-                if ctrl_injector.is_inert() && mem.eval_cadence.is_none() {
+                if !mlx_gen::step_cache::is_active() && ctrl_is_inert && mem.eval_cadence.is_none()
+                {
                     let (out, _) = stack.run_resident(
                         double_group,
                         &self.double_blocks,
@@ -1342,35 +1357,14 @@ impl Flux2Transformer {
                         run_double,
                     )?;
                     out
-                } else if mem.eval_cadence.is_none() {
-                    let (out, _) = stack.run_resident(
-                        double_group,
-                        &self.double_blocks,
-                        &stack_config,
-                        &cancel,
-                        (txt, img),
-                        &mut ctrl_injector,
-                        run_double,
-                    )?;
-                    out
                 } else {
-                    let mut post_hook = MlxPostBlockHook::new(
-                        |(txt, mut img): (Array, Array), ctx| -> Result<(Array, Array)> {
-                            let idx = ctx.local_index;
-                            img = ctrl_injector.apply_to_hidden(idx, img)?;
-                            if mem.evaluates_after_block(idx) {
-                                mlx_gen::exec_policy::materialize_all([&img, &txt])?;
-                            }
-                            Ok((txt, img))
-                        },
-                    );
                     let (out, _) = stack.run_resident(
                         double_group,
                         &self.double_blocks,
                         &stack_config,
                         &cancel,
                         (txt, img),
-                        &mut post_hook,
+                        &mut step_cache_hooks,
                         run_double,
                     )?;
                     out
@@ -1409,7 +1403,7 @@ impl Flux2Transformer {
                         ctx.perturbation.is_active().then_some(target_seq),
                     )
                 };
-                if ctrl_injector.is_inert() {
+                if !mlx_gen::step_cache::is_active() && ctrl_is_inert {
                     let (out, _) = stack.run_streamed(
                         double_group,
                         &streamed_cfg,
@@ -1431,7 +1425,7 @@ impl Flux2Transformer {
                         &streamed_cfg,
                         cancel,
                         (txt, img),
-                        &mut ctrl_injector,
+                        &mut step_cache_hooks,
                         || source.open(),
                         |view, idx| source.materialize_double(view, idx),
                         |(txt, img)| {
@@ -1445,81 +1439,21 @@ impl Flux2Transformer {
             }
         };
 
-        let txt_seq = txt.shape()[1];
-        let hidden = concatenate_axis(&[&txt, &img], 1)?;
-        let ms = self.mod_single.forward(&temb)?;
-        let hidden = match (effective_window, &stack, single_group) {
-            (_, None, _) | (_, _, None) => hidden,
-            (None, Some(stack), Some(single_group)) => {
-                let cancel = mlx_gen::CancelFlag::default();
-                let run_single = |block: &SingleBlock,
-                                  hidden: Array,
-                                  _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
-                                  ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
-                 -> Result<Array> {
-                    let idx = ctx.local_index;
-                    block.forward(
-                        &hidden,
-                        &ms[0],
-                        &cos,
-                        &sin,
-                        cache.map(|c| (c, idx)),
-                        attention_plan,
-                        ctx.perturbation
-                            .is_active()
-                            .then_some((txt_seq, target_seq)),
-                    )
-                };
-                if mem.eval_cadence.is_none() {
-                    let (out, _) = stack.run_resident(
-                        single_group,
-                        &self.single_blocks,
-                        &stack_config,
-                        &cancel,
-                        hidden,
-                        &mut NoopBlockHooks,
-                        run_single,
-                    )?;
-                    out
-                } else {
-                    let mut post_hook = MlxPostBlockHook::new(|hidden: Array, ctx| {
-                        if mem.evaluates_after_block(ctx.local_index) {
-                            mlx_gen::exec_policy::materialize(&hidden)?;
-                        }
-                        Ok(hidden)
-                    });
-                    let (out, _) = stack.run_resident(
-                        single_group,
-                        &self.single_blocks,
-                        &stack_config,
-                        &cancel,
-                        hidden,
-                        &mut post_hook,
-                        run_single,
-                    )?;
-                    out
-                }
-            }
-            (Some((size, cancel)), Some(stack), Some(single_group)) => {
-                let source = self.block_stream.as_ref().ok_or_else(|| {
-                    Error::Unsupported("flux2: no snapshot-backed block stream".to_owned())
-                })?;
-                let streamed_cfg = stack_config
-                    .with_window(Some(size))
-                    .with_cancel_per_block(false);
-                let (out, _) = stack.run_streamed(
-                    single_group,
-                    &streamed_cfg,
-                    cancel,
-                    hidden,
-                    &mut NoopBlockHooks,
-                    || source.open(),
-                    |view, idx| source.materialize_single(view, idx),
-                    |hidden| {
-                        mlx_gen::exec_policy::materialize(hidden)?;
-                        source.verify_materialized_window()
-                    },
-                    |block, hidden, _kv, ctx| {
+        let hidden = if step_cache_hooks.was_skipped() {
+            img
+        } else {
+            let txt_seq = txt.shape()[1];
+            let hidden = concatenate_axis(&[&txt, &img], 1)?;
+            let ms = self.mod_single.forward(&temb)?;
+            let hidden = match (effective_window, &stack, single_group) {
+                (_, None, _) | (_, _, None) => hidden,
+                (None, Some(stack), Some(single_group)) => {
+                    let cancel = mlx_gen::CancelFlag::default();
+                    let run_single = |block: &SingleBlock,
+                                      hidden: Array,
+                                      _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
+                                      ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
+                     -> Result<Array> {
                         let idx = ctx.local_index;
                         block.forward(
                             &hidden,
@@ -1532,22 +1466,89 @@ impl Flux2Transformer {
                                 .is_active()
                                 .then_some((txt_seq, target_seq)),
                         )
-                    },
-                )?;
-                out
-            }
-        };
+                    };
+                    if mem.eval_cadence.is_none() {
+                        let (out, _) = stack.run_resident(
+                            single_group,
+                            &self.single_blocks,
+                            &stack_config,
+                            &cancel,
+                            hidden,
+                            &mut NoopBlockHooks,
+                            run_single,
+                        )?;
+                        out
+                    } else {
+                        let mut post_hook = MlxPostBlockHook::new(|hidden: Array, ctx| {
+                            if mem.evaluates_after_block(ctx.local_index) {
+                                mlx_gen::exec_policy::materialize(&hidden)?;
+                            }
+                            Ok(hidden)
+                        });
+                        let (out, _) = stack.run_resident(
+                            single_group,
+                            &self.single_blocks,
+                            &stack_config,
+                            &cancel,
+                            hidden,
+                            &mut post_hook,
+                            run_single,
+                        )?;
+                        out
+                    }
+                }
+                (Some((size, cancel)), Some(stack), Some(single_group)) => {
+                    let source = self.block_stream.as_ref().ok_or_else(|| {
+                        Error::Unsupported("flux2: no snapshot-backed block stream".to_owned())
+                    })?;
+                    let streamed_cfg = stack_config
+                        .clone()
+                        .with_window(Some(size))
+                        .with_cancel_per_block(false);
+                    let (out, _) = stack.run_streamed(
+                        single_group,
+                        &streamed_cfg,
+                        cancel,
+                        hidden,
+                        &mut NoopBlockHooks,
+                        || source.open(),
+                        |view, idx| source.materialize_single(view, idx),
+                        |hidden| {
+                            mlx_gen::exec_policy::materialize(hidden)?;
+                            source.verify_materialized_window()
+                        },
+                        |block, hidden, _kv, ctx| {
+                            let idx = ctx.local_index;
+                            block.forward(
+                                &hidden,
+                                &ms[0],
+                                &cos,
+                                &sin,
+                                cache.map(|c| (c, idx)),
+                                attention_plan,
+                                ctx.perturbation
+                                    .is_active()
+                                    .then_some((txt_seq, target_seq)),
+                            )
+                        },
+                    )?;
+                    out
+                }
+            };
 
-        // Keep only the image tokens.
-        let total_seq = hidden.shape()[1];
-        if total_seq < txt_seq {
-            return Err(Error::Msg(format!(
-                "flux2: combined sequence length {total_seq} is shorter than the text sequence {txt_seq}"
-            )));
-        }
-        // Drop the text prefix: keep the contiguous image tail `[txt_seq, total)` via a split boundary,
-        // not an arange gather (F-111).
-        let hidden = hidden.split_axis(&[txt_seq], 1)?.swap_remove(1);
+            // Keep only the image tokens.
+            let total_seq = hidden.shape()[1];
+            if total_seq < txt_seq {
+                return Err(Error::Msg(format!(
+                    "flux2: combined sequence length {total_seq} is shorter than the text sequence {txt_seq}"
+                )));
+            }
+            // Drop the text prefix: keep the contiguous image tail `[txt_seq, total)` via a split boundary,
+            // not an arange gather (F-111).
+            let img_out = hidden.split_axis(&[txt_seq], 1)?.swap_remove(1);
+            step_cache_hooks.capture_final(&img_out)?;
+            img_out
+        };
         let hidden = self.norm_out(&hidden, &temb)?;
         self.proj_out.forward(&hidden)
     }

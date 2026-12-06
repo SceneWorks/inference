@@ -506,6 +506,7 @@ impl AvDiT {
         let (va, aa) = (vp.args(video_mask), ap.args(audio_mask));
         let stack = mlx_gen::block_stack::MlxBlockStack::new(self.block_stack_layout())?;
         let (branch, policy) = perturbation.to_block_stack_policy();
+        let mut step_hooks = mlx_gen::step_cache::StepCachePairBothBlockHooks::new(hooks);
         let ((vx, ax), diag) = match &self.blocks {
             AvBlocks::Resident(blocks) => {
                 let cfg = stack_config.unwrap_or_else(|| {
@@ -519,7 +520,7 @@ impl AvDiT {
                     &cfg,
                     &self.cancel,
                     (vx0, ax0),
-                    hooks,
+                    &mut step_hooks,
                     |block, (vx, ax), _kv, ctx| {
                         let plan = AvAttentionPlan {
                             run_self: ctx.perturbation.run_self_attention(),
@@ -545,7 +546,7 @@ impl AvDiT {
                     &cfg,
                     &self.cancel,
                     (vx0, ax0),
-                    hooks,
+                    &mut step_hooks,
                     || stream.open(),
                     |view, index| stream.materialize(view, index),
                     |block, (vx, ax), _kv, ctx| {
@@ -648,13 +649,16 @@ impl AvDiT {
                 let cfg = mlx_gen::block_stack::BlockStackConfig::resident_default()
                     .with_branch(branch)
                     .with_perturbation(policy);
+                let mut hooks = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(
+                    mlx_gen::block_stack::NoopBlockHooks,
+                );
                 let (out, _) = stack.run_resident(
                     0,
                     blocks,
                     &cfg,
                     &self.cancel,
                     vp.x.clone(),
-                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    &mut hooks,
                     |block, vx, _kv, ctx| {
                         let run_self = ctx.perturbation.run_self_attention();
                         block.forward_video_only_controlled(&vx, &va, run_self, adapter_scales)
@@ -668,12 +672,15 @@ impl AvDiT {
                     .with_branch(branch)
                     .with_perturbation(policy)
                     .with_cancel_per_block(false);
+                let mut hooks = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(
+                    mlx_gen::block_stack::NoopBlockHooks,
+                );
                 let (out, _) = stack.run_streamed_state(
                     0,
                     &cfg,
                     &self.cancel,
                     vp.x.clone(),
-                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    &mut hooks,
                     || stream.open(),
                     |view, index| stream.materialize(view, index),
                     |block, vx, _kv, ctx| {

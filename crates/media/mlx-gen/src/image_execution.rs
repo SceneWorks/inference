@@ -25,6 +25,7 @@ struct Observations {
     choices: BTreeMap<String, ExecutionFact>,
     unavailable: Option<ExecutionUnavailable>,
     chained_denoise: Option<crate::gen_core::ChainedDenoiseExecutionReport>,
+    step_cache: Option<crate::gen_core::StepCacheTelemetry>,
 }
 
 #[derive(Clone, Default)]
@@ -161,6 +162,29 @@ pub fn chained_denoise(report: crate::gen_core::ChainedDenoiseExecutionReport) {
     });
 }
 
+/// Record optional diffusion step-cache execution telemetry (`SW-7444` / `OPT-17`).
+/// Attached automatically to [`crate::gen_core::GenerationReport::step_cache`] when running
+/// inside [`complete_image_report_attempt`]; multiple stages in one request merge their counts.
+pub fn step_cache(telemetry: crate::gen_core::StepCacheTelemetry) {
+    CURRENT.with(|current| {
+        if let Some(observed) = current.borrow_mut().as_mut() {
+            match &mut observed.step_cache {
+                Some(existing) => existing.merge(telemetry),
+                None => observed.step_cache = Some(telemetry),
+            }
+            observed.policies.insert(
+                "step_cache".into(),
+                json!({
+                    "strategy": telemetry.strategy.as_str(),
+                    "threshold": telemetry.threshold,
+                    "skipped_steps": telemetry.skipped_steps,
+                    "evaluated_steps": telemetry.evaluated_steps,
+                }),
+            );
+        }
+    });
+}
+
 /// Preserve the provider's artifacts, warnings and other rich output fields in the same attempt.
 pub fn complete_image_report_attempt(
     descriptor: &ModelDescriptor,
@@ -191,6 +215,9 @@ pub fn complete_image_report_attempt(
     }
     if generation.chained_denoise.is_none() {
         generation.chained_denoise = observed.chained_denoise.take();
+    }
+    if generation.step_cache.is_none() {
+        generation.step_cache = observed.step_cache.take();
     }
     let execution = observed.finish(descriptor, generation.output.as_ref())?;
     CompletedGeneration::new(generation, execution, descriptor)

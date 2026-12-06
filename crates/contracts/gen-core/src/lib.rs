@@ -182,6 +182,7 @@ pub use load_activity::{
 };
 pub mod safetensors_shards;
 pub mod sampling;
+pub mod step_cache;
 pub mod stored_ggml;
 pub mod text_embed;
 pub mod tier_integrity;
@@ -497,6 +498,12 @@ pub use runtime::{
     Yue2ComputePolicy, BASE_SNAPSHOT_COMPONENT, COMFYUI_TEXT_ENCODER_COMPONENT,
     COMFYUI_VAE_COMPONENT, KREA_CONVROT_DIT_COMPONENT, LTX_SPATIAL_UPSCALER_COMPONENT,
     VAE_COMPONENT,
+};
+pub use step_cache::{
+    StepCacheConfig, StepCacheDecision, StepCachePolicyTracker, StepCacheStrategy,
+    StepCacheTelemetry, DEFAULT_STEP_CACHE_FIRST_STEPS_TO_KEEP,
+    DEFAULT_STEP_CACHE_LAST_STEPS_TO_KEEP, DEFAULT_STEP_CACHE_MAX_CONSECUTIVE_SKIPS,
+    STEP_CACHE_REL_L1_EPS,
 };
 pub use text_embed::{TextEmbedder, TextEmbedderDescriptor};
 pub use tier_integrity::{control_branch_tier, is_above_selected_tier};

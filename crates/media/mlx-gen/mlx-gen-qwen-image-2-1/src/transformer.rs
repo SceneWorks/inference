@@ -1304,13 +1304,14 @@ impl QwenImage21Transformer {
             transformer_window.or_else(|| self.block_stream.as_ref().map(|_| num_blocks));
         match effective_window {
             None => {
+                let mut hooks = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
                 let (out, _) = stack.run_resident(
                     0,
                     &self.blocks,
                     &stack_config,
                     cancel,
                     init,
-                    &mut NoopBlockHooks,
+                    &mut hooks,
                     |block, x, _kv, ctx| {
                         run_block(block, ctx.local_index, x, ctx.perturbation.is_active())
                     },
@@ -1327,12 +1328,13 @@ impl QwenImage21Transformer {
                 let streamed_cfg = stack_config
                     .with_window(Some(window.max(1)))
                     .with_cancel_per_block(false);
+                let mut hooks = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
                 let (out, _) = stack.run_streamed_state(
                     0,
                     &streamed_cfg,
                     cancel,
                     init,
-                    &mut NoopBlockHooks,
+                    &mut hooks,
                     || stream.open(),
                     |view, index| stream.materialize(view, index),
                     |block, x, _kv, ctx| {

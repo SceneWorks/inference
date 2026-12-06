@@ -1694,12 +1694,15 @@ impl WanTransformer {
                 })?;
                 let stack = stream.block_stack()?;
                 let config = mlx_gen::block_stack::BlockStackConfig::windowed(*window);
+                let mut hooks = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(
+                    mlx_gen::block_stack::NoopBlockHooks,
+                );
                 let (out, _diag) = stack.run_streamed(
                     0,
                     &config,
                     cancel,
                     x,
-                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    &mut hooks,
                     || stream.open(),
                     |view, index| stream.materialize(view, index),
                     |state: &Array| {
@@ -1720,10 +1723,22 @@ impl WanTransformer {
                 return Ok(out);
             }
             match prune {
-                // The pre-sc-18322 block loop, unchanged.
+                // The pre-sc-18322 block loop, unchanged when step_cache is inactive.
                 None => {
-                    for (block, kv) in self.blocks.iter().zip(cross_kv.iter()) {
-                        x = block.forward(&x, e0, kv, cos, sin)?;
+                    if let Some(((first_block, rest_blocks), (first_kv, rest_kvs))) =
+                        self.blocks.split_first().zip(cross_kv.split_first())
+                    {
+                        x = mlx_gen::step_cache::run_single_stream(
+                            self.blocks.len(),
+                            x,
+                            |h_in| first_block.forward(&h_in, e0, first_kv, cos, sin),
+                            |mut h| {
+                                for (block, kv) in rest_blocks.iter().zip(rest_kvs.iter()) {
+                                    h = block.forward(&h, e0, kv, cos, sin)?;
+                                }
+                                Ok(h)
+                            },
+                        )?;
                     }
                 }
                 Some(pruner) => {

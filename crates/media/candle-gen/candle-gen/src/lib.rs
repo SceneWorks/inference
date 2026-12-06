@@ -308,6 +308,7 @@ pub use candle_layers::cuda_arch;
 // synchronize that has no MLX counterpart because MLX has no driver/pool split.
 pub mod block_stack;
 pub mod block_window;
+pub mod step_cache;
 pub use block_window::BlockPlan;
 
 // Snapshot-read architecture axes shared by every provider's `MemoryArchitectureFacts` (epic

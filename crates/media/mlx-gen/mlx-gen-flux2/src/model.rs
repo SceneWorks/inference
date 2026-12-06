@@ -1056,17 +1056,21 @@ impl Generator for Flux2 {
         let snapshot_root = match &self.loaded_spec.weights {
             WeightsSource::Dir(root) | WeightsSource::File(root) => root.as_path(),
         };
-        mlx_gen::sc20686::observe_generation(
-            snapshot_root,
-            &req.cancel,
-            self.descriptor.id,
-            || mlx_gen::sc20686::RequestFacts::from_request(req),
-            on_progress,
-            |on_progress| {
-                self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
-            },
-        )
-        .map_err(Into::into)
+        let (report_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::sc20686::observe_generation(
+                snapshot_root,
+                &req.cancel,
+                self.descriptor.id,
+                || mlx_gen::sc20686::RequestFacts::from_request(req),
+                on_progress,
+                |on_progress| {
+                    self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
+                },
+            )
+        });
+        let mut report = report_res?;
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
