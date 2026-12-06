@@ -67,6 +67,7 @@ use crate::generate::{
 use crate::inventory::{Closure, Component, ComponentId, VaeVariant};
 use crate::latent::AcousticLatents;
 use crate::license::{self, Authorization, IntendedUse};
+use crate::model::{LayerResidency, Yue2WeightResidency};
 use crate::nar::{
     synthesize as nar_synthesize, NarOptions, QueryTile, SongNoise, Synthesis, SynthesisHooks,
     SynthesisObserver, SynthesisRequest, Yue2Nar,
@@ -368,15 +369,16 @@ impl EngineHooks<'_> {
 /// The effective-configuration keys that record memory controls ([`EngineOptions`]). None
 /// changes a result, so no run, stage or cached-decode identity binds them
 /// ([`Yue2Engine::identity_config`]); `config.json` records them.
-pub const MEMORY_CONFIG_KEYS: [&str; 5] = [
+pub const MEMORY_CONFIG_KEYS: [&str; 6] = [
     "offload_ar",
     "query_tile",
+    "layer_residency",
     "vae_decode",
     "vae_core_frames",
     "vae_halo_frames",
 ];
 
-/// Memory controls of the engine. Neither changes a result (they are recorded in the effective
+/// Memory controls of the engine. None changes a result (they are recorded in the effective
 /// configuration, not in any identity — see [`MEMORY_CONFIG_KEYS`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineOptions {
@@ -384,14 +386,17 @@ pub struct EngineOptions {
     pub nar: NarOptions,
     /// Decode tiling.
     pub decode: DecodeOptions,
+    /// MoT decoder layer residency (`OPT-20`: resident or host-streamed bounded window).
+    pub layer_residency: LayerResidency,
 }
 
 impl Default for EngineOptions {
-    /// Upstream's off-CUDA acoustic defaults and the production decode tiling.
+    /// Upstream's off-CUDA acoustic defaults, production decode tiling, and resident MoT layers.
     fn default() -> Self {
         Self {
             nar: NarOptions::default(),
             decode: DecodeOptions::production(),
+            layer_residency: LayerResidency::Resident,
         }
     }
 }
@@ -754,6 +759,13 @@ impl Yue2Engine {
     ) -> gen_core::Result<Self> {
         check_stage_compute(compute_policy, dtype, vae_dtype, device, precision.ar)?;
         if precision.ar == ArPrecision::Fp8 {
+            if options.layer_residency.is_host_streamed() {
+                return Err(gen_core::Error::Unsupported(
+                    "yue2: experimental FP8 AR mode cannot be combined with host-streamed layer \
+                     residency"
+                        .into(),
+                ));
+            }
             fp8::check_fp8_request(precision.tier.unwrap_or(Tier::Bf16), dtype, device)?;
         }
         let authorization = license::authorize(
@@ -766,7 +778,13 @@ impl Yue2Engine {
             crate::tokenizer::TokenizerError::Asset(a) => gen_core::Error::from(a),
             other => msg(other),
         })?;
-        let mut nar = Yue2Nar::load_tier(dirs, precision.tier, dtype, device)?;
+        let mut nar = Yue2Nar::load_tier_with_residency(
+            dirs,
+            precision.tier,
+            dtype,
+            device,
+            options.layer_residency,
+        )?;
         if precision.ar == ArPrecision::Fp8 {
             fp8::prepare_fp8_ar(nar.lm_mut())?;
         }
@@ -821,7 +839,12 @@ impl Yue2Engine {
     #[cfg(test)]
     pub(crate) fn synthetic(options: EngineOptions) -> Self {
         Self::synthetic_with(
-            crate::nar::synthetic::model(1.0),
+            crate::nar::synthetic::model_on_dtype_with_residency(
+                1.0,
+                &Device::Cpu,
+                DType::F32,
+                options.layer_residency,
+            ),
             ArPrecision::Native,
             options,
         )
@@ -837,6 +860,13 @@ impl Yue2Engine {
         options: EngineOptions,
         weights: &std::path::Path,
     ) -> gen_core::Result<Self> {
+        if precision.ar == ArPrecision::Fp8 && options.layer_residency.is_host_streamed() {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: experimental FP8 AR mode cannot be combined with host-streamed layer \
+                 residency"
+                    .into(),
+            ));
+        }
         let engine = Self::synthetic(options);
         if precision.ar == ArPrecision::Fp8 {
             fp8::check_fp8_request(
@@ -960,10 +990,38 @@ impl Yue2Engine {
     }
 
     /// Measured resident weight bytes of the loaded MoT and NAR heads (the decoders are loaded on
-    /// demand and are FP32 at every tier). In the FP8 AR mode the host-resident BF16 originals are
-    /// [`Residency::host_bytes`].
+    /// demand and are FP32 at every tier). Under [`LayerResidency::HostStreamed`], `device_bytes`
+    /// is the peak device residency (`trunk + window × active_path`) and `host_bytes` holds the
+    /// host-resident layers (plus any FP8 originals).
     pub fn weight_residency(&self) -> gen_core::Result<Residency> {
         Ok(self.lock_nar()?.weight_residency())
+    }
+
+    /// Detailed weight residency breakdown of the loaded MoT and NAR heads (`OPT-20`).
+    pub fn detailed_weight_residency(&self) -> gen_core::Result<Yue2WeightResidency> {
+        Ok(self.lock_nar()?.detailed_weight_residency())
+    }
+
+    /// Temporarily apply `residency` to the loaded MoT until the returned guard drops, restoring
+    /// the previous residency on exit (including error or panic). A no-op when `residency` matches
+    /// the model's current residency.
+    pub(crate) fn enter_layer_residency(
+        &self,
+        residency: LayerResidency,
+    ) -> gen_core::Result<LayerResidencyGuard<'_>> {
+        let prev = {
+            let mut nar = self.lock_nar()?;
+            let prev = nar.lm().layer_residency();
+            if prev != residency {
+                nar.lm_mut().set_layer_residency(residency)?;
+            }
+            prev
+        };
+        Ok(LayerResidencyGuard {
+            engine: self,
+            prev,
+            current: residency,
+        })
     }
 
     /// The FP8 AR mode's status (upstream `quantization_status`).
@@ -1156,6 +1214,7 @@ impl Yue2Engine {
             "device": device,
             "offload_ar": options.nar.offload_ar,
             "query_tile": query_tile,
+            "layer_residency": options.layer_residency.to_json(),
             "decoder_release": variant_name(settings.decoder),
             "token_rng": "splitmix64 per stage from the request seed",
             "noise": "splitmix64 box-muller from the request seed",
@@ -1585,6 +1644,7 @@ impl Yue2Engine {
     ) -> gen_core::Result<SongResult> {
         let start = Instant::now();
         self.check_decoder_available(settings.decoder)?;
+        let _residency = self.enter_layer_residency(self.options_for(settings).layer_residency)?;
         let plan = self.plan(request, &settings.generation, hooks)?;
         self.generate_from_plan_timed(plan, settings, hooks, start)
     }
@@ -1618,6 +1678,7 @@ impl Yue2Engine {
         hooks: &mut EngineHooks<'_>,
     ) -> gen_core::Result<SongResult> {
         self.check_decoder_available(settings.decoder)?;
+        let _residency = self.enter_layer_residency(self.options_for(settings).layer_residency)?;
         self.generate_from_plan_timed(plan, settings, hooks, Instant::now())
     }
 
@@ -1680,6 +1741,22 @@ impl Yue2Engine {
     /// The load timings.
     pub fn load_timing(&self) -> &Map<String, Value> {
         &self.load_timing
+    }
+}
+
+pub(crate) struct LayerResidencyGuard<'a> {
+    engine: &'a Yue2Engine,
+    prev: LayerResidency,
+    current: LayerResidency,
+}
+
+impl Drop for LayerResidencyGuard<'_> {
+    fn drop(&mut self) {
+        if self.prev != self.current {
+            if let Ok(mut nar) = self.engine.lock_nar() {
+                let _ = nar.lm_mut().set_layer_residency(self.prev);
+            }
+        }
     }
 }
 
@@ -1776,6 +1853,7 @@ mod identity_tests {
                     offload_ar: true,
                 },
                 decode: DecodeOptions::tiled(3).unwrap(),
+                layer_residency: LayerResidency::SINGLE_LAYER,
             }),
             ..plain.clone()
         };

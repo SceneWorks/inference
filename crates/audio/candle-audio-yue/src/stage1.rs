@@ -21,7 +21,7 @@ mod lm;
 #[cfg(test)]
 mod parity;
 
-pub use lm::Stage1Lm;
+pub use lm::{stage1_weight_residency_for_config, LayerResidency, Stage1Lm, Stage1WeightResidency};
 
 /// What the engine hands stage 1 at the start of a segment.
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +80,19 @@ pub trait Stage1Model: Send {
 /// `tier` is `None` when the caller asserted no tier (load whatever tier is staged).
 pub fn load(assets: &Assets, tier: Option<Tier>) -> gen_core::Result<Box<dyn Stage1Model>> {
     Ok(Box::new(Stage1Lm::load(&assets.stage1, tier)?))
+}
+
+/// Production loader under an explicit [`LayerResidency`] policy (`OPT-20`).
+pub fn load_with_residency(
+    assets: &Assets,
+    tier: Option<Tier>,
+    residency: LayerResidency,
+) -> gen_core::Result<Box<dyn Stage1Model>> {
+    Ok(Box::new(Stage1Lm::load_with_residency(
+        &assets.stage1,
+        tier,
+        residency,
+    )?))
 }
 
 /// The weights-free stub loader (the seam test's double).

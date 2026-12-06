@@ -1236,3 +1236,79 @@ fn ar_offload_moves_exactly_the_ar_weights_on_a_gpu() {
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED nar::tests::ar_offload_moves_exactly_the_ar_weights_on_a_gpu");
 }
+
+/// OPT-20 (SW-7447) AC1: host-streamed acoustic NAR synthesis (window=1, composing with
+/// `offload_ar`) matches resident latents while bounding peak staged layer residency to 1 layer.
+#[test]
+#[ignore = "model inference; explicit model workflow only"]
+fn streamed_nar_synthesis_matches_resident_and_composes_with_ar_offload() {
+    use crate::model::{take_layer_stream_telemetry, LayerResidency};
+
+    let mut resident = synthetic::model(1.0);
+    let mut streamed = synthetic::model_on_dtype_with_residency(
+        1.0,
+        &Device::Cpu,
+        DType::F32,
+        LayerResidency::SINGLE_LAYER,
+    );
+    let res_wr = resident.detailed_weight_residency();
+    let str_wr = streamed.detailed_weight_residency();
+    assert_eq!(str_wr.stream_window, Some(1));
+    assert!(str_wr.peak_device_bytes < res_wr.peak_device_bytes);
+    assert_eq!(str_wr.host_bytes, res_wr.all_layers_bytes);
+
+    let prefix: Vec<u32> = u32s(&meta()["cases"][0]["prefix"]);
+    let codes = [3u32, 1, 4, 1, 5];
+    let noise = SongNoise::seeded(17, codes.len());
+
+    let reference = run(
+        &mut resident,
+        &prefix,
+        &codes,
+        &noise,
+        2,
+        protocol::CONTEXT,
+        &NarOptions::default(),
+    )
+    .0;
+
+    for offload_ar in [false, true] {
+        let options = NarOptions {
+            query_tile: QueryTile::Upstream,
+            offload_ar,
+        };
+        let _ = take_layer_stream_telemetry();
+        let got = run(
+            &mut streamed,
+            &prefix,
+            &codes,
+            &noise,
+            2,
+            protocol::CONTEXT,
+            &options,
+        )
+        .0;
+        let t = take_layer_stream_telemetry();
+        // 1 AR prefill + 2 steps * 2 midpoint evaluations = 5 forwards * 2 layers = 10 staged layers.
+        assert_eq!(t.layers_staged, 10, "offload_ar={offload_ar}");
+        assert_eq!(t.max_simultaneous_layers, 1, "offload_ar={offload_ar}");
+        assert_eq!(
+            t.max_simultaneous_bytes, str_wr.peak_window_layer_bytes,
+            "offload_ar={offload_ar}"
+        );
+        assert_eq!(
+            streamed.lm().layer_residency(),
+            LayerResidency::SINGLE_LAYER,
+            "offload_ar={offload_ar}: restore_ar preserves host-streamed residency"
+        );
+        assert!(!streamed.lm().ar_offloaded());
+        Spread::of(got.latents.values(), reference.latents.values()).assert_within(
+            TILING_MAX_ABS,
+            1e-5,
+            "streamed NAR vs resident",
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED nar::tests::streamed_nar_synthesis_matches_resident_and_composes_with_ar_offload");
+}

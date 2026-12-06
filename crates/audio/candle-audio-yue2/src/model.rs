@@ -55,9 +55,158 @@ use candle_nn::VarBuilder;
 use serde_json::Value;
 
 use crate::inventory::ComponentId;
-use crate::precision::{Residency, Storage, Tier};
+use crate::precision::{Backend, Residency, Storage, Tier};
 use crate::snapshot::{self, SnapshotDirs};
-use crate::weights::{Loader, Proj};
+use crate::weights::{backend_of, Loader, Proj};
+
+/// Decoder layer weight residency policy for the YuE2-3B MoT (`OPT-20`).
+///
+/// - [`LayerResidency::Resident`]: all MoT decoder layers (both AR and NAR paths) stay resident on
+///   the compute device.
+/// - [`LayerResidency::HostStreamed`]: all MoT decoder layers stay host-resident on `Device::Cpu`
+///   (preserving packed GGML Q8/Q4 blocks without dequantization), while the trunk
+///   (`embed_tokens`, `norm`, `lm_head`, and NAR heads) stays on the compute device. Each forward
+///   — B=1 AR prefill/decode, batched B=2 CFG [`Yue2Lm::decode_cfg`], and NAR velocity — streams
+///   `window` layers of the active path onto the compute device, drops them before the next
+///   window, and synchronizes the device on teardown. Peak device weight residency drops to
+///   `trunk + window × active_path`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayerResidency {
+    /// Every MoT layer stays resident on the compute device.
+    #[default]
+    Resident,
+    /// Every MoT layer stays host-resident (`Device::Cpu`) and streams `window` layers at a time
+    /// onto the compute device.
+    HostStreamed {
+        /// Number of layers simultaneously materialized on the compute device (`>= 1`).
+        window: usize,
+    },
+}
+
+impl LayerResidency {
+    /// Default bounded-window streaming: one active layer path staged on device at a time.
+    pub const SINGLE_LAYER: Self = Self::HostStreamed { window: 1 };
+
+    /// Construct a host-streamed residency policy, refusing `window == 0`.
+    pub fn host_streamed(window: usize) -> gen_core::Result<Self> {
+        if window == 0 {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer window must be >= 1".into(),
+            ));
+        }
+        Ok(Self::HostStreamed { window })
+    }
+
+    /// Active host-stream window (`None` when resident).
+    pub const fn window(self) -> Option<usize> {
+        match self {
+            Self::Resident => None,
+            Self::HostStreamed { window } => Some(window),
+        }
+    }
+
+    /// `true` when layers stream from host memory instead of staying device-resident.
+    pub const fn is_host_streamed(self) -> bool {
+        matches!(self, Self::HostStreamed { .. })
+    }
+
+    /// Structured JSON representation recorded in `effective_config` (stripped from identities).
+    pub(crate) fn to_json(self) -> Value {
+        match self {
+            Self::Resident => serde_json::json!("resident"),
+            Self::HostStreamed { window } => {
+                serde_json::json!({"mode": "host_streamed", "window": window})
+            }
+        }
+    }
+}
+
+/// Detailed weight residency breakdown for [`Yue2Lm`] and [`crate::nar::Yue2Nar`] (`OPT-20`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Yue2WeightResidency {
+    /// Trunk weights resident on the compute device (`embed_tokens` + `norm` + `lm_head`, plus
+    /// `NarHeads` when reported by [`crate::nar::Yue2Nar::detailed_weight_residency`]).
+    pub trunk_device_bytes: u64,
+    /// Total host/storage bytes across all loaded MoT layers (AR + NAR paths).
+    pub all_layers_bytes: u64,
+    /// Peak decoder-layer bytes simultaneously materialized on the compute device
+    /// (`all_layers_bytes` when resident; `max_chunk(min(window, num_layers) × active_path)` when
+    /// host-streamed, since AR and NAR paths never execute concurrently).
+    pub peak_window_layer_bytes: u64,
+    /// Peak compute-device weight residency (`trunk_device_bytes + peak_window_layer_bytes`).
+    pub peak_device_bytes: u64,
+    /// Total host weight residency (`all_layers_bytes` + FP8 originals when host-streamed; FP8
+    /// originals only when resident).
+    pub host_bytes: u64,
+    /// Active streaming window (`None` when resident).
+    pub stream_window: Option<usize>,
+    /// Number of decoder layers accounted for.
+    pub num_layers: usize,
+}
+
+/// RAII device-synchronization guard for host-streamed layer forwards: synchronizes the device on
+/// normal completion via [`Self::finish`] and on early error/panic drop so streamed window buffers
+/// are reclaimed promptly.
+struct StreamTeardown<'a> {
+    device: &'a Device,
+    finished: bool,
+}
+
+impl<'a> StreamTeardown<'a> {
+    fn new(device: &'a Device) -> Self {
+        Self {
+            device,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self) -> gen_core::Result<()> {
+        self.finished = true;
+        self.device
+            .synchronize()
+            .map_err(backend("layer stream teardown"))
+    }
+}
+
+impl Drop for StreamTeardown<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.device.synchronize();
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerStreamTelemetry {
+    pub(crate) windows_staged: usize,
+    pub(crate) layers_staged: usize,
+    pub(crate) max_simultaneous_layers: usize,
+    pub(crate) max_simultaneous_bytes: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAYER_STREAM_TELEMETRY: std::cell::RefCell<LayerStreamTelemetry> =
+        std::cell::RefCell::new(LayerStreamTelemetry::default());
+}
+
+#[cfg(test)]
+fn note_staged_window(staged: &[MotPath]) {
+    let bytes: u64 = staged.iter().map(|p| p.bytes() as u64).sum();
+    LAYER_STREAM_TELEMETRY.with(|t| {
+        let mut s = t.borrow_mut();
+        s.windows_staged += 1;
+        s.layers_staged += staged.len();
+        s.max_simultaneous_layers = s.max_simultaneous_layers.max(staged.len());
+        s.max_simultaneous_bytes = s.max_simultaneous_bytes.max(bytes);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_layer_stream_telemetry() -> LayerStreamTelemetry {
+    LAYER_STREAM_TELEMETRY.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
 
 /// Query positions per prefill forward. Bounds a long prefix's per-forward work so cancellation is
 /// observed between chunks (see [`crate::generate`]); attention itself is additionally tiled by
@@ -640,6 +789,20 @@ impl MotPath {
                 .map(|p| p.resident_bytes() as usize)
                 .sum::<usize>()
     }
+
+    fn bytes_on(&self, backend: Backend, compute: DType) -> u64 {
+        let dense: u64 = self
+            .norms()
+            .iter()
+            .map(|t| (t.elem_count() * compute.size_in_bytes()) as u64)
+            .sum();
+        dense
+            + self
+                .projections()
+                .iter()
+                .map(|p| p.resident_bytes_on(backend, compute))
+                .sum::<u64>()
+    }
 }
 
 /// One decoder layer: the AR path and, when loaded, the NAR path.
@@ -679,6 +842,7 @@ pub struct Yue2Lm {
     device: Device,
     tier: Tier,
     ar_offloaded: bool,
+    layer_residency: LayerResidency,
     pub(crate) fp8: Option<crate::fp8::Fp8State>,
 }
 
@@ -694,12 +858,33 @@ impl Yue2Lm {
         dtype: DType,
         device: &Device,
     ) -> gen_core::Result<Self> {
+        Self::load_with_residency(dirs, paths, dtype, device, LayerResidency::Resident)
+    }
+
+    /// [`Yue2Lm::load`] under an explicit [`LayerResidency`] policy (`OPT-20`).
+    ///
+    /// Under [`LayerResidency::HostStreamed`], all MoT decoder layers are loaded straight onto
+    /// `Device::Cpu` without allocating GPU layer storage, while `embed_tokens`, `norm`, and
+    /// `lm_head` reside on `device`.
+    pub fn load_with_residency(
+        dirs: &SnapshotDirs,
+        paths: MotPaths,
+        dtype: DType,
+        device: &Device,
+        residency: LayerResidency,
+    ) -> gen_core::Result<Self> {
+        if let LayerResidency::HostStreamed { window: 0 } = residency {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer window must be >= 1".into(),
+            ));
+        }
         let opened = open_verified(dirs, dtype, device, None)?;
-        Self::from_loader(
+        Self::from_loader_with_residency(
             Yue2Config::from_json(&opened.config_json)?,
             &opened.loader,
             paths,
             opened.tier,
+            residency,
         )
     }
 
@@ -711,16 +896,38 @@ impl Yue2Lm {
         vb: VarBuilder<'static>,
         paths: MotPaths,
     ) -> gen_core::Result<Self> {
-        Self::from_loader(config, &Loader::new(vb, None), paths, Tier::Bf16)
+        Self::from_var_builder_with_residency(config, vb, paths, LayerResidency::Resident)
     }
 
-    /// Build from a tier-aware [`Loader`].
-    pub(crate) fn from_loader(
+    #[cfg(test)]
+    pub(crate) fn from_var_builder_with_residency(
+        config: Yue2Config,
+        vb: VarBuilder<'static>,
+        paths: MotPaths,
+        residency: LayerResidency,
+    ) -> gen_core::Result<Self> {
+        Self::from_loader_with_residency(
+            config,
+            &Loader::new(vb, None),
+            paths,
+            Tier::Bf16,
+            residency,
+        )
+    }
+
+    /// Build from a tier-aware [`Loader`] under an explicit [`LayerResidency`] policy (`OPT-20`).
+    pub(crate) fn from_loader_with_residency(
         config: Yue2Config,
         w: &Loader,
         paths: MotPaths,
         tier: Tier,
+        layer_residency: LayerResidency,
     ) -> gen_core::Result<Self> {
+        if let LayerResidency::HostStreamed { window: 0 } = layer_residency {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer window must be >= 1".into(),
+            ));
+        }
         check_compute(w.dtype(), w.device())?;
         config.validate()?;
         let err = backend("load");
@@ -728,31 +935,38 @@ impl Yue2Lm {
         let embed_tokens = w
             .tensor("model.embed_tokens.weight", (v, h))
             .map_err(&err)?;
+        let layer_loader = if layer_residency.is_host_streamed() {
+            w.on_device(&Device::Cpu)
+        } else {
+            w.clone()
+        };
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
             let p = format!("model.layers.{i}");
             let ar = MotPath {
-                attn_norm: w
+                attn_norm: layer_loader
                     .tensor(&format!("{p}.input_layernorm.weight"), h)
                     .map_err(&err)?,
-                attn: Attention::load(w, &format!("{p}.self_attn"), &config).map_err(&err)?,
-                mlp_norm: w
+                attn: Attention::load(&layer_loader, &format!("{p}.self_attn"), &config)
+                    .map_err(&err)?,
+                mlp_norm: layer_loader
                     .tensor(&format!("{p}.post_attention_layernorm.weight"), h)
                     .map_err(&err)?,
-                mlp: Mlp::load(w, &format!("{p}.mlp"), &config).map_err(&err)?,
+                mlp: Mlp::load(&layer_loader, &format!("{p}.mlp"), &config).map_err(&err)?,
             };
             let nar = match paths {
                 MotPaths::Ar => None,
                 MotPaths::ArAndNar => Some(MotPath {
-                    attn_norm: w
+                    attn_norm: layer_loader
                         .tensor(&format!("{p}.nar_input_layernorm.weight"), h)
                         .map_err(&err)?,
-                    attn: Attention::load(w, &format!("{p}.nar_self_attn"), &config)
+                    attn: Attention::load(&layer_loader, &format!("{p}.nar_self_attn"), &config)
                         .map_err(&err)?,
-                    mlp_norm: w
+                    mlp_norm: layer_loader
                         .tensor(&format!("{p}.nar_pre_mlp_layernorm.weight"), h)
                         .map_err(&err)?,
-                    mlp: Mlp::load(w, &format!("{p}.nar_mlp"), &config).map_err(&err)?,
+                    mlp: Mlp::load(&layer_loader, &format!("{p}.nar_mlp"), &config)
+                        .map_err(&err)?,
                 }),
             };
             layers.push(MotLayer { ar, nar });
@@ -771,6 +985,7 @@ impl Yue2Lm {
             rope,
             tier,
             ar_offloaded: false,
+            layer_residency,
             fp8: None,
         })
     }
@@ -800,6 +1015,72 @@ impl Yue2Lm {
         self.ar_offloaded
     }
 
+    /// Active layer residency policy (`OPT-20`).
+    pub fn layer_residency(&self) -> LayerResidency {
+        self.layer_residency
+    }
+
+    /// Transition layer residency between [`LayerResidency::Resident`] and
+    /// [`LayerResidency::HostStreamed`] (`OPT-20`).
+    ///
+    /// Refused while the experimental FP8 AR mode is active or when `window == 0`.
+    pub fn set_layer_residency(&mut self, residency: LayerResidency) -> gen_core::Result<()> {
+        if let LayerResidency::HostStreamed { window: 0 } = residency {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer window must be >= 1".into(),
+            ));
+        }
+        if residency.is_host_streamed() && self.fp8.is_some() {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer residency cannot be combined with experimental FP8 AR \
+                 mode; restore BF16 AR weights first"
+                    .into(),
+            ));
+        }
+        if self.layer_residency == residency {
+            return Ok(());
+        }
+        if !self.device.is_cpu() {
+            let err = backend("layer residency transition");
+            match residency {
+                LayerResidency::HostStreamed { .. } => {
+                    let host = Device::Cpu;
+                    for layer in &mut self.layers {
+                        if !layer.ar.device().is_cpu() {
+                            layer.ar = layer.ar.to_device(&host).map_err(&err)?;
+                        }
+                        if let Some(nar) = &mut layer.nar {
+                            if !nar.device().is_cpu() {
+                                *nar = nar.to_device(&host).map_err(&err)?;
+                            }
+                        }
+                    }
+                }
+                LayerResidency::Resident => {
+                    let device = self.device.clone();
+                    for layer in &mut self.layers {
+                        if !self.ar_offloaded && !layer.ar.device().same_device(&device) {
+                            layer.ar = layer.ar.to_device(&device).map_err(&err)?;
+                        }
+                        if let Some(nar) = &mut layer.nar {
+                            if !nar.device().same_device(&device) {
+                                *nar = nar.to_device(&device).map_err(&err)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.layer_residency = residency;
+        Ok(())
+    }
+
+    /// Builder form of [`Self::set_layer_residency`].
+    pub fn with_layer_residency(mut self, residency: LayerResidency) -> gen_core::Result<Self> {
+        self.set_layer_residency(residency)?;
+        Ok(self)
+    }
+
     /// `lm_head`.
     #[cfg(test)]
     pub(crate) fn lm_head(&self) -> &Proj {
@@ -812,26 +1093,76 @@ impl Yue2Lm {
         &mut self.layers
     }
 
-    /// Measured resident weight bytes of this model (both paths, embedding, norms, `lm_head`; the
-    /// NAR heads are counted by [`crate::nar::Yue2Nar::weight_residency`]). While the FP8 AR mode
-    /// is active its CPU-held BF16 originals are [`Residency::host_bytes`].
-    pub fn weight_residency(&self) -> Residency {
+    /// Detailed weight residency breakdown for this MoT (`OPT-20`).
+    ///
+    /// Under [`LayerResidency::HostStreamed`], `peak_device_bytes` accounts for the trunk on
+    /// `self.device` plus the largest `window`-layer chunk of one active path (AR or NAR, which
+    /// never execute concurrently), while `host_bytes` holds all decoder layers (plus any FP8
+    /// originals).
+    pub fn detailed_weight_residency(&self) -> Yue2WeightResidency {
         let dense = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
-        let mut device = dense(&self.embed_tokens) + dense(&self.norm);
-        device += self.lm_head.resident_bytes();
-        for layer in &self.layers {
-            for path in std::iter::once(&layer.ar).chain(layer.nar.as_ref()) {
-                device += path.norms().into_iter().map(dense).sum::<u64>();
-                device += path
-                    .projections()
-                    .iter()
-                    .map(|p| p.resident_bytes())
-                    .sum::<u64>();
+        let trunk_device_bytes =
+            dense(&self.embed_tokens) + dense(&self.norm) + self.lm_head.resident_bytes();
+        let all_layers_bytes: u64 = self
+            .layers
+            .iter()
+            .map(|layer| {
+                layer.ar.bytes() as u64 + layer.nar.as_ref().map_or(0, |n| n.bytes() as u64)
+            })
+            .sum();
+        let fp8_host = self.fp8.as_ref().map_or(0, |f| f.original_bytes());
+        match self.layer_residency {
+            LayerResidency::Resident => Yue2WeightResidency {
+                trunk_device_bytes,
+                all_layers_bytes,
+                peak_window_layer_bytes: all_layers_bytes,
+                peak_device_bytes: trunk_device_bytes + all_layers_bytes,
+                host_bytes: fp8_host,
+                stream_window: None,
+                num_layers: self.layers.len(),
+            },
+            LayerResidency::HostStreamed { window } => {
+                let window = window.max(1);
+                let target_backend = backend_of(&self.device);
+                let mut peak_window_layer_bytes = 0u64;
+                for chunk in self.layers.chunks(window) {
+                    let ar_sum: u64 = chunk
+                        .iter()
+                        .map(|l| l.ar.bytes_on(target_backend, self.dtype))
+                        .sum();
+                    let nar_sum: u64 = chunk
+                        .iter()
+                        .map(|l| {
+                            l.nar
+                                .as_ref()
+                                .map_or(0, |n| n.bytes_on(target_backend, self.dtype))
+                        })
+                        .sum();
+                    peak_window_layer_bytes = peak_window_layer_bytes.max(ar_sum.max(nar_sum));
+                }
+                Yue2WeightResidency {
+                    trunk_device_bytes,
+                    all_layers_bytes,
+                    peak_window_layer_bytes,
+                    peak_device_bytes: trunk_device_bytes + peak_window_layer_bytes,
+                    host_bytes: all_layers_bytes + fp8_host,
+                    stream_window: Some(window),
+                    num_layers: self.layers.len(),
+                }
             }
         }
+    }
+
+    /// Measured resident weight bytes of this model (both paths, embedding, norms, `lm_head`; the
+    /// NAR heads are counted by [`crate::nar::Yue2Nar::weight_residency`]). Under
+    /// [`LayerResidency::HostStreamed`], `device_bytes` is the peak device weight residency
+    /// (`trunk + window × active_path`) and `host_bytes` holds the host-resident layers (plus any
+    /// CPU-held BF16 originals while the FP8 AR mode is active).
+    pub fn weight_residency(&self) -> Residency {
+        let d = self.detailed_weight_residency();
         Residency {
-            device_bytes: device,
-            host_bytes: self.fp8.as_ref().map_or(0, |f| f.original_bytes()),
+            device_bytes: d.peak_device_bytes,
+            host_bytes: d.host_bytes,
         }
     }
 
@@ -886,14 +1217,92 @@ impl Yue2Lm {
             if !self.lm_head.device().same_device(&device) {
                 self.lm_head = self.lm_head.to_device(&device).map_err(&err)?;
             }
-            for layer in &mut self.layers {
-                if !layer.ar.device().same_device(&device) {
-                    layer.ar = layer.ar.to_device(&device).map_err(&err)?;
+            // In host-streamed mode, decoder layers remain permanently host-resident on CPU.
+            if !self.layer_residency.is_host_streamed() {
+                for layer in &mut self.layers {
+                    if !layer.ar.device().same_device(&device) {
+                        layer.ar = layer.ar.to_device(&device).map_err(&err)?;
+                    }
                 }
             }
         }
         self.ar_offloaded = false;
         Ok(())
+    }
+
+    /// Iterate over every layer's AR [`MotPath`], staging `window` layers onto `self.device` at a
+    /// time under [`LayerResidency::HostStreamed`] and dropping each window before the next.
+    pub(crate) fn for_each_ar_path(
+        &self,
+        mut f: impl FnMut(usize, &MotPath) -> gen_core::Result<()>,
+    ) -> gen_core::Result<()> {
+        match self.layer_residency {
+            LayerResidency::Resident => {
+                for (i, layer) in self.layers.iter().enumerate() {
+                    f(i, &layer.ar)?;
+                }
+                Ok(())
+            }
+            LayerResidency::HostStreamed { window } => {
+                let window = window.max(1);
+                let teardown = StreamTeardown::new(&self.device);
+                let err = backend("stage AR layer");
+                for (chunk_idx, chunk) in self.layers.chunks(window).enumerate() {
+                    let base = chunk_idx * window;
+                    let mut staged = Vec::with_capacity(chunk.len());
+                    for layer in chunk {
+                        staged.push(layer.ar.to_device(&self.device).map_err(&err)?);
+                    }
+                    #[cfg(test)]
+                    note_staged_window(&staged);
+                    for (offset, path) in staged.iter().enumerate() {
+                        f(base + offset, path)?;
+                    }
+                    drop(staged);
+                }
+                teardown.finish()
+            }
+        }
+    }
+
+    /// Iterate over every layer's NAR [`MotPath`], staging `window` layers onto `self.device` at a
+    /// time under [`LayerResidency::HostStreamed`] and dropping each window before the next.
+    pub(crate) fn for_each_nar_path(
+        &self,
+        mut f: impl FnMut(usize, &MotPath) -> gen_core::Result<()>,
+    ) -> gen_core::Result<()> {
+        let missing = || {
+            gen_core::Error::Msg("YuE2 acoustic: the model was loaded without the NAR path".into())
+        };
+        match self.layer_residency {
+            LayerResidency::Resident => {
+                for (i, layer) in self.layers.iter().enumerate() {
+                    let p = layer.nar.as_ref().ok_or_else(missing)?;
+                    f(i, p)?;
+                }
+                Ok(())
+            }
+            LayerResidency::HostStreamed { window } => {
+                let window = window.max(1);
+                let teardown = StreamTeardown::new(&self.device);
+                let err = backend("stage NAR layer");
+                for (chunk_idx, chunk) in self.layers.chunks(window).enumerate() {
+                    let base = chunk_idx * window;
+                    let mut staged = Vec::with_capacity(chunk.len());
+                    for layer in chunk {
+                        let nar = layer.nar.as_ref().ok_or_else(missing)?;
+                        staged.push(nar.to_device(&self.device).map_err(&err)?);
+                    }
+                    #[cfg(test)]
+                    note_staged_window(&staged);
+                    for (offset, path) in staged.iter().enumerate() {
+                        f(base + offset, path)?;
+                    }
+                    drop(staged);
+                }
+                teardown.finish()
+            }
+        }
     }
 
     /// The decoder layers (both MoT paths when loaded with [`MotPaths::ArAndNar`]).
@@ -1038,17 +1447,17 @@ impl Yue2Lm {
         let input = Tensor::from_slice(ids, (1, t), &self.device).map_err(&err)?;
         let mut x = embed(&self.embed_tokens, &input).map_err(backend("embed"))?;
         let (cos, sin) = self.rope_tables(start, t)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            let p = &layer.ar;
+        self.for_each_ar_path(|i, p| {
             let normed = rms_norm(&x, &p.attn_norm, self.config.rms_norm_eps).map_err(&err)?;
             let (q, k, v) = p.attn.project_qkv(&normed, &cos, &sin)?;
             let (keys, values) = cache.update(i, &k, &v).map_err(backend("kv cache"))?;
             let attn = sdpa_gqa(&q, &keys, &values, p.attn.scale(), AttnMask::Causal)
                 .map_err(backend("attention"))?;
-            x = (x + p.attn.project_out(&attn)?).map_err(&err)?;
+            x = (&x + p.attn.project_out(&attn)?).map_err(&err)?;
             let normed = rms_norm(&x, &p.mlp_norm, self.config.rms_norm_eps).map_err(&err)?;
             x = (&x + p.mlp.forward(&normed)?).map_err(&err)?;
-        }
+            Ok(())
+        })?;
         let last = x.narrow(1, t - 1, 1).map_err(&err)?;
         let last = rms_norm(&last, &self.norm, self.config.rms_norm_eps).map_err(&err)?;
         note_ar_proj_call();
@@ -1187,8 +1596,7 @@ impl Yue2Lm {
         let input = Tensor::from_slice(&[token, token], (2, 1), &self.device).map_err(&err)?;
         let mut x = embed(&self.embed_tokens, &input).map_err(backend("embed"))?;
         let (cos, sin) = self.cfg_rope_tables(pos_start, neg_start)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            let p = &layer.ar;
+        self.for_each_ar_path(|i, p| {
             let normed = rms_norm(&x, &p.attn_norm, self.config.rms_norm_eps).map_err(&err)?;
             let (q, k, v) = p.attn.project_qkv(&normed, &cos, &sin)?;
 
@@ -1223,10 +1631,11 @@ impl Yue2Lm {
             .map_err(backend("attention"))?;
 
             let attn = Tensor::cat(&[&attn_pos, &attn_neg], 0).map_err(&err)?;
-            x = (x + p.attn.project_out(&attn)?).map_err(&err)?;
+            x = (&x + p.attn.project_out(&attn)?).map_err(&err)?;
             let normed = rms_norm(&x, &p.mlp_norm, self.config.rms_norm_eps).map_err(&err)?;
             x = (&x + p.mlp.forward(&normed)?).map_err(&err)?;
-        }
+            Ok(())
+        })?;
         let last = rms_norm(&x, &self.norm, self.config.rms_norm_eps).map_err(&err)?;
         note_ar_proj_call();
         let logits = self
@@ -1436,9 +1845,19 @@ pub(crate) mod synthetic {
     /// The synthetic model on `device` computing in `dtype` (the F32 values converted on load, as
     /// a released BF16 checkpoint is).
     pub(crate) fn model_on(paths: MotPaths, device: &Device, dtype: DType) -> Yue2Lm {
+        model_on_with_residency(paths, device, dtype, LayerResidency::Resident)
+    }
+
+    pub(crate) fn model_on_with_residency(
+        paths: MotPaths,
+        device: &Device,
+        dtype: DType,
+        residency: LayerResidency,
+    ) -> Yue2Lm {
         let cfg = config();
         let vb = VarBuilder::from_tensors(tensors(&cfg), dtype, device);
-        Yue2Lm::from_var_builder(cfg, vb, paths).expect("synthetic YuE2 loads")
+        Yue2Lm::from_var_builder_with_residency(cfg, vb, paths, residency)
+            .expect("synthetic YuE2 loads")
     }
 }
 
@@ -1987,6 +2406,231 @@ mod tests {
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED model::tests::batched_cfg_decode_matches_sequential_with_zero_extra_kv"
+        );
+    }
+
+    /// OPT-20 (SW-7447): non-inference validation & weight-residency accounting for YuE2 MoT
+    /// layer streaming. Zero forward/decode compute runs here.
+    #[test]
+    fn layer_residency_validates_window_and_tracks_one_layer_peak_without_inference() {
+        assert_eq!(LayerResidency::default(), LayerResidency::Resident);
+        assert_eq!(LayerResidency::Resident.window(), None);
+        assert!(!LayerResidency::Resident.is_host_streamed());
+        assert_eq!(LayerResidency::SINGLE_LAYER.window(), Some(1));
+        assert!(LayerResidency::SINGLE_LAYER.is_host_streamed());
+        assert!(matches!(
+            LayerResidency::host_streamed(0),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+
+        let resident = synthetic::model(MotPaths::ArAndNar);
+        let mut streamed = synthetic::model_on_with_residency(
+            MotPaths::ArAndNar,
+            &Device::Cpu,
+            DType::F32,
+            LayerResidency::SINGLE_LAYER,
+        );
+        let res_d = resident.detailed_weight_residency();
+        let str_d = streamed.detailed_weight_residency();
+        let single_path_bytes = resident.layers()[0].ar.bytes() as u64;
+
+        assert_eq!(res_d.stream_window, None);
+        assert_eq!(res_d.host_bytes, 0);
+        assert_eq!(
+            res_d.peak_device_bytes,
+            res_d.trunk_device_bytes + res_d.all_layers_bytes
+        );
+
+        assert_eq!(str_d.stream_window, Some(1));
+        assert_eq!(str_d.trunk_device_bytes, res_d.trunk_device_bytes);
+        assert_eq!(str_d.all_layers_bytes, res_d.all_layers_bytes);
+        assert_eq!(str_d.host_bytes, res_d.all_layers_bytes);
+        assert_eq!(str_d.peak_window_layer_bytes, single_path_bytes);
+        assert_eq!(
+            str_d.peak_device_bytes,
+            str_d.trunk_device_bytes + single_path_bytes
+        );
+        assert!(str_d.peak_device_bytes < res_d.peak_device_bytes);
+        assert_eq!(
+            streamed.weight_residency(),
+            Residency {
+                device_bytes: str_d.peak_device_bytes,
+                host_bytes: str_d.host_bytes,
+            }
+        );
+
+        // Transitioning window size & toggling AR offload keeps host-streamed residency intact.
+        assert!(matches!(
+            streamed.set_layer_residency(LayerResidency::HostStreamed { window: 0 }),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+        streamed
+            .set_layer_residency(LayerResidency::HostStreamed { window: 2 })
+            .unwrap();
+        assert_eq!(
+            streamed.detailed_weight_residency().peak_window_layer_bytes,
+            single_path_bytes * 2
+        );
+        streamed.offload_ar().unwrap();
+        assert!(streamed.ar_offloaded());
+        streamed.restore_ar().unwrap();
+        assert!(!streamed.ar_offloaded());
+        assert_eq!(
+            streamed.layer_residency(),
+            LayerResidency::HostStreamed { window: 2 }
+        );
+    }
+
+    /// OPT-20 (SW-7447) AC1: host-streamed YuE2 MoT decode (both B=1 prefill/decode and SW-7445
+    /// batched B=2 CFG `decode_cfg`) matches resident logits across 1-layer and 2-layer windows,
+    /// stages each AR layer once per CFG step, never stages more than `window` layers at once,
+    /// and drops peak device weight residency to 1 active layer path plus trunk.
+    #[test]
+    #[ignore = "model inference; explicit model workflow only"]
+    fn streamed_mot_decode_and_batched_cfg_match_resident_with_one_layer_peak() {
+        let resident = synthetic::model(MotPaths::ArAndNar);
+        let res_wr = resident.detailed_weight_residency();
+        let layers = resident.config().num_hidden_layers;
+        let single_ar_bytes = resident.layers()[0].ar.bytes() as u64;
+        let projs_per_forward = layers * 7 + 1;
+        let steps = [151_852u32, 151_855, 151_860];
+
+        for window in [1usize, 2] {
+            let streamed = synthetic::model_on_with_residency(
+                MotPaths::ArAndNar,
+                &Device::Cpu,
+                DType::F32,
+                LayerResidency::HostStreamed { window },
+            );
+            let wr = streamed.detailed_weight_residency();
+            assert_eq!(wr.stream_window, Some(window));
+            assert_eq!(
+                wr.peak_window_layer_bytes,
+                single_ar_bytes * (window.min(layers) as u64)
+            );
+            assert_eq!(
+                wr.peak_device_bytes,
+                wr.trunk_device_bytes + wr.peak_window_layer_bytes
+            );
+            assert!(
+                wr.peak_device_bytes < res_wr.peak_device_bytes,
+                "window={window}: streamed peak {} must be below resident {}",
+                wr.peak_device_bytes,
+                res_wr.peak_device_bytes
+            );
+
+            for (pos_prefix, neg_prefix) in [
+                (
+                    &[151_643u32, 40, 1234, 99, 151_847, 151_848, 151_851][..],
+                    &[151_643u32, 77, 78, 151_851][..],
+                ),
+                (
+                    &[151_643u32, 40, 1234, 151_851][..],
+                    &[151_643u32, 77, 78, 151_851][..],
+                ),
+            ] {
+                let pos_cap = pos_prefix.len() + steps.len();
+                let neg_cap = neg_prefix.len() + steps.len();
+
+                let mut res_pos = resident.new_cache(pos_cap).unwrap();
+                let mut res_neg = resident.new_cache(neg_cap).unwrap();
+                let mut str_pos = streamed.new_cache(pos_cap).unwrap();
+                let mut str_neg = streamed.new_cache(neg_cap).unwrap();
+
+                let _ = take_layer_stream_telemetry();
+                let res_p0 = resident
+                    .prefill(pos_prefix, &mut res_pos, || Ok(()))
+                    .unwrap();
+                let res_n0 = resident
+                    .prefill(neg_prefix, &mut res_neg, || Ok(()))
+                    .unwrap();
+                assert_eq!(
+                    take_layer_stream_telemetry().windows_staged,
+                    0,
+                    "resident forwards must not stage windows"
+                );
+
+                let str_p0 = streamed
+                    .prefill(pos_prefix, &mut str_pos, || Ok(()))
+                    .unwrap();
+                let prefill_t = take_layer_stream_telemetry();
+                assert_eq!(prefill_t.windows_staged, layers.div_ceil(window));
+                assert_eq!(prefill_t.layers_staged, layers);
+                assert!(prefill_t.max_simultaneous_layers <= window);
+                assert_eq!(prefill_t.max_simultaneous_bytes, wr.peak_window_layer_bytes);
+
+                let str_n0 = streamed
+                    .prefill(neg_prefix, &mut str_neg, || Ok(()))
+                    .unwrap();
+                let _ = take_layer_stream_telemetry();
+
+                assert!(
+                    max_abs(&to_vec(&str_p0), &to_vec(&res_p0)) < 1e-4,
+                    "window={window}: streamed pos prefill diverged"
+                );
+                assert!(
+                    max_abs(&to_vec(&str_n0), &to_vec(&res_n0)) < 1e-4,
+                    "window={window}: streamed neg prefill diverged"
+                );
+
+                // Batched B=2 CFG decode under host-streamed layers!
+                for &tok in &steps {
+                    let res_cfg = resident
+                        .decode_cfg(tok, &mut res_pos, &mut res_neg)
+                        .unwrap();
+
+                    let _ = take_layer_stream_telemetry();
+                    let proj_before = ar_proj_call_count();
+                    let str_cfg = streamed
+                        .decode_cfg(tok, &mut str_pos, &mut str_neg)
+                        .unwrap();
+                    let proj_delta = ar_proj_call_count() - proj_before;
+                    let step_t = take_layer_stream_telemetry();
+
+                    assert_eq!(
+                        proj_delta, projs_per_forward,
+                        "window={window}: batched CFG decode must read each AR projection once"
+                    );
+                    assert_eq!(
+                        step_t.layers_staged, layers,
+                        "window={window}: batched CFG decode must stage each AR layer once for both branches"
+                    );
+                    assert_eq!(step_t.windows_staged, layers.div_ceil(window));
+                    assert!(step_t.max_simultaneous_layers <= window);
+                    assert_eq!(step_t.max_simultaneous_bytes, wr.peak_window_layer_bytes);
+
+                    let d = max_abs(
+                        &to_vec(&str_cfg.flatten_all().unwrap()),
+                        &to_vec(&res_cfg.flatten_all().unwrap()),
+                    );
+                    assert!(
+                        d < 1e-4,
+                        "window={window}: streamed batched CFG logits diverged (max |Δ|={d})"
+                    );
+                }
+
+                // Also verify plain B=1 decode step parity after prefill.
+                let mut res_b1 = resident.new_cache(pos_cap).unwrap();
+                let mut str_b1 = streamed.new_cache(pos_cap).unwrap();
+                resident
+                    .prefill(pos_prefix, &mut res_b1, || Ok(()))
+                    .unwrap();
+                streamed
+                    .prefill(pos_prefix, &mut str_b1, || Ok(()))
+                    .unwrap();
+                let _ = take_layer_stream_telemetry();
+                let r1 = resident.decode(steps[0], &mut res_b1).unwrap();
+                let s1 = streamed.decode(steps[0], &mut str_b1).unwrap();
+                let b1_t = take_layer_stream_telemetry();
+                assert_eq!(b1_t.layers_staged, layers);
+                assert!(b1_t.max_simultaneous_layers <= window);
+                assert!(max_abs(&to_vec(&s1), &to_vec(&r1)) < 1e-4);
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED model::tests::streamed_mot_decode_and_batched_cfg_match_resident_with_one_layer_peak"
         );
     }
 }

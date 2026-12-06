@@ -1091,6 +1091,7 @@ impl Yue2Engine {
         output.check_attachments()?;
         self.check_decoder_available(settings.decoder)?;
         let options = self.options_for(settings);
+        let _residency = self.enter_layer_residency(options.layer_residency)?;
         let run_identity = output.bind(self.input_identity(input, settings)?);
         let work = match open_output(output)? {
             Opened::Complete => return self.reuse_complete(&output.dir, &run_identity, hooks),
