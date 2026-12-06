@@ -3232,7 +3232,7 @@ mod tests {
     /// 2-block streaming through `CandleBlockStack` matches the resident unbounded transformer
     /// within tight f32 tolerance across T2I, multi-segment edit, and prefix-KV-cached decode.
     #[test]
-    #[ignore = "model inference; explicit model workflow only"]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn resident_vs_optimized_block_stream_and_chunked_attention_parity() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../mlx-gen/mlx-gen-qwen-image-2-1/tests/fixtures/tiny-snapshot");
@@ -3391,6 +3391,9 @@ mod tests {
             matches!(err, Error::Canceled),
             "expected Error::Canceled, got {err:?}"
         );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_block_stream_and_chunked_attention_parity");
     }
 }
 

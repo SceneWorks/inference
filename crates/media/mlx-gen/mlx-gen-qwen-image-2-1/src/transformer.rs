@@ -1068,6 +1068,10 @@ impl QwenImage21Transformer {
             &self.proj_out,
         ];
         globals.iter().any(|lin| lin.is_quantized())
+            || self
+                .block_stream
+                .as_ref()
+                .is_some_and(|stream| stream.quant_bits.is_some())
             || self.blocks.iter().any(|block| {
                 [
                     &block.attn.to_q,
@@ -1217,20 +1221,44 @@ impl QwenImage21Transformer {
         last: usize,
     ) -> Result<Vec<(String, Array)>> {
         let mut sink = Vec::new();
-        let mut trace = Trace(Some(&mut sink));
-        let j = self.embed_joint(text, images, timestep, layout, &mut trace)?;
+        let j = self.embed_joint(text, images, timestep, layout, &mut Trace(Some(&mut sink)))?;
         let mut x = j.x.clone();
-        for (index, block) in self.blocks.iter().enumerate().take(last + 1) {
-            x = block.forward(
-                index,
-                &x,
-                &j.m,
-                &j.cos,
-                &j.sin,
-                &j.prefix_segments,
-                j.prefix_len,
-                &mut trace,
-            )?;
+        let take_count = last.saturating_add(1).min(self.num_blocks());
+        if let Some(stream) = self.block_stream.as_ref() {
+            let mut view = stream.open()?;
+            let exec = MlxExecPolicy::new();
+            for index in 0..take_count {
+                let start = sink.len();
+                let block = stream.materialize(&mut view, index)?;
+                x = block.forward(
+                    index,
+                    &x,
+                    &j.m,
+                    &j.cos,
+                    &j.sin,
+                    &j.prefix_segments,
+                    j.prefix_len,
+                    &mut Trace(Some(&mut sink)),
+                )?;
+                let mut to_eval: Vec<&Array> = Vec::with_capacity(1 + (sink.len() - start));
+                to_eval.push(&x);
+                to_eval.extend(sink[start..].iter().map(|(_, arr)| arr));
+                exec.materialize_all(to_eval)?;
+            }
+        } else {
+            let mut trace = Trace(Some(&mut sink));
+            for (index, block) in self.blocks.iter().enumerate().take(take_count) {
+                x = block.forward(
+                    index,
+                    &x,
+                    &j.m,
+                    &j.cos,
+                    &j.sin,
+                    &j.prefix_segments,
+                    j.prefix_len,
+                    &mut trace,
+                )?;
+            }
         }
         Ok(sink)
     }
@@ -1273,7 +1301,7 @@ impl QwenImage21Transformer {
             );
         }
         let effective_window =
-            transformer_window.or_else(|| self.blocks.is_empty().then_some(num_blocks));
+            transformer_window.or_else(|| self.block_stream.as_ref().map(|_| num_blocks));
         match effective_window {
             None => {
                 let (out, _) = stack.run_resident(
@@ -2011,7 +2039,7 @@ mod tests {
     /// 2-block streaming through `MlxBlockStack` matches the resident unbounded transformer
     /// within tight f32 tolerance across prefill, multi-segment edit, and prefix-KV-cached decode.
     #[test]
-    #[ignore = "model inference; explicit model workflow only"]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn resident_vs_optimized_block_stream_and_chunked_attention_parity() {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-snapshot");
@@ -2210,6 +2238,96 @@ mod tests {
             "cached decode peak_rel_diff={cached_rel}"
         );
 
+        // 4. Deferred/quantized block_stream checks (SW-7438):
+        //    - `is_quantized()` reflects `block_stream.quant_bits` even when globals are dense and
+        //      lazy `self.blocks` are untouched;
+        //    - `transformer_window = None` (`run_joint_pag_planned` / `forward_joint`) and
+        //      `forward_joint_traced_through` stream through `block_stream` rather than falling
+        //      back to lazy unquantized `self.blocks`.
+        let mut deferred_stream_only = crate::loader::load_transformer_with(&root, true)
+            .unwrap()
+            .with_block_stream(WeightsSource::Dir(root.join("transformer")));
+        assert!(!deferred_stream_only.is_quantized());
+        deferred_stream_only
+            .block_stream
+            .as_mut()
+            .unwrap()
+            .set_quant_bits(8);
+        assert!(
+            deferred_stream_only.is_quantized(),
+            "is_quantized() must report true when block_stream.quant_bits is set"
+        );
+        let got_stream_only_q8 = deferred_stream_only
+            .run_joint_pag_planned(
+                &text,
+                &images,
+                0.625,
+                &layout,
+                None,
+                AttentionPlan::UNBOUNDED,
+                None,
+                &cancel,
+                Trace::none(),
+            )
+            .unwrap();
+        MlxExecPolicy::new()
+            .materialize(&got_stream_only_q8)
+            .unwrap();
+        let stream_only_vs_dense = max_abs_diff(&want_prefill, &got_stream_only_q8);
+        assert!(
+            stream_only_vs_dense > 1e-4,
+            "transformer_window=None on deferred block_stream must execute quantized streamed blocks, not lazy unquantized self.blocks (diff={stream_only_vs_dense})"
+        );
+
+        let mut resident_q8 = crate::loader::load_transformer(&root).unwrap();
+        resident_q8.quantize(8).unwrap();
+        let mut deferred_q8 = crate::loader::load_transformer_with(&root, true)
+            .unwrap()
+            .with_block_stream(WeightsSource::Dir(root.join("transformer")));
+        deferred_q8.quantize(8).unwrap();
+        assert!(deferred_q8.is_quantized());
+
+        let want_q8 = resident_q8
+            .forward_joint(&text, &images, 0.625, &layout)
+            .unwrap();
+        let got_q8_default_window = deferred_q8
+            .run_joint_pag_planned(
+                &text,
+                &images,
+                0.625,
+                &layout,
+                None,
+                AttentionPlan::UNBOUNDED,
+                None,
+                &cancel,
+                Trace::none(),
+            )
+            .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all([&want_q8, &got_q8_default_window])
+            .unwrap();
+        let q8_default_diff = max_abs_diff(&want_q8, &got_q8_default_window);
+        assert!(
+            q8_default_diff < 1e-6,
+            "deferred Q8 with transformer_window=None must match resident Q8 (max_diff={q8_default_diff})"
+        );
+
+        let want_traced = resident_q8
+            .forward_joint_traced_through(&text, &images, 0.625, &layout, 0)
+            .unwrap();
+        let got_traced = deferred_q8
+            .forward_joint_traced_through(&text, &images, 0.625, &layout, 0)
+            .unwrap();
+        assert_eq!(want_traced.len(), got_traced.len());
+        for ((wn, wa), (gn, ga)) in want_traced.iter().zip(got_traced.iter()) {
+            assert_eq!(wn, gn);
+            let diff = max_abs_diff(wa, ga);
+            assert!(
+                diff < 1e-6,
+                "deferred Q8 forward_joint_traced_through stage `{wn}` max_diff={diff}"
+            );
+        }
+
         // Cancellation mid-streamed-forward surfaces typed Error::Canceled.
         let canceled = CancelFlag::default();
         canceled.cancel();
@@ -2233,5 +2351,9 @@ mod tests {
             matches!(err, Error::Canceled),
             "expected Error::Canceled, got {err:?}"
         );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_block_stream_and_chunked_attention_parity");
     }
 }
