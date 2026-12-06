@@ -440,8 +440,16 @@ pub fn load_control_transformer_dev(
     root: &Path,
     control: &WeightsSource,
 ) -> Result<Flux2ControlTransformer> {
+    load_control_transformer_dev_with(root, control, false)
+}
+
+pub(crate) fn load_control_transformer_dev_with(
+    root: &Path,
+    control: &WeightsSource,
+    streamed: bool,
+) -> Result<Flux2ControlTransformer> {
     let cfg = Flux2Config::dev();
-    let base = load_transformer_dev(root)?;
+    let base = load_transformer_with(root, &cfg, streamed)?;
     let plan = crate::weight_plan::control_plan();
     let cancel = mlx_gen::CancelFlag::new();
     let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;

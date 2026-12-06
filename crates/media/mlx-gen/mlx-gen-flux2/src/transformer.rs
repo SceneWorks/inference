@@ -484,7 +484,7 @@ impl DoubleBlock {
         })
     }
 
-    fn quantize(&mut self, bits: i32) -> Result<()> {
+    pub(crate) fn quantize(&mut self, bits: i32) -> Result<()> {
         self.attn.quantize(bits)?;
         self.ff.quantize(bits)?;
         self.ff_context.quantize(bits)?;
@@ -580,7 +580,7 @@ impl SingleBlock {
         })
     }
 
-    fn quantize(&mut self, bits: i32) -> Result<()> {
+    pub(crate) fn quantize(&mut self, bits: i32) -> Result<()> {
         self.to_qkv_mlp.quantize(bits, None)?;
         self.to_out.quantize(bits, None)?;
         Ok(())
@@ -824,6 +824,54 @@ impl Flux2Transformer {
         self
     }
 
+    /// Arm snapshot-directory-backed reconstruction for FLUX.2-dev double and single block stacks
+    /// (t2i, edit, and control).
+    pub(crate) fn with_snapshot_block_stream(
+        mut self,
+        transformer_dir: std::path::PathBuf,
+        cfg: Flux2Config,
+        quant: Option<Flux2Quant>,
+    ) -> Self {
+        self.arm_snapshot_block_stream(transformer_dir, cfg, quant);
+        self
+    }
+
+    /// In-place version of [`Self::with_snapshot_block_stream`].
+    pub(crate) fn arm_snapshot_block_stream(
+        &mut self,
+        transformer_dir: std::path::PathBuf,
+        cfg: Flux2Config,
+        quant: Option<Flux2Quant>,
+    ) {
+        self.block_stream = Some(crate::residency::Flux2BlockStream::from_snapshot_dir(
+            transformer_dir,
+            cfg,
+            quant,
+        ));
+    }
+
+    /// Whether this transformer is backed by a deferred snapshot block stream.
+    pub fn has_block_stream(&self) -> bool {
+        self.block_stream.is_some()
+    }
+
+    /// Whether this transformer runs quantized projections (resident or streamed).
+    pub fn is_quantized(&self) -> bool {
+        self.x_embedder.is_quantized()
+            || self
+                .double_blocks
+                .first()
+                .is_some_and(|b| b.attn.to_q.is_quantized())
+            || self
+                .single_blocks
+                .first()
+                .is_some_and(|b| b.to_qkv_mlp.is_quantized())
+            || self
+                .block_stream
+                .as_ref()
+                .is_some_and(crate::residency::Flux2BlockStream::is_quantized)
+    }
+
     pub(crate) fn finalize_block_stream(&mut self) -> Result<()> {
         let Some(stream) = self.block_stream.as_ref() else {
             return Ok(());
@@ -858,6 +906,9 @@ impl Flux2Transformer {
         }
         for b in &mut self.single_blocks {
             b.quantize(bits)?;
+        }
+        if let Some(stream) = self.block_stream.as_mut() {
+            stream.set_runtime_quant_bits(bits);
         }
         self.norm_out_linear.quantize(bits, None)?;
         self.proj_out.quantize(bits, None)?;
@@ -1106,6 +1157,27 @@ impl Flux2Transformer {
         mem: &MemoryConfig,
         pag_layers: Option<&[u32]>,
     ) -> Result<Array> {
+        self.forward_with_control_mem_pag_options(
+            inputs,
+            control,
+            mem,
+            AttentionPlan::UNBOUNDED,
+            None,
+            pag_layers,
+        )
+    }
+
+    /// As [`Self::forward_with_control_mem_pag`] with explicit bounded attention and transformer
+    /// block-window streaming options (OPT-10).
+    pub fn forward_with_control_mem_pag_options(
+        &self,
+        inputs: &Flux2ForwardInputs,
+        control: (&Flux2ControlBranch, &Array, f32),
+        mem: &MemoryConfig,
+        attention_plan: AttentionPlan<'_>,
+        block_window: Option<(usize, &mlx_gen::CancelFlag)>,
+        pag_layers: Option<&[u32]>,
+    ) -> Result<Array> {
         let target_seq = inputs.hidden_states.shape()[1];
         self.forward_inner(
             inputs.hidden_states,
@@ -1117,8 +1189,8 @@ impl Flux2Transformer {
             None,
             Some(control),
             mem,
-            AttentionPlan::UNBOUNDED,
-            None,
+            attention_plan,
+            block_window,
             pag_layers.map(|layers| (layers, target_seq)),
         )
     }
@@ -1181,8 +1253,16 @@ impl Flux2Transformer {
         // shared `ControlNetResidualInjector` (`SW-7008` / `COMP-5`).
         let mut ctrl_injector = match control {
             Some((branch, cc, scale)) => {
-                let hints =
-                    branch.forward_control(&img, &txt, cc, &img_mod, &txt_mod, &cos, &sin)?;
+                let hints = branch.forward_control_with_attention(
+                    &img,
+                    &txt,
+                    cc,
+                    &img_mod,
+                    &txt_mod,
+                    &cos,
+                    &sin,
+                    attention_plan,
+                )?;
                 ControlNetResidualInjector::new(
                     hints,
                     ControlResidualSchedule::MappedLayers(branch.places.clone()),
@@ -1215,16 +1295,22 @@ impl Flux2Transformer {
                 );
             }
         }
+        // A deferred/streamed transformer whose caller passes `block_window = None` defaults to
+        // streaming at the declared window size rather than attempting eager resident execution
+        // over evicted/unquantized lazy blocks.
+        let default_cancel = mlx_gen::CancelFlag::default();
+        let effective_window = match block_window {
+            Some(window) => Some(window),
+            None if self.block_stream.is_some() => Some((
+                crate::memory_strategy::TRANSFORMER_WINDOW_SIZE as usize,
+                &default_cancel,
+            )),
+            None => None,
+        };
 
-        let (txt, img) = match (block_window, &stack, double_group) {
+        let (txt, img) = match (effective_window, &stack, double_group) {
             (_, None, _) | (_, _, None) => (txt, img),
             (None, Some(stack), Some(double_group)) => {
-                if self.block_stream.is_some() {
-                    return Err(Error::Unsupported(
-                        "flux2: a deferred transformer requires an explicit block window"
-                            .to_owned(),
-                    ));
-                }
                 let cancel = mlx_gen::CancelFlag::default();
                 let run_double = |block: &DoubleBlock,
                                   (txt, img): (Array, Array),
@@ -1291,12 +1377,10 @@ impl Flux2Transformer {
                 }
             }
             (Some((size, cancel)), Some(stack), Some(double_group)) => {
-                if control.is_some()
-                    || !self.double_blocks.is_empty()
-                    || !self.single_blocks.is_empty()
-                {
+                if !self.double_blocks.is_empty() || !self.single_blocks.is_empty() {
                     return Err(Error::Unsupported(
-                        "flux2: deferred block streaming is available only for an evicted Klein base stack".to_owned(),
+                        "flux2: deferred block streaming requires an evicted transformer stack"
+                            .to_owned(),
                     ));
                 }
                 let source = self.block_stream.as_ref().ok_or_else(|| {
@@ -1306,42 +1390,65 @@ impl Flux2Transformer {
                     .clone()
                     .with_window(Some(size))
                     .with_cancel_per_block(false);
-                let (out, _) = stack.run_streamed(
-                    double_group,
-                    &streamed_cfg,
-                    cancel,
-                    (txt, img),
-                    &mut NoopBlockHooks,
-                    || source.open(),
-                    |view, idx| source.materialize_double(view, idx),
-                    |(txt, img)| {
-                        mlx_gen::exec_policy::materialize_all([txt, img])?;
-                        source.verify_materialized_window()
-                    },
-                    |block, (txt, img), _kv, ctx| {
-                        let idx = ctx.local_index;
-                        block.forward(
-                            img,
-                            txt,
-                            &img_mod,
-                            &txt_mod,
-                            &cos,
-                            &sin,
-                            cache.map(|c| (c, idx)),
-                            mem.ffn_chunk_rows(),
-                            attention_plan,
-                            ctx.perturbation.is_active().then_some(target_seq),
-                        )
-                    },
-                )?;
-                out
+                let run_double = |block: &DoubleBlock,
+                                  (txt, img): (Array, Array),
+                                  _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
+                                  ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
+                 -> Result<(Array, Array)> {
+                    let idx = ctx.local_index;
+                    block.forward(
+                        img,
+                        txt,
+                        &img_mod,
+                        &txt_mod,
+                        &cos,
+                        &sin,
+                        cache.map(|c| (c, idx)),
+                        mem.ffn_chunk_rows(),
+                        attention_plan,
+                        ctx.perturbation.is_active().then_some(target_seq),
+                    )
+                };
+                if ctrl_injector.is_inert() {
+                    let (out, _) = stack.run_streamed(
+                        double_group,
+                        &streamed_cfg,
+                        cancel,
+                        (txt, img),
+                        &mut NoopBlockHooks,
+                        || source.open(),
+                        |view, idx| source.materialize_double(view, idx),
+                        |(txt, img)| {
+                            mlx_gen::exec_policy::materialize_all([txt, img])?;
+                            source.verify_materialized_window()
+                        },
+                        run_double,
+                    )?;
+                    out
+                } else {
+                    let (out, _) = stack.run_streamed(
+                        double_group,
+                        &streamed_cfg,
+                        cancel,
+                        (txt, img),
+                        &mut ctrl_injector,
+                        || source.open(),
+                        |view, idx| source.materialize_double(view, idx),
+                        |(txt, img)| {
+                            mlx_gen::exec_policy::materialize_all([txt, img])?;
+                            source.verify_materialized_window()
+                        },
+                        run_double,
+                    )?;
+                    out
+                }
             }
         };
 
         let txt_seq = txt.shape()[1];
         let hidden = concatenate_axis(&[&txt, &img], 1)?;
         let ms = self.mod_single.forward(&temb)?;
-        let hidden = match (block_window, &stack, single_group) {
+        let hidden = match (effective_window, &stack, single_group) {
             (_, None, _) | (_, _, None) => hidden,
             (None, Some(stack), Some(single_group)) => {
                 let cancel = mlx_gen::CancelFlag::default();
@@ -1628,6 +1735,32 @@ impl Flux2ControlBranch {
         cos: &Array,
         sin: &Array,
     ) -> Result<Vec<Array>> {
+        self.forward_control_with_attention(
+            img_embed,
+            txt_embed,
+            control_context,
+            img_mod,
+            txt_mod,
+            cos,
+            sin,
+            AttentionPlan::UNBOUNDED,
+        )
+    }
+
+    /// As [`Self::forward_control`], threading a bounded [`AttentionPlan`] through each control
+    /// double block (OPT-10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_control_with_attention(
+        &self,
+        img_embed: &Array,
+        txt_embed: &Array,
+        control_context: &Array,
+        img_mod: &[(Array, Array, Array); 2],
+        txt_mod: &[(Array, Array, Array); 2],
+        cos: &Array,
+        sin: &Array,
+        attention_plan: AttentionPlan<'_>,
+    ) -> Result<Vec<Array>> {
         let mut c = self
             .control_img_in
             .forward(&require_f32_input(control_context)?)?;
@@ -1649,7 +1782,7 @@ impl Flux2ControlBranch {
                 sin,
                 None,
                 None,
-                AttentionPlan::UNBOUNDED,
+                attention_plan,
                 None,
             )?;
             hints.push(block.after_proj.forward(&new_c)?);
@@ -1686,6 +1819,16 @@ impl Flux2ControlTransformer {
     /// mirroring the Z-Image control port).
     pub fn base_mut(&mut self) -> &mut Flux2Transformer {
         &mut self.base
+    }
+
+    /// Whether the base transformer is backed by a deferred snapshot block stream.
+    pub fn has_block_stream(&self) -> bool {
+        self.base.has_block_stream()
+    }
+
+    /// Whether the base transformer runs quantized projections (resident or streamed).
+    pub fn is_quantized(&self) -> bool {
+        self.base.is_quantized()
     }
 
     /// Control forward: latent `[B, seq, in]` + text embeds + ids + timestep + embedded `guidance` +
@@ -1760,7 +1903,41 @@ impl Flux2ControlTransformer {
         mem: &MemoryConfig,
         pag_layers: Option<&[u32]>,
     ) -> Result<Array> {
-        self.base.forward_with_control_mem_pag(
+        self.forward_with_mem_pag_options(
+            hidden_states,
+            encoder_hidden_states,
+            img_ids,
+            txt_ids,
+            timestep,
+            guidance,
+            control_context,
+            control_context_scale,
+            mem,
+            AttentionPlan::UNBOUNDED,
+            None,
+            pag_layers,
+        )
+    }
+
+    /// As [`Self::forward_with_mem_pag`] with explicit bounded attention and transformer
+    /// block-window streaming options (OPT-10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_mem_pag_options(
+        &self,
+        hidden_states: &Array,
+        encoder_hidden_states: &Array,
+        img_ids: &Array,
+        txt_ids: &Array,
+        timestep: f32,
+        guidance: Option<f32>,
+        control_context: &Array,
+        control_context_scale: f32,
+        mem: &MemoryConfig,
+        attention_plan: AttentionPlan<'_>,
+        block_window: Option<(usize, &mlx_gen::CancelFlag)>,
+        pag_layers: Option<&[u32]>,
+    ) -> Result<Array> {
+        self.base.forward_with_control_mem_pag_options(
             &Flux2ForwardInputs {
                 hidden_states,
                 encoder_hidden_states,
@@ -1771,6 +1948,8 @@ impl Flux2ControlTransformer {
             },
             (&self.branch, control_context, control_context_scale),
             mem,
+            attention_plan,
+            block_window,
             pag_layers,
         )
     }
@@ -3046,5 +3225,502 @@ mod tests {
         assert_eq!(single_only.groups.len(), 1);
         assert_eq!(single_only.group_index("double_blocks"), None);
         assert_eq!(single_only.group_index("single_blocks"), Some(0));
+    }
+
+    fn tiny_dev_config() -> Flux2Config {
+        Flux2Config {
+            num_double_layers: 2,
+            num_single_layers: 2,
+            num_heads: 2,
+            head_dim: 32,
+            in_channels: 64,
+            out_channels: 64,
+            joint_attention_dim: 64,
+            mlp_ratio: 2.0,
+            timestep_channels: 64,
+            axes_dim: [8, 8, 8, 8],
+            rope_theta: 2000.0,
+            te_hidden_size: 64,
+            te_intermediate_size: 128,
+            te_out_layers: [1, 2, 3],
+            max_sequence_length: 32,
+            num_latent_channels: 16,
+            vae_scale_factor: 8,
+        }
+    }
+
+    fn det_tensor(shape: &[i32], seed: u32, scale: f32) -> Array {
+        let len: usize = shape.iter().map(|&d| d as usize).product();
+        let data: Vec<f32> = (0..len)
+            .map(|i| {
+                let x = (i as u32)
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(seed.wrapping_mul(1_597_334_677));
+                let unit = ((x >> 8) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                unit * scale
+            })
+            .collect();
+        Array::from_slice(&data, shape)
+    }
+
+    fn det_ones(shape: &[i32]) -> Array {
+        mlx_rs::ops::ones::<f32>(shape).unwrap()
+    }
+
+    fn push_double_block_weights(
+        tensors: &mut Vec<(String, Array)>,
+        prefix: &str,
+        inner: i32,
+        head_dim: i32,
+        mlp_in: i32,
+        seed_base: u32,
+    ) {
+        let s = 0.04_f32;
+        for (idx, name) in [
+            "attn.to_q",
+            "attn.to_k",
+            "attn.to_v",
+            "attn.to_out",
+            "attn.add_q_proj",
+            "attn.add_k_proj",
+            "attn.add_v_proj",
+            "attn.to_add_out",
+        ]
+        .iter()
+        .enumerate()
+        {
+            tensors.push((
+                format!("{prefix}.{name}.weight"),
+                det_tensor(&[inner, inner], seed_base + idx as u32, s),
+            ));
+        }
+        for name in [
+            "attn.norm_q",
+            "attn.norm_k",
+            "attn.norm_added_q",
+            "attn.norm_added_k",
+        ] {
+            tensors.push((format!("{prefix}.{name}.weight"), det_ones(&[head_dim])));
+        }
+        tensors.push((
+            format!("{prefix}.ff.linear_in.weight"),
+            det_tensor(&[mlp_in * 2, inner], seed_base + 20, s),
+        ));
+        tensors.push((
+            format!("{prefix}.ff.linear_out.weight"),
+            det_tensor(&[inner, mlp_in], seed_base + 21, s),
+        ));
+        tensors.push((
+            format!("{prefix}.ff_context.linear_in.weight"),
+            det_tensor(&[mlp_in * 2, inner], seed_base + 22, s),
+        ));
+        tensors.push((
+            format!("{prefix}.ff_context.linear_out.weight"),
+            det_tensor(&[inner, mlp_in], seed_base + 23, s),
+        ));
+    }
+
+    fn write_tiny_dev_snapshot(root: &std::path::Path, cfg: &Flux2Config) {
+        let inner = cfg.inner_dim() as i32;
+        let head_dim = cfg.head_dim as i32;
+        let mlp_in = (inner as f32 * cfg.mlp_ratio) as i32;
+        let t_ch = cfg.timestep_channels as i32;
+        let in_ch = cfg.in_channels as i32;
+        let out_ch = cfg.out_channels as i32;
+        let joint = cfg.joint_attention_dim as i32;
+        let s = 0.04_f32;
+
+        let mut tensors: Vec<(String, Array)> = vec![
+            (
+                "time_guidance_embed.linear_1.weight".into(),
+                det_tensor(&[inner, t_ch], 1, s),
+            ),
+            (
+                "time_guidance_embed.linear_2.weight".into(),
+                det_tensor(&[inner, inner], 2, s),
+            ),
+            (
+                "time_guidance_embed.guidance_embedder.linear_1.weight".into(),
+                det_tensor(&[inner, t_ch], 3, s),
+            ),
+            (
+                "time_guidance_embed.guidance_embedder.linear_2.weight".into(),
+                det_tensor(&[inner, inner], 4, s),
+            ),
+            (
+                "double_stream_modulation_img.linear.weight".into(),
+                det_tensor(&[6 * inner, inner], 5, s),
+            ),
+            (
+                "double_stream_modulation_txt.linear.weight".into(),
+                det_tensor(&[6 * inner, inner], 6, s),
+            ),
+            (
+                "single_stream_modulation.linear.weight".into(),
+                det_tensor(&[3 * inner, inner], 7, s),
+            ),
+            (
+                "x_embedder.weight".into(),
+                det_tensor(&[inner, in_ch], 8, s),
+            ),
+            (
+                "context_embedder.weight".into(),
+                det_tensor(&[inner, joint], 9, s),
+            ),
+            (
+                "norm_out.linear.weight".into(),
+                det_tensor(&[2 * inner, inner], 10, s),
+            ),
+            (
+                "proj_out.weight".into(),
+                det_tensor(&[out_ch, inner], 11, s),
+            ),
+        ];
+
+        for i in 0..cfg.num_double_layers {
+            push_double_block_weights(
+                &mut tensors,
+                &format!("transformer_blocks.{i}"),
+                inner,
+                head_dim,
+                mlp_in,
+                100 + (i as u32) * 32,
+            );
+        }
+        for i in 0..cfg.num_single_layers {
+            let p = format!("single_transformer_blocks.{i}");
+            let base = 500 + (i as u32) * 16;
+            tensors.push((
+                format!("{p}.attn.to_qkv_mlp_proj.weight"),
+                det_tensor(&[3 * inner + 2 * mlp_in, inner], base, s),
+            ));
+            tensors.push((
+                format!("{p}.attn.to_out.weight"),
+                det_tensor(&[inner, inner + mlp_in], base + 1, s),
+            ));
+            tensors.push((format!("{p}.attn.norm_q.weight"), det_ones(&[head_dim])));
+            tensors.push((format!("{p}.attn.norm_k.weight"), det_ones(&[head_dim])));
+        }
+
+        let dir = root.join("transformer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let refs: Vec<(&str, &Array)> = tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Array::save_safetensors(refs, None, dir.join("model.safetensors")).unwrap();
+    }
+
+    fn write_tiny_control_weights(path: &std::path::Path, cfg: &Flux2Config, control_in_ch: i32) {
+        let inner = cfg.inner_dim() as i32;
+        let head_dim = cfg.head_dim as i32;
+        let mlp_in = (inner as f32 * cfg.mlp_ratio) as i32;
+        let s = 0.04_f32;
+        let places = cfg.control_layer_places();
+        let mut tensors: Vec<(String, Array)> = vec![
+            (
+                "control_img_in.weight".into(),
+                det_tensor(&[inner, control_in_ch], 900, s),
+            ),
+            ("control_img_in.bias".into(), det_tensor(&[inner], 901, s)),
+        ];
+        for (i, _) in places.iter().enumerate() {
+            let p = format!("control_transformer_blocks.{i}");
+            push_double_block_weights(
+                &mut tensors,
+                &p,
+                inner,
+                head_dim,
+                mlp_in,
+                1000 + (i as u32) * 32,
+            );
+            if i == 0 {
+                tensors.push((
+                    format!("{p}.before_proj.weight"),
+                    det_tensor(&[inner, inner], 1200, s),
+                ));
+                tensors.push((
+                    format!("{p}.before_proj.bias"),
+                    det_tensor(&[inner], 1201, s),
+                ));
+            }
+            tensors.push((
+                format!("{p}.after_proj.weight"),
+                det_tensor(&[inner, inner], 1210 + (i as u32) * 2, s),
+            ));
+            tensors.push((
+                format!("{p}.after_proj.bias"),
+                det_tensor(&[inner], 1211 + (i as u32) * 2, s),
+            ));
+        }
+        let refs: Vec<(&str, &Array)> = tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Array::save_safetensors(refs, None, path).unwrap();
+    }
+
+    fn max_abs_diff(a: &Array, b: &Array) -> f32 {
+        a.subtract(b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>()
+    }
+
+    fn make_ids(seq: i32, t_val: i32) -> Array {
+        let mut data = Vec::with_capacity((seq * 4) as usize);
+        for i in 0..seq {
+            data.extend_from_slice(&[t_val, i / 4, i % 4, 0]);
+        }
+        Array::from_slice(&data, &[seq, 4])
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn flux2_dev_t2i_and_edit_optimized_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tiny_dev_config();
+        write_tiny_dev_snapshot(tmp.path(), &cfg);
+
+        let mut resident = crate::loader::load_transformer_with(tmp.path(), &cfg, false).unwrap();
+        let mut streamed = crate::loader::load_transformer_with(tmp.path(), &cfg, true)
+            .unwrap()
+            .with_snapshot_block_stream(tmp.path().join("transformer"), cfg, None);
+        streamed.finalize_block_stream().unwrap();
+        assert!(!resident.has_block_stream());
+        assert!(streamed.has_block_stream());
+        assert!(!streamed.is_quantized());
+
+        let cancel = mlx_gen::CancelFlag::default();
+        let chunked = mlx_gen::attention::AttentionPlan::budgeted(
+            mlx_gen::attention::AttentionBudget::from_score_elements(32, true),
+        )
+        .with_cancel(&cancel);
+
+        // 1) T2I (embedded guidance = Some(4.0))
+        let txt_seq = 6;
+        let img_seq = 8;
+        let hidden_t2i = det_tensor(&[1, img_seq, cfg.in_channels as i32], 41, 0.25);
+        let txt_t2i = det_tensor(&[1, txt_seq, cfg.joint_attention_dim as i32], 42, 0.25);
+        let img_ids_t2i = make_ids(img_seq, 0);
+        let txt_ids_t2i = make_ids(txt_seq, 0);
+        let inputs_t2i = Flux2ForwardInputs {
+            hidden_states: &hidden_t2i,
+            encoder_hidden_states: &txt_t2i,
+            img_ids: &img_ids_t2i,
+            txt_ids: &txt_ids_t2i,
+            timestep: 500.0,
+            guidance: Some(4.0),
+        };
+        let res_t2i = resident
+            .forward_with_mem(
+                &inputs_t2i,
+                None,
+                &MemoryConfig::OFF,
+                AttentionPlan::UNBOUNDED,
+                None,
+            )
+            .unwrap();
+        let opt_t2i = streamed
+            .forward_with_mem(
+                &inputs_t2i,
+                None,
+                &MemoryConfig::OFF,
+                chunked,
+                Some((1, &cancel)),
+            )
+            .unwrap();
+        // Calling with `block_window = None` on a streamed transformer must default to streaming
+        // (never fail or materialize resident blocks) and match `Some((1, &cancel))`.
+        let opt_t2i_default_win = streamed
+            .forward_with_mem(&inputs_t2i, None, &MemoryConfig::OFF, chunked, None)
+            .unwrap();
+        let t2i_diff = max_abs_diff(&res_t2i, &opt_t2i);
+        assert!(
+            t2i_diff < 1e-4,
+            "flux2_dev T2I resident vs optimized diverged: max|delta|={t2i_diff:.3e}"
+        );
+        assert_eq!(
+            max_abs_diff(&opt_t2i, &opt_t2i_default_win),
+            0.0,
+            "streamed block_window=None must match explicit window=1"
+        );
+
+        // 2) Edit (concatenated target + reference tokens with non-zero reference t-axis)
+        let edit_img_seq = 12;
+        let hidden_edit = det_tensor(&[1, edit_img_seq, cfg.in_channels as i32], 51, 0.25);
+        let target_ids = make_ids(8, 0);
+        let ref_ids = make_ids(4, 10);
+        let img_ids_edit = concatenate_axis(&[&target_ids, &ref_ids], 0).unwrap();
+        let inputs_edit = Flux2ForwardInputs {
+            hidden_states: &hidden_edit,
+            encoder_hidden_states: &txt_t2i,
+            img_ids: &img_ids_edit,
+            txt_ids: &txt_ids_t2i,
+            timestep: 350.0,
+            guidance: Some(4.0),
+        };
+        let res_edit = resident
+            .forward_with_mem(
+                &inputs_edit,
+                None,
+                &MemoryConfig::OFF,
+                AttentionPlan::UNBOUNDED,
+                None,
+            )
+            .unwrap();
+        let opt_edit = streamed
+            .forward_with_mem(
+                &inputs_edit,
+                None,
+                &MemoryConfig::OFF,
+                chunked,
+                Some((1, &cancel)),
+            )
+            .unwrap();
+        let edit_diff = max_abs_diff(&res_edit, &opt_edit);
+        assert!(
+            edit_diff < 1e-4,
+            "flux2_dev_edit resident vs optimized diverged: max|delta|={edit_diff:.3e}"
+        );
+
+        // 3) Quantized streamed parity & `is_quantized()` check (runtime Q8 over group_size=64)
+        resident.quantize(8).unwrap();
+        streamed.quantize(8).unwrap();
+        assert!(resident.is_quantized());
+        assert!(
+            streamed.is_quantized(),
+            "streamed Flux2Transformer must report is_quantized() after quantize(8)"
+        );
+        let res_q8 = resident
+            .forward_with_mem(
+                &inputs_t2i,
+                None,
+                &MemoryConfig::OFF,
+                AttentionPlan::UNBOUNDED,
+                None,
+            )
+            .unwrap();
+        let opt_q8 = streamed
+            .forward_with_mem(
+                &inputs_t2i,
+                None,
+                &MemoryConfig::OFF,
+                chunked,
+                Some((1, &cancel)),
+            )
+            .unwrap();
+        let q8_diff = max_abs_diff(&res_q8, &opt_q8);
+        assert!(
+            q8_diff < 1e-3,
+            "flux2_dev Q8 resident vs optimized diverged: max|delta|={q8_diff:.3e}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::flux2_dev_t2i_and_edit_optimized_parity"
+        );
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn flux2_dev_control_optimized_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tiny_dev_config();
+        let control_in_ch = 20;
+        write_tiny_dev_snapshot(tmp.path(), &cfg);
+        let ctrl_path = tmp.path().join("control.safetensors");
+        write_tiny_control_weights(&ctrl_path, &cfg, control_in_ch);
+
+        let base_res = crate::loader::load_transformer_with(tmp.path(), &cfg, false).unwrap();
+        let mut base_str = crate::loader::load_transformer_with(tmp.path(), &cfg, true).unwrap();
+        base_str.arm_snapshot_block_stream(tmp.path().join("transformer"), cfg, None);
+        base_str.finalize_block_stream().unwrap();
+        let ctrl_w_res = Weights::from_file(&ctrl_path).unwrap();
+        let ctrl_w_str = Weights::from_file(&ctrl_path).unwrap();
+        let branch_res = Flux2ControlBranch::from_weights(&ctrl_w_res, "", &cfg).unwrap();
+        let branch_str = Flux2ControlBranch::from_weights(&ctrl_w_str, "", &cfg).unwrap();
+
+        let mut resident = Flux2ControlTransformer::new(base_res, branch_res);
+        let mut streamed = Flux2ControlTransformer::new(base_str, branch_str);
+        assert!(!resident.has_block_stream());
+        assert!(streamed.has_block_stream());
+        assert!(!streamed.is_quantized());
+
+        let cancel = mlx_gen::CancelFlag::default();
+        let chunked = mlx_gen::attention::AttentionPlan::budgeted(
+            mlx_gen::attention::AttentionBudget::from_score_elements(32, true),
+        )
+        .with_cancel(&cancel);
+
+        let txt_seq = 6;
+        let img_seq = 8;
+        let hidden = det_tensor(&[1, img_seq, cfg.in_channels as i32], 61, 0.25);
+        let txt = det_tensor(&[1, txt_seq, cfg.joint_attention_dim as i32], 62, 0.25);
+        let control_ctx = det_tensor(&[1, img_seq, control_in_ch], 63, 0.25);
+        let img_ids = make_ids(img_seq, 0);
+        let txt_ids = make_ids(txt_seq, 0);
+
+        let run_ctrl = |model: &Flux2ControlTransformer,
+                        scale: f32,
+                        attn: AttentionPlan<'_>,
+                        win: Option<(usize, &mlx_gen::CancelFlag)>| {
+            model
+                .forward_with_mem_pag_options(
+                    &hidden,
+                    &txt,
+                    &img_ids,
+                    &txt_ids,
+                    500.0,
+                    Some(4.0),
+                    &control_ctx,
+                    scale,
+                    &MemoryConfig::OFF,
+                    attn,
+                    win,
+                    None,
+                )
+                .unwrap()
+        };
+
+        let res_out = run_ctrl(&resident, 0.85, AttentionPlan::UNBOUNDED, None);
+        let opt_out = run_ctrl(&streamed, 0.85, chunked, Some((1, &cancel)));
+        let opt_default_win = run_ctrl(&streamed, 0.85, chunked, None);
+        let zero_ctrl = run_ctrl(&streamed, 0.0, chunked, Some((1, &cancel)));
+
+        let ctrl_diff = max_abs_diff(&res_out, &opt_out);
+        assert!(
+            ctrl_diff < 1e-4,
+            "flux2_dev_control resident vs optimized diverged: max|delta|={ctrl_diff:.3e}"
+        );
+        assert_eq!(
+            max_abs_diff(&opt_out, &opt_default_win),
+            0.0,
+            "streamed control block_window=None must match explicit window=1"
+        );
+        assert!(
+            max_abs_diff(&opt_out, &zero_ctrl) > 1e-4,
+            "control hints must be injected during streamed double blocks"
+        );
+
+        // Quantized control parity & `is_quantized()`
+        resident.quantize(8).unwrap();
+        streamed.quantize(8).unwrap();
+        assert!(resident.is_quantized());
+        assert!(
+            streamed.is_quantized(),
+            "streamed Flux2ControlTransformer must report is_quantized() after quantize(8)"
+        );
+        let res_q8 = run_ctrl(&resident, 0.85, AttentionPlan::UNBOUNDED, None);
+        let opt_q8 = run_ctrl(&streamed, 0.85, chunked, Some((1, &cancel)));
+        let q8_diff = max_abs_diff(&res_q8, &opt_q8);
+        assert!(
+            q8_diff < 1e-3,
+            "flux2_dev_control Q8 resident vs optimized diverged: max|delta|={q8_diff:.3e}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::flux2_dev_control_optimized_parity"
+        );
     }
 }

@@ -229,28 +229,53 @@ pub(crate) fn dev_memory_contract_spec(
         resident_only: false,
         surface_universe: mlx_gen::gen_core::RouteMemorySurfaceUniverse::StandardMlx,
         backend: mlx_gen::gen_core::RouteMemoryBackendSpec::MlxMetal {
-            bounded_wired_residency: false,
+            bounded_wired_residency: true,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-        staged_residency: mlx_gen::gen_core::RouteStagedResidencyMode::WhenSpecLoadShape(
-            LoadShape::EagerMaterialization,
-        ),
+        staged_residency: mlx_gen::gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: mlx_gen::gen_core::RouteSynchronizedPhaseRelease::Always,
-        codec: mlx_gen::gen_core::RouteCodecMemorySpec::Missing,
+        codec: mlx_gen::gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: &[DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
         pid_decode: None,
-        attention: mlx_gen::gen_core::RouteAttentionMemorySpec::Missing,
-        block_stack: mlx_gen::gen_core::RouteBlockStackMemorySpec::Unsupported,
-        additional_prerequisites: &[],
+        attention: mlx_gen::gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: mlx_gen::gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: &[TRANSFORMER_WINDOW_SIZE],
+            components: &[TransformerComponent::Dit],
+            requires_deferred_materialization: true,
+            requires_sequential_offload:
+                mlx_gen::gen_core::RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: true,
+            overlay_policy: mlx_gen::gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[mlx_gen::gen_core::RoutePrerequisiteEdge {
+            strategy: MemoryStrategy::BoundedTransformerResidency,
+            prerequisite: MemoryStrategy::StagedResidency,
+            scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+            emission: mlx_gen::gen_core::RoutePrerequisiteEmission::Always,
+        }],
         default_engagement_exclusions: &[],
         resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
         formula: mlx_gen::gen_core::RouteMemoryFormulaSpec {
             mode: mlx_gen::gen_core::RouteFormulaEnvelopeMode::Affine,
             base_variables: DEV_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
-            include_decode_tile_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
+            include_decode_tile_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             formula_phases_override: None,
             static_resident_components: &[],
@@ -267,7 +292,7 @@ pub(crate) fn dev_memory_contract_spec(
             decoder_workspace: None,
         }),
         load_rules: DEV_PERMISSIVE_LOAD_RULES,
-        pinned_load_shape: Some(LoadShape::EagerMaterialization),
+        pinned_load_shape: None,
         lifecycle_phases_override: None,
     }
 }
@@ -278,28 +303,54 @@ pub(crate) fn dev_control_memory_contract_spec() -> mlx_gen::gen_core::RouteMemo
         resident_only: false,
         surface_universe: mlx_gen::gen_core::RouteMemorySurfaceUniverse::StandardMlx,
         backend: mlx_gen::gen_core::RouteMemoryBackendSpec::MlxMetal {
-            bounded_wired_residency: false,
+            bounded_wired_residency: true,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-        staged_residency:
-            mlx_gen::gen_core::RouteStagedResidencyMode::WhenSequentialAndEagerWithControl,
+        staged_residency: mlx_gen::gen_core::RouteStagedResidencyMode::FromResidencySurface,
         synchronized_phase_release:
             mlx_gen::gen_core::RouteSynchronizedPhaseRelease::WhenSequentialOffload,
-        codec: mlx_gen::gen_core::RouteCodecMemorySpec::Missing,
+        codec: mlx_gen::gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: &[DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
         pid_decode: None,
-        attention: mlx_gen::gen_core::RouteAttentionMemorySpec::Missing,
-        block_stack: mlx_gen::gen_core::RouteBlockStackMemorySpec::Unsupported,
-        additional_prerequisites: &[],
+        attention: mlx_gen::gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: mlx_gen::gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: &[TRANSFORMER_WINDOW_SIZE],
+            components: &[TransformerComponent::Dit],
+            requires_deferred_materialization: true,
+            requires_sequential_offload:
+                mlx_gen::gen_core::RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: true,
+            overlay_policy: mlx_gen::gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[mlx_gen::gen_core::RoutePrerequisiteEdge {
+            strategy: MemoryStrategy::BoundedTransformerResidency,
+            prerequisite: MemoryStrategy::StagedResidency,
+            scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+            emission: mlx_gen::gen_core::RoutePrerequisiteEmission::Always,
+        }],
         default_engagement_exclusions: &[],
         resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
         formula: mlx_gen::gen_core::RouteMemoryFormulaSpec {
-            mode: mlx_gen::gen_core::RouteFormulaEnvelopeMode::AssetBytesPlusHeadroom,
-            base_variables: &[],
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
-            include_decode_tile_when_implemented: false,
+            mode: mlx_gen::gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: DEV_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
+            include_decode_tile_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             formula_phases_override: None,
             static_resident_components: &[],
@@ -391,6 +442,15 @@ pub fn dev_t2i_safety_check(
             return Err(CoreError::Unsupported(format!(
                 "{FLUX2_DEV_ID}: NVFP4 is not implemented by the MLX provider"
             )));
+        }
+        if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+            klein_decode_routes(&contract.provider_id)?
+                .validate(
+                    context.use_pid,
+                    context.selection.parameters.decode_tile_edge,
+                    context.selection.parameters.decode_overlap,
+                )
+                .map_err(CoreError::Unsupported)?;
         }
         Ok(())
     };
@@ -616,12 +676,14 @@ pub fn registered_dev_control_safety_check(
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
 ) -> MemorySafetyDecision {
-    if let Err(error) = mlx_gen::require_control(
-        spec,
-        FLUX2_DEV_CONTROL_ID,
-        "FLUX.2-dev-Fun-Controlnet-Union",
-    ) {
-        return MemorySafetyDecision::rejected(error);
+    if matches!(&spec.weights, WeightsSource::Dir(path) if path.is_dir()) {
+        if let Err(error) = mlx_gen::require_control(
+            spec,
+            FLUX2_DEV_CONTROL_ID,
+            "Fun-Controlnet-Union safetensors",
+        ) {
+            return MemorySafetyDecision::rejected(error);
+        }
     }
     match crate::model::effective_dev_memory_numeric_tier(spec, FLUX2_DEV_CONTROL_ID) {
         Ok(tier) => dev_control_safety_check(contract, context, tier),
@@ -840,8 +902,9 @@ fn prepare_dev_execution_with_cleanup(
         contract,
         context,
         move |plan| {
+            let dev_cfg = crate::config::Flux2Config::dev();
             plan.with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(48)
+                .with_transformer_blocks(dev_cfg.num_double_layers + dev_cfg.num_single_layers)
         },
     )
 }
@@ -897,6 +960,20 @@ pub(crate) fn klein_streamable(spec: &LoadSpec) -> bool {
         && spec.load_shape == LoadShape::DeferredMaterialization
         && spec.quantize.is_none()
         && klein_overlay(spec).is_none()
+        && matches!(spec.weights, WeightsSource::Dir(_))
+}
+
+pub(crate) fn dev_streamable(spec: &LoadSpec) -> bool {
+    spec.offload_policy == OffloadPolicy::Sequential
+        && spec.load_shape == LoadShape::DeferredMaterialization
+        && klein_overlay(spec).is_none()
+        && matches!(spec.weights, WeightsSource::Dir(_))
+}
+
+pub(crate) fn dev_control_streamable(spec: &LoadSpec) -> bool {
+    spec.offload_policy == OffloadPolicy::Sequential
+        && spec.load_shape == LoadShape::DeferredMaterialization
+        && spec.adapters.is_empty()
         && matches!(spec.weights, WeightsSource::Dir(_))
 }
 
@@ -1594,7 +1671,7 @@ pub(crate) use mlx_gen::request_scope::constrained_attention_plan as attention_p
 
 pub(crate) fn transformer_window(req: &GenerationRequest) -> mlx_gen::Result<Option<usize>> {
     mlx_gen::request_scope::requested_transformer_window(
-        "flux2 Klein",
+        "flux2",
         req.memory,
         TransformerComponent::Dit,
         &[TransformerComponent::Dit],
@@ -1605,7 +1682,7 @@ pub(crate) fn transformer_window(req: &GenerationRequest) -> mlx_gen::Result<Opt
 
 pub(crate) fn decode_tiling(req: &GenerationRequest) -> mlx_gen::Result<Option<TilingConfig>> {
     mlx_gen::request_scope::requested_decode_tiling_with_law(
-        "flux2_klein",
+        "flux2",
         &mlx_gen::gen_core::KL2D_FLUX2_TILING_LAW,
         req.memory,
         DECODE_TILE_EDGES,
@@ -1756,16 +1833,26 @@ mod tests {
         );
         assert_ne!(t2i.calibration, edit.calibration);
         assert!(t2i.conformance_errors().is_empty());
-        assert!(t2i.strategies.iter().all(|capability| {
-            matches!(
-                capability.strategy,
-                MemoryStrategy::Resident | MemoryStrategy::StagedResidency
-            ) && capability.support == MemoryStrategySupport::Implemented
-                || !matches!(
-                    capability.strategy,
-                    MemoryStrategy::Resident | MemoryStrategy::StagedResidency
-                ) && capability.support == MemoryStrategySupport::Missing
-        }));
+        // Eager default exposes Resident, StagedResidency, BoundedDecode, and BoundedAttention;
+        // BoundedTransformerResidency activates on Sequential + DeferredMaterialization.
+        for implemented in [
+            MemoryStrategy::Resident,
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
+        ] {
+            assert_eq!(
+                t2i.capability(implemented).unwrap().support,
+                MemoryStrategySupport::Implemented,
+                "eager dev T2I should implement {implemented:?}"
+            );
+        }
+        assert_eq!(
+            t2i.capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Missing
+        );
 
         let mut non_resident = dev_t2i_context(96.0);
         non_resident.selection.strategy = MemoryStrategy::StagedResidency;
@@ -1776,7 +1863,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_dev_routes_open_staged_scopes_without_enabling_control_or_deferred_loads() {
+    fn resident_dev_routes_open_staged_scopes_and_deferred_enables_streaming() {
         let spec = LoadSpec::new(WeightsSource::Dir(Default::default()))
             .with_offload_policy(OffloadPolicy::Resident);
         for contract in [
@@ -1796,50 +1883,112 @@ mod tests {
             handle
                 .finish(mlx_gen::gen_core::MemoryRunOutcome::Canceled)
                 .unwrap();
+            assert_eq!(
+                contract
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .support,
+                MemoryStrategySupport::Missing,
+                "resident offload must not advertise block streaming"
+            );
         }
         let control = spec.clone().with_control(WeightsSource::File(
             "/nonexistent/control.safetensors".into(),
         ));
-        let deferred = spec.with_load_shape(LoadShape::DeferredMaterialization);
+        assert_eq!(
+            build_dev_control_contract(&control)
+                .capability(MemoryStrategy::StagedResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Missing,
+            "resident-loaded control does not advertise staged residency"
+        );
+        let deferred_resident = spec.with_load_shape(LoadShape::DeferredMaterialization);
         for contract in [
-            build_dev_control_contract(&control),
-            build_dev_t2i_contract_for_spec(&deferred),
-            build_contract_for_spec(&deferred),
+            build_dev_t2i_contract_for_spec(&deferred_resident),
+            build_contract_for_spec(&deferred_resident),
         ] {
             assert_eq!(
                 contract
                     .capability(MemoryStrategy::StagedResidency)
                     .unwrap()
                     .support,
-                MemoryStrategySupport::Missing,
+                MemoryStrategySupport::Implemented,
                 "{}",
+                contract.provider_id
+            );
+            assert_eq!(
+                contract
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .support,
+                MemoryStrategySupport::Missing,
+                "{}: streaming requires Sequential + DeferredMaterialization",
                 contract.provider_id
             );
         }
     }
 
     #[test]
-    fn sequential_dev_contracts_publish_only_staged_residency_and_open_a_cleanup_scope() {
-        let spec = LoadSpec::new(WeightsSource::Dir(Default::default()))
+    fn sequential_dev_contracts_publish_full_bounded_ladder_and_open_a_cleanup_scope() {
+        let eager_spec = LoadSpec::new(WeightsSource::Dir(Default::default()))
             .with_offload_policy(OffloadPolicy::Sequential);
-        let t2i = build_dev_t2i_contract_for_spec(&spec);
-        let edit = build_contract_for_spec(&spec);
-        let control_spec = spec.clone().with_control(WeightsSource::File(
+        let deferred_spec = eager_spec
+            .clone()
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let control_deferred_spec = deferred_spec.clone().with_control(WeightsSource::File(
             "/nonexistent/flux2-dev-fun-controlnet-union.safetensors".into(),
         ));
-        let control = build_dev_control_contract(&control_spec);
-        for contract in [&t2i, &edit, &control] {
+
+        let t2i_eager = build_dev_t2i_contract_for_spec(&eager_spec);
+        let edit_eager = build_contract_for_spec(&eager_spec);
+        let control_eager = build_dev_control_contract(&eager_spec.clone().with_control(
+            WeightsSource::File("/nonexistent/flux2-dev-fun-controlnet-union.safetensors".into()),
+        ));
+        for contract in [&t2i_eager, &edit_eager, &control_eager] {
             assert!(contract.lifecycle.synchronized_phase_release);
+            for strategy in [
+                MemoryStrategy::StagedResidency,
+                MemoryStrategy::BoundedDecode,
+                MemoryStrategy::BoundedAttention,
+            ] {
+                assert_eq!(
+                    contract
+                        .capability(strategy)
+                        .expect("complete ladder")
+                        .support,
+                    MemoryStrategySupport::Implemented,
+                    "{} eager sequential must implement {strategy:?}",
+                    contract.provider_id
+                );
+            }
             assert_eq!(
                 contract
-                    .capability(MemoryStrategy::StagedResidency)
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
                     .expect("complete ladder")
                     .support,
-                MemoryStrategySupport::Implemented,
-                "{} must expose the loaded sequential lifecycle",
+                MemoryStrategySupport::Missing,
+                "{} eager sequential must withhold block streaming until DeferredMaterialization",
                 contract.provider_id
             );
+        }
+
+        let t2i = build_dev_t2i_contract_for_spec(&deferred_spec);
+        let edit = build_contract_for_spec(&deferred_spec);
+        let control = build_dev_control_contract(&control_deferred_spec);
+        for contract in [&t2i, &edit, &control] {
+            assert!(
+                contract.conformance_errors().is_empty(),
+                "{}",
+                contract.provider_id
+            );
+            assert!(contract.lifecycle.synchronized_phase_release);
+            assert!(contract.lifecycle.decode_tiling);
+            assert!(contract.lifecycle.attention_chunking);
+            assert!(contract.lifecycle.transformer_window_materialization);
             for strategy in [
+                MemoryStrategy::Resident,
+                MemoryStrategy::StagedResidency,
                 MemoryStrategy::BoundedDecode,
                 MemoryStrategy::BoundedAttention,
                 MemoryStrategy::BoundedTransformerResidency,
@@ -1849,56 +1998,54 @@ mod tests {
                         .capability(strategy)
                         .expect("complete ladder")
                         .support,
-                    MemoryStrategySupport::Missing,
-                    "{} must not borrow {strategy:?} evidence",
+                    MemoryStrategySupport::Implemented,
+                    "{} deferred sequential must implement {strategy:?}",
                     contract.provider_id
                 );
             }
         }
 
-        assert_eq!(
-            build_dev_control_contract(&spec)
-                .capability(MemoryStrategy::StagedResidency)
-                .expect("complete ladder")
-                .support,
-            MemoryStrategySupport::Missing,
-            "a control memory strategy must not be selectable before its overlay is configured"
-        );
-        let deferred_spec = spec
-            .clone()
-            .with_load_shape(LoadShape::DeferredMaterialization);
-        assert_eq!(
-            build_dev_t2i_contract_for_spec(&deferred_spec)
-                .capability(MemoryStrategy::StagedResidency)
-                .expect("complete ladder")
-                .support,
-            MemoryStrategySupport::Missing,
-            "eager-only Dev calibration must not be relabelled as deferred-materialization evidence"
-        );
-
         let mut context = dev_t2i_context(128.0);
-        context.selection.strategy = MemoryStrategy::StagedResidency;
+        context.selection = t2i
+            .representative_selection(
+                MemoryStrategy::BoundedTransformerResidency,
+                context.selection.tier,
+                false,
+            )
+            .unwrap();
         context.optimization_authority = mlx_gen::gen_core::MemoryOptimizationAuthority::Estimated;
-        context.load_shape = spec.load_shape;
+        context.load_shape = deferred_spec.load_shape;
         context.calibration_abi = t2i.calibration.as_ref().unwrap().abi;
         context.calibration_fingerprint = t2i.calibration.as_ref().unwrap().fingerprint.clone();
         let mut request = GenerationRequest::default();
         let mut handle = prepare_dev_execution(&t2i, &context, context.selection.tier)
             .unwrap()
-            .expect("staged selection must open an execution handle");
+            .expect("streamed selection must open an execution handle");
         handle.apply_to_request(&mut request).unwrap();
-        assert!(request.memory.expect("configured request").stage_residency);
+        let mem = request.memory.expect("configured request");
+        assert!(mem.stage_residency);
+        assert!(mem.tile_vae_decode);
+        assert!(mem.chunk_attention);
+        assert!(mem.stream_transformer_blocks);
+        assert_eq!(mem.transformer_window_size, Some(TRANSFORMER_WINDOW_SIZE));
         handle
             .finish(mlx_gen::gen_core::MemoryRunOutcome::Canceled)
             .unwrap();
 
-        let mut control_fixture =
-            registered_dev_fixture(&control_spec, &control, MemoryStrategy::StagedResidency)
-                .unwrap()
-                .pop()
-                .expect("configured control route must have a behavior fixture");
+        let mut control_fixture = registered_dev_fixture(
+            &control_deferred_spec,
+            &control,
+            MemoryStrategy::BoundedTransformerResidency,
+        )
+        .unwrap()
+        .pop()
+        .expect("configured control route must have a streamed behavior fixture");
         assert!(matches!(
-            registered_dev_control_safety_check(&control_spec, &control, &control_fixture.context),
+            registered_dev_control_safety_check(
+                &control_deferred_spec,
+                &control,
+                &control_fixture.context,
+            ),
             MemorySafetyDecision::Accept
         ));
         assert_eq!(
@@ -1920,16 +2067,28 @@ mod tests {
         let mut crossed_control_context = control_fixture.context.clone();
         crossed_control_context.overlay = None;
         assert!(matches!(
-            registered_dev_control_safety_check(&control_spec, &control, &crossed_control_context),
+            registered_dev_control_safety_check(
+                &control_deferred_spec,
+                &control,
+                &crossed_control_context,
+            ),
             MemorySafetyDecision::Reject { .. }
         ));
-        let mut control_handle =
-            registered_dev_prepare_execution(&control_spec, &control, &control_fixture.context)
-                .unwrap()
-                .expect("configured control staging must open an execution handle");
+        let mut control_handle = registered_dev_prepare_execution(
+            &control_deferred_spec,
+            &control,
+            &control_fixture.context,
+        )
+        .unwrap()
+        .expect("configured control streaming must open an execution handle");
         control_handle
             .apply_to_request(&mut control_fixture.request)
             .unwrap();
+        let ctrl_mem = control_fixture.request.memory.expect("control memory");
+        assert!(ctrl_mem.stage_residency);
+        assert!(ctrl_mem.tile_vae_decode);
+        assert!(ctrl_mem.chunk_attention);
+        assert!(ctrl_mem.stream_transformer_blocks);
         control_handle
             .finish(mlx_gen::gen_core::MemoryRunOutcome::Error {
                 message: "weights-free cleanup probe".to_owned(),
@@ -2042,12 +2201,24 @@ mod tests {
     #[test]
     fn provider_contract_quarantines_structured_overlays_and_false_reference_summaries() {
         let contract = build_contract();
-        assert!(contract.strategies.iter().all(|capability| {
-            matches!(
-                capability.strategy,
-                MemoryStrategy::Resident | MemoryStrategy::StagedResidency
-            ) || capability.support == MemoryStrategySupport::Missing
-        }));
+        for implemented in [
+            MemoryStrategy::Resident,
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
+        ] {
+            assert_eq!(
+                contract.capability(implemented).unwrap().support,
+                MemoryStrategySupport::Implemented
+            );
+        }
+        assert_eq!(
+            contract
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Missing
+        );
 
         let mut structured_overlay = context(128.0);
         structured_overlay.overlay = Some("references=2".to_owned());

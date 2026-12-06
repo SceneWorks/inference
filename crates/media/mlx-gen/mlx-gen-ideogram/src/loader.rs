@@ -79,44 +79,44 @@ pub fn load_text_encoder(root: &Path) -> Result<Ideogram4TextEncoder> {
 
 /// Load the conditional DiT (`transformer` component). Keys are top-level (empty prefix).
 pub fn load_transformer(root: &Path) -> Result<Ideogram4Transformer> {
-    let dir = root.join("transformer");
-    let plan = crate::weight_plan::ideogram_transformer_plan("transformer");
-    let cancel = mlx_gen::CancelFlag::new();
-    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
-    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
-        &plan,
-        "transformer",
-        &mlx_gen::WeightsSource::Dir(dir.clone()),
-        None,
-        None,
-        &cancel,
-        &mut hooks,
-        |_compiled| Weights::from_dir(&dir),
-        |_compiled, w| Ok(w),
-        |_compiled, w| Ok(w),
-        |_compiled, w| Ok(w),
-        |_compiled, w| {
-            let dit = Ideogram4Transformer::from_weights(&w, "", &Ideogram4DitConfig::v4())?;
-            // Materialize at load, for the same GPU-watchdog reason as [`load_text_encoder`] (sc-24245).
-            w.materialize_accessed()?;
-            Ok(dit)
-        },
-        |_compiled, dit| Ok(dit),
-        |dit, _receipt| Ok(dit),
-    )
+    load_transformer_with(root, false)
+}
+
+/// Load the conditional DiT (`transformer` component), optionally deferring `layers.{i}` to
+/// window-by-window block streaming through [`mlx_gen::block_stack::MlxBlockStack`] (OPT-10).
+pub(crate) fn load_transformer_with(root: &Path, streamed: bool) -> Result<Ideogram4Transformer> {
+    load_dit_component(root, "transformer", streamed)
 }
 
 /// Load the unconditional DiT (`unconditional_transformer` component) — the asymmetric-CFG
 /// negative branch. Same architecture, separately trained weights.
 pub fn load_unconditional_transformer(root: &Path) -> Result<Ideogram4Transformer> {
-    let dir = root.join("unconditional_transformer");
-    let plan = crate::weight_plan::ideogram_transformer_plan("unconditional_transformer");
+    load_unconditional_transformer_with(root, false)
+}
+
+/// Load the unconditional DiT (`unconditional_transformer` component), optionally deferring
+/// `layers.{i}` to window-by-window block streaming (OPT-10).
+pub(crate) fn load_unconditional_transformer_with(
+    root: &Path,
+    streamed: bool,
+) -> Result<Ideogram4Transformer> {
+    load_dit_component(root, "unconditional_transformer", streamed)
+}
+
+fn load_dit_component(
+    root: &Path,
+    component_id: &str,
+    streamed: bool,
+) -> Result<Ideogram4Transformer> {
+    let dir = root.join(component_id);
+    let plan = crate::weight_plan::ideogram_transformer_plan(component_id);
     let cancel = mlx_gen::CancelFlag::new();
     let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let source = mlx_gen::WeightsSource::Dir(dir.clone());
     mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
         &plan,
-        "unconditional_transformer",
-        &mlx_gen::WeightsSource::Dir(dir.clone()),
+        component_id,
+        &source,
         None,
         None,
         &cancel,
@@ -126,8 +126,19 @@ pub fn load_unconditional_transformer(root: &Path) -> Result<Ideogram4Transforme
         |_compiled, w| Ok(w),
         |_compiled, w| Ok(w),
         |_compiled, w| {
-            let dit = Ideogram4Transformer::from_weights(&w, "", &Ideogram4DitConfig::v4())?;
-            // Materialize at load, for the same GPU-watchdog reason as [`load_text_encoder`] (sc-24245).
+            let dit = if streamed {
+                Ideogram4Transformer::from_weights_streamed(
+                    &w,
+                    source.clone(),
+                    "",
+                    &Ideogram4DitConfig::v4(),
+                )?
+            } else {
+                Ideogram4Transformer::from_weights(&w, "", &Ideogram4DitConfig::v4())?
+            };
+            // Materialize only the accessed tensors: under `streamed` that is the small trunk
+            // only (zero layer tensors are touched), while resident loads materialize the full
+            // stack (sc-24245).
             w.materialize_accessed()?;
             Ok(dit)
         },
