@@ -12,6 +12,7 @@
 //! so the pipeline only supplies the latent + conditioning.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
@@ -22,6 +23,7 @@ use rand::SeedableRng;
 use tokenizers::Tokenizer;
 
 use crate::config::{MochiConfig, MochiVaeConfig};
+use crate::memory_strategy::MochiExecution;
 use crate::scheduler::{advance, cfg_combine};
 use crate::text_encoder::{encode_prompt, MochiT5};
 use crate::transformer::{load_transformer_var_builder, MochiDitConfig, MochiTransformer3DModel};
@@ -29,6 +31,19 @@ use crate::vae::{MochiVaeDecoder, DEFAULT_DECODE_CHUNK_FRAMES};
 use crate::{DEFAULT_FPS, DEFAULT_GUIDANCE, DIT_DTYPE};
 use gen_core_family::mochi::{inverted_sigmas, MochiEuler};
 use gen_core_family::mochi::{MochiVideo, LATENT_CHANNELS};
+
+static STAGED_TEXT_ENCODER_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of completed staged-residency T5 text-encoder drops performed before AsymmDiT allocation
+/// (`SW-7441`, `OPT-14`).
+pub fn staged_text_encoder_drops() -> u64 {
+    STAGED_TEXT_ENCODER_DROPS.load(Ordering::Relaxed)
+}
+
+/// Reset the staged text-encoder drop counter prior to an observation.
+pub fn reset_staged_text_encoder_drops() {
+    STAGED_TEXT_ENCODER_DROPS.store(0, Ordering::Relaxed);
+}
 
 /// The loaded Mochi 1 model, held resident for the whole generation. `Arc`-wrapped so the lazy
 /// component cache clones cheaply.
@@ -101,19 +116,23 @@ impl Pipeline {
     }
 
     pub(crate) fn load_components_from(&self, layout: Arc<ComponentLayout>) -> CResult<Components> {
+        self.load_components_with_execution(layout, MochiExecution::default())
+    }
+
+    pub(crate) fn load_components_with_execution(
+        &self,
+        layout: Arc<ComponentLayout>,
+        execution: MochiExecution,
+    ) -> CResult<Components> {
         let ComponentLayout {
             dit_root,
             shared_root,
             vae_cfg,
         } = layout.as_ref();
-        let dit_cfg = MochiDitConfig::default();
 
         let tokenizer = crate::tokenizer::load_tokenizer()?;
         let t5 = MochiT5::load_reference_regime(&shared_root.join("text_encoder"), &self.device)?;
-        // The DiT root is the tier dir (packed/dense `transformer/`) or the raw snapshot root; the packed
-        // attn/ff Linears self-detect on their `.scales` siblings (`transformer::QLinear::linear_detect`).
-        let dit_vb = load_transformer_var_builder(dit_root, DIT_DTYPE, &self.device)?;
-        let transformer = MochiTransformer3DModel::new(dit_vb, &dit_cfg, &self.device)?;
+        let transformer = self.load_transformer(dit_root, execution)?;
         let vae = MochiVaeDecoder::load_with_config(shared_root, vae_cfg, &self.device)?;
 
         Ok(Components {
@@ -123,6 +142,35 @@ impl Pipeline {
             vae: Arc::new(vae),
             layout,
         })
+    }
+
+    fn load_transformer(
+        &self,
+        dit_root: &Path,
+        execution: MochiExecution,
+    ) -> CResult<MochiTransformer3DModel> {
+        let dit_cfg = MochiDitConfig::default();
+        // The DiT root is the tier dir (packed/dense `transformer/`) or the raw snapshot root; the packed
+        // attn/ff Linears self-detect on their `.scales` siblings (`transformer::QLinear::linear_detect`).
+        let dit_vb = load_transformer_var_builder(dit_root, DIT_DTYPE, &self.device)?;
+        let mut transformer = if execution.is_streamed() {
+            MochiTransformer3DModel::new_block_streamed(dit_vb, &dit_cfg, &self.device)?
+        } else {
+            MochiTransformer3DModel::new(dit_vb, &dit_cfg, &self.device)?
+        };
+        if let Some(chunk) = execution.attention_chunk_size {
+            transformer.set_attention_budget(chunk as usize);
+        }
+        if let Some(window) = execution.transformer_window_size {
+            transformer.set_transformer_window(window as usize)?;
+        }
+        Ok(transformer)
+    }
+
+    fn sync_device(&self) -> CResult<()> {
+        let exec = candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone());
+        gen_core::exec_policy::ExecPolicy::synchronize(&exec)
+            .map_err(|error| CandleError::Msg(error.to_string()))
     }
 
     /// Render: T5-XXL masked encode (positive + CFG unconditional) → seeded latents → the flow-match
@@ -146,6 +194,25 @@ impl Pipeline {
         &self,
         req: &GenerationRequest,
         vae_cfg: &MochiVaeConfig,
+        components: impl FnOnce() -> CResult<Components>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<(Vec<Image>, u32)> {
+        self.render_with_observer_and_decode_cap(
+            req,
+            vae_cfg,
+            None,
+            components,
+            observer,
+            on_progress,
+        )
+    }
+
+    pub(crate) fn render_with_observer_and_decode_cap(
+        &self,
+        req: &GenerationRequest,
+        vae_cfg: &MochiVaeConfig,
+        decode_cap: Option<(u32, u32)>,
         components: impl FnOnce() -> CResult<Components>,
         observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
@@ -202,23 +269,137 @@ impl Pipeline {
         drop((pos, neg, enc, enc_mask, init));
         active.finish()?;
         on_progress(Progress::Decoding);
-        // Chunked decode: an untiled decode holds the 128-channel `block_out` stage at full output
-        // resolution for the whole clip, so its peak grows with clip length (sc-12291). Chunking is
-        // exact here — not a blended tiling — so the decoded video is unchanged.
+        // Chunked decode + optional spatial tiling (`SW-7441`).
         candle_gen::execution::policy(
             "mochi_vae_decode",
             serde_json::json!({
-                "chunk_frames": DEFAULT_DECODE_CHUNK_FRAMES, "spatial_tiling": false,
-                "temporal_compression": video.temporal_ratio, "spatial_compression": video.spatial_ratio
+                "chunk_frames": DEFAULT_DECODE_CHUNK_FRAMES,
+                "spatial_tiling": decode_cap.is_some(),
+                "temporal_compression": video.temporal_ratio,
+                "spatial_compression": video.spatial_ratio
             }),
         );
-        let video = comps.vae.decode_chunked_cancellable(
+        let video = comps.vae.decode_with_tiling(
             &latents,
             DEFAULT_DECODE_CHUNK_FRAMES,
+            decode_cap,
             Some(&req.cancel),
         )?; // [1, 3, F, H, W], ~[-1, 1]
         drop(latents);
         let frames_arr = to_uint8_frames(&video)?; // [F, H, W, 3] u8
+        let images = frames_to_images(&frames_arr)?;
+        Ok((images, req.fps.unwrap_or(DEFAULT_FPS)))
+    }
+
+    /// 3-phase staged residency execution (`SW-7441`, `OPT-14`):
+    /// Phase 1 loads ONLY T5-XXL + tokenizer → encodes `[neg, pos]` → drops T5 + syncs before
+    /// AsymmDiT loads. Phase 2 loads ONLY AsymmDiT (resident or block-streamed) → denoises → drops
+    /// AsymmDiT + syncs before VAE loads. Phase 3 loads ONLY AsymmVAE → decodes (chunked +
+    /// optional spatial tiling) → drops VAE + syncs.
+    pub(crate) fn render_staged_with_observer(
+        &self,
+        req: &GenerationRequest,
+        layout: &ComponentLayout,
+        execution: MochiExecution,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<(Vec<Image>, u32)> {
+        let video = MochiVideo::new(
+            req,
+            &layout.vae_cfg.temporal_expansions,
+            &layout.vae_cfg.spatial_expansions,
+            req.seed.unwrap_or_else(gen_core::default_seed),
+        )?;
+        let phase = &video.phase;
+        let active = candle_gen::execution::enter_video_phase(phase, &req.cancel, observer)?;
+        candle_gen::check_cancel(&req.cancel)?;
+
+        // Phase 1: T5-XXL only -> encode -> drop T5 -> synchronize.
+        let (enc, enc_mask) = {
+            let tokenizer = crate::tokenizer::load_tokenizer()?;
+            let t5 = MochiT5::load_reference_regime(
+                &layout.shared_root.join("text_encoder"),
+                &self.device,
+            )?;
+            candle_gen::check_cancel(&req.cancel)?;
+            let (enc, enc_mask) = candle_gen::gen_core::with_prompt_encoding(
+                on_progress,
+                || -> std::result::Result<_, candle_gen::CandleError> {
+                    let pos = encode_prompt(&tokenizer, &t5, &req.prompt, &self.device)?;
+                    let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
+                    let neg = encode_prompt(&tokenizer, &t5, neg_prompt, &self.device)?;
+                    let enc = Tensor::cat(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?;
+                    let enc_mask =
+                        Tensor::cat(&[&neg.prompt_attention_mask, &pos.prompt_attention_mask], 0)?;
+                    Ok((enc, enc_mask))
+                },
+            )?;
+            drop(t5);
+            drop(tokenizer);
+            self.sync_device()?;
+            STAGED_TEXT_ENCODER_DROPS.fetch_add(1, Ordering::Relaxed);
+            (enc, enc_mask)
+        };
+
+        // Phase 2: AsymmDiT only -> denoise -> drop DiT -> synchronize.
+        let guidance = req.guidance.unwrap_or(DEFAULT_GUIDANCE);
+        let init = seeded_latents(
+            phase.seed,
+            phase.latent_frames as usize,
+            video.latent_height as usize,
+            video.latent_width as usize,
+            &self.device,
+        )?;
+        let latents = {
+            let transformer = self.load_transformer(&layout.dit_root, execution)?;
+            candle_gen::check_cancel(&req.cancel)?;
+            let latents = denoise_schedule(
+                &transformer,
+                &init,
+                &enc,
+                &enc_mask,
+                &phase.sigmas,
+                guidance,
+                &req.cancel,
+                on_progress,
+            )?;
+            drop(transformer);
+            self.sync_device()?;
+            latents
+        };
+        drop((enc, enc_mask, init));
+        active.finish()?;
+
+        // Phase 3: AsymmVAE only -> decode -> drop VAE -> synchronize.
+        on_progress(Progress::Decoding);
+        candle_gen::execution::policy(
+            "mochi_vae_decode",
+            serde_json::json!({
+                "chunk_frames": DEFAULT_DECODE_CHUNK_FRAMES,
+                "spatial_tiling": execution.decode_cap.is_some(),
+                "temporal_compression": video.temporal_ratio,
+                "spatial_compression": video.spatial_ratio,
+                "staged_residency": true
+            }),
+        );
+        let video_out = {
+            let vae = MochiVaeDecoder::load_with_config(
+                &layout.shared_root,
+                &layout.vae_cfg,
+                &self.device,
+            )?;
+            let decoded = vae.decode_with_tiling(
+                &latents,
+                DEFAULT_DECODE_CHUNK_FRAMES,
+                execution.decode_cap,
+                Some(&req.cancel),
+            )?;
+            drop(vae);
+            self.sync_device()?;
+            decoded
+        };
+        drop(latents);
+        let frames_arr = to_uint8_frames(&video_out)?;
         let images = frames_to_images(&frames_arr)?;
         Ok((images, req.fps.unwrap_or(DEFAULT_FPS)))
     }
@@ -303,7 +484,8 @@ pub(crate) fn denoise_schedule(
             // Same model timestep for both branches.
             let timestep = Tensor::from_vec(vec![t, t], 2, device)?;
             // AsymmDiT velocity for [neg, pos]; true-CFG recombine inside the predict step.
-            let noise_pred = transformer.forward(&lmi, enc, &timestep, enc_mask)?; // [2, C, F, H, W] f32
+            let noise_pred =
+                transformer.forward_cancellable(&lmi, enc, &timestep, enc_mask, cancel)?; // [2, C, F, H, W] f32
             let velocity = cfg_combine(&noise_pred, guidance)?; // [1, C, F, H, W]
             latents = advance(step, sigmas, &velocity, &latents)?;
             Ok(())

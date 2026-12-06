@@ -600,9 +600,81 @@ fn require_implemented(
         Ok(())
     } else {
         Err(gen_core::Error::Unsupported(format!(
-            "ltx_2_5: request selects {strategy:?}, but the loaded contract does not implement it"
+            "{}: request selects {strategy:?}, but the loaded contract does not implement it",
+            contract.provider_id
         )))
     }
+}
+
+/// Validate a direct request (without a loaded contract, e.g. quantized Gemma) against the shared
+/// LTX attention/window domains.
+pub(crate) fn validate_direct_request_memory(
+    provider_id: &str,
+    memory: &GenerationMemory,
+) -> gen_core::Result<TransformerExecution> {
+    let attention_chunk_size = if memory.chunk_attention {
+        let size = memory.attention_chunk_size.ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{provider_id}: chunk_attention requires attention_chunk_size"
+            ))
+        })?;
+        if !ATTENTION_CHUNK_SIZES.contains(&size) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: attention chunk {size} is outside the published domain {ATTENTION_CHUNK_SIZES:?}"
+            )));
+        }
+        Some(size)
+    } else {
+        if memory.attention_chunk_size.is_some() {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: attention_chunk_size requires chunk_attention=true"
+            )));
+        }
+        None
+    };
+
+    let window_size = if memory.stream_transformer_blocks {
+        if !memory.stage_residency {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: streamed transformer blocks require staged residency in the same request"
+            )));
+        }
+        let window = memory.transformer_window_size.ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{provider_id}: stream_transformer_blocks requires transformer_window_size"
+            ))
+        })?;
+        if !TRANSFORMER_WINDOW_SIZES.contains(&window) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: transformer window {window} is outside the published domain {TRANSFORMER_WINDOW_SIZES:?}"
+            )));
+        }
+        let component = memory.transformer_window_component.ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{provider_id}: stream_transformer_blocks requires transformer_window_component"
+            ))
+        })?;
+        if component != TRANSFORMER_WINDOW_COMPONENT {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: transformer streaming is declared for {TRANSFORMER_WINDOW_COMPONENT:?}, got {component:?}"
+            )));
+        }
+        Some(window)
+    } else {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: transformer window parameters require stream_transformer_blocks=true"
+            )));
+        }
+        None
+    };
+
+    Ok(TransformerExecution {
+        stream_blocks: memory.stream_transformer_blocks,
+        window_size,
+        attention_chunk_size,
+    })
 }
 
 /// Validate a direct request against the exact loaded contract.
@@ -614,83 +686,22 @@ pub(crate) fn validate_request_memory(
     contract: &MemoryProviderContract,
     memory: &GenerationMemory,
 ) -> gen_core::Result<TransformerExecution> {
+    let provider_id = contract.provider_id.as_str();
     if memory.tile_vae_decode {
         require_implemented(contract, MemoryStrategy::BoundedDecode)?;
         validate_decode(memory.decode_tile_edge, memory.decode_overlap)?;
     } else if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
-        return Err(gen_core::Error::Unsupported(
-            "ltx_2_5: decode tile parameters require tile_vae_decode=true".to_owned(),
-        ));
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: decode tile parameters require tile_vae_decode=true"
+        )));
     }
-
-    let attention_chunk_size = if memory.chunk_attention {
+    if memory.chunk_attention {
         require_implemented(contract, MemoryStrategy::BoundedAttention)?;
-        let size = memory.attention_chunk_size.ok_or_else(|| {
-            gen_core::Error::Unsupported(
-                "ltx_2_5: chunk_attention requires attention_chunk_size".to_owned(),
-            )
-        })?;
-        if !ATTENTION_CHUNK_SIZES.contains(&size) {
-            return Err(gen_core::Error::Unsupported(format!(
-                "ltx_2_5: attention chunk {size} is outside the published domain {ATTENTION_CHUNK_SIZES:?}"
-            )));
-        }
-        Some(size)
-    } else {
-        if memory.attention_chunk_size.is_some() {
-            return Err(gen_core::Error::Unsupported(
-                "ltx_2_5: attention_chunk_size requires chunk_attention=true".to_owned(),
-            ));
-        }
-        None
-    };
-
-    let window_size = if memory.stream_transformer_blocks {
+    }
+    if memory.stream_transformer_blocks {
         require_implemented(contract, MemoryStrategy::BoundedTransformerResidency)?;
-        if !memory.stage_residency {
-            return Err(gen_core::Error::Unsupported(
-                "ltx_2_5: streamed transformer blocks require staged residency in the same request"
-                    .to_owned(),
-            ));
-        }
-        let window = memory.transformer_window_size.ok_or_else(|| {
-            gen_core::Error::Unsupported(
-                "ltx_2_5: stream_transformer_blocks requires transformer_window_size".to_owned(),
-            )
-        })?;
-        if !TRANSFORMER_WINDOW_SIZES.contains(&window) {
-            return Err(gen_core::Error::Unsupported(format!(
-                "ltx_2_5: transformer window {window} is outside the published domain {TRANSFORMER_WINDOW_SIZES:?}"
-            )));
-        }
-        let component = memory.transformer_window_component.ok_or_else(|| {
-            gen_core::Error::Unsupported(
-                "ltx_2_5: stream_transformer_blocks requires transformer_window_component"
-                    .to_owned(),
-            )
-        })?;
-        if component != TRANSFORMER_WINDOW_COMPONENT {
-            return Err(gen_core::Error::Unsupported(format!(
-                "ltx_2_5: transformer streaming is declared for {TRANSFORMER_WINDOW_COMPONENT:?}, got {component:?}"
-            )));
-        }
-        Some(window)
-    } else {
-        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
-        {
-            return Err(gen_core::Error::Unsupported(
-                "ltx_2_5: transformer window parameters require stream_transformer_blocks=true"
-                    .to_owned(),
-            ));
-        }
-        None
-    };
-
-    Ok(TransformerExecution {
-        stream_blocks: memory.stream_transformer_blocks,
-        window_size,
-        attention_chunk_size,
-    })
+    }
+    validate_direct_request_memory(provider_id, memory)
 }
 
 /// The LTX-2.5 MLX memory profile (sc-27307): the tier the split bundle proves

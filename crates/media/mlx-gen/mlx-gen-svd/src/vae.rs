@@ -34,6 +34,10 @@ const GN_GROUPS: i32 = 32;
 const EPS_SPATIAL: f32 = 1e-6;
 /// Temporal `TemporalResnetBlock` GroupNorm epsilon (the `SpatioTemporalResBlock` `temporal_eps`).
 const EPS_TEMPORAL: f32 = 1e-5;
+/// Published Rung-2 spatial tile edges (output pixels) for SVD's temporal VAE.
+pub const DECODE_TILE_EDGES: &[u32] = &[768, 640, 512, 448, 384, 320, 256];
+/// Published Rung-2 spatial tile overlap (output pixels) paired with [`DECODE_TILE_EDGES`].
+pub const DECODE_OVERLAP: u32 = 128;
 
 /// Transpose a stored NCHW conv2d weight `[out, in, kH, kW]` → mlx NHWC `[out, kH, kW, in]`.
 fn conv2d_weight(w: &Array) -> Result<Array> {

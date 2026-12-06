@@ -212,7 +212,12 @@ pub fn project_resident_context(
     };
     if context.geometry != plan.geometry()
         || context.selection.tier != prepared_tier
-        || context.selection.strategy != MemoryStrategy::Resident
+        || !matches!(
+            context.selection.strategy,
+            MemoryStrategy::Resident
+                | MemoryStrategy::StagedResidency
+                | MemoryStrategy::BoundedDecode
+        )
         || context.mode.as_key() != "image_to_video"
         || !context.has_reference
         || context.use_pid

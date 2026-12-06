@@ -340,6 +340,28 @@ pub fn decode_to_images_incremental(
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<Vec<Image>> {
+    decode_to_images_incremental_with_tiling(
+        vae,
+        latents,
+        num_frames,
+        chunk_size,
+        None,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Like [`decode_to_images_incremental`], additionally honoring an explicit Rung-2 spatial tile
+/// cap `(tile_edge_px, overlap_px)` selected by `GenerationMemory`.
+pub fn decode_to_images_incremental_with_tiling(
+    vae: &SvdVae,
+    latents: &Tensor,
+    num_frames: usize,
+    chunk_size: usize,
+    spatial_cap: Option<(u32, u32)>,
+    cancel: &CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<Vec<Image>> {
     let (b, f, c, h, w) = latents.dims5()?;
     if b != 1 || f != num_frames {
         return Err(CandleError::Msg(format!(
@@ -356,7 +378,7 @@ pub fn decode_to_images_incremental(
         |start, count| {
             candle_gen::check_cancel(cancel)?;
             let chunk = z.narrow(0, start, count)?;
-            vae.decode_budgeted_with_progress(&chunk, count, cancel, on_progress)
+            vae.decode_budgeted_with_spatial_cap(&chunk, count, spatial_cap, cancel, on_progress)
         },
         |decoded| {
             let images = decoded_chunk_to_images(&decoded)?;

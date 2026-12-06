@@ -2349,6 +2349,93 @@ pub(crate) mod tests {
             "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::m4_unified_graph_two_step_update_and_resume_parity"
         );
     }
+
+    /// Tiny synthetic LTX-2.3 resident-vs-optimized parity proof (`SW-7441` AC2):
+    /// compares resident unbounded LTX-2.3 (`use_keyframes_abs_pos_embedding = false`) AvDiT
+    /// against staged text-conditioning drop+sync before DiT allocation + windowed block streaming
+    /// (`LtxBlockStream`, window=1) + chunked attention (`attn_budget = 16`).
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn ltx_2_3_resident_vs_optimized_s_d_a_t_and_staged_te_parity() {
+        let dev = Device::Cpu;
+        let mut cfg = tiny_cfg();
+        cfg.video.num_layers = 2;
+        assert!(!cfg.video.use_keyframes_abs_pos_embedding, "LTX-2.3 config");
+        let wmap = weights(&cfg, &dev);
+
+        let (v_lat, v_ctx_src, v_pos) = inputs(&dev);
+        let a_lat = Tensor::randn(0f32, 1f32, (1, 2, 8), &dev).unwrap();
+        let a_ctx_src = Tensor::randn(0f32, 1f32, (1, 3, 12), &dev).unwrap();
+        let a_pos = Tensor::from_vec(vec![0f32, 1.0, 1.0, 2.0], (1, 1, 2, 2), &dev).unwrap();
+
+        // Resident path: TE context producer and resident unbounded AvDiT coexist.
+        let te_proj_w = Tensor::randn(0f32, 0.1f32, (12, 12), &dev).unwrap();
+        let res_v_ctx = v_ctx_src.broadcast_matmul(&te_proj_w).unwrap();
+        let res_a_ctx = a_ctx_src.broadcast_matmul(&te_proj_w).unwrap();
+        let res_dit = AvDiT::new(
+            VarBuilder::from_tensors(wmap.clone(), DType::F32, &dev),
+            &cfg,
+        )
+        .unwrap();
+        assert!(!res_dit.is_block_streamed());
+        let (res_v, res_a) = res_dit
+            .forward(&v_lat, &a_lat, 0.5, &res_v_ctx, &res_a_ctx, &v_pos, &a_pos)
+            .unwrap();
+
+        // Optimized S+D+A+T + staged TE path:
+        // Phase 1: encode conditioning -> explicitly drop TE weights + synchronize BEFORE AvDiT.
+        let (opt_v_ctx, opt_a_ctx) = {
+            let staged_te = te_proj_w;
+            let v_ctx = v_ctx_src.broadcast_matmul(&staged_te).unwrap();
+            let a_ctx = a_ctx_src.broadcast_matmul(&staged_te).unwrap();
+            drop(staged_te);
+            let exec = candle_gen::exec_policy::CandleExecPolicy::new(dev.clone());
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(&exec).unwrap();
+            (v_ctx, a_ctx)
+        };
+        // Phase 2: build block-streamed LTX-2.3 AvDiT (window=1, chunked attention).
+        let vb_opt = VarBuilder::from_tensors(wmap, DType::F32, &dev);
+        let stream =
+            crate::residency::LtxBlockStream::new(vb_opt.clone(), cfg.clone(), &[]).unwrap();
+        let mut opt_dit = AvDiT::new_block_streamed(vb_opt, &cfg, stream).unwrap();
+        assert!(opt_dit.is_block_streamed());
+        opt_dit.set_transformer_window(1).unwrap();
+        opt_dit.set_attention_budget(16);
+
+        crate::residency::reset_block_stream_diagnostics();
+        let (opt_v, opt_a) = opt_dit
+            .forward(&v_lat, &a_lat, 0.5, &opt_v_ctx, &opt_a_ctx, &v_pos, &a_pos)
+            .unwrap();
+        let diag = crate::residency::block_stack_diagnostics();
+        assert_eq!(diag.windows_opened, cfg.video.num_layers as u64);
+        assert_eq!(diag.blocks_materialized, cfg.video.num_layers as u64);
+
+        let v_diff = (&res_v - &opt_v)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        let a_diff = (&res_a - &opt_a)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            v_diff < 1e-5 && a_diff < 1e-5,
+            "Candle LTX-2.3 resident vs S+D+A+T + staged TE diff: video={v_diff:.3e}, audio={a_diff:.3e}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::ltx_2_3_resident_vs_optimized_s_d_a_t_and_staged_te_parity"
+        );
+    }
 }
 
 /// `4·scale-shift + 1·gate` cross-modal adaLN values from the pre-split tables → `(scale_a2v,

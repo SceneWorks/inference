@@ -23,6 +23,8 @@ pub const CANONICAL_REPOSITORY: &str = "stabilityai/stable-video-diffusion-img2v
 pub const PUBLIC_GEOMETRIES: &[(u32, u32)] = &[(1024, 576), (576, 1024)];
 pub const PUBLIC_FPS: &[u32] = &[6, 7, 8, 10, 12, 25];
 pub const NATIVE_SCHEDULE: &str = "svd-edm-karras-v-prediction";
+pub use crate::vae::{DECODE_OVERLAP, DECODE_TILE_EDGES};
+const SVD_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
 const RECEIPT_VERSION: &str = "svd-candle-resident-v1";
 const EXPECTED_TENSOR_INVENTORY: &[&str] = &[
     "image_encoder/model.fp16.safetensors",
@@ -156,11 +158,14 @@ fn validate_load_spec(spec: &LoadSpec) -> gen_core::Result<&Path> {
         || spec.pid.is_some()
         || spec.identity.is_some()
         || spec.text_encoder.is_some()
-        || spec.offload_policy != gen_core::OffloadPolicy::Resident
+        || !matches!(
+            spec.offload_policy,
+            gen_core::OffloadPolicy::Resident | gen_core::OffloadPolicy::Sequential
+        )
         || spec.resolved_route.as_deref() != Some(crate::MODEL_ID)
     {
         return Err(gen_core::Error::Unsupported(format!(
-            "{}: load is outside the unquantized Resident SVD-XT surface",
+            "{}: load is outside the unquantized SVD-XT surface",
             crate::MODEL_ID
         )));
     }
@@ -466,6 +471,16 @@ const SVD_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
         offload_policy: OffloadPolicy::Resident,
         load_shape: LoadShape::DeferredMaterialization,
     },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::DeferredMaterialization,
+    },
 ];
 
 const SVD_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
@@ -475,10 +490,10 @@ const SVD_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::BatchCount,
 ];
 
-/// Pure route-level Resident-only memory specification attached to `svd_xt`.
+/// Route-level S+D memory specification attached to `svd_xt`.
 pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
-        resident_only: true,
+        resident_only: false,
         surface_universe: RouteMemorySurfaceUniverse::Custom(SVD_SURFACE_SELECTORS),
         backend: RouteMemoryBackendSpec::CandleCuda {
             device_residency: true,
@@ -486,9 +501,17 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
             window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
-        staged_residency: RouteStagedResidencyMode::Unsupported,
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
-        codec: RouteCodecMemorySpec::Missing,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: SVD_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Missing,
         block_stack: RouteBlockStackMemorySpec::Unsupported,
@@ -501,7 +524,7 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
-            include_decode_tile_when_implemented: false,
+            include_decode_tile_when_implemented: true,
             formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec::default(),
@@ -618,9 +641,6 @@ pub fn validate_memory_request(request: &GenerationRequest) -> gen_core::Result<
             .ltx
             .as_ref()
             .is_some_and(|ltx| ltx.use_uncensored_enhancer)
-        || request
-            .memory
-            .is_some_and(|memory| memory != gen_core::GenerationMemory::default())
         || reference.width != request.width
         || reference.height != request.height
         || reference.width > crate::MAX_REFERENCE_DIM
@@ -629,6 +649,43 @@ pub fn validate_memory_request(request: &GenerationRequest) -> gen_core::Result<
     {
         return Err(gen_core::Error::Unsupported(format!(
             "{}: request left the exact public pre-fit one-still SVD envelope",
+            crate::MODEL_ID
+        )));
+    }
+    if let Some(memory) = request.memory {
+        validate_request_memory(memory)?;
+    }
+    Ok(())
+}
+
+fn validate_request_memory(memory: gen_core::GenerationMemory) -> gen_core::Result<()> {
+    if memory.chunk_attention
+        || memory.stream_transformer_blocks
+        || memory.attention_chunk_size.is_some()
+        || memory.transformer_window_size.is_some()
+        || memory.transformer_window_component.is_some()
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: SVD supports only StagedResidency and BoundedDecode memory controls",
+            crate::MODEL_ID
+        )));
+    }
+    if memory.tile_vae_decode {
+        let edge = memory
+            .decode_tile_edge
+            .unwrap_or(*DECODE_TILE_EDGES.last().expect("svd decode edges"));
+        let overlap = memory.decode_overlap.unwrap_or(DECODE_OVERLAP);
+        candle_gen::request_scope::validate_r2_decode_domain(
+            crate::MODEL_ID,
+            &candle_gen::codecs::SVD_TILING_LAW,
+            DECODE_TILE_EDGES,
+            DECODE_OVERLAP,
+            Some(edge),
+            Some(overlap),
+        )?;
+    } else if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: decode tile parameters require tile_vae_decode=true",
             crate::MODEL_ID
         )));
     }
@@ -697,8 +754,10 @@ fn validate_context(
     prepared.ensure_unchanged()?;
     let geometry = context.geometry;
     let artifact_prefix = format!("{RECEIPT_VERSION}:{}:", prepared.artifact_identity);
-    if context.selection.strategy != MemoryStrategy::Resident
-        || context.mode.as_key() != "image_to_video"
+    if !matches!(
+        context.selection.strategy,
+        MemoryStrategy::Resident | MemoryStrategy::StagedResidency | MemoryStrategy::BoundedDecode
+    ) || context.mode.as_key() != "image_to_video"
         || geometry.batch != 1
         || geometry.reference_count != 1
         || !context.has_reference
@@ -710,9 +769,22 @@ fn validate_context(
         || !context.evidence_revision.starts_with(&artifact_prefix)
     {
         return Err(gen_core::Error::Unsupported(format!(
-            "{}: crossed SVD Resident context",
+            "{}: crossed SVD memory context",
             crate::MODEL_ID
         )));
+    }
+    if prepared
+        .contract
+        .engages(context.selection.strategy, MemoryStrategy::BoundedDecode)
+    {
+        candle_gen::request_scope::validate_r2_decode_domain(
+            crate::MODEL_ID,
+            &candle_gen::codecs::SVD_TILING_LAW,
+            DECODE_TILE_EDGES,
+            DECODE_OVERLAP,
+            context.selection.parameters.decode_tile_edge,
+            context.selection.parameters.decode_overlap,
+        )?;
     }
     candle_gen::request_scope::admit(gen_core::standard_memory_strategy_safety_check(
         &prepared.contract,
@@ -801,12 +873,16 @@ pub fn prepare_execution(
 ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     validate_context(prepared, context)?;
     let sync_device = device.clone();
+    let lifetimes = candle_gen::residency::ComponentLifetimes::from_residency_surface(
+        &crate::route().structure.residency,
+    );
     let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         crate::MODEL_ID,
         device,
         &prepared.contract,
         context,
     )?
+    .with_component_lifetimes(Some(lifetimes))
     .with_default_frames(context.geometry.frames)
     .with_transformer_blocks(0)?;
     let active_guard = Arc::new(Mutex::new(ActiveSvdEvidenceGuard::default()));
@@ -1104,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_facts_are_all_f32_and_resident_only() {
+    fn physical_facts_are_all_f32_and_expose_staged_and_bounded_decode() {
         let (_tmp, spec) = fixture();
         let prepared = PreparedSvdMemory::prepare(&spec).unwrap();
         assert_eq!(prepared.contract.asset_facts.conditioning_bytes, 24);
@@ -1112,36 +1188,71 @@ mod tests {
         assert_eq!(prepared.contract.asset_facts.decoder_bytes, 140);
         assert_eq!(prepared.contract.asset_facts.base_bytes, 224);
         assert_eq!(prepared.numeric_tier().precision, Precision::Fp32);
+        assert!(prepared.contract.conformance_errors().is_empty());
         for strategy in MemoryStrategy::ALL {
+            let expected = match strategy {
+                MemoryStrategy::Resident | MemoryStrategy::BoundedDecode => {
+                    MemoryStrategySupport::Implemented
+                }
+                _ => MemoryStrategySupport::Missing,
+            };
             assert_eq!(
                 prepared.contract.capability(strategy).unwrap().support,
-                if strategy == MemoryStrategy::Resident {
-                    MemoryStrategySupport::Implemented
-                } else {
-                    MemoryStrategySupport::Missing
-                }
+                expected,
+                "resident offload strategy {strategy:?}"
+            );
+        }
+
+        let mut sequential_spec = spec.clone();
+        sequential_spec.offload_policy = OffloadPolicy::Sequential;
+        let sequential = PreparedSvdMemory::prepare(&sequential_spec).unwrap();
+        assert!(sequential.contract.conformance_errors().is_empty());
+        for strategy in MemoryStrategy::ALL {
+            let expected = match strategy {
+                MemoryStrategy::Resident
+                | MemoryStrategy::StagedResidency
+                | MemoryStrategy::BoundedDecode => MemoryStrategySupport::Implemented,
+                _ => MemoryStrategySupport::Missing,
+            };
+            assert_eq!(
+                sequential.contract.capability(strategy).unwrap().support,
+                expected,
+                "sequential offload strategy {strategy:?}"
             );
         }
     }
 
     #[test]
-    fn weights_free_witness_covers_only_dense_resident_load_shapes() {
+    fn weights_free_witness_covers_dense_resident_and_sequential_load_shapes() {
         let route = crate::route();
         let surfaces = route.memory_contract_surface_specs().unwrap();
-        assert_eq!(surfaces.len(), 2);
+        assert_eq!(surfaces.len(), 4);
         for surface in surfaces {
             let contract = route.weights_free_memory_contract(&surface.spec).unwrap();
             assert_eq!(contract.provider_id, crate::MODEL_ID);
             assert_eq!(contract.asset_facts, MemoryAssetFacts::default());
             assert!(contract.conformance_errors().is_empty());
-            assert!(contract.strategies.iter().all(|capability| {
-                capability.support
-                    == if capability.strategy == MemoryStrategy::Resident {
+            let staged_expected = if surface.selector.offload_policy == OffloadPolicy::Sequential {
+                MemoryStrategySupport::Implemented
+            } else {
+                MemoryStrategySupport::Missing
+            };
+            for capability in &contract.strategies {
+                let expected = match capability.strategy {
+                    MemoryStrategy::Resident | MemoryStrategy::BoundedDecode => {
                         MemoryStrategySupport::Implemented
-                    } else {
-                        MemoryStrategySupport::Missing
                     }
-            }));
+                    MemoryStrategy::StagedResidency => staged_expected.clone(),
+                    _ => MemoryStrategySupport::Missing,
+                };
+                assert_eq!(
+                    capability.support,
+                    expected,
+                    "{} {:?}",
+                    surface.selector.id(),
+                    capability.strategy
+                );
+            }
         }
         let witness_spec = || {
             LoadSpec::new(WeightsSource::Dir(
@@ -1152,10 +1263,10 @@ mod tests {
             .weights_free_memory_contract(&witness_spec().with_quant(Quant::Q4))
             .is_err());
         assert!(route
-            .memory_contract_for_route(
+            .weights_free_memory_contract(
                 &witness_spec().with_offload_policy(OffloadPolicy::Sequential)
             )
-            .is_err());
+            .is_ok());
     }
 
     /// AC (epic SC-22657, E2): the SVD contract publishes the architecture axes of the config the
