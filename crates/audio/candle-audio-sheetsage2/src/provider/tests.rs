@@ -316,6 +316,56 @@ fn pinned_window_memory_estimate_matches_architecture_and_config_estimate() {
     );
 }
 
+/// Pure pricing test (zero inference compute): because `prepare_window` and
+/// `transcribe_with_cancel` unconditionally zero-pad every active window to the fixed model
+/// window (`PINNED_WINDOW_SECONDS = 300`, 7,500 frames), a short 10 s recording prices the exact
+/// same full-window working set as a 300 s recording, so tight VRAM (3.2 GiB free with 2.76 GiB
+/// weights) still drops cleanly to CPU; only zero / non-positive / non-finite durations yield 0
+/// frames.
+#[test]
+fn short_clip_prices_full_padded_window_and_drops_to_cpu_under_tight_vram() {
+    let weights = 2_760_000_000u64;
+    let short_clip = estimate_pinned_window_memory(weights, 10);
+    let full_window = estimate_pinned_window_memory(weights, 300);
+    assert_eq!(
+        short_clip, full_window,
+        "10 s clip must price the full 300 s padded window working set"
+    );
+
+    let tight_vram_bytes: u64 = (3.2 * 1024.0 * 1024.0 * 1024.0) as u64; // 3.2 GiB
+    assert!(
+        short_clip.total_device_bytes() > tight_vram_bytes,
+        "weights + full padded working set ({}) must exceed 3.2 GiB ({tight_vram_bytes})",
+        short_clip.total_device_bytes()
+    );
+    assert_eq!(
+        plan_execution_mode(&short_clip, tight_vram_bytes, false),
+        ExecutionMode::Cpu,
+        "short clip under tight 3.2 GiB VRAM must drop cleanly to CPU"
+    );
+
+    let zero_pinned = estimate_pinned_window_memory(weights, 0);
+    assert_eq!(zero_pinned.encoder_working_bytes, 0);
+    assert_eq!(zero_pinned.decoder_cross_kv_bytes, 0);
+    assert_eq!(zero_pinned.encoder_memory_bytes, 0);
+
+    let reference = tiny_reference();
+    let cfg =
+        crate::model::config::SheetSage2Config::from_json(&reference["sheetsage2_config"]).unwrap();
+    let tiny_short = estimate_window_memory(&cfg, 1024, 0.1, cfg.max_output_seq_len);
+    let tiny_full = estimate_window_memory(&cfg, 1024, 1.0, cfg.max_output_seq_len);
+    assert_eq!(
+        tiny_short, tiny_full,
+        "config-driven short clip must price the full padded window"
+    );
+    for inactive in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+        let est = estimate_window_memory(&cfg, 1024, inactive, cfg.max_output_seq_len);
+        assert_eq!(est.encoder_working_bytes, 0, "duration {inactive:?}");
+        assert_eq!(est.decoder_cross_kv_bytes, 0, "duration {inactive:?}");
+        assert_eq!(est.encoder_memory_bytes, 0, "duration {inactive:?}");
+    }
+}
+
 /// On CPU-only builds (no `cuda`/`metal` feature), `AcceleratorOrCpu` falls back cleanly to CPU
 /// and explicit `Accelerator` fails with a typed `Error::Config`.
 #[cfg(not(any(feature = "cuda", feature = "metal")))]

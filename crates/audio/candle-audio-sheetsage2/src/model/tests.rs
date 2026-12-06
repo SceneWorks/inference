@@ -314,6 +314,45 @@ fn bart_static_kv_cache_matches_tensor_cat() {
     let decoder = &model.decoder;
     let num_layers = model.config().decoder_layers;
 
+    // Boundary error checks on the real Decoder: capacity == 0, capacity > max_positions,
+    // empty token slice, and past + n > cache.capacity() all return Error::Request without
+    // mutating cache.len().
+    assert!(matches!(
+        decoder.start_with_capacity(&memory, 0).err().unwrap(),
+        Error::Request(_)
+    ));
+    assert!(matches!(
+        decoder
+            .start_with_capacity(&memory, decoder.max_positions() + 1)
+            .err()
+            .unwrap(),
+        Error::Request(_)
+    ));
+    {
+        let mut tight_cache = decoder.start_with_capacity(&memory, prefix_len).unwrap();
+        assert!(matches!(
+            decoder.step(&mut tight_cache, &[]).unwrap_err(),
+            Error::Request(_)
+        ));
+        assert_eq!(tight_cache.len(), 0);
+        let _ = decoder
+            .step(&mut tight_cache, &tokens[..prefix_len])
+            .unwrap();
+        assert_eq!(tight_cache.len(), prefix_len);
+        assert!(matches!(
+            decoder.step(&mut tight_cache, &[]).unwrap_err(),
+            Error::Request(_)
+        ));
+        assert_eq!(tight_cache.len(), prefix_len);
+        assert!(matches!(
+            decoder
+                .step(&mut tight_cache, &[tokens[prefix_len]])
+                .unwrap_err(),
+            Error::Request(_)
+        ));
+        assert_eq!(tight_cache.len(), prefix_len);
+    }
+
     let mut static_cache = decoder.start_with_capacity(&memory, max_len).unwrap();
     assert_eq!(static_cache.capacity(), max_len);
     assert_eq!(

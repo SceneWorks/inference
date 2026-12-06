@@ -313,7 +313,7 @@ pub fn select_device_for_ordinal(mode: ExecutionMode, gpu_ordinal: usize) -> Res
     let _ = gpu_ordinal;
 
     #[cfg(feature = "cuda")]
-    match Device::new_cuda(gpu_ordinal) {
+    let cuda_err = match Device::new_cuda(gpu_ordinal) {
         Ok(device) => return Ok(device),
         Err(err) => {
             #[cfg(not(feature = "metal"))]
@@ -322,16 +322,23 @@ pub fn select_device_for_ordinal(mode: ExecutionMode, gpu_ordinal: usize) -> Res
                     "failed to initialize CUDA device {gpu_ordinal}: {err}"
                 )));
             }
-            #[cfg(feature = "metal")]
-            let _ = err;
+            err
         }
-    }
+    };
+    #[cfg(all(feature = "cuda", not(feature = "metal")))]
+    let _ = cuda_err;
 
     #[cfg(feature = "metal")]
     match Device::new_metal(gpu_ordinal) {
         Ok(device) => return Ok(device),
         Err(err) => {
             if mode == ExecutionMode::Accelerator {
+                #[cfg(feature = "cuda")]
+                return Err(Error::Config(format!(
+                    "failed to initialize CUDA device {gpu_ordinal} ({cuda_err}) or Metal device \
+                     {gpu_ordinal} ({err})"
+                )));
+                #[cfg(not(feature = "cuda"))]
                 return Err(Error::Config(format!(
                     "failed to initialize Metal device {gpu_ordinal}: {err}"
                 )));
@@ -419,13 +426,20 @@ impl TranscriptionMemoryEstimate {
 
 /// Estimate the one-window memory footprint for the pinned SheetSage2 + MERT-v2-FullSong
 /// architecture, given its F32 `weight_bytes` and source duration `seconds`.
+///
+/// Because [`SheetSage2Model::prepare_window`] and [`Transcriber::transcribe_with_cancel`]
+/// unconditionally zero-pad every non-empty window to the full fixed window length
+/// (`PINNED_WINDOW_SECONDS` = 300 s, 7,500 MERT frames), any active transcription (`seconds > 0`)
+/// prices the full fixed padded window; only `seconds == 0` yields `0` frames.
 pub fn estimate_pinned_window_memory(
     weight_bytes: u64,
     seconds: u64,
 ) -> TranscriptionMemoryEstimate {
-    let frames = seconds
-        .min(PINNED_WINDOW_SECONDS)
-        .saturating_mul(PINNED_MERT_FRAMES_PER_SEC);
+    let frames = if seconds == 0 {
+        0
+    } else {
+        PINNED_WINDOW_SECONDS.saturating_mul(PINNED_MERT_FRAMES_PER_SEC)
+    };
     estimate_memory_terms(
         weight_bytes,
         frames,
@@ -441,19 +455,24 @@ pub fn estimate_pinned_window_memory(
 
 /// Estimate the one-window memory footprint for an explicit [`SheetSage2Config`], F32
 /// `weight_bytes`, source duration `window_seconds`, and decode bound `max_output_tokens`.
+///
+/// Because [`SheetSage2Model::prepare_window`] and [`Transcriber::transcribe_with_cancel`]
+/// unconditionally zero-pad every active window to `config.window_samples()` rounded up to the
+/// encoder stride, any active transcription (`window_seconds.is_finite() && window_seconds > 0.0`)
+/// prices the full fixed padded window (`config.window_samples().div_ceil(stride)` frames);
+/// non-positive or non-finite durations yield `0` frames.
 pub fn estimate_window_memory(
     config: &SheetSage2Config,
     weight_bytes: u64,
     window_seconds: f64,
     max_output_tokens: usize,
 ) -> TranscriptionMemoryEstimate {
-    let clamped_secs = if window_seconds.is_finite() && window_seconds > 0.0 {
-        window_seconds.min(config.input_audio_length)
+    let frames = if window_seconds.is_finite() && window_seconds > 0.0 {
+        let stride = config.backbone.inputs_to_logits_ratio().max(1);
+        config.window_samples().div_ceil(stride) as u64
     } else {
-        0.0
+        0
     };
-    let stride = config.backbone.inputs_to_logits_ratio().max(1) as f64;
-    let frames = ((clamped_secs * config.sampling_rate as f64) / stride).ceil() as u64;
     let tokens = max_output_tokens.min(config.max_output_seq_len);
     estimate_memory_terms(
         weight_bytes,

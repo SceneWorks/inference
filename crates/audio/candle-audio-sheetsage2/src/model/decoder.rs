@@ -461,6 +461,8 @@ impl Decoder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     /// Pure metadata check (zero forward passes): pinned BART static KV cache sizing matches
@@ -470,5 +472,77 @@ mod tests {
         let bytes = StaticKvCache::buffer_bytes(6, 1, 8, 64, 5120, DType::F32);
         assert_eq!(bytes, 2 * 6 * 8 * 64 * 5120 * 4);
         assert_eq!(bytes, 125_829_120);
+    }
+
+    /// Pure boundary-validation test (zero model forward passes): `Decoder::start_with_capacity`
+    /// rejects `capacity == 0` and `capacity > max_positions`, and `Decoder::step` rejects empty
+    /// token slices, KV cache capacity overflow, and `max_positions` overflow with `Error::Request`
+    /// without mutating `cache.len()`.
+    #[test]
+    fn decoder_capacity_and_step_boundary_errors_do_not_mutate_cache_len() {
+        let width = 8;
+        let heads = 2;
+        let max_positions = 6;
+        let device = Device::Cpu;
+        let mut norm_weights = Weights::from_map(
+            "boundary-test",
+            HashMap::from([
+                (
+                    "ln.weight".to_string(),
+                    Tensor::zeros(width, DType::F32, &device).unwrap(),
+                ),
+                (
+                    "ln.bias".to_string(),
+                    Tensor::zeros(width, DType::F32, &device).unwrap(),
+                ),
+            ]),
+        );
+        let decoder = Decoder {
+            embedding: Tensor::zeros((16, width), DType::F32, &device).unwrap(),
+            embedding_t: Tensor::zeros((width, 16), DType::F32, &device).unwrap(),
+            positions: Tensor::zeros((max_positions + OFFSET, width), DType::F32, &device).unwrap(),
+            norm_embedding: LayerNorm::take(&mut norm_weights, "ln", width, 1e-5, &device).unwrap(),
+            layers: Vec::new(),
+            heads,
+            width,
+            bytes: 0,
+        };
+        assert_eq!(decoder.max_positions(), max_positions);
+
+        let dummy_memory = Tensor::zeros((1, 1, width), DType::F32, &device).unwrap();
+        let err = decoder
+            .start_with_capacity(&dummy_memory, 0)
+            .err()
+            .expect("capacity == 0 must fail");
+        assert!(matches!(err, Error::Request(_)), "{err}");
+
+        let err = decoder
+            .start_with_capacity(&dummy_memory, max_positions + 1)
+            .err()
+            .expect("capacity > max_positions must fail");
+        assert!(matches!(err, Error::Request(_)), "{err}");
+
+        let mut cache = DecoderCache {
+            cross: Vec::new(),
+            self_kv: StaticKvCache::new(1, 1, heads, width / heads, 4, DType::F32, &device)
+                .unwrap(),
+            length: 2,
+        };
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.capacity(), 4);
+
+        let err = decoder.step(&mut cache, &[]).unwrap_err();
+        assert!(matches!(err, Error::Request(_)), "{err}");
+        assert_eq!(cache.len(), 2);
+
+        // past (2) + n (3) = 5 > cache.capacity() (4), while <= max_positions (6).
+        let err = decoder.step(&mut cache, &[0, 1, 2]).unwrap_err();
+        assert!(matches!(err, Error::Request(_)), "{err}");
+        assert_eq!(cache.len(), 2);
+
+        // past (2) + n (5) = 7 > max_positions (6).
+        let err = decoder.step(&mut cache, &[0, 1, 2, 3, 4]).unwrap_err();
+        assert!(matches!(err, Error::Request(_)), "{err}");
+        assert_eq!(cache.len(), 2);
     }
 }

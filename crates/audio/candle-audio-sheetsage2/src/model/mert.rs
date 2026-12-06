@@ -8,7 +8,7 @@
 //! layout transposes are needed. Attention is computed in query chunks: a materialized
 //! `16 × 7500²` score tensor would be 3.6 GB per layer.
 
-use candle_audio::candle_core::{DType, Device, Tensor, D};
+use candle_audio::candle_core::{CpuStorage, DType, Device, Storage, Tensor, D};
 
 use super::config::MertConfig;
 use super::frontend::MelFrontend;
@@ -155,9 +155,9 @@ impl DepthwiseConv {
 /// Accumulate the float64 L2 norm over the time axis (`dim = 1`) for a contiguous `[b, t, c]`
 /// float32 buffer, returning `[b * c]` float32 magnitudes.
 ///
-/// Used by [`Grn`] on Metal (where Candle has no `DType::F64`): summing directly in `f64` over the
-/// `[b, t, c]` slice avoids allocating two full `[b, t, c]` F64 intermediate tensors while keeping
-/// exact float64 accumulation precision across 30,000-frame windows.
+/// Used by [`Grn`] on both CPU (reading directly from the host slice without allocating two full
+/// `[b, t, c]` F64 intermediate tensors) and Metal (where Candle has no `DType::F64`, bridging
+/// through CPU float64), keeping exact float64 accumulation precision across 30,000-frame windows.
 fn l2_time_norm_f64_slice(data: &[f32], b: usize, t: usize, c: usize) -> Vec<f32> {
     debug_assert_eq!(data.len(), b * t * c);
     let mut sums = vec![0.0f64; b * c];
@@ -185,16 +185,34 @@ struct Grn {
 impl Grn {
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
         // torch.norm(p=2, dim=1): reduced in float64 so a 30,000-frame sum keeps its precision.
-        // Candle's Metal backend lacks DType::F64, so on Metal only this L2 time-reduction bridges
-        // through CPU float64 and returns the tiny `[b, 1, c]` F32 magnitude tensor to Metal.
-        let magnitude = if x.device().is_metal() {
+        // * CPU: reduce directly from the contiguous host f32 slice via `l2_time_norm_f64_slice`
+        //   without allocating two full `[b, t, c]` F64 temporaries.
+        // * Metal: Candle's Metal backend lacks `DType::F64`, so copy to host, reduce via
+        //   `l2_time_norm_f64_slice`, and return the tiny `[b, 1, c]` F32 magnitude tensor to
+        //   Metal.
+        // * CUDA: run the float64 L2 time-reduction natively on device.
+        let magnitude = if x.device().is_cpu() || x.device().is_metal() {
             let (b, t, c) = x.dims3()?;
-            let host = x
-                .contiguous()?
-                .to_device(&Device::Cpu)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            let mag = l2_time_norm_f64_slice(&host, b, t, c);
+            let host = if x.device().is_cpu() {
+                x.contiguous()?
+            } else {
+                x.contiguous()?.to_device(&Device::Cpu)?
+            };
+            let mag = {
+                let (storage, layout) = host.storage_and_layout();
+                let start = layout.start_offset();
+                let count = b * t * c;
+                match &*storage {
+                    Storage::Cpu(CpuStorage::F32(data)) if layout.is_contiguous() => {
+                        l2_time_norm_f64_slice(&data[start..start + count], b, t, c)
+                    }
+                    _ => {
+                        drop(storage);
+                        let flat = host.flatten_all()?.to_vec1::<f32>()?;
+                        l2_time_norm_f64_slice(&flat, b, t, c)
+                    }
+                }
+            };
             Tensor::from_vec(mag, (b, 1, c), x.device())?
         } else {
             x.to_dtype(DType::F64)?
