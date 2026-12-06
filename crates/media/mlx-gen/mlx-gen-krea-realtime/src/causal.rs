@@ -1289,19 +1289,21 @@ impl CausalKreaTransformer {
         // A sliding/sink gather is outside the retained kernel's physical layout. Treat that as a
         // capability miss and use the unchanged dense path before mutating the cache, rather than
         // propagating a request error.
-        let packed_positions =
-            if cache.experimental_packed_metal_enabled() && !preview_positions.is_empty() {
-                match cache.prepare_packed_window(s_new) {
-                    Ok(positions) => Some(positions),
-                    Err(error) => {
-                        cache.packed_metal_dense_fallbacks += 1;
-                        cache.last_packed_metal_fallback = Some(error.to_string());
-                        None
-                    }
+        let packed_positions = if cache.experimental_packed_metal_enabled()
+            && !preview_positions.is_empty()
+            && !self.inner.is_deferred()
+        {
+            match cache.prepare_packed_window(s_new) {
+                Ok(positions) => Some(positions),
+                Err(error) => {
+                    cache.packed_metal_dense_fallbacks += 1;
+                    cache.last_packed_metal_fallback = Some(error.to_string());
+                    None
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let (velocity, new_kv) = if let Some(packed_positions) = packed_positions {
             let packed_query_tokens = q_positions.len();
             let packed_key_tokens = packed_positions.len() + packed_query_tokens;

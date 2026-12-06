@@ -531,7 +531,7 @@ pub(crate) fn a14b_memory_contract_spec(
             requires_deferred_materialization: true,
             requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
             require_streamable_weight_plan: true,
-            overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
             withheld_reason: None,
             dense_only: false,
         },

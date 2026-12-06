@@ -310,6 +310,12 @@ impl Wan14b {
         let sequential = offload == OffloadPolicy::Sequential;
         let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
         let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: bounded transformer residency does not support runtime adapters",
+                self.descriptor.id
+            )));
+        }
 
         // --- Resolve request knobs against config defaults ---
         let vae = A14bProviderVae::VAE_TILING;
@@ -341,11 +347,17 @@ impl Wan14b {
         // sc-12736/sc-12795: every `Sequential` route keeps only ONE expert resident; `Resident`
         // budgets BOTH so an oversized both-resident job is rejected before loading. The
         // denoise always runs cond+uncond (batch 2).
-        let low_bytes =
-            dit_resident_bytes(&[self.root.join("low_noise_model.safetensors")], self.quant);
-        let high_bytes = dit_resident_bytes(
+        let low_bytes = dit_resident_bytes_for_window(
+            &[self.root.join("low_noise_model.safetensors")],
+            self.quant,
+            block_window,
+            cfg.num_layers,
+        );
+        let high_bytes = dit_resident_bytes_for_window(
             &[self.root.join("high_noise_model.safetensors")],
             self.quant,
+            block_window,
+            cfg.num_layers,
         );
         let adapter_mode = if self.config.quantization.is_some() {
             AdapterResidencyMode::Additive

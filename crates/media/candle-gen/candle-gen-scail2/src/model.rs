@@ -710,6 +710,9 @@ impl Scail2Dit {
             )
             .map_err(|err| match err {
                 candle_gen::CandleError::Candle(ce) => ce,
+                candle_gen::CandleError::Canceled => {
+                    candle_gen::candle_core::Error::wrap(candle_gen::CandleError::Canceled)
+                }
                 other => candle_gen::candle_core::Error::Msg(other.to_string()),
             })?;
             out

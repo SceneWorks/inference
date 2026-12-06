@@ -207,6 +207,11 @@ impl Pipeline {
         block_window: Option<usize>,
         cancel: &candle_gen::gen_core::runtime::CancelFlag,
     ) -> CResult<WanVaceTransformer> {
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(CandleError::Unsupported(format!(
+                "{MODEL_ID_VACE_FUN}: bounded transformer residency does not support runtime adapters"
+            )));
+        }
         let device = self.device.clone();
         let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
             let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -712,6 +717,23 @@ impl Generator for WanVaceFunGenerator {
         let decode_cap = crate::i2v_memory_strategy::selected_decode_cap(req)?;
         let attn_budget = crate::i2v_memory_strategy::selected_attention_budget(req)?;
         let block_window = crate::i2v_memory_strategy::selected_transformer_window(req)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID_VACE_FUN}: bounded transformer residency does not support runtime adapters"
+            )));
+        }
+        if effective_offload == OffloadPolicy::Sequential {
+            let mut shared = candle_gen::lock_recover(&self.shared);
+            let mut experts = candle_gen::lock_recover(&self.experts);
+            if shared.is_some() || experts.is_some() {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+                .map_err(gen_core::Error::from)?;
+                drop(experts.take());
+                drop(shared.take());
+            }
+        }
         let pipeline = Pipeline::new(
             &self.root,
             &self.device,

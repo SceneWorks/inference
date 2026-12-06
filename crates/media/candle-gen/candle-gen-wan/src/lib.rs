@@ -305,6 +305,19 @@ fn check_cancel(cancel: &CancelFlag) -> CResult<()> {
     })
 }
 
+/// Preserve typed [`CandleError::Canceled`] across `candle_core::Result` forward boundaries when
+/// deferred block streaming aborts on cooperative cancellation (`SW-7440`).
+pub(crate) fn map_forward_err(
+    err: candle_gen::candle_core::Error,
+    cancel: &CancelFlag,
+) -> CandleError {
+    if cancel.is_cancelled() {
+        CandleError::Canceled
+    } else {
+        CandleError::Candle(err)
+    }
+}
+
 /// The DiT source is resolved exactly once when the generator is loaded. The native-GGUF seam is
 /// process-global today, but generation must never re-read it: doing so could make a generator whose
 /// admission contract was calibrated from the snapshot execute a different weight representation.
@@ -536,6 +549,11 @@ impl Pipeline {
         cancel: &gen_core::CancelFlag,
     ) -> CResult<WanTransformer> {
         validate_ti2v_adapter_routing(&self.adapters)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(CandleError::Unsupported(
+                "wan: bounded transformer residency does not support runtime adapters".into(),
+            ));
+        }
         // sub-story-1 test seam (sc-12735): a native-GGUF k-quant DiT path, selected once at generator
         // load from `CANDLE_GEN_WAN_GGUF`. Never re-read the environment here: the captured source is
         // part of the loaded generator's identity and a GGUF source has no SC-19223 calibration.
@@ -836,10 +854,14 @@ impl Pipeline {
                     on_progress,
                     |latents, t, ()| -> CResult<Tensor> {
                         let ts = t as f64 * n_train;
-                        let v_pos = dit.forward_prepared(latents, ts, &pos_kv, cos, sin)?;
+                        let v_pos = dit
+                            .forward_prepared(latents, ts, &pos_kv, cos, sin)
+                            .map_err(|err| map_forward_err(err, cancel))?;
                         let v = match &neg_kv {
                             Some(neg_kv) => {
-                                let v_neg = dit.forward_prepared(latents, ts, neg_kv, cos, sin)?;
+                                let v_neg = dit
+                                    .forward_prepared(latents, ts, neg_kv, cos, sin)
+                                    .map_err(|err| map_forward_err(err, cancel))?;
                                 candle_gen::gen_core::guidance::cfg(
                                     &candle_gen::CandleLatentOps,
                                     &v_pos,
@@ -868,12 +890,16 @@ impl Pipeline {
                             .transpose()?;
                         let predict =
                             |cross_kv: &transformer::PreparedWanCrossKv| -> CResult<Tensor> {
-                                Ok(match &timestep_tokens {
-                                    Some(tokens) => dit.forward_tokens_prepared(
-                                        latents, tokens, cross_kv, cos, sin,
-                                    )?,
-                                    None => dit.forward_prepared(latents, t, cross_kv, cos, sin)?,
-                                })
+                                match &timestep_tokens {
+                                    Some(tokens) => dit
+                                        .forward_tokens_prepared(
+                                            latents, tokens, cross_kv, cos, sin,
+                                        )
+                                        .map_err(|err| map_forward_err(err, cancel)),
+                                    None => dit
+                                        .forward_prepared(latents, t, cross_kv, cos, sin)
+                                        .map_err(|err| map_forward_err(err, cancel)),
+                                }
                             };
                         let v_pos = predict(&pos_kv)?;
                         match &neg_kv {

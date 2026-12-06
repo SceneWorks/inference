@@ -138,6 +138,14 @@ impl Wan {
         // byte-identical pre-offload path (residency/lifetime change only, numerics untouched).
         let offload = crate::i2v_memory_strategy::effective_offload(self.offload_policy, req);
         let sequential = offload == OffloadPolicy::Sequential;
+        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
+        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: bounded transformer residency does not support runtime adapters",
+                self.descriptor.id
+            )));
+        }
 
         // --- Resolve request knobs against config defaults ---
         let vae = Ti2vProviderVae::VAE_TILING;
@@ -184,8 +192,13 @@ impl Wan {
         })?;
         preflight_denoise_memory_guard(
             self.descriptor.id,
-            dit_resident_bytes(&[self.root.join("model.safetensors")], self.quant)
-                .saturating_add(adapter_bytes),
+            dit_resident_bytes_for_window(
+                &[self.root.join("model.safetensors")],
+                self.quant,
+                block_window,
+                cfg.num_layers,
+            )
+            .saturating_add(adapter_bytes),
             seq_len(lat, cfg.patch_size),
             cfg.dim,
             !cfg_disabled,
@@ -314,8 +327,6 @@ impl Wan {
                 )
             })
             .transpose()?;
-        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
-        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
         let latents = {
             let model_path = self.root.join("model.safetensors");
             let mut w = Weights::from_file(&model_path)?;

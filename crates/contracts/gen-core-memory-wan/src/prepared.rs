@@ -303,7 +303,8 @@ pub(super) fn contract(
         MemoryPhase::Decode,
     ];
     let streamable = spec.load_shape == gen_core::LoadShape::DeferredMaterialization
-        && matches!(spec.weights, WeightsSource::Dir(_));
+        && matches!(spec.weights, WeightsSource::Dir(_))
+        && spec.adapters.is_empty();
     let mut formula_variables = vec![
         MemoryFormulaVariable::AssetBytes,
         MemoryFormulaVariable::OverlayBytes,

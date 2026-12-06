@@ -519,7 +519,11 @@ impl WanVaceTransformer {
                     Ok(blk.forward_prepared(&state, &temb6, &kv, cos, sin)?)
                 },
             )
-            .map_err(|e| CoreError::Msg(e.to_string()))?
+            .map_err(|err| match err {
+                CandleError::Candle(ce) => ce,
+                CandleError::Canceled => CoreError::wrap(CandleError::Canceled),
+                other => CoreError::Msg(other.to_string()),
+            })?
         } else {
             let cancel = CancelFlag::default();
             stack
@@ -535,7 +539,11 @@ impl WanVaceTransformer {
                         Ok(blk.forward_prepared(&state, &temb6, kv, cos, sin)?)
                     },
                 )
-                .map_err(|e| CoreError::Msg(e.to_string()))?
+                .map_err(|err| match err {
+                    CandleError::Candle(ce) => ce,
+                    CandleError::Canceled => CoreError::wrap(CandleError::Canceled),
+                    other => CoreError::Msg(other.to_string()),
+                })?
         };
         self.head(&x, &temb, grid)
     }
@@ -874,26 +882,22 @@ pub fn denoise_vace_slice(
         total_steps,
         shift,
         |latents: &Tensor, _step: usize, timestep: f64| -> CResult<Tensor> {
-            let cond = transformer.forward_cached_prepared(
-                latents,
-                timestep,
-                &control_emb,
-                &pos_kv,
-                scales,
-                cos,
-                sin,
-            )?;
+            let cond = transformer
+                .forward_cached_prepared(latents, timestep, &control_emb, &pos_kv, scales, cos, sin)
+                .map_err(|err| crate::map_forward_err(err, cancel))?;
             match &neg_kv {
                 Some(neg_kv) => {
-                    let uncond = transformer.forward_cached_prepared(
-                        latents,
-                        timestep,
-                        &control_emb,
-                        neg_kv,
-                        scales,
-                        cos,
-                        sin,
-                    )?;
+                    let uncond = transformer
+                        .forward_cached_prepared(
+                            latents,
+                            timestep,
+                            &control_emb,
+                            neg_kv,
+                            scales,
+                            cos,
+                            sin,
+                        )
+                        .map_err(|err| crate::map_forward_err(err, cancel))?;
                     Ok(candle_gen::gen_core::guidance::cfg(
                         &candle_gen::CandleLatentOps,
                         &cond,

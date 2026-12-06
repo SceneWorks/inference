@@ -1203,3 +1203,122 @@ fn video_plan_freezes_padded_wan_decode_and_curated_routes_without_weights() {
         assert!(resolve(MODEL_ID_I2V_14B, &request).unwrap().is_none());
     }
 }
+
+fn write_raw_safetensors_fixture(path: &std::path::Path, tensors: &[(&str, &str, &[usize])]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut offset = 0_u64;
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for &(name, dtype, shape) in tensors {
+        let width = match dtype {
+            "F32" | "U32" => 4,
+            "F16" | "BF16" => 2,
+            "U8" => 1,
+            other => panic!("unsupported dtype {other}"),
+        };
+        let bytes = shape.iter().product::<usize>() * width;
+        header.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + bytes as u64],
+            }),
+        );
+        data.resize(data.len() + bytes, 0);
+        offset += bytes as u64;
+    }
+    let mut json = serde_json::to_vec(&header).unwrap();
+    while !json.len().is_multiple_of(8) {
+        json.push(b' ');
+    }
+    let mut out = (json.len() as u64).to_le_bytes().to_vec();
+    out.extend(json);
+    out.extend(data);
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn dit_resident_bytes_for_window_drops_block_bytes_proportionally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dit_path = tmp.path().join("model.safetensors");
+    // Static embeds/head: 2048 bytes (BF16: 1024 elems).
+    // 4 blocks: 4 * 4096 = 16384 bytes (BF16: 2048 elems each).
+    write_raw_safetensors_fixture(
+        &dit_path,
+        &[
+            ("patch_embedding.weight", "BF16", &[32, 16]),
+            ("head.head.weight", "BF16", &[32, 16]),
+            ("blocks.0.self_attn.q.weight", "BF16", &[64, 32]),
+            ("blocks.1.self_attn.q.weight", "BF16", &[64, 32]),
+            ("blocks.2.self_attn.q.weight", "BF16", &[64, 32]),
+            ("blocks.3.self_attn.q.weight", "BF16", &[64, 32]),
+        ],
+    );
+    let files = vec![dit_path];
+    let full = dit_resident_bytes(&files, None);
+    assert_eq!(dit_resident_bytes_for_window(&files, None, None, 4), full);
+    assert_eq!(
+        dit_resident_bytes_for_window(&files, None, Some(4), 4),
+        full
+    );
+    let win2 = dit_resident_bytes_for_window(&files, None, Some(2), 4);
+    let win1 = dit_resident_bytes_for_window(&files, None, Some(1), 4);
+    // Static = 2048, blocks = 16384 -> window 2 = 2048 + 8192, window 1 = 2048 + 4096.
+    assert_eq!(win2, 2048 + 8192);
+    assert_eq!(win1, 2048 + 4096);
+    assert!(win1 < win2 && win2 < full);
+
+    // Load-time Q4 quantization preserves proportional scaling.
+    let q4_win2 = dit_resident_bytes_for_window(&files, Some(Quant::Q4), Some(2), 4);
+    let q4_win1 = dit_resident_bytes_for_window(&files, Some(Quant::Q4), Some(1), 4);
+    assert!(q4_win1 < q4_win2);
+    assert!(q4_win2 < dit_resident_bytes(&files, Some(Quant::Q4)));
+}
+
+#[test]
+fn a14b_adapted_load_advertises_non_streamable_and_rejects_block_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_spec = gen_core_testkit::wan_i2v::write_mlx_snapshot(
+        tmp.path(),
+        gen_core_memory_wan::WanI2vRoute::T2v14b,
+    );
+    let adapter_path = tmp.path().join("adapter.safetensors");
+    write_raw_safetensors_fixture(&adapter_path, &[("lora_a", "BF16", &[4, 4])]);
+    let mut spec = LoadSpec::new(base_spec.weights).with_resolved_route(MODEL_ID_T2V_14B);
+    spec.quantize = base_spec.quantize;
+    spec.load_shape = mlx_gen::gen_core::LoadShape::DeferredMaterialization;
+    spec.adapters.push(mlx_gen::AdapterSpec::new(
+        adapter_path,
+        1.0,
+        mlx_gen::runtime::AdapterKind::Lora,
+    ));
+    crate::i2v_memory_strategy::prepare_load_spec(&mut spec, MODEL_ID_T2V_14B).unwrap();
+
+    let contract =
+        (crate::i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION.contract)(&spec).unwrap();
+    assert_eq!(
+        contract
+            .capability(mlx_gen::gen_core::MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        mlx_gen::gen_core::MemoryStrategySupport::Missing,
+        "adapted A14B load must not advertise BoundedTransformerResidency"
+    );
+
+    let model = load_t2v_14b(&spec).unwrap();
+    let mut request = req(64, 64);
+    request.frames = Some(5);
+    request.steps = Some(1);
+    request.memory = Some(mlx_gen::gen_core::GenerationMemory {
+        stage_residency: true,
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(1),
+        ..Default::default()
+    });
+    let err = model.generate(&request, &mut |_| {}).unwrap_err();
+    assert!(
+        matches!(err, mlx_gen::gen_core::Error::Unsupported(_)),
+        "expected Unsupported when requesting block window on adapted A14B load, got {err:?}"
+    );
+}

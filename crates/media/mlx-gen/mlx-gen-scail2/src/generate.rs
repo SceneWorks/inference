@@ -366,6 +366,12 @@ pub(crate) fn generate_observed(
     let staged_residency = crate::memory_strategy::staged_from_memory(job.memory);
     let attn_budget = crate::memory_strategy::attention_budget_from_memory(job.memory)?;
     let block_window = crate::memory_strategy::transformer_window_from_memory(job.memory)?;
+    if block_window.is_some() && !adapters.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "{}: bounded transformer residency does not support runtime adapters",
+            crate::pipeline::MODEL_ID
+        )));
+    }
     // Validate explicit decode tiling parameters up front before opening weights.
     let _ = crate::memory_strategy::explicit_decode_tiling(job.memory)?;
     // Experimental bf16 compute opt-in (sc-5681; see the DiT block below). Read once here so the
@@ -476,9 +482,13 @@ pub(crate) fn generate_observed(
     let load_dit = || -> Result<Scail2Dit> {
         let dit_path = root.join("dit.safetensors");
         let mut w = Weights::from_file(&dit_path)?;
-        let mut d = if let Some(window) =
-            block_window.filter(|_| diff_patch.is_empty() && residual.is_empty())
-        {
+        let mut d = if let Some(window) = block_window {
+            if !adapters.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "{}: bounded transformer residency does not support runtime adapters",
+                    crate::pipeline::MODEL_ID
+                )));
+            }
             let stream = crate::model::Scail2BlockStream::new(
                 mlx_gen::WeightsSource::File(dit_path),
                 cfg.clone(),
@@ -720,7 +730,7 @@ pub(crate) fn generate_observed(
         // sc-5681: release the MLX buffer cache before the VAE decode. The decode is the heaviest
         // phase (Metal conv scratch ~2× its MLX-active), so the cache retained from preprocessing +
         // denoise (~35 GB) would otherwise stack under it — measured 832×480/5s footprint 111 → 76 GB.
-        if staged_residency && seg_idx + 1 == num_segments {
+        if staged_residency {
             dit = None;
         }
         mlx_rs::memory::clear_cache();

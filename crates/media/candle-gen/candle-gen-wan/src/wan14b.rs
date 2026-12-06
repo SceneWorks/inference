@@ -295,6 +295,12 @@ impl Pipeline {
         block_window: Option<usize>,
         cancel: &CancelFlag,
     ) -> CResult<(WanTransformer, Option<usize>)> {
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(CandleError::Unsupported(format!(
+                "{}: bounded transformer residency does not support runtime adapters",
+                self.variant.id()
+            )));
+        }
         let device = self.device.clone();
         let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
             let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -699,12 +705,16 @@ impl Pipeline {
                     Some(y) => Tensor::cat(&[latents, y], 1)?,
                     None => latents.clone(),
                 };
-                let v_pos = expert.forward_prepared(&x, t, &pos_kv, cos, sin)?;
+                let v_pos = expert
+                    .forward_prepared(&x, t, &pos_kv, cos, sin)
+                    .map_err(|err| crate::map_forward_err(err, cancel))?;
                 // Negative branch (and CFG combine) only when this expert's guidance enables it; `ctx_neg`
                 // is `Some` iff that guidance > 1.0 (sc-8993).
                 match &neg_kv {
                     Some(neg_kv) if cfg_active(guidance) => {
-                        let v_neg = expert.forward_prepared(&x, t, neg_kv, cos, sin)?;
+                        let v_neg = expert
+                            .forward_prepared(&x, t, neg_kv, cos, sin)
+                            .map_err(|err| crate::map_forward_err(err, cancel))?;
                         Ok(candle_gen::gen_core::guidance::cfg(
                             &candle_gen::CandleLatentOps,
                             &v_pos,

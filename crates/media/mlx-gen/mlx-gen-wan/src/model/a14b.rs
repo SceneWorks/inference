@@ -187,7 +187,13 @@ impl Wan14b {
         let has_adapters = !self.adapters.is_empty();
         // DENSE bf16 snapshot: FOLD this expert's LoRA/LoKr into the weights BEFORE building (fold,
         // then `spec.quantize` may quantize the merged weight) — mirrors `merge_adapters`, per expert.
-        let (mut dit, fold_report) = if let Some(window) = block_window.filter(|_| !has_adapters) {
+        let (mut dit, fold_report) = if let Some(window) = block_window {
+            if has_adapters {
+                return Err(Error::Unsupported(format!(
+                    "{}: bounded transformer residency does not support runtime adapters",
+                    self.descriptor.id
+                )));
+            }
             let stream = crate::residency::WanBlockStream::new(
                 WeightsSource::File(path),
                 cfg.clone(),

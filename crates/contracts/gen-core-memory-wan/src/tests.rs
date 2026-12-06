@@ -2477,3 +2477,70 @@ fn sdat_deferred_contract_conforms_across_all_wan_routes_and_backends() {
         }
     }
 }
+
+#[test]
+fn adapted_deferred_load_advertises_bounded_transformer_residency_missing() {
+    for backend in [WanI2vBackend::Mlx, WanI2vBackend::Candle] {
+        for route in [
+            WanI2vRoute::Ti2v5b,
+            WanI2vRoute::T2v14b,
+            WanI2vRoute::I2v14b,
+            WanI2vRoute::VaceFun,
+        ] {
+            let (tmp, base_spec) = match route {
+                WanI2vRoute::VaceFun => vace_fun_fixture(backend, None),
+                _ => match backend {
+                    WanI2vBackend::Mlx => mlx_fixture(route, None),
+                    WanI2vBackend::Candle => candle_fixture(route, None),
+                },
+            };
+            let adapter_path = tmp.path().join("adapter.safetensors");
+            write_safetensors(&adapter_path, &[("lora_a", "BF16", &[4, 4])]);
+            let mut spec =
+                LoadSpec::new(base_spec.weights).with_resolved_route(route.provider_id());
+            spec.quantize = base_spec.quantize;
+            spec.adapters.push(AdapterSpec::new(
+                adapter_path,
+                1.0,
+                gen_core::AdapterKind::Lora,
+            ));
+            spec.load_shape = gen_core::LoadShape::DeferredMaterialization;
+            prepare_load_spec(&mut spec, backend, route.provider_id()).unwrap();
+            let prepared =
+                PreparedWanI2vMemory::prepare(&spec, backend, route.provider_id()).unwrap();
+            assert!(
+                prepared.contract.conformance_errors().is_empty(),
+                "{backend:?} {} adapted errors: {:?}",
+                route.provider_id(),
+                prepared.contract.conformance_errors()
+            );
+            assert_eq!(
+                prepared
+                    .contract
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .support,
+                MemoryStrategySupport::Missing,
+                "{backend:?} {} must advertise BoundedTransformerResidency Missing when adapted",
+                route.provider_id()
+            );
+            assert!(
+                !prepared
+                    .contract
+                    .lifecycle
+                    .transformer_window_materialization,
+                "{backend:?} {} must mark transformer_window_materialization false when adapted",
+                route.provider_id()
+            );
+            let MemoryFormulaKind::PhaseEnvelope { variables, .. } = &prepared.contract.formula
+            else {
+                panic!("expected PhaseEnvelope formula");
+            };
+            assert!(
+                !variables.contains(&MemoryFormulaVariable::TransformerWindowSize),
+                "{backend:?} {} must omit TransformerWindowSize variable when adapted",
+                route.provider_id()
+            );
+        }
+    }
+}

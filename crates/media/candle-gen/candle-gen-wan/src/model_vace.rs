@@ -358,6 +358,7 @@ impl Pipeline {
         };
 
         // Stage 1: UMT5 raw text encode, then drop TE.
+        req.cancel.check_or(|| CandleError::Canceled)?;
         let (pos_raw, neg_raw) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
@@ -394,6 +395,7 @@ impl Pipeline {
         sync()?;
 
         // Stage 2: z16 VAE-encode control + mask, then drop VAE.
+        req.cancel.check_or(|| CandleError::Canceled)?;
         let control = {
             let vae =
                 ProviderVae::new_with_encoder(&self.vae_cfg, self.component_vb("vae", VAE_DTYPE)?)?;
@@ -412,6 +414,7 @@ impl Pipeline {
         let init_noise = create_noise(seed, Z_DIM, t_total, h_lat, w_lat, &self.device)?;
 
         // Stage 3: load or stream VACE DiT -> denoise -> drop DiT.
+        req.cancel.check_or(|| CandleError::Canceled)?;
         let attn_budget = crate::i2v_memory_strategy::selected_attention_budget(req)?;
         let block_window = crate::i2v_memory_strategy::selected_transformer_window(req)?;
         let latents = {
@@ -466,6 +469,8 @@ impl Pipeline {
         };
 
         // Stage 4: reload z16 VAE decoder -> bounded decode.
+        req.cancel.check_or(|| CandleError::Canceled)?;
+        on_progress(Progress::Decoding);
         let vae = ProviderVae::new(&self.vae_cfg, self.component_vb("vae", VAE_DTYPE)?)?;
         let decode_cap = crate::i2v_memory_strategy::selected_decode_cap(req)?;
         let decoded =
@@ -667,6 +672,16 @@ impl Generator for WanVaceGenerator {
         .map_err(|error| gen_core::Error::Msg(format!("campaign activation: {error}")))?;
         let pipe = Pipeline::load(&self.root, &self.device);
         let render_result = if crate::i2v_memory_strategy::staged(req) {
+            {
+                let mut cached = candle_gen::lock_recover(&self.components);
+                if cached.is_some() {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                    .map_err(gen_core::Error::from)?;
+                    drop(cached.take());
+                }
+            }
             pipe.render_staged(req, on_progress)
         } else {
             let components = self.components(&pipe)?;

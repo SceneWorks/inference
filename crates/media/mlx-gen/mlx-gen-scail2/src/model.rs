@@ -508,11 +508,12 @@ impl Scail2BlockStream {
         }
     }
 
-    fn load_block(&self, w: &Weights, idx: usize) -> Result<Block> {
+    fn load_block(&self, w: &mut Weights, idx: usize) -> Result<Block> {
         let mut block = Block::load(w, idx, &self.cfg)?;
         block.self_attn.attn_budget = self.attn_budget;
         block.cross.attn_budget = self.attn_budget;
         w.materialize_accessed()?;
+        w.remove_accessed();
         if let Some((bits, group)) = self.quant {
             block.quantize(bits, group)?;
             let mut arrays = Vec::new();
