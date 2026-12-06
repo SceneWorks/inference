@@ -731,9 +731,9 @@ VERIFIER_REPLAY_PATHS = {
 }
 VERIFIER_REPLAY_SCOPE = "qwen4-verifier-only"
 CUDA_PRESSURE_SCOPE = "qwen4-verifier-and-cuda-anchor"
-CUDA_PRESSURE_PROOF_PATHS = {
-    "crates/contracts/core-llm/core-llm-testkit/src/conversations.rs",
-    "crates/llm/candle-llm/examples/run_conversations.rs",
+CUDA_PRESSURE_PROOF_BLOBS = {
+    "crates/contracts/core-llm/core-llm-testkit/src/conversations.rs": "5c93fececda5991ada3804fe3fb19ec7886f191f",
+    "crates/llm/candle-llm/examples/run_conversations.rs": "1ca65a7c1fd30a9fbad8e9f0c2a6a4916eea6cd6",
 }
 QWEN4_PROFILES = {"mlx": "qwen4-mlx", "candle": "qwen4-cuda"}
 QWEN4_JOBS = {
@@ -786,7 +786,7 @@ def producer_contract(source_code: str) -> list[str]:
         "CUDA_PLACEMENT_FIELDS", "VERIFIER_REPLAY_SOURCE", "VERIFIER_REPLAY_PATHS", "VERIFIER_REPLAY_SCOPE",
         "QWEN4_PROFILES", "QWEN4_JOBS", "QWEN4_BUILD_STEP", "QWEN4_UPLOAD_STEP", "VISIBLE_TOKEN_ERROR",
         "FIRST_TURN_THINKING_ERROR", "CUDA_PLACEMENT_ERROR", "VERIFIER_REPLAY_ERRORS",
-        "CUDA_PRESSURE_SCOPE", "CUDA_PRESSURE_PROOF_PATHS",
+        "CUDA_PRESSURE_SCOPE", "CUDA_PRESSURE_PROOF_BLOBS",
     }
     nodes = []
     seen = set()
@@ -818,11 +818,15 @@ def source_closure(observed: str, candidate: str) -> dict:
         demand(observed == VERIFIER_REPLAY_SOURCE and git("merge-base", observed, candidate) == observed,
                "candidate source differs from what was measured outside the reviewed verifier replay ancestry")
         changed = sorted(filter(None, git("diff", "--name-only", "--no-renames", "-z", observed, candidate, "--").split("\0")))
-        demand(changed and set(changed) <= VERIFIER_REPLAY_PATHS | CUDA_PRESSURE_PROOF_PATHS,
+        proof_paths = CUDA_PRESSURE_PROOF_BLOBS.keys()
+        demand(changed and set(changed) <= VERIFIER_REPLAY_PATHS | proof_paths,
                f"candidate source differs from what was measured outside the approved verifier paths: {changed}")
-        pressure_paths = set(changed) & CUDA_PRESSURE_PROOF_PATHS
-        demand(not pressure_paths or pressure_paths == CUDA_PRESSURE_PROOF_PATHS,
-               "candidate CUDA pressure source must contain both reviewed proof paths")
+        pressure_paths = set(changed) & proof_paths
+        if pressure_paths:
+            demand(pressure_paths == proof_paths, "candidate CUDA pressure source must contain both reviewed proof paths")
+            candidate_blobs = git("rev-parse", *(f"{candidate}:{path}" for path in proof_paths)).splitlines()
+            demand(candidate_blobs == list(CUDA_PRESSURE_PROOF_BLOBS.values()),
+                   "candidate CUDA pressure proof files differ from the reviewed Git blobs")
         verifier = "scripts/release/qwen4_lora.py"
         if verifier in changed:
             demand(producer_contract(git("show", f"{observed}:{verifier}"))
@@ -976,7 +980,7 @@ def require_bound_native(directory: Path, identity: dict, source_sha: str, dispo
                "candidate CUDA optimized observation needs both pressure receipts and a successful workflow")
         disposition = disposition | {"verification": "native_cuda_pressure_on_publication_source"}
     else:
-        demand(not any(pressure_witnesses), "CUDA pressure evidence is restricted to the exact publication source")
+        demand(not any(pressure_witnesses), "CUDA pressure evidence is restricted to fresh optimized CUDA observations")
     path = directory / "lora-receipt.json"
     if disposition["github_conclusion"] == "success":
         expected = load(path)
@@ -1025,12 +1029,11 @@ def native_source(directory: Path, source_sha: str, closure: dict) -> tuple[str,
     observed = load(directory / "run.json")["commit"]
     plan = load(directory / "plan.json")["lora"]
     route = plan["route"]
-    pressure_required = observed != source_sha
-    demand(not pressure_required or (closure["scope"] == CUDA_PRESSURE_SCOPE
-           and observed == closure["candidate_source_sha"] and route == "candle"
-           and plan["optimized_anchor"] is True),
+    cuda_optimized = route == "candle" and plan["optimized_anchor"] is True
+    demand(observed == source_sha or (cuda_optimized and closure["scope"] == CUDA_PRESSURE_SCOPE
+           and observed == closure["candidate_source_sha"]),
            "only the exact publication candidate can supply a fresh CUDA optimized observation")
-    return route, observed, pressure_required
+    return route, observed, cuda_optimized and observed != VERIFIER_REPLAY_SOURCE
 
 
 def matrix(evidence: dict, root: Path, staging: Path, verifier: LiveProofs) -> dict:

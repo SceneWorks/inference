@@ -12,7 +12,7 @@ from scripts.release import qwen4_acceptance as acceptance
 from scripts.release import qwen4_lora as lora
 
 
-SOURCE = "f" * 40
+SOURCE = lora.VERIFIER_REPLAY_SOURCE
 CANDIDATE = "e" * 40
 DIGEST = lora.fixture()["adapter"]["digest"]
 TEXT = "Le renard roux — fox. 41739."
@@ -20,29 +20,31 @@ GPU = {"name": "mock", "driver": "1", "total_mib": 100, "compute_capability": "1
 
 
 class FixtureVerifier:
-    def __init__(self, mixed=False):
+    def __init__(self, mixed=False, measured_source=SOURCE):
         self.mixed = mixed
+        self.measured_source = measured_source
 
     def source(self, source):
-        if source != SOURCE:
+        if source != self.measured_source:
             raise ValueError("unexpected fixture source")
         if self.mixed:
             return {"scope": lora.CUDA_PRESSURE_SCOPE, "observed_source_sha": source, "observed_tree": source,
                     "candidate_source_sha": CANDIDATE, "publication_tree": CANDIDATE,
-                    "changed_paths": sorted(lora.CUDA_PRESSURE_PROOF_PATHS)}
+                    "changed_paths": sorted(lora.CUDA_PRESSURE_PROOF_BLOBS)}
         return {"scope": "exact-tree", "observed_source_sha": source, "observed_tree": source,
                 "candidate_source_sha": source, "publication_tree": source, "changed_paths": []}
 
     def artifact(self, identity, archive, source, workflow, name, *, replay_profile=None):
         pressure = self.mixed and source == CANDIDATE and workflow == lora.QWEN4_WORKFLOW and name.startswith(
             f"qwen4-cuda-{CANDIDATE}-") and replay_profile is None
-        frozen = source == SOURCE and (replay_profile is None or self.mixed and replay_profile in lora.QWEN4_JOBS)
-        if not (archive.is_file() and identity["run_attempt"] == "1" and name and (frozen or pressure)):
+        measured = source == self.measured_source and (
+            replay_profile is None or self.mixed and replay_profile in lora.QWEN4_JOBS)
+        if not (archive.is_file() and identity["run_attempt"] == "1" and name and (measured or pressure)):
             raise ValueError("unexpected fixture artifact")
         return {"github_conclusion": "success", "verification": "archived_workflow_receipt"}
 
     def registered(self, directory, staging, request, source, name, lane):
-        if request["selection"] != name or not directory.is_relative_to(staging.resolve()):
+        if source != self.measured_source or request["selection"] != name or not directory.is_relative_to(staging.resolve()):
             raise ValueError("unexpected fixture request")
 
 
@@ -54,14 +56,14 @@ def verified_assets(row, plan=None):
             for name, item in lora.asset_inventory(row).items()}
 
 
-def provenance(run_id):
-    return {"commit": SOURCE, "run_id": run_id, "run_attempt": "1", "returncode": 0}
+def provenance(run_id, measured_source=SOURCE):
+    return {"commit": measured_source, "run_id": run_id, "run_attempt": "1", "returncode": 0}
 
 
-def oracle():
+def oracle(measured_source=SOURCE):
     receipt = {
         "schema_version": 1,
-        "source_sha": SOURCE,
+        "source_sha": measured_source,
         "adapter_digest": DIGEST,
         "base_identity": lora.fixture()["base"],
         "dtype": "bfloat16",
@@ -271,89 +273,98 @@ class Qwen4LoRATest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "MTP"):
             lora.check_probes(probe)
 
+    def matrix_archive_fixture(self, root, measured_source=SOURCE):
+        reference = oracle(measured_source)
+        index = {
+            "source_sha": measured_source, "release_tag": "runtime-2026.12.0",
+            "reference": sealed_archive(root, "reference", {"lora-reference.json": reference}, "1"),
+            "native": [],
+            "tiny": {},
+            "qwen38": {},
+        }
+        counter = 2
+        for backend in lora.BACKENDS:
+            profile = "qwen4-mlx" if backend == "mlx" else "qwen4-cuda"
+            for tier in lora.TIERS:
+                for optimized in (False, True):
+                    mode = f"{backend}-{tier}-{'optimized' if optimized else 'resident'}"
+                    source = root / mode
+                    source.mkdir()
+                    observed = provenance(str(counter), measured_source)
+                    pressure = backend == "candle" and optimized and measured_source != SOURCE
+                    if pressure:
+                        observed["timeout"] = False
+                    if backend == "mlx":
+                        observed["guard"] = {"max_process_lifetime_max_bytes": 9}
+                        observed["metal_host"] = {"model": "mock", "soc": "mock", "os_build": "1"}
+                    else:
+                        observed.update(device=GPU | {"uuid": f"GPU-mock-{counter}"},
+                                        engine_controls=dict.fromkeys(lora.CUDA_SWITCHES), weight_bytes=4,
+                                        windows_memory={"samples": 1, "shared_peak_bytes": 0,
+                                                        "dedicated_peak_bytes": 8})
+                    inputs = {"lora": tier, "reference_run": "1"}
+                    if optimized:
+                        if backend == "mlx":
+                            inputs = {"lora": tier, "optimized_anchor": True, "mac_memory_gib": 64}
+                            observed["mac"] = {"available_bytes": 30, "working_set_bytes": 30}
+                        else:
+                            inputs = {"lora": tier, "optimized_anchor": True, "card_free_gib": 40}
+                            observed["card"] = {
+                                "asked_bytes": 30, "free_before_bytes": 31, "told_bytes": 29,
+                                "right_before": {"free_bytes": 30, "lowest_held_on_card_bytes": 1,
+                                                 "held_bytes": 1},
+                                "during": {"lowest_free_bytes": 20, "lowest_held_on_card_bytes": 1},
+                                "right_after": {"free_bytes": 30},
+                            }
+                    plan, scenario = self.plan(root, profile, inputs)
+                    lora.dump(source / "scenario.json", scenario)
+                    plan["scenario_sha256"] = lora.sha256(source / "scenario.json")
+                    observed["argv"] = ["binary", "lora-anchor" if optimized else "lora-qualify",
+                                        plan["snapshot"], plan["lora"]["adapter_path"], DIGEST,
+                                        "scenario", "record"]
+                    lora.dump(source / "plan.json", plan)
+                    lora.dump(source / "run.json", observed)
+                    assets = verified_assets(lora.source(backend, tier), plan)
+                    stage = {name: asset | {"manifest_sha256": asset["hub_manifest_sha256"], "files": [
+                        {"path": path, "bytes": file["bytes"], "kind": "lfs_sha256", "digest": file["sha256"]}
+                        for path, file in asset["files"].items()]} for name, asset in assets.items()}
+                    lora.dump(source / "hub-snapshots-receipt.json", {"snapshots": stage})
+                    lora.dump(source / "lora-verified-assets.json", assets)
+                    def record(adapted):
+                        witness = generation(optimized, adapted) | {
+                            "backend": backend, "metal_device": {"active_stream": "mlx-metal", "memory_bytes": 32},
+                            "mlx_switches": {"gdn": True, "pipelining": True, "device_sampler": True,
+                                             "fused_rotation": False},
+                            "memory_before_load": {"mlx_active_bytes": 0},
+                            "memory_load": [], "memory_after_load": {"mlx_active_bytes": 4},
+                        }
+                        return pressure_witness(witness) if pressure else witness
+                    lora.dump(source / "record.json", record(True))
+                    lora.dump(source / "lora-base-record.json", record(False))
+                    if not optimized:
+                        (source / "reference").mkdir()
+                        lora.dump(source / "reference/lora-reference.json", reference)
+                        lora.dump(source / "lora-probe.json", native_probe(tier))
+                    lora.dump(source / "lora-receipt.json", lora.make_receipt(source))
+                    files = {path.relative_to(source).as_posix(): path.read_bytes()
+                             for path in source.rglob("*") if path.is_file()}
+                    index["native"].append(sealed_archive(root, mode, files, str(counter)))
+                    counter += 1
+        for category, cases in (("tiny", lora.TINY_CASES), ("qwen38", lora.QWEN38_CASES)):
+            for name, case in cases.items():
+                devices = list(lora.REGISTERED_DEVICES[case])
+                model_proof = {"accepted": True, "source": {"revision": measured_source, "tree": measured_source},
+                               "selected_bindings": [case], "completed": 1,
+                               "cases": [{"accepted": True, "actual_devices": devices}]}
+                index[category][name] = sealed_archive(root, name, {"receipt.json": model_proof}, str(counter))
+                index[category][name]["proof_request"] = {"selection": case}
+                counter += 1
+        return index
+
     def test_matrix_rebuilds_complete_archive_receipts_and_rejects_mutations(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            index = {
-                "source_sha": SOURCE, "release_tag": "runtime-2026.12.0",
-                "reference": sealed_archive(root, "reference", {"lora-reference.json": oracle()}, "1"),
-                "native": [],
-                "tiny": {},
-                "qwen38": {},
-            }
-            counter = 2
-            for backend in lora.BACKENDS:
-                profile = "qwen4-mlx" if backend == "mlx" else "qwen4-cuda"
-                for tier in lora.TIERS:
-                    for optimized in (False, True):
-                        mode = f"{backend}-{tier}-{'optimized' if optimized else 'resident'}"
-                        source = root / mode
-                        source.mkdir()
-                        observed = provenance(str(counter))
-                        if backend == "mlx":
-                            observed["guard"] = {"max_process_lifetime_max_bytes": 9}
-                            observed["metal_host"] = {"model": "mock", "soc": "mock", "os_build": "1"}
-                        else:
-                            observed.update(device=GPU | {"uuid": f"GPU-mock-{counter}"},
-                                            engine_controls=dict.fromkeys(lora.CUDA_SWITCHES), weight_bytes=4,
-                                            windows_memory={"samples": 1, "shared_peak_bytes": 0,
-                                                            "dedicated_peak_bytes": 8})
-                        inputs = {"lora": tier, "reference_run": "1"}
-                        if optimized:
-                            if backend == "mlx":
-                                inputs = {"lora": tier, "optimized_anchor": True, "mac_memory_gib": 64}
-                                observed["mac"] = {"available_bytes": 30, "working_set_bytes": 30}
-                            else:
-                                inputs = {"lora": tier, "optimized_anchor": True, "card_free_gib": 40}
-                                observed["card"] = {
-                                    "asked_bytes": 30, "free_before_bytes": 31, "told_bytes": 29,
-                                    "right_before": {"free_bytes": 30, "lowest_held_on_card_bytes": 1,
-                                                     "held_bytes": 1},
-                                    "during": {"lowest_free_bytes": 20, "lowest_held_on_card_bytes": 1},
-                                    "right_after": {"free_bytes": 30},
-                                }
-                        plan, scenario = self.plan(root, profile, inputs)
-                        lora.dump(source / "scenario.json", scenario)
-                        plan["scenario_sha256"] = lora.sha256(source / "scenario.json")
-                        observed["argv"] = ["binary", "lora-anchor" if optimized else "lora-qualify",
-                                            plan["snapshot"], plan["lora"]["adapter_path"], DIGEST,
-                                            "scenario", "record"]
-                        lora.dump(source / "plan.json", plan)
-                        lora.dump(source / "run.json", observed)
-                        assets = verified_assets(lora.source(backend, tier), plan)
-                        stage = {name: asset | {"manifest_sha256": asset["hub_manifest_sha256"], "files": [
-                            {"path": path, "bytes": file["bytes"], "kind": "lfs_sha256", "digest": file["sha256"]}
-                            for path, file in asset["files"].items()]} for name, asset in assets.items()}
-                        lora.dump(source / "hub-snapshots-receipt.json", {"snapshots": stage})
-                        lora.dump(source / "lora-verified-assets.json", assets)
-                        def record(adapted):
-                            return generation(optimized, adapted) | {
-                                "backend": backend, "metal_device": {"active_stream": "mlx-metal", "memory_bytes": 32},
-                                "mlx_switches": {"gdn": True, "pipelining": True, "device_sampler": True,
-                                                 "fused_rotation": False},
-                                "memory_before_load": {"mlx_active_bytes": 0},
-                                "memory_load": [], "memory_after_load": {"mlx_active_bytes": 4},
-                            }
-                        lora.dump(source / "record.json", record(True))
-                        lora.dump(source / "lora-base-record.json", record(False))
-                        if not optimized:
-                            (source / "reference").mkdir()
-                            lora.dump(source / "reference/lora-reference.json", oracle())
-                            lora.dump(source / "lora-probe.json", native_probe(tier))
-                        lora.dump(source / "lora-receipt.json", lora.make_receipt(source))
-                        files = {path.relative_to(source).as_posix(): path.read_bytes()
-                                 for path in source.rglob("*") if path.is_file()}
-                        index["native"].append(sealed_archive(root, mode, files, str(counter)))
-                        counter += 1
-            for category, cases in (("tiny", lora.TINY_CASES), ("qwen38", lora.QWEN38_CASES)):
-                for name, case in cases.items():
-                    devices = list(lora.REGISTERED_DEVICES[case])
-                    model_proof = {"accepted": True, "source": {"revision": SOURCE, "tree": SOURCE},
-                                   "selected_bindings": [case], "completed": 1,
-                                   "cases": [{"accepted": True, "actual_devices": devices}]}
-                    index[category][name] = sealed_archive(root, name, {"receipt.json": model_proof}, str(counter))
-                    index[category][name]["proof_request"] = {"selection": case}
-                    counter += 1
+            index = self.matrix_archive_fixture(root)
             verifier = FixtureVerifier()
             result = lora.matrix(index, root, root / "verified", verifier)
             self.assertEqual(result["all_other_combinations"], "unqualified")
@@ -399,6 +410,26 @@ class Qwen4LoRATest(unittest.TestCase):
             index["reference"]["artifact"]["artifact_sha256"] = hashlib.sha256(b"wrong").hexdigest()
             with self.assertRaisesRegex(ValueError, "does not match"):
                 lora.matrix(index, root, root / "mutation", verifier)
+
+    def test_matrix_accepts_all_fresh_receipts_from_one_exact_source(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            index = self.matrix_archive_fixture(root, CANDIDATE)
+            result = lora.matrix(index, root, root / "fresh", FixtureVerifier(measured_source=CANDIDATE))
+            self.assertEqual(result["qualification_source_sha"], CANDIDATE)
+            self.assertEqual(result["source_closure"]["scope"], "exact-tree")
+            self.assertEqual(len(result["combinations"]), 6)
+            self.assertEqual(len(result["qwen4_full_target_and_isolation_proofs"]), 2)
+            self.assertEqual(len(result["qwen38_regression"]), 4)
+            for row in result["combinations"]:
+                with self.subTest(backend=row["backend"], tier=row["tier"]):
+                    self.assertEqual(row["artifact"]["source_sha"], CANDIDATE)
+                    low = row["measured_memory_endpoints"]["fully_optimized"]
+                    self.assertEqual(low["artifact"]["source_sha"], CANDIDATE)
+                    expected = "native_cuda_pressure_on_publication_source" if row["backend"] == "candle" else "archived_workflow_receipt"
+                    self.assertEqual(low["artifact"]["observation"]["verification"], expected)
+                    for case in ("base", "adapted"):
+                        self.assertEqual("vision_admission_probes" in low["memory"][case], row["backend"] == "candle")
 
     def test_registered_proof_requires_the_exact_witnesses_for_its_binding(self):
         with TemporaryDirectory() as folder:
@@ -456,16 +487,17 @@ class Qwen4LoRATest(unittest.TestCase):
         self.assertEqual(closure["changed_paths"], paths)
         self.assertEqual(closure["publication_tree"], "release")
         for source, actual in (
-            (SOURCE, valid),
-            (observed, [valid[0], SOURCE, valid[2]]),
+            (CANDIDATE, valid),
+            (observed, [valid[0], CANDIDATE, valid[2]]),
             (observed, [valid[0], observed, valid[2] + "Cargo.lock\0"]),
             (observed, [valid[0], observed, valid[2] + ".github/workflows/real-weights.yml\0"]),
         ):
             with self.subTest(source=source, commands=actual), patch.object(lora, "git", side_effect=actual):
                 with self.assertRaisesRegex(ValueError, "outside"):
                     lora.source_closure(source, candidate)
-        with patch.object(lora, "git", return_value="same\nsame"):
-            self.assertEqual(lora.source_closure(SOURCE, candidate)["scope"], "exact-tree")
+        with patch.object(lora, "git", return_value="same\nsame") as git:
+            self.assertEqual(lora.source_closure(CANDIDATE, candidate)["scope"], "exact-tree")
+            self.assertEqual(git.call_count, 1)
 
     def test_verifier_replay_source_rejects_same_file_producer_and_numerical_changes(self):
         path = Path(lora.__file__)
@@ -485,17 +517,25 @@ class Qwen4LoRATest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "frozen Qwen 4 producer or numerical contract"):
                     lora.source_closure(observed, candidate)
 
-    def test_pressure_replay_source_allows_only_both_reviewed_proof_files(self):
+    def test_pressure_replay_source_requires_both_reviewed_proof_blobs(self):
         observed = lora.VERIFIER_REPLAY_SOURCE
-        paths = sorted(lora.CUDA_PRESSURE_PROOF_PATHS)
+        paths = list(lora.CUDA_PRESSURE_PROOF_BLOBS)
+        blobs = list(lora.CUDA_PRESSURE_PROOF_BLOBS.values())
         for changed in (paths, paths[:1], [*paths, "Cargo.lock"], [*paths, "release/qwen4-lora-fixture.json"]):
-            git_result = ["observed\nrelease", observed, "\0".join(changed) + "\0"]
+            git_result = ["observed\nrelease", observed, "\0".join(changed) + "\0", "\n".join(blobs)]
             with self.subTest(changed=changed), patch.object(lora, "git", side_effect=git_result):
                 if changed == paths:
                     self.assertEqual(lora.source_closure(observed, CANDIDATE)["scope"], lora.CUDA_PRESSURE_SCOPE)
                 else:
                     with self.assertRaises(ValueError):
                         lora.source_closure(observed, CANDIDATE)
+        for index, path in enumerate(paths):
+            changed = blobs.copy()
+            changed[index] = "0" * 40
+            git_result = ["observed\nrelease", observed, "\0".join(paths) + "\0", "\n".join(changed)]
+            with self.subTest(path=path), patch.object(lora, "git", side_effect=git_result):
+                with self.assertRaisesRegex(ValueError, "differ from the reviewed Git blobs"):
+                    lora.source_closure(observed, CANDIDATE)
 
     def test_fresh_cuda_source_is_exact_and_only_for_an_optimized_anchor(self):
         with TemporaryDirectory() as folder:
@@ -519,6 +559,12 @@ class Qwen4LoRATest(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, "exact publication candidate"):
                             lora.native_source(directory, SOURCE, closure | {"scope": scope})
+            exact = FixtureVerifier(measured_source=CANDIDATE).source(CANDIDATE)
+            lora.dump(directory / "run.json", {"commit": CANDIDATE})
+            for route, optimized, expected in (("candle", True, True), ("candle", False, False), ("mlx", True, False)):
+                lora.dump(directory / "plan.json", {"lora": {"route": route, "optimized_anchor": optimized}})
+                with self.subTest(route=route, optimized=optimized):
+                    self.assertEqual(lora.native_source(directory, CANDIDATE, exact), (route, CANDIDATE, expected))
 
     def test_cuda_pressure_needs_typed_refusal_guard_consistency_and_release(self):
         record = pressure_witness(generation(True, False))
@@ -548,7 +594,7 @@ class Qwen4LoRATest(unittest.TestCase):
             for receipt, status, required, message in (
                 (actual | {"memory": memory | {"base": {}}}, outcome, True, "both pressure receipts"),
                 (actual, outcome | {"github_conclusion": "failure"}, True, "successful workflow"),
-                (actual, outcome, False, "exact publication source"),
+                (actual, outcome, False, "fresh optimized CUDA observations"),
             ):
                 with (self.subTest(message=message), patch.object(lora, "make_receipt", return_value=receipt),
                       self.assertRaisesRegex(ValueError, message)):

@@ -124,10 +124,12 @@ asset's SHA-256 and the actual published Git tag's tree. The matrix records the
 observed commit and tree and the exact tree to publish. For verifier-only replay,
 the publication candidate must descend from the frozen measurement commit.
 Only the qualification verifier, this guide, the final-tag consumer script,
-the associated tests and the two CUDA conversation proof files may differ. The
-verifier checks that the producer's pins, scenario and numerical contract are
-unchanged. The runtime, workflows and model fixtures are identical to the
-frozen source. The matrix records the source and verification outcome of each
-native run. Only successful CUDA optimized runs with a pressure receipt from
-each load may come from the exact publication candidate. The reference,
-registered proofs and other native observations use the frozen commit.
+the associated tests and the two reviewed CUDA conversation proof blobs may
+differ. The verifier checks that the producer's pins, scenario and numerical
+contract are unchanged. The runtime, workflows and model fixtures are identical
+to the frozen source. The matrix records the source and verification outcome of each
+native run. When replaying the frozen campaign, only successful CUDA optimized
+runs with a pressure receipt from each load may come from the exact publication
+candidate. The reference, registered proofs and other native observations use
+the frozen commit. A new campaign can collect all evidence against one exact
+source tree and needs pressure receipts for each CUDA optimized run.
