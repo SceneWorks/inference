@@ -1546,6 +1546,72 @@ impl DeltaNetCache {
         self.spec.as_ref().map(RingSpec::depth).unwrap_or(0)
     }
 
+    /// Whether this cache is configured with a per-token checkpoint ring.
+    pub fn has_ring(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    /// Prepare this cache's checkpoint ring for a batched `t`-token step (SW-7432).
+    /// Returns `Ok(Some((first_write, offset, clobbers_live)))` when ringed, or `Ok(None)` for a
+    /// ring-less cache.
+    pub fn prepare_batched_ring(&mut self, t: usize) -> Result<Option<(usize, i32, bool)>> {
+        if self.spec.is_none() {
+            return Ok(None);
+        }
+        self.preallocate()?;
+        if self.offset > 0 && self.ssm_state.is_none() {
+            return Err(Error::Msg(format!(
+                "DeltaNetCache::prepare_batched_ring: the live state at position {} was lost to a \
+                 failed forward; reset the cache first",
+                self.offset
+            )));
+        }
+        let offset = self.offset;
+        let ring = self.ring.as_mut().expect("preallocated");
+        let slots = ring.slots;
+        let clobbers_live = t >= slots;
+        ring.lo = ring.lo.max(offset + t.min(slots) as i32 + 1 - slots as i32);
+        let first_write = t.saturating_sub(slots);
+        Ok(Some((first_write, offset, clobbers_live)))
+    }
+
+    /// Write one token's `(conv_tail, ssm_state)` into the checkpoint ring at `position`.
+    pub fn write_batched_ring_token(
+        &mut self,
+        position: i32,
+        conv_tail: &Tensor,
+        ssm_state: &Tensor,
+    ) -> Result<()> {
+        let ring = self
+            .ring
+            .as_mut()
+            .ok_or_else(|| Error::Msg("DeltaNetCache: batched ring write without ring".into()))?;
+        ring.write(position, conv_tail, ssm_state)
+    }
+
+    /// Commit a completed batched `t`-token ring step, updating the live views and `offset`.
+    pub fn finish_batched_ring(&mut self, t: usize) -> Result<()> {
+        let next = self.offset + t as i32;
+        let ring = self
+            .ring
+            .as_mut()
+            .ok_or_else(|| Error::Msg("DeltaNetCache: batched ring finish without ring".into()))?;
+        let (conv_state, ssm_state) = ring.views(next)?;
+        ring.lo = ring.lo.max(next + 1 - ring.slots as i32).max(1);
+        self.conv_state = Some(conv_state);
+        self.ssm_state = Some(ssm_state);
+        self.offset = next;
+        Ok(())
+    }
+
+    /// Clean up live views if a batched ring step failed after clobbering the live slot.
+    pub fn abort_batched_ring(&mut self, clobbers_live: bool) {
+        if clobbers_live {
+            self.conv_state = None;
+            self.ssm_state = None;
+        }
+    }
+
     /// Replace the ring geometry: `None` drops the ring (the cache keeps its live state as plain
     /// tensors), `Some` reallocates a ring of the new size and **carries over** every restorable
     /// position that still fits (the newest `slots - 1` before the current one). Built through

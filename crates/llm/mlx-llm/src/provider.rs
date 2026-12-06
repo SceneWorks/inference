@@ -4300,6 +4300,115 @@ pub(crate) fn select_qwen35_batch_concurrency(
     1
 }
 
+/// Speculative-verification memory parameters for continuous `Qwen35` batch admission (SW-7432).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Qwen35BatchSpeculativeConfig {
+    /// Tokens verified per slot per batched forward (`1 + max_draft_depth`; `1` = plain).
+    pub verify_width: usize,
+    /// Per-slot MTP KV cache bytes per sequence token (`0` when MTP is inactive).
+    pub mtp_kv_per_token_bytes: u64,
+    /// Per-slot block-draft context + step bytes (`0` when block-draft is inactive).
+    pub block_draft_bytes_per_slot: u64,
+}
+
+impl Qwen35BatchSpeculativeConfig {
+    fn is_plain(self) -> bool {
+        self.verify_width <= 1
+            && self.mtp_kv_per_token_bytes == 0
+            && self.block_draft_bytes_per_slot == 0
+    }
+}
+
+/// Peak memory bound for `k` concurrent `Qwen35` slots running batched speculative verification
+/// with `spec.verify_width = 1 + draft_depth` (SW-7432).
+///
+/// Strictly monotonic in both `k` and `spec.verify_width` (so `B >= 2` + speculative always
+/// prices strictly above plain `B >= 2` and above `B = 1`).
+pub(crate) fn qwen35_batch_speculative_peak_bytes(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    k: usize,
+    spec: Qwen35BatchSpeculativeConfig,
+) -> Option<u64> {
+    if spec.is_plain() {
+        return qwen35_batch_peak_bytes(geom, slots, k);
+    }
+    if k == 0 || k > slots.len() {
+        return None;
+    }
+    let width = spec.verify_width.max(1);
+    let width_u64 = u64::try_from(width).ok()?;
+    let draft_tokens = width_u64.saturating_sub(1);
+    let kv_shape = core_llm::KvCacheShape {
+        layers: geom.full_attn_layers,
+        kv_heads: geom.kv_heads,
+        head_dim: geom.head_dim,
+        element_bytes: geom.kv_element_bytes,
+    };
+    let checkpoint_per_slot = geom.recurrent_bytes_per_slot.checked_mul(width_u64)?;
+
+    let mut persistent = Vec::with_capacity(slots.len());
+    for &s in slots {
+        let total = u64::try_from(s.admitted_prompt)
+            .ok()?
+            .checked_add(u64::from(s.max_new_tokens))?
+            .checked_add(draft_tokens)?;
+        let full_kv = crate::kv_policy::dense_final_kv_bytes(kv_shape, total)?;
+        // MTP keeps live KV plus its `after_cur` rollback snapshot (2x upper bound).
+        let mtp_bytes = spec
+            .mtp_kv_per_token_bytes
+            .checked_mul(total)?
+            .checked_mul(2)?;
+        let slot_bytes = geom
+            .recurrent_bytes_per_slot
+            .checked_add(checkpoint_per_slot)?
+            .checked_add(full_kv)?
+            .checked_add(s.qwen4_state)?
+            .checked_add(mtp_bytes)?
+            .checked_add(spec.block_draft_bytes_per_slot)?;
+        persistent.push(slot_bytes);
+    }
+    persistent.sort_unstable_by(|a, b| b.cmp(a));
+    let sum_persistent = checked_sum(persistent.into_iter().take(k))?;
+    let max_prefill_ws = slots
+        .iter()
+        .map(|s| s.single_prefill_workspace)
+        .max()
+        .unwrap_or(0);
+    let verify_tokens = k.checked_mul(width)?;
+    let step_ws = qwen35_batch_step_workspace_bytes(geom, verify_tokens)?;
+    sum_persistent.checked_add(max_prefill_ws.max(step_ws))
+}
+
+/// Select `(max_batch, speculative_enabled)` for a continuous `Qwen35` batch under `available`
+/// bytes (`equiv-speed-droppable`, SW-7432):
+/// - First tries the highest `k` in `2..=slots.len()` with batched speculation enabled.
+/// - If that does not fit and `allow_drop_speculation` is true (`Speculative::Auto`), drops
+///   speculation cleanly to plain continuous batching (`select_qwen35_batch_concurrency`).
+/// - Otherwise clamps cleanly down to `B = 1` (`(1, false)`).
+pub(crate) fn select_qwen35_batch_speculative_plan(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    available: u64,
+    spec: Qwen35BatchSpeculativeConfig,
+    allow_drop_speculation: bool,
+) -> (usize, bool) {
+    if !spec.is_plain() {
+        for k in (2..=slots.len()).rev() {
+            if let Some(peak) = qwen35_batch_speculative_peak_bytes(geom, slots, k, spec) {
+                if peak <= available {
+                    return (k, true);
+                }
+            }
+        }
+        if !allow_drop_speculation {
+            return (1, false);
+        }
+    }
+    let plain_k = select_qwen35_batch_concurrency(geom, slots, available);
+    (plain_k, false)
+}
+
 fn clone_core_error(error: &CoreError) -> CoreError {
     match error {
         CoreError::Backend(e) => CoreError::Msg(format!("backend error: {e}")),
@@ -4320,6 +4429,9 @@ struct PreparedQwen35Slot {
     multimodal: bool,
     vision_workspace: u64,
     geom: Qwen35BatchSlotGeom,
+    requested_speculative: core_llm::Speculative,
+    resolved_plan: SpeculativePlan,
+    resolution_fallback: Option<String>,
 }
 
 struct ContinuousReportSpec {
@@ -4330,6 +4442,14 @@ struct ContinuousReportSpec {
     prefill_forwards: u64,
     multimodal: bool,
     fused_path: core_llm::PathReport,
+    proposer: ProposerKind,
+    draft_tokens: Option<u32>,
+    proposed_tokens: u64,
+    accepted_tokens: u64,
+    verify_steps: u64,
+    draft_time: Option<core_llm::DraftTime>,
+    extra_fallbacks: Vec<String>,
+    dropped_for_memory: bool,
 }
 
 impl LlamaProvider {
@@ -4355,9 +4475,13 @@ impl LlamaProvider {
                     && (self.vision.is_some()
                         || (collect_images(&req.messages).is_empty()
                             && collect_videos(&req.messages).is_empty()))
+                    && req.speculative_verify == core_llm::SpeculativeVerify::Linear
                     && !matches!(
                         req.speculative_or(self.speculative_default),
-                        core_llm::Speculative::Proposer { .. }
+                        core_llm::Speculative::Proposer {
+                            proposer: core_llm::SpeculativeProposer::DraftModel,
+                            ..
+                        }
                     )
             }
         }
@@ -4380,20 +4504,61 @@ impl LlamaProvider {
             spec.multimodal,
             false,
         );
-        let mut fallbacks = Vec::new();
+        let mut fallbacks = spec.extra_fallbacks;
         let adaptive_speculative = if requested_speculative == core_llm::Speculative::Auto {
-            let reason =
-                "batched continuous decode executes without per-step speculative proposers";
-            fallbacks.push(reason.to_string());
-            Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
-                reason,
-                vec![ProposerKind::None],
-            ))
+            if spec.proposer != ProposerKind::None {
+                let depth = spec.draft_tokens.unwrap_or(0);
+                Some(core_llm::AdaptiveSpeculativeReport {
+                    adaptive: true,
+                    candidates: vec![spec.proposer],
+                    initial_proposer: spec.proposer,
+                    initial_depth: depth,
+                    final_proposer: spec.proposer,
+                    final_depth: depth,
+                    depth_changes: 0,
+                    proposer_switches: 0,
+                    events: vec![core_llm::AdaptiveSpeculativeEvent {
+                        token_offset: 0,
+                        verify_step: 0,
+                        kind: core_llm::AdaptiveEventKind::Selected,
+                        from_proposer: spec.proposer,
+                        from_depth: depth,
+                        to_proposer: spec.proposer,
+                        to_depth: depth,
+                        reason: format!(
+                            "batched continuous decode selected `{}` at depth {depth}",
+                            spec.proposer.label()
+                        ),
+                    }],
+                    plain_reason: None,
+                    cost: None,
+                })
+            } else {
+                let reason = if spec.dropped_for_memory {
+                    core_llm::BATCH_SPECULATIVE_NOT_ADMITTED.to_string()
+                } else if let Some(first) = fallbacks.first() {
+                    first.clone()
+                } else {
+                    let msg =
+                        "batched continuous decode executes without per-step speculative proposers"
+                            .to_string();
+                    fallbacks.push(msg.clone());
+                    msg
+                };
+                if spec.dropped_for_memory && !fallbacks.iter().any(|f| f == &reason) {
+                    fallbacks.push(reason.clone());
+                }
+                Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
+                    reason,
+                    vec![ProposerKind::None],
+                ))
+            }
         } else {
+            let depth = spec.draft_tokens.unwrap_or(0);
             Some(core_llm::AdaptiveSpeculativeReport::explicit(
-                ProposerKind::None,
-                0,
-                None,
+                spec.proposer,
+                depth,
+                fallbacks.first().cloned(),
                 None,
             ))
         };
@@ -4401,11 +4566,14 @@ impl LlamaProvider {
             Decoder::Causal(_) => "paged",
             Decoder::Qwen35(_) => "growing",
         };
+        let draft = (spec.proposer == ProposerKind::BlockDraft)
+            .then(|| self.block_draft.as_ref().map(|d| d.report.clone()))
+            .flatten();
         core_llm::DecodeReport {
             path: "continuous".into(),
-            proposer: ProposerKind::None,
-            draft_tokens: None,
-            draft: None,
+            proposer: spec.proposer,
+            draft_tokens: spec.draft_tokens,
+            draft,
             sampler: sampler_path,
             kv_cache: kv_label.into(),
             attention: "gqa".into(),
@@ -4422,9 +4590,9 @@ impl LlamaProvider {
             fused_primitives: spec.fused_path,
             target_forwards: spec.target_forwards,
             prefill_forwards: spec.prefill_forwards,
-            proposed_tokens: 0,
-            accepted_tokens: 0,
-            verify_steps: 0,
+            proposed_tokens: spec.proposed_tokens,
+            accepted_tokens: spec.accepted_tokens,
+            verify_steps: spec.verify_steps,
             replay_forwards: 0,
             discarded_forwards: 0,
             speculative_demoted_at: None,
@@ -4438,7 +4606,7 @@ impl LlamaProvider {
             adaptive_speculative,
             fallbacks,
             tree_verify: None,
-            draft_time: Default::default(),
+            draft_time: spec.draft_time,
             phase_timings: Default::default(),
         }
     }
@@ -4681,6 +4849,14 @@ impl LlamaProvider {
                     prefill_forwards: 0,
                     multimodal: false,
                     fused_path: fused_path.clone(),
+                    proposer: ProposerKind::None,
+                    draft_tokens: None,
+                    proposed_tokens: 0,
+                    accepted_tokens: 0,
+                    verify_steps: 0,
+                    draft_time: None,
+                    extra_fallbacks: Vec::new(),
+                    dropped_for_memory: false,
                 },
             );
             on_event(
@@ -4826,6 +5002,40 @@ impl LlamaProvider {
                 let single_slot =
                     qwen35_batch_persistent_slot_bytes(batch_geom, geom).ok_or_else(overflow)?;
                 geom.single_prefill_workspace = single_total.saturating_sub(single_slot);
+                let requested_speculative = req.speculative_or(self.speculative_default);
+                let resolution = core_llm::resolve_speculative_with(
+                    requested_speculative,
+                    &self.descriptor.capabilities,
+                    self.auto_prefers_block_draft(),
+                );
+                let (resolved_plan, resolution_fallback) = match resolution.plan {
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::Mtp,
+                        ..
+                    } if !model.has_mtp() => (
+                        SpeculativePlan::Off,
+                        Some(
+                            model
+                                .mtp_fallback()
+                                .unwrap_or("speculative: MTP head is not loaded on this model")
+                                .to_string(),
+                        ),
+                    ),
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::BlockDraft,
+                        ..
+                    } if self.block_draft.is_none() => {
+                        (SpeculativePlan::Off, Some(BLOCK_DRAFT_NOT_LOADED.into()))
+                    }
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::DraftModel,
+                        ..
+                    } => (
+                        SpeculativePlan::Off,
+                        Some(core_llm::DRAFT_MODEL_NOT_LOADED.into()),
+                    ),
+                    other => (other, resolution.fallback),
+                };
                 Ok(PreparedQwen35Slot {
                     orig_index: i,
                     prompt,
@@ -4833,6 +5043,9 @@ impl LlamaProvider {
                     multimodal,
                     vision_workspace,
                     geom,
+                    requested_speculative,
+                    resolved_plan,
+                    resolution_fallback,
                 })
             })();
             match res {
@@ -4858,26 +5071,96 @@ impl LlamaProvider {
             }
         };
         let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared.iter().map(|p| p.geom).collect();
+        let max_depth = prepared
+            .iter()
+            .filter_map(|p| p.resolved_plan.depth())
+            .max()
+            .unwrap_or(0) as usize;
+        let any_mtp = prepared.iter().any(|p| {
+            matches!(
+                p.resolved_plan,
+                SpeculativePlan::Run {
+                    proposer: SpeculativeProposer::Mtp,
+                    ..
+                }
+            )
+        });
+        let block_draft_bytes_per_slot = self
+            .block_draft
+            .as_ref()
+            .map(|bd| {
+                prepared
+                    .iter()
+                    .filter_map(|p| match p.resolved_plan {
+                        SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::BlockDraft,
+                            depth,
+                        } => bd.model.config().request_bytes(
+                            p.geom.admitted_prompt,
+                            p.geom.max_new_tokens,
+                            depth as usize,
+                            batch_geom.kv_element_bytes,
+                        ),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let spec_cfg = Qwen35BatchSpeculativeConfig {
+            verify_width: 1 + max_depth,
+            mtp_kv_per_token_bytes: if any_mtp {
+                model.mtp_kv_per_token_bytes().unwrap_or(0)
+            } else {
+                0
+            },
+            block_draft_bytes_per_slot,
+        };
+        let allow_drop_speculation = prepared
+            .iter()
+            .filter(|p| p.resolved_plan != SpeculativePlan::Off)
+            .all(|p| p.requested_speculative == core_llm::Speculative::Auto);
+
         let mut available_to_batch = {
             let prefix = self.prefix.borrow();
             available.saturating_add(prefix.resident_bytes())
         };
-        let mut max_batch =
-            select_qwen35_batch_concurrency(batch_geom, &slot_geoms, available_to_batch);
+        let (mut max_batch, mut spec_enabled) = select_qwen35_batch_speculative_plan(
+            batch_geom,
+            &slot_geoms,
+            available_to_batch,
+            spec_cfg,
+            allow_drop_speculation,
+        );
         if max_batch >= 2 {
-            if let Some(peak) = qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch) {
+            let target_peak = if spec_enabled {
+                qwen35_batch_speculative_peak_bytes(batch_geom, &slot_geoms, max_batch, spec_cfg)
+            } else {
+                qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch)
+            };
+            if let Some(peak) = target_peak {
                 available_to_batch = self.prefix.borrow_mut().reclaim_for(peak, available);
-                max_batch =
-                    select_qwen35_batch_concurrency(batch_geom, &slot_geoms, available_to_batch);
+                (max_batch, spec_enabled) = select_qwen35_batch_speculative_plan(
+                    batch_geom,
+                    &slot_geoms,
+                    available_to_batch,
+                    spec_cfg,
+                    allow_drop_speculation,
+                );
             }
         }
         // Tight memory: clamp cleanly down to B=1 and let `TextLlm::generate` run each slot individually.
         if max_batch < 2 {
             return results;
         }
+        let dropped_for_memory = max_depth > 0 && !spec_enabled;
 
-        let batch_peak =
-            qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch).unwrap_or(u64::MAX);
+        let batch_peak = if spec_enabled {
+            qwen35_batch_speculative_peak_bytes(batch_geom, &slot_geoms, max_batch, spec_cfg)
+        } else {
+            qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch)
+        }
+        .unwrap_or(u64::MAX);
 
         if let Err(error) = self.note_execution_stream() {
             let core = to_core(error);
@@ -4921,6 +5204,7 @@ impl LlamaProvider {
             })
             .collect();
 
+        let resident_block_draft = self.block_draft.as_ref();
         let slots: Vec<crate::decode::continuous::HybridContinuousSlot<'_>> = prepared
             .iter()
             .zip(json_masks.iter_mut())
@@ -4934,6 +5218,11 @@ impl LlamaProvider {
                     waits_for_the_encoder(batch_peak, p.vision_workspace, available_to_batch);
                 let max_new_tokens = req.max_new_tokens;
                 let orig_messages = &req.messages;
+                let active_plan = if spec_enabled {
+                    p.resolved_plan
+                } else {
+                    SpeculativePlan::Off
+                };
                 let prefill: crate::decode::continuous::HybridPrefillFn<'_> = if multimodal {
                     Box::new(move |m| {
                         let mut held = footprint::current;
@@ -4946,35 +5235,309 @@ impl LlamaProvider {
                         let mut cache = m.new_cache();
                         let (t, h, w, delta) = &mm.positions;
                         let pos = [t.as_slice(), h.as_slice(), w.as_slice()];
-                        let logits = m
-                            .prefill_with_deepstack(
-                                &mm.expanded_ids,
-                                &mm.embeds,
-                                pos,
-                                &mut cache,
-                                &mm.visual_pos_mask,
-                                &mm.deepstack,
-                            )
-                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
-                        Ok(crate::decode::continuous::PrefilledHybridSlot {
-                            cache,
-                            logits,
-                            history: mm.expanded_ids,
-                            position_delta: *delta,
-                        })
+                        match active_plan {
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::Mtp,
+                                depth,
+                            } => {
+                                let (prompt_hidden, logits) = m
+                                    .prefill_hidden_and_last_logits_from_embeds_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mm_prompt = Qwen35MtpMultimodalPrompt {
+                                    input_ids: &mm.expanded_ids,
+                                    embeddings: &mm.embeds,
+                                    positions: pos,
+                                    visual_pos_mask: &mm.visual_pos_mask,
+                                    deepstack: &mm.deepstack,
+                                    continuation_delta: *delta,
+                                };
+                                let mut proposer = MtpProposer::new();
+                                let seed = proposer
+                                    .warm_multimodal_prompt(m, &mm_prompt, &prompt_hidden)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let rows = prompt_hidden.shape()[1];
+                                let last_hidden = crate::decode::engine::seq_rows(
+                                    &prompt_hidden,
+                                    rows - 1,
+                                    1,
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut pending = vec![&last_hidden];
+                                if let Some(s) = seed.as_ref() {
+                                    pending.push(s);
+                                }
+                                MlxExecPolicy::new()
+                                    .materialize_all(pending)
+                                    .map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: Some(last_hidden),
+                                    proposer: crate::decode::continuous::HybridSlotProposer::Mtp {
+                                        proposer,
+                                        depth: depth as usize,
+                                    },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::BlockDraft,
+                                depth,
+                            } => {
+                                let bd = resident_block_draft.ok_or_else(|| {
+                                    crate::decode::continuous::HybridPrefillError::Backend(
+                                        crate::error::Error::Msg(BLOCK_DRAFT_NOT_LOADED.into()),
+                                    )
+                                })?;
+                                let target =
+                                    crate::decode::block_draft::TappedQwen35::for_draft(
+                                        m, &bd.model,
+                                    );
+                                let (tapped, logits) = m
+                                    .prefill_tapped_from_embeds_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                        &target.layers,
+                                        target.keep,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer =
+                                    crate::decode::block_draft::BlockDraftProposer::new(&bd.model)
+                                        .with_shadow_head(bd.shadow_head.as_ref());
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    &target,
+                                    &mm.expanded_ids,
+                                    Some(&tapped),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                if let Some(s) = seed.as_ref() {
+                                    MlxExecPolicy::new().materialize(s).map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                }
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::BlockDraft {
+                                            proposer,
+                                            target,
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::PromptLookup,
+                                depth,
+                            } => {
+                                let logits = m
+                                    .prefill_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::PromptLookup {
+                                            proposer: NgramProposer::default(),
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            _ => {
+                                let logits = m
+                                    .prefill_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer: crate::decode::continuous::HybridSlotProposer::None,
+                                })
+                            }
+                        }
                     })
                 } else {
                     Box::new(move |m| {
                         let mut cache = m.new_cache();
-                        let logits = m
-                            .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
-                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
-                        Ok(crate::decode::continuous::PrefilledHybridSlot {
-                            cache,
-                            logits,
-                            history: prompt_ids,
-                            position_delta: 0,
-                        })
+                        match active_plan {
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::Mtp,
+                                depth,
+                            } => {
+                                let (prompt_hidden, logits) = m
+                                    .prefill_hidden_and_last_logits(
+                                        &input_ids(&prompt_ids),
+                                        &mut cache,
+                                        0,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer = MtpProposer::new();
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    m,
+                                    &prompt_ids,
+                                    Some(&prompt_hidden),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let rows = prompt_hidden.shape()[1];
+                                let last_hidden = crate::decode::engine::seq_rows(
+                                    &prompt_hidden,
+                                    rows - 1,
+                                    1,
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut pending = vec![&last_hidden];
+                                if let Some(s) = seed.as_ref() {
+                                    pending.push(s);
+                                }
+                                MlxExecPolicy::new()
+                                    .materialize_all(pending)
+                                    .map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: Some(last_hidden),
+                                    proposer: crate::decode::continuous::HybridSlotProposer::Mtp {
+                                        proposer,
+                                        depth: depth as usize,
+                                    },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::BlockDraft,
+                                depth,
+                            } => {
+                                let bd = resident_block_draft.ok_or_else(|| {
+                                    crate::decode::continuous::HybridPrefillError::Backend(
+                                        crate::error::Error::Msg(BLOCK_DRAFT_NOT_LOADED.into()),
+                                    )
+                                })?;
+                                let target =
+                                    crate::decode::block_draft::TappedQwen35::for_draft(
+                                        m, &bd.model,
+                                    );
+                                let (tapped, logits) = m
+                                    .forward_tapped(
+                                        &input_ids(&prompt_ids),
+                                        &mut cache,
+                                        0,
+                                        &target.layers,
+                                        target.keep,
+                                        false,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer =
+                                    crate::decode::block_draft::BlockDraftProposer::new(&bd.model)
+                                        .with_shadow_head(bd.shadow_head.as_ref());
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    &target,
+                                    &prompt_ids,
+                                    Some(&tapped),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                if let Some(s) = seed.as_ref() {
+                                    MlxExecPolicy::new().materialize(s).map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                }
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::BlockDraft {
+                                            proposer,
+                                            target,
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::PromptLookup,
+                                depth,
+                            } => {
+                                let logits = m
+                                    .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::PromptLookup {
+                                            proposer: NgramProposer::default(),
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            _ => {
+                                let logits = m
+                                    .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer: crate::decode::continuous::HybridSlotProposer::None,
+                                })
+                            }
+                        }
                     })
                 };
                 crate::decode::continuous::HybridContinuousSlot {
@@ -4989,7 +5552,7 @@ impl LlamaProvider {
                     cancel: req.cancel.clone(),
                     constraint: mask_opt
                         .as_mut()
-                        .map(|m| m as &mut dyn crate::decode::ConstraintMask),
+                        .map(|m| m as &mut dyn RewindableConstraintMask),
                     should_stop: stop_active
                         .then_some(&should_stop_closures[slot_idx] as &dyn Fn() -> bool),
                     prefill,
@@ -5092,7 +5655,8 @@ impl LlamaProvider {
                 KvPlan::Dense(r) => Some(r),
                 KvPlan::Unreported | KvPlan::Compressed { .. } => None,
             };
-            let mut decode_report = self.continuous_decode_report(
+            let extra_fallbacks: Vec<String> = p.resolution_fallback.iter().cloned().collect();
+            let decode_report = self.continuous_decode_report(
                 req,
                 ContinuousReportSpec {
                     constrained: req.constraint.is_some(),
@@ -5102,9 +5666,22 @@ impl LlamaProvider {
                     prefill_forwards: out.prefill_forwards,
                     multimodal: p.multimodal,
                     fused_path: fused_path.clone(),
+                    proposer: out.proposer,
+                    draft_tokens: out.draft_depth,
+                    proposed_tokens: out.proposed_tokens,
+                    accepted_tokens: out.accepted_tokens,
+                    verify_steps: out.verify_steps,
+                    draft_time: out.draft_time,
+                    extra_fallbacks,
+                    dropped_for_memory: dropped_for_memory
+                        && p.resolved_plan != SpeculativePlan::Off,
                 },
             );
-            decode_report.verify_steps = out.decode_steps;
+            let mtp = (decode_report.proposer == ProposerKind::Mtp).then_some(core_llm::MtpStats {
+                proposed_tokens: decode_report.proposed_tokens as u32,
+                accepted_tokens: decode_report.accepted_tokens as u32,
+                target_forwards: decode_report.target_forwards as u32,
+            });
             let resolved_seed = out
                 .resolved_seed
                 .unwrap_or_else(|| req.seed.unwrap_or_else(crate::decode::stream::default_seed));
@@ -5123,7 +5700,7 @@ impl LlamaProvider {
                         thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
                         tool_calls,
                         usage,
-                        mtp: None,
+                        mtp,
                         timings: None,
                         decode: Some(decode_report),
                         kv_cache: kv_report,

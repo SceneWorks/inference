@@ -30,19 +30,27 @@ use std::rc::Rc;
 use candle_core::{Device, Tensor};
 
 use core_llm::schedule::{Scheduler, SeqId, SeqSpec};
-use core_llm::FinishReason as CoreFinish;
+use core_llm::{accept_token, Acceptance, DraftTime, FinishReason as CoreFinish, ProposerKind};
 
 use crate::decode::batch::BatchRequest;
+use crate::decode::block_draft::BlockDraftProposer;
 use crate::decode::cancel::{cancel_scope, CancelFlag};
+use crate::decode::engine::{
+    DraftSampler, Drafts, ProposeContext, Proposer, RewindableConstraintMask,
+};
+use crate::decode::proposers::{MtpProposer, NgramProposer};
+use crate::decode::step::LogitsScope;
 use crate::decode::stream::{
-    default_seed, ConstraintMask, FinishReason, GenerationOutput, StreamEvent,
+    default_seed, FinishReason, GenerationConfig, GenerationOutput, StreamEvent,
 };
 use crate::decode::{record_lane_token_with_stop, LaneStep};
 use crate::error::{Error, Result};
-use crate::models::{CausalLm, Qwen35Cache, Qwen35Model};
+use crate::models::{BlockDraft, CausalLm, Qwen35Cache, Qwen35Model, Qwen35Mtp};
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::KvCache;
-use crate::primitives::sampler::{sample, SamplingParams, SplitMix64};
+use crate::primitives::sampler::{
+    acceptance_target_host, sample, shaped_candidates, SamplingParams, SplitMix64, TokenRng,
+};
 use crate::primitives::{BlockPool, PagedKvCache};
 
 /// Numerical mode for [`generate_continuous`]'s decode forward — a throughput/exactness tradeoff that
@@ -83,12 +91,98 @@ impl Default for ContinuousConfig {
     }
 }
 
+/// Per-slot speculative proposer state held inside the continuous `Qwen35Model` loop (SW-7432).
+pub(crate) enum HybridSlotProposer<'a> {
+    None,
+    PromptLookup {
+        proposer: NgramProposer,
+        depth: usize,
+    },
+    Mtp {
+        proposer: MtpProposer<'a>,
+        depth: usize,
+    },
+    BlockDraft {
+        proposer: Box<BlockDraftProposer<'a>>,
+        tap_layers: Vec<usize>,
+        depth: usize,
+    },
+}
+
+impl HybridSlotProposer<'_> {
+    pub(crate) fn kind(&self) -> ProposerKind {
+        match self {
+            Self::None => ProposerKind::None,
+            Self::PromptLookup { .. } => ProposerKind::PromptLookup,
+            Self::Mtp { .. } => ProposerKind::Mtp,
+            Self::BlockDraft { .. } => ProposerKind::BlockDraft,
+        }
+    }
+
+    pub(crate) fn depth(&self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::PromptLookup { depth, .. }
+            | Self::Mtp { depth, .. }
+            | Self::BlockDraft { depth, .. } => Some(*depth as u32),
+        }
+    }
+
+    fn max_drafts(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::PromptLookup { depth, .. }
+            | Self::Mtp { depth, .. }
+            | Self::BlockDraft { depth, .. } => *depth,
+        }
+    }
+
+    fn wants_mtp_hidden(&self) -> bool {
+        matches!(self, Self::Mtp { .. })
+    }
+
+    fn tap_layers(&self) -> Option<&[usize]> {
+        match self {
+            Self::BlockDraft { tap_layers, .. } => Some(tap_layers),
+            _ => None,
+        }
+    }
+}
+
+/// Speculative proposer selection for model-level [`generate_continuous_qwen35_speculative`].
+#[derive(Clone, Copy, Default)]
+pub enum ContinuousSpeculative<'a> {
+    /// Plain continuous batching with no speculation.
+    #[default]
+    Off,
+    /// N-gram prompt-lookup proposer at the given draft depth (`>= 1`).
+    PromptLookup { depth: usize },
+    /// Checkpoint-native Qwen3.8 / Qwen4 MTP proposer at the given draft depth (`>= 1`).
+    Mtp { mtp: &'a Qwen35Mtp, depth: usize },
+    /// Block-draft (DSpine / DFlash2) proposer at the given draft depth (`>= 1`).
+    BlockDraft { draft: &'a BlockDraft, depth: usize },
+}
+
+/// Per-request result and speculative counters returned by
+/// [`generate_continuous_qwen35_speculative`].
+#[derive(Clone, Debug)]
+pub struct ContinuousSpeculativeOutput {
+    pub output: GenerationOutput,
+    pub proposer: ProposerKind,
+    pub draft_depth: Option<u32>,
+    pub proposed_tokens: u64,
+    pub accepted_tokens: u64,
+    pub verify_steps: u64,
+}
+
 /// Prefill output of one slot admitted into the hybrid [`Qwen35Model`] continuous loop.
-pub(crate) struct PrefilledHybridSlot {
+pub(crate) struct PrefilledHybridSlot<'a> {
     pub cache: Qwen35Cache,
     pub logits: Tensor,
     pub history: Vec<i32>,
     pub position_delta: i32,
+    pub last_hidden: Option<Tensor>,
+    pub proposer: HybridSlotProposer<'a>,
 }
 
 pub(crate) enum HybridPrefillError {
@@ -98,9 +192,9 @@ pub(crate) enum HybridPrefillError {
 
 pub(crate) type HybridPrefillFn<'a> = Box<
     dyn FnOnce(
-            &Qwen35Model,
+            &'a Qwen35Model,
             &Rc<RefCell<BlockPool>>,
-        ) -> std::result::Result<PrefilledHybridSlot, HybridPrefillError>
+        ) -> std::result::Result<PrefilledHybridSlot<'a>, HybridPrefillError>
         + 'a,
 >;
 
@@ -112,7 +206,7 @@ pub(crate) struct HybridContinuousSlot<'a> {
     /// retires before `prefill` executes (`max_new_tokens == 0` or pre-admission cancel).
     pub prompt_len: usize,
     pub cancel: CancelFlag,
-    pub constraint: Option<&'a mut dyn ConstraintMask>,
+    pub constraint: Option<&'a mut dyn RewindableConstraintMask>,
     pub should_stop: Option<&'a dyn Fn() -> bool>,
     pub prefill: HybridPrefillFn<'a>,
 }
@@ -125,7 +219,12 @@ pub(crate) struct HybridContinuousOutput {
     pub prompt_len: usize,
     pub target_forwards: u64,
     pub prefill_forwards: u64,
-    pub decode_steps: u64,
+    pub proposer: ProposerKind,
+    pub draft_depth: Option<u32>,
+    pub proposed_tokens: u64,
+    pub accepted_tokens: u64,
+    pub verify_steps: u64,
+    pub draft_time: Option<DraftTime>,
 }
 
 /// Per-sequence host state for one in-flight slot, alongside its backend cache.
@@ -142,7 +241,7 @@ struct Lane<'a, C> {
     next_token: i32,
     /// M-RoPE delta added to `cache.offset()` for post-vision decode positions (0 for text).
     position_delta: i32,
-    constraint: Option<&'a mut dyn ConstraintMask>,
+    constraint: Option<&'a mut dyn RewindableConstraintMask>,
     should_stop: Option<&'a dyn Fn() -> bool>,
 }
 
@@ -189,6 +288,54 @@ trait ContinuousDriver<'a> {
         rng: &mut SplitMix64,
         mask: Option<&[bool]>,
     ) -> Result<i32>;
+
+    fn retire_lane(&mut self, _lane: Lane<'a, Self::Cache>) -> Result<()> {
+        Ok(())
+    }
+
+    fn run_step(
+        &mut self,
+        lanes: Vec<Lane<'a, Self::Cache>>,
+        sched: &mut Scheduler,
+        on_event: &mut dyn FnMut(usize, StreamEvent),
+    ) -> Result<Vec<Lane<'a, Self::Cache>>> {
+        run_plain_step(self, lanes, sched, on_event)
+    }
+}
+
+fn run_plain_step<'a, D: ContinuousDriver<'a> + ?Sized>(
+    driver: &mut D,
+    mut lanes: Vec<Lane<'a, D::Cache>>,
+    sched: &mut Scheduler,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<Lane<'a, D::Cache>>> {
+    let per_lane = driver.step_logits(&mut lanes)?;
+    let mut survivors: Vec<Lane<'a, D::Cache>> = Vec::with_capacity(lanes.len());
+    for (mut lane, logits) in lanes.into_iter().zip(per_lane) {
+        let tok = {
+            let mask = lane.constraint.as_mut().map(|c| c.allowed());
+            driver.sample_logits(&logits, &lane.history, &lane.params, &mut lane.rng, mask)?
+        };
+        core_llm::report_generation_phase_for(
+            lane.req_index,
+            Some(core_llm::GenerationPhase::Generating),
+        );
+        match record_lane_token_with_stop(
+            sched,
+            lane.seq,
+            lane.req_index,
+            tok,
+            &mut lane.history,
+            &mut lane.next_token,
+            lane.constraint.as_deref_mut(),
+            lane.should_stop,
+            on_event,
+        ) {
+            LaneStep::Continue => survivors.push(lane),
+            LaneStep::Done => driver.retire_lane(lane)?,
+        }
+    }
+    Ok(survivors)
 }
 
 fn validate_continuous_args(
@@ -381,32 +528,8 @@ fn run_continuous<'a, D: ContinuousDriver<'a>>(
             continue;
         }
 
-        let per_lane = driver.step_logits(&mut state.lanes)?;
-        let mut survivors: Vec<Lane<'a, D::Cache>> = Vec::with_capacity(state.lanes.len());
-        for (mut lane, logits) in std::mem::take(&mut state.lanes).into_iter().zip(per_lane) {
-            let tok = {
-                let mask = lane.constraint.as_mut().map(|c| c.allowed());
-                driver.sample_logits(&logits, &lane.history, &lane.params, &mut lane.rng, mask)?
-            };
-            core_llm::report_generation_phase_for(
-                lane.req_index,
-                Some(core_llm::GenerationPhase::Generating),
-            );
-            if let LaneStep::Continue = record_lane_token_with_stop(
-                &mut state.sched,
-                lane.seq,
-                lane.req_index,
-                tok,
-                &mut lane.history,
-                &mut lane.next_token,
-                lane.constraint.as_deref_mut(),
-                lane.should_stop,
-                on_event,
-            ) {
-                survivors.push(lane);
-            }
-        }
-        state.lanes = survivors;
+        state.lanes =
+            driver.run_step(std::mem::take(&mut state.lanes), &mut state.sched, on_event)?;
 
         admit_to_capacity(driver, &mut state, on_event)?;
     }
@@ -582,8 +705,8 @@ impl<'a> ContinuousDriver<'a> for CausalDriver<'_, '_> {
     }
 }
 
-struct Qwen35Driver<'m, 'a> {
-    model: &'m Qwen35Model,
+struct Qwen35Driver<'a> {
+    model: &'a Qwen35Model,
     pool: Rc<RefCell<BlockPool>>,
     slots: Vec<Option<HybridContinuousSlot<'a>>>,
     cancels: Vec<CancelFlag>,
@@ -591,11 +714,393 @@ struct Qwen35Driver<'m, 'a> {
     prompt_lens: Vec<usize>,
     prefill_forwards: Vec<u64>,
     decode_steps: Vec<u64>,
+    proposer_kinds: Vec<ProposerKind>,
+    draft_depths: Vec<Option<u32>>,
+    proposed_tokens: Vec<u64>,
+    accepted_tokens: Vec<u64>,
+    verify_steps: Vec<u64>,
+    draft_times: Vec<Option<DraftTime>>,
+    lane_proposers: Vec<HybridSlotProposer<'a>>,
+    lane_last_hidden: Vec<Option<Tensor>>,
+    lane_draft_rngs: Vec<SplitMix64>,
+    lane_stop_tokens: Vec<Vec<i32>>,
+    lane_max_new_tokens: Vec<usize>,
     slot_errors: Vec<Option<HybridPrefillError>>,
     exactness: BatchExactness,
 }
 
-impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
+struct SlotDraftProposal {
+    drafts: Vec<i32>,
+    dists: Vec<Vec<(i32, f32)>>,
+    proposed: bool,
+}
+
+impl<'a> Qwen35Driver<'a> {
+    fn run_speculative_step(
+        &mut self,
+        mut lanes: Vec<Lane<'a, Qwen35Cache>>,
+        sched: &mut Scheduler,
+        on_event: &mut dyn FnMut(usize, StreamEvent),
+    ) -> Result<Vec<Lane<'a, Qwen35Cache>>> {
+        let b = lanes.len();
+        let mut proposals: Vec<SlotDraftProposal> = Vec::with_capacity(b);
+        let mut any_mtp = false;
+        let mut tap_layers: Option<Vec<usize>> = None;
+
+        // ---- Phase 1: Per-lane draft proposal (with rewindable constraint protection). ----
+        for lane in lanes.iter_mut() {
+            let ri = lane.req_index;
+            let generated = sched.generated(lane.seq).len();
+            let remaining = self.lane_max_new_tokens[ri].saturating_sub(generated);
+            let budget_drafts = remaining.saturating_sub(1);
+            let proposer = &mut self.lane_proposers[ri];
+            if proposer.wants_mtp_hidden() {
+                any_mtp = true;
+            }
+            if let Some(layers) = proposer.tap_layers() {
+                if let Some(existing) = &tap_layers {
+                    if existing.as_slice() != layers {
+                        return Err(Error::Unsupported(
+                            "batched speculative decode requires matching block-draft tap layers"
+                                .into(),
+                        ));
+                    }
+                } else {
+                    tap_layers = Some(layers.to_vec());
+                }
+            }
+            let max_drafts = proposer.max_drafts().min(budget_drafts);
+            if max_drafts == 0 {
+                proposals.push(SlotDraftProposal {
+                    drafts: Vec::new(),
+                    dists: Vec::new(),
+                    proposed: false,
+                });
+                continue;
+            }
+
+            let pos = lane.cache.offset() + lane.position_delta;
+            let cur_ids = input_ids(&[lane.next_token], self.model.device())?;
+            let ctx = ProposeContext {
+                cur: lane.next_token,
+                cur_ids: &cur_ids,
+                history: &lane.history,
+                previous_hidden: self.lane_last_hidden[ri].as_ref(),
+                position: pos,
+                max_drafts,
+                budget_drafts,
+                max_rows: max_drafts,
+            };
+            let gen_cfg = GenerationConfig {
+                sampling: lane.params,
+                seed: self.resolved_seeds[ri],
+                max_new_tokens: self.lane_max_new_tokens[ri],
+                stop_tokens: self.lane_stop_tokens[ri].clone(),
+            };
+            let ckpt = lane.constraint.as_ref().map(|c| c.checkpoint());
+            let started = std::time::Instant::now();
+            let proposal = {
+                let mut ds = DraftSampler::new(
+                    &gen_cfg,
+                    &mut self.lane_draft_rngs[ri],
+                    lane.constraint.as_deref_mut(),
+                    false,
+                );
+                match proposer {
+                    HybridSlotProposer::None => unreachable!("max_drafts > 0"),
+                    HybridSlotProposer::PromptLookup { proposer, .. } => {
+                        proposer.propose(&ctx, &mut ds)?
+                    }
+                    HybridSlotProposer::Mtp { proposer, .. } => proposer.propose(&ctx, &mut ds)?,
+                    HybridSlotProposer::BlockDraft { proposer, .. } => {
+                        proposer.propose(&ctx, &mut ds)?
+                    }
+                }
+            };
+            if let (Some(c), Some(cp)) = (lane.constraint.as_mut(), ckpt) {
+                c.rewind(cp);
+            }
+            let elapsed = started.elapsed();
+            let (mut drafts, host_sync) = match proposal.drafts {
+                Some(Drafts::Host(d)) => (d, true),
+                Some(Drafts::Device(t)) => {
+                    let ids = t
+                        .flatten_all()?
+                        .to_vec1::<u32>()?
+                        .into_iter()
+                        .map(|v| v as i32)
+                        .collect();
+                    (ids, false)
+                }
+                None => (Vec::new(), true),
+            };
+            let mut dists = proposal.dists;
+            if dists.is_empty()
+                && !proposal.device_draft_logits.is_empty()
+                && lane.params.temperature > 0.0
+            {
+                let mut draft_history = lane.history.clone();
+                let ckpt2 = lane.constraint.as_ref().map(|c| c.checkpoint());
+                for (j, dl) in proposal.device_draft_logits.iter().enumerate() {
+                    if j >= drafts.len() {
+                        break;
+                    }
+                    let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                    dists.push(shaped_candidates(dl, &draft_history, &lane.params, mask)?);
+                    draft_history.push(drafts[j]);
+                    if !self.lane_stop_tokens[ri].contains(&drafts[j]) {
+                        if let Some(c) = lane.constraint.as_mut() {
+                            c.accept(drafts[j]);
+                        }
+                    }
+                }
+                if let (Some(c), Some(cp)) = (lane.constraint.as_mut(), ckpt2) {
+                    c.rewind(cp);
+                }
+            }
+            drafts.truncate(max_drafts);
+            dists.truncate(drafts.len());
+            self.draft_times[ri]
+                .get_or_insert_with(DraftTime::default)
+                .record(elapsed, host_sync);
+            self.proposed_tokens[ri] += drafts.len() as u64;
+            proposals.push(SlotDraftProposal {
+                drafts,
+                dists,
+                proposed: true,
+            });
+        }
+
+        // ---- Phase 2: Batched target verification forward over [B, s_max]. ----
+        let s_max = proposals
+            .iter()
+            .map(|p| 1 + p.drafts.len())
+            .max()
+            .unwrap_or(1);
+        let base_offsets: Vec<i32> = lanes.iter().map(|l| l.cache.offset()).collect();
+        for lane in lanes.iter() {
+            self.decode_steps[lane.req_index] += 1;
+            self.verify_steps[lane.req_index] += 1;
+        }
+
+        let per_lane_outputs: Vec<(Tensor, Option<Tensor>, Option<Tensor>)> = match self.exactness {
+            BatchExactness::Exact => {
+                let mut outs = Vec::with_capacity(b);
+                for (bi, lane) in lanes.iter_mut().enumerate() {
+                    let ri = lane.req_index;
+                    let len = 1 + proposals[bi].drafts.len();
+                    let mut row_ids = Vec::with_capacity(len);
+                    row_ids.push(lane.next_token);
+                    row_ids.extend_from_slice(&proposals[bi].drafts);
+                    lane.cache.set_prompt_ids(&row_ids);
+                    let pos0 = base_offsets[bi] + lane.position_delta;
+                    let pos: Vec<i32> = (0..len as i32).map(|t| pos0 + t).collect();
+                    let ids = input_ids(&row_ids, self.model.device())?;
+                    let want_mtp = self.lane_proposers[ri].wants_mtp_hidden();
+                    let taps = self.lane_proposers[ri].tap_layers();
+                    let out = self.model.verify_per_seq(
+                        &ids,
+                        &mut [&mut lane.cache],
+                        &pos,
+                        want_mtp,
+                        taps,
+                    )?;
+                    outs.push((out.logits, out.mtp_hidden, out.tapped_hidden));
+                }
+                outs
+            }
+            BatchExactness::Throughput => {
+                let mut flat_ids: Vec<u32> = Vec::with_capacity(b * s_max);
+                let mut positions: Vec<i32> = Vec::with_capacity(b * s_max);
+                for (bi, lane) in lanes.iter_mut().enumerate() {
+                    let mut row_i32 = Vec::with_capacity(s_max);
+                    row_i32.push(lane.next_token);
+                    row_i32.extend_from_slice(&proposals[bi].drafts);
+                    row_i32.resize(s_max, 0);
+                    lane.cache.set_prompt_ids(&row_i32);
+                    flat_ids.extend(row_i32.iter().map(|&v| v as u32));
+                    let pos0 = base_offsets[bi] + lane.position_delta;
+                    for t in 0..s_max as i32 {
+                        positions.push(pos0 + t);
+                    }
+                }
+                let ids = Tensor::from_vec(flat_ids, (b, s_max), self.model.device())?;
+                let mut caches: Vec<&mut Qwen35Cache> =
+                    lanes.iter_mut().map(|l| &mut l.cache).collect();
+                let out = self.model.verify_per_seq(
+                    &ids,
+                    &mut caches,
+                    &positions,
+                    any_mtp,
+                    tap_layers.as_deref(),
+                )?;
+                let mut outs = Vec::with_capacity(b);
+                for bi in 0..b {
+                    let lg = out.logits.narrow(0, bi, 1)?;
+                    let mtp_h = match &out.mtp_hidden {
+                        Some(h) => Some(h.narrow(0, bi, 1)?),
+                        None => None,
+                    };
+                    let tap_h = match &out.tapped_hidden {
+                        Some(h) => Some(h.narrow(0, bi, 1)?),
+                        None => None,
+                    };
+                    outs.push((lg, mtp_h, tap_h));
+                }
+                outs
+            }
+        };
+
+        // ---- Phase 3: Per-lane verification, acceptance, rollback, and proposer commit. ----
+        let vocab = self.model.config().vocab_size as usize;
+        let mut survivors = Vec::with_capacity(b);
+        for (bi, (mut lane, (row_logits, mtp_h, tap_h))) in
+            lanes.into_iter().zip(per_lane_outputs).enumerate()
+        {
+            let ri = lane.req_index;
+            let cur = lane.next_token;
+            let prop = &proposals[bi];
+            let k = prop.drafts.len();
+            let greedy = lane.params.temperature <= 0.0;
+
+            let mut accepted_tokens: Vec<i32> = Vec::with_capacity(k);
+            let mut rejected = false;
+            let mut finished = false;
+
+            for j in 0..k {
+                let lg_j = row_logits.narrow(1, j, 1)?.reshape((1, vocab))?;
+                let emitted = if greedy {
+                    let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                    let target_tok =
+                        sample(&lg_j, &lane.history, &lane.params, &mut lane.rng, mask)?;
+                    if target_tok == prop.drafts[j] {
+                        accepted_tokens.push(prop.drafts[j]);
+                        prop.drafts[j]
+                    } else {
+                        rejected = true;
+                        target_tok
+                    }
+                } else {
+                    let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                    let row = lg_j
+                        .to_dtype(candle_core::DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let p = acceptance_target_host(row, &lane.history, &lane.params, mask);
+                    let point_mass = [(prop.drafts[j], 1.0f32)];
+                    let q = prop
+                        .dists
+                        .get(j)
+                        .filter(|d| !d.is_empty())
+                        .map_or(point_mass.as_slice(), Vec::as_slice);
+                    let u1 = lane.rng.next_f32();
+                    let u2 = lane.rng.next_f32();
+                    match accept_token(&p, q, prop.drafts[j], u1, u2) {
+                        Acceptance::Accepted(_) => {
+                            accepted_tokens.push(prop.drafts[j]);
+                            prop.drafts[j]
+                        }
+                        Acceptance::Rejected(corrected) => {
+                            rejected = true;
+                            corrected
+                        }
+                    }
+                };
+                core_llm::report_generation_phase_for(
+                    ri,
+                    Some(core_llm::GenerationPhase::Generating),
+                );
+                if let LaneStep::Done = record_lane_token_with_stop(
+                    sched,
+                    lane.seq,
+                    ri,
+                    emitted,
+                    &mut lane.history,
+                    &mut lane.next_token,
+                    lane.constraint.as_deref_mut(),
+                    lane.should_stop,
+                    on_event,
+                ) {
+                    finished = true;
+                    break;
+                }
+                if rejected {
+                    break;
+                }
+            }
+
+            if !finished && !rejected {
+                let lg_bonus = row_logits.narrow(1, k, 1)?.reshape((1, vocab))?;
+                let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                let bonus = sample(&lg_bonus, &lane.history, &lane.params, &mut lane.rng, mask)?;
+                core_llm::report_generation_phase_for(
+                    ri,
+                    Some(core_llm::GenerationPhase::Generating),
+                );
+                if let LaneStep::Done = record_lane_token_with_stop(
+                    sched,
+                    lane.seq,
+                    ri,
+                    bonus,
+                    &mut lane.history,
+                    &mut lane.next_token,
+                    lane.constraint.as_deref_mut(),
+                    lane.should_stop,
+                    on_event,
+                ) {
+                    finished = true;
+                }
+            }
+
+            let accepted_count = accepted_tokens.len();
+            self.accepted_tokens[ri] += accepted_count as u64;
+
+            if finished {
+                self.retire_lane(lane)?;
+                continue;
+            }
+
+            // Roll back target paged KV + DeltaNet recurrent state to keep `[..., cur, accepted...]`.
+            let keep_len = base_offsets[bi] + 1 + accepted_count as i32;
+            lane.cache.rollback_to(keep_len)?;
+
+            // Commit kept target states to the lane's proposer.
+            let pos0 = base_offsets[bi] + lane.position_delta;
+            match &mut self.lane_proposers[ri] {
+                HybridSlotProposer::None | HybridSlotProposer::PromptLookup { .. } => {}
+                HybridSlotProposer::Mtp { proposer, .. } => {
+                    let h = mtp_h.as_ref().ok_or_else(|| {
+                        Error::Msg("batched MTP verify returned no target hidden rows".into())
+                    })?;
+                    if prop.proposed {
+                        let kept_h = h.narrow(1, 0, 1 + accepted_count)?;
+                        proposer.commit(cur, &accepted_tokens, Some(&kept_h), pos0 + 1)?;
+                    } else {
+                        let prev = self.lane_last_hidden[ri].as_ref().ok_or_else(|| {
+                            Error::Msg("batched MTP catch-up missing previous hidden row".into())
+                        })?;
+                        proposer.catch_up(&[cur], Some(prev), pos0)?;
+                    }
+                    let next_last = h.narrow(1, accepted_count, 1)?.force_contiguous()?;
+                    self.lane_last_hidden[ri] = Some(next_last);
+                }
+                HybridSlotProposer::BlockDraft { proposer, .. } => {
+                    let h = tap_h.as_ref().ok_or_else(|| {
+                        Error::Msg("batched block-draft verify returned no tapped rows".into())
+                    })?;
+                    let kept_taps = h.narrow(1, 0, 1 + accepted_count)?;
+                    proposer.commit(cur, &accepted_tokens, Some(&kept_taps), pos0 + 1)?;
+                }
+            }
+
+            survivors.push(lane);
+        }
+
+        Ok(survivors)
+    }
+}
+
+impl<'a> ContinuousDriver<'a> for Qwen35Driver<'a> {
     type Cache = Qwen35Cache;
     type Logits = Tensor;
 
@@ -628,6 +1133,11 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
         self.resolved_seeds[ri] = Some(seed);
         self.prompt_lens[ri] = prompt_len;
         self.prefill_forwards[ri] = 1;
+        self.proposer_kinds[ri] = prefilled.proposer.kind();
+        self.draft_depths[ri] = prefilled.proposer.depth();
+        self.lane_proposers[ri] = prefilled.proposer;
+        self.lane_last_hidden[ri] = prefilled.last_hidden;
+        self.lane_draft_rngs[ri] = SplitMix64::new(seed ^ 0x9E37_79B9_7F4A_7C15);
         Ok(Some((
             Lane {
                 seq,
@@ -645,9 +1155,17 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
         )))
     }
 
+    fn retire_lane(&mut self, lane: Lane<'a, Qwen35Cache>) -> Result<()> {
+        let ri = lane.req_index;
+        self.lane_proposers[ri] = HybridSlotProposer::None;
+        self.lane_last_hidden[ri] = None;
+        Ok(())
+    }
+
     fn step_logits(&mut self, lanes: &mut [Lane<'a, Qwen35Cache>]) -> Result<Vec<Tensor>> {
         for lane in lanes.iter() {
             self.decode_steps[lane.req_index] += 1;
+            self.verify_steps[lane.req_index] += 1;
         }
         step_logits_qwen35(self.model, lanes, self.exactness)
     }
@@ -661,6 +1179,22 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
         mask: Option<&[bool]>,
     ) -> Result<i32> {
         sample(logits, history, params, rng, mask)
+    }
+
+    fn run_step(
+        &mut self,
+        lanes: Vec<Lane<'a, Qwen35Cache>>,
+        sched: &mut Scheduler,
+        on_event: &mut dyn FnMut(usize, StreamEvent),
+    ) -> Result<Vec<Lane<'a, Qwen35Cache>>> {
+        let any_speculative = lanes
+            .iter()
+            .any(|l| !matches!(self.lane_proposers[l.req_index], HybridSlotProposer::None));
+        if any_speculative {
+            self.run_speculative_step(lanes, sched, on_event)
+        } else {
+            run_plain_step(self, lanes, sched, on_event)
+        }
     }
 }
 
@@ -728,18 +1262,38 @@ pub fn generate_continuous_qwen35(
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
 ) -> Result<Vec<GenerationOutput>> {
-    let slots = requests
+    Ok(generate_continuous_qwen35_speculative(
+        model,
+        requests,
+        config,
+        ContinuousSpeculative::Off,
+        cancel,
+        on_event,
+    )?
+    .into_iter()
+    .map(|o| o.output)
+    .collect())
+}
+
+/// Generate for many requests on the hybrid [`Qwen35Model`] decoder with **iteration-level
+/// continuous batching** (`B >= 1`) and optional batched speculative decoding (SW-7432):
+/// supports prompt-lookup, native MTP, and block-draft proposers with exact per-slot paged KV
+/// and Gated DeltaNet recurrent-state rollback on rejected draft tokens.
+pub fn generate_continuous_qwen35_speculative(
+    model: &Qwen35Model,
+    requests: &[BatchRequest],
+    config: &ContinuousConfig,
+    speculative: ContinuousSpeculative<'_>,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<ContinuousSpeculativeOutput>> {
+    let slots: Vec<HybridContinuousSlot<'_>> = requests
         .iter()
         .map(|r| {
             let prompt_ids = r.prompt_ids.clone();
             let prompt_len = prompt_ids.len();
-            HybridContinuousSlot {
-                request: r.clone(),
-                prompt_len,
-                cancel: CancelFlag::new(),
-                constraint: None,
-                should_stop: None,
-                prefill: Box::new(move |m, pool| {
+            let prefill: HybridPrefillFn<'_> = match speculative {
+                ContinuousSpeculative::Off => Box::new(move |m, pool| {
                     let mut cache = m.new_paged_cache(pool.clone());
                     cache.set_prompt_ids(&prompt_ids);
                     let ids =
@@ -752,15 +1306,122 @@ pub fn generate_continuous_qwen35(
                         logits,
                         history: prompt_ids,
                         position_delta: 0,
+                        last_hidden: None,
+                        proposer: HybridSlotProposer::None,
                     })
                 }),
+                ContinuousSpeculative::PromptLookup { depth } => Box::new(move |m, pool| {
+                    if depth == 0 {
+                        return Err(HybridPrefillError::Backend(Error::Msg(
+                            "generate_continuous_qwen35_speculative: depth must be >= 1".into(),
+                        )));
+                    }
+                    let mut cache = m.new_paged_cache_with_checkpoints(pool.clone(), depth + 1);
+                    cache.set_prompt_ids(&prompt_ids);
+                    let ids =
+                        input_ids(&prompt_ids, m.device()).map_err(HybridPrefillError::Backend)?;
+                    let logits = m
+                        .decode_logits(&ids, &mut cache, 0)
+                        .map_err(HybridPrefillError::Backend)?;
+                    Ok(PrefilledHybridSlot {
+                        cache,
+                        logits,
+                        history: prompt_ids,
+                        position_delta: 0,
+                        last_hidden: None,
+                        proposer: HybridSlotProposer::PromptLookup {
+                            proposer: NgramProposer::default(),
+                            depth,
+                        },
+                    })
+                }),
+                ContinuousSpeculative::Mtp { mtp, depth } => Box::new(move |m, pool| {
+                    if depth == 0 {
+                        return Err(HybridPrefillError::Backend(Error::Msg(
+                            "generate_continuous_qwen35_speculative: depth must be >= 1".into(),
+                        )));
+                    }
+                    let mut cache = m.new_paged_cache_with_checkpoints(pool.clone(), depth + 1);
+                    cache.set_prompt_ids(&prompt_ids);
+                    let ids =
+                        input_ids(&prompt_ids, m.device()).map_err(HybridPrefillError::Backend)?;
+                    let (logits, prompt_hidden) = m
+                        .prefill_with_hidden(&ids, &mut cache, 0)
+                        .map_err(HybridPrefillError::Backend)?;
+                    let mut proposer = MtpProposer::new(mtp);
+                    proposer
+                        .warm(&prompt_ids, Some(&prompt_hidden))
+                        .map_err(HybridPrefillError::Backend)?;
+                    let rows = prompt_hidden
+                        .dim(1)
+                        .map_err(|e| HybridPrefillError::Backend(e.into()))?;
+                    let last_hidden = prompt_hidden
+                        .narrow(1, rows - 1, 1)
+                        .and_then(|t| t.force_contiguous())
+                        .map_err(|e| HybridPrefillError::Backend(e.into()))?;
+                    Ok(PrefilledHybridSlot {
+                        cache,
+                        logits,
+                        history: prompt_ids,
+                        position_delta: 0,
+                        last_hidden: Some(last_hidden),
+                        proposer: HybridSlotProposer::Mtp { proposer, depth },
+                    })
+                }),
+                ContinuousSpeculative::BlockDraft { draft, depth } => Box::new(move |m, pool| {
+                    if depth == 0 {
+                        return Err(HybridPrefillError::Backend(Error::Msg(
+                            "generate_continuous_qwen35_speculative: depth must be >= 1".into(),
+                        )));
+                    }
+                    let mut cache = m.new_paged_cache_with_checkpoints(pool.clone(), depth + 1);
+                    cache.set_prompt_ids(&prompt_ids);
+                    let ids =
+                        input_ids(&prompt_ids, m.device()).map_err(HybridPrefillError::Backend)?;
+                    let tap_layers = draft.config().target_layer_ids.clone();
+                    let keep = draft.config().context_rows();
+                    let (logits, tapped) = m
+                        .forward_tapped(&ids, &mut cache, 0, &tap_layers, keep, LogitsScope::Last)
+                        .map_err(HybridPrefillError::Backend)?;
+                    let mut proposer = BlockDraftProposer::new(draft, m);
+                    proposer
+                        .warm(&prompt_ids, Some(&tapped))
+                        .map_err(HybridPrefillError::Backend)?;
+                    Ok(PrefilledHybridSlot {
+                        cache,
+                        logits,
+                        history: prompt_ids,
+                        position_delta: 0,
+                        last_hidden: None,
+                        proposer: HybridSlotProposer::BlockDraft {
+                            proposer: Box::new(proposer),
+                            tap_layers,
+                            depth,
+                        },
+                    })
+                }),
+            };
+            HybridContinuousSlot {
+                request: r.clone(),
+                prompt_len,
+                cancel: CancelFlag::new(),
+                constraint: None,
+                should_stop: None,
+                prefill,
             }
         })
         .collect();
     generate_continuous_qwen35_slots(model, slots, config, cancel, on_event)?
         .into_iter()
         .map(|slot_res| match slot_res {
-            Ok(o) => Ok(o.output),
+            Ok(o) => Ok(ContinuousSpeculativeOutput {
+                output: o.output,
+                proposer: o.proposer,
+                draft_depth: o.draft_depth,
+                proposed_tokens: o.proposed_tokens,
+                accepted_tokens: o.accepted_tokens,
+                verify_steps: o.verify_steps,
+            }),
             Err(HybridPrefillError::Backend(err)) => Err(err),
             Err(HybridPrefillError::Core(err)) => Err(Error::Msg(err.to_string())),
         })
@@ -768,11 +1429,12 @@ pub fn generate_continuous_qwen35(
 }
 
 /// Provider continuous entry point for hybrid [`Qwen35Model`] supporting lazy per-slot multimodal
-/// prefill, independent per-slot constraints, stop-string predicates, and per-slot cancellation.
+/// prefill, independent per-slot constraints, stop-string predicates, per-slot speculative
+/// proposers (SW-7432), and per-slot cancellation.
 /// Per-slot deferred prefill failures are isolated in the returned `Vec` so already-completed and
 /// healthy active slots finish cleanly.
 pub(crate) fn generate_continuous_qwen35_slots<'a>(
-    model: &Qwen35Model,
+    model: &'a Qwen35Model,
     slots: Vec<HybridContinuousSlot<'a>>,
     config: &ContinuousConfig,
     cancel: &CancelFlag,
@@ -788,6 +1450,11 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
 
     let prompt_lens = slots.iter().map(|s| s.prompt_len).collect();
     let cancels = slots.iter().map(|s| s.cancel.clone()).collect();
+    let lane_stop_tokens = slots
+        .iter()
+        .map(|s| s.request.stop_tokens.clone())
+        .collect();
+    let lane_max_new_tokens = slots.iter().map(|s| s.request.max_new_tokens).collect();
     let n = slots.len();
     let mut driver = Qwen35Driver {
         model,
@@ -798,6 +1465,17 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
         prompt_lens,
         prefill_forwards: vec![0; n],
         decode_steps: vec![0; n],
+        proposer_kinds: vec![ProposerKind::None; n],
+        draft_depths: vec![None; n],
+        proposed_tokens: vec![0; n],
+        accepted_tokens: vec![0; n],
+        verify_steps: vec![0; n],
+        draft_times: vec![None; n],
+        lane_proposers: (0..n).map(|_| HybridSlotProposer::None).collect(),
+        lane_last_hidden: vec![None; n],
+        lane_draft_rngs: vec![SplitMix64::new(0); n],
+        lane_stop_tokens,
+        lane_max_new_tokens,
         slot_errors: (0..n).map(|_| None).collect(),
         exactness: config.exactness,
     };
@@ -820,7 +1498,12 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
                 prompt_len: driver.prompt_lens[ri],
                 target_forwards: driver.prefill_forwards[ri] + driver.decode_steps[ri],
                 prefill_forwards: driver.prefill_forwards[ri],
-                decode_steps: driver.decode_steps[ri],
+                proposer: driver.proposer_kinds[ri],
+                draft_depth: driver.draft_depths[ri],
+                proposed_tokens: driver.proposed_tokens[ri],
+                accepted_tokens: driver.accepted_tokens[ri],
+                verify_steps: driver.verify_steps[ri],
+                draft_time: driver.draft_times[ri],
             })
         })
         .collect())
@@ -1052,7 +1735,7 @@ mod hybrid_batch_cpu_tests {
         accepted: Vec<i32>,
     }
 
-    impl ConstraintMask for FakeConstraint {
+    impl crate::decode::stream::ConstraintMask for FakeConstraint {
         fn allowed(&mut self) -> &[bool] {
             &self.allowed
         }
@@ -1061,10 +1744,20 @@ mod hybrid_batch_cpu_tests {
         }
     }
 
+    impl RewindableConstraintMask for FakeConstraint {
+        fn checkpoint(&self) -> usize {
+            self.accepted.len()
+        }
+
+        fn rewind(&mut self, checkpoint: usize) {
+            self.accepted.truncate(checkpoint);
+        }
+    }
+
     struct MockSlot<'a> {
         req: BatchRequest,
         delta: i32,
-        constraint: Option<&'a mut dyn ConstraintMask>,
+        constraint: Option<&'a mut dyn RewindableConstraintMask>,
         should_stop: Option<&'a dyn Fn() -> bool>,
     }
 
@@ -1574,5 +2267,220 @@ mod hybrid_batch_cpu_tests {
         assert!(done_events.contains(&(2, FinishReason::Cancelled, 0)));
         assert!(done_events.contains(&(3, FinishReason::Cancelled, 0)));
         assert!(done_events.contains(&(4, FinishReason::MaxTokens, 2)));
+    }
+
+    #[test]
+    fn continuous_driver_speculative_run_step_rewinds_constraints_handles_eos_and_refills_slots() {
+        struct SpecMockDriver<'a> {
+            inner: MockDriver<'a>,
+            drafts_by_slot: Vec<Vec<i32>>,
+            proposed: Vec<u64>,
+            accepted: Vec<u64>,
+            rollbacks: Vec<i32>,
+        }
+
+        impl<'a> ContinuousDriver<'a> for SpecMockDriver<'a> {
+            type Cache = FakeCache;
+            type Logits = MockLogits;
+
+            fn cancelled(&self, ri: usize) -> bool {
+                self.inner.cancelled(ri)
+            }
+
+            fn prepare_lane(
+                &mut self,
+                ri: usize,
+                seq: SeqId,
+                sched: &mut Scheduler,
+            ) -> PreparedLane<'a, FakeCache, MockLogits> {
+                self.inner.prepare_lane(ri, seq, sched)
+            }
+
+            fn step_logits(
+                &mut self,
+                lanes: &mut [Lane<'a, FakeCache>],
+            ) -> Result<Vec<MockLogits>> {
+                self.inner.step_logits(lanes)
+            }
+
+            fn sample_logits(
+                &self,
+                logits: &MockLogits,
+                history: &[i32],
+                params: &SamplingParams,
+                rng: &mut SplitMix64,
+                mask: Option<&[bool]>,
+            ) -> Result<i32> {
+                self.inner.sample_logits(logits, history, params, rng, mask)
+            }
+
+            fn run_step(
+                &mut self,
+                lanes: Vec<Lane<'a, FakeCache>>,
+                sched: &mut Scheduler,
+                on_event: &mut dyn FnMut(usize, StreamEvent),
+            ) -> Result<Vec<Lane<'a, FakeCache>>> {
+                let mut survivors = Vec::new();
+                for mut lane in lanes {
+                    let ri = lane.req_index;
+                    let base = lane.cache.offset;
+                    let ckpt = lane.constraint.as_ref().map(|c| c.checkpoint());
+                    let mut drafts = Vec::new();
+                    for _ in 0..2 {
+                        if let Some(d) = self.drafts_by_slot[ri].first().copied() {
+                            self.drafts_by_slot[ri].remove(0);
+                            if let Some(c) = lane.constraint.as_deref_mut() {
+                                c.accept(d);
+                            }
+                            drafts.push(d);
+                        }
+                    }
+                    if let (Some(c), Some(cp)) = (lane.constraint.as_deref_mut(), ckpt) {
+                        c.rewind(cp);
+                    }
+                    self.proposed[ri] += drafts.len() as u64;
+                    lane.cache.offset = base + 1 + drafts.len() as i32;
+
+                    let mut accepted_here = 0usize;
+                    let mut rejected = false;
+                    let mut finished = false;
+                    for d in drafts {
+                        let target = self.inner.next_emit_by_slot[ri].remove(0);
+                        let emitted = if target == d {
+                            accepted_here += 1;
+                            d
+                        } else {
+                            rejected = true;
+                            target
+                        };
+                        if let LaneStep::Done = record_lane_token_with_stop(
+                            sched,
+                            lane.seq,
+                            ri,
+                            emitted,
+                            &mut lane.history,
+                            &mut lane.next_token,
+                            lane.constraint.as_deref_mut(),
+                            lane.should_stop,
+                            on_event,
+                        ) {
+                            finished = true;
+                            break;
+                        }
+                        if rejected {
+                            break;
+                        }
+                    }
+                    if !finished && !rejected {
+                        let bonus = self.inner.next_emit_by_slot[ri].remove(0);
+                        if let LaneStep::Done = record_lane_token_with_stop(
+                            sched,
+                            lane.seq,
+                            ri,
+                            bonus,
+                            &mut lane.history,
+                            &mut lane.next_token,
+                            lane.constraint.as_deref_mut(),
+                            lane.should_stop,
+                            on_event,
+                        ) {
+                            finished = true;
+                        }
+                    }
+                    self.accepted[ri] += accepted_here as u64;
+                    let keep = base + 1 + accepted_here as i32;
+                    if lane.cache.offset > keep {
+                        self.rollbacks[ri] += lane.cache.offset - keep;
+                        lane.cache.offset = keep;
+                    }
+                    if !finished {
+                        survivors.push(lane);
+                    }
+                }
+                Ok(survivors)
+            }
+        }
+
+        let mut mask0 = FakeConstraint {
+            allowed: vec![true; 8],
+            accepted: Vec::new(),
+        };
+        let requests = vec![
+            req(vec![10, 11], 4, vec![7]),
+            req(vec![20, 21], 4, vec![7]),
+            req(vec![30, 31], 3, vec![7]),
+            req(vec![40, 41], 2, vec![7]),
+        ];
+        let mut driver = SpecMockDriver {
+            inner: MockDriver {
+                cancels: vec![CancelFlag::new(); 4],
+                slots: vec![
+                    Some(MockSlot {
+                        req: requests[0].clone(),
+                        delta: 0,
+                        constraint: Some(&mut mask0),
+                        should_stop: None,
+                    }),
+                    Some(MockSlot {
+                        req: requests[1].clone(),
+                        delta: 0,
+                        constraint: None,
+                        should_stop: None,
+                    }),
+                    Some(MockSlot {
+                        req: requests[2].clone(),
+                        delta: 0,
+                        constraint: None,
+                        should_stop: None,
+                    }),
+                    Some(MockSlot {
+                        req: requests[3].clone(),
+                        delta: 0,
+                        constraint: None,
+                        should_stop: None,
+                    }),
+                ],
+                step_log: Vec::new(),
+                next_emit_by_slot: vec![
+                    vec![1, 2, 3, 4],
+                    vec![2, 3, 7, 5],
+                    vec![1, 2, 3, 4],
+                    vec![5, 6],
+                ],
+                vocab: 8,
+            },
+            drafts_by_slot: vec![vec![2, 6, 4], vec![3, 7], vec![2, 3], vec![6]],
+            proposed: vec![0; 4],
+            accepted: vec![0; 4],
+            rollbacks: vec![0; 4],
+        };
+
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &CancelFlag::new(),
+            &mut driver,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(sched.generated(seq_ids[0]), &[1, 2, 3, 4]);
+        assert_eq!(sched.finish_reason(seq_ids[0]), Some(CoreFinish::Length));
+        assert_eq!(sched.generated(seq_ids[1]), &[2, 3]);
+        assert_eq!(sched.finish_reason(seq_ids[1]), Some(CoreFinish::Stop));
+        assert_eq!(sched.generated(seq_ids[2]), &[1, 2, 3]);
+        assert_eq!(sched.finish_reason(seq_ids[2]), Some(CoreFinish::Length));
+        assert_eq!(sched.generated(seq_ids[3]), &[5, 6]);
+        assert_eq!(sched.finish_reason(seq_ids[3]), Some(CoreFinish::Length));
+
+        assert_eq!(driver.proposed, vec![3, 2, 2, 1]);
+        assert_eq!(driver.accepted, vec![2, 2, 2, 1]);
+        assert_eq!(driver.rollbacks[0], 1, "slot 0 rejected 1 draft");
+        drop(driver);
+        assert_eq!(
+            mask0.accepted,
+            vec![1, 2, 3, 4],
+            "constraint state must match committed tokens only (rewound rejected draft 6)"
+        );
     }
 }
