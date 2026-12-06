@@ -615,7 +615,9 @@ pub fn load_variant(variant: Variant, spec: &LoadSpec) -> gen_core::Result<Box<d
         descriptor: descriptor_for(variant),
         engine: YueEngine::new(variant, assets, tier, stages)
             .with_stage1_residency(residency)
-            .with_stage1_residency_loader(Arc::new(crate::stage1::load_with_residency)),
+            .with_stage1_residency_loader(Arc::new(crate::stage1::load_with_residency))
+            .with_stage1_policy_loader(Arc::new(crate::stage1::load_with_residency_and_policy))
+            .with_stage2_policy_loader(Arc::new(crate::stage2::load_with_policy)),
     }))
 }
 
@@ -1113,5 +1115,89 @@ mod tests {
             ),
             Err(gen_core::Error::Unsupported(_))
         ));
+    }
+
+    /// OPT-19 (SW-7446) AC2: `DeferredMaterialization` and per-request host-streamed residency
+    /// always disable CUDA graphs on `YueEngine`, whereas eager resident loads default to `Auto`.
+    #[test]
+    fn deferred_load_shape_and_host_streaming_disable_cuda_graphs_on_yue_engine() {
+        use candle_audio::cuda_graph::CudaGraphPolicy;
+
+        let dir = PathBuf::from("/tmp/yue-policy");
+        let base_spec = LoadSpec::new(WeightsSource::Dir(dir.join("s1")))
+            .with_component(STAGE2_COMPONENT_ID, WeightsSource::Dir(dir.join("s2")))
+            .with_component(XCODEC_COMPONENT_ID, WeightsSource::Dir(dir.join("xc")));
+
+        let eager = load_with_stages(cot(), &base_spec, StageSet::stubs()).unwrap();
+        assert_eq!(eager.engine().cuda_graphs(), CudaGraphPolicy::Auto);
+        assert_eq!(
+            eager
+                .engine()
+                .effective_cuda_graphs(LayerResidency::Resident),
+            CudaGraphPolicy::Auto
+        );
+        assert_eq!(
+            eager
+                .engine()
+                .effective_cuda_graphs(LayerResidency::SINGLE_LAYER),
+            CudaGraphPolicy::Disabled
+        );
+
+        let deferred_spec = base_spec.with_load_shape(LoadShape::DeferredMaterialization);
+        let deferred = load_with_stages(cot(), &deferred_spec, StageSet::stubs()).unwrap();
+        assert_eq!(deferred.engine().cuda_graphs(), CudaGraphPolicy::Disabled);
+        assert_eq!(
+            deferred
+                .engine()
+                .effective_cuda_graphs(LayerResidency::Resident),
+            CudaGraphPolicy::Disabled
+        );
+
+        // An enclosing `cuda_graphs_scope(Some(false))` must be preserved throughout
+        // `YueEngine::render` when the engine policy is `Auto`.
+        let mut stages = StageSet::stubs();
+        let orig_s1 = stages.stage1.clone();
+        let orig_s2 = stages.stage2.clone();
+        let saw_s1_disabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_s2_disabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s1_flag = saw_s1_disabled.clone();
+        stages.stage1 = Arc::new(move |assets, tier| {
+            s1_flag.store(
+                !candle_llm::decode::cuda_graphs_default_for(true),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            (orig_s1)(assets, tier)
+        });
+        let s2_flag = saw_s2_disabled.clone();
+        stages.stage2 = Arc::new(move |assets, tier| {
+            s2_flag.store(
+                !candle_llm::decode::cuda_graphs_default_for(true),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            (orig_s2)(assets, tier)
+        });
+        let engine = YueEngine::new(
+            cot(),
+            Assets {
+                stage1: dir.join("s1"),
+                stage2: dir.join("s2"),
+                xcodec: dir.join("xc"),
+            },
+            None,
+            stages,
+        );
+        assert_eq!(engine.cuda_graphs(), CudaGraphPolicy::Auto);
+        let _outer_disabled = candle_llm::decode::cuda_graphs_scope(Some(false));
+        let req = crate::config::YueRequest::new("pop", "[verse]\nla la");
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        engine.render(&req, &cancel, &mut |_| {}).unwrap();
+        assert!(
+            saw_s1_disabled.load(std::sync::atomic::Ordering::SeqCst),
+            "YueEngine::render clobbered enclosing cuda_graphs_scope(Some(false)) in Stage 1"
+        );
+        assert!(
+            saw_s2_disabled.load(std::sync::atomic::Ordering::SeqCst),
+            "YueEngine::render clobbered enclosing cuda_graphs_scope(Some(false)) in Stage 2"
+        );
     }
 }

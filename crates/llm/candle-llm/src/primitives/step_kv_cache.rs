@@ -152,9 +152,15 @@ impl StepKvCache {
     /// `capacity` positions on the layer's own device — [`KvLayout::static_bytes`] of memory,
     /// allocated here, once. `capacity == 0` is [`Error::Msg`].
     pub fn preallocated(layout: &KvLayout, capacity: usize) -> Result<Self> {
-        if capacity == 0 {
+        Self::preallocated_batched(layout, 1, capacity)
+    }
+
+    /// [`Self::preallocated`] for `batch` uniform sequences sharing one preallocated static cache
+    /// (`batch >= 1`, `capacity >= 1`).
+    pub fn preallocated_batched(layout: &KvLayout, batch: usize, capacity: usize) -> Result<Self> {
+        if batch == 0 || capacity == 0 {
             return Err(Error::Msg(
-                "a static KV cache needs a capacity of at least one position".into(),
+                "a static KV cache needs positive batch size and capacity".into(),
             ));
         }
         let layers = layout
@@ -165,7 +171,7 @@ impl StepKvCache {
                     .map(|l| {
                         StaticKvCache::with_value_dim(
                             1,
-                            1,
+                            batch,
                             l.kv_heads,
                             l.key_dim,
                             l.value_dim,
@@ -180,7 +186,7 @@ impl StepKvCache {
         Ok(Self {
             backing: Backing::Static(layers),
             rope_delta: 0,
-            bytes_per_position: layout.bytes_per_position(),
+            bytes_per_position: layout.bytes_per_position().saturating_mul(batch),
             positions: None,
         })
     }
@@ -586,6 +592,110 @@ impl DecodeCache for StepKvCache {
     }
 }
 
+/// A `Send` wrapper over a non-paged [`StepKvCache`] (`Backing::Static` or `Backing::Growing`).
+///
+/// [`StepKvCache`] is `!Send` solely because its `Paged` variant holds `Rc<RefCell<BlockPool>>`.
+/// Audio/stage engines whose trait seams require `Send` (e.g. `Stage1Model: Send`,
+/// `Stage2Lm: Send`) only ever construct static preallocated caches. This wrapper enforces the
+/// non-paged invariant at construction and across every mutable borrow (scrubbing any unexpected
+/// paged replacement in a drop guard even across unwind), making `Send` sound.
+#[derive(Debug)]
+pub struct SendStaticStepKvCache(StepKvCache);
+
+// SAFETY: Every field of `StepKvCache` except `Backing::Paged(PagedKvCache)` is `Send`
+// (verified below at compile time). `SendStaticStepKvCache` can only be constructed from a
+// non-paged `StepKvCache` and restores a non-paged backing in `Guard::drop` if a closure ever
+// attempted to replace the inner cache with a paged one.
+unsafe impl Send for SendStaticStepKvCache {}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<ContiguousKvCache>();
+    assert_send::<Vec<Option<StaticKvCache>>>();
+    assert_send::<Option<DevicePositions>>();
+    assert_send::<SendStaticStepKvCache>();
+};
+
+impl SendStaticStepKvCache {
+    /// Wrap a non-paged [`StepKvCache`]. Fails with [`Error::Unsupported`] if `cache` is paged.
+    pub fn try_new(cache: StepKvCache) -> Result<Self> {
+        if cache.as_paged().is_some() {
+            return Err(Error::Unsupported(
+                "SendStaticStepKvCache cannot wrap a paged KV cache".into(),
+            ));
+        }
+        Ok(Self(cache))
+    }
+
+    /// Borrow the underlying [`StepKvCache`] read-only.
+    pub fn as_step(&self) -> &StepKvCache {
+        &self.0
+    }
+
+    /// Run `f` with mutable access to the underlying [`StepKvCache`], guaranteeing the non-paged
+    /// invariant holds when `f` returns or unwinds.
+    pub fn with_step_mut<R>(&mut self, f: impl FnOnce(&mut StepKvCache) -> R) -> R {
+        struct NonPagedGuard<'a>(&'a mut StepKvCache);
+        impl Drop for NonPagedGuard<'_> {
+            fn drop(&mut self) {
+                if matches!(self.0.backing, Backing::Paged(_)) {
+                    self.0.backing = Backing::Static(Vec::new());
+                    self.0.positions = None;
+                }
+            }
+        }
+        let guard = NonPagedGuard(&mut self.0);
+        f(guard.0)
+    }
+
+    /// Preallocated KV capacity in positions, if backed by static layers.
+    pub fn kv_capacity(&self) -> Option<usize> {
+        self.0.kv_capacity()
+    }
+}
+
+impl DecodeCache for SendStaticStepKvCache {
+    fn len(&self) -> i32 {
+        DecodeCache::len(&self.0)
+    }
+
+    fn can_take_back(&self, tokens: usize) -> bool {
+        self.0.can_take_back(tokens)
+    }
+
+    fn rollback_to(&mut self, n: i32) -> Result<()> {
+        self.0.rollback_to(n)
+    }
+
+    fn reset(&mut self) {
+        DecodeCache::reset(&mut self.0);
+    }
+
+    fn memory(&self) -> CacheMemory {
+        self.0.memory()
+    }
+
+    fn kv_kind(&self) -> KvCacheKind {
+        self.0.kv_kind()
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        self.0.graph_support()
+    }
+
+    fn stage_positions(&mut self) -> Result<()> {
+        self.0.stage_positions()
+    }
+
+    fn replay_advance(&mut self, n: usize) -> Result<()> {
+        self.0.replay_advance(n)
+    }
+
+    fn graph_identity(&self) -> usize {
+        self.0.graph_identity()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +1043,43 @@ mod tests {
             paged.memory().live_bytes,
             paged.as_paged().unwrap().reserved_tokens() * uniform.bytes_per_position()
         );
+    }
+
+    #[test]
+    fn send_static_step_kv_cache_wraps_static_and_refuses_paged() {
+        let uniform = KvLayout {
+            layers: vec![
+                Some(LayerKvShape {
+                    kv_heads: 2,
+                    key_dim: 4,
+                    value_dim: 4,
+                    device: Device::Cpu,
+                });
+                2
+            ],
+            dtype: DType::F32,
+        };
+        let paged = StepKvCache::paged(PagedKvCache::new(2, 4), &uniform);
+        assert!(matches!(
+            SendStaticStepKvCache::try_new(paged),
+            Err(Error::Unsupported(_))
+        ));
+
+        let batched = StepKvCache::preallocated_batched(&uniform, 2, 16)
+            .unwrap()
+            .with_device_positions()
+            .unwrap();
+        let mut send_cache = SendStaticStepKvCache::try_new(batched).unwrap();
+        assert_eq!(send_cache.kv_capacity(), Some(16));
+        assert_eq!(send_cache.len(), 0);
+        assert_eq!(send_cache.kv_kind(), KvCacheKind::Static);
+        let id_before = send_cache.graph_identity();
+        send_cache.replay_advance(3).unwrap();
+        assert_eq!(send_cache.len(), 3);
+        send_cache.rollback_to(1).unwrap();
+        assert_eq!(send_cache.len(), 1);
+        assert_eq!(send_cache.graph_identity(), id_before);
+        DecodeCache::reset(&mut send_cache);
+        assert_eq!(send_cache.len(), 0);
     }
 }

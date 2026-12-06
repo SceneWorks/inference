@@ -23,12 +23,13 @@
 //! flag is also checked before every stage load and handed to every later stage. Progress is
 //! reported per lyric segment ([`YueEvent`]).
 
+use candle_audio::cuda_graph::CudaGraphPolicy;
 use candle_audio::gen_core::{self, CancelFlag};
 
 use crate::config::{Assets, Tier, Variant, YueRequest};
 use crate::splice::{SplicedMix, TrackPair};
 use crate::stage1::{LayerResidency, SegmentStart, Stage1Step};
-use crate::stages::{Stage1ResidencyLoader, StageSet};
+use crate::stages::{Stage1PolicyLoader, Stage1ResidencyLoader, Stage2PolicyLoader, StageSet};
 use crate::tokenizer::PromptInput;
 use crate::tokens::{split_raw_output, TrackCodes, CODEBOOK_SIZE, EOA};
 use crate::vocoder::Track;
@@ -106,7 +107,10 @@ pub struct YueEngine {
     tier: Option<Tier>,
     stages: StageSet,
     stage1_residency: LayerResidency,
+    cuda_graphs: CudaGraphPolicy,
     stage1_residency_loader: Option<Stage1ResidencyLoader>,
+    stage1_policy_loader: Option<Stage1PolicyLoader>,
+    stage2_policy_loader: Option<Stage2PolicyLoader>,
 }
 
 impl std::fmt::Debug for YueEngine {
@@ -117,6 +121,7 @@ impl std::fmt::Debug for YueEngine {
             .field("tier", &self.tier)
             .field("stages", &self.stages)
             .field("stage1_residency", &self.stage1_residency)
+            .field("cuda_graphs", &self.cuda_graphs)
             .finish_non_exhaustive()
     }
 }
@@ -144,13 +149,27 @@ impl YueEngine {
             tier,
             stages,
             stage1_residency: LayerResidency::Resident,
+            cuda_graphs: CudaGraphPolicy::Auto,
             stage1_residency_loader: None,
+            stage1_policy_loader: None,
+            stage2_policy_loader: None,
         }
     }
 
     /// Configure the default stage-1 [`LayerResidency`] used by [`Self::render`] (`OPT-20`).
     pub fn with_stage1_residency(mut self, residency: LayerResidency) -> Self {
         self.stage1_residency = residency;
+        if residency.is_host_streamed() {
+            self.cuda_graphs = CudaGraphPolicy::Disabled;
+        }
+        self
+    }
+
+    /// Configure the E11 droppable-rung [`CudaGraphPolicy`] for Stage 1 and Stage 2 AR decode
+    /// (`OPT-19`, `SW-7446`). Host-streamed stage-1 renders always force
+    /// [`CudaGraphPolicy::Disabled`].
+    pub fn with_cuda_graphs(mut self, policy: CudaGraphPolicy) -> Self {
+        self.cuda_graphs = policy;
         self
     }
 
@@ -161,9 +180,37 @@ impl YueEngine {
         self
     }
 
+    /// Install a residency- and CUDA-graph-policy-aware stage-1 loader (`OPT-19` × `OPT-20`).
+    pub fn with_stage1_policy_loader(mut self, loader: Stage1PolicyLoader) -> Self {
+        self.stage1_policy_loader = Some(loader);
+        self
+    }
+
+    /// Install a CUDA-graph-policy-aware stage-2 loader (`OPT-19`).
+    pub fn with_stage2_policy_loader(mut self, loader: Stage2PolicyLoader) -> Self {
+        self.stage2_policy_loader = Some(loader);
+        self
+    }
+
     /// The engine's default stage-1 layer residency policy.
     pub fn stage1_residency(&self) -> LayerResidency {
         self.stage1_residency
+    }
+
+    /// The engine's configured E11 droppable-rung CUDA-graph policy (`OPT-19`).
+    pub fn cuda_graphs(&self) -> CudaGraphPolicy {
+        self.cuda_graphs
+    }
+
+    /// Effective E11 droppable-rung CUDA-graph policy for one render with `stage1_residency`:
+    /// host-streamed renders (`OPT-20` optimized composition) always disable CUDA graphs so zero
+    /// graph workspace or param-cache bytes are reserved.
+    pub fn effective_cuda_graphs(&self, stage1_residency: LayerResidency) -> CudaGraphPolicy {
+        if stage1_residency.is_host_streamed() {
+            CudaGraphPolicy::Disabled
+        } else {
+            self.cuda_graphs
+        }
     }
 
     /// The stage-1 variant.
@@ -237,16 +284,33 @@ impl YueEngine {
         // Stage 1: segment-by-segment codebook-0 decode, cancel checked before every step.
         // Thread the unified CancelFlag into stage-1 `candle-llm` weight loading via the shared
         // load-cancel guard so mid-load cancels abort promptly too.
+        let effective_cuda_graphs = self.effective_cuda_graphs(stage1_residency);
         check_cancel(cancel)?;
         let mut stage1 = {
+            let _graph_scope = effective_cuda_graphs
+                .is_disabled()
+                .then(|| candle_llm::decode::cuda_graphs_scope(Some(false)));
             let _load_cancel = candle_llm::core_llm::install_load_cancel(Some(cancel.clone()));
-            match &self.stage1_residency_loader {
-                Some(loader) => (loader)(&self.assets, self.tier, stage1_residency)?,
-                None => (s.stage1)(&self.assets, self.tier)?,
+            if let Some(loader) = &self.stage1_policy_loader {
+                (loader)(
+                    &self.assets,
+                    self.tier,
+                    stage1_residency,
+                    effective_cuda_graphs,
+                )?
+            } else if let Some(loader) = &self.stage1_residency_loader {
+                (loader)(&self.assets, self.tier, stage1_residency)?
+            } else {
+                (s.stage1)(&self.assets, self.tier)?
             }
         };
         on_event(YueEvent::StageLoaded(Stage::Stage1));
-        let segments = self.run_stage1(stage1.as_mut(), req, &prompt, total, cancel, on_event);
+        let segments = {
+            let _graph_scope = effective_cuda_graphs
+                .is_disabled()
+                .then(|| candle_llm::decode::cuda_graphs_scope(Some(false)));
+            self.run_stage1(stage1.as_mut(), req, &prompt, total, cancel, on_event)
+        };
         release(Stage::Stage1, stage1, on_event);
         let tracks = stage1_tracks(&prompt, &segments?)
             .map_err(|e| gen_core::Error::Msg(format!("{id}: {e}")))?;
@@ -272,25 +336,38 @@ impl YueEngine {
         // Stage 2: upsample each track to the full codebook grid.
         check_cancel(cancel)?;
         let mut stage2 = {
+            let _graph_scope = effective_cuda_graphs
+                .is_disabled()
+                .then(|| candle_llm::decode::cuda_graphs_scope(Some(false)));
             let _load_cancel = candle_llm::core_llm::install_load_cancel(Some(cancel.clone()));
-            (s.stage2)(&self.assets, self.tier)?
+            if let Some(loader) = &self.stage2_policy_loader {
+                (loader)(&self.assets, self.tier, effective_cuda_graphs)?
+            } else {
+                (s.stage2)(&self.assets, self.tier)?
+            }
         };
         on_event(YueEvent::StageLoaded(Stage::Stage2));
-        let grids = (|| {
-            let mut out = Vec::with_capacity(2);
-            for (track, cb0) in [
-                (Track::Vocals, &tracks.vocals),
-                (Track::Instrumental, &tracks.instrumental),
-            ] {
-                check_cancel(cancel)?;
-                let grid = stage2.upsample(cb0, cancel)?;
-                grid.check_against(cb0)
-                    .map_err(|e| gen_core::Error::Msg(format!("{id}: stage 2 {track:?}: {e}")))?;
-                on_event(YueEvent::TrackUpsampled(track));
-                out.push(grid);
-            }
-            Ok::<_, gen_core::Error>(out)
-        })();
+        let grids = {
+            let _graph_scope = effective_cuda_graphs
+                .is_disabled()
+                .then(|| candle_llm::decode::cuda_graphs_scope(Some(false)));
+            (|| {
+                let mut out = Vec::with_capacity(2);
+                for (track, cb0) in [
+                    (Track::Vocals, &tracks.vocals),
+                    (Track::Instrumental, &tracks.instrumental),
+                ] {
+                    check_cancel(cancel)?;
+                    let grid = stage2.upsample(cb0, cancel)?;
+                    grid.check_against(cb0).map_err(|e| {
+                        gen_core::Error::Msg(format!("{id}: stage 2 {track:?}: {e}"))
+                    })?;
+                    on_event(YueEvent::TrackUpsampled(track));
+                    out.push(grid);
+                }
+                Ok::<_, gen_core::Error>(out)
+            })()
+        };
         release(Stage::Stage2, stage2, on_event);
         let grids = grids?;
 

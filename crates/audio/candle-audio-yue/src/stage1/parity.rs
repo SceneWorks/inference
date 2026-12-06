@@ -1040,3 +1040,322 @@ fn streamed_stage1_decode_matches_resident_and_bounds_device_weight_peak() {
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED stage1::parity::streamed_stage1_decode_matches_resident_and_bounds_device_weight_peak");
 }
+
+/// OPT-19 (SW-7446) AC1/AC2 portable synthetic parity proof: drives YuE Stage 1's `B=1`
+/// (`Stage1B1GraphModel`) and batched `B=2` CFG (`Stage1CfgGraphModel` /
+/// `CausalLm::decode_logits_cfg_device_step`) adapters through `candle-llm`'s `GraphRunner`,
+/// matching eager `CausalLm::decode_logits` logits within `1e-4`, and verifies off-CUDA /
+/// `HostStreamed` `Stage1Lm` skips CUDA graphs with zero workspace bytes.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn cuda_graph_device_step_b1_and_cfg_match_eager_logits() {
+    use candle_audio::cuda_graph::CudaGraphPolicy;
+    use candle_llm::decode::{GraphRunner, StepModel, StepRequest};
+    use candle_llm::primitives::{DecodeCache, KvCache, SendStaticStepKvCache, StaticKvCache};
+
+    use super::lm::{Stage1B1GraphModel, Stage1CfgGraphCache, Stage1CfgGraphModel};
+
+    let fx = fixture();
+    let model = tiny_model(&fx);
+    let prompt = &prompts(&fx)[0];
+    let step_tokens = [
+        CODEC_OFFSET + 3,
+        CODEC_OFFSET + 17,
+        CODEC_OFFSET + 42,
+        CODEC_OFFSET + 5,
+    ];
+    let capacity = prompt.len() + step_tokens.len() + 2;
+
+    // 1. B=1: `Stage1B1GraphModel` + `GraphRunner` vs eager `StaticKvCache` + `decode_logits`.
+    let layout = model.kv_layout();
+    let shape = layout.layers.iter().flatten().next().unwrap();
+    let mut eager_b1 = StaticKvCache::with_value_dim(
+        layout.layers.len(),
+        1,
+        shape.kv_heads,
+        shape.key_dim,
+        shape.value_dim,
+        capacity,
+        layout.dtype,
+        &shape.device,
+    )
+    .unwrap();
+    let prompt_ids = Tensor::from_vec(prompt.clone(), (1, prompt.len()), &Device::Cpu).unwrap();
+    let _ = model
+        .decode_logits(&prompt_ids, &mut eager_b1 as &mut dyn KvCache, 0)
+        .unwrap();
+
+    let mut graph_b1 = SendStaticStepKvCache::try_new(
+        model
+            .new_static_cache(capacity)
+            .unwrap()
+            .with_device_positions()
+            .unwrap(),
+    )
+    .unwrap();
+    let b1_model = Stage1B1GraphModel(&model);
+    let prompt_i32: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+    let _ = b1_model
+        .forward_step(&mut graph_b1, StepRequest::last(&prompt_i32).as_prefill())
+        .unwrap();
+    let b1_runner = GraphRunner::new(&b1_model);
+    for (i, &tok) in step_tokens.iter().enumerate() {
+        let pos = prompt.len() as i32 + i as i32;
+        let ids = Tensor::from_vec(vec![tok], (1, 1), &Device::Cpu).unwrap();
+        let want = model
+            .decode_logits(&ids, &mut eager_b1 as &mut dyn KvCache, pos)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        let got = b1_runner
+            .forward_step(&mut graph_b1, StepRequest::last(&[tok as i32]))
+            .unwrap()
+            .logits
+            .to_vec2::<f32>()
+            .unwrap();
+        let max_diff = want[0]
+            .iter()
+            .zip(&got[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "Stage 1 B=1 step {i} logits diverged: max |Δ| = {max_diff}"
+        );
+    }
+
+    // 2. B=2 CFG: `Stage1CfgGraphModel` + `GraphRunner` vs independent eager pos & neg caches
+    //    (pos prefilled on full `prompt`, neg prefilled on `prompt[last]` only).
+    let mut eager_pos = StaticKvCache::with_value_dim(
+        layout.layers.len(),
+        1,
+        shape.kv_heads,
+        shape.key_dim,
+        shape.value_dim,
+        capacity,
+        layout.dtype,
+        &shape.device,
+    )
+    .unwrap();
+    let mut eager_neg = StaticKvCache::with_value_dim(
+        layout.layers.len(),
+        1,
+        shape.kv_heads,
+        shape.key_dim,
+        shape.value_dim,
+        capacity,
+        layout.dtype,
+        &shape.device,
+    )
+    .unwrap();
+    let _ = model
+        .decode_logits(&prompt_ids, &mut eager_pos as &mut dyn KvCache, 0)
+        .unwrap();
+    let last_prompt = *prompt.last().unwrap();
+    let neg_prompt_ids = Tensor::from_vec(vec![last_prompt], (1, 1), &Device::Cpu).unwrap();
+    let _ = model
+        .decode_logits(&neg_prompt_ids, &mut eager_neg as &mut dyn KvCache, 0)
+        .unwrap();
+
+    let mut g_pos = SendStaticStepKvCache::try_new(
+        model
+            .new_static_cache(capacity)
+            .unwrap()
+            .with_device_positions()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut g_neg = SendStaticStepKvCache::try_new(
+        model
+            .new_static_cache(capacity)
+            .unwrap()
+            .with_device_positions()
+            .unwrap(),
+    )
+    .unwrap();
+    let _ = b1_model
+        .forward_step(&mut g_pos, StepRequest::last(&prompt_i32).as_prefill())
+        .unwrap();
+    let _ = b1_model
+        .forward_step(
+            &mut g_neg,
+            StepRequest::last(&[last_prompt as i32]).as_prefill(),
+        )
+        .unwrap();
+    let mut cfg_cache = Stage1CfgGraphCache::new(g_pos, g_neg, &Device::Cpu).unwrap();
+    let cfg_model = Stage1CfgGraphModel(&model);
+    let cfg_runner = GraphRunner::new(&cfg_model);
+    for (i, &tok) in step_tokens.iter().enumerate() {
+        let pos_off = prompt.len() as i32 + i as i32;
+        let neg_off = 1 + i as i32;
+        let ids = Tensor::from_vec(vec![tok], (1, 1), &Device::Cpu).unwrap();
+        let want_pos = model
+            .decode_logits(&ids, &mut eager_pos as &mut dyn KvCache, pos_off)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        let want_neg = model
+            .decode_logits(&ids, &mut eager_neg as &mut dyn KvCache, neg_off)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        let got = cfg_runner
+            .forward_step(&mut cfg_cache, StepRequest::last(&[tok as i32]))
+            .unwrap()
+            .logits
+            .to_vec2::<f32>()
+            .unwrap();
+        for (branch, want, got_row) in [
+            ("pos", &want_pos[0], &got[0]),
+            ("neg", &want_neg[0], &got[1]),
+        ] {
+            let max_diff = want
+                .iter()
+                .zip(got_row)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "Stage 1 B=2 CFG step {i} {branch} logits diverged: max |Δ| = {max_diff}"
+            );
+        }
+    }
+    assert_eq!(cfg_cache.len(), (prompt.len() + step_tokens.len()) as i32);
+
+    // 3. Full `Stage1Lm` on CPU skips CUDA graphs cleanly with zero workspace bytes.
+    let guided = decode_config(&fx["runs"]["budgetOnly"]["decode"], true);
+    let mut lm_auto = Stage1Lm::from_model(tiny_model(&fx))
+        .unwrap()
+        .with_cuda_graphs(CudaGraphPolicy::Auto);
+    let mut lm_off = Stage1Lm::from_model(tiny_model(&fx))
+        .unwrap()
+        .with_cuda_graphs(CudaGraphPolicy::Disabled);
+    let r_auto = render(&mut lm_auto, &prompts(&fx), &guided, seed(&fx));
+    let r_off = render(&mut lm_off, &prompts(&fx), &guided, seed(&fx));
+    assert_eq!(r_auto.segments, r_off.segments);
+    assert!(!lm_auto.last_cuda_graph_plan().unwrap().engaged());
+    assert_eq!(lm_auto.cuda_graph_workspace_bytes(), 0);
+    assert_eq!(lm_auto.captured_cuda_graphs(), 0);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED stage1::parity::cuda_graph_device_step_b1_and_cfg_match_eager_logits");
+}
+
+/// OPT-19 (SW-7446) AC1/AC2 CUDA capture & replay proof for YuE Stage 1 (B=1 and B=2 CFG).
+#[cfg(feature = "cuda")]
+mod cuda {
+    use super::*;
+    use candle_audio::cuda_graph::CudaGraphPolicy;
+
+    fn tiny_model_on(fx: &Value, device: &Device) -> CausalLm {
+        let weights = Weights::from_map(tiny_tensors(fx, device), device.clone());
+        let cfg = ModelConfig::from_json(&fx["config"]).unwrap();
+        let dtype = candle_llm::compute_dtype(device);
+        CausalLm::from_weights_dtype(&weights, "", cfg, None, dtype).unwrap()
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn cuda_graph_capture_and_replay_stage1_b1_and_cfg_match_eager_on_cuda() {
+        let _scope = candle_llm::decode::cuda_graphs_scope(Some(true));
+        let device = candle_llm::select_device().expect("CUDA own-stream device");
+        assert!(device.is_cuda(), "expected CUDA device, got {device:?}");
+
+        let fx = fixture();
+        let prompts = prompts(&fx);
+        let seed = seed(&fx);
+        // Bar `<EOA>` across all 8 steps (`min_new_tokens = 8`) so WarmUp + Capture + VerifyReplay
+        // + Replays always execute, and use greedy decoding (`temperature = 0.0`) alongside direct
+        // per-step score comparisons (`< 1e-2`) so BF16 rounding cannot trigger a stochastic flake.
+        let mut guided = decode_config(&fx["runs"]["budgetOnly"]["decode"], true);
+        guided.max_new_tokens = 8;
+        guided.min_new_tokens = 8;
+        guided.temperature = 0.0;
+        let mut unguided = decode_config(&fx["runs"]["budgetOnly"]["decode"], false);
+        unguided.max_new_tokens = 8;
+        unguided.min_new_tokens = 8;
+        unguided.temperature = 0.0;
+
+        for (label, cfg) in [("b1", &unguided), ("cfg_b2", &guided)] {
+            let mut eager = Stage1Lm::from_model(tiny_model_on(&fx, &device))
+                .unwrap()
+                .with_cuda_graphs(CudaGraphPolicy::Disabled);
+            eager.record_step_scores = true;
+            let mut graphed = Stage1Lm::from_model(tiny_model_on(&fx, &device))
+                .unwrap()
+                .with_cuda_graphs(CudaGraphPolicy::Auto)
+                .with_cuda_graph_budget(Some(512 * 1024 * 1024));
+            graphed.record_step_scores = true;
+            let r_eager = render(&mut eager, &prompts, cfg, seed);
+            let r_graph = render(&mut graphed, &prompts, cfg, seed);
+
+            assert!(
+                graphed.last_cuda_graph_plan().unwrap().engaged(),
+                "{label}: expected CUDA graph engaged"
+            );
+            assert!(
+                graphed.captured_cuda_graphs() >= 1,
+                "{label}: expected >= 1 captured graph"
+            );
+            assert!(
+                r_graph.segments.iter().all(|s| s.len() == 9),
+                "{label}: expected 8 generated tokens + forced <EOA> per segment"
+            );
+            assert_eq!(
+                graphed.step_scores.len(),
+                eager.step_scores.len(),
+                "{label}: step score count mismatch"
+            );
+            assert_eq!(
+                graphed.step_scores.len(),
+                prompts.len() * 8,
+                "{label}: expected 8 recorded decode steps per segment"
+            );
+            for (step, (g, e)) in graphed
+                .step_scores
+                .iter()
+                .zip(&eager.step_scores)
+                .enumerate()
+            {
+                let max_diff = g
+                    .iter()
+                    .zip(e)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-2,
+                    "{label} step {step}: graphed scores diverged from eager: max |Δ| = {max_diff}"
+                );
+            }
+            assert_eq!(
+                r_graph.segments, r_eager.segments,
+                "{label}: tokens diverged"
+            );
+            assert_eq!(eager.cuda_graph_workspace_bytes(), 0, "{label}");
+
+            // Tight budget skips cleanly with zero workspace bytes.
+            let mut tight = Stage1Lm::from_model(tiny_model_on(&fx, &device))
+                .unwrap()
+                .with_cuda_graphs(CudaGraphPolicy::Auto)
+                .with_cuda_graph_budget(Some(1));
+            let r_tight = render(&mut tight, &prompts, cfg, seed);
+            assert!(!tight.last_cuda_graph_plan().unwrap().engaged(), "{label}");
+            assert_eq!(tight.cuda_graph_workspace_bytes(), 0, "{label}");
+            assert_eq!(tight.captured_cuda_graphs(), 0, "{label}");
+            assert_eq!(r_tight.segments, r_eager.segments, "{label}");
+        }
+
+        // HostStreamed optimized composition skips cleanly with zero workspace bytes.
+        let mut streamed = Stage1Lm::from_model(tiny_model(&fx))
+            .unwrap()
+            .with_host_streaming_on_device(&device, 1)
+            .unwrap();
+        let _ = render(&mut streamed, &prompts, &guided, seed);
+        assert!(!streamed.last_cuda_graph_plan().unwrap().engaged());
+        assert_eq!(streamed.cuda_graph_workspace_bytes(), 0);
+        assert_eq!(streamed.captured_cuda_graphs(), 0);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED stage1::parity::cuda::cuda_graph_capture_and_replay_stage1_b1_and_cfg_match_eager_on_cuda");
+    }
+}

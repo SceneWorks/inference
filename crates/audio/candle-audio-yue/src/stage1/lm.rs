@@ -38,16 +38,27 @@
 //! 4. **End**: a sampled `<EOA>` ends the segment; when the engine's budget ends it instead,
 //!    [`Stage1Model::end_segment`] appends the forced `<EOA>`.
 
+use std::cell::Cell;
 use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, DeviceLocation, Tensor};
+use candle_audio::cuda_graph::{
+    plan_cuda_graph_decode, resolve_cuda_graph_budget, CudaGraphGeometry, CudaGraphPlan,
+    CudaGraphPlanRequest, CudaGraphPolicy,
+};
 use candle_audio::gen_core;
 use candle_llm::core_llm;
-use candle_llm::primitives::kv_cache::{KvCache, StaticKvCache};
+use candle_llm::decode::{
+    cuda_graphs_default_for, cuda_graphs_scope, GraphRunner, GraphState, StepModel, StepOutput,
+    StepRequest,
+};
+use candle_llm::primitives::decode_cache::{CacheMemory, DecodeCache};
+use candle_llm::primitives::kv_cache::{storage_address, KvCache, KvCacheKind, StaticKvCache};
 use candle_llm::primitives::projection::QuantSpec;
 use candle_llm::primitives::sampler::{
     logits_rows_host, sample_row_host, SamplingParams, SplitMix64,
 };
+use candle_llm::primitives::step_kv_cache::SendStaticStepKvCache;
 use candle_llm::primitives::weights::Weights;
 use candle_llm::{CausalLm, EncoderLoadOptions, LlamaProvider, ModelConfig};
 
@@ -536,6 +547,266 @@ struct Segment {
     logits: Option<Tensor>,
 }
 
+/// [`StepModel`] adapter driving `B=1` [`CausalLm`] decode over a `Send` [`SendStaticStepKvCache`]
+/// through `candle-llm`'s [`GraphRunner`].
+pub(crate) struct Stage1B1GraphModel<'a>(pub(crate) &'a CausalLm);
+
+impl StepModel for Stage1B1GraphModel<'_> {
+    type Cache = SendStaticStepKvCache;
+
+    fn new_cache(&self) -> SendStaticStepKvCache {
+        let cache = self
+            .0
+            .new_static_cache(1)
+            .expect("minimum stage-1 B=1 static cache");
+        SendStaticStepKvCache::try_new(cache).expect("static cache is non-paged")
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        self.0.graph_support()
+    }
+
+    fn device(&self) -> &Device {
+        self.0.device()
+    }
+
+    fn vocab_size(&self) -> usize {
+        usize::try_from(self.0.config().vocab_size).unwrap_or(0)
+    }
+
+    fn forward_step(
+        &self,
+        cache: &mut SendStaticStepKvCache,
+        request: StepRequest<'_>,
+    ) -> candle_llm::error::Result<StepOutput> {
+        cache.with_step_mut(|inner| self.0.forward_step(inner, request))
+    }
+}
+
+/// Batched `B=2` CFG [`DecodeCache`] for YuE stage-1 CUDA-graph AR decode (`OPT-19`, `SW-7446`),
+/// pairing one `B=1` conditional [`SendStaticStepKvCache`] (`pos`) with one `B=1` unconditional
+/// [`SendStaticStepKvCache`] (`neg`, reset at each segment boundary to attend only
+/// `window[uncond_start..]`) plus a fixed-address `[2]` `f32` device RoPE-position pair staged
+/// outside capture.
+pub(crate) struct Stage1CfgGraphCache {
+    pub(crate) pos: SendStaticStepKvCache,
+    pub(crate) neg: SendStaticStepKvCache,
+    pub(crate) cfg_rope_pos: Tensor,
+    staged_cfg_rope: Cell<Option<(i32, i32)>>,
+}
+
+impl Stage1CfgGraphCache {
+    pub(crate) fn new(
+        pos: SendStaticStepKvCache,
+        neg: SendStaticStepKvCache,
+        device: &Device,
+    ) -> candle_llm::error::Result<Self> {
+        Ok(Self {
+            pos,
+            neg,
+            cfg_rope_pos: Tensor::zeros(2, DType::F32, device)?,
+            staged_cfg_rope: Cell::new(None),
+        })
+    }
+}
+
+impl DecodeCache for Stage1CfgGraphCache {
+    fn len(&self) -> i32 {
+        self.pos.len()
+    }
+
+    fn rollback_to(&mut self, n: i32) -> candle_llm::error::Result<()> {
+        let pos_len = self.pos.len();
+        if n < 0 || n > pos_len {
+            return Err(candle_llm::error::Error::Msg(format!(
+                "Stage1CfgGraphCache: cannot roll back positive cache to {n} from {pos_len}"
+            )));
+        }
+        let delta = pos_len - n;
+        let neg_len = self.neg.len();
+        let neg_target = neg_len - delta;
+        if neg_target < 0 {
+            return Err(candle_llm::error::Error::Msg(format!(
+                "Stage1CfgGraphCache: cannot roll back negative cache by {delta} from {neg_len}"
+            )));
+        }
+        self.pos.rollback_to(n)?;
+        self.neg.rollback_to(neg_target)?;
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        DecodeCache::reset(&mut self.pos);
+        DecodeCache::reset(&mut self.neg);
+        self.staged_cfg_rope.set(None);
+    }
+
+    fn memory(&self) -> CacheMemory {
+        let pm = self.pos.memory();
+        let nm = self.neg.memory();
+        CacheMemory {
+            live_bytes: pm
+                .live_bytes
+                .saturating_add(nm.live_bytes)
+                .saturating_add(8),
+            checkpoint_bytes: pm.checkpoint_bytes.saturating_add(nm.checkpoint_bytes),
+        }
+    }
+
+    fn kv_kind(&self) -> KvCacheKind {
+        KvCacheKind::Static
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        self.pos.graph_support()?;
+        self.neg.graph_support()
+    }
+
+    fn stage_positions(&mut self) -> candle_llm::error::Result<()> {
+        if candle_llm::decode::graph::capturing() {
+            return Ok(());
+        }
+        let pos_len = self.pos.len();
+        let neg_len = self.neg.len();
+        self.pos.stage_positions()?;
+        self.neg.stage_positions()?;
+        if self.staged_cfg_rope.get() != Some((pos_len, neg_len)) {
+            self.staged_cfg_rope.set(None);
+            let pair = Tensor::from_vec(
+                vec![pos_len as f32, neg_len as f32],
+                2,
+                self.cfg_rope_pos.device(),
+            )?;
+            self.cfg_rope_pos.slice_set(&pair, 0, 0)?;
+            self.staged_cfg_rope.set(Some((pos_len, neg_len)));
+        }
+        Ok(())
+    }
+
+    fn replay_advance(&mut self, n: usize) -> candle_llm::error::Result<()> {
+        if let Some(cap) = self.pos.kv_capacity() {
+            if self.pos.len() as usize + n > cap {
+                return Err(candle_llm::error::Error::KvCapacityExceeded {
+                    requested: self.pos.len() as usize + n,
+                    capacity: cap,
+                });
+            }
+        }
+        if let Some(cap) = self.neg.kv_capacity() {
+            if self.neg.len() as usize + n > cap {
+                return Err(candle_llm::error::Error::KvCapacityExceeded {
+                    requested: self.neg.len() as usize + n,
+                    capacity: cap,
+                });
+            }
+        }
+        self.pos.replay_advance(n)?;
+        self.neg.replay_advance(n)?;
+        Ok(())
+    }
+
+    fn graph_identity(&self) -> usize {
+        let mut id = self as *const Self as usize;
+        id = id.rotate_left(7) ^ self.pos.graph_identity();
+        id = id.rotate_left(7) ^ self.neg.graph_identity();
+        if let Ok(addr) = storage_address(&self.cfg_rope_pos) {
+            id = id.rotate_left(7) ^ addr;
+        }
+        id
+    }
+}
+
+/// [`StepModel`] adapter driving batched `B=2` CFG [`CausalLm::decode_logits_cfg_device_step`]
+/// through `candle-llm`'s [`GraphRunner`].
+pub(crate) struct Stage1CfgGraphModel<'a>(pub(crate) &'a CausalLm);
+
+impl StepModel for Stage1CfgGraphModel<'_> {
+    type Cache = Stage1CfgGraphCache;
+
+    fn new_cache(&self) -> Stage1CfgGraphCache {
+        let pos = SendStaticStepKvCache::try_new(
+            self.0
+                .new_static_cache(1)
+                .expect("minimum stage-1 positive static cache"),
+        )
+        .expect("static cache is non-paged");
+        let neg = SendStaticStepKvCache::try_new(
+            self.0
+                .new_static_cache(1)
+                .expect("minimum stage-1 negative static cache"),
+        )
+        .expect("static cache is non-paged");
+        Stage1CfgGraphCache::new(pos, neg, self.0.device()).expect("stage-1 CFG device positions")
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        self.0.graph_support()
+    }
+
+    fn device(&self) -> &Device {
+        self.0.device()
+    }
+
+    fn vocab_size(&self) -> usize {
+        usize::try_from(self.0.config().vocab_size).unwrap_or(0)
+    }
+
+    fn forward_step(
+        &self,
+        cache: &mut Stage1CfgGraphCache,
+        request: StepRequest<'_>,
+    ) -> candle_llm::error::Result<StepOutput> {
+        if request.len()? != 1 {
+            return Err(candle_llm::error::Error::Msg(format!(
+                "Stage1CfgGraphModel expects 1 token per step, got {}",
+                request.len()?
+            )));
+        }
+        cache.stage_positions()?;
+        let ids = request.tokens.ids(self.0.device())?.repeat((2, 1))?;
+        let cfg_rope_pos = &cache.cfg_rope_pos;
+        let Stage1CfgGraphCache { pos, neg, .. } = cache;
+        let logits = pos.with_step_mut(|pos_step| {
+            neg.with_step_mut(|neg_step| {
+                self.0
+                    .decode_logits_cfg_device_step(&ids, pos_step, neg_step, cfg_rope_pos)
+            })
+        })?;
+        Ok(StepOutput {
+            logits,
+            hidden: None,
+        })
+    }
+}
+
+fn effective_cuda_graph_budget(
+    device: &Device,
+    explicit: Option<u64>,
+    pending_kv_bytes: u64,
+) -> Option<u64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let override_bytes = load_memory_budget().ok().flatten();
+    #[cfg(feature = "cuda")]
+    let live_free = if device.is_cuda() {
+        device.as_cuda_device().ok().and_then(|d| {
+            let context = d.cuda_stream().context();
+            context.bind_to_thread().ok()?;
+            let (free, _total) = context.mem_get_info().ok()?;
+            Some(free as u64)
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let live_free: Option<u64> = {
+        let _ = device;
+        None
+    };
+    resolve_cuda_graph_budget(explicit, override_bytes, live_free, pending_kv_bytes)
+}
+
 /// The candle-llm driven stage 1 (see the module docs).
 pub struct Stage1Lm {
     model: Box<CausalLm>,
@@ -555,6 +826,20 @@ pub struct Stage1Lm {
     /// smart-context rebuild only rewinds it. Reallocated only when the row count or the
     /// capacity changes.
     cache: Option<StaticKvCache>,
+    /// E11 droppable-rung CUDA-graph policy (`OPT-19`, `SW-7446`).
+    cuda_graphs: CudaGraphPolicy,
+    /// Optional explicit VRAM headroom override for droppable-rung graph planning (tests /
+    /// admission).
+    cuda_graph_budget_bytes: Option<u64>,
+    /// Most recent E11 CUDA-graph plan settled for the open segment.
+    last_graph_plan: Option<CudaGraphPlan>,
+    /// Device-positions `B=1` KV cache used ONLY when CUDA-graph AR decode is engaged.
+    graph_b1_cache: Option<SendStaticStepKvCache>,
+    /// Device-positions `B=2` CFG KV caches used ONLY when CUDA-graph AR decode is engaged.
+    graph_cfg_cache: Option<Stage1CfgGraphCache>,
+    /// Persistent `candle-llm` `GraphRunner` state (`None` whenever CUDA graphs are skipped -> 0
+    /// workspace bytes).
+    graph_state: Option<GraphState>,
     /// The render's KV capacity: `min(max_positions, context_limit)` from
     /// [`Stage1Model::begin_render`]. The window never outgrows it — the whole sequence stays
     /// within the engine's render bound, a shortened window is shorter than the sequence, and the
@@ -576,6 +861,12 @@ pub struct Stage1Lm {
     /// raw conditional logits), before the penalty and the masks.
     #[cfg(test)]
     pub(crate) first_scores: Vec<Vec<f32>>,
+    /// Test hook (CUDA proof): when enabled, record every decode step's pre-sampler scores.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) record_step_scores: bool,
+    /// Test hook (CUDA proof): every decode step's pre-sampler scores when `record_step_scores`.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) step_scores: Vec<Vec<f32>>,
     /// Test hook: attention masks built on the host (per prefill chunk and per segment step mask;
     /// never per decode step).
     #[cfg(test)]
@@ -609,11 +900,46 @@ impl Stage1Lm {
         tier: Option<Tier>,
         cancel: Option<gen_core::CancelFlag>,
     ) -> gen_core::Result<Self> {
+        Self::load_with_cancel_and_policy(root, tier, cancel, CudaGraphPolicy::Auto)
+    }
+
+    /// [`Self::load`] with an explicit E11 droppable-rung [`CudaGraphPolicy`] (`OPT-19`).
+    pub fn load_with_policy(
+        root: &std::path::Path,
+        tier: Option<Tier>,
+        cuda_graphs: CudaGraphPolicy,
+    ) -> gen_core::Result<Self> {
+        Self::load_with_cancel_and_policy(
+            root,
+            tier,
+            candle_llm::core_llm::active_load_cancel(),
+            cuda_graphs,
+        )
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::load_with_policy`], passing `cuda_graphs` into
+    /// `candle-llm`'s `LoadSpec` so disabled loads stay on the legacy stream with zero param-cache
+    /// reservation.
+    pub fn load_with_cancel_and_policy(
+        root: &std::path::Path,
+        tier: Option<Tier>,
+        cancel: Option<gen_core::CancelFlag>,
+        cuda_graphs: CudaGraphPolicy,
+    ) -> gen_core::Result<Self> {
         if let Some(flag) = &cancel {
             flag.check()?;
         }
         let (dir, _stored) = crate::snapshot::resolve_tier_dir(root, tier, "stage-1")?;
-        let spec = crate::snapshot::lm_load_spec_with_cancel(&dir, tier, cancel);
+        let spec = crate::snapshot::lm_load_spec_with_options(
+            &dir,
+            tier,
+            cancel,
+            if cuda_graphs.is_disabled() {
+                Some(false)
+            } else {
+                None
+            },
+        );
         let provider = LlamaProvider::load(&spec).map_err(crate::snapshot::lm_load_error)?;
         let model = provider.into_causal_lm().ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
@@ -621,7 +947,7 @@ impl Stage1Lm {
                 dir.display()
             ))
         })?;
-        Self::from_model(model)
+        Ok(Self::from_model(model)?.with_cuda_graphs(cuda_graphs))
     }
 
     /// Load the stage-1 LM under an explicit [`LayerResidency`] policy (`OPT-20`).
@@ -644,6 +970,24 @@ impl Stage1Lm {
         )
     }
 
+    /// Load the stage-1 LM under an explicit [`LayerResidency`] (`OPT-20`) and E11 droppable-rung
+    /// [`CudaGraphPolicy`] (`OPT-19`). Host-streamed residency always forces
+    /// [`CudaGraphPolicy::Disabled`].
+    pub fn load_with_residency_and_policy(
+        root: &std::path::Path,
+        tier: Option<Tier>,
+        residency: LayerResidency,
+        cuda_graphs: CudaGraphPolicy,
+    ) -> gen_core::Result<Self> {
+        Self::load_with_residency_cancel_and_policy(
+            root,
+            tier,
+            residency,
+            candle_llm::core_llm::active_load_cancel(),
+            cuda_graphs,
+        )
+    }
+
     /// Cooperative-cancel counterpart to [`Self::load_with_residency`].
     pub fn load_with_residency_cancel(
         root: &std::path::Path,
@@ -651,11 +995,36 @@ impl Stage1Lm {
         residency: LayerResidency,
         cancel: Option<gen_core::CancelFlag>,
     ) -> gen_core::Result<Self> {
+        Self::load_with_residency_cancel_and_policy(
+            root,
+            tier,
+            residency,
+            cancel,
+            CudaGraphPolicy::Auto,
+        )
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::load_with_residency_and_policy`].
+    pub fn load_with_residency_cancel_and_policy(
+        root: &std::path::Path,
+        tier: Option<Tier>,
+        residency: LayerResidency,
+        cancel: Option<gen_core::CancelFlag>,
+        cuda_graphs: CudaGraphPolicy,
+    ) -> gen_core::Result<Self> {
         match residency {
-            LayerResidency::Resident => Self::load_with_cancel(root, tier, cancel),
+            LayerResidency::Resident => {
+                Self::load_with_cancel_and_policy(root, tier, cancel, cuda_graphs)
+            }
             LayerResidency::HostStreamed { .. } => {
+                // Optimized composition (`HostStreamed`) excludes droppable CUDA graphs: open the
+                // legacy CUDA stream with zero graph workspace/param-cache overhead.
+                let _no_graphs = cuda_graphs_scope(Some(false));
                 let device = candle_llm::select_device().map_err(llm_load_error)?;
-                Self::load_with_residency_on_device(root, tier, residency, &device, cancel)
+                Ok(
+                    Self::load_with_residency_on_device(root, tier, residency, &device, cancel)?
+                        .with_cuda_graphs(CudaGraphPolicy::Disabled),
+                )
             }
         }
     }
@@ -754,6 +1123,11 @@ impl Stage1Lm {
         }
         let mut allowed_no_eoa = allowed.clone();
         allowed_no_eoa[EOA as usize] = false;
+        let cuda_graphs = if model.host_stream_window().is_some() {
+            CudaGraphPolicy::Disabled
+        } else {
+            CudaGraphPolicy::Auto
+        };
         Ok(Self {
             model,
             context_limit,
@@ -763,6 +1137,12 @@ impl Stage1Lm {
             window: Vec::new(),
             penalty_window: Vec::new(),
             cache: None,
+            cuda_graphs,
+            cuda_graph_budget_bytes: None,
+            last_graph_plan: None,
+            graph_b1_cache: None,
+            graph_cfg_cache: None,
+            graph_state: None,
             capacity: 0,
             batch: 1,
             uncond_start: 0,
@@ -772,6 +1152,10 @@ impl Stage1Lm {
             segment: None,
             #[cfg(test)]
             first_scores: Vec::new(),
+            #[cfg(all(test, feature = "cuda"))]
+            record_step_scores: false,
+            #[cfg(all(test, feature = "cuda"))]
+            step_scores: Vec::new(),
             #[cfg(test)]
             host_mask_builds: 0,
         })
@@ -802,6 +1186,8 @@ impl Stage1Lm {
         self.model
             .prepare_host_streamed(device, window)
             .map_err(llm_err("host streaming"))?;
+        self.cuda_graphs = CudaGraphPolicy::Disabled;
+        self.clear_cuda_graph_state();
         Ok(self)
     }
 
@@ -841,6 +1227,137 @@ impl Stage1Lm {
     /// Active host-stream window (`None` when all layers are device-resident).
     pub fn stream_window(&self) -> Option<usize> {
         self.model.host_stream_window()
+    }
+
+    /// Configure the E11 droppable-rung [`CudaGraphPolicy`] (`OPT-19`, `SW-7446`).
+    pub fn with_cuda_graphs(mut self, policy: CudaGraphPolicy) -> Self {
+        self.set_cuda_graphs(policy);
+        self
+    }
+
+    /// Update the E11 droppable-rung [`CudaGraphPolicy`], dropping any captured graphs when
+    /// disabled.
+    pub fn set_cuda_graphs(&mut self, policy: CudaGraphPolicy) {
+        self.cuda_graphs = policy;
+        if policy.is_disabled() {
+            self.clear_cuda_graph_state();
+        }
+    }
+
+    /// Active E11 droppable-rung [`CudaGraphPolicy`].
+    pub fn cuda_graphs(&self) -> CudaGraphPolicy {
+        self.cuda_graphs
+    }
+
+    /// Override the VRAM headroom budget used by [`Self::cuda_graph_plan_for`] (tests / admission).
+    pub fn with_cuda_graph_budget(mut self, budget_bytes: Option<u64>) -> Self {
+        self.cuda_graph_budget_bytes = budget_bytes;
+        self
+    }
+
+    /// Geometry of one YuE stage-1 AR decode session for E11 CUDA-graph workspace pricing.
+    pub fn cuda_graph_geometry(&self, capacity: usize, batch: usize) -> CudaGraphGeometry {
+        let cfg = self.model.config();
+        CudaGraphGeometry {
+            num_layers: cfg.num_layers,
+            hidden_size: u64::try_from(cfg.hidden_size).unwrap_or(0),
+            intermediate_size: u64::try_from(cfg.intermediate_size).unwrap_or(0),
+            query_heads: u64::try_from(cfg.num_heads).unwrap_or(0),
+            head_dim: u64::try_from(cfg.head_dim).unwrap_or(0),
+            vocab_size: u64::try_from(cfg.vocab_size).unwrap_or(0),
+            staged_vocab_size: u64::try_from(cfg.vocab_size).unwrap_or(0),
+            element_bytes: self.model.compute_dtype().size_in_bytes() as u64,
+            capacity: capacity as u64,
+            batch_rows_per_shape: batch.max(1) as u64,
+            captured_shapes: 1,
+        }
+    }
+
+    /// Pending static KV allocation (in bytes) if CUDA graphs engage for `(capacity, batch)` and
+    /// the matching graph KV cache is not already resident and reusable.
+    pub(crate) fn pending_graph_kv_bytes(&self, capacity: usize, batch: usize) -> u64 {
+        let batch = batch.max(1);
+        let reuse = capacity == self.capacity
+            && batch == self.batch
+            && if batch == 1 {
+                self.graph_b1_cache.is_some()
+            } else {
+                self.graph_cfg_cache.is_some()
+            };
+        if reuse {
+            0
+        } else {
+            (self.model.static_kv_bytes(capacity) as u64).saturating_mul(batch as u64)
+        }
+    }
+
+    /// Evaluate the E11 droppable-rung CUDA-graph plan for a segment with KV `capacity` and
+    /// `batch` (`1` unguided or `2` CFG).
+    pub fn cuda_graph_plan_for(&self, capacity: usize, batch: usize) -> CudaGraphPlan {
+        let on_cuda = cfg!(feature = "cuda") && self.model.device().is_cuda();
+        let process_switch_enabled = cuda_graphs_default_for(on_cuda);
+        let pending_kv_bytes = self.pending_graph_kv_bytes(capacity, batch);
+        let budget = effective_cuda_graph_budget(
+            self.model.device(),
+            self.cuda_graph_budget_bytes,
+            pending_kv_bytes,
+        );
+        self.cuda_graph_plan_for_target(capacity, batch, on_cuda, process_switch_enabled, budget)
+    }
+
+    pub(crate) fn cuda_graph_plan_for_target(
+        &self,
+        capacity: usize,
+        batch: usize,
+        on_cuda: bool,
+        process_switch_enabled: bool,
+        available_budget_bytes: Option<u64>,
+    ) -> CudaGraphPlan {
+        let model_blocker = if on_cuda && self.model.device().is_cuda() {
+            self.model.graph_support().err()
+        } else if on_cuda {
+            if self.residency().is_host_streamed() {
+                Some("host_streamed")
+            } else {
+                None
+            }
+        } else {
+            self.model.graph_support().err()
+        };
+        plan_cuda_graph_decode(&CudaGraphPlanRequest {
+            policy: self.cuda_graphs,
+            on_cuda,
+            optimized_composition: self.residency().is_host_streamed(),
+            process_switch_enabled,
+            model_blocker,
+            available_budget_bytes,
+            geometry: self.cuda_graph_geometry(capacity, batch),
+        })
+    }
+
+    /// The E11 CUDA-graph plan settled for the most recent segment.
+    pub fn last_cuda_graph_plan(&self) -> Option<CudaGraphPlan> {
+        self.last_graph_plan
+    }
+
+    /// Live device workspace bytes held by the `GraphRunner` state (`0` whenever skipped).
+    pub fn cuda_graph_workspace_bytes(&self) -> usize {
+        self.graph_state
+            .as_ref()
+            .map_or(0, |s| s.workspace().total_bytes())
+    }
+
+    /// Number of verified CUDA graphs currently held by this stage-1 driver (`0` when skipped).
+    pub fn captured_cuda_graphs(&self) -> usize {
+        self.graph_state
+            .as_ref()
+            .map_or(0, GraphState::captured_graphs)
+    }
+
+    fn clear_cuda_graph_state(&mut self) {
+        self.graph_b1_cache = None;
+        self.graph_cfg_cache = None;
+        self.graph_state = None;
     }
 
     /// Weight residency accounting for this loaded stage-1 decoder (`OPT-20`).
@@ -920,8 +1437,12 @@ impl Stage1Lm {
     }
 
     /// Feed every window token the cache has not seen, in chunks, returning the last position's
-    /// logits `[batch, vocab]`.
-    fn feed(&mut self) -> gen_core::Result<Tensor> {
+    /// logits `[batch, vocab]`. `prefill` is `true` on `begin_segment` (always eager) and `false`
+    /// on single-token decode steps (CUDA-graph eligible).
+    fn feed(&mut self, prefill: bool) -> gen_core::Result<Tensor> {
+        if self.graph_b1_cache.is_some() || self.graph_cfg_cache.is_some() {
+            return self.feed_graphed(prefill);
+        }
         let lm: &CausalLm = &self.model;
         let device = lm.device().clone();
         let cache = self
@@ -969,6 +1490,99 @@ impl Stage1Lm {
             start = stop;
         }
         Ok(logits.expect("at least one chunk"))
+    }
+
+    /// CUDA-graph-enabled feed path (engaged ONLY when the E11 droppable-rung plan permits it):
+    /// prefills run eagerly via `StepModel::forward_step` (`as_prefill()`); single-token decode
+    /// steps run through `candle-llm`'s `GraphRunner` (`B=1` on `CausalLm`, `B=2` CFG on
+    /// `Stage1CfgGraphModel`).
+    fn feed_graphed(&mut self, prefill: bool) -> gen_core::Result<Tensor> {
+        let lm: &CausalLm = &self.model;
+        let end = self.window.len();
+        if self.batch == 1 {
+            let cache = self
+                .graph_b1_cache
+                .as_mut()
+                .expect("B=1 graph cache exists when graphed");
+            let mut start = cache.len() as usize;
+            if start >= end {
+                return Err(gen_core::Error::Msg(
+                    "candle-audio-yue stage 1: nothing to feed (internal sequencing defect)".into(),
+                ));
+            }
+            if !prefill && end - start == 1 && start > 0 {
+                let _scope = cuda_graphs_scope(Some(true));
+                let tok = [self.window[start] as i32];
+                let b1_model = Stage1B1GraphModel(lm);
+                let state = self.graph_state.take().unwrap_or_default();
+                let runner = GraphRunner::from_state(&b1_model, state);
+                let out = runner.forward_step(cache, StepRequest::last(&tok));
+                self.graph_state = Some(runner.into_state());
+                return out.map(|o| o.logits).map_err(llm_err("CUDA graph forward"));
+            }
+            let mut logits = None;
+            while start < end {
+                let stop = (start + PREFILL_CHUNK).min(end);
+                let toks: Vec<i32> = self.window[start..stop].iter().map(|&t| t as i32).collect();
+                let out = cache
+                    .with_step_mut(|inner| {
+                        lm.forward_step(inner, StepRequest::last(&toks).as_prefill())
+                    })
+                    .map_err(llm_err("prefill"))?;
+                logits = Some(out.logits);
+                start = stop;
+            }
+            return Ok(logits.expect("at least one chunk"));
+        }
+
+        let cfg_cache = self
+            .graph_cfg_cache
+            .as_mut()
+            .expect("B=2 CFG graph cache exists when graphed");
+        let mut start = cfg_cache.pos.len() as usize;
+        if start >= end {
+            return Err(gen_core::Error::Msg(
+                "candle-audio-yue stage 1: nothing to feed (internal sequencing defect)".into(),
+            ));
+        }
+        if !prefill && end - start == 1 && start > 0 && cfg_cache.neg.len() > 0 {
+            let _scope = cuda_graphs_scope(Some(true));
+            let tok = [self.window[start] as i32];
+            let cfg_model = Stage1CfgGraphModel(lm);
+            let state = self.graph_state.take().unwrap_or_default();
+            let runner = GraphRunner::from_state(&cfg_model, state);
+            let out = runner.forward_step(cfg_cache, StepRequest::last(&tok));
+            self.graph_state = Some(runner.into_state());
+            return out
+                .map(|o| o.logits)
+                .map_err(llm_err("CUDA graph CFG forward"));
+        }
+        // Segment start prefill: advance `pos` over the uncached window chunks, reset `neg`, and
+        // prefill only `window[uncond_start]` into `neg` (position 0).
+        let mut pos_logits = None;
+        while start < end {
+            let stop = (start + PREFILL_CHUNK).min(end);
+            let toks: Vec<i32> = self.window[start..stop].iter().map(|&t| t as i32).collect();
+            let out = cfg_cache
+                .pos
+                .with_step_mut(|inner| {
+                    lm.forward_step(inner, StepRequest::last(&toks).as_prefill())
+                })
+                .map_err(llm_err("CFG positive prefill"))?;
+            pos_logits = Some(out.logits);
+            start = stop;
+        }
+        DecodeCache::reset(&mut cfg_cache.neg);
+        cfg_cache.staged_cfg_rope.set(None);
+        let uncond_tok = [self.window[self.uncond_start] as i32];
+        let neg_out = cfg_cache
+            .neg
+            .with_step_mut(|inner| {
+                lm.forward_step(inner, StepRequest::last(&uncond_tok).as_prefill())
+            })
+            .map_err(llm_err("CFG negative prefill"))?;
+        let pos_logits = pos_logits.expect("at least one positive prefill chunk");
+        Tensor::cat(&[&pos_logits, &neg_out.logits], 0).map_err(tensor_err("CFG prefill logits"))
     }
 
     /// The scores the draw shapes: CFG-mixed log-probabilities, or the raw conditional logits.
@@ -1083,15 +1697,25 @@ impl Stage1Model for Stage1Lm {
         let capacity = max_positions.min(self.context_limit);
         if capacity != self.capacity {
             self.cache = None;
+            self.clear_cuda_graph_state();
             self.capacity = capacity;
         }
         if let Some(cache) = self.cache.as_mut() {
             cache.reset();
         }
+        if let Some(cache) = self.graph_b1_cache.as_mut() {
+            DecodeCache::reset(cache);
+        }
+        if let Some(cache) = self.graph_cfg_cache.as_mut() {
+            DecodeCache::reset(cache);
+        }
+        self.last_graph_plan = None;
         self.step_mask = None;
         self.segment = None;
         #[cfg(test)]
         self.first_scores.clear();
+        #[cfg(all(test, feature = "cuda"))]
+        self.step_scores.clear();
         Ok(())
     }
 
@@ -1158,6 +1782,12 @@ impl Stage1Model for Stage1Lm {
             if let Some(cache) = self.cache.as_mut() {
                 cache.reset();
             }
+            if let Some(cache) = self.graph_b1_cache.as_mut() {
+                cache.reset();
+            }
+            if let Some(cache) = self.graph_cfg_cache.as_mut() {
+                cache.reset();
+            }
         } else {
             self.window.extend_from_slice(segment.prompt);
         }
@@ -1165,19 +1795,65 @@ impl Stage1Model for Stage1Lm {
             // A different row count is a different buffer shape; the next feed rebuilds the whole
             // window into it.
             self.cache = None;
+            self.clear_cuda_graph_state();
             self.batch = batch;
         }
-        self.ensure_cache()?;
         self.uncond_start = self.window.len() - 1;
-        self.step_mask = if batch == 2 {
-            Some(self.build_step_mask()?)
+        // Release any stale mismatched graph KV cache before measuring live CUDA free VRAM so
+        // `cuda_graph_plan_for` sees the true pre-allocation free memory and accounts accurately
+        // for `pending_graph_kv_bytes`.
+        if self.batch == 1 {
+            self.graph_cfg_cache = None;
         } else {
-            None
-        };
+            self.graph_b1_cache = None;
+        }
+        let graph_plan = self.cuda_graph_plan_for(self.capacity, self.batch);
+        self.last_graph_plan = Some(graph_plan);
+        candle_audio::execution::policy("stage1-cuda-graph", graph_plan.to_json());
+        if graph_plan.engaged() {
+            self.cache = None;
+            self.step_mask = None;
+            if self.batch == 1 {
+                self.graph_cfg_cache = None;
+                if self.graph_b1_cache.is_none() {
+                    let cache = self
+                        .model
+                        .new_static_cache(self.capacity)
+                        .and_then(SendStaticStepKvCache::try_new)
+                        .map_err(llm_err("KV cache"))?;
+                    self.graph_b1_cache = Some(cache);
+                }
+            } else {
+                self.graph_b1_cache = None;
+                if self.graph_cfg_cache.is_none() {
+                    let pos = self
+                        .model
+                        .new_static_cache(self.capacity)
+                        .and_then(SendStaticStepKvCache::try_new)
+                        .map_err(llm_err("CFG positive KV cache"))?;
+                    let neg = self
+                        .model
+                        .new_static_cache(self.capacity)
+                        .and_then(SendStaticStepKvCache::try_new)
+                        .map_err(llm_err("CFG negative KV cache"))?;
+                    let cfg_cache = Stage1CfgGraphCache::new(pos, neg, self.model.device())
+                        .map_err(llm_err("CFG device positions"))?;
+                    self.graph_cfg_cache = Some(cfg_cache);
+                }
+            }
+        } else {
+            self.clear_cuda_graph_state();
+            self.ensure_cache()?;
+            self.step_mask = if batch == 2 {
+                Some(self.build_step_mask()?)
+            } else {
+                None
+            };
+        }
         self.penalty_window.clear();
         self.penalty_window
             .extend(self.window.iter().map(|&t| t as i32));
-        let logits = self.feed()?;
+        let logits = self.feed(true)?;
         candle_audio::execution::sampling(
             "yue-stage1",
             candle_audio::execution::json!({"temperature_bits":d.temperature.to_bits(),"top_p_bits":d.top_p.to_bits(),"top_k":d.top_k,"repetition_penalty_bits":d.repetition_penalty.to_bits(),"min_new_tokens":d.min_new_tokens,"cfg_bits":segment.guidance_scale.map(f32::to_bits)}),
@@ -1213,12 +1889,16 @@ impl Stage1Model for Stage1Lm {
         };
         let logits = match logits {
             Some(l) => l,
-            None => self.feed()?,
+            None => self.feed(false)?,
         };
         let scores = self.scores(&logits, scale)?;
         #[cfg(test)]
         if self.segment.as_ref().is_some_and(|s| s.generated == 0) {
             self.first_scores.push(scores.clone());
+        }
+        #[cfg(all(test, feature = "cuda"))]
+        if self.record_step_scores {
+            self.step_scores.push(scores.clone());
         }
         let seg = self.segment.as_mut().expect("checked above");
         let allowed = if seg.generated < seg.min_new_tokens {
@@ -1719,6 +2399,223 @@ mod tests {
         assert_eq!(
             streamed_explicit.residency(),
             LayerResidency::HostStreamed { window: 2 }
+        );
+    }
+
+    /// OPT-19 (SW-7446) AC2 weights-free contract test: Stage 1 E11 droppable-rung planning
+    /// engages in CUDA resident mode when budget covers workspace, and skips cleanly with zero
+    /// workspace bytes under `HostStreamed`, tight budget, explicit opt-out, process switch off,
+    /// and off-CUDA; `Stage1CfgGraphCache` preserves rollback/replay_advance/identity contracts.
+    #[test]
+    fn stage1_cuda_graph_plan_engages_resident_cuda_and_skips_streamed_budget_and_off_cuda() {
+        use candle_audio::cuda_graph::CudaGraphSkipReason;
+
+        let vocab = STAGE1_ALLOW_MAX as usize + 64;
+        let cfg = ModelConfig::from_json(&serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "max_position_embeddings": 64,
+            "tie_word_embeddings": false
+        }))
+        .unwrap();
+        let (h, inter) = (16usize, 32usize);
+        let mut map = std::collections::HashMap::new();
+        let zeros = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap();
+        map.insert("model.embed_tokens.weight".into(), zeros(&[vocab, h]));
+        for l in 0..2 {
+            let p = format!("model.layers.{l}");
+            map.insert(format!("{p}.input_layernorm.weight"), zeros(&[h]));
+            map.insert(format!("{p}.self_attn.q_proj.weight"), zeros(&[h, h]));
+            map.insert(format!("{p}.self_attn.k_proj.weight"), zeros(&[h, h]));
+            map.insert(format!("{p}.self_attn.v_proj.weight"), zeros(&[h, h]));
+            map.insert(format!("{p}.self_attn.o_proj.weight"), zeros(&[h, h]));
+            map.insert(format!("{p}.post_attention_layernorm.weight"), zeros(&[h]));
+            map.insert(format!("{p}.mlp.gate_proj.weight"), zeros(&[inter, h]));
+            map.insert(format!("{p}.mlp.up_proj.weight"), zeros(&[inter, h]));
+            map.insert(format!("{p}.mlp.down_proj.weight"), zeros(&[h, inter]));
+        }
+        map.insert("model.norm.weight".into(), zeros(&[h]));
+        map.insert("lm_head.weight".into(), zeros(&[vocab, h]));
+        let weights = Weights::from_map(map, Device::Cpu);
+        let build = || {
+            Stage1Lm::from_model(
+                CausalLm::from_weights_dtype(&weights, "", cfg.clone(), None, DType::F32).unwrap(),
+            )
+            .unwrap()
+        };
+
+        let resident = build();
+        assert_eq!(resident.cuda_graphs(), CudaGraphPolicy::Auto);
+        assert_eq!(resident.cuda_graph_workspace_bytes(), 0);
+        assert_eq!(resident.captured_cuda_graphs(), 0);
+
+        // Live CPU always skips with zero workspace bytes.
+        let live_cpu = resident.cuda_graph_plan_for(64, 2);
+        assert!(!live_cpu.engaged());
+        assert_eq!(live_cpu.workspace_bytes(), 0);
+        assert_eq!(live_cpu.skip_reason(), Some(CudaGraphSkipReason::OffCuda));
+
+        for batch in [1usize, 2] {
+            let engaged =
+                resident.cuda_graph_plan_for_target(64, batch, true, true, Some(256 * 1024 * 1024));
+            assert!(engaged.engaged(), "batch={batch}");
+            let required = engaged.workspace_bytes();
+            assert!(required > 0);
+
+            let tight =
+                resident.cuda_graph_plan_for_target(64, batch, true, true, Some(required - 1));
+            assert!(!tight.engaged());
+            assert_eq!(tight.workspace_bytes(), 0);
+            assert_eq!(
+                tight.skip_reason(),
+                Some(CudaGraphSkipReason::InsufficientBudget {
+                    required_bytes: required,
+                    available_bytes: required - 1,
+                })
+            );
+
+            let switch_off = resident.cuda_graph_plan_for_target(
+                64,
+                batch,
+                true,
+                false,
+                Some(256 * 1024 * 1024),
+            );
+            assert!(!switch_off.engaged());
+            assert_eq!(switch_off.workspace_bytes(), 0);
+            assert_eq!(
+                switch_off.skip_reason(),
+                Some(CudaGraphSkipReason::ProcessSwitchDisabled)
+            );
+        }
+
+        let disabled = build().with_cuda_graphs(CudaGraphPolicy::Disabled);
+        let disabled_plan =
+            disabled.cuda_graph_plan_for_target(64, 2, true, true, Some(256 * 1024 * 1024));
+        assert!(!disabled_plan.engaged());
+        assert_eq!(disabled_plan.workspace_bytes(), 0);
+        assert_eq!(
+            disabled_plan.skip_reason(),
+            Some(CudaGraphSkipReason::ExplicitlyDisabled)
+        );
+
+        let streamed = build().with_host_streaming(1).unwrap();
+        assert_eq!(streamed.cuda_graphs(), CudaGraphPolicy::Disabled);
+        let streamed_default_plan =
+            streamed.cuda_graph_plan_for_target(64, 2, true, true, Some(256 * 1024 * 1024));
+        assert!(!streamed_default_plan.engaged());
+        assert_eq!(streamed_default_plan.workspace_bytes(), 0);
+        // Even if a caller forces `CudaGraphPolicy::Auto` back on while host-streamed, E11
+        // optimized composition still skips cleanly with zero workspace bytes.
+        let streamed_auto = streamed.with_cuda_graphs(CudaGraphPolicy::Auto);
+        let streamed_plan =
+            streamed_auto.cuda_graph_plan_for_target(64, 2, true, true, Some(256 * 1024 * 1024));
+        assert!(!streamed_plan.engaged());
+        assert_eq!(streamed_plan.workspace_bytes(), 0);
+        assert_eq!(
+            streamed_plan.skip_reason(),
+            Some(CudaGraphSkipReason::OptimizedComposition)
+        );
+
+        // `Stage1CfgGraphCache` metadata contract (zero forward compute).
+        let pos = SendStaticStepKvCache::try_new(
+            resident
+                .model
+                .new_static_cache(16)
+                .unwrap()
+                .with_device_positions()
+                .unwrap(),
+        )
+        .unwrap();
+        let neg = SendStaticStepKvCache::try_new(
+            resident
+                .model
+                .new_static_cache(16)
+                .unwrap()
+                .with_device_positions()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut cfg_cache = Stage1CfgGraphCache::new(pos, neg, &Device::Cpu).unwrap();
+        let id = cfg_cache.graph_identity();
+        cfg_cache.pos.replay_advance(5).unwrap();
+        cfg_cache.neg.replay_advance(1).unwrap();
+        cfg_cache.stage_positions().unwrap();
+        cfg_cache.replay_advance(2).unwrap();
+        assert_eq!(cfg_cache.pos.len(), 7);
+        assert_eq!(cfg_cache.neg.len(), 3);
+        cfg_cache.rollback_to(5).unwrap();
+        assert_eq!(cfg_cache.pos.len(), 5);
+        assert_eq!(cfg_cache.neg.len(), 1);
+        assert_eq!(cfg_cache.graph_identity(), id);
+        assert!(cfg_cache.replay_advance(12).is_err());
+
+        // `lm_load_spec_with_options` threads explicit `Some(false)` into `LoadSpec::cuda_graphs`.
+        let spec_off = crate::snapshot::lm_load_spec_with_options(
+            std::path::Path::new("/tmp"),
+            None,
+            None,
+            Some(false),
+        );
+        assert_eq!(spec_off.cuda_graphs, Some(false));
+
+        // Pending KV cache allocation reduces live CUDA headroom before planning and drops CUDA
+        // graphs cleanly when post-KV free VRAM falls below the required workspace.
+        use candle_audio::cuda_graph::CUDA_GRAPH_FREE_RESERVE_BYTES;
+        for batch in [1usize, 2] {
+            let pending_kv = resident.pending_graph_kv_bytes(64, batch);
+            assert_eq!(
+                pending_kv,
+                (resident.model.static_kv_bytes(64) as u64) * (batch as u64)
+            );
+            assert!(pending_kv > 0);
+            let required = resident
+                .cuda_graph_plan_for_target(64, batch, true, true, Some(256 * 1024 * 1024))
+                .workspace_bytes();
+            let exact_free = CUDA_GRAPH_FREE_RESERVE_BYTES + pending_kv + required;
+            let fits = resolve_cuda_graph_budget(None, None, Some(exact_free), pending_kv);
+            assert!(
+                resident
+                    .cuda_graph_plan_for_target(64, batch, true, true, fits)
+                    .engaged(),
+                "batch={batch}: exact post-KV headroom should engage"
+            );
+            let short = resolve_cuda_graph_budget(None, None, Some(exact_free - 1), pending_kv);
+            let dropped = resident.cuda_graph_plan_for_target(64, batch, true, true, short);
+            assert!(
+                !dropped.engaged(),
+                "batch={batch}: post-KV headroom 1 byte short must drop CUDA graphs"
+            );
+            assert_eq!(dropped.workspace_bytes(), 0);
+            assert_eq!(
+                dropped.skip_reason(),
+                Some(CudaGraphSkipReason::InsufficientBudget {
+                    required_bytes: required,
+                    available_bytes: required - 1,
+                })
+            );
+        }
+
+        // Once the matching graph KV cache is resident and reusable, pending KV drops to 0.
+        let mut resident_reused = build();
+        resident_reused.capacity = 64;
+        resident_reused.batch = 1;
+        resident_reused.graph_b1_cache = Some(
+            SendStaticStepKvCache::try_new(resident_reused.model.new_static_cache(64).unwrap())
+                .unwrap(),
+        );
+        assert_eq!(resident_reused.pending_graph_kv_bytes(64, 1), 0);
+        assert_eq!(
+            resident_reused.pending_graph_kv_bytes(64, 2),
+            (resident_reused.model.static_kv_bytes(64) as u64) * 2
         );
     }
 }

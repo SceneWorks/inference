@@ -45,11 +45,19 @@
 //! [`PlanStep::GenerateAbc`]: crate::plan::PlanStep::GenerateAbc
 //! [`PlanStep::Ready`]: crate::plan::PlanStep::Ready
 
+use std::cell::Cell;
 use std::time::Instant;
 
-use candle_audio::candle_core::DType;
+use candle_audio::candle_core::{DType, Device, Tensor};
+use candle_audio::cuda_graph::{CudaGraphPolicy, CudaGraphSkipReason};
 use candle_audio::gen_core;
-use candle_llm::primitives::StaticKvCache;
+use candle_llm::decode::{
+    cuda_graphs_scope, graph_tally, GraphRunner, StepModel, StepOutput, StepRequest,
+};
+use candle_llm::primitives::{
+    storage_address, CacheMemory, DecodeCache, DevicePositions, DeviceRope, KvCache, KvCacheKind,
+    StaticKvCache,
+};
 use serde_json::{Map, Value};
 
 use crate::model::{backend, Yue2Lm};
@@ -116,6 +124,25 @@ pub struct Hooks<'a> {
     pub observer: &'a mut dyn DecodeObserver,
 }
 
+/// CUDA-graph AR decode execution telemetry for one [`decode_tokens`] run (`OPT-19`, `SW-7446`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeCudaGraphReport {
+    /// `true` when the E11 droppable rung engaged `candle-llm`'s `GraphRunner`.
+    pub engaged: bool,
+    /// Workspace VRAM bytes reserved/priced for graphs (`0` whenever skipped).
+    pub workspace_bytes: u64,
+    /// Verified CUDA graphs captured during this decode (`0` when skipped or off-CUDA).
+    pub captured_graphs: usize,
+    /// Decode steps served by a captured CUDA-graph replay.
+    pub replayed_steps: u64,
+    /// Decode steps executed eagerly through the runner (warm-up, self-checks, or fallback).
+    pub eager_steps: u64,
+    /// Runner fallback reason if capture/replay fell back to eager.
+    pub fallback_reason: Option<&'static str>,
+    /// E11 planner skip reason when CUDA graphs were not engaged.
+    pub skip_reason: Option<CudaGraphSkipReason>,
+}
+
 /// What a decode produced — upstream's `(history, timing, truncated)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decoded {
@@ -135,6 +162,8 @@ pub struct Decoded {
     pub prefill_seconds: f64,
     /// Wall time of the whole decode, seconds.
     pub seconds: f64,
+    /// CUDA-graph AR decode report (`OPT-19`).
+    pub cuda_graph: DecodeCudaGraphReport,
 }
 
 /// The random stream a stage draws from: SplitMix64 seeded with the request seed, restarted for
@@ -200,11 +229,398 @@ fn host_rows(logits: &candle_audio::candle_core::Tensor) -> gen_core::Result<(Ve
     Ok((conditional, unconditional))
 }
 
+fn fold_identity(id: usize, pairs: impl IntoIterator<Item = (usize, usize)>) -> usize {
+    pairs
+        .into_iter()
+        .fold(id, |acc, (a, b)| acc.rotate_left(7) ^ a ^ b.rotate_left(13))
+}
+
+fn cache_addresses(cache: &StaticKvCache) -> Vec<(usize, usize)> {
+    (0..cache.num_layers())
+        .filter_map(|layer| cache.storage_addresses(layer).ok())
+        .collect()
+}
+
+/// Single-branch (`B=1`) [`DecodeCache`] adapter wrapping an existing [`StaticKvCache`] plus
+/// device-staged positions for `candle-llm`'s [`GraphRunner`].
+pub(crate) struct Yue2B1GraphCache {
+    pub(crate) cache: StaticKvCache,
+    pub(crate) positions: DevicePositions,
+}
+
+impl Yue2B1GraphCache {
+    pub(crate) fn new(cache: StaticKvCache, device: &Device) -> candle_llm::error::Result<Self> {
+        Ok(Self {
+            cache,
+            positions: DevicePositions::new(device)?,
+        })
+    }
+}
+
+impl DecodeCache for Yue2B1GraphCache {
+    fn len(&self) -> i32 {
+        self.cache.offset()
+    }
+
+    fn rollback_to(&mut self, n: i32) -> candle_llm::error::Result<()> {
+        let len = self.cache.offset();
+        if n < 0 || n > len {
+            return Err(candle_llm::error::Error::Msg(format!(
+                "Yue2B1GraphCache: cannot roll back to {n} from {len}"
+            )));
+        }
+        self.cache.truncate(n)
+    }
+
+    fn reset(&mut self) {
+        self.cache.reset();
+    }
+
+    fn memory(&self) -> CacheMemory {
+        CacheMemory {
+            live_bytes: self.cache.bytes().saturating_add(DevicePositions::BYTES),
+            checkpoint_bytes: 0,
+        }
+    }
+
+    fn kv_kind(&self) -> KvCacheKind {
+        KvCacheKind::Static
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        Ok(())
+    }
+
+    fn stage_positions(&mut self) -> candle_llm::error::Result<()> {
+        self.positions.stage(self.cache.offset(), 0, None)
+    }
+
+    fn replay_advance(&mut self, n: usize) -> candle_llm::error::Result<()> {
+        self.cache.advance(n)
+    }
+
+    fn graph_identity(&self) -> usize {
+        let id = fold_identity(self as *const Self as usize, cache_addresses(&self.cache));
+        if let Ok(pos) = self.positions.addresses() {
+            fold_identity(id, [pos])
+        } else {
+            id
+        }
+    }
+}
+
+/// [`StepModel`] adapter driving `Yue2Lm::decode_device_step` (`B=1`) through
+/// `candle-llm`'s [`GraphRunner`].
+pub(crate) struct Yue2B1GraphModel<'a> {
+    lm: &'a Yue2Lm,
+    device_rope: DeviceRope,
+}
+
+impl<'a> Yue2B1GraphModel<'a> {
+    pub(crate) fn new(lm: &'a Yue2Lm) -> candle_llm::error::Result<Self> {
+        Ok(Self {
+            lm,
+            device_rope: lm.device_rope()?,
+        })
+    }
+}
+
+impl StepModel for Yue2B1GraphModel<'_> {
+    type Cache = Yue2B1GraphCache;
+
+    fn new_cache(&self) -> Yue2B1GraphCache {
+        let cache = StaticKvCache::new(
+            self.lm.config().num_hidden_layers,
+            1,
+            self.lm.config().num_key_value_heads,
+            self.lm.config().head_dim,
+            1,
+            self.lm.dtype(),
+            self.lm.device(),
+        )
+        .expect("minimum static cache");
+        Yue2B1GraphCache::new(cache, self.lm.device()).expect("device positions")
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        match self.lm.cuda_graph_blocker() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+
+    fn device(&self) -> &Device {
+        self.lm.device()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.lm.config().vocab_size
+    }
+
+    fn forward_step(
+        &self,
+        cache: &mut Yue2B1GraphCache,
+        request: StepRequest<'_>,
+    ) -> candle_llm::error::Result<StepOutput> {
+        if request.len()? != 1 {
+            return Err(candle_llm::error::Error::Msg(format!(
+                "Yue2B1GraphModel expects 1 token per step, got {}",
+                request.len()?
+            )));
+        }
+        cache.stage_positions()?;
+        let ids = request.tokens.ids(self.lm.device())?;
+        let logits = self.lm.decode_device_step(
+            &ids,
+            &mut cache.cache,
+            &cache.positions,
+            &self.device_rope,
+        )?;
+        Ok(StepOutput {
+            logits,
+            hidden: None,
+        })
+    }
+}
+
+/// Batched `B=2` CFG [`DecodeCache`] adapter reusing the two existing single-sequence
+/// [`StaticKvCache`]s (`SW-7445`) plus fixed-address device-staged positions for both branches.
+pub(crate) struct Yue2CfgGraphCache {
+    pub(crate) positive: StaticKvCache,
+    pub(crate) negative: StaticKvCache,
+    pub(crate) pos_positions: DevicePositions,
+    pub(crate) neg_positions: DevicePositions,
+    pub(crate) cfg_rope_pos: Tensor,
+    staged_cfg_rope: Cell<Option<(i32, i32)>>,
+}
+
+impl Yue2CfgGraphCache {
+    pub(crate) fn new(
+        positive: StaticKvCache,
+        negative: StaticKvCache,
+        device: &Device,
+    ) -> candle_llm::error::Result<Self> {
+        Ok(Self {
+            positive,
+            negative,
+            pos_positions: DevicePositions::new(device)?,
+            neg_positions: DevicePositions::new(device)?,
+            cfg_rope_pos: Tensor::zeros(2, DType::F32, device)?,
+            staged_cfg_rope: Cell::new(None),
+        })
+    }
+}
+
+impl DecodeCache for Yue2CfgGraphCache {
+    fn len(&self) -> i32 {
+        self.positive.offset()
+    }
+
+    fn rollback_to(&mut self, n: i32) -> candle_llm::error::Result<()> {
+        let pos_len = self.positive.offset();
+        if n < 0 || n > pos_len {
+            return Err(candle_llm::error::Error::Msg(format!(
+                "Yue2CfgGraphCache: cannot roll back positive branch to {n} from {pos_len}"
+            )));
+        }
+        let delta = pos_len - n;
+        let neg_len = self.negative.offset();
+        let neg_target = neg_len - delta;
+        if neg_target < 0 {
+            return Err(candle_llm::error::Error::Msg(format!(
+                "Yue2CfgGraphCache: cannot roll back negative branch by {delta} from {neg_len}"
+            )));
+        }
+        self.positive.truncate(n)?;
+        self.negative.truncate(neg_target)?;
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.positive.reset();
+        self.negative.reset();
+        self.staged_cfg_rope.set(None);
+    }
+
+    fn memory(&self) -> CacheMemory {
+        CacheMemory {
+            live_bytes: self
+                .positive
+                .bytes()
+                .saturating_add(self.negative.bytes())
+                .saturating_add(DevicePositions::BYTES.saturating_mul(2))
+                .saturating_add(8),
+            checkpoint_bytes: 0,
+        }
+    }
+
+    fn kv_kind(&self) -> KvCacheKind {
+        KvCacheKind::Static
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        Ok(())
+    }
+
+    fn stage_positions(&mut self) -> candle_llm::error::Result<()> {
+        if candle_llm::decode::graph::capturing() {
+            return Ok(());
+        }
+        let pos_len = self.positive.offset();
+        let neg_len = self.negative.offset();
+        self.pos_positions.stage(pos_len, 0, None)?;
+        self.neg_positions.stage(neg_len, 0, None)?;
+        if self.staged_cfg_rope.get() != Some((pos_len, neg_len)) {
+            self.staged_cfg_rope.set(None);
+            let pair = Tensor::from_vec(
+                vec![pos_len as f32, neg_len as f32],
+                2,
+                self.cfg_rope_pos.device(),
+            )?;
+            self.cfg_rope_pos.slice_set(&pair, 0, 0)?;
+            self.staged_cfg_rope.set(Some((pos_len, neg_len)));
+        }
+        Ok(())
+    }
+
+    fn replay_advance(&mut self, n: usize) -> candle_llm::error::Result<()> {
+        if self.positive.offset() as usize + n > self.positive.capacity() {
+            return Err(candle_llm::error::Error::KvCapacityExceeded {
+                requested: self.positive.offset() as usize + n,
+                capacity: self.positive.capacity(),
+            });
+        }
+        if self.negative.offset() as usize + n > self.negative.capacity() {
+            return Err(candle_llm::error::Error::KvCapacityExceeded {
+                requested: self.negative.offset() as usize + n,
+                capacity: self.negative.capacity(),
+            });
+        }
+        self.positive.advance(n)?;
+        self.negative.advance(n)?;
+        Ok(())
+    }
+
+    fn graph_identity(&self) -> usize {
+        let mut id = fold_identity(
+            self as *const Self as usize,
+            cache_addresses(&self.positive),
+        );
+        id = fold_identity(id, cache_addresses(&self.negative));
+        if let Ok(pos) = self.pos_positions.addresses() {
+            id = fold_identity(id, [pos]);
+        }
+        if let Ok(neg) = self.neg_positions.addresses() {
+            id = fold_identity(id, [neg]);
+        }
+        if let Ok(rope_addr) = storage_address(&self.cfg_rope_pos) {
+            id = fold_identity(id, [(rope_addr, rope_addr)]);
+        }
+        id
+    }
+}
+
+/// [`StepModel`] adapter driving batched `B=2` CFG `Yue2Lm::decode_cfg_device_step` through
+/// `candle-llm`'s [`GraphRunner`].
+pub(crate) struct Yue2CfgGraphModel<'a> {
+    lm: &'a Yue2Lm,
+    device_rope: DeviceRope,
+}
+
+impl<'a> Yue2CfgGraphModel<'a> {
+    pub(crate) fn new(lm: &'a Yue2Lm) -> candle_llm::error::Result<Self> {
+        Ok(Self {
+            lm,
+            device_rope: lm.device_rope()?,
+        })
+    }
+}
+
+impl StepModel for Yue2CfgGraphModel<'_> {
+    type Cache = Yue2CfgGraphCache;
+
+    fn new_cache(&self) -> Yue2CfgGraphCache {
+        let mk = || {
+            StaticKvCache::new(
+                self.lm.config().num_hidden_layers,
+                1,
+                self.lm.config().num_key_value_heads,
+                self.lm.config().head_dim,
+                1,
+                self.lm.dtype(),
+                self.lm.device(),
+            )
+            .expect("minimum static cache")
+        };
+        Yue2CfgGraphCache::new(mk(), mk(), self.lm.device()).expect("cfg device positions")
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        match self.lm.cuda_graph_blocker() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+
+    fn device(&self) -> &Device {
+        self.lm.device()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.lm.config().vocab_size
+    }
+
+    fn forward_step(
+        &self,
+        cache: &mut Yue2CfgGraphCache,
+        request: StepRequest<'_>,
+    ) -> candle_llm::error::Result<StepOutput> {
+        if request.len()? != 1 {
+            return Err(candle_llm::error::Error::Msg(format!(
+                "Yue2CfgGraphModel expects 1 token per step, got {}",
+                request.len()?
+            )));
+        }
+        cache.stage_positions()?;
+        let ids = request.tokens.ids(self.lm.device())?;
+        let logits = self.lm.decode_cfg_device_step(
+            &ids,
+            &mut cache.positive,
+            &mut cache.negative,
+            &cache.pos_positions,
+            &cache.neg_positions,
+            &cache.cfg_rope_pos,
+            &self.device_rope,
+        )?;
+        Ok(StepOutput {
+            logits,
+            hidden: None,
+        })
+    }
+}
+
 /// Run one autoregressive decode (see the module docs). `rng` supplies one uniform per stochastic
 /// step; a greedy (`temperature == 0`) decode never draws.
 pub fn decode_tokens(
     lm: &Yue2Lm,
     request: &DecodeRequest<'_>,
+    rng: &mut dyn TokenRng,
+    hooks: Hooks<'_>,
+) -> gen_core::Result<Decoded> {
+    decode_tokens_with_graph_policy(lm, request, CudaGraphPolicy::Auto, None, rng, hooks)
+}
+
+/// [`decode_tokens`] with an explicit E11 droppable-rung [`CudaGraphPolicy`] and optional VRAM
+/// headroom budget (`OPT-19`, `SW-7446`).
+///
+/// When CUDA graphs are skipped (optimized composition / `HostStreamed`, off-CUDA, tight budget,
+/// explicit `CudaGraphPolicy::Disabled`, or FP8 AR), allocates **zero** CUDA-graph workspace
+/// buffers and executes the eager path directly.
+pub fn decode_tokens_with_graph_policy(
+    lm: &Yue2Lm,
+    request: &DecodeRequest<'_>,
+    cuda_graphs: CudaGraphPolicy,
+    budget_bytes: Option<u64>,
     rng: &mut dyn TokenRng,
     hooks: Hooks<'_>,
 ) -> gen_core::Result<Decoded> {
@@ -253,6 +669,12 @@ pub fn decode_tokens(
     )
     .map_err(protocol_error)?;
     let guidance = request.guidance.filter(|g| g.scale != 1.0);
+    let cfg_branches = if guidance.is_some() { 2 } else { 1 };
+    let max_capacity = request
+        .prefix
+        .len()
+        .max(guidance.map_or(0, |g| g.negative.len()))
+        .saturating_add(budget);
     check_cancel(cancelled)?;
     let start = Instant::now();
     let prefill = |ids: &[u32]| -> gen_core::Result<(Vec<f32>, StaticKvCache)> {
@@ -260,7 +682,7 @@ pub fn decode_tokens(
         let logits = lm.prefill(ids, &mut cache, || check_cancel(cancelled))?;
         Ok((host_row(&logits)?, cache))
     };
-    let (mut conditional, mut positive, mut negative) =
+    let (mut conditional, positive, negative) =
         gen_core::with_prompt_encoding(&mut |event| observer.on_prompt_progress(event), || {
             let (conditional, positive) = prefill(request.prefix)?;
             let negative = match guidance {
@@ -273,45 +695,165 @@ pub fn decode_tokens(
             Ok::<_, gen_core::Error>((conditional, positive, negative))
         })?;
     let prefill_seconds = start.elapsed().as_secs_f64();
+
+    // Evaluate the E11 droppable-rung plan AFTER prefill (KV caches already allocated) so live
+    // CUDA free memory reflects remaining VRAM headroom accurately.
+    let graph_plan =
+        lm.plan_cuda_graph_decode(max_capacity, cfg_branches, cuda_graphs, budget_bytes);
+    candle_audio::execution::policy("yue2-ar-cuda-graph", graph_plan.to_json());
+
     let end = request.phase.end_token();
     let mut history = Vec::new();
     let mut ended = false;
-    for step in 0..budget {
-        check_cancel(cancelled)?;
-        let logits = match (&negative, guidance) {
-            (Some((unconditional, _)), Some(g)) => {
-                cfg_mix(&conditional, unconditional, g.scale, model_arith)
+    let cuda_graph = if graph_plan.engaged() && budget > 1 {
+        let _scope = cuda_graphs_scope(Some(true));
+        let tally_before = graph_tally();
+        if let Some((mut unconditional, neg_cache)) = negative {
+            let graph_model = Yue2CfgGraphModel::new(lm).map_err(backend("cuda graph model"))?;
+            let mut graph_cache = Yue2CfgGraphCache::new(positive, neg_cache, lm.device())
+                .map_err(backend("cuda graph cache"))?;
+            let runner = GraphRunner::new(&graph_model);
+            for step in 0..budget {
+                check_cancel(cancelled)?;
+                let logits = match guidance {
+                    Some(g) => cfg_mix(&conditional, &unconditional, g.scale, model_arith),
+                    None => std::mem::take(&mut conditional),
+                };
+                observer.on_logits(step, &logits);
+                let scores = distribution(
+                    &logits,
+                    sampling,
+                    &history,
+                    step,
+                    request.phase,
+                    score_arith,
+                    request.legacy_off,
+                );
+                let token = next_token(&scores, sampling, score_arith, rng)?;
+                observer.on_token(request.phase, token);
+                if token == end {
+                    ended = true;
+                    break;
+                }
+                history.push(token);
+                if step + 1 < budget {
+                    let ids = [token as i32];
+                    let out = runner
+                        .forward_step(&mut graph_cache, StepRequest::last(&ids))
+                        .map_err(backend("cuda graph CFG step"))?;
+                    let (cond_row, uncond_row) = host_rows(&out.logits)?;
+                    conditional = cond_row;
+                    unconditional = uncond_row;
+                }
             }
-            _ => std::mem::take(&mut conditional),
-        };
-        observer.on_logits(step, &logits);
-        let scores = distribution(
-            &logits,
-            sampling,
-            &history,
-            step,
-            request.phase,
-            score_arith,
-            request.legacy_off,
-        );
-        let token = next_token(&scores, sampling, score_arith, rng)?;
-        observer.on_token(request.phase, token);
-        if token == end {
-            ended = true;
-            break;
+            let delta = graph_tally().since(&tally_before);
+            let report = DecodeCudaGraphReport {
+                engaged: true,
+                workspace_bytes: (runner.workspace().total_bytes() as u64)
+                    .max(graph_plan.workspace_bytes()),
+                captured_graphs: runner.captured_graphs(),
+                replayed_steps: delta.replayed,
+                eager_steps: delta.eager,
+                fallback_reason: runner.refusal().or(delta.fallback_reason),
+                skip_reason: None,
+            };
+            report
+        } else {
+            let graph_model = Yue2B1GraphModel::new(lm).map_err(backend("cuda graph model"))?;
+            let mut graph_cache = Yue2B1GraphCache::new(positive, lm.device())
+                .map_err(backend("cuda graph cache"))?;
+            let runner = GraphRunner::new(&graph_model);
+            for step in 0..budget {
+                check_cancel(cancelled)?;
+                let logits = std::mem::take(&mut conditional);
+                observer.on_logits(step, &logits);
+                let scores = distribution(
+                    &logits,
+                    sampling,
+                    &history,
+                    step,
+                    request.phase,
+                    score_arith,
+                    request.legacy_off,
+                );
+                let token = next_token(&scores, sampling, score_arith, rng)?;
+                observer.on_token(request.phase, token);
+                if token == end {
+                    ended = true;
+                    break;
+                }
+                history.push(token);
+                if step + 1 < budget {
+                    let ids = [token as i32];
+                    let out = runner
+                        .forward_step(&mut graph_cache, StepRequest::last(&ids))
+                        .map_err(backend("cuda graph step"))?;
+                    let row = out.logits.squeeze(0).map_err(backend("logits"))?;
+                    conditional = host_row(&row)?;
+                }
+            }
+            let delta = graph_tally().since(&tally_before);
+            let report = DecodeCudaGraphReport {
+                engaged: true,
+                workspace_bytes: (runner.workspace().total_bytes() as u64)
+                    .max(graph_plan.workspace_bytes()),
+                captured_graphs: runner.captured_graphs(),
+                replayed_steps: delta.replayed,
+                eager_steps: delta.eager,
+                fallback_reason: runner.refusal().or(delta.fallback_reason),
+                skip_reason: None,
+            };
+            report
         }
-        history.push(token);
-        if step + 1 < budget {
-            if let Some((unconditional, cache)) = negative.as_mut() {
-                let (cond_row, uncond_row) =
-                    host_rows(&lm.decode_cfg(token, &mut positive, cache)?)?;
-                conditional = cond_row;
-                *unconditional = uncond_row;
-            } else {
-                conditional = host_row(&lm.decode(token, &mut positive)?)?;
+    } else {
+        let mut positive = positive;
+        let mut negative = negative;
+        for step in 0..budget {
+            check_cancel(cancelled)?;
+            let logits = match (&negative, guidance) {
+                (Some((unconditional, _)), Some(g)) => {
+                    cfg_mix(&conditional, unconditional, g.scale, model_arith)
+                }
+                _ => std::mem::take(&mut conditional),
+            };
+            observer.on_logits(step, &logits);
+            let scores = distribution(
+                &logits,
+                sampling,
+                &history,
+                step,
+                request.phase,
+                score_arith,
+                request.legacy_off,
+            );
+            let token = next_token(&scores, sampling, score_arith, rng)?;
+            observer.on_token(request.phase, token);
+            if token == end {
+                ended = true;
+                break;
+            }
+            history.push(token);
+            if step + 1 < budget {
+                if let Some((unconditional, cache)) = negative.as_mut() {
+                    let (cond_row, uncond_row) =
+                        host_rows(&lm.decode_cfg(token, &mut positive, cache)?)?;
+                    conditional = cond_row;
+                    *unconditional = uncond_row;
+                } else {
+                    conditional = host_row(&lm.decode(token, &mut positive)?)?;
+                }
             }
         }
-    }
+        DecodeCudaGraphReport {
+            engaged: false,
+            workspace_bytes: 0,
+            captured_graphs: 0,
+            replayed_steps: 0,
+            eager_steps: history.len().saturating_sub(usize::from(!ended)) as u64,
+            fallback_reason: None,
+            skip_reason: graph_plan.skip_reason(),
+        }
+    };
     let output_tokens = history.len() + usize::from(ended);
     Ok(Decoded {
         tokens: history,
@@ -319,14 +861,15 @@ pub fn decode_tokens(
         truncated: !ended,
         output_tokens,
         prefix_tokens: request.prefix.len(),
-        cfg_branches: if guidance.is_some() { 2 } else { 1 },
+        cfg_branches,
         prefill_seconds,
         seconds: start.elapsed().as_secs_f64(),
+        cuda_graph,
     })
 }
 
-/// Upstream's timing record for a decode (`generate_tokens`' `timing`, minus the CUDA-graph
-/// fields this runtime has no counterpart for).
+/// Upstream's timing record for a decode (`generate_tokens`' `timing`, including CUDA-graph
+/// telemetry when engaged).
 pub(crate) fn timing_of(decoded: &Decoded) -> Map<String, Value> {
     let mut t = Map::new();
     t.insert("seconds".into(), Value::from(decoded.seconds));
@@ -339,6 +882,18 @@ pub(crate) fn timing_of(decoded: &Decoded) -> Map<String, Value> {
     t.insert("prefix_tokens".into(), Value::from(decoded.prefix_tokens));
     t.insert("cfg_branches".into(), Value::from(decoded.cfg_branches));
     t.insert("execution".into(), Value::from("candle"));
+    t.insert(
+        "cuda_graph_engaged".into(),
+        Value::from(decoded.cuda_graph.engaged),
+    );
+    t.insert(
+        "cuda_graph_replayed_steps".into(),
+        Value::from(decoded.cuda_graph.replayed_steps),
+    );
+    t.insert(
+        "cuda_graph_workspace_bytes".into(),
+        Value::from(decoded.cuda_graph.workspace_bytes),
+    );
     t
 }
 
@@ -353,7 +908,32 @@ pub fn plan_score(
     rng: &mut dyn TokenRng,
     hooks: Hooks<'_>,
 ) -> gen_core::Result<(SymbolicPlan, Decoded)> {
-    let decoded = decode_tokens(
+    plan_score_with_graph_policy(
+        lm,
+        planning,
+        tokenizer,
+        config,
+        CudaGraphPolicy::Auto,
+        None,
+        rng,
+        hooks,
+    )
+}
+
+/// [`plan_score`] with an explicit E11 droppable-rung [`CudaGraphPolicy`] and optional VRAM
+/// headroom budget (`OPT-19`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_score_with_graph_policy(
+    lm: &Yue2Lm,
+    planning: AbcPlanning,
+    tokenizer: &Yue2TextTokenizer,
+    config: &GenerationConfig,
+    cuda_graphs: CudaGraphPolicy,
+    budget_bytes: Option<u64>,
+    rng: &mut dyn TokenRng,
+    hooks: Hooks<'_>,
+) -> gen_core::Result<(SymbolicPlan, Decoded)> {
+    let decoded = decode_tokens_with_graph_policy(
         lm,
         &DecodeRequest {
             phase: Phase::Abc,
@@ -362,6 +942,8 @@ pub fn plan_score(
             guidance: None,
             legacy_off: false,
         },
+        cuda_graphs,
+        budget_bytes,
         rng,
         hooks,
     )?;
@@ -475,8 +1057,33 @@ pub fn generate_semantic(
     rng: &mut dyn TokenRng,
     hooks: Hooks<'_>,
 ) -> gen_core::Result<SemanticTokens> {
+    generate_semantic_with_graph_policy(
+        lm,
+        plan,
+        conditioning,
+        config,
+        CudaGraphPolicy::Auto,
+        None,
+        rng,
+        hooks,
+    )
+}
+
+/// [`generate_semantic`] with an explicit E11 droppable-rung [`CudaGraphPolicy`] and optional VRAM
+/// headroom budget (`OPT-19`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_semantic_with_graph_policy(
+    lm: &Yue2Lm,
+    plan: &SymbolicPlan,
+    conditioning: &SemanticConditioning,
+    config: &GenerationConfig,
+    cuda_graphs: CudaGraphPolicy,
+    budget_bytes: Option<u64>,
+    rng: &mut dyn TokenRng,
+    hooks: Hooks<'_>,
+) -> gen_core::Result<SemanticTokens> {
     let guidance = check_conditioning(plan, conditioning)?;
-    let decoded = decode_tokens(
+    let decoded = decode_tokens_with_graph_policy(
         lm,
         &DecodeRequest {
             phase: Phase::Semantic,
@@ -485,6 +1092,8 @@ pub fn generate_semantic(
             guidance,
             legacy_off: conditioning.legacy_off,
         },
+        cuda_graphs,
+        budget_bytes,
         rng,
         hooks,
     )?;
@@ -1312,5 +1921,383 @@ mod tests {
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED generate::tests::cfg_decode_tokens_matches_sequential_two_branch_reference"
         );
+    }
+
+    /// OPT-19 (SW-7446) weights-free contract test: `Yue2B1GraphCache` and `Yue2CfgGraphCache`
+    /// maintain consistent lengths, rollbacks, replay advances, stable graph identities, and
+    /// capacity bounds, and `DecodeCudaGraphReport::skipped` reports zero workspace bytes.
+    #[test]
+    fn cuda_graph_cache_adapters_support_rollback_replay_advance_and_identity() {
+        use candle_audio::cuda_graph::{CudaGraphPlanRequest, CudaGraphSkipReason};
+        use candle_llm::primitives::DecodeCache;
+
+        let lm = synthetic::model(MotPaths::Ar);
+        let b1_raw = lm.new_cache(12).unwrap();
+        let mut b1 = Yue2B1GraphCache::new(b1_raw, lm.device()).unwrap();
+        let id_b1 = b1.graph_identity();
+        assert_eq!(b1.len(), 0);
+        b1.stage_positions().unwrap();
+        b1.replay_advance(4).unwrap();
+        assert_eq!(b1.len(), 4);
+        b1.rollback_to(2).unwrap();
+        assert_eq!(b1.len(), 2);
+        assert_eq!(b1.graph_identity(), id_b1);
+        assert!(b1.replay_advance(11).is_err(), "capacity overflow refused");
+        b1.reset();
+        assert_eq!(b1.len(), 0);
+
+        let pos = lm.new_cache(12).unwrap();
+        let neg = lm.new_cache(8).unwrap();
+        let mut cfg = Yue2CfgGraphCache::new(pos, neg, lm.device()).unwrap();
+        let id_cfg = cfg.graph_identity();
+        // Simulate unequal pos/neg prefill lengths (`positive = 5`, `negative = 3`).
+        cfg.positive.advance(5).unwrap();
+        cfg.negative.advance(3).unwrap();
+        assert_eq!(cfg.len(), 5);
+        cfg.stage_positions().unwrap();
+        cfg.replay_advance(2).unwrap();
+        assert_eq!(cfg.positive.offset(), 7);
+        assert_eq!(cfg.negative.offset(), 5);
+        cfg.rollback_to(5).unwrap();
+        assert_eq!(cfg.positive.offset(), 5);
+        assert_eq!(cfg.negative.offset(), 3);
+        assert_eq!(cfg.graph_identity(), id_cfg);
+        assert!(
+            cfg.replay_advance(6).is_err(),
+            "negative branch capacity overflow refused"
+        );
+        cfg.reset();
+        assert_eq!(cfg.positive.offset(), 0);
+        assert_eq!(cfg.negative.offset(), 0);
+
+        let plan = candle_audio::cuda_graph::plan_cuda_graph_decode(&CudaGraphPlanRequest {
+            policy: CudaGraphPolicy::Disabled,
+            on_cuda: true,
+            optimized_composition: false,
+            process_switch_enabled: true,
+            model_blocker: None,
+            available_budget_bytes: Some(512 * 1024 * 1024),
+            geometry: lm.cuda_graph_geometry(64, 2),
+        });
+        assert!(!plan.engaged());
+        assert_eq!(plan.workspace_bytes(), 0);
+        assert_eq!(
+            plan.skip_reason(),
+            Some(CudaGraphSkipReason::ExplicitlyDisabled)
+        );
+    }
+
+    /// OPT-19 (SW-7446) AC1/AC2 portable synthetic parity proof: `Yue2B1GraphModel` and
+    /// `Yue2CfgGraphModel` driven through `candle-llm`'s `GraphRunner` (exercising
+    /// `decode_device_step`, `decode_cfg_device_step`, `DevicePositions`, `DeviceRope`, and
+    /// `GraphRunner` eager fallback on CPU) match eager `decode` / `decode_cfg` logits within
+    /// float tolerance, and `decode_tokens_with_graph_policy` reports zero graph workspace bytes
+    /// on CPU and under `HostStreamed`.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn cuda_graph_device_step_b1_and_batched_cfg_match_eager_logits() {
+        use crate::model::LayerResidency;
+        use candle_audio::candle_core::DType;
+
+        let lm = synthetic::model(MotPaths::Ar);
+        let steps = 4usize;
+        let negative = [10u32, 11, 12];
+        let step_tokens = [42u32, 43, 44, 45];
+
+        // 1. B=1: `Yue2B1GraphModel` + `GraphRunner` vs eager `Yue2Lm::decode`.
+        let mut eager_b1 = lm.new_cache(PREFIX.len() + steps + 1).unwrap();
+        let mut graph_b1_inner = lm.new_cache(PREFIX.len() + steps + 1).unwrap();
+        let _ = lm.prefill(&PREFIX, &mut eager_b1, || Ok(())).unwrap();
+        let _ = lm.prefill(&PREFIX, &mut graph_b1_inner, || Ok(())).unwrap();
+        let mut graph_b1 = Yue2B1GraphCache::new(graph_b1_inner, lm.device()).unwrap();
+        let b1_model = Yue2B1GraphModel {
+            lm: &lm,
+            device_rope: lm.device_rope().unwrap(),
+        };
+        let b1_runner = GraphRunner::new(&b1_model);
+        for (i, &tok) in step_tokens.iter().enumerate() {
+            let want = host_row(&lm.decode(tok, &mut eager_b1).unwrap()).unwrap();
+            let got = host_row(
+                &b1_runner
+                    .forward_step(&mut graph_b1, StepRequest::last(&[tok as i32]))
+                    .unwrap()
+                    .logits
+                    .squeeze(0)
+                    .unwrap(),
+            )
+            .unwrap();
+            let max_diff = want
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "B=1 step {i} device-step logits diverged from eager: max |Δ| = {max_diff}"
+            );
+        }
+
+        // 2. B=2 CFG: `Yue2CfgGraphModel` + `GraphRunner` vs eager `Yue2Lm::decode_cfg`.
+        let mut eager_pos = lm.new_cache(PREFIX.len() + steps + 1).unwrap();
+        let mut eager_neg = lm.new_cache(negative.len() + steps + 1).unwrap();
+        let mut g_pos = lm.new_cache(PREFIX.len() + steps + 1).unwrap();
+        let mut g_neg = lm.new_cache(negative.len() + steps + 1).unwrap();
+        let _ = lm.prefill(&PREFIX, &mut eager_pos, || Ok(())).unwrap();
+        let _ = lm.prefill(&negative, &mut eager_neg, || Ok(())).unwrap();
+        let _ = lm.prefill(&PREFIX, &mut g_pos, || Ok(())).unwrap();
+        let _ = lm.prefill(&negative, &mut g_neg, || Ok(())).unwrap();
+        let mut graph_cfg = Yue2CfgGraphCache::new(g_pos, g_neg, lm.device()).unwrap();
+        let cfg_model = Yue2CfgGraphModel {
+            lm: &lm,
+            device_rope: lm.device_rope().unwrap(),
+        };
+        let cfg_runner = GraphRunner::new(&cfg_model);
+        for (i, &tok) in step_tokens.iter().enumerate() {
+            let want_rows = lm.decode_cfg(tok, &mut eager_pos, &mut eager_neg).unwrap();
+            let (want_pos, want_neg) = host_rows(&want_rows).unwrap();
+            let out = cfg_runner
+                .forward_step(&mut graph_cfg, StepRequest::last(&[tok as i32]))
+                .unwrap()
+                .logits;
+            let (got_pos, got_neg) = host_rows(&out).unwrap();
+            for (branch, want, got) in [("pos", &want_pos, &got_pos), ("neg", &want_neg, &got_neg)]
+            {
+                let max_diff = want
+                    .iter()
+                    .zip(got)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "B=2 CFG step {i} {branch} device-step logits diverged from eager: max |Δ| = {max_diff}"
+                );
+            }
+        }
+
+        // 3. End-to-end `decode_tokens_with_graph_policy`: off-CUDA and HostStreamed skip with
+        //    zero workspace bytes and identical tokens.
+        let s = greedy(4);
+        let req = DecodeRequest {
+            phase: Phase::Semantic,
+            prefix: &PREFIX,
+            sampling: &s,
+            guidance: Some(Guidance {
+                negative: &negative,
+                scale: 1.5,
+            }),
+            legacy_off: false,
+        };
+        let mut noop = ();
+        let auto_out = decode_tokens_with_graph_policy(
+            &lm,
+            &req,
+            CudaGraphPolicy::Auto,
+            None,
+            &mut stage_rng(7),
+            Hooks {
+                cancelled: &never,
+                observer: &mut noop,
+            },
+        )
+        .unwrap();
+        let disabled_out = decode_tokens_with_graph_policy(
+            &lm,
+            &req,
+            CudaGraphPolicy::Disabled,
+            None,
+            &mut stage_rng(7),
+            Hooks {
+                cancelled: &never,
+                observer: &mut noop,
+            },
+        )
+        .unwrap();
+        assert_eq!(auto_out.tokens, disabled_out.tokens);
+        assert!(!auto_out.cuda_graph.engaged);
+        assert_eq!(auto_out.cuda_graph.workspace_bytes, 0);
+        assert_eq!(auto_out.cuda_graph.captured_graphs, 0);
+
+        let streamed = synthetic::model_on_with_residency(
+            MotPaths::Ar,
+            &candle_audio::candle_core::Device::Cpu,
+            DType::F32,
+            LayerResidency::SINGLE_LAYER,
+        );
+        let streamed_out = decode_tokens_with_graph_policy(
+            &streamed,
+            &req,
+            CudaGraphPolicy::Auto,
+            None,
+            &mut stage_rng(7),
+            Hooks {
+                cancelled: &never,
+                observer: &mut noop,
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed_out.tokens, disabled_out.tokens);
+        assert!(!streamed_out.cuda_graph.engaged);
+        assert_eq!(streamed_out.cuda_graph.workspace_bytes, 0);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED generate::tests::cuda_graph_device_step_b1_and_batched_cfg_match_eager_logits"
+        );
+    }
+
+    /// OPT-19 (SW-7446) AC1/AC2 CUDA capture & replay proof: captures and replays synthetic B=1
+    /// and batched B=2 CFG AR steps on an own-stream CUDA device matching eager logits/tokens, and
+    /// skips cleanly with zero workspace bytes under tight budget and `HostStreamed`.
+    #[cfg(feature = "cuda")]
+    mod cuda {
+        use super::*;
+        use crate::model::LayerResidency;
+        use candle_audio::candle_core::DType;
+
+        #[test]
+        #[ignore = "model inference; explicit model-proof workflow"]
+        fn cuda_graph_capture_and_replay_b1_and_cfg_match_eager_on_cuda() {
+            let _scope = candle_llm::decode::cuda_graphs_scope(Some(true));
+            let device = candle_llm::select_device().expect("CUDA own-stream device");
+            assert!(device.is_cuda(), "expected CUDA device, got {device:?}");
+
+            let lm = synthetic::model_on(MotPaths::Ar, &device, DType::BF16);
+            let s = greedy(6);
+            let negative = [10u32, 11, 12];
+
+            for (label, guidance) in [
+                ("b1", None),
+                (
+                    "cfg_b2",
+                    Some(Guidance {
+                        negative: &negative,
+                        scale: 1.5,
+                    }),
+                ),
+            ] {
+                let req = DecodeRequest {
+                    phase: Phase::Semantic,
+                    prefix: &PREFIX,
+                    sampling: &s,
+                    guidance,
+                    legacy_off: false,
+                };
+                let mut eager_rec = Record::default();
+                let eager = decode_tokens_with_graph_policy(
+                    &lm,
+                    &req,
+                    CudaGraphPolicy::Disabled,
+                    None,
+                    &mut stage_rng(11),
+                    Hooks {
+                        cancelled: &never,
+                        observer: &mut eager_rec,
+                    },
+                )
+                .unwrap();
+                assert!(!eager.cuda_graph.engaged, "{label}");
+                assert_eq!(eager.cuda_graph.workspace_bytes, 0, "{label}");
+
+                let mut graph_rec = Record::default();
+                let graphed = decode_tokens_with_graph_policy(
+                    &lm,
+                    &req,
+                    CudaGraphPolicy::Auto,
+                    Some(512 * 1024 * 1024),
+                    &mut stage_rng(11),
+                    Hooks {
+                        cancelled: &never,
+                        observer: &mut graph_rec,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    graphed.cuda_graph.engaged,
+                    "{label}: {:#?}",
+                    graphed.cuda_graph
+                );
+                assert!(
+                    graphed.cuda_graph.captured_graphs >= 1,
+                    "{label}: expected >= 1 captured graph, got {:?}",
+                    graphed.cuda_graph
+                );
+                assert!(
+                    graphed.cuda_graph.replayed_steps > 0,
+                    "{label}: expected replayed steps, got {:?}",
+                    graphed.cuda_graph
+                );
+                assert_eq!(graphed.tokens, eager.tokens, "{label}: tokens diverged");
+                assert_eq!(graph_rec.logits.len(), eager_rec.logits.len(), "{label}");
+                for (step, (g, e)) in graph_rec.logits.iter().zip(&eager_rec.logits).enumerate() {
+                    let max_diff = g
+                        .iter()
+                        .zip(e)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff < 1e-2,
+                        "{label} step {step} graphed logits diverged from eager: max |Δ| = {max_diff}"
+                    );
+                }
+
+                // Tight budget skips cleanly with zero workspace bytes.
+                let mut noop = ();
+                let tight = decode_tokens_with_graph_policy(
+                    &lm,
+                    &req,
+                    CudaGraphPolicy::Auto,
+                    Some(1),
+                    &mut stage_rng(11),
+                    Hooks {
+                        cancelled: &never,
+                        observer: &mut noop,
+                    },
+                )
+                .unwrap();
+                assert!(!tight.cuda_graph.engaged, "{label}: tight budget must skip");
+                assert_eq!(tight.cuda_graph.workspace_bytes, 0, "{label}");
+                assert_eq!(tight.cuda_graph.captured_graphs, 0, "{label}");
+                assert_eq!(tight.tokens, eager.tokens, "{label}: tight budget tokens");
+            }
+
+            // HostStreamed optimized composition skips cleanly with zero workspace bytes.
+            let streamed = synthetic::model_on_with_residency(
+                MotPaths::Ar,
+                &device,
+                DType::BF16,
+                LayerResidency::SINGLE_LAYER,
+            );
+            let req = DecodeRequest {
+                phase: Phase::Semantic,
+                prefix: &PREFIX,
+                sampling: &s,
+                guidance: Some(Guidance {
+                    negative: &negative,
+                    scale: 1.5,
+                }),
+                legacy_off: false,
+            };
+            let mut noop = ();
+            let streamed_out = decode_tokens_with_graph_policy(
+                &streamed,
+                &req,
+                CudaGraphPolicy::Auto,
+                Some(512 * 1024 * 1024),
+                &mut stage_rng(11),
+                Hooks {
+                    cancelled: &never,
+                    observer: &mut noop,
+                },
+            )
+            .unwrap();
+            assert!(!streamed_out.cuda_graph.engaged);
+            assert_eq!(streamed_out.cuda_graph.workspace_bytes, 0);
+            assert_eq!(streamed_out.cuda_graph.captured_graphs, 0);
+
+            #[cfg(feature = "model-inference-proof")]
+            println!(
+                "\nMODEL_INFERENCE_BODY_COMPLETED generate::tests::cuda::cuda_graph_capture_and_replay_b1_and_cfg_match_eager_on_cuda"
+            );
+        }
     }
 }

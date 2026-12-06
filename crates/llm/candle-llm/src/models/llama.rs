@@ -1940,6 +1940,12 @@ impl CausalLm {
     /// [`Error::Msg`]; one past `max_position_embeddings` is [`Error::KvCapacityExceeded`] — both
     /// refused before anything is allocated.
     pub fn new_static_cache(&self, capacity: usize) -> Result<StepKvCache> {
+        self.new_static_cache_batched(1, capacity)
+    }
+
+    /// [`Self::new_static_cache`] for `batch` uniform sequences sharing one preallocated static
+    /// cache (e.g. YuE Stage 2 teacher-forced chunk groups).
+    pub fn new_static_cache_batched(&self, batch: usize, capacity: usize) -> Result<StepKvCache> {
         let max_positions = usize::try_from(self.cfg.max_position_embeddings).unwrap_or(0);
         if max_positions > 0 && capacity > max_positions {
             return Err(Error::KvCapacityExceeded {
@@ -1947,7 +1953,7 @@ impl CausalLm {
                 capacity: max_positions,
             });
         }
-        let cache = StepKvCache::preallocated(&self.kv_layout(), capacity)?;
+        let cache = StepKvCache::preallocated_batched(&self.kv_layout(), batch, capacity)?;
         if self.device_positions_active() {
             cache.with_device_positions()
         } else {
@@ -3200,6 +3206,76 @@ impl CausalLm {
         self.forward_to_last_logits(&embeds, cache, tables, AttnMask::Additive(mask), true)
     }
 
+    /// CUDA-graph-capturable batched `B=2` CFG single-token decode step over two separate `B=1`
+    /// device-positions [`StepKvCache`]s (`pos_cache` = row 0 / conditional, `neg_cache` = row 1 /
+    /// unconditional).
+    ///
+    /// Batches `[2, 1, hidden]` across embeddings, Q/K/V, O, MLP, and `lm_head` (reading every
+    /// weight matrix once per token), while each branch writes and attends its own static KV cache
+    /// via device-staged positions (`DeviceRope` + `update_indexed` + `attend_decode_cuda`) with
+    /// zero host reads or host uploads.
+    pub fn decode_logits_cfg_device_step(
+        &self,
+        input_ids: &Tensor,
+        pos_cache: &mut StepKvCache,
+        neg_cache: &mut StepKvCache,
+        cfg_rope_pos: &Tensor,
+    ) -> Result<Tensor> {
+        self.require_causal_capable("decode_logits_cfg_device_step")?;
+        if let Err(reason) = self.device_positions_support() {
+            return Err(Error::Unsupported(format!(
+                "decode_logits_cfg_device_step: {reason}"
+            )));
+        }
+        let (b, s) = input_ids.dims2()?;
+        if b != 2 || s != 1 {
+            return Err(Error::Msg(format!(
+                "decode_logits_cfg_device_step expects [2, 1] input ids, got [{b}, {s}]"
+            )));
+        }
+        if cfg_rope_pos.dims() != [2] || cfg_rope_pos.dtype() != DType::F32 {
+            return Err(Error::Msg(format!(
+                "decode_logits_cfg_device_step expects [2] f32 cfg_rope_pos, got {:?} {:?}",
+                cfg_rope_pos.dims(),
+                cfg_rope_pos.dtype()
+            )));
+        }
+        if pos_cache.device_positions().is_none() || neg_cache.device_positions().is_none() {
+            return Err(Error::Unsupported(
+                "decode_logits_cfg_device_step requires static caches with device positions".into(),
+            ));
+        }
+        let Stack::Resident(layers) = &self.stack else {
+            return Err(Error::Unsupported(
+                "decode_logits_cfg_device_step requires resident layers".into(),
+            ));
+        };
+        pos_cache.stage_positions()?;
+        neg_cache.stage_positions()?;
+        let (cos, sin) = self.device_rope.cos_sin(cfg_rope_pos, self.dtype)?;
+        let rotary_dim = cos.dim(2)?;
+        let primary = (
+            cos.reshape((2, 1, rotary_dim))?,
+            sin.reshape((2, 1, rotary_dim))?,
+        );
+        let full = match &self.device_rope_full {
+            Some(r) => {
+                let (fc, fs) = r.cos_sin(cfg_rope_pos, self.dtype)?;
+                let fd = fc.dim(2)?;
+                Some((fc.reshape((2, 1, fd))?, fs.reshape((2, 1, fd))?))
+            }
+            None => None,
+        };
+        let tables = RopeTables { primary, full };
+        let mut h = self.embed(input_ids)?;
+        for (i, layer) in layers.iter().enumerate() {
+            let (cos, sin) = tables.for_type(self.cfg.layer_type(i));
+            h = layer.forward_cfg_device_step(&h, cos, sin, pos_cache, neg_cache, i)?;
+        }
+        let logits = self.project_logits(&h)?;
+        Ok(logits.reshape((2, self.cfg.vocab_size as usize))?)
+    }
+
     /// **Per-sequence** batched decode step for iteration-level continuous batching (story 7347,
     /// `Throughput` mode): the embeddings / projections / MLP / lm_head are **batched** over the active
     /// sequences, but attention runs **per-sequence** — each row attends only its own sequence's real
@@ -4222,6 +4298,66 @@ impl LlamaLayer {
             layer_idx,
         )?;
         self.combine_ffn(x, &attn)
+    }
+
+    fn forward_cfg_device_step(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        pos_cache: &mut StepKvCache,
+        neg_cache: &mut StepKvCache,
+        layer_idx: usize,
+    ) -> Result<Tensor> {
+        let Attention::Gqa(attn) = &self.attn else {
+            return Err(Error::Unsupported(
+                "decode_logits_cfg_device_step requires GQA attention layers".into(),
+            ));
+        };
+        let normed = rms_norm(x, &self.input_ln, self.eps)?;
+        let (q, k, v) = attn.project(&normed, cos, sin)?;
+        let spec = candle_layers::attention::DecodeAttnSpec {
+            scale: attn.scale,
+            softcap: attn.softcap,
+            window: attn.sliding_window.map(|w| w.max(1) as usize),
+        };
+        let q_pos = q.narrow(0, 0, 1)?.contiguous()?;
+        let k_pos = k.narrow(0, 0, 1)?;
+        let v_pos = v.narrow(0, 0, 1)?;
+        let pos_kv = pos_cache
+            .update_indexed(layer_idx, &k_pos, &v_pos)?
+            .ok_or_else(|| {
+                Error::Msg(
+                    "CFG device-positions step on a positive cache without device positions".into(),
+                )
+            })?;
+        let attn_pos = candle_layers::attention::AttentionOp::attend_decode_cuda(
+            &q_pos,
+            &pos_kv.keys,
+            &pos_kv.values,
+            &pos_kv.start,
+            spec,
+        )?;
+        let q_neg = q.narrow(0, 1, 1)?.contiguous()?;
+        let k_neg = k.narrow(0, 1, 1)?;
+        let v_neg = v.narrow(0, 1, 1)?;
+        let neg_kv = neg_cache
+            .update_indexed(layer_idx, &k_neg, &v_neg)?
+            .ok_or_else(|| {
+                Error::Msg(
+                    "CFG device-positions step on a negative cache without device positions".into(),
+                )
+            })?;
+        let attn_neg = candle_layers::attention::AttentionOp::attend_decode_cuda(
+            &q_neg,
+            &neg_kv.keys,
+            &neg_kv.values,
+            &neg_kv.start,
+            spec,
+        )?;
+        let attended = Tensor::cat(&[&attn_pos, &attn_neg], 0)?;
+        let out = attn.output(&attended)?;
+        self.combine_ffn(x, &out)
     }
 
     /// The residual + MLP half shared by both forwards: the Llama pre-norm, or the Gemma-2 4-norm

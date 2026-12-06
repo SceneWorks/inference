@@ -1669,3 +1669,49 @@ fn validate_refuses_host_streamed_residency_on_fp8_engine() {
         "plan_only validate: {plan_err:?}"
     );
 }
+
+/// OPT-19 (SW-7446) AC2: `DeferredMaterialization`, per-request `stream_transformer_blocks`,
+/// experimental FP8 AR, off-CUDA, and process-switch-off all disable CUDA graphs / own-stream
+/// allocation cleanly with zero graph workspace overhead. Weights-free.
+#[test]
+fn cuda_graph_policy_tracks_load_shape_host_streaming_and_stream_opening() {
+    use candle_audio::cuda_graph::CudaGraphPolicy;
+    use candle_audio::gen_core::LoadShape;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let eager = spec(tmp.path(), false);
+    assert_eq!(eager.load_shape, LoadShape::EagerMaterialization);
+    let eager_opts = engine_options(&eager);
+    assert_eq!(eager_opts.cuda_graphs, CudaGraphPolicy::Auto);
+    assert!(should_open_cuda_graph_stream(&eager, true, true));
+    assert!(!should_open_cuda_graph_stream(&eager, false, true));
+    assert!(!should_open_cuda_graph_stream(&eager, true, false));
+
+    let deferred = eager
+        .clone()
+        .with_load_shape(LoadShape::DeferredMaterialization);
+    let deferred_opts = engine_options(&deferred);
+    assert_eq!(deferred_opts.cuda_graphs, CudaGraphPolicy::Disabled);
+    assert!(!should_open_cuda_graph_stream(&deferred, true, true));
+
+    let fp8 = eager.clone().with_yue2_ar_mode(Yue2ArMode::ExperimentalFp8);
+    assert!(!should_open_cuda_graph_stream(&fp8, true, true));
+
+    // Per-request `stream_transformer_blocks = true` forces `cuda_graphs = Disabled` even on an
+    // eager resident engine.
+    let mut streamed_req = song_request(None);
+    streamed_req.memory = Some(GenerationMemory {
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(1),
+        ..Default::default()
+    });
+    let resolved = memory_options(streamed_req.memory.as_ref(), &eager_opts, (16, 16))
+        .unwrap()
+        .expect("override options");
+    assert!(resolved.layer_residency.is_host_streamed());
+    assert_eq!(resolved.cuda_graphs, CudaGraphPolicy::Disabled);
+
+    // Baseline request without host streaming returns `None` (keeps eager engine `Auto`).
+    let baseline = memory_options(None, &eager_opts, (16, 16)).unwrap();
+    assert!(baseline.is_none());
+}

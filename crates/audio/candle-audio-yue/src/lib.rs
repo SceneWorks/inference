@@ -46,6 +46,7 @@ const _: fn() = || {
 };
 
 pub use candle_audio;
+pub use candle_audio::cuda_graph::CudaGraphPolicy;
 pub use candle_audio::gen_core;
 
 pub mod codec;

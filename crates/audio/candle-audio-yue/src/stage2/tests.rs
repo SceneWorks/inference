@@ -470,6 +470,391 @@ fn divergence_metrics_are_relative_delta_and_flip_fraction() {
     assert_eq!(Divergence::default().flip_fraction(), 0.0);
 }
 
+/// OPT-19 (SW-7446) AC2 weights-free contract test: Stage 2 E11 droppable-rung planning engages
+/// on CUDA resident batches `1..=4` when budget covers workspace, reports the batch-limit blocker
+/// for `batch > MAX_CAPTURED_TOKENS`, skips with zero workspace bytes under tight budget /
+/// explicit opt-out / switch off / off-CUDA, and `Stage2GraphCache` preserves `can_take_back` /
+/// `rollback_to` / `replay_advance` / `graph_identity` invariants. Zero forward compute.
+#[test]
+fn stage2_cuda_graph_plan_engages_resident_cuda_and_skips_budget_disabled_and_off_cuda() {
+    use candle_audio::cuda_graph::{CudaGraphPolicy, CudaGraphSkipReason};
+    use candle_llm::primitives::DecodeCache;
+
+    let cfg = candle_llm::ModelConfig::from_json(&synthetic_config()).unwrap();
+    let mut map = HashMap::new();
+    let zeros = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap();
+    map.insert("model.embed_tokens.weight".into(), zeros(&[VOCAB, HIDDEN]));
+    let kv = 2 * (HIDDEN / 4);
+    for l in 0..LAYERS {
+        let p = format!("model.layers.{l}");
+        map.insert(format!("{p}.input_layernorm.weight"), zeros(&[HIDDEN]));
+        map.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            zeros(&[HIDDEN, HIDDEN]),
+        );
+        map.insert(format!("{p}.self_attn.k_proj.weight"), zeros(&[kv, HIDDEN]));
+        map.insert(format!("{p}.self_attn.v_proj.weight"), zeros(&[kv, HIDDEN]));
+        map.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            zeros(&[HIDDEN, HIDDEN]),
+        );
+        map.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            zeros(&[HIDDEN]),
+        );
+        map.insert(format!("{p}.mlp.gate_proj.weight"), zeros(&[64, HIDDEN]));
+        map.insert(format!("{p}.mlp.up_proj.weight"), zeros(&[64, HIDDEN]));
+        map.insert(format!("{p}.mlp.down_proj.weight"), zeros(&[HIDDEN, 64]));
+    }
+    map.insert("model.norm.weight".into(), zeros(&[HIDDEN]));
+    map.insert("lm_head.weight".into(), zeros(&[VOCAB, HIDDEN]));
+    let weights = candle_llm::primitives::weights::Weights::from_map(map, Device::Cpu);
+    let model = CausalLm::from_weights_dtype(&weights, "", cfg, None, DType::F32).unwrap();
+    let lm = CandleStage2Lm::from_model(model);
+
+    assert_eq!(lm.cuda_graphs(), CudaGraphPolicy::Auto);
+    assert_eq!(lm.cuda_graph_workspace_bytes(), 0);
+    assert_eq!(lm.captured_cuda_graphs(), 0);
+
+    // Live CPU always skips with zero workspace bytes.
+    let live_cpu = lm.cuda_graph_plan_for(DEFAULT_BATCH_SIZE, 2702);
+    assert!(!live_cpu.engaged());
+    assert_eq!(live_cpu.workspace_bytes(), 0);
+    assert_eq!(live_cpu.skip_reason(), Some(CudaGraphSkipReason::OffCuda));
+
+    for batch in [1usize, 2, DEFAULT_BATCH_SIZE] {
+        let engaged =
+            lm.cuda_graph_plan_for_target(batch, 2702, true, true, Some(512 * 1024 * 1024));
+        assert!(engaged.engaged(), "batch={batch}");
+        let required = engaged.workspace_bytes();
+        assert!(required > 0);
+
+        let tight = lm.cuda_graph_plan_for_target(batch, 2702, true, true, Some(required - 1));
+        assert!(!tight.engaged());
+        assert_eq!(tight.workspace_bytes(), 0);
+        assert_eq!(
+            tight.skip_reason(),
+            Some(CudaGraphSkipReason::InsufficientBudget {
+                required_bytes: required,
+                available_bytes: required - 1,
+            })
+        );
+
+        let switch_off =
+            lm.cuda_graph_plan_for_target(batch, 2702, true, false, Some(512 * 1024 * 1024));
+        assert!(!switch_off.engaged());
+        assert_eq!(switch_off.workspace_bytes(), 0);
+        assert_eq!(
+            switch_off.skip_reason(),
+            Some(CudaGraphSkipReason::ProcessSwitchDisabled)
+        );
+    }
+
+    // Batch beyond `GraphRunner::MAX_CAPTURED_TOKENS` skips cleanly via model blocker.
+    let too_wide = lm.cuda_graph_plan_for_target(
+        GraphRunner::<CausalLm>::MAX_CAPTURED_TOKENS + 1,
+        2702,
+        true,
+        true,
+        Some(1024 * 1024 * 1024),
+    );
+    assert!(!too_wide.engaged());
+    assert_eq!(too_wide.workspace_bytes(), 0);
+    assert_eq!(
+        too_wide.skip_reason(),
+        Some(CudaGraphSkipReason::ModelUnsupported(
+            "stage2_batch_exceeds_graph_limit"
+        ))
+    );
+
+    // Explicit opt-out skips cleanly with zero workspace bytes.
+    let disabled_lm = CandleStage2Lm::from_model(
+        CausalLm::from_weights_dtype(
+            &weights,
+            "",
+            candle_llm::ModelConfig::from_json(&synthetic_config()).unwrap(),
+            None,
+            DType::F32,
+        )
+        .unwrap(),
+    )
+    .with_cuda_graphs(CudaGraphPolicy::Disabled);
+    let disabled = disabled_lm.cuda_graph_plan_for_target(
+        DEFAULT_BATCH_SIZE,
+        2702,
+        true,
+        true,
+        Some(512 * 1024 * 1024),
+    );
+    assert!(!disabled.engaged());
+    assert_eq!(disabled.workspace_bytes(), 0);
+    assert_eq!(
+        disabled.skip_reason(),
+        Some(CudaGraphSkipReason::ExplicitlyDisabled)
+    );
+
+    // `Stage2GraphCache` metadata contract (`batch = 2`, flattened `[1, batch * len]`).
+    let step_cache = SendStaticStepKvCache::try_new(
+        lm.model()
+            .new_static_cache_batched(2, 32)
+            .unwrap()
+            .with_device_positions()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut cache = Stage2GraphCache::new(step_cache, 2, 32);
+    let id = cache.graph_identity();
+    assert!(cache.can_take_back(2));
+    assert!(cache.can_take_back(4));
+    assert!(!cache.can_take_back(3), "non-multiple of batch refused");
+    assert!(cache.replay_advance(3).is_err());
+    cache.replay_advance(2).unwrap(); // +1 seq position
+    cache.replay_advance(4).unwrap(); // +2 seq positions
+    assert_eq!(cache.len(), 3);
+    cache.rollback_to(1).unwrap();
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.graph_identity(), id);
+    cache.reset();
+    assert_eq!(cache.len(), 0);
+
+    // Pending KV allocation reduces live CUDA free VRAM before planning and drops CUDA graphs
+    // cleanly when post-KV headroom falls below the required workspace.
+    use candle_audio::cuda_graph::{resolve_cuda_graph_budget, CUDA_GRAPH_FREE_RESERVE_BYTES};
+    for batch in [1usize, 2, DEFAULT_BATCH_SIZE] {
+        let pending_kv = lm.pending_graph_kv_bytes(batch, 2702);
+        assert_eq!(
+            pending_kv,
+            (lm.model().static_kv_bytes(2702) as u64) * (batch as u64)
+        );
+        assert!(pending_kv > 0);
+        let required = lm
+            .cuda_graph_plan_for_target(batch, 2702, true, true, Some(512 * 1024 * 1024))
+            .workspace_bytes();
+        let exact_free = CUDA_GRAPH_FREE_RESERVE_BYTES + pending_kv + required;
+        let fits = resolve_cuda_graph_budget(None, None, Some(exact_free), pending_kv);
+        assert!(
+            lm.cuda_graph_plan_for_target(batch, 2702, true, true, fits)
+                .engaged(),
+            "batch={batch}: exact post-KV headroom should engage"
+        );
+        let short = resolve_cuda_graph_budget(None, None, Some(exact_free - 1), pending_kv);
+        let dropped = lm.cuda_graph_plan_for_target(batch, 2702, true, true, short);
+        assert!(
+            !dropped.engaged(),
+            "batch={batch}: post-KV headroom 1 byte short must drop CUDA graphs"
+        );
+        assert_eq!(dropped.workspace_bytes(), 0);
+        assert_eq!(
+            dropped.skip_reason(),
+            Some(CudaGraphSkipReason::InsufficientBudget {
+                required_bytes: required,
+                available_bytes: required - 1,
+            })
+        );
+    }
+
+    // Reusing an existing matching graph KV cache drops pending KV bytes to 0; a mismatched shape
+    // still prices its full pending allocation.
+    let mut lm_reused = lm;
+    lm_reused.graph_cache = Some(cache);
+    assert_eq!(lm_reused.pending_graph_kv_bytes(2, 32), 0);
+    assert_eq!(
+        lm_reused.pending_graph_kv_bytes(DEFAULT_BATCH_SIZE, 32),
+        (lm_reused.model().static_kv_bytes(32) as u64) * (DEFAULT_BATCH_SIZE as u64)
+    );
+}
+
+/// OPT-19 (SW-7446) AC1/AC2 portable synthetic parity proof: drives `Stage2GraphModel` +
+/// `Stage2GraphCache` + `GraphRunner` over `batch = 2` (prefill + `len = 1` residual steps +
+/// `len = 2` frame-boundary `[r_7, cb0]` step) and asserts logits match eager `CandleStage2Lm`
+/// within `1e-4`, and off-CUDA `CandleStage2Lm` skips with zero workspace bytes.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn cuda_graph_stage2_batched_steps_match_eager_logits() {
+    use candle_audio::cuda_graph::CudaGraphPolicy;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_synthetic_snapshot(dir.path());
+    let mut eager = synthetic_lm(dir.path(), &Device::Cpu, DType::F32)
+        .with_cuda_graphs(CudaGraphPolicy::Disabled);
+    let model_lm = synthetic_lm(dir.path(), &Device::Cpu, DType::F32);
+
+    let batch = 2usize;
+    let frames = 3usize;
+    let capacity = chunk_capacity(frames);
+    let row0 = vec![10u32, 20, 30];
+    let row1 = vec![40u32, 50, 60];
+    let mut prefill_rows = vec![chunk_prefix(&row0), chunk_prefix(&row1)];
+    prefill_rows[0].push(codec_token(0, row0[0]));
+    prefill_rows[1].push(codec_token(0, row1[0]));
+
+    eager.begin(batch, capacity).unwrap();
+    let step_cache = SendStaticStepKvCache::try_new(
+        model_lm
+            .model()
+            .new_static_cache_batched(batch, capacity)
+            .unwrap()
+            .with_device_positions()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut graph_cache = Stage2GraphCache::new(step_cache, batch, capacity);
+    let graph_model = Stage2GraphModel::new(model_lm.model(), batch);
+    let runner = GraphRunner::new(&graph_model);
+
+    let eager_prefill = eager.step(&prefill_rows).unwrap();
+    let flat_prefill: Vec<i32> = prefill_rows.iter().flatten().map(|&t| t as i32).collect();
+    let graph_prefill = graph_model
+        .forward_step(
+            &mut graph_cache,
+            StepRequest::last(&flat_prefill).as_prefill(),
+        )
+        .unwrap()
+        .logits
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    for b in 0..batch {
+        let max_diff = eager_prefill[b]
+            .iter()
+            .zip(&graph_prefill[b])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "prefill row {b} max |Δ| = {max_diff}");
+    }
+
+    // Exercise `len = 1` residual steps AND a `len = 2` frame-boundary step (`[r_7, cb0_1]`).
+    let step_batches: Vec<Vec<Vec<u32>>> = vec![
+        vec![vec![STAGE2_SLICE_MIN + 1], vec![STAGE2_SLICE_MIN + 2]],
+        vec![vec![STAGE2_SLICE_MIN + 3], vec![STAGE2_SLICE_MIN + 4]],
+        vec![
+            vec![STAGE2_SLICE_MIN + 5, codec_token(0, row0[1])],
+            vec![STAGE2_SLICE_MIN + 6, codec_token(0, row1[1])],
+        ],
+        vec![vec![STAGE2_SLICE_MIN + 7], vec![STAGE2_SLICE_MIN + 8]],
+    ];
+    for (idx, step_rows) in step_batches.iter().enumerate() {
+        let want = eager.step(step_rows).unwrap();
+        let flat: Vec<i32> = step_rows.iter().flatten().map(|&t| t as i32).collect();
+        let got = runner
+            .forward_step(&mut graph_cache, StepRequest::last(&flat))
+            .unwrap()
+            .logits
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        for b in 0..batch {
+            let max_diff = want[b]
+                .iter()
+                .zip(&got[b])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "stage-2 step {idx} row {b} (len={}) max |Δ| = {max_diff}",
+                step_rows[0].len()
+            );
+        }
+    }
+
+    // Live CPU `CandleStage2Lm` under `Auto` skips cleanly with zero workspace bytes.
+    let mut cpu_auto = synthetic_lm(dir.path(), &Device::Cpu, DType::F32);
+    cpu_auto.begin(batch, capacity).unwrap();
+    assert!(!cpu_auto.last_cuda_graph_plan().unwrap().engaged());
+    assert_eq!(cpu_auto.cuda_graph_workspace_bytes(), 0);
+    assert_eq!(cpu_auto.captured_cuda_graphs(), 0);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED stage2::tests::cuda_graph_stage2_batched_steps_match_eager_logits");
+}
+
+/// OPT-19 (SW-7446) AC1/AC2 CUDA capture & replay proof for YuE Stage 2 (`batch = 2`, capturing
+/// both `len = 1` residual steps and `len = 2` frame-boundary steps).
+#[cfg(feature = "cuda")]
+mod cuda {
+    use super::*;
+    use candle_audio::cuda_graph::CudaGraphPolicy;
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn cuda_graph_capture_and_replay_stage2_batched_matches_eager_on_cuda() {
+        let _scope = candle_llm::decode::cuda_graphs_scope(Some(true));
+        let device = candle_llm::select_device().expect("CUDA own-stream device");
+        assert!(device.is_cuda(), "expected CUDA device, got {device:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        write_synthetic_snapshot(dir.path());
+        let dtype = candle_llm::compute_dtype(&device);
+
+        let mut eager =
+            synthetic_lm(dir.path(), &device, dtype).with_cuda_graphs(CudaGraphPolicy::Disabled);
+        let mut graphed = synthetic_lm(dir.path(), &device, dtype)
+            .with_cuda_graphs(CudaGraphPolicy::Auto)
+            .with_cuda_graph_budget(Some(512 * 1024 * 1024));
+
+        // 5 frames x batch 2 gives 1 prefill + 4 len=2 frame boundaries + 30 len=1 residual steps,
+        // enough to warm, capture, verify, and execute a full post-verify `Plan::Replay` for BOTH
+        // the `len = 1` and `len = 2` graph shapes (`t = 4` replays `len = 2`).
+        let batch = 2usize;
+        let frames = 5usize;
+        let capacity = chunk_capacity(frames);
+        let row0 = vec![10u32, 20, 30, 40, 50];
+        let row1 = vec![50u32, 60, 70, 80, 90];
+        let mut feed_e = vec![chunk_prefix(&row0), chunk_prefix(&row1)];
+        let mut feed_g = feed_e.clone();
+
+        eager.begin(batch, capacity).unwrap();
+        graphed.begin(batch, capacity).unwrap();
+        assert!(graphed.last_cuda_graph_plan().unwrap().engaged());
+        assert!(!eager.last_cuda_graph_plan().unwrap().engaged());
+        assert_eq!(eager.cuda_graph_workspace_bytes(), 0);
+
+        for t in 0..frames {
+            feed_e[0].push(codec_token(0, row0[t]));
+            feed_e[1].push(codec_token(0, row1[t]));
+            feed_g[0].push(codec_token(0, row0[t]));
+            feed_g[1].push(codec_token(0, row1[t]));
+            for r in 0..RESIDUALS {
+                let want = eager.step(&feed_e).unwrap();
+                let got = graphed.step(&feed_g).unwrap();
+                for b in 0..batch {
+                    let max_diff = want[b]
+                        .iter()
+                        .zip(&got[b])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff < 1e-2,
+                        "frame {t} residual {r} row {b}: graphed logits diverged: max |Δ| = {max_diff}"
+                    );
+                    let id = pick(&want[b]).unwrap();
+                    feed_e[b] = vec![id];
+                    feed_g[b] = vec![id];
+                }
+            }
+        }
+        assert!(
+            graphed.captured_cuda_graphs() >= 2,
+            "expected >= 2 captured shapes (len=1 and len=2), got {}",
+            graphed.captured_cuda_graphs()
+        );
+
+        // Tight budget skips cleanly with zero workspace bytes.
+        let mut tight = synthetic_lm(dir.path(), &device, dtype)
+            .with_cuda_graphs(CudaGraphPolicy::Auto)
+            .with_cuda_graph_budget(Some(1));
+        tight.begin(batch, capacity).unwrap();
+        assert!(!tight.last_cuda_graph_plan().unwrap().engaged());
+        assert_eq!(tight.cuda_graph_workspace_bytes(), 0);
+        assert_eq!(tight.captured_cuda_graphs(), 0);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED stage2::tests::cuda::cuda_graph_capture_and_replay_stage2_batched_matches_eager_on_cuda");
+    }
+}
+
 /// **AC3** — Metal computes in bf16 (candle-llm's GPU compute dtype, [`candle_llm::compute_dtype`]);
 /// its residual picks are characterised against the CPU f32 reference on the same weights rather
 /// than assumed equal. Compiled only with the `metal` feature (absent from every build without
