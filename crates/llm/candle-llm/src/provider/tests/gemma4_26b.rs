@@ -365,6 +365,63 @@ fn gemma4_26b_config_probes_and_quantized_pricing_work() {
     )
     .unwrap();
     assert_eq!(affine_bytes, expected_affine_q8);
+
+    // Dense BF16 26B-A4B consumes `experts.gate_up_proj` per layer on load, so CUDA admission
+    // prices the peak 1-layer split copy (`2 * E * 2 * mi * hidden`), never all L layers at once.
+    let tiny_dense_est =
+        super::super::LlamaProvider::load_memory_estimate(&tiny_spec, true).unwrap();
+    let expected_tiny_split_window = 16u64 * 32 * 64 * 2;
+    assert_eq!(tiny_dense_est.cast_copy_bytes, expected_tiny_split_window);
+    let expected_tiny_moe_tables =
+        PricedDecoder::from_config(Some(&tiny_cfg_val)).moe_indexed_table_bytes();
+    assert_eq!(
+        tiny_dense_est.device_required_bytes,
+        Some(
+            tiny_dense_est.source_bytes
+                + tiny_dense_est.source_bytes / 4
+                + expected_tiny_split_window
+                + expected_tiny_moe_tables
+                + tiny_dense_est.graph_param_cache_bytes
+        )
+    );
+    assert_eq!(
+        super::super::LlamaProvider::load_memory_estimate(&tiny_spec, false)
+            .unwrap()
+            .cast_copy_bytes,
+        0
+    );
+
+    let g26_priced = PricedDecoder::Causal(g26_cfg);
+    let mut g26_headers = HashMap::new();
+    for layer in 0..30 {
+        g26_headers.insert(
+            format!("{root}.layers.{layer}.experts.gate_up_proj"),
+            hdr("BF16", vec![128, 1408, 2816]),
+        );
+        g26_headers.insert(
+            format!("{root}.layers.{layer}.experts.down_proj"),
+            hdr("BF16", vec![128, 2816, 704]),
+        );
+    }
+    let expected_g26_layer_split = 128u64 * 1408 * 2816 * 2; // 1_014_972_416 B (~1.015 GB)
+    assert_eq!(
+        super::super::admission::dense_consuming_window_bytes(
+            &g26_priced,
+            Some(root),
+            None,
+            &g26_headers
+        ),
+        Some(expected_g26_layer_split)
+    );
+    assert_eq!(
+        super::super::admission::dense_consuming_window_bytes(
+            &g26_priced,
+            Some(root),
+            Some(q8),
+            &g26_headers
+        ),
+        Some(0)
+    );
 }
 
 /// Non-inference check: stacked MLX-affine rank-3 expert triples (`U32` codes + `.scales` +
@@ -658,12 +715,15 @@ fn moe_routing_batch_matches_transformers_intermediates_and_logits() {
         "decode_logits_all drifted from trace"
     );
 
-    // Exercise the device-only dispatch (Gathered on CPU / Indexed or Gathered on CUDA) on <= 8 rows.
+    // Exercise the device-only dispatch (Gathered on CPU / Indexed or Gathered on CUDA) on <= 8 rows
+    // against explicit grouped dispatch.
     let row0_ids = batch_ids.narrow(0, 0, 1).unwrap();
     let mut cache_grouped = model.new_cache();
-    let grouped_row0 = model
-        .decode_logits_all(&row0_ids, &mut cache_grouped, 0)
-        .unwrap();
+    let grouped_row0 = crate::primitives::moe::with_grouped_dispatch(|| {
+        model
+            .decode_logits_all(&row0_ids, &mut cache_grouped, 0)
+            .unwrap()
+    });
     let before_sync = host_sync_count();
     let before_disp = moe_device_dispatch_count();
     let _before_gather = moe_expert_gather_count();
@@ -684,6 +744,28 @@ fn moe_routing_batch_matches_transformers_intermediates_and_logits() {
         "device dispatch vs grouped mismatch: {}",
         max_abs_diff(&dev_row0, &grouped_row0)
     );
+
+    // Verify consuming load releases stacked expert source tensors layer-by-layer without
+    // disturbing vision tensors or decoder outputs.
+    let tiny_dir = gemma4_testdata("tiny_26b_moe");
+    let cfg = ModelConfig::from_dir(&tiny_dir).unwrap();
+    let mut consumed_w = crate::primitives::Weights::from_dir(&tiny_dir, model.device()).unwrap();
+    let consumed_m =
+        CausalLm::from_weights_format_consuming(&mut consumed_w, "", cfg, None).unwrap();
+    for layer in 0..6 {
+        assert!(!consumed_w.contains(&format!(
+            "model.language_model.layers.{layer}.experts.gate_up_proj"
+        )));
+        assert!(!consumed_w.contains(&format!(
+            "model.language_model.layers.{layer}.experts.down_proj"
+        )));
+    }
+    assert!(consumed_w.contains("model.vision_tower.patch_embedder.input_proj.weight"));
+    let mut cache_consumed = consumed_m.new_cache();
+    let consumed_logits = consumed_m
+        .decode_logits_all(&batch_ids, &mut cache_consumed, 0)
+        .unwrap();
+    assert!(max_abs_diff(&consumed_logits, &prod_logits) < 1e-5);
 
     #[cfg(feature = "model-inference-proof")]
     println!(

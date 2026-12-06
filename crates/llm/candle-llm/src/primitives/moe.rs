@@ -1193,18 +1193,22 @@ impl Gemma4Moe {
             .per_expert_scale
             .index_select(&flat, 0)?
             .reshape((t, k))?
-            .to_dtype(weights.dtype())?;
-        Ok(weights.broadcast_mul(&scales)?)
+            .to_dtype(DType::F32)?;
+        Ok(weights.to_dtype(DType::F32)?.broadcast_mul(&scales)?)
     }
 
     fn ascending_routes(&self, logits: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
         #[cfg(feature = "cuda")]
         if logits.dtype() == dtype {
-            if let Some(routes) = fused::attempt(&[logits], || {
-                fused_decode::moe_route(logits, self.top_k, true, 1.0)
+            // Route in F32 so `moe_route` does not pre-round top-k weights to BF16 before
+            // `scale_routes` multiplies by `per_expert_scale` (matches `route_logits_with_probs`).
+            let f32_logits = logits.to_dtype(DType::F32)?;
+            if let Some(routes) = fused::attempt(&[&f32_logits], || {
+                fused_decode::moe_route(&f32_logits, self.top_k, true, 1.0)
             }) {
                 let (ids, weights) = routes?;
-                return Ok((ids, self.scale_routes(&ids, &weights)?));
+                let scaled = self.scale_routes(&ids, &weights)?;
+                return Ok((ids, scaled.to_dtype(dtype)?));
             }
         }
         #[cfg(not(feature = "cuda"))]
@@ -1877,6 +1881,106 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED primitives::moe::tests::stacked_vs_grouped_cpu_timing");
+    }
+
+    /// Routing weights under BF16 must normalize and multiply by `per_expert_scale` in F32 before
+    /// casting once to BF16 (`f32(norm) * f32(scale)` -> `bf16`), never double-rounded via
+    /// `bf16(norm) * bf16(scale)`.
+    #[test]
+    fn gemma4_routes_scale_in_f32_with_single_bf16_round() {
+        let (e, h, inter, k) = (8usize, 4usize, 4usize, 4usize);
+        let mut rng = SplitMix64::new(0x7409_bf16);
+        let dev = &Device::Cpu;
+        let experts = (0..e)
+            .map(|_| SwiGlu {
+                gate: Projection::load(randn(&[inter, h], &mut rng), None).unwrap(),
+                up: Projection::load(randn(&[inter, h], &mut rng), None).unwrap(),
+                down: Projection::load(randn(&[h, inter], &mut rng), None).unwrap(),
+            })
+            .collect();
+        let bank = ExpertBank::new(experts).unwrap();
+        let scale_vals: Vec<f32> = (0..e).map(|i| 0.73 + (i as f32) * 0.117).collect();
+        let per_expert_scale = Tensor::from_vec(scale_vals.clone(), e, dev)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let moe = Gemma4Moe::from_bank(
+            Projection::load(randn(&[e, h], &mut rng), None).unwrap(),
+            Tensor::ones(h, DType::BF16, dev).unwrap(),
+            per_expert_scale.clone(),
+            Tensor::ones(h, DType::BF16, dev).unwrap(),
+            Tensor::ones(h, DType::BF16, dev).unwrap(),
+            bank,
+            k,
+            1e-6,
+            DType::BF16,
+        )
+        .unwrap();
+
+        let logits_bf16 = randn(&[4, e], &mut rng).to_dtype(DType::BF16).unwrap();
+        let (ids, weights_bf16) = moe.ascending_routes(&logits_bf16, DType::BF16).unwrap();
+        let (probs, raw_ids, f32_scaled) = moe.route_logits_with_probs(&logits_bf16).unwrap();
+        let (asc_ids, asc_bf16) = ascending(&raw_ids, &f32_scaled, DType::BF16).unwrap();
+        assert_eq!(
+            ids.to_vec2::<u32>().unwrap(),
+            asc_ids.to_vec2::<u32>().unwrap()
+        );
+        assert_eq!(
+            weights_bf16
+                .to_vec2::<half::bf16>()
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .map(half::bf16::to_bits)
+                .collect::<Vec<_>>(),
+            asc_bf16
+                .to_vec2::<half::bf16>()
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .map(half::bf16::to_bits)
+                .collect::<Vec<_>>()
+        );
+
+        // Compare bit-for-bit against F32 softmax/normalize * F32(per_expert_scale) rounded once to
+        // BF16, and verify that double-rounding `bf16(norm) * bf16(scale)` actually diverges here.
+        let probs_vec = probs.to_vec2::<f32>().unwrap();
+        let ids_vec = ids.to_vec2::<u32>().unwrap();
+        let got_bits: Vec<u16> = weights_bf16
+            .to_vec2::<half::bf16>()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(half::bf16::to_bits)
+            .collect();
+        let scale_bf16_as_f32: Vec<f32> = per_expert_scale
+            .to_vec1::<half::bf16>()
+            .unwrap()
+            .into_iter()
+            .map(half::bf16::to_f32)
+            .collect();
+        let mut single_round_bits = Vec::new();
+        let mut double_round_bits = Vec::new();
+        for (row_idx, row_ids) in ids_vec.iter().enumerate() {
+            let denom: f32 = row_ids
+                .iter()
+                .map(|&id| probs_vec[row_idx][id as usize])
+                .sum();
+            for &id in row_ids {
+                let norm_f32 = probs_vec[row_idx][id as usize] / denom;
+                let scale_f32 = scale_bf16_as_f32[id as usize];
+                let single = half::bf16::from_f32(norm_f32 * scale_f32);
+                let norm_bf16 = half::bf16::from_f32(norm_f32).to_f32();
+                let double = half::bf16::from_f32(norm_bf16 * scale_f32);
+                single_round_bits.push(single.to_bits());
+                double_round_bits.push(double.to_bits());
+            }
+        }
+        assert_eq!(got_bits, single_round_bits);
+        assert_ne!(
+            got_bits, double_round_bits,
+            "fixture must catch bf16 double-rounding regression"
+        );
     }
 
     /// Every device→host read in this module goes through [`read_routes`], so the host-sync
