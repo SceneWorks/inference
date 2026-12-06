@@ -62,6 +62,12 @@ pub fn run_conversations(
             .as_ref()
             .map_or(Value::Null, load_report_json),
     );
+    header.insert(
+        "adapter_digest".into(),
+        json!(provider
+            .adapter_identity()
+            .map(|adapter| &adapter.adapter_digest)),
+    );
     let capabilities = &provider.descriptor().capabilities;
     let proposers = SpeculativeProposer::ALL
         .into_iter()

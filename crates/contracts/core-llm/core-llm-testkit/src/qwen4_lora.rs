@@ -363,3 +363,33 @@ pub fn qualify<P: TextLlm>(
         "recovery": recovery,
     }))
 }
+
+/// Measure the lowest-memory native endpoint in the same scope and scenario as the
+/// full-capability endpoint. The normal loader decides whether the MTP head fits.
+pub fn measure_optimized<P: TextLlm>(
+    mut base: LoadSpec,
+    mut adapted: LoadSpec,
+    load_and_run: impl Fn(&LoadSpec, bool) -> Result<P, String>,
+    cleanup: impl Fn(),
+) -> Result<(), String> {
+    let budget = AdmissionOverride::remember();
+    base.prefix_cache_bytes = Some(0);
+    adapted.prefix_cache_bytes = Some(0);
+    for (spec, is_adapted) in [(&base, false), (&adapted, true)] {
+        budget.restore();
+        let provider = load_and_run(spec, is_adapted)?;
+        let expected = spec
+            .adapter
+            .as_ref()
+            .and_then(|adapter| adapter.expected_digest.as_deref());
+        if provider
+            .adapter_identity()
+            .map(|adapter| adapter.adapter_digest.as_str())
+            != expected
+        {
+            return Err("memory anchor loaded a different adapter identity".into());
+        }
+        unload(provider, &cleanup)?;
+    }
+    Ok(())
+}

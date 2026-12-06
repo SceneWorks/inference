@@ -146,6 +146,9 @@ fn main() -> Result<(), String> {
         ["lora-qualify", snapshot, adapter, digest, scenario, record] => {
             qualify(snapshot, adapter, digest, scenario.as_ref(), record.as_ref())
         }
+        ["lora-anchor", snapshot, adapter, digest, scenario, record] => {
+            measure_optimized(snapshot, adapter, digest, scenario.as_ref(), record.as_ref())
+        }
         ["profile", snapshot, output] => profile(&LoadSpec::dense(snapshot), output.as_ref()),
         ["table-failure", snapshot, second, output] => core_llm_testkit::run_table_failure(
             &|path| {
@@ -158,7 +161,7 @@ fn main() -> Result<(), String> {
             second.as_ref(),
             output.as_ref(),
         ),
-        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
+        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
     }
 }
 
@@ -193,6 +196,22 @@ fn qualify(
         receipt.to_string(),
     )
     .map_err(|e| format!("write LoRA probes: {e}"))
+}
+
+fn measure_optimized(
+    snapshot: &str,
+    adapter: &str,
+    digest: &str,
+    scenario: &Path,
+    record: &Path,
+) -> Result<(), String> {
+    let base_record = record.with_file_name("lora-base-record.json");
+    qwen4_lora::measure_optimized(
+        LoadSpec::dense(snapshot),
+        qwen4_lora::adapted_spec(snapshot, adapter, digest),
+        |spec, adapted| run(spec, scenario, if adapted { record } else { &base_record }),
+        || (),
+    )
 }
 
 fn sequence(

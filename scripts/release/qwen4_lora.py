@@ -8,11 +8,14 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import re
+import sys
 import tempfile
 import zipfile
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 MANIFEST = ROOT / "release/qwen4-official-manifest.json"
 FIXTURE = ROOT / "release/qwen4-lora-fixture.json"
 TIERS = ("q4", "q8", "bf16")
@@ -102,7 +105,8 @@ def hub(row: dict) -> str:
 def plan_input(request: dict, profile: str) -> tuple[dict, str, dict]:
     """Return restricted legacy sizing inputs, their backend/tier, and exact asset identity."""
     tier = request["lora"]
-    allowed = {"lora", "card_free_gib", "mac_memory_gib", "memory_cap_gib", "mac_runner", "reference_run"}
+    allowed = {"lora", "optimized_anchor", "card_free_gib", "mac_memory_gib", "memory_cap_gib",
+               "mac_runner", "reference_run"}
     demand(set(request) <= allowed, "LoRA qualification uses the fixed official checkpoint and scenario")
     if tier == "reference":
         demand(profile == "qwen4-reference" and set(request) == {"lora"},
@@ -110,8 +114,15 @@ def plan_input(request: dict, profile: str) -> tuple[dict, str, dict]:
         return {}, "reference", source("candle", "bf16")
     demand(isinstance(tier, str) and tier in TIERS, "lora must be reference, q4, q8 or bf16")
     demand(profile in ("qwen4-mlx", "qwen4-cuda"), "LoRA native qualification requires qwen4-mlx or qwen4-cuda")
-    demand(type(request.get("reference_run")) is str and re.fullmatch(r"[1-9][0-9]*", request["reference_run"]),
-           "qualification requires the pinned PEFT reference run ID")
+    optimized = request.get("optimized_anchor", False)
+    demand(type(optimized) is bool, "optimized_anchor must be a boolean")
+    capacity = "mac_memory_gib" if profile == "qwen4-mlx" else "card_free_gib"
+    if optimized:
+        demand("reference_run" not in request and type(request.get(capacity)) in (int, float),
+               "optimized anchor requires one physical capacity and no PEFT oracle")
+    else:
+        require_run(request.get("reference_run"))
+        demand(capacity not in request, "restrict physical capacity in the separate optimized endpoint")
     if profile == "qwen4-mlx":
         demand("card_free_gib" not in request and request.get("mac_runner", "cv-validation") == "cv-validation",
                "qualify MLX on the cv-validation lane without CUDA card settings")
@@ -214,7 +225,10 @@ def bind_sequence(reference: dict, measurement: dict) -> None:
 def reference_limits(reference: dict) -> dict:
     """Compute and freeze bounds on the independent producer before a native dispatch."""
     rules = fixture()["tolerance"]
-    bound = lambda rounding: rules["multiplier"] * max(rules["minimum_rounding_error"], rounding)
+
+    def bound(rounding: float) -> float:
+        return rules["multiplier"] * max(rules["minimum_rounding_error"], rounding)
+
     result = {}
     for case in ("base", "adapted"):
         measured = metrics(vector(reference[case]["eager"]), vector(reference[case]["sdpa"]))
@@ -301,10 +315,50 @@ def verified_reference(reference: dict, commit: str) -> None:
            "independent numeric tolerance does not reproduce from its frozen comparison")
 
 
-def make_receipt(output: Path) -> dict:
+def anchor_memory(base: dict, adapted: dict, run: dict, optimized: bool) -> dict:
+    records = (base, adapted)
+    for record in records:
+        load_report = record["load"]
+        if optimized:
+            demand("mtp" not in record["proposers"] and load_report["prefix_cache_bytes"] == 0
+                   and any(reason.startswith("mtp: no room for the head") for reason in load_report["fallbacks"]),
+                   "optimized endpoint did not omit MTP by admission and disable the prefix cache")
+        else:
+            demand("mtp" in record["proposers"], "resident endpoint must load the native MTP head")
+    capacity = None
+    if optimized:
+        # Use the same physical enforcement as the existing Qwen 4 acceptance route. The
+        # external sampler observes the whole job. The native receipts retain per-phase samples.
+        from scripts.release import qwen4_acceptance as acceptance
+        checks = []
+
+        def expect(name, passed, observed):
+            checks.append({"check": name, "passed": bool(passed), "observed": observed})
+
+        if "card" in run:
+            capacity = acceptance.check_card(adapted, run, {}, checks, expect)
+        elif "mac" in run:
+            capacity = [acceptance.check_mac(record, run, {}, checks, expect) for record in records]
+        demand(capacity is not None and checks and all(row["passed"] for row in checks),
+               f"optimized endpoint capacity was not observed under the physical guard: {checks}")
+    return {
+        "endpoint": "fully_optimized" if optimized else "resident_or_mandatorily_staged",
+        "evidence": "measured",
+        "mode": "native MTP omitted by admission, prefix cache disabled" if optimized
+                else "native MTP loaded, default prefix budget retained",
+        "fixed_placement": ["lookup table on disk"] if adapted["backend"] == "mlx"
+                           else ["lookup table on disk", "token embedding on host", "vision tower staged"],
+        "capacity": capacity,
+        "base": observed_memory(base, run),
+        "adapted": observed_memory(adapted, run),
+    }
+
+
+def receipt_inputs(output: Path) -> tuple[dict, dict, dict, dict, dict, list[Path]]:
     plan_file = output / "plan.json"
     plan = load(plan_file)
     route, tier = plan["lora"]["route"], plan["lora"]["mode"]
+    optimized = plan["lora"]["optimized_anchor"]
     demand(route in BACKENDS and tier in TIERS, "native model identity must contain a known backend and tier")
     run_file = output / "run.json"
     run = load(run_file)
@@ -313,29 +367,65 @@ def make_receipt(output: Path) -> dict:
            "native run failed or has no exact dispatch revision")
     require_run(run["run_id"])
     require_run(run["run_attempt"])
-    reference_file = output / "reference/lora-reference.json"
-    if not reference_file.is_file():
-        reference_file = output.parent / "reference/lora-reference.json"
-    reference = load(reference_file)
-    verified_reference(reference, commit)
-    demand(reference["run_id"] == plan["reference_run"], "downloaded reference does not match its requested run")
     record_file, base_file = output / "record.json", output / "lora-base-record.json"
     record, base = load(record_file), load(base_file)
-    probe_file = output / "lora-probe.json"
-    probe = load(probe_file)
     row = source(route, tier)
+    scenario_path = output / "scenario.json"
     demand(plan["model"] == hub(row) and plan["lora"]["base_pin"] == plan["model"]
-           and plan["scenario_sha256"] == sha256(output / "scenario.json")
-           and load(output / "scenario.json") == scenario(),
+           and plan["scenario_sha256"] == sha256(scenario_path) and load(scenario_path) == scenario(),
            "native model or scenario differs from the official qualification inputs")
     staged_file = output / "hub-snapshots-receipt.json"
     if not staged_file.is_file():
         staged_file = output.parent / "hub-snapshots-receipt.json"
-    demand(staged_file.is_file(), "missing authenticated Hub snapshot staging receipt")
-    demand(record["backend"] == base["backend"] == route, "native backend does not match the plan")
+    stages = load(staged_file)["snapshots"]
+    adapter = fixture()["adapter"]
+    expected_pins = {
+        "QWEN4_SNAPSHOT": {key: row[key] for key in ("repository", "revision", "subfolder")},
+        ADAPTER_ENV: {"repository": adapter["repository"], "revision": adapter["revision"], "subfolder": ""},
+    }
+    demand(plan["hub_snapshots"] == expected_pins and stages.keys() == expected_pins.keys()
+           and all(all(stages[name][key] == value for key, value in pin.items())
+                   for name, pin in expected_pins.items()), "unauthenticated base or adapter Hub pin")
+    digest = adapter["digest"]
+    demand(record["backend"] == base["backend"] == route
+           and base["adapter_digest"] is None and record["adapter_digest"] == digest,
+           "observed backend or load identity does not match the plan")
     demand((route == "mlx" and bool(record.get("metal_device")) and bool(run.get("guard")))
            or (route == "candle" and bool(run.get("device")) and run["windows_memory"]["samples"] > 0),
            "native accelerator and external guard readings were not observed")
+    if route == "candle":
+        demand(all(observed["token_embedding_on_host"] is True
+                   and observed["vision_encoder_loaded_at_the_end"] is False
+                   for observed in (base, record)), "CUDA did not report its mandatory staged placements")
+    receipt = {
+        "schema_version": 1,
+        "source_sha": commit,
+        "backend": route,
+        "tier": tier,
+        "base": {key: row[key] for key in ("repository", "revision", "subfolder", "source")},
+        "adapter_digest": digest,
+        "run_id": run["run_id"],
+        "run_attempt": run["run_attempt"],
+        "memory": anchor_memory(base, record, run, optimized),
+    }
+    paths = [plan_file, run_file, base_file, record_file, staged_file, scenario_path]
+    return plan, run, base, record, receipt, paths
+
+
+def make_receipt(output: Path) -> dict:
+    plan, _, _, record, receipt, paths = receipt_inputs(output)
+    if plan["lora"]["optimized_anchor"]:
+        check_chat(record)
+        return receipt | {"file_sha256": {path.name: sha256(path) for path in paths}}
+
+    reference_file = output / "reference/lora-reference.json"
+    if not reference_file.is_file():
+        reference_file = output.parent / "reference/lora-reference.json"
+    reference = load(reference_file)
+    verified_reference(reference, receipt["source_sha"])
+    demand(reference["run_id"] == plan["reference_run"], "downloaded reference does not match its requested run")
+    probe_file = output / "lora-probe.json"
+    probe = load(probe_file)
     chat = check_chat(record)
     check_probes(probe)
     batch = probe["batch"]
@@ -343,23 +433,13 @@ def make_receipt(output: Path) -> dict:
            and batch["expected"] == batch["tokens"], "adapted batching differs from individual requests")
     for case in ("base", "adapted"):
         bind_sequence(reference, probe[case])
-    parity = comparison(reference, probe) if tier == "bf16" else None
+    parity = comparison(reference, probe) if receipt["tier"] == "bf16" else None
     if parity is not None:
         demand(all(row["passed"] for row in parity.values()), f"BF16 PEFT comparison failed: {parity}")
-    return {
-        "schema_version": 1,
-        "source_sha": commit,
-        "backend": route,
-        "tier": tier,
-        "base": {key: row[key] for key in ("repository", "revision", "subfolder", "source")},
-        "adapter_digest": probe["adapter_digest"],
-        "run_id": run["run_id"],
-        "run_attempt": run["run_attempt"],
+    return receipt | {
         "reference": {"run_id": reference["run_id"], "run_attempt": reference["run_attempt"],
                       "sha256": sha256(reference_file)},
-        "file_sha256": {path.name: sha256(path) for path in (plan_file, run_file, base_file, record_file, probe_file,
-                                                           staged_file, output / "scenario.json")},
-        "memory": {"base": observed_memory(base, run), "adapted": observed_memory(record, run)},
+        "file_sha256": {path.name: sha256(path) for path in paths + [probe_file]},
         "bf16_peft": parity,
         "chat": chat,
         "runtime_checks": {"prefix": probe["cache_and_draft"]["prefix"],
@@ -400,7 +480,7 @@ def verified_archive(entry: dict, root: Path, destination: Path) -> tuple[Path, 
     with zipfile.ZipFile(archive) as contents:
         names = [PurePosixPath(item.filename) for item in contents.infolist()]
         demand(len(names) == len(set(names)) and all(not path.is_absolute() and ".." not in path.parts
-               and "\\" not in str(path) for path in names), "artifact ZIP paths are not relative and unique")
+               and "\\" not in str(path) and ":" not in str(path) for path in names), "artifact ZIP paths are not relative and unique")
         contents.extractall(destination)
     directory = (destination / entry.get("directory", ".")).resolve()
     demand(directory.is_relative_to(destination.resolve()), "unsafe evidence subdirectory")
@@ -433,6 +513,7 @@ def registered_proof(directory: Path, artifact: dict, name: str, source_sha: str
 
 def matrix(evidence: dict, root: Path, staging: Path) -> dict:
     """Aggregate only fully observed rows. The immutable release tag binds the matrix by inclusion."""
+    root = root.resolve(strict=True)
     source_sha, tag = evidence["source_sha"], evidence["release_tag"]
     demand(SHA.fullmatch(source_sha) and re.fullmatch(r"runtime-[0-9]{4}\.[0-9]{2}\.[0-9]+", tag),
            "invalid qualification revision or final release tag")
@@ -444,20 +525,23 @@ def matrix(evidence: dict, root: Path, staging: Path) -> dict:
            "oracle producer identity differs from its GitHub run and attempt")
     reference_sha256 = sha256(reference_path)
     native = {}
+    optimized = {}
     for index, entry in enumerate(evidence["native"]):
         directory, identity = verified_archive(entry, root, staging / f"native-{index}")
-        if not (directory / "reference/lora-reference.json").is_file():
-            # qwen4 acceptance uploads the downloaded reference in the whole native artifact.
-            demand((directory.parent / "reference/lora-reference.json").is_file(),
-                   "missing compared oracle in native archive")
         result = require_bound_native(directory, identity, source_sha)
+        pair = result["backend"], result["tier"]
+        if result["memory"]["endpoint"] == "fully_optimized":
+            demand(pair not in optimized, f"duplicate optimized row {pair}")
+            optimized[pair] = {"memory": result["memory"], "artifact": identity,
+                               "receipt_file_sha256": result["file_sha256"]}
+            continue
         demand({k: result["reference"][k] for k in ("run_id", "run_attempt")}
                == {k: reference[k] for k in ("run_id", "run_attempt")},
                "native row references a different PEFT oracle run attempt")
-        pair = result["backend"], result["tier"]
         demand(pair not in native, f"duplicate qualified row {pair}")
         native[pair] = (result, load(directory / "lora-probe.json"), identity)
-    demand(set(native) == {(b, tier) for b in BACKENDS for tier in TIERS}, "all six native rows are required")
+    demand(set(native) == set(optimized) == {(b, tier) for b in BACKENDS for tier in TIERS},
+           "each of the six builds needs both measured memory endpoints")
     demand(all(row["reference"]["sha256"] == reference_sha256 for row, _, _ in native.values()),
            "all native rows must use the exact uploaded independent reference file")
     rows = []
@@ -471,8 +555,12 @@ def matrix(evidence: dict, root: Path, staging: Path) -> dict:
                     bind_sequence(dense[case], probe[case])
                 differences = {case: metrics(vector(probe[case]["logits"]), vector(dense[case]["logits"]))
                                for case in ("base", "adapted")}
-            rows.append({key: result[key] for key in ("backend", "tier", "base", "adapter_digest", "memory", "bf16_peft")}
+            rows.append({key: result[key] for key in ("backend", "tier", "base", "adapter_digest", "bf16_peft")}
                         | {"status": "qualified", "quantized_difference_from_bf16": differences,
+                           "measured_memory_endpoints": {
+                               "resident_or_mandatorily_staged": result["memory"],
+                               "fully_optimized": optimized[backend, tier],
+                           },
                            "artifact": artifact, "receipt_file_sha256": result["file_sha256"]})
     def proofs(category: str, expected: dict) -> list[dict]:
         variants = evidence[category]

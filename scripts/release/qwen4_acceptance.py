@@ -302,9 +302,11 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     request = read_request(environ, {
         "local_copy", "draft", "env", "table_read_failure", "second_model",
         "model", "prepare", "conversations", "scenario_file", "speculative", "reference_run", "profile",
-        "memory_cap_gib", "card_free_gib", "mac_memory_gib", "lora"})
+        "memory_cap_gib", "card_free_gib", "mac_memory_gib", "lora", "optimized_anchor"})
     if "lora" in request:
         return plan_lora(request, environ)
+    if "optimized_anchor" in request:
+        raise RequestError("optimized_anchor is only an input to Qwen 4 LoRA qualification")
     model = request.get("model", OFFICIAL)
     if not isinstance(model, str) or any(ord(c) < 32 for c in model):
         raise RequestError("model must be a one-line string")
@@ -452,8 +454,9 @@ def plan_lora(request: dict, environ: dict[str, str]) -> tuple[dict, dict]:
         raise RequestError(str(error)) from error
     document["hub_snapshots"][qwen4_lora.ADAPTER_ENV] = binding
     document["lora"] = {"mode": request["lora"], "route": route, "adapter_path": adapter_path,
-                        "adapter_digest": adapter["digest"], "base_pin": document["model"]}
-    if route != "reference":
+                        "adapter_digest": adapter["digest"], "base_pin": document["model"],
+                        "optimized_anchor": request.get("optimized_anchor", False)}
+    if "reference_run" in request:
         document["reference_run"] = request["reference_run"]
     return document, qwen4_lora.scenario()
 
@@ -1260,7 +1263,8 @@ def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
                 str(output / TABLE_FAILURE_RECORD)]
     if "lora" in document:
         adapter = document["lora"]
-        return [str(binary), "lora-qualify", str(snapshot), adapter["adapter_path"],
+        mode = "lora-anchor" if adapter["optimized_anchor"] else "lora-qualify"
+        return [str(binary), mode, str(snapshot), adapter["adapter_path"],
                 adapter["adapter_digest"], str(output / "scenario.json"), str(output / "record.json")]
     command = [str(binary), "run", str(snapshot), str(output / "scenario.json"), str(output / "record.json")]
     if (output / "reference").is_dir():
@@ -1459,7 +1463,7 @@ def comparison_markdown(comparison: dict[str, Any]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "run", "run-mlx", "reference", "check"):
+    for name in ("plan", "verify-assets", "run", "run-mlx", "reference", "check"):
         command = commands.add_parser(name)
         command.add_argument("--output", type=Path, required=True)
         if name in ("run", "run-mlx"):
@@ -1494,6 +1498,11 @@ def main() -> int:
             step_output("reference_run", document.get("reference_run", ""))
             return 0
         document = {} if args.command == "check" else read_json(args.output / "plan.json")
+        if args.command == "verify-assets":
+            if "lora" in document:
+                snapshot_of(args.output)
+                lora_args(document)
+            return 0
         if args.command in ("run-mlx", "reference") and "card_free_gib" in document:
             raise RequestError("card_free_gib is of the qwen4-cuda run; a Mac has mac_memory_gib")
         if args.command in ("run", "reference") and "mac_memory_gib" in document:

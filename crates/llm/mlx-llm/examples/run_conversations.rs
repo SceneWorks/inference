@@ -67,6 +67,9 @@ fn main() -> Result<(), String> {
             ["lora-qualify", snapshot, adapter, digest, scenario, record] => {
                 return qualify(snapshot, adapter, digest, scenario.as_ref(), record.as_ref());
             }
+            ["lora-anchor", snapshot, adapter, digest, scenario, record] => {
+                return measure_optimized(snapshot, adapter, digest, scenario.as_ref(), record.as_ref());
+            }
             #[cfg(target_os = "macos")]
             ["profile", snapshot, output] => {
                 return profile::run(snapshot, output.as_ref())
@@ -84,7 +87,7 @@ fn main() -> Result<(), String> {
                     output.as_ref(),
                 )
             }
-            _ => return Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
+            _ => return Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
         };
     let mut spec = LoadSpec::dense(snapshot);
     spec.draft_source = std::env::var(DRAFT).ok().filter(|draft| !draft.is_empty());
@@ -202,6 +205,22 @@ fn qualify(
     .map_err(|e| format!("write LoRA probes: {e}"))
 }
 
+fn measure_optimized(
+    snapshot: &str,
+    adapter: &str,
+    digest: &str,
+    scenario: &Path,
+    record: &Path,
+) -> Result<(), String> {
+    let base_record = record.with_file_name("lora-base-record.json");
+    qwen4_lora::measure_optimized(
+        LoadSpec::dense(snapshot),
+        qwen4_lora::adapted_spec(snapshot, adapter, digest),
+        |spec, adapted| run(spec, scenario, if adapted { record } else { &base_record }),
+        memory::clear_cache,
+    )
+}
+
 fn sequence(
     provider: &LlamaProvider,
     request: &TextLlmRequest,
@@ -261,6 +280,10 @@ impl TextLlm for Measured<'_> {
 
     fn load_report(&self) -> Option<core_llm::LoadReport> {
         self.provider.load_report()
+    }
+
+    fn adapter_identity(&self) -> Option<&core_llm::adapter::AdapterIdentity> {
+        self.provider.adapter_identity()
     }
 
     fn validate(&self, request: &TextLlmRequest) -> core_llm::Result<()> {
