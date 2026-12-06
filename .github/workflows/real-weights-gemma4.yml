@@ -1,0 +1,251 @@
+name: Real-weight validation (Gemma 4 describers)
+
+# The `gemma4-tiers-*` profiles build, check and (when `"publish": true`) publish the q4, q8 and
+# bf16 tiers of the Gemma 4 describers (31B dense and 26B-A4B MoE) to SceneWorks Hugging Face
+# repositories with byte-for-byte tensor difference records against Google's official checkpoints
+# (SW-7414). `scripts/release/gemma4_tiers.py` documents both request shapes.
+#
+# The `gemma4-verify-tiers-*` profiles stage every requested tier from the published SceneWorks
+# Hugging Face repository at a pinned 40-character revision and verify a real-weight load plus a
+# short image description request on Candle/CUDA and MLX.
+#
+# Called by `real-weights.yml`'s `gemma4` job after its `validate-selection` barrier. No
+# `concurrency` here: the caller's group serializes tier publication per backend and keeps
+# verification dispatches isolated.
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: The caller's dispatched real-weight profile
+        type: string
+        required: true
+      gemma4_request:
+        description: The caller's dispatched Gemma 4 tiers / verification request (JSON)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+
+jobs:
+  # The tiers for candle-llm. Runs on the CPU, so it claims no card; it is here for the Hub cache
+  # and the runner's Hugging Face login.
+  candle-gemma4-tiers:
+    name: Gemma 4 describer tiers (Candle)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'gemma4-tiers-candle'
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 720
+    permissions:
+      actions: read # the differences record of an earlier run
+      contents: read
+    env:
+      GEMMA4_REQUEST: ${{ inputs.gemma4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+      HF_HUB_DISABLE_XET: "1"
+      VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Validate the request and initialize the evidence directory
+        id: plan
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4-tiers\validate-the-request-and-initialize-the-evidence-directory.cmd
+      - name: Fetch the differences the request names
+        if: steps.plan.outputs.differences_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: gemma4-tiers-*-${{ steps.plan.outputs.differences_run }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}/differences-run
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.differences_run }}
+          github-token: ${{ github.token }}
+      - name: Stage the source and compare it with Google's official release
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4-tiers\stage-the-source-and-compare-it-with-the-official-release.cmd
+      # `dtolnay/rust-toolchain` runs its steps with `shell: bash`; on this runner a bare `bash` is
+      # WSL's, which has no distribution (sc-24446).
+      - name: Select Git Bash
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        with:
+          toolchain: 1.96.0
+      - name: Disable unstable sccache wrapper for the heavy Candle lane
+        shell: powershell
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+          Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+      - name: Build, check and publish the tiers
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4-tiers\build-the-tiers.cmd
+      - name: Remove the scratch directory
+        if: always()
+        shell: cmd
+        run: if exist "%GEMMA4_SCRATCH%" rmdir /s /q "%GEMMA4_SCRATCH%"
+      - name: Keep the tiers' report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+
+  # The tiers for mlx-llm. Only the preparation uses the GPU: `gemma4_tiers.py build` runs
+  # `prepare_snapshot` under the Metal lease launcher and the footprint guard.
+  mlx-gemma4-tiers:
+    name: Gemma 4 describer tiers (MLX)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'gemma4-tiers-mlx'
+    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.gemma4_request || '{}').mac_runner == 'cv-validation' && 'cv-validation' || 'rw-llm' }}"]
+    timeout-minutes: 720
+    permissions:
+      actions: read # the differences record of an earlier run
+      contents: read
+    env:
+      GEMMA4_REQUEST: ${{ inputs.gemma4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Resolve runner-local snapshot paths
+        run: python3.12 scripts/release/resolve_snapshot_paths.py MODEL_PROOF_HUB_ROOT
+      - name: Report runner disk headroom
+        continue-on-error: true
+        run: scripts/ci/report_runner_disk_headroom.sh MODEL_PROOF_HUB_ROOT
+      - name: Validate the request and initialize the evidence directory
+        id: plan
+        run: source scripts/ci/real-weights/mlx-gemma4-tiers/validate-the-request-and-initialize-the-evidence-directory.sh
+      - name: Fetch the differences the request names
+        if: steps.plan.outputs.differences_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: gemma4-tiers-*-${{ steps.plan.outputs.differences_run }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}/differences-run
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.differences_run }}
+          github-token: ${{ github.token }}
+      - name: Stage the source and compare it with Google's official release
+        run: source scripts/ci/real-weights/mlx-gemma4-tiers/stage-the-source-and-compare-it-with-the-official-release.sh
+      - name: Build, check and publish the tiers
+        run: source scripts/ci/real-weights/mlx-gemma4-tiers/build-the-tiers.sh
+      - name: Remove the scratch directory
+        if: always()
+        run: rm -rf "${GEMMA4_SCRATCH:-}"
+      - name: Keep the tiers' report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+
+  # Post-publish verification on Candle/CUDA: stage each published tier from the SceneWorks HF
+  # repository at a pinned revision, load it on a CUDA card, and run a short image description.
+  candle-gemma4-verify-tiers:
+    name: Gemma 4 published tier verification (Candle/CUDA)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'gemma4-verify-tiers-candle'
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      GEMMA4_REQUEST: ${{ inputs.gemma4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      # The bottom rung of the arch ladder, not the hardware; see the note on `same-l-cuda`.
+      CUDA_COMPUTE_CAP: "80"
+      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
+      VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Validate the request and initialize the evidence directory
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4-verify-tiers\validate-the-request-and-initialize-the-evidence-directory.cmd
+      - name: Stage the published tiers
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4-verify-tiers\stage-the-published-tiers.cmd
+      - name: Select Git Bash
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        with:
+          toolchain: 1.96.0
+      - name: Disable unstable sccache wrapper for the heavy Candle lane
+        shell: powershell
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+          Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+      - name: Build and verify the published tiers
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-gemma4-verify-tiers\build-and-verify-the-tiers.cmd
+      - name: Keep the verification report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+
+  # Post-publish verification on MLX: stage each published tier from the SceneWorks HF repository
+  # at a pinned revision, load it under `mlx_tree_guard.py`, and run a short image description.
+  mlx-gemma4-verify-tiers:
+    defaults:
+      run:
+        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 900 -- /bin/bash -e {0}
+    name: Gemma 4 published tier verification (MLX)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'gemma4-verify-tiers-mlx'
+    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.gemma4_request || '{}').mac_runner == 'cv-validation' && 'cv-validation' || 'rw-llm' }}"]
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      GEMMA4_REQUEST: ${{ inputs.gemma4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Resolve runner-local snapshot paths
+        run: python3.12 scripts/release/resolve_snapshot_paths.py MODEL_PROOF_HUB_ROOT
+      - name: Report runner disk headroom
+        continue-on-error: true
+        run: scripts/ci/report_runner_disk_headroom.sh MODEL_PROOF_HUB_ROOT
+      - name: Validate the request and initialize the evidence directory
+        run: source scripts/ci/real-weights/mlx-gemma4-verify-tiers/validate-the-request-and-initialize-the-evidence-directory.sh
+      - name: Stage the published tiers
+        run: source scripts/ci/real-weights/mlx-gemma4-verify-tiers/stage-the-published-tiers.sh
+      - name: Build and verify the published tiers
+        run: source scripts/ci/real-weights/mlx-gemma4-verify-tiers/build-and-verify-the-tiers.sh
+      - name: Keep the verification report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
