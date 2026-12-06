@@ -43,10 +43,14 @@
 //! tensors, of which `1344` Linear weights quantize to `.weight`/`.scales`/`.biases` → `4186 + 2·1344
 //! = 6874` tensors, matching the golden byte-for-byte.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use mlx_gen::exec_policy::materialize_all;
+use mlx_gen::safetensors_stream::{
+    mlx_affine_quant_shapes, PlannedTensor, SafetensorsStreamReader, SafetensorsStreamWriter,
+    StoredDtype, StreamWriteStats, STREAM_COPY_CHUNK_BYTES,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::quantize;
@@ -151,17 +155,141 @@ impl LtxConvertOpts {
     }
 }
 
+/// Target storage dtype after [`cast_floats_bf16`]: f32 and f16 cast to bf16; bf16 and every
+/// non-float (e.g. quantized u32) dtype pass through unchanged.
+fn cast_target_dtype(dtype: StoredDtype) -> StoredDtype {
+    match dtype {
+        StoredDtype::F32 | StoredDtype::F16 => StoredDtype::BF16,
+        other => other,
+    }
+}
+
+/// Cast a single tensor from f32/f16 to bf16, leaving bf16 and non-float dtypes untouched.
+fn cast_array_bf16(v: Array) -> Result<Array> {
+    if matches!(v.dtype(), Dtype::Float32 | Dtype::Float16) {
+        Ok(v.as_dtype(Dtype::Bfloat16)?)
+    } else {
+        Ok(v)
+    }
+}
+
+/// Pure key-level transform for [`sanitize_transformer`].
+fn sanitize_transformer_key(k: &str) -> Option<String> {
+    let rest = k.strip_prefix("model.diffusion_model.")?;
+    if k.contains("embeddings_connector") {
+        return None;
+    }
+    Some(
+        rest.replace(".to_out.0.", ".to_out.")
+            .replace(".ff.net.0.proj.", ".ff.proj_in.")
+            .replace(".ff.net.2.", ".ff.proj_out.")
+            .replace(".audio_ff.net.0.proj.", ".audio_ff.proj_in.")
+            .replace(".audio_ff.net.2.", ".audio_ff.proj_out.")
+            .replace(".linear_1.", ".linear1.")
+            .replace(".linear_2.", ".linear2."),
+    )
+}
+
+/// Pure key-level transform for [`build_connector`].
+fn build_connector_key(k: &str) -> Option<String> {
+    if k.contains("embeddings_connector") {
+        k.strip_prefix("model.diffusion_model.").map(str::to_string)
+    } else if k.starts_with("text_embedding_projection.") {
+        Some(k.to_string())
+    } else {
+        None
+    }
+}
+
+/// Pure key-level transform for [`sanitize_vae_half`].
+fn sanitize_vae_half_key(
+    k: &str,
+    ns: VaeNamespace,
+    half: &str,
+    mean_key: &str,
+    std_key: &str,
+) -> Option<String> {
+    let prefix = ns.prefix();
+    if k.contains("position_ids") || !k.starts_with(prefix) {
+        return None;
+    }
+    let stats = format!("{prefix}per_channel_statistics.");
+    if let Some(stat) = k.strip_prefix(&stats) {
+        return match stat {
+            "mean-of-means" => Some(mean_key.to_string()),
+            "std-of-means" => Some(std_key.to_string()),
+            _ => None,
+        };
+    }
+    let half_prefix = format!("{prefix}{half}.");
+    k.strip_prefix(&half_prefix).map(str::to_string)
+}
+
+/// Pure key-level transform for [`sanitize_audio_vae`].
+fn sanitize_audio_vae_key(k: &str) -> Option<String> {
+    if let Some(rest) = k.strip_prefix("audio_vae.decoder.") {
+        Some(rest.to_string())
+    } else if k.starts_with("audio_vae.per_channel_statistics.") {
+        if k.contains("mean-of-means") {
+            Some("per_channel_statistics._mean_of_means".to_string())
+        } else if k.contains("std-of-means") {
+            Some("per_channel_statistics._std_of_means".to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Pure key-level transform for [`sanitize_vocoder`].
+fn sanitize_vocoder_key(k: &str) -> Option<String> {
+    if !k.starts_with("vocoder.") {
+        return None;
+    }
+    Some(k.replace("vocoder.", ""))
+}
+
+/// Channels-last permutation axes for PyTorch conv weights, or `None` when untouched.
+fn conv_transpose_axes(
+    key: &str,
+    ndim: usize,
+    allow_3d: bool,
+    allow_2d: bool,
+) -> Option<&'static [i32]> {
+    if !(key.to_ascii_lowercase().contains("conv") && key.contains("weight")) {
+        return None;
+    }
+    match ndim {
+        5 if allow_3d => Some(&[0, 2, 3, 4, 1]),
+        4 if allow_2d => Some(&[0, 2, 3, 1]),
+        _ => None,
+    }
+}
+
+/// Channels-last permutation axes for vocoder Conv1d / ConvTranspose1d weights, or `None`.
+fn vocoder_transpose_axes(key: &str, ndim: usize) -> Option<&'static [i32]> {
+    if !(key.contains("weight") && ndim == 3) {
+        return None;
+    }
+    if key.contains("ups") {
+        Some(&[1, 2, 0])
+    } else {
+        Some(&[0, 2, 1])
+    }
+}
+
+fn permuted_shape(shape: &[usize], axes: &[i32]) -> Vec<usize> {
+    axes.iter().map(|&ax| shape[ax as usize]).collect()
+}
+
 /// Channels-last transpose of a PyTorch conv weight, gated exactly as the reference (`"conv" in
 /// key.lower() and "weight" in key`): Conv3d `[O,I,D,H,W]→[O,D,H,W,I]`, Conv2d `[O,I,H,W]→[O,H,W,I]`.
 /// Other tensors pass through untouched.
 fn conv_channels_last(key: &str, v: &Array, allow_3d: bool, allow_2d: bool) -> Result<Array> {
-    if !(key.to_ascii_lowercase().contains("conv") && key.contains("weight")) {
-        return Ok(v.clone());
-    }
-    match v.ndim() {
-        5 if allow_3d => Ok(v.transpose_axes(&[0, 2, 3, 4, 1])?),
-        4 if allow_2d => Ok(v.transpose_axes(&[0, 2, 3, 1])?),
-        _ => Ok(v.clone()),
+    match conv_transpose_axes(key, v.ndim(), allow_3d, allow_2d) {
+        Some(axes) => Ok(v.transpose_axes(axes)?),
+        None => Ok(v.clone()),
     }
 }
 
@@ -217,7 +345,11 @@ impl VaeNamespace {
     /// Detect the namespace from the key set. Presence of any `vae.` key is decisive: a component
     /// VAE file has none, and an all-in-one checkpoint keys every VAE tensor that way.
     fn detect(raw: &Weights) -> Self {
-        if raw.keys().any(|k| k.starts_with("vae.")) {
+        Self::detect_keys(raw.keys())
+    }
+
+    fn detect_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Self {
+        if keys.into_iter().any(|k| k.starts_with("vae.")) {
             Self::Bundled
         } else {
             Self::Component
@@ -372,6 +504,7 @@ fn build_connector(raw: &Weights) -> HashMap<String, Array> {
 /// `{base}.weight` (bf16) becomes `{base}.weight` (u32 packed) + `{base}.scales` + `{base}.biases`
 /// via MLX `quantize` (same op `nn.quantize` calls — byte-identical on matched MLX). Non-matching
 /// tensors (norms, gate logits, adaLN, biases) pass through.
+#[cfg(test)]
 fn quantize_transformer(
     m: HashMap<String, Array>,
     bits: i32,
@@ -410,6 +543,7 @@ fn cast_floats_bf16(map: &mut HashMap<String, Array>) -> Result<()> {
 }
 
 /// Materialize then write a component weight map to `dir/<name>.safetensors`.
+#[cfg(test)]
 fn save_component(dir: &Path, name: &str, weights: &HashMap<String, Array>) -> Result<()> {
     let arrays: Vec<&Array> = weights.values().collect();
     materialize_all(arrays)?;
@@ -419,6 +553,326 @@ fn save_component(dir: &Path, name: &str, weights: &HashMap<String, Array>) -> R
         dir.join(format!("{name}.safetensors")),
     )?;
     Ok(())
+}
+
+/// One planned non-quantized tensor copy/transform in a streamed LTX component.
+struct SimpleStreamEntry {
+    src_key: String,
+    dst_key: String,
+    transpose: Option<&'static [i32]>,
+}
+
+/// Stream a non-quantized component one tensor at a time directly from `reader` into
+/// `dir/<name>.safetensors`. Unchanged tensors (already bf16 and not transposed) stream raw bytes
+/// through a bounded chunk buffer without allocating any MLX `Array`; casts and conv transposes
+/// materialize one tensor at a time and drop immediately.
+fn stream_simple_component(
+    reader: &mut SafetensorsStreamReader,
+    dir: &Path,
+    name: &str,
+    entries: Vec<SimpleStreamEntry>,
+) -> Result<StreamWriteStats> {
+    let mut planned = Vec::with_capacity(entries.len());
+    let mut actions: BTreeMap<String, SimpleStreamEntry> = BTreeMap::new();
+    for entry in entries {
+        let info = reader.require(&entry.src_key)?;
+        let out_dtype = cast_target_dtype(info.dtype);
+        let out_shape = match entry.transpose {
+            Some(axes) => permuted_shape(&info.shape, axes),
+            None => info.shape.clone(),
+        };
+        planned.push(PlannedTensor::new(&entry.dst_key, out_dtype, out_shape));
+        if actions.insert(entry.dst_key.clone(), entry).is_some() {
+            return Err(Error::Msg(format!(
+                "ltx: duplicate output key in component {name}"
+            )));
+        }
+    }
+
+    let mut writer =
+        SafetensorsStreamWriter::create(dir.join(format!("{name}.safetensors")), planned, None)?;
+    let mut scratch = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+    while let Some(dst_key) = writer.next_name().map(str::to_owned) {
+        let entry = &actions[&dst_key];
+        let (src_dtype, src_bytes) = {
+            let info = reader.require(&entry.src_key)?;
+            (info.dtype, info.data_bytes)
+        };
+        let needs_cast = cast_target_dtype(src_dtype) != src_dtype;
+        if entry.transpose.is_none() && !needs_cast {
+            writer.write_from_reader_ranges(
+                &dst_key,
+                reader,
+                &[(entry.src_key.as_str(), 0, src_bytes)],
+                &mut scratch,
+            )?;
+        } else {
+            let mut arr = reader.read_array(&entry.src_key)?;
+            let mut live_bytes = src_bytes;
+            writer.observe_live(1, live_bytes);
+            if let Some(axes) = entry.transpose {
+                arr = arr.transpose_axes(axes)?;
+            }
+            if needs_cast {
+                arr = cast_array_bf16(arr)?;
+            }
+            live_bytes = live_bytes.max(arr.nbytes() as u64);
+            writer.observe_live(1, live_bytes);
+            writer.write_array(&dst_key, &arr)?;
+            drop(arr);
+        }
+    }
+    writer.finish()
+}
+
+enum TransformerStreamAction {
+    Passthrough { src_key: String },
+    CastBf16 { src_key: String },
+    Quantized { src_key: String, base: String },
+}
+
+/// Stream the LTX-2.3 transformer component one tensor at a time from `reader` into
+/// `dir/transformer.safetensors`, casting float tensors to bf16 and (when `opts.quantize` is set)
+/// selectively affine-quantizing predicate-matched Linears one weight at a time.
+///
+/// Peak live residency is bounded to at most one source weight + its 3 quantized outputs
+/// (`.weight`, `.scales`, `.biases`) — O(1 tensor) rather than the entire ~38–45 GB transformer.
+fn stream_transformer_component(
+    reader: &mut SafetensorsStreamReader,
+    dir: &Path,
+    opts: &LtxConvertOpts,
+) -> Result<StreamWriteStats> {
+    let mut raw_entries = Vec::new();
+    for src_key in reader.keys() {
+        let Some(dst_key) = sanitize_transformer_key(src_key) else {
+            continue;
+        };
+        raw_entries.push((src_key.to_string(), dst_key));
+    }
+
+    if !opts.quantize {
+        let simple = raw_entries
+            .into_iter()
+            .map(|(src_key, dst_key)| SimpleStreamEntry {
+                src_key,
+                dst_key,
+                transpose: None,
+            })
+            .collect();
+        return stream_simple_component(reader, dir, "transformer", simple);
+    }
+
+    let mut planned = Vec::with_capacity(raw_entries.len() * 2);
+    let mut actions: BTreeMap<String, TransformerStreamAction> = BTreeMap::new();
+    for (src_key, dst_key) in raw_entries {
+        let info = reader.require(&src_key)?;
+        let out_dtype = cast_target_dtype(info.dtype);
+        let base = dst_key.strip_suffix(".weight").filter(|b| {
+            TRANSFORMER_QUANT_SUFFIXES
+                .iter()
+                .any(|suffix| b.ends_with(suffix))
+        });
+        if let Some(base) = base {
+            let (wq_shape, sb_shape) =
+                mlx_affine_quant_shapes(&info.shape, opts.bits, opts.group_size)?;
+            let base = base.to_string();
+            for (out_name, dtype, shape) in [
+                (format!("{base}.weight"), StoredDtype::U32, wq_shape),
+                (format!("{base}.scales"), out_dtype, sb_shape.clone()),
+                (format!("{base}.biases"), out_dtype, sb_shape),
+            ] {
+                planned.push(PlannedTensor::new(&out_name, dtype, shape));
+                if actions
+                    .insert(
+                        out_name.clone(),
+                        TransformerStreamAction::Quantized {
+                            src_key: src_key.clone(),
+                            base: base.clone(),
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(Error::Msg(format!(
+                        "ltx: duplicate transformer output key {out_name:?}"
+                    )));
+                }
+            }
+        } else {
+            planned.push(PlannedTensor::new(&dst_key, out_dtype, info.shape.clone()));
+            let action = if out_dtype == info.dtype {
+                TransformerStreamAction::Passthrough { src_key }
+            } else {
+                TransformerStreamAction::CastBf16 { src_key }
+            };
+            if actions.insert(dst_key.clone(), action).is_some() {
+                return Err(Error::Msg(format!(
+                    "ltx: duplicate transformer output key {dst_key:?}"
+                )));
+            }
+        }
+    }
+
+    let mut writer =
+        SafetensorsStreamWriter::create(dir.join("transformer.safetensors"), planned, None)?;
+    let mut scratch = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+    let mut pending_quant: BTreeMap<String, Array> = BTreeMap::new();
+    let mut pending_bytes: u64 = 0;
+
+    while let Some(dst_key) = writer.next_name().map(str::to_owned) {
+        match &actions[&dst_key] {
+            TransformerStreamAction::Passthrough { src_key } => {
+                let src_bytes = reader.require(src_key)?.data_bytes;
+                writer.observe_live(pending_quant.len(), pending_bytes);
+                writer.write_from_reader_ranges(
+                    &dst_key,
+                    reader,
+                    &[(src_key.as_str(), 0, src_bytes)],
+                    &mut scratch,
+                )?;
+            }
+            TransformerStreamAction::CastBf16 { src_key } => {
+                let src_bytes = reader.require(src_key)?.data_bytes;
+                let arr = cast_array_bf16(reader.read_array(src_key)?)?;
+                let live_bytes = pending_bytes.saturating_add(src_bytes.max(arr.nbytes() as u64));
+                writer.observe_live(pending_quant.len() + 1, live_bytes);
+                writer.write_array(&dst_key, &arr)?;
+                drop(arr);
+            }
+            TransformerStreamAction::Quantized { src_key, base } => {
+                if !pending_quant.contains_key(&dst_key) {
+                    let src_arr = reader.read_array(src_key)?;
+                    let src_bytes = src_arr.nbytes() as u64;
+                    let v = cast_array_bf16(src_arr)?;
+                    let v_bytes = v.nbytes() as u64;
+                    let (wq, scales, biases) = quantize(&v, opts.group_size, opts.bits)?;
+                    materialize_all([&wq, &scales, &biases])?;
+                    let packed_bytes = (wq.nbytes() + scales.nbytes() + biases.nbytes()) as u64;
+                    writer.observe_live(
+                        pending_quant.len() + 4,
+                        pending_bytes
+                            .saturating_add(src_bytes.max(v_bytes))
+                            .saturating_add(packed_bytes),
+                    );
+                    drop(v);
+                    pending_quant.insert(format!("{base}.weight"), wq);
+                    pending_quant.insert(format!("{base}.scales"), scales);
+                    pending_quant.insert(format!("{base}.biases"), biases);
+                    pending_bytes = pending_bytes.saturating_add(packed_bytes);
+                }
+                let arr = pending_quant
+                    .remove(&dst_key)
+                    .expect("quantized output part present");
+                let arr_bytes = arr.nbytes() as u64;
+                writer.observe_live(pending_quant.len() + 1, pending_bytes);
+                writer.write_array(&dst_key, &arr)?;
+                pending_bytes = pending_bytes.saturating_sub(arr_bytes);
+                drop(arr);
+            }
+        }
+    }
+    if !pending_quant.is_empty() {
+        return Err(Error::Msg(
+            "ltx: streaming transformer conversion left unwritten quantized parts".into(),
+        ));
+    }
+    writer.finish()
+}
+
+fn plan_connector_entries(reader: &SafetensorsStreamReader) -> Vec<SimpleStreamEntry> {
+    reader
+        .keys()
+        .filter_map(|k| {
+            let dst_key = build_connector_key(k)?;
+            Some(SimpleStreamEntry {
+                src_key: k.to_string(),
+                dst_key,
+                transpose: None,
+            })
+        })
+        .collect()
+}
+
+fn plan_vae_half_entries(
+    reader: &SafetensorsStreamReader,
+    ns: VaeNamespace,
+    half: &str,
+    mean_key: &str,
+    std_key: &str,
+) -> Vec<SimpleStreamEntry> {
+    reader
+        .iter()
+        .filter_map(|(k, info)| {
+            let dst_key = sanitize_vae_half_key(k, ns, half, mean_key, std_key)?;
+            let transpose = conv_transpose_axes(&dst_key, info.shape.len(), true, true);
+            Some(SimpleStreamEntry {
+                src_key: k.to_string(),
+                dst_key,
+                transpose,
+            })
+        })
+        .collect()
+}
+
+fn plan_vae_decoder_entries(
+    reader: &SafetensorsStreamReader,
+    ns: VaeNamespace,
+) -> Vec<SimpleStreamEntry> {
+    plan_vae_half_entries(
+        reader,
+        ns,
+        "decoder",
+        "per_channel_statistics.mean",
+        "per_channel_statistics.std",
+    )
+}
+
+fn plan_vae_encoder_entries(
+    reader: &SafetensorsStreamReader,
+    ns: VaeNamespace,
+) -> Vec<SimpleStreamEntry> {
+    plan_vae_half_entries(
+        reader,
+        ns,
+        "encoder",
+        "per_channel_statistics._mean_of_means",
+        "per_channel_statistics._std_of_means",
+    )
+}
+
+fn plan_audio_vae_entries(reader: &SafetensorsStreamReader) -> Vec<SimpleStreamEntry> {
+    reader
+        .iter()
+        .filter_map(|(k, info)| {
+            let dst_key = sanitize_audio_vae_key(k)?;
+            let transpose = conv_transpose_axes(&dst_key, info.shape.len(), false, true);
+            Some(SimpleStreamEntry {
+                src_key: k.to_string(),
+                dst_key,
+                transpose,
+            })
+        })
+        .collect()
+}
+
+fn plan_vocoder_entries(reader: &SafetensorsStreamReader) -> Result<Vec<SimpleStreamEntry>> {
+    let entries: Vec<SimpleStreamEntry> = reader
+        .iter()
+        .filter_map(|(k, info)| {
+            let dst_key = sanitize_vocoder_key(k)?;
+            let transpose = vocoder_transpose_axes(&dst_key, info.shape.len());
+            Some(SimpleStreamEntry {
+                src_key: k.to_string(),
+                dst_key,
+                transpose,
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        return Err(Error::Msg(
+            "ltx: sanitize_vocoder found no `vocoder.*` keys in the source weights".into(),
+        ));
+    }
+    Ok(entries)
 }
 
 /// `build_output_config(version="2.3", include_audio)` — the runtime `config.json`. The reference
@@ -621,14 +1075,28 @@ fn build_embedded_config() -> serde_json::Value {
 /// `out_dir`, optionally Q4/Q8-quantizing the transformer and merging the latent upsampler(s) found
 /// in `upscaler_dir` (the base `Lightricks/LTX-2.3` snapshot; `None` skips them). Returns `out_dir`.
 ///
-/// Faithful Rust/MLX port of `mlx_video.convert` (sc-3233). The result loads directly through
-/// [`crate::model::load`] (engine id `ltx_2_3`) via the worker's `modelPath` seam.
+/// Faithful Rust/MLX port of `mlx_video.convert` (sc-3233), streaming one tensor at a time from
+/// the source `.safetensors` directly into each output component (SW-7449 / OPT-22) so peak host
+/// RAM stays O(1 tensor) instead of materializing the full ~40–76 GB checkpoint. The result loads
+/// directly through [`crate::model::load`] (engine id `ltx_2_3`) via the worker's `modelPath` seam.
 pub fn convert_and_assemble(
     source_file: impl AsRef<Path>,
     upscaler_dir: Option<impl AsRef<Path>>,
     out_dir: impl AsRef<Path>,
     opts: &LtxConvertOpts,
 ) -> Result<PathBuf> {
+    let (out, _stats) = convert_and_assemble_with_stats(source_file, upscaler_dir, out_dir, opts)?;
+    Ok(out)
+}
+
+/// [`convert_and_assemble`] returning streaming residency telemetry (used by tests to assert O(1)
+/// peak live tensor allocation).
+pub(crate) fn convert_and_assemble_with_stats(
+    source_file: impl AsRef<Path>,
+    upscaler_dir: Option<impl AsRef<Path>>,
+    out_dir: impl AsRef<Path>,
+    opts: &LtxConvertOpts,
+) -> Result<(PathBuf, StreamWriteStats)> {
     let source = source_file.as_ref();
     let out = out_dir.as_ref();
     if !source.is_file() {
@@ -639,77 +1107,73 @@ pub fn convert_and_assemble(
     }
     std::fs::create_dir_all(out)?;
 
-    let raw = Weights::from_file(source)?;
+    let mut reader = SafetensorsStreamReader::open(source)?;
+    let mut total_stats = StreamWriteStats::default();
 
-    // Build + save each component, recording the emitted names in the reference's order.
+    // Stream each component one tensor at a time, recording the emitted names in reference order.
     let mut components: Vec<String> = Vec::new();
 
     // Cast every component's float tensors to bf16 (the reference `--dtype bfloat16`), and for the
     // transformer cast BEFORE quantize so the quant operates on bf16 weights.
-    let mut transformer = sanitize_transformer(&raw);
-    cast_floats_bf16(&mut transformer)?;
-    if opts.quantize {
-        transformer = quantize_transformer(transformer, opts.bits, opts.group_size)?;
-    }
-    save_component(out, "transformer", &transformer)?;
+    let transformer_stats = stream_transformer_component(&mut reader, out, opts)?;
+    total_stats.merge_sequential(&transformer_stats);
     components.push("transformer".into());
-    drop(transformer);
 
-    let mut connector = build_connector(&raw);
-    if !connector.is_empty() {
-        cast_floats_bf16(&mut connector)?;
-        save_component(out, "connector", &connector)?;
+    let connector_entries = plan_connector_entries(&reader);
+    if !connector_entries.is_empty() {
+        let stats = stream_simple_component(&mut reader, out, "connector", connector_entries)?;
+        total_stats.merge_sequential(&stats);
         components.push("connector".into());
     }
 
-    let ns = VaeNamespace::detect(&raw);
-    let mut vae_decoder = sanitize_vae_decoder(&raw, ns)?;
-    if !vae_decoder.is_empty() {
-        cast_floats_bf16(&mut vae_decoder)?;
-        save_component(out, "vae_decoder", &vae_decoder)?;
+    let ns = VaeNamespace::detect_keys(reader.keys());
+    let vae_decoder_entries = plan_vae_decoder_entries(&reader, ns);
+    if !vae_decoder_entries.is_empty() {
+        let stats = stream_simple_component(&mut reader, out, "vae_decoder", vae_decoder_entries)?;
+        total_stats.merge_sequential(&stats);
         components.push("vae_decoder".into());
     }
-    let mut vae_encoder = sanitize_vae_encoder(&raw, ns)?;
-    if !vae_encoder.is_empty() {
-        cast_floats_bf16(&mut vae_encoder)?;
-        save_component(out, "vae_encoder", &vae_encoder)?;
+    let vae_encoder_entries = plan_vae_encoder_entries(&reader, ns);
+    if !vae_encoder_entries.is_empty() {
+        let stats = stream_simple_component(&mut reader, out, "vae_encoder", vae_encoder_entries)?;
+        total_stats.merge_sequential(&stats);
         components.push("vae_encoder".into());
     }
 
     if opts.include_audio {
-        let mut audio_vae = sanitize_audio_vae(&raw)?;
-        if !audio_vae.is_empty() {
-            cast_floats_bf16(&mut audio_vae)?;
-            save_component(out, "audio_vae", &audio_vae)?;
+        let audio_vae_entries = plan_audio_vae_entries(&reader);
+        if !audio_vae_entries.is_empty() {
+            let stats = stream_simple_component(&mut reader, out, "audio_vae", audio_vae_entries)?;
+            total_stats.merge_sequential(&stats);
             components.push("audio_vae".into());
         }
-        let mut vocoder = sanitize_vocoder(&raw)?;
-        if !vocoder.is_empty() {
-            cast_floats_bf16(&mut vocoder)?;
-            save_component(out, "vocoder", &vocoder)?;
+        let vocoder_entries = plan_vocoder_entries(&reader)?;
+        if !vocoder_entries.is_empty() {
+            let stats = stream_simple_component(&mut reader, out, "vocoder", vocoder_entries)?;
+            total_stats.merge_sequential(&stats);
             components.push("vocoder".into());
         }
     }
+    drop(reader);
 
-    // Merge the latent upsampler component(s) from the base repo (raw copies, no transform).
+    // Merge the latent upsampler component(s) from the base repo (raw copies + bf16 cast).
     if let Some(updir) = upscaler_dir.as_ref().map(AsRef::as_ref) {
         for (prefix, filename) in UPSCALER_SPECS_23 {
             let path = updir.join(filename);
             if !path.is_file() {
                 continue;
             }
-            let up = Weights::from_file(&path)?;
-            let mut map: HashMap<String, Array> = up
+            let mut up_reader = SafetensorsStreamReader::open(&path)?;
+            let entries = up_reader
                 .keys()
-                .map(|k| {
-                    (
-                        k.to_string(),
-                        up.require(k).expect("key from keys()").clone(),
-                    )
+                .map(|k| SimpleStreamEntry {
+                    src_key: k.to_string(),
+                    dst_key: k.to_string(),
+                    transpose: None,
                 })
                 .collect();
-            cast_floats_bf16(&mut map)?;
-            save_component(out, prefix, &map)?;
+            let stats = stream_simple_component(&mut up_reader, out, prefix, entries)?;
+            total_stats.merge_sequential(&stats);
             components.push((*prefix).to_string());
         }
     }
@@ -742,17 +1206,21 @@ pub fn convert_and_assemble(
     }
     write_json(out.join("split_model.json"), &manifest)?;
 
-    Ok(out.to_path_buf())
+    Ok((out.to_path_buf(), total_stats))
 }
 
 // ---------------------------------------------------------------------------------------------
 // LTX-2.5 per-component VAE checkpoints (sc-18765)
 // ---------------------------------------------------------------------------------------------
 
-/// Read a checkpoint's `__metadata__.config` blob as JSON. LTX stamps the config as a JSON *string*
-/// in the safetensors metadata, so this is a parse, not a lookup.
-fn component_config(w: &Weights, what: &str) -> Result<serde_json::Value> {
-    let raw = w.metadata("config").ok_or_else(|| {
+/// Read a checkpoint's `__metadata__.config` blob as JSON from a streaming header reader. LTX
+/// stamps the config as a JSON *string* in the safetensors metadata, so this is a parse, not a
+/// lookup.
+fn component_config_from_reader(
+    reader: &SafetensorsStreamReader,
+    what: &str,
+) -> Result<serde_json::Value> {
+    let raw = reader.metadata("config").ok_or_else(|| {
         Error::Msg(format!(
             "ltx: {what} checkpoint carries no `__metadata__.config` (not an LTX component file?)"
         ))
@@ -791,8 +1259,8 @@ pub fn convert_vae_components(
     let mut embedded = serde_json::Map::new();
 
     let video_path = video_vae.as_ref();
-    let raw = Weights::from_file(video_path)?;
-    let config = component_config(&raw, "video VAE")?;
+    let mut reader = SafetensorsStreamReader::open(video_path)?;
+    let config = component_config_from_reader(&reader, "video VAE")?;
     let vae_block = config.get("vae").cloned().ok_or_else(|| {
         Error::Msg(format!(
             "ltx: {} has no `config.vae` block",
@@ -806,32 +1274,29 @@ pub fn convert_vae_components(
         .get("_class_name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("CausalVideoAutoencoder");
-    let ns = VaeNamespace::detect(&raw);
+    let ns = VaeNamespace::detect_keys(reader.keys());
 
-    let mut vae_encoder = sanitize_vae_encoder(&raw, ns)?;
-    if vae_encoder.is_empty() {
+    let vae_encoder_entries = plan_vae_encoder_entries(&reader, ns);
+    if vae_encoder_entries.is_empty() {
         return Err(Error::Msg(format!(
             "ltx: {} yielded no encoder tensors (expected `{}encoder.*`)",
             video_path.display(),
             ns.prefix()
         )));
     }
-    cast_floats_bf16(&mut vae_encoder)?;
-    save_component(out, "vae_encoder", &vae_encoder)?;
+    stream_simple_component(&mut reader, out, "vae_encoder", vae_encoder_entries)?;
     components.push("vae_encoder".into());
-    drop(vae_encoder);
 
     match class {
         "CausalVideoAutoencoder" => {
-            let mut vae_decoder = sanitize_vae_decoder(&raw, ns)?;
-            if vae_decoder.is_empty() {
+            let vae_decoder_entries = plan_vae_decoder_entries(&reader, ns);
+            if vae_decoder_entries.is_empty() {
                 return Err(Error::Msg(format!(
                     "ltx: {} declares {class} but yielded no decoder tensors",
                     video_path.display()
                 )));
             }
-            cast_floats_bf16(&mut vae_decoder)?;
-            save_component(out, "vae_decoder", &vae_decoder)?;
+            stream_simple_component(&mut reader, out, "vae_decoder", vae_decoder_entries)?;
             components.push("vae_decoder".into());
         }
         "CausalDiffusionVAE" => {
@@ -839,12 +1304,12 @@ pub fn convert_vae_components(
             // name. `sanitize_vae_decoder` needs no special case: its tensors are all rank-2
             // Linears, so the conv channels-last transpose is inert on them, and the
             // `per_channel_statistics` remap is the same one the conv decoder wants.
-            let mut vae_decoder = sanitize_vae_decoder(&raw, ns)?;
+            let vae_decoder_entries = plan_vae_decoder_entries(&reader, ns);
             // `sanitize_vae_decoder` also sweeps in the two `per_channel_statistics` tensors, so
             // "not empty" is not the same as "has a decoder": classify through `crate::diff_vae`'s
             // own predicate, the one the loader uses, rather than re-deriving it here.
             if !crate::diff_vae::keys_look_like_diffusion_decoder(
-                vae_decoder.keys().map(String::as_str),
+                vae_decoder_entries.iter().map(|e| e.dst_key.as_str()),
             ) {
                 return Err(Error::Msg(format!(
                     "ltx: {} declares {class} but carries no `decoder.det_stages.*` / \
@@ -855,11 +1320,11 @@ pub fn convert_vae_components(
             // Parse before writing: an unreadable `vae.decoder` block would otherwise produce a
             // component file no loader can build a decoder from.
             let _ = crate::diff_vae::NaDiffusionDecoderConfig::from_embedded_vae(&vae_block)?;
-            cast_floats_bf16(&mut vae_decoder)?;
-            save_component(
+            stream_simple_component(
+                &mut reader,
                 out,
                 crate::diff_vae::DIFFUSION_DECODER_COMPONENT,
-                &vae_decoder,
+                vae_decoder_entries,
             )?;
             components.push(crate::diff_vae::DIFFUSION_DECODER_COMPONENT.into());
         }
@@ -872,11 +1337,11 @@ pub fn convert_vae_components(
         }
     }
     embedded.insert("vae".into(), vae_block);
-    drop(raw);
+    drop(reader);
 
     if let Some(audio_path) = audio_vae.as_ref().map(AsRef::as_ref) {
-        let raw = Weights::from_file(audio_path)?;
-        let config = component_config(&raw, "audio VAE")?;
+        let mut audio_reader = SafetensorsStreamReader::open(audio_path)?;
+        let config = component_config_from_reader(&audio_reader, "audio VAE")?;
         for section in ["audio_vae", "vocoder"] {
             let block = config.get(section).cloned().ok_or_else(|| {
                 Error::Msg(format!(
@@ -886,21 +1351,18 @@ pub fn convert_vae_components(
             })?;
             embedded.insert(section.into(), block);
         }
-        let mut audio = sanitize_audio_vae(&raw)?;
-        if audio.is_empty() {
+        let audio_entries = plan_audio_vae_entries(&audio_reader);
+        if audio_entries.is_empty() {
             return Err(Error::Msg(format!(
                 "ltx: {} yielded no `audio_vae.decoder.*` tensors",
                 audio_path.display()
             )));
         }
-        cast_floats_bf16(&mut audio)?;
-        save_component(out, "audio_vae", &audio)?;
+        stream_simple_component(&mut audio_reader, out, "audio_vae", audio_entries)?;
         components.push("audio_vae".into());
-        drop(audio);
 
-        let mut vocoder = sanitize_vocoder(&raw)?;
-        cast_floats_bf16(&mut vocoder)?;
-        save_component(out, "vocoder", &vocoder)?;
+        let vocoder_entries = plan_vocoder_entries(&audio_reader)?;
+        stream_simple_component(&mut audio_reader, out, "vocoder", vocoder_entries)?;
         components.push("vocoder".into());
     }
 
@@ -1250,5 +1712,449 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    /// Deterministic non-trivial tensor generator for synthetic conversion parity tests (pure
+    /// tensor creation, zero inference compute).
+    fn synth_tensor(seed: usize, shape: &[i32], dtype: Dtype) -> Array {
+        let n: usize = shape.iter().map(|&d| d as usize).product();
+        let data: Vec<f32> = (0..n)
+            .map(|i| (((i + seed * 31) as f32) * 0.137).sin() * 1.75)
+            .collect();
+        let a = Array::from_slice(&data, shape);
+        let a = if dtype == Dtype::Float32 {
+            a
+        } else {
+            a.as_dtype(dtype).unwrap()
+        };
+        a.eval().unwrap();
+        a
+    }
+
+    /// Build a synthetic single-file LTX-2.3 checkpoint covering every component, transform, and
+    /// dtype (BF16/F16/F32, quantized + dense transformer tensors, connector, 3D/2D video VAE,
+    /// 2D audio VAE, 1D/ConvTranspose1d vocoder) with `num_blocks` transformer blocks.
+    fn write_synthetic_ltx23_checkpoint(path: &Path, num_blocks: usize) {
+        let mut entries: Vec<(String, Array)> = Vec::new();
+        for b in 0..num_blocks {
+            let p = format!("model.diffusion_model.transformer_blocks.{b}");
+            // Predicate-quantized Linears (`in = 64` divisible by group_size 64).
+            for (i, suffix) in [
+                "attn1.to_q.weight",
+                "attn1.to_k.weight",
+                "attn1.to_v.weight",
+                "attn1.to_out.0.weight",
+                "ff.net.0.proj.weight",
+                "ff.net.2.weight",
+                "audio_ff.net.0.proj.weight",
+                "audio_ff.net.2.weight",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let dtype = if i == 0 && b == 0 {
+                    Dtype::Float32 // mixed precision: f32 -> bf16 cast before quantize
+                } else if i == 1 && b == 0 {
+                    Dtype::Float16 // mixed precision: f16 -> bf16 cast before quantize
+                } else {
+                    Dtype::Bfloat16
+                };
+                entries.push((
+                    format!("{p}.{suffix}"),
+                    synth_tensor(b * 100 + i + 1, &[16, 64], dtype),
+                ));
+            }
+            // Non-quantized transformer tensors (biases, norms, gates, f32 scale_shift_table).
+            entries.push((
+                format!("{p}.attn1.to_q.bias"),
+                synth_tensor(b * 100 + 20, &[16], Dtype::Bfloat16),
+            ));
+            entries.push((
+                format!("{p}.attn1.q_norm.weight"),
+                synth_tensor(b * 100 + 21, &[64], Dtype::Bfloat16),
+            ));
+            entries.push((
+                format!("{p}.attn1.to_gate_logits.weight"),
+                synth_tensor(b * 100 + 22, &[8, 64], Dtype::Bfloat16),
+            ));
+            entries.push((
+                format!("{p}.scale_shift_table"),
+                synth_tensor(b * 100 + 23, &[6, 16], Dtype::Float32),
+            ));
+        }
+        // Top-level transformer tensors (adaLN linear_1/2 renames + patchify/proj_out).
+        entries.push((
+            "model.diffusion_model.adaln_single.emb.timestep_embedder.linear_1.weight".into(),
+            synth_tensor(900, &[16, 16], Dtype::Float32),
+        ));
+        entries.push((
+            "model.diffusion_model.adaln_single.emb.timestep_embedder.linear_2.weight".into(),
+            synth_tensor(901, &[16, 16], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "model.diffusion_model.proj_out.weight".into(),
+            synth_tensor(902, &[16, 16], Dtype::Bfloat16),
+        ));
+
+        // Embeddings connectors + text_embedding_projection (routed to connector, excluded from DiT).
+        entries.push((
+            "model.diffusion_model.video_embeddings_connector.transformer_1d_blocks.0.attn1.to_out.0.weight".into(),
+            synth_tensor(910, &[8, 8], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "model.diffusion_model.audio_embeddings_connector.transformer_1d_blocks.0.ff.net.0.proj.weight".into(),
+            synth_tensor(911, &[8, 8], Dtype::Float32),
+        ));
+        entries.push((
+            "text_embedding_projection.video_aggregate_embed.weight".into(),
+            synth_tensor(912, &[8, 16], Dtype::Bfloat16),
+        ));
+
+        // Video VAE decoder & encoder (Conv3d 5D + Conv2d 4D + bias + stats + dropped position_ids).
+        entries.push((
+            "vae.decoder.conv_in.conv.weight".into(),
+            synth_tensor(920, &[4, 2, 3, 2, 2], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "vae.decoder.mid.conv2d.weight".into(),
+            synth_tensor(921, &[4, 2, 3, 3], Dtype::Float32),
+        ));
+        entries.push((
+            "vae.decoder.conv_in.conv.bias".into(),
+            synth_tensor(922, &[4], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "vae.decoder.position_ids".into(),
+            synth_tensor(923, &[4], Dtype::Float32),
+        ));
+        entries.push((
+            "vae.encoder.conv_out.conv.weight".into(),
+            synth_tensor(924, &[3, 4, 2, 2, 2], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "vae.per_channel_statistics.mean-of-means".into(),
+            synth_tensor(925, &[4], Dtype::Float32),
+        ));
+        entries.push((
+            "vae.per_channel_statistics.std-of-means".into(),
+            synth_tensor(926, &[4], Dtype::Bfloat16),
+        ));
+
+        // Audio VAE (Conv2d 4D transposed, 5D untouched, encoder dropped).
+        entries.push((
+            "audio_vae.decoder.conv_in.weight".into(),
+            synth_tensor(930, &[4, 2, 3, 3], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "audio_vae.decoder.conv_3d_untouched.weight".into(),
+            synth_tensor(931, &[2, 2, 2, 2, 2], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "audio_vae.encoder.conv_in.weight".into(),
+            synth_tensor(932, &[4, 2, 3, 3], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "audio_vae.per_channel_statistics.mean-of-means".into(),
+            synth_tensor(933, &[4], Dtype::Float32),
+        ));
+        entries.push((
+            "audio_vae.per_channel_statistics.std-of-means".into(),
+            synth_tensor(934, &[4], Dtype::Bfloat16),
+        ));
+
+        // Vocoder (double-nested `vocoder.vocoder.`, Conv1d [0,2,1], `ups` ConvTranspose1d [1,2,0]).
+        entries.push((
+            "vocoder.vocoder.conv_pre.weight".into(),
+            synth_tensor(940, &[4, 2, 3], Dtype::Bfloat16),
+        ));
+        entries.push((
+            "vocoder.vocoder.ups.0.weight".into(),
+            synth_tensor(941, &[4, 2, 5], Dtype::Float32),
+        ));
+        entries.push((
+            "vocoder.bwe_generator.conv.bias".into(),
+            synth_tensor(942, &[4], Dtype::Bfloat16),
+        ));
+
+        Array::save_safetensors(
+            entries.iter().map(|(k, v)| (k.as_str(), v)),
+            None::<&HashMap<String, String>>,
+            path,
+        )
+        .unwrap();
+    }
+
+    /// Reference in-memory converter matching the pre-SW-7449 whole-`HashMap` implementation,
+    /// used solely as the byte-for-byte parity oracle in unit tests.
+    fn convert_and_assemble_in_memory_ref(
+        source: &Path,
+        upscaler_dir: Option<&Path>,
+        out: &Path,
+        opts: &LtxConvertOpts,
+    ) {
+        std::fs::create_dir_all(out).unwrap();
+        let raw = Weights::from_file(source).unwrap();
+        let mut components: Vec<String> = Vec::new();
+
+        let mut transformer = sanitize_transformer(&raw);
+        cast_floats_bf16(&mut transformer).unwrap();
+        if opts.quantize {
+            transformer = quantize_transformer(transformer, opts.bits, opts.group_size).unwrap();
+        }
+        save_component(out, "transformer", &transformer).unwrap();
+        components.push("transformer".into());
+
+        let mut connector = build_connector(&raw);
+        if !connector.is_empty() {
+            cast_floats_bf16(&mut connector).unwrap();
+            save_component(out, "connector", &connector).unwrap();
+            components.push("connector".into());
+        }
+
+        let ns = VaeNamespace::detect(&raw);
+        let mut vae_decoder = sanitize_vae_decoder(&raw, ns).unwrap();
+        if !vae_decoder.is_empty() {
+            cast_floats_bf16(&mut vae_decoder).unwrap();
+            save_component(out, "vae_decoder", &vae_decoder).unwrap();
+            components.push("vae_decoder".into());
+        }
+        let mut vae_encoder = sanitize_vae_encoder(&raw, ns).unwrap();
+        if !vae_encoder.is_empty() {
+            cast_floats_bf16(&mut vae_encoder).unwrap();
+            save_component(out, "vae_encoder", &vae_encoder).unwrap();
+            components.push("vae_encoder".into());
+        }
+
+        if opts.include_audio {
+            let mut audio_vae = sanitize_audio_vae(&raw).unwrap();
+            if !audio_vae.is_empty() {
+                cast_floats_bf16(&mut audio_vae).unwrap();
+                save_component(out, "audio_vae", &audio_vae).unwrap();
+                components.push("audio_vae".into());
+            }
+            let mut vocoder = sanitize_vocoder(&raw).unwrap();
+            if !vocoder.is_empty() {
+                cast_floats_bf16(&mut vocoder).unwrap();
+                save_component(out, "vocoder", &vocoder).unwrap();
+                components.push("vocoder".into());
+            }
+        }
+
+        if let Some(updir) = upscaler_dir {
+            for (prefix, filename) in UPSCALER_SPECS_23 {
+                let path = updir.join(filename);
+                if !path.is_file() {
+                    continue;
+                }
+                let up = Weights::from_file(&path).unwrap();
+                let mut map: HashMap<String, Array> = up
+                    .keys()
+                    .map(|k| (k.to_string(), up.require(k).unwrap().clone()))
+                    .collect();
+                cast_floats_bf16(&mut map).unwrap();
+                save_component(out, prefix, &map).unwrap();
+                components.push((*prefix).to_string());
+            }
+        }
+
+        write_json(
+            out.join("config.json"),
+            &build_output_config(opts.include_audio),
+        )
+        .unwrap();
+        write_json(out.join("embedded_config.json"), &build_embedded_config()).unwrap();
+        let mut manifest = serde_json::json!({
+            "format": "split",
+            "model_version": "2.3.0",
+            "components": components,
+            "source": source.display().to_string(),
+            "variant": "distilled",
+        });
+        if opts.quantize {
+            manifest["quantized"] = serde_json::Value::Bool(true);
+            manifest["quantization_bits"] = serde_json::Value::from(opts.bits);
+            manifest["quantization_group_size"] = serde_json::Value::from(opts.group_size);
+            write_json(
+                out.join("quantize_config.json"),
+                &serde_json::json!({"quantization": {"bits": opts.bits, "group_size": opts.group_size}}),
+            )
+            .unwrap();
+        }
+        write_json(out.join("split_model.json"), &manifest).unwrap();
+    }
+
+    fn assert_safetensors_tensors_byte_equal(a: &Path, b: &Path, label: &str) {
+        let mut ra = SafetensorsStreamReader::open(a).unwrap();
+        let mut rb = SafetensorsStreamReader::open(b).unwrap();
+        let ka: Vec<String> = ra.keys().map(str::to_string).collect();
+        let kb: Vec<String> = rb.keys().map(str::to_string).collect();
+        assert_eq!(ka, kb, "{label}: tensor keyset mismatch");
+        assert_eq!(
+            ra.metadata_map(),
+            rb.metadata_map(),
+            "{label}: metadata mismatch"
+        );
+        for k in &ka {
+            let ia = ra.require(k).unwrap();
+            let ib = rb.require(k).unwrap();
+            assert_eq!(ia.dtype, ib.dtype, "{label}/{k}: dtype mismatch");
+            assert_eq!(ia.shape, ib.shape, "{label}/{k}: shape mismatch");
+            assert_eq!(
+                ra.read_bytes(k).unwrap(),
+                rb.read_bytes(k).unwrap(),
+                "{label}/{k}: raw tensor bytes differ"
+            );
+        }
+    }
+
+    /// SW-7449 (OPT-22) AC1: streaming LTX-2.3 conversion reproduces the in-memory converter
+    /// byte-for-byte across dense BF16, Q4, and Q8 (including upscaler merge, mixed dtypes, conv
+    /// transposes, and all JSON manifests) and is byte-deterministic across repeated runs.
+    #[test]
+    fn streaming_convert_matches_in_memory_byte_for_byte_dense_q4_and_q8() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("ltx23_synth.safetensors");
+        write_synthetic_ltx23_checkpoint(&src, 2);
+
+        let updir = tmp.path().join("upscalers");
+        std::fs::create_dir_all(&updir).unwrap();
+        let up_bf16 = synth_tensor(990, &[4, 4], Dtype::Bfloat16);
+        let up_f32 = synth_tensor(991, &[4], Dtype::Float32);
+        Array::save_safetensors(
+            [("ups.conv.weight", &up_bf16), ("ups.conv.bias", &up_f32)],
+            None::<&HashMap<String, String>>,
+            updir.join("ltx-2.3-spatial-upscaler-x2-1.1.safetensors"),
+        )
+        .unwrap();
+
+        for (tag, opts) in [
+            ("dense", LtxConvertOpts::default()),
+            ("q4", LtxConvertOpts::audio_quant(4)),
+            ("q8", LtxConvertOpts::audio_quant(8)),
+        ] {
+            let ref_out = tmp.path().join(format!("ref_{tag}"));
+            let stream_out = tmp.path().join(format!("stream_{tag}"));
+            let stream_out_2 = tmp.path().join(format!("stream2_{tag}"));
+
+            convert_and_assemble_in_memory_ref(&src, Some(&updir), &ref_out, &opts);
+            let (returned, _stats) =
+                convert_and_assemble_with_stats(&src, Some(&updir), &stream_out, &opts).unwrap();
+            assert_eq!(returned, stream_out);
+            convert_and_assemble(&src, Some(&updir), &stream_out_2, &opts).unwrap();
+
+            for comp in [
+                "transformer",
+                "connector",
+                "vae_decoder",
+                "vae_encoder",
+                "audio_vae",
+                "vocoder",
+                "upsampler",
+                "spatial_upscaler_x2_v1_1",
+            ] {
+                let ref_file = ref_out.join(format!("{comp}.safetensors"));
+                let stream_file = stream_out.join(format!("{comp}.safetensors"));
+                let stream_file_2 = stream_out_2.join(format!("{comp}.safetensors"));
+                assert_safetensors_tensors_byte_equal(
+                    &ref_file,
+                    &stream_file,
+                    &format!("{tag}/{comp}"),
+                );
+                assert_eq!(
+                    std::fs::read(&stream_file).unwrap(),
+                    std::fs::read(&stream_file_2).unwrap(),
+                    "{tag}/{comp}: repeated streaming runs must be file-byte-identical"
+                );
+            }
+
+            let mut json_files = vec!["config.json", "embedded_config.json", "split_model.json"];
+            if opts.quantize {
+                json_files.push("quantize_config.json");
+            }
+            for jf in json_files {
+                let a: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(ref_out.join(jf)).unwrap())
+                        .unwrap();
+                let b: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(stream_out.join(jf)).unwrap())
+                        .unwrap();
+                assert_eq!(a, b, "{tag}/{jf}: JSON mismatch");
+            }
+        }
+    }
+
+    /// SW-7449 (OPT-22) AC1: peak live tensor count and live payload bytes stay O(1 tensor)
+    /// regardless of transformer depth (2 blocks vs 16 blocks).
+    #[test]
+    fn streaming_convert_peak_live_allocation_is_o1_across_block_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_small = tmp.path().join("ltx23_2b.safetensors");
+        let src_large = tmp.path().join("ltx23_16b.safetensors");
+        write_synthetic_ltx23_checkpoint(&src_small, 2);
+        write_synthetic_ltx23_checkpoint(&src_large, 16);
+
+        // Q4 quantized conversion: peak is 1 source weight + 3 packed outputs (= 4 tensors),
+        // identical for 2 blocks and 16 blocks, and strictly far smaller than total bytes written.
+        let (_, stats_2_q4) = convert_and_assemble_with_stats(
+            &src_small,
+            None::<&Path>,
+            tmp.path().join("out_2_q4"),
+            &LtxConvertOpts::audio_quant(4),
+        )
+        .unwrap();
+        let (_, stats_16_q4) = convert_and_assemble_with_stats(
+            &src_large,
+            None::<&Path>,
+            tmp.path().join("out_16_q4"),
+            &LtxConvertOpts::audio_quant(4),
+        )
+        .unwrap();
+        assert!(
+            stats_16_q4.tensors_written > stats_2_q4.tensors_written * 4,
+            "16-block checkpoint must emit many more tensors than 2-block"
+        );
+        assert_eq!(
+            stats_16_q4.peak_live_tensors, stats_2_q4.peak_live_tensors,
+            "peak live tensor count must not grow with block count"
+        );
+        assert!(
+            stats_16_q4.peak_live_tensors <= 4,
+            "expected <= 4 live tensors (1 source + 3 quantized parts), got {}",
+            stats_16_q4.peak_live_tensors
+        );
+        assert_eq!(
+            stats_16_q4.peak_live_bytes, stats_2_q4.peak_live_bytes,
+            "peak live bytes must not grow with block count"
+        );
+        assert!(
+            stats_16_q4.peak_live_bytes * 8 < stats_16_q4.bytes_written,
+            "peak live bytes ({}) must be O(1) vs total written ({})",
+            stats_16_q4.peak_live_bytes,
+            stats_16_q4.bytes_written
+        );
+
+        // Dense conversion: already-BF16 tensors stream via zero-MLX passthrough, and cast/conv
+        // tensors peak at 1 live tensor regardless of depth.
+        let (_, stats_2_dense) = convert_and_assemble_with_stats(
+            &src_small,
+            None::<&Path>,
+            tmp.path().join("out_2_dense"),
+            &LtxConvertOpts::default(),
+        )
+        .unwrap();
+        let (_, stats_16_dense) = convert_and_assemble_with_stats(
+            &src_large,
+            None::<&Path>,
+            tmp.path().join("out_16_dense"),
+            &LtxConvertOpts::default(),
+        )
+        .unwrap();
+        assert!(stats_16_dense.peak_live_tensors <= 1);
+        assert!(stats_16_dense.passthrough_tensors > 100);
+        assert_eq!(
+            stats_16_dense.peak_live_bytes,
+            stats_2_dense.peak_live_bytes
+        );
+        assert!(stats_16_dense.peak_live_bytes * 16 < stats_16_dense.bytes_written);
     }
 }

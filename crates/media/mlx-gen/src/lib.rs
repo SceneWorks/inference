@@ -130,6 +130,7 @@ pub mod nag;
 pub mod qkv;
 pub mod request_scope;
 pub mod residency;
+pub mod safetensors_stream;
 pub mod sampler;
 pub mod sc20686;
 pub mod scheduler;
