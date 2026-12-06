@@ -433,17 +433,7 @@ impl ExpertBank {
         None
     }
 
-    /// Device bytes a decode step's routed dispatch allocates beyond its input, per token row, for
-    /// activations of `act` on this bank's device: the largest of the dispatches it may take
-    /// (grouped; indexed; for a stacked bank on a device, gathered), so admission covers whichever
-    /// runs.
-    fn step_bytes_per_token(&self, act: DType, slots: usize) -> u64 {
-        self.routed_bytes_per_token(act, slots)
-            .max(self.gathered_bytes_per_token(act, slots))
-    }
-
-    /// The part of [`step_bytes_per_token`](Self::step_bytes_per_token) that copies no expert: the
-    /// grouped dispatch or the indexed one, whichever takes more.
+    /// Per-row bytes of the grouped or indexed dispatch, whichever takes more.
     fn routed_bytes_per_token(&self, act: DType, slots: usize) -> u64 {
         let e = act.size_in_bytes();
         let (inter, hidden) = self.dims();
@@ -543,6 +533,23 @@ pub struct SparseMoe {
     pub(crate) round_once: bool,
     /// Whether a gathered dispatch on CUDA (the indexed kernels refused) was logged.
     gather_noted: AtomicBool,
+}
+
+/// Peak device workspace of the mutually exclusive expert dispatches. The gathered
+/// fallback runs at most eight rows, even when the request admits a larger batch.
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct MoeWorkspace {
+    pub routed_per_row: u64,
+    pub gathered_per_row: u64,
+}
+
+impl MoeWorkspace {
+    pub(crate) fn for_rows(self, rows: usize) -> u64 {
+        self.routed_per_row.saturating_mul(rows as u64).max(
+            self.gathered_per_row
+                .saturating_mul(rows.min(DEVICE_DISPATCH_MAX_ROWS) as u64),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -715,52 +722,44 @@ impl SparseMoe {
             })
     }
 
-    /// Device bytes a decode step through this block's routed experts allocates per token row
-    /// (the dispatch's workspace and temporaries, `experts_per_tok` slots) — what admission prices
-    /// per token on top of the dense step working set.
     pub fn step_bytes_per_token(&self) -> u64 {
-        self.bank
-            .step_bytes_per_token(self.dtype, self.top_k())
-            .saturating_add(self.adapter_bytes_per_row())
-            .saturating_add(self.gathered_adapter_bytes())
+        self.forward_bytes(1)
     }
 
-    pub(crate) fn adapter_bytes_per_row(&self) -> u64 {
-        self.adapters
+    pub(crate) fn workspace(&self) -> MoeWorkspace {
+        let slots = self.top_k();
+        let routed_adapter = self
+            .adapters
             .routed()
             .map(ExpertFactors::workspace_per_slot)
             .max()
             .unwrap_or(0)
-            .saturating_mul(self.top_k() as u64)
-            .max(self.adapters.shared.workspace_per_row())
-    }
-
-    pub(crate) fn gathered_adapter_bytes(&self) -> u64 {
-        if self.bank.gathered_bytes_per_token(self.dtype, self.top_k()) == 0 {
-            return 0;
+            .saturating_mul(slots as u64);
+        let adapter = routed_adapter.max(self.adapters.shared.workspace_per_row());
+        let gathered = self.bank.gathered_bytes_per_token(self.dtype, slots);
+        let gathered_per_row = if gathered == 0 {
+            0
+        } else {
+            let factors = self
+                .adapters
+                .routed()
+                .map(ExpertFactors::gathered_factor_bytes)
+                .max()
+                .unwrap_or(0)
+                .saturating_mul(slots as u64);
+            gathered.saturating_add(adapter).saturating_add(factors)
+        };
+        MoeWorkspace {
+            routed_per_row: self
+                .bank
+                .routed_bytes_per_token(self.dtype, slots)
+                .saturating_add(adapter),
+            gathered_per_row,
         }
-        self.adapters
-            .routed()
-            .map(ExpertFactors::gathered_factor_bytes)
-            .max()
-            .unwrap_or(0)
-            .saturating_mul(self.top_k() as u64)
     }
 
-    /// The most device bytes the routed experts allocate for a forward of up to `rows` token rows.
-    /// Unlike `rows` times [`step_bytes_per_token`](Self::step_bytes_per_token) this charges the
-    /// gathered dispatch's expert copies only for the [`DEVICE_DISPATCH_MAX_ROWS`] rows that may
-    /// take it.
     pub(crate) fn forward_bytes(&self, rows: usize) -> u64 {
-        let gathered = self
-            .bank
-            .gathered_bytes_per_token(self.dtype, self.top_k())
-            .saturating_add(self.gathered_adapter_bytes());
-        let routed = self.bank.routed_bytes_per_token(self.dtype, self.top_k());
-        routed
-            .saturating_mul(rows as u64)
-            .max(gathered.saturating_mul(rows.min(DEVICE_DISPATCH_MAX_ROWS) as u64))
-            .saturating_add(self.adapter_bytes_per_row().saturating_mul(rows as u64))
+        self.workspace().for_rows(rows)
     }
 
     /// Route every token on the device: the top-k expert ids `[t, k]` (u32, most probable first)
@@ -930,6 +929,45 @@ impl SparseMoe {
             out = out.index_add(&idx, &ye, 0)?;
         }
         Ok(out)
+    }
+
+    /// Run each applicable production dispatch on the same proof-selected mixed routes.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn proof_routed_outputs(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+    ) -> Result<Vec<(&'static str, Tensor)>> {
+        let banks = self
+            .bank
+            .indexed
+            .as_ref()
+            .map_err(|why| Error::Config((*why).into()))?;
+        let (asc, sorted_weights) = ascending(ids, weights, x.dtype())?;
+        let indexed = indexed_outputs(x, &asc, banks, self.round_once, &self.adapters)?;
+        let mut results = vec![
+            (
+                "indexed",
+                weighted_sum(&indexed, &sorted_weights, x.dim(1)?)?,
+            ),
+            ("grouped", self.dispatch_grouped(x, ids, weights)?),
+        ];
+        if let Layout::Stacked { gate, up, down } = &self.bank.layout {
+            assert!(x.dim(0)? <= DEVICE_DISPATCH_MAX_ROWS);
+            results.push((
+                "gathered",
+                dispatch_stacked(
+                    x,
+                    ids,
+                    weights,
+                    [gate, up, down],
+                    self.round_once,
+                    &self.adapters,
+                )?,
+            ));
+        }
+        Ok(results)
     }
 
     #[cfg(all(test, feature = "model-inference-proof"))]

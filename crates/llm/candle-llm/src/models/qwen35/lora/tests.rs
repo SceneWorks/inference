@@ -2,9 +2,7 @@
 //! the original BF16 weights, both adapters, prompt lengths, and numerical tolerance.
 use super::*;
 use crate::decode::{generate_step, GenerationConfig, GraphRunner};
-use crate::primitives::lora::RoutedRows;
 use crate::LlamaProvider;
-use candle_quant_kernels::MoeRows;
 use core_llm::{
     CancelFlag, LlmAdapterSpec, LoadSpec, Message, PrefixCheckpointPolicy, PrefixDocumentSpan,
     PrepareSpec, Quantize, Sampling, Speculative, SpeculativeProposer, StreamEvent, TextLlm,
@@ -276,6 +274,129 @@ fn delta_weight(
         .unwrap()
 }
 
+/// Form an independent selected-expert SwiGLU from the effective base and PEFT B@A.
+/// The controls measure how far swapping or omitting a residual moves this exact output.
+fn routed_parity(
+    moe: &SparseMoe,
+    weights: &Weights,
+    gate: &core_llm::adapter::ResolvedLoraProjection,
+    down: &core_llm::adapter::ResolvedLoraProjection,
+    model: &Qwen35Model,
+    tier: &str,
+) {
+    let experts = moe.num_experts();
+    let device = model.device();
+    let dtype = model.compute_dtype();
+    let hidden = gate.in_features;
+    let inter = down.in_features;
+    assert_eq!(experts, 4, "four-expert fixture");
+    let expert_deltas = |p: &core_llm::adapter::ResolvedLoraProjection| {
+        (0..experts)
+            .map(|e| {
+                delta_weight(
+                    weights.require(&p.lora_a_key).unwrap(),
+                    weights.require(&p.lora_b_key).unwrap(),
+                    p.rank as usize,
+                    experts,
+                    e,
+                    p.scale,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let gates = expert_deltas(gate);
+    let downs = expert_deltas(down);
+    let values = (0..experts * hidden)
+        .map(|i| ((37 * i + 11) % 101) as f32 / 50. - 1.)
+        .collect::<Vec<_>>();
+    let x = Tensor::from_vec(values, (experts, hidden), device)
+        .unwrap()
+        .to_dtype(dtype)
+        .unwrap();
+    let pairs = [[3usize, 0], [1, 3], [2, 1], [0, 2]];
+    let mixing = [0.25f32, 0.75];
+    let ids = Tensor::from_vec(
+        pairs.into_iter().flatten().map(|i| i as u32).collect(),
+        (experts, 2),
+        device,
+    )
+    .unwrap();
+    let mix = Tensor::from_vec(mixing.repeat(experts), (experts, 2), device).unwrap();
+    let mut references: [Vec<Tensor>; 5] = Default::default();
+    for (i, pair) in pairs.iter().enumerate() {
+        let row = x.narrow(0, i, 1).unwrap();
+        let mut sums = (0..5)
+            .map(|_| Tensor::zeros((1, hidden), dtype, device).unwrap())
+            .collect::<Vec<_>>();
+        for (&e, fraction) in pair.iter().zip(mixing) {
+            let apply = |x: &Tensor, weight: &Tensor| {
+                x.to_dtype(DType::F32)
+                    .unwrap()
+                    .matmul(&weight.t().unwrap())
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+            };
+            let base_g = moe.expert_projection(e, ExpertPart::Gate, &row).unwrap();
+            let base_u = moe.expert_projection(e, ExpertPart::Up, &row).unwrap();
+            let gate_up = apply(&row, &gates[e]);
+            let dg = gate_up.narrow(1, 0, inter).unwrap();
+            let du = gate_up.narrow(1, inter, inter).unwrap();
+            let g = (&base_g + &dg).unwrap();
+            let u = (&base_u + &du).unwrap();
+            let swapped_g = (&base_g + &du).unwrap();
+            let swapped_u = (&base_u + &dg).unwrap();
+            let cases = [
+                (&g, &u, true),
+                (&base_g, &u, true),
+                (&g, &base_u, true),
+                (&g, &u, false),
+                (&swapped_g, &swapped_u, true),
+            ];
+            for (sum, (g, u, use_down)) in sums.iter_mut().zip(cases) {
+                let activated = candle_nn::ops::silu(&g.to_dtype(DType::F32).unwrap())
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                let z = (&activated * u).unwrap();
+                let base = moe.expert_projection(e, ExpertPart::Down, &z).unwrap();
+                let y = if use_down {
+                    (&base + apply(&z, &downs[e])).unwrap()
+                } else {
+                    base
+                };
+                *sum = (&*sum + (y * f64::from(fraction)).unwrap()).unwrap();
+            }
+        }
+        for (rows, sum) in references.iter_mut().zip(sums) {
+            rows.push(sum);
+        }
+    }
+    let [expected, no_gate, no_up, no_down, swapped] =
+        references.map(|rows| Tensor::cat(&rows, 0).unwrap());
+    let separation = [no_gate, no_up, no_down, swapped]
+        .iter()
+        .map(|other| max_abs((&expected - other).unwrap()))
+        .fold(f32::INFINITY, f32::min);
+    let bound = (max_abs(expected.clone()) * 0.03)
+        .max(1e-5)
+        .min(separation * 0.5);
+    let actual = moe.proof_routed_outputs(&x, &ids, &mix).unwrap();
+    assert_eq!(
+        actual.iter().any(|(path, _)| *path == "gathered"),
+        tier == "bf16"
+    );
+    for (path, result) in actual {
+        let error = max_abs((&expected - result).unwrap());
+        eprintln!(
+            "{tier} layer {} {path}: routed error {error}, weakest control separation {separation}",
+            gate.layer
+        );
+        assert!(separation > 0. && error <= bound,
+            "{tier} layer {} {path}: routed error {error} exceeds {bound}, control separation {separation}", gate.layer);
+    }
+}
+
 fn projection_parity(provider: &LlamaProvider, v: &ValidatedLlmAdapter, tier: &str) {
     let m = provider.qwen35_model().unwrap();
     let weights = Weights::from_file(&v.weights_path, m.device()).unwrap();
@@ -289,114 +410,78 @@ fn projection_parity(provider: &LlamaProvider, v: &ValidatedLlmAdapter, tier: &s
         let Ffn::Moe(moe) = &layer.ffn else {
             panic!("expected experts")
         };
-        let experts = if matches!(slot, Slot::GateUp | Slot::Down) {
-            moe.num_experts()
-        } else {
-            1
-        };
-        let values = (0..experts * p.in_features)
+        if matches!(slot, Slot::GateUp) {
+            let down = v
+                .projections
+                .iter()
+                .find(|q| q.layer == p.layer && q.projection == MlpExpertsDownProj)
+                .expect("fixture has both routed targets");
+            routed_parity(moe, &weights, p, down, m, tier);
+        }
+        if matches!(slot, Slot::GateUp | Slot::Down) {
+            continue;
+        }
+        let values = (0..p.in_features)
             .map(|i| ((i * 37 + 11) % 101) as f32 / 50. - 1.)
             .collect::<Vec<_>>();
-        let x = Tensor::from_vec(values, (experts, p.in_features), m.device())
+        let row = Tensor::from_vec(values, (1, p.in_features), m.device())
             .unwrap()
             .to_dtype(m.compute_dtype())
             .unwrap();
-        let indexed = match slot {
-            Slot::GateUp | Slot::Down => {
-                let ids = Tensor::from_vec(
-                    (0..experts as u32).collect::<Vec<_>>(),
-                    (experts, 1),
-                    m.device(),
-                )
-                .unwrap();
-                let (factor, mode) = if matches!(slot, Slot::GateUp) {
-                    (moe.adapters.gate_up.as_ref().unwrap(), MoeRows::PerToken)
-                } else {
-                    (moe.adapters.down.as_ref().unwrap(), MoeRows::PerSlot)
-                };
-                Some(
-                    factor
-                        .residual(&x, RoutedRows::Indexed(&ids, mode))
-                        .unwrap(),
-                )
-            }
-            _ => None,
+        let base_and_sum = |base: Tensor, adapter: &LinearAdapters<3>, idx| {
+            let sum = adapter.add(idx, &row, base.clone()).unwrap();
+            (base, sum)
         };
-        for e in 0..experts {
-            let row = x.narrow(0, e, 1).unwrap();
-            let base_and_sum = |base: Tensor, adapter: &LinearAdapters<3>, idx| {
-                let sum = adapter.add(idx, &row, base.clone()).unwrap();
+        let (base, actual) = match (&layer.mixer, &slot) {
+            (Mixer::Attn(att), Slot::Attention(i)) => {
+                let base = if *i == 3 {
+                    att.o_proj.forward(&row).unwrap()
+                } else {
+                    att.qkv.forward_split(&row).unwrap()[*i].clone()
+                };
+                let sum = att.adapters.add(*i, &row, base.clone()).unwrap();
                 (base, sum)
-            };
-            let (base, actual) = match (&layer.mixer, &slot) {
-                (Mixer::Attn(att), Slot::Attention(i)) => {
-                    let base = if *i == 3 {
-                        att.o_proj.forward(&row).unwrap()
-                    } else {
-                        att.qkv.forward_split(&row).unwrap()[*i].clone()
-                    };
-                    let sum = att.adapters.add(*i, &row, base.clone()).unwrap();
-                    (base, sum)
-                }
-                (Mixer::Delta(delta), Slot::Delta(i)) => {
-                    let base = if *i == 4 {
-                        delta.out_proj.forward(&row).unwrap()
-                    } else {
-                        delta.in_proj.forward_split(&row).unwrap()[*i].clone()
-                    };
-                    let sum = delta.adapters.add(*i, &row, base.clone()).unwrap();
-                    (base, sum)
-                }
-                (_, Slot::Shared(i)) => base_and_sum(
-                    moe.shared_projection(
-                        [ExpertPart::Gate, ExpertPart::Up, ExpertPart::Down][*i],
-                        &row,
-                    )
-                    .unwrap(),
-                    &moe.adapters.shared,
-                    *i,
-                ),
-                (_, Slot::GateUp | Slot::Down) => {
-                    let project = |part| moe.expert_projection(e, part, &row).unwrap();
-                    let base = if matches!(slot, Slot::GateUp) {
-                        Tensor::cat(&[project(ExpertPart::Gate), project(ExpertPart::Up)], 1)
-                            .unwrap()
-                    } else {
-                        project(ExpertPart::Down)
-                    };
-                    let residual = indexed
-                        .as_ref()
-                        .unwrap()
-                        .narrow(0, e, 1)
-                        .unwrap()
-                        .to_dtype(base.dtype())
-                        .unwrap();
-                    let sum = (&base + residual).unwrap();
-                    (base, sum)
-                }
-                _ => unreachable!(),
-            };
-            let delta = delta_weight(a, b, p.rank as usize, experts, e, p.scale);
-            let residual = row
-                .to_dtype(DType::F32)
-                .unwrap()
-                .matmul(&delta.t().unwrap())
-                .unwrap()
-                .to_dtype(base.dtype())
-                .unwrap();
-            let expected = (&base + &residual).unwrap();
-            let gap = max_abs((&actual - &expected).unwrap());
-            let signal = max_abs((&expected - &base).unwrap());
-            max_gap = max_gap.max(gap);
-            weakest_signal = weakest_signal.min(signal);
-            let bound = (max_abs(expected) * 0.01).max(1e-5);
-            assert!(
-                gap < signal && gap <= bound,
-                "{} {} expert {e} effective-base residual error {gap} > {bound} (signal {signal})",
-                p.layer,
-                p.projection.peft_suffix()
-            );
-        }
+            }
+            (Mixer::Delta(delta), Slot::Delta(i)) => {
+                let base = if *i == 4 {
+                    delta.out_proj.forward(&row).unwrap()
+                } else {
+                    delta.in_proj.forward_split(&row).unwrap()[*i].clone()
+                };
+                let sum = delta.adapters.add(*i, &row, base.clone()).unwrap();
+                (base, sum)
+            }
+            (_, Slot::Shared(i)) => base_and_sum(
+                moe.shared_projection(
+                    [ExpertPart::Gate, ExpertPart::Up, ExpertPart::Down][*i],
+                    &row,
+                )
+                .unwrap(),
+                &moe.adapters.shared,
+                *i,
+            ),
+            _ => unreachable!(),
+        };
+        let delta = delta_weight(a, b, p.rank as usize, 1, 0, p.scale);
+        let residual = row
+            .to_dtype(DType::F32)
+            .unwrap()
+            .matmul(&delta.t().unwrap())
+            .unwrap()
+            .to_dtype(base.dtype())
+            .unwrap();
+        let expected = (&base + &residual).unwrap();
+        let gap = max_abs((&actual - &expected).unwrap());
+        let signal = max_abs((&expected - &base).unwrap());
+        max_gap = max_gap.max(gap);
+        weakest_signal = weakest_signal.min(signal);
+        let bound = (max_abs(expected) * 0.01).max(1e-5);
+        assert!(
+            gap < signal && gap <= bound,
+            "{} {} effective-base residual error {gap} > {bound} (signal {signal})",
+            p.layer,
+            p.projection.peft_suffix()
+        );
     }
     eprintln!("{tier} effective-base projection maximum error {max_gap}, weakest observable residual {weakest_signal}");
 }

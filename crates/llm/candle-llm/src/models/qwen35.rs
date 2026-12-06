@@ -53,7 +53,7 @@ mod mhc;
 use crate::primitives::lora::LinearAdapters;
 pub(crate) mod qwen4;
 use crate::primitives::kv_cache::{storage_address, KvCacheKind, StaticKvCache};
-use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu};
+use crate::primitives::moe::{MoeRouting, MoeWorkspace, SparseMoe, SwiGlu};
 use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, sigmoid_round_once, swiglu};
 use crate::primitives::paged_kv_cache::ThroughputGather;
 use crate::primitives::projection::{Projection, ProjectionFormat, QuantSpec, WeightCensus};
@@ -5588,48 +5588,24 @@ impl Qwen35Model {
         })
     }
 
-    /// Maximum temporary adapter activation bytes per token of a continuous batch.
-    pub(crate) fn adapter_step_bytes(&self) -> u64 {
-        self.layers
-            .iter()
-            .map(|layer| {
-                let mixer = match &layer.mixer {
-                    Mixer::Delta(d) => d.adapters.workspace_per_row(),
-                    Mixer::Attn(a) => a.adapters.workspace_per_row(),
-                };
-                match &layer.ffn {
-                    Ffn::Moe(m) => mixer.max(
-                        m.adapter_bytes_per_row()
-                            .saturating_add(m.gathered_adapter_bytes()),
-                    ),
-                    Ffn::Dense(_) => mixer,
-                }
-            })
-            .max()
-            .unwrap_or(0)
+    /// Peak scratch across layers and their sequential mixer and expert phases.
+    pub(crate) fn moe_workspace(&self) -> MoeWorkspace {
+        let mut peak = MoeWorkspace::default();
+        for layer in &self.layers {
+            let Ffn::Moe(moe) = &layer.ffn else { continue };
+            let mixer = match &layer.mixer {
+                Mixer::Delta(d) => d.adapters.workspace_per_row(),
+                Mixer::Attn(a) => a.adapters.workspace_per_row(),
+            };
+            let expert = moe.workspace();
+            peak.routed_per_row = peak.routed_per_row.max(mixer).max(expert.routed_per_row);
+            peak.gathered_per_row = peak.gathered_per_row.max(expert.gathered_per_row);
+        }
+        peak
     }
 
-    /// The most bytes the routed experts of any layer allocate for a forward of up to `rows` token
-    /// rows ([`SparseMoe::forward_bytes`](crate::primitives::moe::SparseMoe::forward_bytes);
-    /// sc-24440) — `0` for a dense model.
     pub(crate) fn moe_forward_bytes(&self, rows: usize) -> u64 {
-        self.layers
-            .iter()
-            .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => {
-                    let mixer = match &l.mixer {
-                        Mixer::Delta(d) => d.adapters.workspace_per_row(),
-                        Mixer::Attn(a) => a.adapters.workspace_per_row(),
-                    };
-                    Some(
-                        m.forward_bytes(rows)
-                            .saturating_add(mixer.saturating_mul(rows as u64)),
-                    )
-                }
-                Ffn::Dense(_) => None,
-            })
-            .max()
-            .unwrap_or(0)
+        self.moe_workspace().for_rows(rows)
     }
 
     /// What a request of `prompt` tokens that reaches `positions` positions, with the MTP head or

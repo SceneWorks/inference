@@ -102,6 +102,7 @@ impl Qwen35Model {
         let mut seen = BTreeSet::new();
         let mut prepared = Vec::with_capacity(validated.projections.len());
         for p in &validated.projections {
+            core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
             let layer = self
                 .layers
                 .get(p.layer)
@@ -141,6 +142,7 @@ impl Qwen35Model {
             };
             prepared.push((p.layer, factors));
         }
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         for (i, factors) in prepared {
             let layer = &mut self.layers[i];
             match (&mut layer.mixer, &mut layer.ffn, factors) {

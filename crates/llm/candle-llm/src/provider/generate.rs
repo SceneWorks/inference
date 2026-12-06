@@ -2781,7 +2781,7 @@ pub(super) struct BatchExecutionMeta {
 pub(crate) struct Qwen35BatchGeometry {
     pub recurrent_bytes_per_slot: u64,
     pub gdn_scratch_per_slot: u64,
-    pub adapter_scratch_per_slot: u64,
+    pub moe: crate::primitives::moe::MoeWorkspace,
     /// What a Qwen4 slot keeps beside its KV and recurrent states: a fixed part, and its index
     /// keys per token of context.
     pub index_bytes_per_slot: u64,
@@ -2859,17 +2859,18 @@ pub(crate) fn qwen35_batch_step_workspace_bytes(
     top_k_tokens: u64,
 ) -> Option<u64> {
     let k_u64 = u64::try_from(k.max(1)).ok()?;
-    let per_token_act = geom
-        .intermediate_size
+    let mlp = k_u64
+        .checked_mul(geom.intermediate_size)?
         .checked_mul(3)?
-        .checked_add(geom.hidden_size.checked_mul(8)?)?
+        .checked_mul(geom.kv_element_bytes)?
+        .max(geom.moe.for_rows(k));
+    let per_token_act = geom
+        .hidden_size
+        .checked_mul(8)?
         .checked_add(geom.kv_heads.checked_mul(geom.head_dim)?.checked_mul(2)?)?
         .checked_mul(geom.kv_element_bytes)?;
     let logits = k_u64.checked_mul(geom.vocab_size)?.checked_mul(4)?;
-    let gdn_scratch = k_u64.checked_mul(
-        geom.gdn_scratch_per_slot
-            .checked_add(geom.adapter_scratch_per_slot)?,
-    )?;
+    let gdn_scratch = k_u64.checked_mul(geom.gdn_scratch_per_slot)?;
     let gathered_kv = top_k_tokens
         .checked_mul(2)?
         .checked_mul(geom.kv_heads)?
@@ -2877,6 +2878,7 @@ pub(crate) fn qwen35_batch_step_workspace_bytes(
         .checked_mul(geom.kv_element_bytes)?;
     k_u64
         .checked_mul(per_token_act)?
+        .checked_add(mlp)?
         .checked_add(logits)?
         .checked_add(gdn_scratch)?
         .checked_add(gathered_kv)
@@ -3346,18 +3348,25 @@ impl LlamaProvider {
             .qwen4_state_bytes(1 << 20, 0)
             .checked_sub(index_bytes_per_slot)?
             .div_ceil(1 << 20);
+        // Qwen4 prices the actual routed and bounded gathered workspace for the chosen
+        // batch size. Its intermediate width covers only the dense/shared FFN.
+        let (moe, intermediate_size) = if cfg.qwen4.is_some() {
+            (model.moe_workspace(), cfg.intermediate_size.max(0) as u64)
+        } else {
+            (Default::default(), geom.intermediate_size)
+        };
         Some(Qwen35BatchGeometry {
             recurrent_bytes_per_slot: u64::try_from(model.recurrent_state_bytes(1)).ok()?,
             index_bytes_per_slot,
             index_bytes_per_token,
             gdn_scratch_per_slot,
-            adapter_scratch_per_slot: model.adapter_step_bytes(),
+            moe,
             full_attn_layers: u64::try_from(model.full_attention_layers()).ok()?,
             kv_heads: u64::try_from(cfg.num_kv_heads.max(0)).ok()?,
             head_dim: u64::try_from(cfg.head_dim.max(0)).ok()?,
             kv_element_bytes: model.compute_dtype().size_in_bytes() as u64,
             hidden_size: geom.hidden_size.checked_mul(streams)?,
-            intermediate_size: geom.intermediate_size,
+            intermediate_size,
             vocab_size: geom.vocab_size,
             block_size: BATCH_BLOCK_SIZE as u64,
             encoder_bytes: 0,
