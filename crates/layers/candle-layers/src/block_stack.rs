@@ -677,46 +677,78 @@ impl CandleBlockStack {
                 // Ensure `cur.block`'s H2D transfer is visible to the compute stream.
                 driver.wait_ready(&cur.token, cur.ctx.local_index)?;
 
-                // 4. extra_kv
-                let extra_kv = hooks
-                    .extra_kv(&state, &cur.ctx)
-                    .map_err(CandleError::from)?;
-                if extra_kv.is_some() {
-                    recorded.extra_kv_injections += 1;
-                }
-
-                // 5. run_block (async compute launch on CUDA compute stream)
-                state = if cur.ctx.checkpoint {
-                    if hooks.handles_checkpoint() {
-                        recorded.checkpoints_applied += 1;
-                    }
-                    hooks
-                        .checkpoint(state, &cur.ctx, |inner| {
-                            run_block(&cur.block, inner, extra_kv.as_ref(), &cur.ctx)
-                                .map_err(gen_core::Error::from)
-                        })
-                        .map_err(CandleError::from)?
-                } else {
-                    run_block(&cur.block, state, extra_kv.as_ref(), &cur.ctx)?
+                let is_poisoned_err = |err: &CandleError| {
+                    matches!(
+                        err,
+                        CandleError::ProviderPoisoned(_) | CandleError::ProcessPoisoned(_)
+                    )
                 };
-                recorded.blocks_executed += 1;
 
-                // 6. post_block
-                state = hooks
-                    .post_block(state, &cur.ctx)
-                    .map_err(CandleError::from)?
-                    .into_state();
+                // Steps 4-7 execute on the compute stream. Capture any non-poisoned error before
+                // dropping `cur` so `transfer_stream` still orders `cur`'s async free behind any
+                // compute work already enqueued on `compute_stream`.
+                let step_outcome =
+                    (|mut step_state: S| -> Result<(S, Option<ExtraKvPayload<H::ExtraKv>>)> {
+                        // 4. extra_kv
+                        let extra_kv = hooks
+                            .extra_kv(&step_state, &cur.ctx)
+                            .map_err(CandleError::from)?;
+                        if extra_kv.is_some() {
+                            recorded.extra_kv_injections += 1;
+                        }
 
-                // 7. observe
-                if config.observation.should_observe(cur.ctx.global_index) {
-                    hooks
-                        .observe(BlockObservationTap {
-                            ctx: cur.ctx,
-                            state: &state,
-                        })
-                        .map_err(CandleError::from)?;
-                    recorded.observations_emitted += 1;
-                }
+                        // 5. run_block (async compute launch on CUDA compute stream)
+                        step_state = if cur.ctx.checkpoint {
+                            if hooks.handles_checkpoint() {
+                                recorded.checkpoints_applied += 1;
+                            }
+                            hooks
+                                .checkpoint(step_state, &cur.ctx, |inner| {
+                                    run_block(&cur.block, inner, extra_kv.as_ref(), &cur.ctx)
+                                        .map_err(gen_core::Error::from)
+                                })
+                                .map_err(CandleError::from)?
+                        } else {
+                            run_block(&cur.block, step_state, extra_kv.as_ref(), &cur.ctx)?
+                        };
+                        recorded.blocks_executed += 1;
+
+                        // 6. post_block
+                        step_state = hooks
+                            .post_block(step_state, &cur.ctx)
+                            .map_err(CandleError::from)?
+                            .into_state();
+
+                        // 7. observe
+                        if config.observation.should_observe(cur.ctx.global_index) {
+                            hooks
+                                .observe(BlockObservationTap {
+                                    ctx: cur.ctx,
+                                    state: &step_state,
+                                })
+                                .map_err(CandleError::from)?;
+                            recorded.observations_emitted += 1;
+                        }
+
+                        Ok((step_state, extra_kv))
+                    })(state);
+
+                let (post_state, extra_kv) = match step_outcome {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if !is_poisoned_err(&err) {
+                            let _ = driver.record_compute_done(&cur.token);
+                            let _ = driver.before_release_block(&cur.token);
+                        }
+                        drop(cur);
+                        return Err(err);
+                    }
+                };
+                state = post_state;
+
+                // Record compute completion on `compute_stream` immediately after step 7
+                // (`observe`) and BEFORE prefetching block `i+1` so H2D overlaps compute.
+                driver.record_compute_done(&cur.token)?;
 
                 // Evict the finished window's view BEFORE opening the next window's view while
                 // keeping `cur.block` alive across the upcoming prefetch of block `i+1`.
@@ -725,21 +757,38 @@ impl CandleBlockStack {
                 }
 
                 // Overlap H2D prefetch of the next block with GPU compute of `cur.block`.
-                let (next_state, next) = prepare_next(
+                let next_outcome = prepare_next(
                     state,
                     &mut cursor,
                     &mut active_window,
                     hooks,
                     &mut recorded,
                     driver,
-                )?;
-                state = next_state;
-                current = next;
+                );
 
-                // Release `cur.block` after `next`'s H2D is submitted so CUDA queues `cur`'s
-                // async free behind `next`'s H2D and before block `i+2`'s allocation (peak = 2).
-                drop(extra_kv);
-                drop(cur);
+                match next_outcome {
+                    Ok((next_state, next)) => {
+                        state = next_state;
+                        current = next;
+
+                        // Order `transfer_stream` behind `compute_done_event` BEFORE dropping
+                        // `cur.block` so CUDA queues `cur`'s async free strictly after
+                        // `compute_stream` finishes reading `cur.block` (and after `next`'s H2D,
+                        // preserving peak = 2). Applies to the final block (`next = None`) too.
+                        let release_res = driver.before_release_block(&cur.token);
+                        drop(extra_kv);
+                        drop(cur);
+                        release_res?;
+                    }
+                    Err(err) => {
+                        if !is_poisoned_err(&err) {
+                            let _ = driver.before_release_block(&cur.token);
+                        }
+                        drop(extra_kv);
+                        drop(cur);
+                        return Err(err);
+                    }
+                }
             }
 
             Ok(state)
@@ -1115,6 +1164,20 @@ mod tests {
             Ok(())
         }
 
+        fn record_compute_done(&mut self, token: &Self::Token) -> Result<()> {
+            self.log
+                .borrow_mut()
+                .push(format!("record_compute_done:{}:slot{}", token.1, token.0));
+            Ok(())
+        }
+
+        fn before_release_block(&mut self, token: &Self::Token) -> Result<()> {
+            self.log
+                .borrow_mut()
+                .push(format!("before_release:{}:slot{}", token.1, token.0));
+            Ok(())
+        }
+
         fn finish(&mut self, poisoned: bool) -> Result<()> {
             self.finished_poisoned = Some(poisoned);
             self.log
@@ -1286,17 +1349,25 @@ mod tests {
             assert_eq!(diag.evictions, n_blocks.div_ceil(window_size) as u64);
             assert_eq!(driver.finished_poisoned, Some(false));
 
-            // Verify overlap order: for every i in 0..n_blocks-1, `prefetch:(i+1)` happens
-            // AFTER `compute:i` and BEFORE `drop:i` and `wait:(i+1)`.
+            // Verify exact stream-ordering & overlap sequence for every `i in 0..n_blocks-1`:
+            // `compute(i) < record_compute_done(i) < prefetch(i+1) < before_release_block(i) < drop(i) < wait(i+1)`.
             let events = log.borrow();
             for i in 0..n_blocks - 1 {
                 let pos_compute_i = events
                     .iter()
                     .position(|e| e == &format!("compute:{i}"))
                     .unwrap();
+                let pos_record_done_i = events
+                    .iter()
+                    .position(|e| e.starts_with(&format!("record_compute_done:{i}:")))
+                    .unwrap();
                 let pos_prefetch_next = events
                     .iter()
                     .position(|e| e.starts_with(&format!("prefetch:{}:", i + 1)))
+                    .unwrap();
+                let pos_before_release_i = events
+                    .iter()
+                    .position(|e| e.starts_with(&format!("before_release:{i}:")))
                     .unwrap();
                 let pos_drop_i = events
                     .iter()
@@ -1307,15 +1378,42 @@ mod tests {
                     .position(|e| e.starts_with(&format!("wait:{}:", i + 1)))
                     .unwrap();
                 assert!(
-                    pos_compute_i < pos_prefetch_next
-                        && pos_prefetch_next < pos_drop_i
+                    pos_compute_i < pos_record_done_i
+                        && pos_record_done_i < pos_prefetch_next
+                        && pos_prefetch_next < pos_before_release_i
+                        && pos_before_release_i < pos_drop_i
                         && pos_drop_i < pos_wait_next,
-                    "expected compute({i}) < prefetch({}) < drop({i}) < wait({}), got {:?}",
+                    "expected compute({i}) < record_compute_done({i}) < prefetch({}) < before_release({i}) < drop({i}) < wait({}), got {:?}",
                     i + 1,
                     i + 1,
                     *events
                 );
             }
+            // Final block also records compute done and waits before dropping.
+            let last = n_blocks - 1;
+            let pos_compute_last = events
+                .iter()
+                .position(|e| e == &format!("compute:{last}"))
+                .unwrap();
+            let pos_record_done_last = events
+                .iter()
+                .position(|e| e.starts_with(&format!("record_compute_done:{last}:")))
+                .unwrap();
+            let pos_before_release_last = events
+                .iter()
+                .position(|e| e.starts_with(&format!("before_release:{last}:")))
+                .unwrap();
+            let pos_drop_last = events
+                .iter()
+                .position(|e| e == &format!("drop:{last}"))
+                .unwrap();
+            assert!(
+                pos_compute_last < pos_record_done_last
+                    && pos_record_done_last < pos_before_release_last
+                    && pos_before_release_last < pos_drop_last,
+                "expected compute({last}) < record_compute_done({last}) < before_release({last}) < drop({last}), got {:?}",
+                *events
+            );
         }
     }
 
@@ -1531,7 +1629,8 @@ mod tests {
         assert_eq!(diag2.evictions, 1);
         assert_eq!(driver2.finished_poisoned, Some(false));
 
-        // 3. Poison error passes poisoned=true to driver.finish (PIPE-15).
+        // 3. Poison error passes poisoned=true to driver.finish (PIPE-15) and suppresses GPU
+        //    ordering hooks on the poisoned context.
         let log3 = RefCell::new(Vec::new());
         let mut driver3 = RecordingMockDriver::new(&log3);
         let mut diag3 = BlockStackDiagnostics::default();
@@ -1551,5 +1650,132 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err3, CandleError::ProviderPoisoned(_)));
         assert_eq!(driver3.finished_poisoned, Some(true));
+        assert!(
+            !log3
+                .borrow()
+                .iter()
+                .any(|e| e.starts_with("record_compute_done:") || e.starts_with("before_release:")),
+            "poisoned error must suppress CUDA event ordering hooks, got {:?}",
+            *log3.borrow()
+        );
+
+        // 4. `prepare_next` error while `cur` (block 0) is still live MUST invoke
+        //    `before_release_block(0)` BEFORE `drop(cur)` so CUDA never frees block 0 before
+        //    compute_stream finishes reading it.
+        struct DropLoggedBlock<'a> {
+            index: usize,
+            log: &'a RefCell<Vec<String>>,
+        }
+        impl Drop for DropLoggedBlock<'_> {
+            fn drop(&mut self) {
+                self.log.borrow_mut().push(format!("drop:{}", self.index));
+            }
+        }
+
+        let log4 = RefCell::new(Vec::new());
+        let mut driver4 = RecordingMockDriver::new(&log4);
+        let mut diag4 = BlockStackDiagnostics::default();
+        let err4 = stack
+            .run_streamed_into_with_driver(
+                0,
+                &BlockStackConfig::windowed(2),
+                &CancelFlag::default(),
+                0usize,
+                &mut NoopBlockHooks,
+                &mut diag4,
+                &mut driver4,
+                || Ok(()),
+                |_v, idx| {
+                    if idx == 1 {
+                        Err(CandleError::Msg("prefetch boom".into()))
+                    } else {
+                        Ok(DropLoggedBlock {
+                            index: idx,
+                            log: &log4,
+                        })
+                    }
+                },
+                |b, s, _kv, _ctx| {
+                    log4.borrow_mut().push(format!("compute:{}", b.index));
+                    Ok(s + 1)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err4, CandleError::Msg(ref m) if m == "prefetch boom"));
+        assert_eq!(driver4.finished_poisoned, Some(false));
+        {
+            let events = log4.borrow();
+            let pos_compute_0 = events.iter().position(|e| e == "compute:0").unwrap();
+            let pos_record_0 = events
+                .iter()
+                .position(|e| e.starts_with("record_compute_done:0:"))
+                .unwrap();
+            let pos_prefetch_1 = events
+                .iter()
+                .position(|e| e.starts_with("prefetch:1:"))
+                .unwrap();
+            let pos_before_release_0 = events
+                .iter()
+                .position(|e| e.starts_with("before_release:0:"))
+                .unwrap();
+            let pos_drop_0 = events.iter().position(|e| e == "drop:0").unwrap();
+            assert!(
+                pos_compute_0 < pos_record_0
+                    && pos_record_0 < pos_prefetch_1
+                    && pos_prefetch_1 < pos_before_release_0
+                    && pos_before_release_0 < pos_drop_0,
+                "prepare_next error must call before_release(0) before drop(0), got {:?}",
+                *events
+            );
+        }
+
+        // 5. Mid-run cancel during `prepare_next` (after block 0 computed) also calls
+        //    `before_release_block(0)` BEFORE `drop(0)`.
+        let cancel5 = CancelFlag::default();
+        let log5 = RefCell::new(Vec::new());
+        let mut driver5 = RecordingMockDriver::new(&log5);
+        let mut diag5 = BlockStackDiagnostics::default();
+        let err5 = stack
+            .run_streamed_into_with_driver(
+                0,
+                &BlockStackConfig::windowed(2),
+                &cancel5,
+                0usize,
+                &mut NoopBlockHooks,
+                &mut diag5,
+                &mut driver5,
+                || Ok(()),
+                |_v, idx| {
+                    Ok(DropLoggedBlock {
+                        index: idx,
+                        log: &log5,
+                    })
+                },
+                |b, s, _kv, _ctx| {
+                    log5.borrow_mut().push(format!("compute:{}", b.index));
+                    cancel5.cancel();
+                    Ok(s + 1)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err5, CandleError::Canceled));
+        assert_eq!(driver5.finished_poisoned, Some(false));
+        {
+            let events = log5.borrow();
+            let pos_record_0 = events
+                .iter()
+                .position(|e| e.starts_with("record_compute_done:0:"))
+                .unwrap();
+            let pos_before_release_0 = events
+                .iter()
+                .position(|e| e.starts_with("before_release:0:"))
+                .unwrap();
+            let pos_drop_0 = events.iter().position(|e| e == "drop:0").unwrap();
+            assert!(
+                pos_record_0 < pos_before_release_0 && pos_before_release_0 < pos_drop_0,
+                "prepare_next cancel must call before_release(0) before drop(0), got {:?}",
+                *events
+            );
+        }
     }
 }

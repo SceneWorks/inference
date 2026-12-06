@@ -519,10 +519,13 @@ mod tests {
             || Ok(()),
             |_v, idx| {
                 let (s, b) = &host_blocks[idx];
-                Ok((
-                    candle_core::Tensor::from_slice(s, len, &device)?,
-                    candle_core::Tensor::from_slice(b, len, &device)?,
-                ))
+                // Exercise cross-stream `.to_dtype()` cast on `s` inside `load_block` while
+                // keeping `b` as a direct transfer-stream tensor into `run_block` + drop.
+                let s_cast = candle_core::Tensor::from_slice(s, len, &device)?
+                    .to_dtype(candle_core::DType::F16)?
+                    .to_dtype(candle_core::DType::F32)?;
+                let b_direct = candle_core::Tensor::from_slice(b, len, &device)?;
+                Ok((s_cast, b_direct))
             },
             |(s, b), x, _kv, _ctx| Ok(x.mul(s)?.add(b)?),
         )
@@ -544,10 +547,11 @@ mod tests {
             || Ok(()),
             |_v, idx| {
                 let (s, b) = &host_blocks[idx];
-                Ok((
-                    candle_core::Tensor::from_slice(s, len, &device)?,
-                    candle_core::Tensor::from_slice(b, len, &device)?,
-                ))
+                let s_cast = candle_core::Tensor::from_slice(s, len, &device)?
+                    .to_dtype(candle_core::DType::F16)?
+                    .to_dtype(candle_core::DType::F32)?;
+                let b_direct = candle_core::Tensor::from_slice(b, len, &device)?;
+                Ok((s_cast, b_direct))
             },
             |(s, b), x, _kv, _ctx| Ok(x.mul(s)?.add(b)?),
         )

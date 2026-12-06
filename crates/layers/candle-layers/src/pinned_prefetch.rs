@@ -199,6 +199,9 @@ pub enum PinnedPrefetchSkipReason {
     SingleBlockStack,
     /// Build lacks the `cuda` feature or runtime device is CPU / Metal.
     OffCuda,
+    /// CUDA context has cudarc event tracking disabled, so cross-stream ops inside `load_block`
+    /// cannot safely synchronize against the dedicated transfer stream.
+    EventTrackingDisabled,
     /// Available device VRAM headroom does not cover the +1 prefetched block.
     InsufficientDeviceBudget {
         required_extra_bytes: u64,
@@ -221,6 +224,7 @@ impl PinnedPrefetchSkipReason {
             Self::SingleBlockWindow => "single_block_window",
             Self::SingleBlockStack => "single_block_stack",
             Self::OffCuda => "off_cuda",
+            Self::EventTrackingDisabled => "event_tracking_disabled",
             Self::InsufficientDeviceBudget { .. } => "insufficient_device_budget",
             Self::InsufficientHostPinnedBudget { .. } => "insufficient_host_pinned_budget",
         }
@@ -233,6 +237,7 @@ pub struct PinnedPrefetchPlanInput {
     pub policy: PinnedPrefetchPolicy,
     pub process_switch_enabled: bool,
     pub is_cuda: bool,
+    pub cuda_event_tracking: bool,
     pub optimized_composition: bool,
     pub window_size: usize,
     pub block_count: usize,
@@ -249,10 +254,21 @@ impl PinnedPrefetchPlanInput {
         window_size: usize,
         block_count: usize,
     ) -> Self {
+        #[cfg(feature = "cuda")]
+        let (is_cuda, cuda_event_tracking) = match device {
+            Device::Cuda(cuda_dev) => (true, cuda_dev.is_event_tracking()),
+            _ => (false, false),
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (is_cuda, cuda_event_tracking) = {
+            let _ = device;
+            (false, false)
+        };
         Self {
             policy: options.policy,
             process_switch_enabled: pinned_prefetch_enabled(),
-            is_cuda: cfg!(feature = "cuda") && device.is_cuda(),
+            is_cuda,
+            cuda_event_tracking,
             optimized_composition: options.optimized_composition,
             window_size,
             block_count,
@@ -327,22 +343,26 @@ pub fn plan_pinned_prefetch(input: &PinnedPrefetchPlanInput) -> PinnedPrefetchPl
     if !input.is_cuda {
         return PinnedPrefetchPlan::disabled(PinnedPrefetchSkipReason::OffCuda);
     }
-    if let (Some(block_bytes), Some(available_device)) =
-        (input.max_block_bytes, input.available_device_headroom_bytes)
-    {
-        if available_device < block_bytes {
+    if !input.cuda_event_tracking {
+        return PinnedPrefetchPlan::disabled(PinnedPrefetchSkipReason::EventTrackingDisabled);
+    }
+    if let Some(available_device) = input.available_device_headroom_bytes {
+        let required_extra = input.max_block_bytes.unwrap_or(1).max(1);
+        if available_device < required_extra {
             return PinnedPrefetchPlan::disabled(
                 PinnedPrefetchSkipReason::InsufficientDeviceBudget {
-                    required_extra_bytes: block_bytes,
+                    required_extra_bytes: required_extra,
                     available_headroom_bytes: available_device,
                 },
             );
         }
     }
-    if let (Some(block_bytes), Some(max_pinned)) =
-        (input.max_block_bytes, input.max_pinned_host_bytes)
-    {
-        let required_pinned = block_bytes.saturating_mul(DOUBLE_BUFFER_SLOTS as u64);
+    let min_pinned_bytes = (DOUBLE_BUFFER_SLOTS * PINNED_ALIGNMENT_BYTES) as u64;
+    if let Some(max_pinned) = input.max_pinned_host_bytes {
+        let required_pinned = input.max_block_bytes.map_or(min_pinned_bytes, |b| {
+            b.saturating_mul(DOUBLE_BUFFER_SLOTS as u64)
+                .max(min_pinned_bytes)
+        });
         if max_pinned < required_pinned {
             return PinnedPrefetchPlan::disabled(
                 PinnedPrefetchSkipReason::InsufficientHostPinnedBudget {
@@ -458,6 +478,20 @@ pub trait BlockPrefetchDriver {
     /// Ensure block `local_index`'s H2D transfers are visible to the compute stream before
     /// executing compute for that block (GPU-side `cuStreamWaitEvent` on CUDA).
     fn wait_ready(&mut self, token: &Self::Token, local_index: usize) -> Result<()>;
+
+    /// Record completion of compute work using the block identified by `token` on the compute
+    /// stream (GPU-side `cuEventRecord` on CUDA), immediately after block compute and observation
+    /// finish and before submitting the next block's H2D prefetch.
+    fn record_compute_done(&mut self, _token: &Self::Token) -> Result<()> {
+        Ok(())
+    }
+
+    /// Order the transfer stream behind the recorded compute-done event (GPU-side
+    /// `cuStreamWaitEvent` on CUDA) immediately before dropping `token`'s block, so async device
+    /// frees queued on the transfer stream cannot reclaim weights still read by the compute stream.
+    fn before_release_block(&mut self, _token: &Self::Token) -> Result<()> {
+        Ok(())
+    }
 
     /// Drain transfer-stream work on teardown before releasing staging buffers. When `poisoned` is
     /// `true`, suppresses GPU synchronization (`PIPE-15`).
@@ -696,12 +730,20 @@ mod cuda_engine {
 
     impl Drop for PinnedStagingSlot {
         fn drop(&mut self) {
-            if !self.poisoned {
-                if self.event_recorded {
-                    let _ = self.h2d_done_event.synchronize();
-                } else if self.dirty {
-                    let _ = self.transfer_stream.synchronize();
+            if self.poisoned {
+                // PIPE-15: never issue CUDA driver calls (`cuCtxSetCurrent` / `cuMemFreeHost`) on
+                // a poisoned context, and never unmap pinned host pages while unsynchronized DMA
+                // may still be reading them; intentionally leak the slabs until process exit.
+                for slab in &mut self.slabs {
+                    slab.ptr = std::ptr::null_mut();
                 }
+                self.slabs.clear();
+                return;
+            }
+            if self.event_recorded {
+                let _ = self.h2d_done_event.synchronize();
+            } else if self.dirty {
+                let _ = self.transfer_stream.synchronize();
             }
             // Free every pinned slab explicitly while `h2d_done_event` and `transfer_stream` are
             // still alive and quiesced.
@@ -726,12 +768,14 @@ mod cuda_engine {
         }
     }
 
-    /// Real CUDA double-buffered pinned H2D engine owning one non-blocking transfer stream and two
-    /// ping-pong [`PinnedStagingSlot`]s.
+    /// Real CUDA double-buffered pinned H2D engine owning one non-blocking transfer stream, one
+    /// compute-done ordering event, and two ping-pong [`PinnedStagingSlot`]s.
     pub(super) struct CudaPrefetchEngine {
         cuda_device: CudaDevice,
         compute_stream: Arc<CudaStream>,
         transfer_stream: Arc<CudaStream>,
+        compute_done_event: CudaEvent,
+        compute_done_recorded: bool,
         slots: [PinnedStagingSlot; DOUBLE_BUFFER_SLOTS],
         next_slot: usize,
     }
@@ -746,6 +790,9 @@ mod cuda_engine {
             let transfer_stream = context
                 .new_stream()
                 .map_err(|e| driver_err("cuStreamCreate(transfer_stream)", e))?;
+            let compute_done_event = context
+                .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+                .map_err(|e| driver_err("cuEventCreate(compute_done)", e))?;
             let per_slot_cap = max_pinned_host_bytes.map(|cap| cap / (DOUBLE_BUFFER_SLOTS as u64));
             let slot0 =
                 PinnedStagingSlot::new(context, Arc::clone(&transfer_stream), per_slot_cap)?;
@@ -755,6 +802,8 @@ mod cuda_engine {
                 cuda_device: cuda_device.clone(),
                 compute_stream,
                 transfer_stream,
+                compute_done_event,
+                compute_done_recorded: false,
                 slots: [slot0, slot1],
                 next_slot: 0,
             })
@@ -795,16 +844,36 @@ mod cuda_engine {
             self.slots[slot_idx].wait_compute_ready(&self.compute_stream)
         }
 
+        pub(super) fn record_compute_done(&mut self) -> Result<()> {
+            self.compute_done_event
+                .record(&self.compute_stream)
+                .map_err(|e| driver_err("cuEventRecord(compute_done)", e))?;
+            self.compute_done_recorded = true;
+            Ok(())
+        }
+
+        pub(super) fn before_release_block(&mut self) -> Result<()> {
+            if self.compute_done_recorded {
+                self.transfer_stream
+                    .wait(&self.compute_done_event)
+                    .map_err(|e| driver_err("cuStreamWaitEvent(transfer_wait_compute)", e))?;
+                self.compute_done_recorded = false;
+            }
+            Ok(())
+        }
+
         pub(super) fn finish(&mut self, poisoned: bool) -> Result<()> {
             if poisoned {
                 for slot in &mut self.slots {
                     slot.poisoned = true;
                 }
+                self.compute_done_recorded = false;
                 return Ok(());
             }
             self.transfer_stream
                 .synchronize()
                 .map_err(|e| driver_err("cuStreamSynchronize(teardown)", e))?;
+            self.compute_done_recorded = false;
             for slot in &mut self.slots {
                 slot.event_recorded = false;
                 slot.dirty = false;
@@ -957,6 +1026,28 @@ impl PinnedBlockPrefetcher {
         }
     }
 
+    /// Record completion of compute work for `block` on the compute stream (GPU-side
+    /// `cuEventRecord` on CUDA) before submitting the next block's H2D prefetch.
+    pub fn record_compute_done<Block>(&mut self, block: &PrefetchedBlock<Block>) -> Result<()> {
+        let _ = block;
+        match &mut self.backend {
+            PrefetchBackend::Sync => Ok(()),
+            #[cfg(feature = "cuda")]
+            PrefetchBackend::Cuda(engine) => engine.record_compute_done(),
+        }
+    }
+
+    /// Order the transfer stream behind the recorded compute-done event (GPU-side
+    /// `cuStreamWaitEvent` on CUDA) immediately before dropping `block`.
+    pub fn before_release_block<Block>(&mut self, block: &PrefetchedBlock<Block>) -> Result<()> {
+        let _ = block;
+        match &mut self.backend {
+            PrefetchBackend::Sync => Ok(()),
+            #[cfg(feature = "cuda")]
+            PrefetchBackend::Cuda(engine) => engine.before_release_block(),
+        }
+    }
+
     /// Drain transfer-stream work on teardown. When `poisoned` is `true`, suppresses GPU sync
     /// (`PIPE-15`).
     pub fn finish(&mut self, poisoned: bool) -> Result<()> {
@@ -998,6 +1089,22 @@ impl BlockPrefetchDriver for PinnedBlockPrefetcher {
         }
     }
 
+    fn record_compute_done(&mut self, _token: &Self::Token) -> Result<()> {
+        match &mut self.backend {
+            PrefetchBackend::Sync => Ok(()),
+            #[cfg(feature = "cuda")]
+            PrefetchBackend::Cuda(engine) => engine.record_compute_done(),
+        }
+    }
+
+    fn before_release_block(&mut self, _token: &Self::Token) -> Result<()> {
+        match &mut self.backend {
+            PrefetchBackend::Sync => Ok(()),
+            #[cfg(feature = "cuda")]
+            PrefetchBackend::Cuda(engine) => engine.before_release_block(),
+        }
+    }
+
     fn finish(&mut self, poisoned: bool) -> Result<()> {
         PinnedBlockPrefetcher::finish(self, poisoned)
     }
@@ -1012,6 +1119,7 @@ mod tests {
             policy: PinnedPrefetchPolicy::Auto,
             process_switch_enabled: true,
             is_cuda: true,
+            cuda_event_tracking: true,
             optimized_composition: false,
             window_size: 2,
             block_count: 8,
@@ -1109,6 +1217,19 @@ mod tests {
         assert_eq!(plan.extra_device_bytes, 0);
         assert_eq!(plan.pinned_host_bytes, 0);
 
+        // CUDA event tracking disabled
+        let mut no_tracking = cuda_base_input();
+        no_tracking.cuda_event_tracking = false;
+        let plan = plan_pinned_prefetch(&no_tracking);
+        assert!(!plan.enabled);
+        assert_eq!(
+            plan.skip_reason,
+            Some(PinnedPrefetchSkipReason::EventTrackingDisabled)
+        );
+        assert_eq!(plan.extra_device_bytes, 0);
+        assert_eq!(plan.pinned_host_bytes, 0);
+        assert_eq!(plan.policy_label(), "disabled:event_tracking_disabled");
+
         // Tight device VRAM headroom
         let mut tight_vram = cuda_base_input();
         tight_vram.available_device_headroom_bytes = Some(256 * 1024 * 1024);
@@ -1141,6 +1262,62 @@ mod tests {
     }
 
     #[test]
+    fn planner_rejects_zero_device_headroom_and_sub_minimum_pinned_cap_without_max_block_bytes() {
+        let min_pinned = (DOUBLE_BUFFER_SLOTS * PINNED_ALIGNMENT_BYTES) as u64;
+
+        // Zero device headroom rejected even when `max_block_bytes` is `None`.
+        let mut zero_vram = cuda_base_input();
+        zero_vram.max_block_bytes = None;
+        zero_vram.available_device_headroom_bytes = Some(0);
+        zero_vram.max_pinned_host_bytes = None;
+        let plan = plan_pinned_prefetch(&zero_vram);
+        assert!(!plan.enabled);
+        assert_eq!(
+            plan.skip_reason,
+            Some(PinnedPrefetchSkipReason::InsufficientDeviceBudget {
+                required_extra_bytes: 1,
+                available_headroom_bytes: 0,
+            })
+        );
+        assert_eq!(plan.extra_device_bytes, 0);
+        assert_eq!(plan.pinned_host_bytes, 0);
+        assert_eq!(plan.slots, 0);
+
+        // Non-zero device headroom passes when `max_block_bytes` is `None`.
+        let mut nonzero_vram = zero_vram;
+        nonzero_vram.available_device_headroom_bytes = Some(1);
+        assert!(plan_pinned_prefetch(&nonzero_vram).enabled);
+
+        // Pinned host cap below `DOUBLE_BUFFER_SLOTS * PINNED_ALIGNMENT_BYTES` rejected even when
+        // `max_block_bytes` is `None`.
+        for cap in [0u64, min_pinned - 1] {
+            let mut small_pinned = cuda_base_input();
+            small_pinned.max_block_bytes = None;
+            small_pinned.available_device_headroom_bytes = None;
+            small_pinned.max_pinned_host_bytes = Some(cap);
+            let plan = plan_pinned_prefetch(&small_pinned);
+            assert!(!plan.enabled);
+            assert_eq!(
+                plan.skip_reason,
+                Some(PinnedPrefetchSkipReason::InsufficientHostPinnedBudget {
+                    required_pinned_bytes: min_pinned,
+                    available_pinned_bytes: cap,
+                })
+            );
+            assert_eq!(plan.extra_device_bytes, 0);
+            assert_eq!(plan.pinned_host_bytes, 0);
+            assert_eq!(plan.slots, 0);
+        }
+
+        // Exact minimum pinned host cap passes when `max_block_bytes` is `None`.
+        let mut exact_min_pinned = cuda_base_input();
+        exact_min_pinned.max_block_bytes = None;
+        exact_min_pinned.available_device_headroom_bytes = None;
+        exact_min_pinned.max_pinned_host_bytes = Some(min_pinned);
+        assert!(plan_pinned_prefetch(&exact_min_pinned).enabled);
+    }
+
+    #[test]
     fn cpu_prefetcher_falls_back_cleanly_with_zero_extra_bytes() {
         let mut prefetcher =
             PinnedBlockPrefetcher::new(&Device::Cpu, &PinnedPrefetchOptions::auto(), 2, 4).unwrap();
@@ -1151,6 +1328,8 @@ mod tests {
         );
         let prefetched = prefetcher.prefetch_block(|| Ok(42usize)).unwrap();
         prefetcher.wait_ready(&prefetched).unwrap();
+        prefetcher.record_compute_done(&prefetched).unwrap();
+        prefetcher.before_release_block(&prefetched).unwrap();
         assert_eq!(*prefetched.block(), 42);
         assert_eq!(prefetched.into_block(), 42);
         prefetcher.finish(false).unwrap();

@@ -125,6 +125,7 @@ impl CudaDevice {
         &self,
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
+        let caller = std::panic::Location::caller();
         if !cuda_graph_htod_cache_enabled() {
             if let Some(res) = self.with_active_h2d_sink(|sink| {
                 let stream = sink.transfer_stream();
@@ -135,7 +136,7 @@ impl CudaDevice {
                     stream,
                     len.checked_mul(std::mem::size_of::<T>()),
                     "alloc_zeros_prefetch",
-                    std::panic::Location::caller(),
+                    caller,
                     || stream.alloc_zeros::<T>(len),
                 )
             }) {
@@ -149,7 +150,7 @@ impl CudaDevice {
             &self.stream,
             len.checked_mul(std::mem::size_of::<T>()),
             "alloc_zeros",
-            std::panic::Location::caller(),
+            caller,
             || self.stream.alloc_zeros::<T>(len),
         )
     }
@@ -290,6 +291,7 @@ impl CudaDevice {
         &self,
         src: &Src,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
+        let caller = std::panic::Location::caller();
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.clone_htod_capture_cached(src);
         }
@@ -301,10 +303,6 @@ impl CudaDevice {
                 if byte_len == 0 {
                     return unsafe { stream.alloc::<T>(src_slice.len()) }.w();
                 }
-                let src_bytes = unsafe {
-                    std::slice::from_raw_parts(src_slice.as_ptr().cast::<u8>(), byte_len)
-                };
-                let staged = sink.stage_bytes(src_bytes).w()?;
                 let mut dst = if !super::proof_pool::is_installed(self.context.ordinal())? {
                     unsafe { stream.alloc::<T>(src_slice.len()) }.w()?
                 } else {
@@ -312,11 +310,14 @@ impl CudaDevice {
                         &stream,
                         Some(byte_len),
                         "clone_htod_prefetch",
-                        std::panic::Location::caller(),
+                        caller,
                         || unsafe { stream.alloc::<T>(src_slice.len()) },
                     )?
                 };
-                if let Some(pinned_ptr) = staged {
+                let src_bytes = unsafe {
+                    std::slice::from_raw_parts(src_slice.as_ptr().cast::<u8>(), byte_len)
+                };
+                if let Some(pinned_ptr) = sink.stage_bytes(src_bytes).w()? {
                     stream.context().bind_to_thread().w()?;
                     let (dst_ptr, _record_dst) = dst.device_ptr_mut(&stream);
                     // SAFETY: `pinned_ptr` points to `byte_len` bytes of page-locked host memory
@@ -348,7 +349,7 @@ impl CudaDevice {
             &self.stream,
             src.len().checked_mul(std::mem::size_of::<T>()),
             "clone_htod",
-            std::panic::Location::caller(),
+            caller,
             || self.stream.clone_htod(src),
         )
     }
