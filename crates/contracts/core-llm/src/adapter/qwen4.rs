@@ -76,12 +76,8 @@ pub(super) fn declared_targets(
     // PEFT lists match full names or dotted suffixes. A string matches the whole module name.
     let regex = cfg
         .target_module_regex
-        .as_ref()
-        .map(|pattern| {
-            regex::Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(|e| {
-                Error::Unsupported(format!("unsupported target_modules regex `{pattern}`: {e}"))
-            })
-        })
+        .as_deref()
+        .map(module_regex)
         .transpose()?;
     let mut matched = BTreeSet::new();
     let mut matched_regex = false;
@@ -144,6 +140,57 @@ pub(super) fn declared_targets(
         }
     }
     Ok(out)
+}
+
+fn module_regex(pattern: &str) -> Result<regex::Regex> {
+    regex::Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(|e| {
+        Error::Unsupported(format!("unsupported target_modules regex `{pattern}`: {e}"))
+    })
+}
+
+/// A regex may select an allowed decoder projection AND an unsupported model module.
+/// Check it against the base index so omitting the unsupported module from the
+/// adapter header cannot disguise a partial mapping.
+fn verify_regex_scope(folder: &Path, pattern: &str) -> Result<()> {
+    let path = folder.join("model.safetensors.index.json");
+    let index: Value = serde_json::from_reader(BufReader::new(File::open(&path)?))
+        .map_err(|e| Error::Load(format!("{}: {e}", path.display())))?;
+    let weights = index["weight_map"]
+        .as_object()
+        .ok_or_else(|| Error::Load(format!("{} missing weight_map", path.display())))?;
+    let regex = module_regex(pattern)?;
+    let mut modules = BTreeSet::new();
+    for key in weights.keys() {
+        let mut component = key.as_str();
+        while let Some((parent, _)) = component.rsplit_once('.') {
+            if !modules.insert(parent) {
+                break;
+            }
+            component = parent;
+        }
+    }
+    for module in modules {
+        let flat = module
+            .strip_prefix("model.language_model.")
+            .map(|name| format!("model.{name}"));
+        if !regex.is_match(module) && !flat.as_deref().is_some_and(|name| regex.is_match(name)) {
+            continue;
+        }
+        let suffix = module
+            .strip_prefix("model.language_model.layers.")
+            .or_else(|| module.strip_prefix("model.layers."))
+            .and_then(|path| path.split_once('.'))
+            .map(|(_, suffix)| suffix);
+        if !QwenLoraProjection::QWEN4
+            .iter()
+            .any(|p| !p.is_expert_parameter() && Some(p.peft_suffix()) == suffix)
+        {
+            return Err(Error::Unsupported(format!(
+                "target_modules regex `{pattern}` selects unsupported module `{module}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn tensor_projection(
@@ -232,7 +279,12 @@ pub(super) fn verify_base(
         return proof::verify(config, config_sha, _spec, cfg);
     }
     let build = official_metadata(config, config_sha, cfg)?;
-    build.verify_weights(config.parent().unwrap_or(Path::new(".")), load)
+    let folder = config.parent().unwrap_or(Path::new("."));
+    build.verify_weights(folder, load)?;
+    if let Some(pattern) = &cfg.target_module_regex {
+        verify_regex_scope(folder, pattern)?;
+    }
+    Ok(())
 }
 
 fn official_metadata(

@@ -110,6 +110,13 @@ pub(super) fn verify(
             "Qwen4 proof base exceeds the small model fixture geometry".into(),
         ));
     }
+    if std::fs::canonicalize(loaded)? != source
+        && QwenAdapterGeometry::from_config_path(config)?.0 != geometry
+    {
+        return Err(Error::Load(
+            "Qwen4 proof prepared config geometry differs from its source".into(),
+        ));
+    }
     let source_files = inventory(&source)?;
     if fixture.source_files != source_files {
         return Err(Error::Load(format!(

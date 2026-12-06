@@ -349,3 +349,25 @@ fn copied_or_replaced_shards_fail_with_valid_provenance() {
         "{err}"
     );
 }
+
+#[test]
+fn a_regex_selecting_an_allowed_projection_and_an_unsupported_module_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let bad = "model.language_model.layers.39.self_attn.indexer.index_qk_proj";
+    let index = json!({"weight_map":{
+        "model.language_model.layers.39.self_attn.q_proj.weight":"model.safetensors",
+        format!("{bad}.weight"):"model.safetensors"
+    }});
+    std::fs::write(
+        temp.path().join("model.safetensors.index.json"),
+        index.to_string(),
+    )
+    .unwrap();
+    verify_regex_scope(temp.path(), r".*layers\.39\.self_attn\.(q_proj|v_proj)$").unwrap();
+    let err = verify_regex_scope(
+        temp.path(),
+        r".*layers\.39\.self_attn\.(q_proj|indexer\.index_qk_proj)$",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains(bad), "{err}");
+}
