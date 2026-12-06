@@ -1612,17 +1612,20 @@ pub fn causal_depthwise_conv_traced_f32_accum(
     causal_depthwise_conv_traced_impl(x, weight, conv_state, true)
 }
 
-/// [`causal_depthwise_conv_traced_f32_accum`] for Qwen4, the tokens of a decode or verify step in one
-/// kernel. Other models keep their operations, as [`decode_kernels`](super::decode_kernels) says.
+/// [`causal_depthwise_conv_traced`] / [`causal_depthwise_conv_traced_f32_accum`] for the profiles
+/// that run [`decode_kernels`](super::decode_kernels), computing the tokens of a decode or verify
+/// step in one kernel. Falls back to the unfused op chain off-GPU, in composable mode, for
+/// `s > CHAIN_CONV_MAX_S`, or with [`GDN_KERNEL`](crate::switches::GDN_KERNEL) off.
 pub(crate) fn causal_depthwise_conv_traced_fused(
     x: &Array,
     weight: &Array,
     conv_state: &Array,
+    accumulate_f32: bool,
 ) -> Result<(Array, ConvTrace)> {
     let s = x.shape()[1];
     if super::decode_kernels::kernel_stream().is_some() && s <= CHAIN_CONV_MAX_S {
         let parents: Vec<i32> = (-1..s - 1).collect();
-        let fused = try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, true)?;
+        let fused = try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, accumulate_f32)?;
         if let Some((out, cat)) = fused {
             let trace = ConvTrace {
                 cat,
@@ -1632,7 +1635,7 @@ pub(crate) fn causal_depthwise_conv_traced_fused(
             return Ok((out, trace));
         }
     }
-    causal_depthwise_conv_traced_f32_accum(x, weight, conv_state)
+    causal_depthwise_conv_traced_impl(x, weight, conv_state, accumulate_f32)
 }
 
 fn causal_depthwise_conv_traced_impl(

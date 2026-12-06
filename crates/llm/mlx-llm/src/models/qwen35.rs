@@ -85,9 +85,18 @@ enum PrecisionProfile {
 }
 
 impl PrecisionProfile {
-    /// Whether the kernels of [`decode_kernels`] may run.
+    /// Whether this is Qwen4 (whose attention output gate rounds sigmoid once in f32).
     fn is_qwen4(self) -> bool {
         matches!(self, Self::Qwen4 { .. })
+    }
+
+    /// Whether the fused Metal kernels of [`decode_kernels`] may run (SW-7395, SW-7431).
+    /// `MossFrozenHf` keeps its unfused op-by-op reference path.
+    fn uses_decode_kernels(self) -> bool {
+        matches!(
+            self,
+            Self::Native | Self::SenseNovaFrozenHf | Self::Qwen4 { .. }
+        )
     }
 
     fn norm_weight(self, weight: Array, prism: bool) -> Result<Array> {
@@ -103,12 +112,12 @@ impl PrecisionProfile {
     }
 
     fn norm(self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
-        if self.is_qwen4() {
-            if let Some(out) = decode_kernels::rms_norm_f32(x, weight, eps)? {
-                return Ok(out);
-            }
-        }
         if self != Self::Native {
+            if self.uses_decode_kernels() {
+                if let Some(out) = decode_kernels::rms_norm_f32(x, weight, eps)? {
+                    return Ok(out);
+                }
+            }
             // Both fused-kernel inputs are F32, so normalization AND multiplication precede
             // the single output narrowing, without relying on mixed-input promotion.
             Ok(rms_norm(&x.as_dtype(Dtype::Float32)?, weight, eps)?.as_dtype(x.dtype())?)
@@ -125,8 +134,12 @@ impl PrecisionProfile {
                 gate: OutputGate::Sigmoid
             }
         );
-        if self.is_qwen4() {
-            let fused = decode_kernels::rms_norm_gated_f32(x, weight, gate, eps, !sigmoid_gate)?;
+        if self.uses_decode_kernels() {
+            let fused = if self == Self::Native {
+                decode_kernels::rms_norm_gated_native(x, weight, gate, eps)?
+            } else {
+                decode_kernels::rms_norm_gated_f32(x, weight, gate, eps, !sigmoid_gate)?
+            };
             if let Some(out) = fused {
                 return Ok(out);
             }
@@ -155,16 +168,18 @@ impl PrecisionProfile {
 
     /// `x` through `projection`.
     fn project(self, projection: &Projection, x: &Array) -> Result<Array> {
-        match self {
-            Self::Qwen4 { .. } => projection.forward_with_dense(x, decode_kernels::linear),
-            _ => projection.forward(x),
+        if self.uses_decode_kernels() {
+            projection.forward_with_dense(x, decode_kernels::linear)
+        } else {
+            projection.forward(x)
         }
     }
 
     fn convolve(self, x: &Array, weight: &Array, state: &Array) -> Result<(Array, ConvTrace)> {
-        if self.is_qwen4() {
-            causal_depthwise_conv_traced_fused(x, weight, state)
-        } else if self != Self::Native {
+        let accumulate_f32 = self != Self::Native;
+        if self.uses_decode_kernels() {
+            causal_depthwise_conv_traced_fused(x, weight, state, accumulate_f32)
+        } else if accumulate_f32 {
             causal_depthwise_conv_traced_f32_accum(x, weight, state)
         } else {
             causal_depthwise_conv_traced(x, weight, state)
@@ -1823,20 +1838,57 @@ struct Mlp {
 
 impl Mlp {
     fn forward(&self, x: &Array, precision: PrecisionProfile) -> Result<Array> {
-        let [gate, up] = self.gate_up.forward_split(x, precision)?;
-        let act = if use_compiled_epilogues() {
-            with_qwen35_compiled(|ops| {
-                if precision == PrecisionProfile::Native {
-                    ops.swiglu_native.call_mut((&gate, &up))
-                } else {
-                    ops.swiglu_frozen_hf.call_mut((&gate, &up))
+        let act = if precision.uses_decode_kernels() {
+            match &self.gate_up {
+                HorizGroup::Fused { proj, widths } if widths[0] == widths[1] => {
+                    let total = precision.project(proj, x)?;
+                    let fused = if precision == PrecisionProfile::Native {
+                        decode_kernels::silu_times_native(&total, None)?
+                    } else {
+                        decode_kernels::silu_times(&total, None)?
+                    };
+                    match fused {
+                        Some(out) => out,
+                        None => {
+                            let axis = total.ndim() as i32 - 1;
+                            let parts = split_sections(&total, &[widths[0]], axis)?;
+                            Self::swiglu_fallback(&parts[0], &parts[1], precision)?
+                        }
+                    }
                 }
-            })?
+                _ => {
+                    let [gate, up] = self.gate_up.forward_split(x, precision)?;
+                    let fused = if precision == PrecisionProfile::Native {
+                        decode_kernels::silu_times_native(&gate, Some(&up))?
+                    } else {
+                        decode_kernels::silu_times(&gate, Some(&up))?
+                    };
+                    match fused {
+                        Some(out) => out,
+                        None => Self::swiglu_fallback(&gate, &up, precision)?,
+                    }
+                }
+            }
         } else {
-            let g = precision.silu(&gate)?;
-            multiply(&g, &up)?
+            let [gate, up] = self.gate_up.forward_split(x, precision)?;
+            Self::swiglu_fallback(&gate, &up, precision)?
         };
         precision.project(&self.down, &act)
+    }
+
+    fn swiglu_fallback(gate: &Array, up: &Array, precision: PrecisionProfile) -> Result<Array> {
+        if use_compiled_epilogues() {
+            with_qwen35_compiled(|ops| {
+                if precision == PrecisionProfile::Native {
+                    ops.swiglu_native.call_mut((gate, up))
+                } else {
+                    ops.swiglu_frozen_hf.call_mut((gate, up))
+                }
+            })
+        } else {
+            let g = precision.silu(gate)?;
+            Ok(multiply(&g, up)?)
+        }
     }
 }
 
@@ -3847,9 +3899,14 @@ impl Qwen35Model {
                 pre_fc_norm_hidden,
                 ..
             } => {
-                let e = rms_norm(&embeds, pre_fc_norm_embedding, self.eps)?;
-                let h = rms_norm(hidden_states, pre_fc_norm_hidden, self.eps)?;
-                fc.forward(&concatenate_axis(&[&e, &h], 2)?)?
+                let e = self
+                    .precision
+                    .norm(&embeds, pre_fc_norm_embedding, self.eps)?;
+                let h = self
+                    .precision
+                    .norm(hidden_states, pre_fc_norm_hidden, self.eps)?;
+                self.precision
+                    .project(fc, &concatenate_axis(&[&e, &h], 2)?)?
             }
             MtpFusion::Streams(head) => head.fuse(&embeds, hidden_states, self.eps)?,
         };
@@ -3876,7 +3933,7 @@ impl Qwen35Model {
         cache.steps += s as usize;
         match &mtp.fusion {
             MtpFusion::Joined { norm, .. } => {
-                let normalized = rms_norm(&out, norm, self.eps)?;
+                let normalized = self.precision.norm(&out, norm, self.eps)?;
                 Ok((normalized.clone(), normalized))
             }
             MtpFusion::Streams(head) => {
