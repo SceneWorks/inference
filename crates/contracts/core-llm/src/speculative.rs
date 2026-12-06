@@ -418,7 +418,202 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
                  52.8/51.3 — against MTP 1.23/1.19 decode (at the bf16 default depth it lost: \
                  41.6/39.3, run 47469334148)",
     },
+    // Gemma 4 31B dense (SW-7413): default backend/tier decisions between RedHat's DFlash2 and
+    // Google's assistant (`GEMMA4_31B_DRAFT_PREFERENCES`); updated from SW-7416 real-weight sweeps.
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: true,
+        reason: "SW-7413 default: parallel DFlash2 block draft preferred on dense BF16 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: true,
+        reason: "SW-7413 default: parallel DFlash2 block draft preferred on Q8 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q4",
+        prefer: false,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Q4 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "nvfp4",
+        prefer: false,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on NVFP4 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: true,
+        reason: "SW-7413 default: parallel DFlash2 block draft preferred on dense BF16 MLX \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: false,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Q8 MLX \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q4",
+        prefer: false,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Q4 MLX \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCpu,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: false,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
 ];
+
+/// Measured (or default, pre-SW-7416) `Speculative::Auto` preference between Google's KV-shared
+/// assistant (`DraftModel`) and RedHat's DFlash2 (`BlockDraft`) for dense Gemma 4 31B on one
+/// `(backend, tier)` (SW-7413 AC2). Keyed purely by backend and resident quantization tier — no
+/// vendor/org coupling (E9: Google's 31B and huihui-ai's 31B share the exact same lookup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gemma4DraftPreference {
+    /// The decode backend.
+    pub backend: crate::DecodeBackend,
+    /// The target's resident tier (`"bf16"`, `"f32"`, `"q8"`, `"q4"`, `"nvfp4"`).
+    pub tier: &'static str,
+    /// Preferred proposer when both assistant (`DraftModel`) and DFlash2 (`BlockDraft`) are
+    /// resident and admitted.
+    pub preferred: crate::SpeculativeProposer,
+    /// Measured or default rationale (updated from SW-7416 real-weight sweeps).
+    pub reason: &'static str,
+}
+
+/// Per-(backend, tier) preference table for Gemma 4 31B dual-draft `Speculative::Auto` selection
+/// (SW-7413 AC2). When only one draft is installed or the preferred draft is withheld by request
+/// memory admission / context fit, `resolve_auto_candidates` automatically falls back to the
+/// other installed draft, then prompt lookup, then plain decoding.
+pub const GEMMA4_31B_DRAFT_PREFERENCES: &[Gemma4DraftPreference] = &[
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCuda,
+        tier: "bf16",
+        preferred: crate::SpeculativeProposer::BlockDraft,
+        reason: "SW-7413 default: parallel DFlash2 block draft preferred on dense BF16 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCuda,
+        tier: "q8",
+        preferred: crate::SpeculativeProposer::BlockDraft,
+        reason: "SW-7413 default: parallel DFlash2 block draft preferred on Q8 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCuda,
+        tier: "q4",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Q4 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCuda,
+        tier: "nvfp4",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on NVFP4 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::Mlx,
+        tier: "bf16",
+        preferred: crate::SpeculativeProposer::BlockDraft,
+        reason: "SW-7413 default: parallel DFlash2 block draft preferred on dense BF16 MLX \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::Mlx,
+        tier: "q8",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Q8 MLX \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::Mlx,
+        tier: "q4",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Q4 MLX \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCpu,
+        tier: "f32",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCpu,
+        tier: "bf16",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCpu,
+        tier: "q8",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCpu,
+        tier: "q4",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
+];
+
+/// Look up the Gemma 4 31B dual-draft preference row for `(backend, tier)`.
+pub fn gemma4_31b_draft_preference(
+    backend: crate::DecodeBackend,
+    tier: &str,
+) -> Option<&'static Gemma4DraftPreference> {
+    GEMMA4_31B_DRAFT_PREFERENCES
+        .iter()
+        .find(|row| row.backend == backend && row.tier == tier)
+}
+
+/// Preferred proposer (`BlockDraft` vs `DraftModel`) for Gemma 4 31B under `Speculative::Auto`
+/// on `backend` at `resident` quantization tier. Falls back to `DraftModel` for any unrecorded
+/// `(backend, tier)` pair.
+pub fn gemma4_31b_preferred_proposer(
+    backend: crate::DecodeBackend,
+    resident: ResidentQuantization,
+) -> crate::SpeculativeProposer {
+    let tier = match (backend, resident) {
+        (crate::DecodeBackend::CandleCpu, ResidentQuantization::Dense) => Some("f32"),
+        (_, r) => auto_block_draft_tier(r),
+    };
+    tier.and_then(|t| gemma4_31b_draft_preference(backend, t))
+        .map_or(crate::SpeculativeProposer::DraftModel, |row| row.preferred)
+}
 
 /// The recorded decision for `backend`, `family`, `format` and `tier`, or `None` (not measured — `auto` keeps
 /// its MTP-then-prompt-lookup order).

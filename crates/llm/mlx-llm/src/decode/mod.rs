@@ -25,7 +25,7 @@ pub mod step_profile;
 pub mod stream;
 
 pub use batch::{generate_batch, BatchRequest};
-pub use block_draft::{BlockDraftProposer, TappedQwen35};
+pub use block_draft::{BlockDraftHost, BlockDraftProposer, TappedCausalLm, TappedQwen35};
 pub use cancel::CancelFlag;
 pub use continuous::{
     generate_continuous, generate_continuous_kv, generate_continuous_qwen35, BatchExactness,

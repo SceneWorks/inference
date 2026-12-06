@@ -590,6 +590,10 @@ pub struct LoadReport {
     /// epic sc-24432 story sc-24436): resident, or refused with the reason named. `None` when no
     /// draft was named.
     pub draft: Option<DraftReport>,
+    /// The dedicated block draft the load named
+    /// ([`LoadSpec::block_draft_source`](crate::LoadSpec::block_draft_source), SW-7413): resident,
+    /// or refused with the reason named. `None` when no separate `block_draft_source` was named.
+    pub block_draft: Option<DraftReport>,
     /// Validated external PEFT LoRA adapter identity bound to this loaded model (SW-F382). `None`
     /// for an unadapted base load.
     pub adapter: Option<crate::adapter::AdapterIdentity>,
@@ -601,6 +605,13 @@ impl LoadReport {
     /// named in one place).
     pub fn record_draft(&mut self, draft: DraftReport) {
         self.draft = Some(draft.named_in(&mut self.fallbacks));
+    }
+
+    /// Record what became of a load's dedicated `block_draft_source` (SW-7413): in
+    /// [`block_draft`](Self::block_draft), and — when refused — its reason in
+    /// [`fallbacks`](Self::fallbacks) too.
+    pub fn record_block_draft(&mut self, draft: DraftReport) {
+        self.block_draft = Some(draft.named_in(&mut self.fallbacks));
     }
 
     /// Record the prefix-cache budget a load on `backend` settled (story sc-24437) for a request

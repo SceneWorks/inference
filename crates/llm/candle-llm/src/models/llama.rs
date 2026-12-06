@@ -2706,9 +2706,64 @@ impl CausalLm {
         Ok((logits, hidden))
     }
 
+    /// Multimodal Gemma 4 prefill returning `(last_logits: [1, vocab], tapped_hidden: [1, kept, layers*H])`
+    /// where `tapped_hidden` concatenates pre-final-norm decoder layer outputs at `layers`
+    /// (0-based), capped to at most the last `keep` rows along dim 1 (SW-7413).
+    pub fn step_prefill_from_embeds_vision_tapped(
+        &self,
+        embeds: &Tensor,
+        cache: &mut StepKvCache,
+        sliding_mask: Option<&Tensor>,
+        layers: &[usize],
+        keep: Option<usize>,
+    ) -> Result<(Tensor, Tensor)> {
+        let (b, s, _) = embeds.dims3()?;
+        let _prefill = crate::primitives::prefill_scope(true);
+        let (h, taps) = match sliding_mask {
+            Some(sliding) => {
+                self.require_causal_capable("step_prefill_from_embeds_vision_tapped")?;
+                let offset = DecodeCache::len(cache) + cache.rope_delta();
+                let tables = self.rope_tables_seq(s as i32, offset)?;
+                let formulation = self.cache_formulation(cache);
+                self.run_decoder_stack_tapped_with_mask(
+                    embeds,
+                    cache,
+                    &tables,
+                    StackMask::Gemma4Vision {
+                        full: AttnMask::Causal,
+                        sliding,
+                    },
+                    None,
+                    Some((layers, keep)),
+                    formulation,
+                    false,
+                    false,
+                )?
+            }
+            None => self.step_hidden_tapped(embeds, cache, Some((layers, keep)))?,
+        };
+        let taps = taps.ok_or_else(|| {
+            Error::Msg("step_prefill_from_embeds_vision_tapped: missing tapped rows".into())
+        })?;
+        let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
+        let logits = self
+            .project_logits(&last_h)?
+            .reshape((b, self.cfg.vocab_size as usize))?;
+        Ok((logits, taps))
+    }
+
     /// The decoder stack over `embeds` at the cache's position (length + RoPE delta), in the
     /// cache's formulation: final hidden states `[b, s, hidden]` (pre-norm).
     fn step_hidden(&self, embeds: &Tensor, cache: &mut StepKvCache) -> Result<Tensor> {
+        self.step_hidden_tapped(embeds, cache, None).map(|(h, _)| h)
+    }
+
+    fn step_hidden_tapped(
+        &self,
+        embeds: &Tensor,
+        cache: &mut StepKvCache,
+        taps: Option<(&[usize], Option<usize>)>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         self.require_causal_capable("step_hidden")?;
         let s = embeds.dim(1)?;
         // The device-positions path (sc-24441): a cached decode / verify step on a static cache
@@ -2728,12 +2783,16 @@ impl CausalLm {
                 Some(positions) => self.device_rope_tables(positions, s)?,
                 None => unreachable!("checked above"),
             };
-            return self.run_decoder_stack_collecting(
+            return self.run_decoder_stack_tapped_with_mask(
                 embeds,
                 cache,
                 &tables,
-                AttnMask::Causal,
+                StackMask::Uniform {
+                    mask: AttnMask::Causal,
+                    narrowing: MaskNarrowing::Causal,
+                },
                 None,
+                taps,
                 AttnFormulation::Gqa,
                 false,
                 true,
@@ -2742,16 +2801,61 @@ impl CausalLm {
         let offset = DecodeCache::len(cache) + cache.rope_delta();
         let tables = self.rope_tables_seq(s as i32, offset)?;
         let formulation = self.cache_formulation(cache);
-        self.run_decoder_stack_collecting(
+        self.run_decoder_stack_tapped_with_mask(
             embeds,
             cache,
             &tables,
-            AttnMask::Causal,
+            StackMask::Uniform {
+                mask: AttnMask::Causal,
+                narrowing: MaskNarrowing::Causal,
+            },
             None,
+            taps,
             formulation,
             false,
             false,
         )
+    }
+
+    /// [`StepModel::forward_step`] whose hidden rows, when asked for, are the concatenated
+    /// pre-final-norm outputs of `taps`' layers (at most the last `keep` rows) instead of the
+    /// final-normalized rows (SW-7413). `None` is the ordinary step.
+    pub fn forward_step_tapped(
+        &self,
+        cache: &mut StepKvCache,
+        request: StepRequest<'_>,
+        taps: Option<(&[usize], Option<usize>)>,
+    ) -> Result<StepOutput> {
+        if request.is_empty()? {
+            return Err(Error::Msg(
+                "CausalLm::forward_step_tapped: empty token slice".into(),
+            ));
+        }
+        let ids = request.tokens.ids(&self.device)?;
+        let embeds = self.embed(&ids)?;
+        let (b, s, _) = embeds.dims3()?;
+        let _prefill = crate::primitives::prefill_scope(request.prefill);
+        let want_taps = request.want_hidden.then_some(taps).flatten();
+        let (h, tapped) = self.step_hidden_tapped(&embeds, cache, want_taps)?;
+        let logits = match request.scope {
+            LogitsScope::Last => {
+                let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
+                self.project_logits(&last_h)?
+                    .reshape((b, self.cfg.vocab_size as usize))?
+            }
+            LogitsScope::All => self.project_logits(&h)?,
+        };
+        let hidden = if request.want_hidden {
+            if let Some(tapped) = tapped {
+                Some(tapped)
+            } else {
+                let norm = self.require_norm()?;
+                Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+            }
+        } else {
+            None
+        };
+        Ok(StepOutput { logits, hidden })
     }
 
     /// The engine's compute dtype for this model (bf16 on GPU, f32 on CPU) — the batched decode reads
@@ -2837,13 +2941,61 @@ impl CausalLm {
     /// Embed token ids `[batch, seq]` (u32) → `[batch, seq, hidden]`. Gemma scales the embeddings by
     /// √hidden.
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let e = self
-            .embed_tokens
-            .forward(input_ids, self.dtype, &self.device)?;
+        let e = self.embed_raw(input_ids)?;
         match self.embed_scale {
             Some(s) => Ok(e.affine(s, 0.0)?),
             None => Ok(e),
         }
+    }
+
+    /// Raw unscaled token embeddings `[batch, seq]` (u32) → `[batch, seq, hidden]` (NO Gemma
+    /// `√hidden` scaling). RedHatAI's Gemma 4 DFlash2 draft consumes raw `embed_tokens.weight`.
+    pub fn embed_raw(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.embed_tokens
+            .forward(input_ids, self.dtype, &self.device)
+    }
+
+    /// Project already-normalized hidden rows `[.., hidden]` through `lm_head` WITHOUT applying
+    /// `final_logit_softcapping`. RedHatAI's Gemma 4 DFlash2 draft computes unary logits from the
+    /// raw linear projection.
+    pub fn lm_head_raw(&self, normed_rows: &Tensor) -> Result<Tensor> {
+        let lm_head = self.require_lm_head()?;
+        let normed = normed_rows.to_device(&lm_head.device)?;
+        if self.upcast_projections {
+            lm_head.projection.forward_upcast(&normed)
+        } else {
+            lm_head.projection.forward(&normed)
+        }
+    }
+
+    /// Build a quantized draft-only shadow `lm_head` at `precision` when the target is a dense
+    /// unquantized `CausalLm`, leaving `self.lm_head`, `self.quantized`, and target verification
+    /// untouched (`None` for quantized targets; SW-7353 AC2 / SW-7413).
+    pub fn build_draft_shadow_lm_head(
+        &self,
+        precision: core_llm::BlockDraftPrecision,
+    ) -> Result<Option<crate::models::block_draft::DraftShadowHead>> {
+        if self.quantized {
+            return Ok(None);
+        }
+        let Some(lm_head) = self.lm_head.as_deref() else {
+            return Ok(None);
+        };
+        let (weight, bias) = match &lm_head.projection {
+            Projection::Dense(linear) => (linear.weight().clone(), linear.bias().cloned()),
+            Projection::Adapted(adapted) => match adapted.dense_base() {
+                Some(linear) => (linear.weight().clone(), linear.bias().cloned()),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        crate::models::block_draft::DraftShadowHead::from_dense_weight(
+            &weight,
+            bias.as_ref(),
+            precision,
+            &lm_head.device,
+        )
+        .map(Some)
     }
 
     /// Run a forward step over token ids and return logits for the **last** position only,
@@ -4021,11 +4173,38 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         tables: &RopeTables,
         stack_mask: StackMask<'_>,
-        mut collect: Option<&mut Vec<Tensor>>,
+        collect: Option<&mut Vec<Tensor>>,
         formulation: AttnFormulation,
         additive_gqa: bool,
         indexed: bool,
     ) -> Result<Tensor> {
+        self.run_decoder_stack_tapped_with_mask(
+            input_embeds,
+            cache,
+            tables,
+            stack_mask,
+            collect,
+            None,
+            formulation,
+            additive_gqa,
+            indexed,
+        )
+        .map(|(h, _)| h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_decoder_stack_tapped_with_mask(
+        &self,
+        input_embeds: &Tensor,
+        cache: &mut dyn KvCache,
+        tables: &RopeTables,
+        stack_mask: StackMask<'_>,
+        mut collect: Option<&mut Vec<Tensor>>,
+        taps: Option<(&[usize], Option<usize>)>,
+        formulation: AttnFormulation,
+        additive_gqa: bool,
+        indexed: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         // A short cached causal step on a model whose static caches stage device positions
         // attends with the length-aware decode attention on every cache (see
         // `StepAttention::Decode`), from the cache's length before the step. A forward from an
@@ -4105,6 +4284,8 @@ impl CausalLm {
             StackMask::Uniform { narrowing, .. } => narrowing,
             StackMask::Gemma4Vision { .. } => MaskNarrowing::Causal,
         };
+        let mut tapped_slots: Vec<Option<Tensor>> =
+            taps.map_or_else(Vec::new, |(l, _)| vec![None; l.len()]);
         let mut run_one = |i: usize, layer: &LlamaLayer| -> Result<()> {
             let dev = &self.layer_devices[i];
             if !cur.same_device(dev) {
@@ -4151,6 +4332,25 @@ impl CausalLm {
             if let Some(sink) = collect.as_deref_mut() {
                 sink.push(h.clone());
             }
+            if let Some((tap_layers, keep)) = taps {
+                if tap_layers.contains(&i) {
+                    let s = h.dim(1)?;
+                    let slice = match keep {
+                        Some(k) if s > k => h.narrow(1, s - k, k)?,
+                        _ => h.clone(),
+                    };
+                    let slice = if slice.device().same_device(&self.device) {
+                        slice
+                    } else {
+                        slice.to_device(&self.device)?
+                    };
+                    for (slot_idx, &want) in tap_layers.iter().enumerate() {
+                        if want == i {
+                            tapped_slots[slot_idx] = Some(slice.clone());
+                        }
+                    }
+                }
+            }
             Ok(())
         };
         match &self.stack {
@@ -4181,7 +4381,21 @@ impl CausalLm {
                 teardown.finish()?;
             }
         }
-        Ok(h)
+        let tapped = if let Some((tap_layers, _)) = taps {
+            let mut picked = Vec::with_capacity(tap_layers.len());
+            for (slot_idx, slot) in tapped_slots.into_iter().enumerate() {
+                picked.push(slot.ok_or_else(|| {
+                    Error::Config(format!(
+                        "tapped layer {} out of range for {}-layer CausalLm",
+                        tap_layers[slot_idx], self.cfg.num_layers
+                    ))
+                })?);
+            }
+            Some(Tensor::cat(&picked, 2)?)
+        } else {
+            None
+        };
+        Ok((h, tapped))
     }
 
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`,
@@ -4204,6 +4418,29 @@ impl CausalLm {
             Some(c) => Ok(soft_cap(&logits, c)?),
             None => Ok(logits),
         }
+    }
+}
+
+impl crate::models::block_draft::TargetHead for CausalLm {
+    fn logits(&self, rows: &Tensor) -> Result<Tensor> {
+        // CRITICAL (SW-7413): Gemma 4 DFlash2 applies NO `final_logit_softcapping`.
+        self.lm_head_raw(rows)
+    }
+
+    fn scores(&self, rows: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        let (groups, senders, hidden) = rows.dims3()?;
+        let flat = rows.reshape((groups * senders, hidden))?;
+        let full = self
+            .lm_head_raw(&flat)?
+            .to_dtype(DType::F32)?
+            .reshape((groups, senders, ()))?;
+        let k = ids.dim(1)?;
+        let idx = ids
+            .to_device(full.device())?
+            .unsqueeze(1)?
+            .broadcast_as((groups, senders, k))?
+            .contiguous()?;
+        Ok(full.gather(&idx, 2)?)
     }
 }
 

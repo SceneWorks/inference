@@ -359,6 +359,7 @@ impl TextLlm for LlamaProvider {
     fn load_report(&self) -> Option<core_llm::LoadReport> {
         Some(core_llm::LoadReport {
             draft: self.draft_report.clone(),
+            block_draft: self.block_draft_report.clone(),
             adapter: self.adapter_identity.clone(),
             ..self.load_record.report()
         })
@@ -579,7 +580,8 @@ impl LlamaProvider {
                 .push(core_llm::PROMPT_LOOKUP_NOT_ADMITTED.to_string());
         }
         let has_mtp = matches!(&self.model, Decoder::Qwen35(_)) && self.mtp.is_some();
-        let has_block = matches!(&self.model, Decoder::Qwen35(_)) && self.block_draft.is_some();
+        let has_block = matches!(&self.model, Decoder::Qwen35(_) | Decoder::Causal(_))
+            && self.block_draft.is_some();
         let has_draft = self.draft.is_some()
             || (self.gemma4_assistant.is_some() && self.auto_prefers_gemma4_assistant());
         plan.candidates.retain(|c| match c.proposer {
@@ -755,6 +757,8 @@ impl LlamaProvider {
                 core_llm::AutoCandidateContext {
                     auto_prefers_block_draft: !flags.block_draft_withheld
                         && self.auto_prefers_block_draft(),
+                    auto_prefers_draft_model: !flags.draft_model_withheld
+                        && self.auto_prefers_draft_model(),
                     block_draft_withheld: flags.block_draft_withheld,
                     draft_model_withheld: flags.draft_model_withheld,
                     draft_context: self.draft_context(),
@@ -1988,11 +1992,21 @@ impl LlamaProvider {
                     )?),
                     _ => None,
                 };
-                let proposer: &mut dyn Proposer = match draft_proposer.as_deref_mut() {
-                    Some(draft) => draft,
-                    None if route_proposer == ProposerKind::PromptLookup => &mut ngram_proposer,
-                    None => &mut no_proposer,
+                let block = match route_proposer {
+                    ProposerKind::BlockDraft => {
+                        Some(self.block_draft.as_ref().ok_or_else(|| {
+                            CoreError::Load(
+                                "`block_draft` was routed without a resident draft".into(),
+                            )
+                        })?)
+                    }
+                    _ => None,
                 };
+                let tapped = block.map(|b| TappedCausalLm::for_draft(model, &b.model));
+                let mut block_proposer = block.map(|b| {
+                    BlockDraftProposer::for_causal(&b.model, model)
+                        .with_shadow_head(b.shadow_head.as_ref())
+                });
                 let constraint = json_mask
                     .as_mut()
                     .map(|m| m as &mut dyn RewindableConstraintMask);
@@ -2002,11 +2016,14 @@ impl LlamaProvider {
                 // positions (`positions_host_scalar`), a MoE bank that cannot capture, or a device
                 // or build the runner refuses runs every step eager, and the record names why.
                 let graphs = GraphRunner::new(model);
-                let stepper: &dyn StepModel<Cache = StepKvCache> = if cuda_graphs_enabled() {
-                    &graphs
-                } else {
-                    model
-                };
+                let tapped_graphs = tapped.as_ref().map(GraphRunner::new);
+                let stepper: &dyn StepModel<Cache = StepKvCache> =
+                    match (&tapped, &tapped_graphs, cuda_graphs_enabled()) {
+                        (Some(_), Some(runner), true) => runner,
+                        (Some(tapped), _, false) => tapped,
+                        (_, _, true) => &graphs,
+                        _ => model,
+                    };
                 let run = match (&mm, &g4) {
                     (Some(m), _) => {
                         // Qwen3-VL multimodal (sc-24446 / SW-7357): reuse or store the pure-text
@@ -2088,6 +2105,13 @@ impl LlamaProvider {
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let prefill = generation_started.elapsed();
                         let decode_started = std::time::Instant::now();
+                        let proposer: &mut dyn Proposer = match draft_proposer.as_deref_mut() {
+                            Some(draft) => draft,
+                            None if route_proposer == ProposerKind::PromptLookup => {
+                                &mut ngram_proposer
+                            }
+                            None => &mut no_proposer,
+                        };
                         let run = generate_speculative_adaptive(
                             stepper,
                             proposer,
@@ -2224,14 +2248,39 @@ impl LlamaProvider {
                                 m.expanded_ids.len(),
                             )
                             .map_err(to_core)?;
-                        let (logits, prefill_hidden) = model
-                            .step_prefill_from_embeds_vision_with_hidden(
-                                &m.embeds,
-                                &mut cache,
-                                sliding_mask.as_ref(),
-                                proposer.wants_hidden(),
-                            )
-                            .map_err(to_core)?;
+                        let (logits, prefill_hidden) = if let Some(tapped) = &tapped {
+                            let (logits, taps) = model
+                                .step_prefill_from_embeds_vision_tapped(
+                                    &m.embeds,
+                                    &mut cache,
+                                    sliding_mask.as_ref(),
+                                    &tapped.layers,
+                                    tapped.keep,
+                                )
+                                .map_err(to_core)?;
+                            (logits, Some(taps))
+                        } else {
+                            let wants_hidden = draft_proposer
+                                .as_deref()
+                                .is_some_and(Proposer::wants_hidden);
+                            model
+                                .step_prefill_from_embeds_vision_with_hidden(
+                                    &m.embeds,
+                                    &mut cache,
+                                    sliding_mask.as_ref(),
+                                    wants_hidden,
+                                )
+                                .map_err(to_core)?
+                        };
+                        let proposer: &mut dyn Proposer =
+                            match (draft_proposer.as_deref_mut(), block_proposer.as_mut()) {
+                                (Some(draft), _) => draft,
+                                (None, Some(bd)) => bd,
+                                (None, None) if route_proposer == ProposerKind::PromptLookup => {
+                                    &mut ngram_proposer
+                                }
+                                (None, None) => &mut no_proposer,
+                            };
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let prefill = generation_started.elapsed();
                         let decode_started = std::time::Instant::now();
@@ -2275,14 +2324,27 @@ impl LlamaProvider {
                             )
                             .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
                         let restore_outcome = if prefix_on && prefix_route {
-                            self.prefix_cache()
-                                .restore_with_diagnostic_for_adapter(
-                                    adapter_key,
-                                    &mut cache,
-                                    &prompt_ids,
-                                    false,
-                                )
-                                .map_err(to_core)?
+                            let block_draft_id = block.map(|b| b.model.identity());
+                            if let Some(draft_id) = block_draft_id {
+                                self.prefix_cache()
+                                    .restore_with_diagnostic_for_adapter_with_draft(
+                                        adapter_key,
+                                        &mut cache,
+                                        &prompt_ids,
+                                        false,
+                                        Some(draft_id),
+                                    )
+                                    .map_err(to_core)?
+                            } else {
+                                self.prefix_cache()
+                                    .restore_with_diagnostic_for_adapter(
+                                        adapter_key,
+                                        &mut cache,
+                                        &prompt_ids,
+                                        false,
+                                    )
+                                    .map_err(to_core)?
+                            }
                         } else {
                             PrefixRestoreOutcome {
                                 restored: None,
@@ -2290,16 +2352,44 @@ impl LlamaProvider {
                                 restore_time: Duration::ZERO,
                             }
                         };
+                        let want_prefill_hidden = block_proposer.is_some()
+                            || draft_proposer
+                                .as_deref()
+                                .is_some_and(Proposer::wants_hidden);
                         let prefilled = prefill_restored_with_plan(
                             stepper,
                             &mut cache,
                             restore_outcome,
                             &prompt_ids,
                             &kept_boundaries,
-                            proposer.wants_hidden(),
+                            want_prefill_hidden,
                             &req.cancel,
                         )
                         .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
+                        if let Some(bd) = block_proposer.as_mut() {
+                            let b = block.expect("block_proposer implies block");
+                            let resumed = prefilled
+                                .block_draft
+                                .as_ref()
+                                .map(|snap| b.model.restore_context(snap))
+                                .transpose()
+                                .map_err(to_core)?;
+                            let capture_lens: Vec<usize> =
+                                kept_boundaries.iter().map(|b| b.position).collect();
+                            *bd = BlockDraftProposer::for_causal(&b.model, model)
+                                .with_shadow_head(b.shadow_head.as_ref())
+                                .resume_from(resumed)
+                                .capture_at_many(&capture_lens);
+                        }
+                        let proposer: &mut dyn Proposer =
+                            match (draft_proposer.as_deref_mut(), block_proposer.as_mut()) {
+                                (Some(draft), _) => draft,
+                                (None, Some(bd)) => bd,
+                                (None, None) if route_proposer == ProposerKind::PromptLookup => {
+                                    &mut ngram_proposer
+                                }
+                                (None, None) => &mut no_proposer,
+                            };
                         checkpoint_telemetry.restore_time = prefilled.restore_time;
                         checkpoint_telemetry.capture_time = prefilled.capture_time;
                         checkpoint_telemetry.matched_kind =
@@ -2348,10 +2438,13 @@ impl LlamaProvider {
                         phase_decode_started =
                             decode_started.unwrap_or_else(std::time::Instant::now);
                         if keep_prefix {
+                            let captured_draft = block_proposer
+                                .as_mut()
+                                .map_or_else(Vec::new, BlockDraftProposer::take_captured_all);
                             if let Err(e) = self.prefix_cache().record_checkpoint_store(
                                 &mut checkpoint_telemetry,
                                 |prefix| {
-                                    prefix.store_checkpoints_for_adapter(
+                                    prefix.store_checkpoints_for_adapter_with_draft(
                                         adapter_key,
                                         &prompt_ids,
                                         &run.output.tokens,
@@ -2360,6 +2453,7 @@ impl LlamaProvider {
                                         &kept_boundaries,
                                         Vec::new(),
                                         &[],
+                                        &captured_draft,
                                         boundary_plan.promote_reused,
                                     )
                                 },
@@ -2386,6 +2480,9 @@ impl LlamaProvider {
                         run
                     }
                 };
+                if run.record.proposer == ProposerKind::BlockDraft {
+                    decode_draft = block.map(|b| b.report.clone());
+                }
                 engine_record = Some(run.record);
                 run.output
             } else {
@@ -2686,6 +2783,20 @@ impl LlamaProvider {
             model.config(),
             tier,
         )
+    }
+
+    /// Whether `auto` prefers this provider's resident Gemma 4 assistant (`DraftModel`) over a
+    /// co-resident block draft on this device at the target's resident tier (SW-7413 AC2).
+    pub(crate) fn auto_prefers_draft_model(&self) -> bool {
+        if self.gemma4_assistant.is_none()
+            || self.model.block_draft_family() != core_llm::BlockDraftFamily::Gemma4
+        {
+            return false;
+        }
+        core_llm::gemma4_31b_preferred_proposer(
+            crate::device::decode_backend(self.model.device()),
+            self.load_record.target_quantization(),
+        ) == SpeculativeProposer::DraftModel
     }
 
     /// Whether `auto` runs this provider's resident block draft ahead of MTP (SW-7200): the
@@ -3098,6 +3209,7 @@ impl LlamaProvider {
                     &self.descriptor.capabilities,
                     core_llm::AutoCandidateContext {
                         auto_prefers_block_draft: false,
+                        auto_prefers_draft_model: self.auto_prefers_draft_model(),
                         block_draft_withheld: false,
                         draft_model_withheld: false,
                         draft_context: self.draft_context(),

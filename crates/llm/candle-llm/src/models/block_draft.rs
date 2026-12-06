@@ -2266,6 +2266,27 @@ impl BlockDraft {
             (0, 0, None)
         }
     }
+
+    /// Test-only helper exposing projected + normalized DFlash2 context rows (`[1, n, hidden]`).
+    #[cfg(test)]
+    pub(crate) fn test_project_context(&self, taps: &Tensor) -> Result<Tensor> {
+        let body = self.body();
+        let taps = taps.to_dtype(body.dtype)?;
+        rms_norm(&body.fc.forward(&taps)?, &body.hidden_norm, body.eps())
+    }
+
+    /// Test-only helper exposing normalized DFlash2 draft block rows (`[T - 1, hidden]`).
+    #[cfg(test)]
+    pub(crate) fn test_dflash2_block_rows(
+        &self,
+        ctx: &BlockDraftContext,
+        embeds: &Tensor,
+    ) -> Result<Tensor> {
+        match self {
+            Self::DFlash2(d) => d.block(ctx, embeds),
+            Self::DSpine(_) => Err(Error::Msg("expected DFlash2 block draft".into())),
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]

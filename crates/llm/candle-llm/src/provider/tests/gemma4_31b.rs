@@ -2380,7 +2380,7 @@ fn tiny_31b_assistant_greedy_text_image_and_batch_match_plain() {
     };
     let pen_txt_plain = TextLlmRequest {
         sampling: pen_sampling,
-        ..greedy_request(vec![Content::text("alpha beta alpha beta alpha")], 10)
+        ..greedy_request(vec![Content::text("zero one two")], 10)
     };
     let mut pen_txt_auto = pen_txt_plain.clone();
     pen_txt_auto.speculative = Some(Speculative::Auto);
@@ -3046,5 +3046,827 @@ fn tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback() 
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::tiny_31b_assistant_sampled_preserves_target_distribution_and_auto_fallback"
+    );
+}
+
+#[test]
+fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
+    use core_llm::{
+        gemma4_31b_preferred_proposer, resolve_auto_candidates, AutoCandidateContext,
+        BlockDraftConfig, BlockDraftFamily, BlockDraftFormat, DecodeBackend, LoadSpec,
+        ProposerCapabilities, ProposerKind, Quantize, ResidentQuantization, SpeculativeProposer,
+        TextLlmCapabilities,
+    };
+
+    let tiny_dflash2 = gemma4_testdata("tiny_31b_dflash2");
+    assert_eq!(
+        BlockDraftFormat::of_dir(&tiny_dflash2),
+        Some(BlockDraftFormat::DFlash2)
+    );
+    let cfg = BlockDraftConfig::read(&tiny_dflash2).unwrap();
+    assert_eq!(cfg.verifier_family, Some(BlockDraftFamily::Gemma4));
+    assert_eq!(cfg.target_layer_ids, vec![0, 2, 4]);
+    assert_eq!(cfg.mask_token_id, 4);
+
+    // Pricing on both CPU and CUDA: on real RedHat 31B dims (hidden=5376, multiple of Q4_K block
+    // size 256), Q8 strictly exceeds Q4 and shadow lm_head adds priced bytes on top; on tiny_31b
+    // (hidden=64, below Q4_K's 256-elem superblock), Q4 safely falls back to Q8_0 (Q8 >= Q4) and
+    // shadow lm_head still adds priced bytes.
+    let real_tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        real_tmp.path().join("config.json"),
+        include_str!("../../../../testdata/gemma4/redhat_31b_dflash2_config.json"),
+    )
+    .unwrap();
+    let real_q8_spec = LoadSpec::dense(real_tmp.path().to_string_lossy().into_owned());
+    let real_q4_spec = real_q8_spec.clone().with_draft_quantize(Quantize::Q4);
+    let real_shadow_spec = real_q8_spec
+        .clone()
+        .with_draft_lm_head_quantize(Quantize::Q8);
+
+    let tiny_q8_spec = LoadSpec::dense(tiny_dflash2.to_string_lossy().into_owned());
+    let tiny_q4_spec = tiny_q8_spec.clone().with_draft_quantize(Quantize::Q4);
+    let tiny_shadow_spec = tiny_q8_spec
+        .clone()
+        .with_draft_lm_head_quantize(Quantize::Q8);
+    for cuda in [false, true] {
+        let r_q8 = block_draft_load_estimate(&real_q8_spec, cuda)
+            .expect("real dflash2 format detected")
+            .unwrap();
+        let r_q4 = block_draft_load_estimate(&real_q4_spec, cuda)
+            .expect("real dflash2 format detected")
+            .unwrap();
+        let r_shadow = block_draft_load_estimate(&real_shadow_spec, cuda)
+            .expect("real dflash2 format detected")
+            .unwrap();
+        if cuda {
+            let r_q8_dev = r_q8.device_required_bytes.unwrap();
+            let r_q4_dev = r_q4.device_required_bytes.unwrap();
+            let r_shadow_dev = r_shadow.device_required_bytes.unwrap();
+            assert!(
+                r_q8_dev > r_q4_dev,
+                "real 31B CUDA: Q8 device {r_q8_dev} should strictly exceed Q4 {r_q4_dev}"
+            );
+            assert!(
+                r_shadow_dev > r_q8_dev,
+                "real 31B CUDA: shadow device {r_shadow_dev} should exceed base {r_q8_dev}"
+            );
+            assert!(
+                r_shadow.host_required_bytes > r_q8.host_required_bytes,
+                "real 31B CUDA: shadow host {} should price aligned staging buffer over base {}",
+                r_shadow.host_required_bytes,
+                r_q8.host_required_bytes
+            );
+        } else {
+            assert!(
+                r_q8.host_required_bytes > r_q4.host_required_bytes,
+                "real 31B CPU: Q8 host {} should strictly exceed Q4 {}",
+                r_q8.host_required_bytes,
+                r_q4.host_required_bytes
+            );
+            assert!(
+                r_shadow.host_required_bytes > r_q8.host_required_bytes,
+                "real 31B CPU: shadow host {} should exceed base {}",
+                r_shadow.host_required_bytes,
+                r_q8.host_required_bytes
+            );
+        }
+
+        let e_q8 = block_draft_load_estimate(&tiny_q8_spec, cuda)
+            .expect("dflash2 format detected")
+            .unwrap();
+        let e_q4 = block_draft_load_estimate(&tiny_q4_spec, cuda)
+            .expect("dflash2 format detected")
+            .unwrap();
+        let e_shadow = block_draft_load_estimate(&tiny_shadow_spec, cuda)
+            .expect("dflash2 format detected")
+            .unwrap();
+        assert!(e_q8.payload_bytes > 0);
+        if cuda {
+            let d_q8 = e_q8.device_required_bytes.unwrap();
+            let d_q4 = e_q4.device_required_bytes.unwrap();
+            let d_shadow = e_shadow.device_required_bytes.unwrap();
+            assert!(
+                d_q8 > d_q4,
+                "tiny CUDA: Q8 device {d_q8} should exceed Q4 {d_q4}"
+            );
+            assert!(
+                d_shadow > d_q8,
+                "tiny CUDA: shadow device {d_shadow} should exceed base {d_q8}"
+            );
+        } else {
+            assert!(
+                e_q8.host_required_bytes > e_q4.host_required_bytes,
+                "tiny CPU: Q8 host {} should exceed Q4 {}",
+                e_q8.host_required_bytes,
+                e_q4.host_required_bytes
+            );
+            assert!(
+                e_shadow.host_required_bytes > e_q8.host_required_bytes,
+                "tiny CPU: shadow host {} should exceed base {}",
+                e_shadow.host_required_bytes,
+                e_q8.host_required_bytes
+            );
+        }
+    }
+
+    // Dual-draft `LoadSpec` preserves both `draft_source` (assistant) and `block_draft_source` (DFlash2).
+    let dual = LoadSpec::dense("target")
+        .with_draft("assistant")
+        .with_block_draft("dflash2");
+    assert_eq!(dual.draft_source.as_deref(), Some("assistant"));
+    assert_eq!(dual.block_draft_source.as_deref(), Some("dflash2"));
+
+    // Preference table across Candle CUDA & Candle CPU tiers + automatic fallback when withheld.
+    let caps = TextLlmCapabilities {
+        speculative: vec![
+            ProposerCapabilities {
+                proposer: SpeculativeProposer::DraftModel,
+                max_depth: 4,
+                recommended_depth: 4,
+            },
+            ProposerCapabilities {
+                proposer: SpeculativeProposer::BlockDraft,
+                max_depth: 7,
+                recommended_depth: 7,
+            },
+            ProposerCapabilities {
+                proposer: SpeculativeProposer::PromptLookup,
+                max_depth: 4,
+                recommended_depth: 4,
+            },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, ResidentQuantization::Dense),
+        SpeculativeProposer::BlockDraft
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, ResidentQuantization::Bits(8)),
+        SpeculativeProposer::BlockDraft
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, ResidentQuantization::Bits(4)),
+        SpeculativeProposer::DraftModel
+    );
+    assert_eq!(
+        gemma4_31b_preferred_proposer(DecodeBackend::CandleCpu, ResidentQuantization::Dense),
+        SpeculativeProposer::DraftModel
+    );
+
+    let cuda_bf16 = resolve_auto_candidates(
+        &caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: true,
+            auto_prefers_draft_model: false,
+            prompt_tokens: 32,
+            max_new_tokens: 32,
+            ..Default::default()
+        },
+    );
+    assert_eq!(cuda_bf16.primary().proposer, ProposerKind::BlockDraft);
+
+    // Withholding BlockDraft under CUDA BF16 falls back cleanly to DraftModel.
+    let cuda_bf16_withheld = resolve_auto_candidates(
+        &caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            auto_prefers_draft_model: false,
+            block_draft_withheld: true,
+            prompt_tokens: 32,
+            max_new_tokens: 32,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        cuda_bf16_withheld.primary().proposer,
+        ProposerKind::DraftModel
+    );
+
+    // CPU / CUDA Q4 prefers DraftModel, falling back to BlockDraft when DraftModel is withheld.
+    let cpu_plan = resolve_auto_candidates(
+        &caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            auto_prefers_draft_model: true,
+            prompt_tokens: 32,
+            max_new_tokens: 32,
+            ..Default::default()
+        },
+    );
+    assert_eq!(cpu_plan.primary().proposer, ProposerKind::DraftModel);
+    let cpu_withheld = resolve_auto_candidates(
+        &caps,
+        AutoCandidateContext {
+            auto_prefers_block_draft: false,
+            auto_prefers_draft_model: false,
+            draft_model_withheld: true,
+            prompt_tokens: 32,
+            max_new_tokens: 32,
+            ..Default::default()
+        },
+    );
+    assert_eq!(cpu_withheld.primary().proposer, ProposerKind::BlockDraft);
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn tiny_31b_dflash2_forward_parity_and_greedy_text_image_match_plain() {
+    use crate::models::block_draft::{BlockDraft, DraftSource, TargetHead};
+
+    let tgt_dir = gemma4_testdata("tiny_31b");
+    let df_dir = gemma4_testdata("tiny_31b_dflash2");
+    let plain_provider = load_tiny_31b();
+    let dev = plain_provider.model.device().clone();
+    let is_cuda = dev.is_cuda();
+    let Decoder::Causal(target) = &plain_provider.model else {
+        panic!("expected CausalLm");
+    };
+    let vis = plain_provider
+        .gemma4_vision
+        .as_ref()
+        .expect("Gemma 4 31B vision tower must load");
+
+    // 1. Exact numerical DFlash2 forward parity against `tiny_31b_dflash2_reference.safetensors`:
+    //    confirms 1-based->0-based target layer outputs, raw unscaled `embed_raw`, and unsoftcapped
+    //    `lm_head_raw` on BOTH Candle CPU (F32) and Candle CUDA (BF16).
+    let df_cfg = core_llm::BlockDraftConfig::read(&df_dir).unwrap();
+    let mismatches = df_cfg.mismatches(&core_llm::BlockDraftTarget {
+        family: plain_provider.model.block_draft_family(),
+        hidden_size: target.config().hidden_size as usize,
+        num_layers: target.config().num_layers,
+        vocab_size: target.config().vocab_size as usize,
+        tokenizer_vocab: plain_provider.tokenizer.vocab_size(),
+    });
+    assert!(
+        mismatches.is_empty(),
+        "unexpected mismatches: {mismatches:?}"
+    );
+    let df_source = DraftSource::open(&df_dir).unwrap();
+    let dense_draft = BlockDraft::from_source(
+        &df_source,
+        df_cfg.clone(),
+        None,
+        &dev,
+        target.compute_dtype(),
+    )
+    .unwrap();
+
+    let refs_tgt = load_reference_tensors(&dev);
+    let refs_df = candle_core::safetensors::load(
+        gemma4_testdata("tiny_31b_dflash2_reference.safetensors"),
+        &dev,
+    )
+    .unwrap();
+    let meta_df: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(gemma4_testdata("tiny_31b_dflash2_meta.json")).unwrap(),
+    )
+    .unwrap();
+
+    let prompt_ids = tensor_to_i32_vec(&refs_tgt["vision_non_square.input_ids"]);
+    let vis_tokens = vis.tokens();
+    let image_token_id = vis_tokens.image_token_id.unwrap();
+    let vis_out = vis
+        .forward_tower(
+            &refs_tgt["vision_non_square.pixel_values"],
+            &refs_tgt["vision_non_square.image_position_ids"],
+        )
+        .unwrap();
+    let projected = vis.project_features(&vis_out).unwrap();
+    let embeds = splice_embeddings(target, &prompt_ids, &projected, image_token_id);
+    let block_ids = gemma4_vision_block_ids(&prompt_ids, image_token_id, vis_tokens.video_token_id);
+    let sliding_mask = target
+        .gemma4_sliding_mask(&[&block_ids], &[0], prompt_ids.len())
+        .unwrap();
+
+    let mut step_cache = target.new_cache_for(prompt_ids.len() + 16, 0).unwrap();
+    let kept = df_cfg.context_rows().unwrap();
+    let (_prefill_logits, taps) = target
+        .step_prefill_from_embeds_vision_tapped(
+            &embeds,
+            &mut step_cache,
+            sliding_mask.as_ref(),
+            &df_cfg.target_layer_ids,
+            Some(kept),
+        )
+        .unwrap();
+    let ref_taps_full = &refs_df["taps"];
+    let seq_len = prompt_ids.len();
+    let ref_taps_tail = ref_taps_full
+        .narrow(0, seq_len - kept, kept)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    let taps_diff = max_abs_diff(&taps, &ref_taps_tail);
+    assert!(
+        taps_diff < if is_cuda { 0.15 } else { 1e-3 },
+        "dflash2 taps diff={taps_diff}"
+    );
+
+    let ctx_proj = dense_draft.test_project_context(&taps).unwrap();
+    let ref_ctx_tail = refs_df["context"]
+        .narrow(0, seq_len - kept, kept)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    let ctx_diff = max_abs_diff(&ctx_proj, &ref_ctx_tail);
+    assert!(
+        ctx_diff < if is_cuda { 0.15 } else { 1e-3 },
+        "dflash2 context diff={ctx_diff}"
+    );
+
+    // Feed reference tail taps at exact position `seq_len - kept` to isolate draft parity.
+    let mut df_ctx = dense_draft.new_context((seq_len - kept) as i32);
+    dense_draft
+        .append_context(&mut df_ctx, &ref_taps_tail)
+        .unwrap();
+
+    let block_ids_in = tensor_to_i32_vec(&refs_df["block_ids"]);
+    let anchor = block_ids_in[0];
+    let block_t = input_ids(&block_ids_in, &dev).unwrap();
+    let raw_embeds = target.embed_raw(&block_t).unwrap();
+    let embed_diff = max_abs_diff(&raw_embeds.squeeze(0).unwrap(), &refs_df["block_embeds"]);
+    assert!(
+        embed_diff < if is_cuda { 0.05 } else { 1e-5 },
+        "raw embed_tokens diff={embed_diff}"
+    );
+    let draft_rows = dense_draft
+        .test_dflash2_block_rows(&df_ctx, &raw_embeds)
+        .unwrap();
+    let n_rows = block_ids_in.len() - 1;
+    let ref_block_rows = refs_df["block"].narrow(0, 1, n_rows).unwrap();
+    let block_diff = max_abs_diff(&draft_rows, &ref_block_rows);
+    assert!(
+        block_diff < if is_cuda { 0.12 } else { 1e-3 },
+        "dflash2 block diff={block_diff}"
+    );
+
+    // Raw unsoftcapped LM head matches `unary_logits`.
+    let unary_logits = TargetHead::logits(target, &draft_rows).unwrap();
+    let unary_diff = max_abs_diff(&unary_logits, &refs_df["unary_logits"]);
+    assert!(
+        unary_diff < if is_cuda { 0.20 } else { 1e-3 },
+        "dflash2 unary_logits diff={unary_diff}"
+    );
+
+    // Sensitivity check: mistakenly scaling `embed_tokens` by `sqrt(hidden_size)` breaks logits!
+    let scaled_embeds = target.embed(&block_t).unwrap();
+    let scaled_rows = dense_draft
+        .test_dflash2_block_rows(&df_ctx, &scaled_embeds)
+        .unwrap();
+    let scaled_unary = TargetHead::logits(target, &scaled_rows).unwrap();
+    let scaled_diff = max_abs_diff(&scaled_unary, &refs_df["unary_logits"]);
+    assert!(
+        scaled_diff > 1.0,
+        "expected large error when scaling embeddings by sqrt(hidden_size), got {scaled_diff}"
+    );
+
+    let (cand_rows, scores_flat) = dense_draft
+        .propose(&df_ctx, &raw_embeds, n_rows, anchor, target)
+        .unwrap();
+    let ref_cand: Vec<Vec<i32>> = refs_df["candidates"]
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::I64)
+        .unwrap()
+        .to_vec2::<i64>()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.into_iter().map(|v| v as i32).collect())
+        .collect();
+    let ref_scores = refs_df["scores"]
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let k = df_cfg.head_topk;
+    let mut scores_diff = 0.0f32;
+    for row in 0..n_rows {
+        let mut got_sorted = cand_rows[row].clone();
+        let mut ref_sorted = ref_cand[row].clone();
+        got_sorted.sort_unstable();
+        ref_sorted.sort_unstable();
+        assert_eq!(got_sorted, ref_sorted, "row {row} candidate set mismatch");
+        let col = |r: usize, id: i32| {
+            ref_cand[r]
+                .iter()
+                .position(|&x| x == id)
+                .unwrap_or_else(|| panic!("row {r}: cand {id} missing from {:?}", ref_cand[r]))
+        };
+        for from in 0..k {
+            let their_from = if row == 0 {
+                from
+            } else {
+                col(row - 1, cand_rows[row - 1][from])
+            };
+            for to in 0..k {
+                let their_to = col(row, cand_rows[row][to]);
+                let got = scores_flat[(row * k + from) * k + to];
+                let want = ref_scores[(row * k + their_from) * k + their_to];
+                scores_diff = scores_diff.max((got - want).abs());
+            }
+        }
+    }
+    assert!(
+        scores_diff < if is_cuda { 0.25 } else { 2e-3 },
+        "dflash2 scores diff={scores_diff}"
+    );
+
+    let want_path: Vec<i32> = meta_df["path"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap() as i32)
+        .collect();
+    let anchor_t = Tensor::new(&[anchor as u32], &dev).unwrap();
+    let device_path: Vec<i32> = dense_draft
+        .propose_device(&df_ctx, &raw_embeds, n_rows, &anchor_t, anchor, target)
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<u32>()
+        .unwrap()
+        .into_iter()
+        .map(|v| v as i32)
+        .collect();
+    assert_eq!(device_path, want_path, "dflash2 greedy path mismatch");
+
+    // 2. End-to-end TextLlm::generate (greedy text + non-square image + warm prefix cache)
+    //    matches plain decode identically with `proposed_tokens > 0`.
+    let df_spec = spec_at(&tgt_dir, None).with_block_draft(df_dir.to_string_lossy().into_owned());
+    let df_provider = LlamaProvider::load(&df_spec).unwrap();
+    let lr = df_provider.load_report().unwrap();
+    assert!(
+        lr.block_draft.as_ref().is_some_and(|d| d.refusal.is_none()),
+        "DFlash2 block_draft must load cleanly: {lr:?}"
+    );
+    assert!(df_provider
+        .descriptor()
+        .capabilities
+        .speculative
+        .iter()
+        .any(|c| c.proposer == SpeculativeProposer::BlockDraft));
+
+    let text_plain_req = greedy_request(vec![Content::text("Describe the scene in detail.")], 14);
+    let mut text_df_req = text_plain_req.clone();
+    text_df_req.speculative = Some(Speculative::Proposer {
+        proposer: SpeculativeProposer::BlockDraft,
+        depth: 7,
+    });
+    let out_txt_plain = plain_provider
+        .generate(&text_plain_req, &mut |_| {})
+        .unwrap();
+    let out_txt_df = df_provider.generate(&text_df_req, &mut |_| {}).unwrap();
+    assert_eq!(out_txt_df.text, out_txt_plain.text);
+    assert_eq!(out_txt_df.usage, out_txt_plain.usage);
+    let rep_txt = out_txt_df.decode.as_ref().unwrap();
+    assert_eq!(rep_txt.proposer, ProposerKind::BlockDraft);
+    assert!(rep_txt.proposed_tokens > 0);
+
+    // Warm prefix-cache hit on turn 2 preserves greedy text parity.
+    let out_txt_warm = df_provider.generate(&text_df_req, &mut |_| {}).unwrap();
+    assert_eq!(out_txt_warm.text, out_txt_plain.text);
+    assert_eq!(
+        out_txt_warm.decode.as_ref().unwrap().proposer,
+        ProposerKind::BlockDraft
+    );
+
+    // Non-square image greedy parity under DFlash2.
+    let img = tensor_to_image_ref(&refs_tgt["vision_non_square.raw_rgb"]);
+    let img_plain_req = TextLlmRequest {
+        image_soft_token_budget: Some(ImageSoftTokenBudget::B70),
+        ..greedy_request(
+            vec![
+                Content::text("Tag "),
+                Content::Image(img.clone()),
+                Content::text("!"),
+            ],
+            12,
+        )
+    };
+    let mut img_df_req = img_plain_req.clone();
+    img_df_req.speculative = Some(Speculative::Proposer {
+        proposer: SpeculativeProposer::BlockDraft,
+        depth: 7,
+    });
+    let out_img_plain = plain_provider
+        .generate(&img_plain_req, &mut |_| {})
+        .unwrap();
+    let out_img_df = df_provider.generate(&img_df_req, &mut |_| {}).unwrap();
+    assert_eq!(out_img_df.text, out_img_plain.text);
+    assert_eq!(out_img_df.usage, out_img_plain.usage);
+    let rep_img = out_img_df.decode.as_ref().unwrap();
+    assert_eq!(rep_img.proposer, ProposerKind::BlockDraft);
+    assert!(rep_img.proposed_tokens > 0);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::tiny_31b_dflash2_forward_parity_and_greedy_text_image_match_plain"
+    );
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn tiny_31b_dflash2_sampled_distribution_and_dual_draft_auto_selection() {
+    use core_llm::{DecodeBackend, ResidentQuantization};
+
+    let tgt_dir = gemma4_testdata("tiny_31b");
+    let asst_dir = gemma4_testdata("tiny_31b_assistant");
+    let df_dir = gemma4_testdata("tiny_31b_dflash2");
+
+    // 1. Sampled distribution preservation on drafted/verified `tokens[1]` (NOT prefill `tokens[0]`)
+    //    via Pearson chi-square against the exact 2-step target marginal.
+    let df_spec = spec_at(&tgt_dir, None).with_block_draft(df_dir.to_string_lossy().into_owned());
+    let df_provider = LlamaProvider::load(&df_spec).unwrap();
+    let dev = df_provider.model.device().clone();
+    let is_cuda = dev.is_cuda();
+    let Decoder::Causal(target) = &df_provider.model else {
+        panic!("expected CausalLm");
+    };
+    let block_draft = &df_provider.block_draft.as_ref().unwrap().model;
+    let refs_tgt = load_reference_tensors(&dev);
+    let prompt_ids = tensor_to_i32_vec(&refs_tgt["batch_pair.req1.input_ids"]);
+    let vocab = target.config().vocab_size as usize;
+
+    let mc_params = SamplingParams {
+        temperature: 0.9,
+        top_p: 1.0,
+        top_k: 4,
+        ..Default::default()
+    };
+    let mut cache0 = target.new_cache_for(prompt_ids.len() + 2, 1).unwrap();
+    let out0 = target
+        .forward_step(&mut cache0, StepRequest::last(&prompt_ids).as_prefill())
+        .unwrap();
+    let p0_raw = crate::primitives::sampler::shaped_candidates(
+        &out0.logits.reshape((1, vocab)).unwrap(),
+        &prompt_ids,
+        &mc_params,
+        None,
+    )
+    .unwrap();
+    let p0_sum: f64 = p0_raw.iter().map(|&(_, w)| f64::from(w)).sum();
+    let mut p1_exact = vec![0.0f64; vocab];
+    for &(tok0, w0) in &p0_raw {
+        let p0_i = f64::from(w0) / p0_sum;
+        let mut seq_i = prompt_ids.clone();
+        seq_i.push(tok0);
+        let mut b_cache = target.new_cache_for(seq_i.len() + 1, 1).unwrap();
+        let b_out = target
+            .forward_step(&mut b_cache, StepRequest::last(&seq_i).as_prefill())
+            .unwrap();
+        let p1_cond = crate::primitives::sampler::shaped_candidates(
+            &b_out.logits.reshape((1, vocab)).unwrap(),
+            &seq_i,
+            &mc_params,
+            None,
+        )
+        .unwrap();
+        let cond_sum: f64 = p1_cond.iter().map(|&(_, w)| f64::from(w)).sum();
+        for (tok1, w1) in p1_cond {
+            p1_exact[tok1 as usize] += p0_i * (f64::from(w1) / cond_sum);
+        }
+    }
+
+    let mut pos_tokens: Vec<(usize, f64)> = p1_exact
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, p)| p > 0.0)
+        .collect();
+    pos_tokens.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut token_to_bucket = vec![usize::MAX; vocab];
+    let mut expected_prob: Vec<f64> = Vec::new();
+    let mut cur_mass = 0.0f64;
+    let mut cur_bin = Vec::new();
+    for (tok, p) in pos_tokens {
+        cur_bin.push(tok);
+        cur_mass += p;
+        if cur_mass >= 0.10 {
+            let bin_id = expected_prob.len();
+            for t in cur_bin.drain(..) {
+                token_to_bucket[t] = bin_id;
+            }
+            expected_prob.push(cur_mass);
+            cur_mass = 0.0;
+        }
+    }
+    if !cur_bin.is_empty() {
+        let bin_id = expected_prob.len().saturating_sub(1);
+        for t in cur_bin {
+            token_to_bucket[t] = bin_id;
+        }
+        expected_prob[bin_id] += cur_mass;
+    }
+    assert!(expected_prob.len() >= 2);
+    let crit = match expected_prob.len() - 1 {
+        1 => 10.83,
+        2 => 13.82,
+        3 => 16.27,
+        4 => 18.47,
+        5 => 20.52,
+        6 => 22.46,
+        7 => 24.32,
+        8 => 26.12,
+        df => 27.88 + 4.0 * (df.saturating_sub(9) as f64),
+    };
+
+    let tapped = crate::decode::TappedCausalLm::for_draft(target, block_draft);
+    let mut counts = vec![0usize; expected_prob.len()];
+    let n_draws = 200usize;
+    for s in 0..n_draws {
+        let mut prop = crate::decode::BlockDraftProposer::for_causal(block_draft, target);
+        let cfg = crate::decode::GenerationConfig {
+            max_new_tokens: 4,
+            sampling: mc_params,
+            seed: Some(30_000 + s as u64),
+            stop_tokens: Vec::new(),
+        };
+        let run = crate::decode::generate_speculative(
+            &tapped,
+            &mut prop,
+            crate::decode::SpeculativePrompt::Tokens(&prompt_ids),
+            &cfg,
+            4,
+            &CancelFlag::new(),
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(run.output.tokens.len(), 4);
+        assert!(
+            run.stats.proposed > 0,
+            "sampled DFlash2 run must exercise block draft proposer"
+        );
+        let tok1 = run.output.tokens[1] as usize;
+        let bucket = token_to_bucket[tok1];
+        assert_ne!(
+            bucket,
+            usize::MAX,
+            "sampled tok1 {tok1} had zero target prob"
+        );
+        counts[bucket] += 1;
+    }
+    let chi2: f64 = (0..expected_prob.len())
+        .map(|b| {
+            let exp = (n_draws as f64) * expected_prob[b];
+            let obs = counts[b] as f64;
+            (obs - exp).powi(2) / exp.max(1e-9)
+        })
+        .sum();
+    assert!(
+        chi2 < crit,
+        "DFlash2 sampled tokens[1] chi2={chi2} >= {crit}; counts={counts:?}, expected={expected_prob:?}"
+    );
+
+    // 2. Dual-draft `Speculative::Auto` selection (AC2 + E9):
+    //    - Both drafts loaded -> picks `gemma4_31b_preferred_proposer(backend, Dense)`
+    //    - Explicit `BlockDraft` and `DraftModel` overrides both work on the same provider
+    //    - Single-draft installs (only DFlash2, only Assistant) pick their installed draft under Auto
+    //    - E9 neutrality: huihui-ai metadata copy behaves identically
+    //    - Tight `MemoryOverride` withdraws preferred draft cleanly under Auto
+    let dual_spec = spec_at(&tgt_dir, None)
+        .with_draft(asst_dir.to_string_lossy().into_owned())
+        .with_block_draft(df_dir.to_string_lossy().into_owned());
+    let dual_provider = LlamaProvider::load(&dual_spec).unwrap();
+    let dual_lr = dual_provider.load_report().unwrap();
+    assert!(dual_lr.draft.as_ref().is_some_and(|d| d.refusal.is_none()));
+    assert!(dual_lr
+        .block_draft
+        .as_ref()
+        .is_some_and(|d| d.refusal.is_none()));
+
+    let probe_off = greedy_request(vec![Content::text("Compare dense and sparse layers.")], 10);
+    let mut probe_auto = probe_off.clone();
+    probe_auto.speculative = Some(Speculative::Auto);
+    let mut probe_block = probe_off.clone();
+    probe_block.speculative = Some(Speculative::Proposer {
+        proposer: SpeculativeProposer::BlockDraft,
+        depth: 7,
+    });
+    let mut probe_asst = probe_off.clone();
+    probe_asst.speculative = Some(Speculative::Proposer {
+        proposer: SpeculativeProposer::DraftModel,
+        depth: 4,
+    });
+
+    let plain_out = dual_provider.generate(&probe_off, &mut |_| {}).unwrap();
+    let expected_dual: ProposerKind = core_llm::gemma4_31b_preferred_proposer(
+        if is_cuda {
+            DecodeBackend::CandleCuda
+        } else {
+            DecodeBackend::CandleCpu
+        },
+        ResidentQuantization::Dense,
+    )
+    .into();
+
+    let auto_out = dual_provider.generate(&probe_auto, &mut |_| {}).unwrap();
+    assert_eq!(auto_out.text, plain_out.text);
+    assert_eq!(auto_out.decode.as_ref().unwrap().proposer, expected_dual);
+    assert!(auto_out.decode.as_ref().unwrap().proposed_tokens > 0);
+
+    let explicit_block = dual_provider.generate(&probe_block, &mut |_| {}).unwrap();
+    assert_eq!(explicit_block.text, plain_out.text);
+    assert_eq!(
+        explicit_block.decode.as_ref().unwrap().proposer,
+        ProposerKind::BlockDraft
+    );
+    assert!(explicit_block.decode.as_ref().unwrap().proposed_tokens > 0);
+
+    let explicit_asst = dual_provider.generate(&probe_asst, &mut |_| {}).unwrap();
+    assert_eq!(explicit_asst.text, plain_out.text);
+    assert_eq!(
+        explicit_asst.decode.as_ref().unwrap().proposer,
+        ProposerKind::DraftModel
+    );
+    assert!(explicit_asst.decode.as_ref().unwrap().proposed_tokens > 0);
+
+    // Only DFlash2 installed -> `Speculative::Auto` runs `BlockDraft`.
+    let only_df_auto = df_provider.generate(&probe_auto, &mut |_| {}).unwrap();
+    assert_eq!(only_df_auto.text, plain_out.text);
+    assert_eq!(
+        only_df_auto.decode.as_ref().unwrap().proposer,
+        ProposerKind::BlockDraft
+    );
+    assert!(only_df_auto.decode.as_ref().unwrap().proposed_tokens > 0);
+
+    // E9 vendor neutrality: huihui-ai metadata copy loads dual drafts and selects identically.
+    let h_tgt = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&tgt_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), h_tgt.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let mut h_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(h_tgt.path().join("config.json")).unwrap())
+            .unwrap();
+    h_cfg["_name_or_path"] = serde_json::json!("huihui-ai/gemma-4-31B-it-abliterated");
+    std::fs::write(h_tgt.path().join("config.json"), h_cfg.to_string()).unwrap();
+    let huihui_dual = LlamaProvider::load(
+        &spec_at(h_tgt.path(), None)
+            .with_draft(asst_dir.to_string_lossy().into_owned())
+            .with_block_draft(df_dir.to_string_lossy().into_owned()),
+    )
+    .unwrap();
+    let huihui_auto = huihui_dual.generate(&probe_auto, &mut |_| {}).unwrap();
+    assert_eq!(huihui_auto.text, plain_out.text);
+    assert_eq!(huihui_auto.decode.as_ref().unwrap().proposer, expected_dual);
+
+    // OOM withdrawal: tight budget withdraws DFlash2 on DFlash2-only provider under Auto cleanly.
+    let rendered_prompt_len = df_provider
+        .render_request_with_segments(&probe_auto, &probe_auto.messages)
+        .unwrap()
+        .1
+        .len();
+    let lookup_bytes = df_provider
+        .request_bytes(
+            DecodeRoute::Engine {
+                proposer: ProposerKind::PromptLookup,
+                drafts: 4,
+            },
+            rendered_prompt_len,
+            10,
+            0,
+        )
+        .unwrap();
+    let df_req_bytes = df_provider
+        .request_bytes(
+            DecodeRoute::Engine {
+                proposer: ProposerKind::BlockDraft,
+                drafts: 7,
+            },
+            rendered_prompt_len,
+            10,
+            0,
+        )
+        .unwrap();
+    assert!(df_req_bytes > lookup_bytes);
+    {
+        let _tight = MemoryOverride::set(lookup_bytes);
+        let oom_out = df_provider.generate(&probe_auto, &mut |_| {}).unwrap();
+        assert_eq!(oom_out.text, plain_out.text);
+        let rep = oom_out.decode.as_ref().unwrap();
+        assert_ne!(rep.proposer, ProposerKind::BlockDraft);
+        assert!(
+            rep.fallbacks
+                .iter()
+                .any(|f| f == core_llm::AUTO_BLOCK_DRAFT_NOT_ADMITTED),
+            "expected AUTO_BLOCK_DRAFT_NOT_ADMITTED in {:?}",
+            rep.fallbacks
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::tiny_31b_dflash2_sampled_distribution_and_dual_draft_auto_selection"
     );
 }

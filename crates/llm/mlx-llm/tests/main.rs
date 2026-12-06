@@ -52,6 +52,9 @@ mod gemma4_assistant;
 #[path = "gemma4_decoder.rs"]
 mod gemma4_decoder;
 
+#[path = "gemma4_dflash2.rs"]
+mod gemma4_dflash2;
+
 #[path = "gemma4_moe.rs"]
 mod gemma4_moe;
 

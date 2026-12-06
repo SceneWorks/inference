@@ -36,7 +36,7 @@ pub use batch::{
     generate_batch, generate_embeds_batch, generate_embeds_batch_with_cancels, BatchRequest,
     BatchedEmbedsOutcome, EmbedsBatchRequest,
 };
-pub use block_draft::{BlockDraftProposer, TappedQwen35};
+pub use block_draft::{BlockDraftProposer, TappedCausalLm, TappedQwen35};
 pub use cancel::CancelFlag;
 pub use continuous::{
     generate_continuous, generate_continuous_qwen35, BatchExactness, ContinuousConfig,
