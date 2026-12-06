@@ -24869,6 +24869,60 @@
     "package": "candle-gen-anima",
     "target": "candle_gen_anima",
     "target_kind": "lib",
+    "fqn": "training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-anima/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_anima",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-local tiny/formula or committed converted reference neural fixtures on explicit CPU; crates/media/candle-gen/candle-gen-anima/src/training.rs::training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-anima/src/training.rs::training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-anima/src/training.rs::training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-anima/src/training.rs::training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-anima",
+    "target": "candle_gen_anima",
+    "target_kind": "lib",
     "fqn": "transformer::tests::packed_dit_linear_loads_and_forwards_on_cpu",
     "source": "crates/media/candle-gen/candle-gen-anima/src/transformer.rs",
     "cargo_target_metadata": {
@@ -44088,6 +44142,74 @@
     }
   },
   {
+    "package": "candle-gen-flux3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+    "source": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed FLUX3 miniature source/golden fixtures; crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Linear/DiT/autoencoder/text/VLM output before host copying; feature-off observer preserves original expression",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_kind": "feature-only",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions, all original loop cases, plus unchanged prerequisite and cancellation/error controls; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs::training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+      "requirements": [
+        {
+          "slot": "flux3-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new",
+            "candle-core::safetensors::load"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
     "package": "candle-gen-ideogram",
     "target": "candle_gen_ideogram",
     "target_kind": "lib",
@@ -45188,6 +45310,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-iris/src/nn.rs::nn::tests::lokr_runs_the_structured_kronecker_product",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-iris",
+    "target": "candle_gen_iris",
+    "target_kind": "lib",
+    "fqn": "train::model::tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-iris/src/train/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_iris",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-generated synthetic Iris RmsNorm gain (hidden 3072) and deterministic activations/modulation rows on Device::Cpu; crates/media/candle-gen/candle-gen-iris/src/train/model.rs::train::model::tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-iris/src/train/model.rs::train::model::tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/src/train/model.rs::train::model::tests::streamed_1_block_adapter_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body and original numerical assertions: rms_modulate on the learned RmsNorm versus the former RmsNorm::forward + modulate, f32 / bf16 / f16 x with f32 and bf16 modulation, bit for bit"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-iris/src/train/model.rs::train::model::tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
       "requirements": []
     }
   },
@@ -57464,6 +57640,60 @@
     "package": "candle-gen-kolors",
     "target": "candle_gen_kolors",
     "target_kind": "lib",
+    "fqn": "training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-kolors/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_kolors",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny ChatGLM packed/dense pair, Kolors train/perceptual fixture and projection layer; crates/media/candle-gen/candle-gen-kolors/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-kolors/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-kolors/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-kolors/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-kolors",
+    "target": "candle_gen_kolors",
+    "target_kind": "lib",
     "fqn": "training::tests::depth_anchoring::aux_only_step_trains_the_adapter_through_depth_alone",
     "source": "crates/media/candle-gen/candle-gen-kolors/src/training.rs",
     "cargo_target_metadata": {
@@ -61837,6 +62067,60 @@
     "package": "candle-gen-krea",
     "target": "candle_gen_krea",
     "target_kind": "lib",
+    "fqn": "control::tests::streamed_1_block_control_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/control.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic/committed Krea projection/DiT/TE/control/train/perceptual/native-file fixtures; crates/media/candle-gen/candle-gen-krea/src/control.rs::control::tests::streamed_1_block_control_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/control.rs::control::tests::streamed_1_block_control_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/control.rs::control::tests::streamed_1_block_control_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/control.rs::control::tests::streamed_1_block_control_matches_resident_checkpointed_grads",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "candle_gen_krea",
+    "target_kind": "lib",
     "fqn": "control::tests::train_and_infer_branch_paths_match",
     "source": "crates/media/candle-gen/candle-gen-krea/src/control.rs",
     "cargo_target_metadata": {
@@ -63684,6 +63968,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-krea/src/training.rs::training::tests::optimizer_steps_descend",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "candle_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic/committed Krea projection/DiT/TE/control/train/perceptual/native-file fixtures; crates/media/candle-gen/candle-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
       "requirements": []
     }
   },
@@ -71417,6 +71755,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/training.rs::training::ltx25_depth_anchoring_tests::depth_step_trains_the_lora_through_the_video_stream_only",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-ltx",
+    "target": "candle_gen_ltx",
+    "target_kind": "lib",
+    "fqn": "training::ltx25_depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_ltx",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/training.rs::training::ltx25_depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/training.rs::training::ltx25_depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/training.rs::training::ltx25_depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/training.rs::training::ltx25_depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
       "requirements": []
     }
   },
@@ -97332,6 +97724,60 @@
     "package": "candle-gen-moss-image",
     "target": "candle_gen_moss_image",
     "target_kind": "lib",
+    "fqn": "training::control_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed tiny_author/fixture.json BF16/FP32 MOSS graph plus generated external LoRA; OFF/ON/OFF renderer isolation and base tensor allocation reuse",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/training.rs::training::control_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/training.rs::training::control_tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Preserve the original OFF/ON/OFF renderer assertions; execute a generated external LoRA ON/OFF through the public adapter reconfiguration interface; verify changed/restored outputs and unchanged immutable base tensor allocation"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/training.rs::training::control_tests::streamed_1_block_matches_resident_checkpointed_grads",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
     "fqn": "transformer::edit::tests::frozen_edit_oracle_cpu",
     "source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs",
     "cargo_target_metadata": {
@@ -103538,6 +103984,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-qwen-image-2-1/src/training.rs::training::tests::resume_round_trip_equals_the_straight_run",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-qwen-image-2-1",
+    "target": "candle_gen_qwen_image_2_1",
+    "target_kind": "lib",
+    "fqn": "training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-qwen-image-2-1/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_qwen_image_2_1",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed miniature/synthetic Qwen2.1 CPU text/vision/DiT/VAE/training fixtures and CPU retained cache/gradient probes; crates/media/candle-gen/candle-gen-qwen-image-2-1/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-qwen-image-2-1/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-qwen-image-2-1/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-qwen-image-2-1/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
       "requirements": []
     }
   },
@@ -119356,6 +119856,60 @@
     "package": "candle-gen-sd3",
     "target": "candle_gen_sd3",
     "target_kind": "lib",
+    "fqn": "training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-sd3/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sd3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Tiny/committed SD3.5 UNet-equivalent MMDiT/dual-attention/CLIP/VAE/adapter/train/perceptual learned fixtures CPU; crates/media/candle-gen/candle-gen-sd3/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sd3/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sd3/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sd3/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-sd3",
+    "target": "candle_gen_sd3",
+    "target_kind": "lib",
     "fqn": "training::tests::depth_anchoring::aux_only_step_trains_the_adapter_through_depth_alone",
     "source": "crates/media/candle-gen/candle-gen-sd3/src/training.rs",
     "cargo_target_metadata": {
@@ -125299,6 +125853,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/pipeline.rs::pipeline::tests::render_at_guidance_one_runs_cfg_off_without_batch_mismatch",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-sdxl",
+    "target": "candle_gen_sdxl",
+    "target_kind": "lib",
+    "fqn": "training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-sdxl/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sdxl",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny SDXL UNet/VAE/CLIP/IP/control/adapter/train/perceptual retained models and oracle fixtures; crates/media/candle-gen/candle-gen-sdxl/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sdxl/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/training.rs::training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
       "requirements": []
     }
   },
@@ -134959,6 +135567,60 @@
     "package": "candle-gen-wan",
     "target": "candle_gen_wan",
     "target_kind": "lib",
+    "fqn": "training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU deterministic/tiny Wan DiT/UMT5/VACE/VAE/LoRA/perceptual and packed/gguf learned fixtures; crates/media/candle-gen/candle-gen-wan/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
     "fqn": "training::tests::subject_mask_weight_reaches_both_backward_paths",
     "source": "crates/media/candle-gen/candle-gen-wan/src/training.rs",
     "cargo_target_metadata": {
@@ -143214,6 +143876,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-z-image/src/training.rs::training::tests::one_optimizer_step_descends",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-z-image",
+    "target": "candle_gen_z_image",
+    "target_kind": "lib",
+    "fqn": "training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/candle-gen/candle-gen-z-image/src/training.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_z_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic/committed Z-Image learned projection/DiT/TE/VAE/control/train/perceptual/native decoder fixtures; crates/media/candle-gen/candle-gen-z-image/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-z-image/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-z-image/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-z-image/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads",
       "requirements": []
     }
   },
@@ -176587,6 +177303,35 @@
   {
     "package": "mlx-gen-anima",
     "target": "mlx_gen_anima",
+    "fqn": "training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/mlx-gen/mlx-gen-anima/src/training.rs",
+    "execution_role": "direct",
+    "backend": "metal",
+    "fixture_identity": "Committed synthetic safetensors under crates/media/mlx-gen/mlx-gen-anima/tests/fixtures and/or source-defined deterministic tiny constructors/seeds; exact builders and assertions are in crates/media/mlx-gen/mlx-gen-anima/src/training.rs; configuration_baseline_source_sha256=989f39c0aab5828b3a09b8f0d35d1f4cdd721810f25f85387b1d012db2c9038f; declared environment inputs=[\"ANIMA_SNAPSHOT\"]",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/src/training.rs :: training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_anima",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-anima/src/training.rs@sha256:24e7d92a7d566ab8cae21b7566f7f09f771ccfd46dd3b3a50c322fc4149c1e57::training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads; positive traced source input assembly",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-anima",
+    "target": "mlx_gen_anima",
     "fqn": "training::depth_anchoring_tests::depth_off_is_bit_identical_to_the_legacy_step",
     "source": "crates/media/mlx-gen/mlx-gen-anima/src/training.rs",
     "execution_role": "direct",
@@ -192061,6 +192806,54 @@
   },
   {
     "package": "mlx-gen-flux3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+    "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "cpu_child",
+    "backend": "cpu",
+    "expected_devices": [
+      "mlx-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed FLUX3 miniature source/golden fixtures; crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs::training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs::training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+    "required_environment": [],
+    "device_observation": "Actual selected/task-local execution stream device; source scope preserved; default device is not counted as used",
+    "device_environment": "MODEL_INFERENCE_CASE_FQN",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+    "output_contract": "Exactly two successful libtest summaries (CPU child + waiting root), exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set (mlx-cpu)",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs::training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows",
+      "requirements": [
+        {
+          "slot": "flux3-source-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-flux3",
     "target": "mlx_gen_flux3",
     "target_kind": "lib",
     "fqn": "dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity",
@@ -203784,6 +204577,50 @@
     }
   },
   {
+    "package": "mlx-gen-iris",
+    "target": "mlx_gen_iris",
+    "source": "crates/media/mlx-gen/mlx-gen-iris/src/train/model.rs",
+    "fqn": "train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": {
+      "kind": "committed-and-source-defined-miniature",
+      "fixture_root": "crates/media/mlx-gen/mlx-gen-iris/tests/fixtures",
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-iris/src/train/model.rs",
+      "baseline_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87"
+    },
+    "output_contract": {
+      "kind": "existing-test-assertions-and-existing-metrics",
+      "fqn": "train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
+      "extra_render_for_evidence": false
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "device_observation": "Actual selected/task-local execution stream device; source scope preserved; default device is not counted as used",
+    "device_environment": "MODEL_INFERENCE_CASE_FQN",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_iris",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-iris/src/train/model.rs",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-iris/src/train/model.rs::train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
+      "requirements": []
+    }
+  },
+  {
     "package": "mlx-gen-kolors",
     "target": "integration",
     "target_kind": "test",
@@ -208160,6 +208997,54 @@
       "fixture_kind": "source-defined",
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/src/model.rs::model::tests::resident_vs_optimized_tiled_vae_decode_parity"
+    }
+  },
+  {
+    "package": "mlx-gen-kolors",
+    "target": "mlx_gen_kolors",
+    "target_kind": "lib",
+    "fqn": "training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "env-gated: TAESDXL",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_kolors",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-kolors/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/src/training.rs::training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads@d2d964ae480df4d996f5aa802849943476260728f38f04377e22f86fe8f7c5ac",
+      "requirements": [
+        {
+          "slot": "generated-one-word-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-kolors/src/training.rs",
+            "case_source_sha256": "d2d964ae480df4d996f5aa802849943476260728f38f04377e22f86fe8f7c5ac",
+            "writer": "same case calls hooks(): std::fs::write(&json, literal one-word WordLevel tokenizer JSON) THEN KolorsTokenizer::from_file(&json,8) -> TextTokenizer::from_file; see hooks() exact source span"
+          }
+        }
+      ],
+      "case_generated_inputs": true
     }
   },
   {
@@ -213602,6 +214487,36 @@
         }
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::checkpointed_grads_match_dense@f8886ab9514262f25fc3219f168312960b39c021a802045ad7e93b5233e6fba7"
+    }
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "env-gated: KREA_RAW_DIR",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads@f8886ab9514262f25fc3219f168312960b39c021a802045ad7e93b5233e6fba7"
     }
   },
   {
@@ -223687,6 +224602,36 @@
       "fixture_kind": "source-defined",
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/src/training/depth_anchoring_tests.rs::training::depth_anchoring_tests::depth_step_trains_the_lora_through_depth_only_on_both_paths@a8abe8620c792a041dce5d25c93c61baa7b3d93dbef419de536a53519777805a"
+    }
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "mlx_gen_ltx",
+    "target_kind": "lib",
+    "fqn": "training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_ltx",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/src/training/depth_anchoring_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/src/training/depth_anchoring_tests.rs::training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads@a8abe8620c792a041dce5d25c93c61baa7b3d93dbef419de536a53519777805a"
     }
   },
   {
@@ -235905,6 +236850,35 @@
       "preview_0.png",
       "adapter_sample.png"
     ]
+  },
+  {
+    "package": "mlx-gen-moss-image",
+    "target": "mlx_gen_moss_image",
+    "fqn": "training::review_admission_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/mlx-gen/mlx-gen-moss-image/src/training.rs",
+    "execution_role": "direct",
+    "backend": "metal",
+    "fixture_identity": "Committed synthetic safetensors under crates/media/mlx-gen/mlx-gen-moss-image/tests/fixtures and/or source-defined deterministic tiny constructors/seeds; exact builders and assertions are in crates/media/mlx-gen/mlx-gen-moss-image/src/training.rs; configuration_baseline_source_sha256=b75c8db8cd5642073a56f13a02f64c9609b7cbaf314ecc60b6ac9ab1b22328ae",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-moss-image/src/training.rs :: training::review_admission_tests::streamed_1_block_matches_resident_checkpointed_grads and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED training::review_admission_tests::streamed_1_block_matches_resident_checkpointed_grads; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-moss-image/src/training.rs@sha256:e108df2a18660d9ed05f9c5c94361124e8d5a7ac5000865cdf715ba949364fe3::training::review_admission_tests::streamed_1_block_matches_resident_checkpointed_grads; positive traced source input assembly",
+      "requirements": []
+    }
   },
   {
     "package": "mlx-gen-moss-image",
@@ -252929,6 +253903,54 @@
     "package": "mlx-gen-qwen-image-2-1",
     "target": "mlx_gen_qwen_image_2_1",
     "target_kind": "lib",
+    "fqn": "training::tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_qwen_image_2_1",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-qwen-image-2-1/src/training.rs",
+    "input_contract": {
+      "case_generated_inputs": true,
+      "fixture_kind": "source-defined",
+      "requirements": [
+        {
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-qwen-image-2-1/src/training.rs",
+            "case_source_sha256": "43501123bccc67e569bbbb06d99c9a9794aa191f6820ae40c0eb087dee4e8e83",
+            "writer": "REQUIRED SOURCE SLOT case-written-37c6c6b1d6912ed2b3 / mlx-gen::Weights::from_file\nCURRENT FORMATTED SAME-CASE WRITE/READ CALLER:\n    fn trained_factors_preserve_velocity_through_save_and_reload() {\n        let mut failures = Vec::new();\n        for network in [NetworkType::Lora, NetworkType::Lokr] {\n            for edit in [false, true] {\n                let mut dit = tiny_dit();\n                dit.cast_weights(Dtype::Bfloat16).unwrap();\n                let Built {\n                    adapter,\n                    mut params,\n                    mut cfg,\n                    paths,\n                } = build(&mut dit, network);\n                cfg.alpha = 2.5; // Exercise a non-unit alpha/rank fold.\n                let blocks = block_trainables(&mut dit, &paths, &params, &cfg).unwrap();\n                let mut batch = fixed_edit_batch(&dit);\n                if !edit {\n                    let (x0, text, noise) = fixed_batch(&dit);\n                    batch = EditBatch {\n                        x0,\n                        text,\n                        noise,\n                        references: vec![],\n                        layout: t2i_layout(),\n                    };\n                }\n                let spec = LossSpec {\n                    adapter: &adapter,\n                    alpha: cfg.alpha,\n                    rank: cfg.rank as f32,\n                    mae: false,\n                    dtype: Dtype::Bfloat16,\n                    lora_dtype: Some(Dtype::Bfloat16),\n                    checkpoint: Some(&blocks),\n                };\n                let mut opt = TrainOptimizer::from_config(\"adamw\", 1e-3, 0.0).unwrap();\n                for _ in 0..3 {\n                    let (_, grads) = compute_loss_grads(\n                        &mut dit,\n                        &params,\n                        &spec,\n                        &StepInputs {\n                            x0: &batch.x0,\n                            text: &batch.text,\n                            noise: &batch.noise,\n                            t: 0.5,\n                            mask_weight: None,\n                            references: &batch.references,\n                            layout: &batch.layout,\n                        },\n                    )\n                    .unwrap();\n                    opt.step(&mut params, &grads).unwrap();\n                    eval(params.values()).unwrap();\n                }\n                adapter\n                    .install_as(\n                        &mut dit,\n                        &params,\n                        cfg.alpha,\n                        cfg.rank as f32,\n                        Some(Dtype::Bfloat16),\n                        LOKR_DTYPE,\n                    )\n                    .unwrap();\n                let (x_t, _) = build_batch(&batch.x0, &batch.noise, 0.5).unwrap();\n                let x_t = x_t.as_dtype(Dtype::Bfloat16).unwrap();\n                let images = joint_images(&batch.references, &x_t);\n                let before = dit\n                    .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                    .unwrap();\n                eval([&before]).unwrap();\n                let dir = tempfile::tempdir().unwrap();\n                let file = dir.path().join(\"adapter.safetensors\");\n                let provenance: Vec<_> = ADAPTER_PROVENANCE\n                    .into_iter()\n                    .chain(edit.then_some(EDIT_ADAPTER_MARKER))\n                    .collect();\n                adapter\n                    .save_with_meta(\n                        &params,\n                        cfg.alpha,\n                        cfg.rank as f32,\n                        cfg.decompose_factor,\n                        \"\",\n                        &provenance,\n                        &file,\n                    )\n                    .unwrap();\n                let mut fresh = tiny_dit();\n                fresh.cast_weights(Dtype::Bfloat16).unwrap();\n                let kind = if network == NetworkType::Lora {\n                    mlx_gen::runtime::AdapterKind::Lora\n                } else {\n                    mlx_gen::runtime::AdapterKind::Lokr\n                };\n                let report = crate::apply_qwen_image_2_1_adapters(\n                    &mut fresh,\n                    &[mlx_gen::runtime::AdapterSpec::new(file.clone(), 1.0, kind)],\n                )\n                .unwrap();\n                assert!(report.unmatched_paths.is_empty());\n                assert_eq!(report.applied, paths.len());\n                let after = fresh\n                    .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                    .unwrap();\n                eval([&after]).unwrap();\n                let error = subtract(&after, &before)\n                    .unwrap()\n                    .as_dtype(Dtype::Float32)\n                    .unwrap()\n                    .abs()\n                    .unwrap()\n                    .max(None)\n                    .unwrap()\n                    .item::<f32>();\n                let peak = before\n                    .as_dtype(Dtype::Float32)\n                    .unwrap()\n                    .abs()\n                    .unwrap()\n                    .max(None)\n                    .unwrap()\n                    .item::<f32>();\n                println!(\"FIDELITY {network:?} edit={edit} dense error={error} peak={peak}\");\n                if !error.is_finite() || !peak.is_finite() || error > 1e-6 * peak.max(1.0) {\n                    failures.push(format!(\"{network:?} edit={edit} dense: {error} vs {peak}\"));\n                }\n                // Compare reload with the same trained factors over an identical packed base.\n                // The direct in-memory reference MUST use the packed representation too:\n                // materialized bf16 kron and two bf16 contractions round at different places.\n                // Test that representation error separately per linear against an f64 oracle;\n                // serialization still has the strict dense velocity bound on every tier.\n                for bits in [4, 8] {\n                    let mut memory = tiny_dit();\n                    memory.cast_weights(Dtype::Bfloat16).unwrap();\n                    memory.quantize(bits).unwrap();\n                    adapter\n                        .install_as(\n                            &mut memory,\n                            &params,\n                            cfg.alpha,\n                            cfg.rank as f32,\n                            Some(Dtype::Bfloat16),\n                            LOKR_DTYPE,\n                        )\n                        .unwrap();\n                    if network == NetworkType::Lokr {\n                        let materialized = memory\n                            .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                            .unwrap();\n                        eval([&materialized]).unwrap();\n                        install_packed_lokr_reference(\n                            &mut memory,\n                            &params,\n                            &paths,\n                            cfg.alpha / cfg.rank as f32,\n                            &mut failures,\n                            &format!(\"edit={edit} q{bits}\"),\n                        );\n                        let structured = memory\n                            .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                            .unwrap();\n                        let representation_error = subtract(&materialized, &structured)\n                            .unwrap()\n                            .as_dtype(Dtype::Float32)\n                            .unwrap()\n                            .abs()\n                            .unwrap()\n                            .max(None)\n                            .unwrap()\n                            .item::<f32>();\n                        // Diagnostic only: a nonlinear model does not inherit a single\n                        // residual's componentwise rounding budget as a global peak ratio.\n                        println!(\"REPRESENTATION Lokr edit={edit} q{bits} velocity_error={representation_error}\");\n                    }\n                    let want = memory\n                        .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                        .unwrap();\n                    eval([&want]).unwrap();\n                    let mut reload = tiny_dit();\n                    reload.cast_weights(Dtype::Bfloat16).unwrap();\n                    reload.quantize(bits).unwrap();\n                    crate::apply_qwen_image_2_1_adapters(\n                        &mut reload,\n                        &[mlx_gen::runtime::AdapterSpec::new(file.clone(), 1.0, kind)],\n                    )\n                    .unwrap();\n                    let got = reload\n                        .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                        .unwrap();\n                    eval([&got]).unwrap();\n                    let error = subtract(&want, &got)\n                        .unwrap()\n                        .as_dtype(Dtype::Float32)\n                        .unwrap()\n                        .abs()\n                        .unwrap()\n                        .max(None)\n                        .unwrap()\n                        .item::<f32>();\n                    let peak = want\n                        .as_dtype(Dtype::Float32)\n                        .unwrap()\n                        .abs()\n                        .unwrap()\n                        .max(None)\n                        .unwrap()\n                        .item::<f32>();\n                    println!(\"FIDELITY {network:?} edit={edit} q{bits} error={error} peak={peak}\");\n                    if !error.is_finite() || !peak.is_finite() || error > 1e-6 * peak.max(1.0) {\n                        failures.push(format!(\n                            \"{network:?} edit={edit} q{bits}: {error} vs {peak}\"\n                        ));\n                    }\n                }\n            }\n        }\n        assert!(failures.is_empty(), \"{}\", failures.join(\"\\n\"));\n        crate::model_inference_device::record_model_inference_device();\n        println!(\"MODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads\");\n    }\nSOURCE-BOUND HELPER/ASSET CHAIN RETAINED FROM PRIOR VERIFIED DATA:\nfn trained_factors_preserve_velocity_through_save_and_reload() {\n        let mut failures = Vec::new();\n        for network in [NetworkType::Lora, NetworkType::Lokr] {\n            for edit in [false, true] {\n                let mut dit = tiny_dit();\n                dit.cast_weights(Dtype::Bfloat16).unwrap();\n                let Built {\n                    adapter,\n                    mut params,\n                    mut cfg,\n                    paths,\n                } = build(&mut dit, network);\n                cfg.alpha = 2.5; // Exercise a non-unit alpha/rank fold.\n                let blocks = block_trainables(&mut dit, &paths, &params, &cfg).unwrap();\n                let mut batch = fixed_edit_batch(&dit);\n                if !edit {\n                    let (x0, text, noise) = fixed_batch(&dit);\n                    batch = EditBatch {\n                        x0,\n                        text,\n                        noise,\n                        references: vec![],\n                        layout: t2i_layout(),\n                    };\n                }\n                let spec = LossSpec {\n                    adapter: &adapter,\n                    alpha: cfg.alpha,\n                    rank: cfg.rank as f32,\n                    mae: false,\n                    dtype: Dtype::Bfloat16,\n                    lora_dtype: Some(Dtype::Bfloat16),\n                    checkpoint: Some(&blocks),\n                };\n                let mut opt = TrainOptimizer::from_config(\"adamw\", 1e-3, 0.0).unwrap();\n                for _ in 0..3 {\n                    let (_, grads) = compute_loss_grads(\n                        &mut dit,\n                        &params,\n                        &spec,\n                        &StepInputs {\n                            x0: &batch.x0,\n                            text: &batch.text,\n                            noise: &batch.noise,\n                            t: 0.5,\n                            mask_weight: None,\n                            references: &batch.references,\n                            layout: &batch.layout,\n                        },\n                    )\n                    .unwrap();\n                    opt.step(&mut params, &grads).unwrap();\n                    eval(params.values()).unwrap();\n                }\n                adapter\n                    .install_as(\n                        &mut dit,\n                        &params,\n                        cfg.alpha,\n                        cfg.rank as f32,\n                        Some(Dtype::Bfloat16),\n                        LOKR_DTYPE,\n                    )\n                    .unwrap();\n                let (x_t, _) = build_batch(&batch.x0, &batch.noise, 0.5).unwrap();\n                let x_t = x_t.as_dtype(Dtype::Bfloat16).unwrap();\n                let images = joint_images(&batch.references, &x_t);\n                let before = dit\n                    .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                    .unwrap();\n                eval([&before]).unwrap();\n                let dir = tempfile::tempdir().unwrap();\n                let file = dir.path().join(\"adapter.safetensors\");\n                let provenance: Vec<_> = ADAPTER_PROVENANCE\n                    .into_iter()\n                    .chain(edit.then_some(EDIT_ADAPTER_MARKER))\n                    .collect();\n                adapter\n                    .save_with_meta(\n                        &params,\n                        cfg.alpha,\n                        cfg.rank as f32,\n                        cfg.decompose_factor,\n                        \"\",\n                        &provenance,\n                        &file,\n                    )\n                    .unwrap();\n                let mut fresh = tiny_dit();\n                fresh.cast_weights(Dtype::Bfloat16).unwrap();\n                let kind = if network == NetworkType::Lora {\n                    mlx_gen::runtime::AdapterKind::Lora\n                } else {\n                    mlx_gen::runtime::AdapterKind::Lokr\n                };\n                let report = crate::apply_qwen_image_2_1_adapters(\n                    &mut fresh,\n                    &[mlx_gen::runtime::AdapterSpec::new(file.clone(), 1.0, kind)],\n                )\n                .unwrap();\n                assert!(report.unmatched_paths.is_empty());\n                assert_eq!(report.applied, paths.len());\n                let after = fresh\n                    .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                    .unwrap();\n                eval([&after]).unwrap();\n                let error = subtract(&after, &before)\n                    .unwrap()\n                    .as_dtype(Dtype::Float32)\n                    .unwrap()\n                    .abs()\n                    .unwrap()\n                    .max(None)\n                    .unwrap()\n                    .item::<f32>();\n                let peak = before\n                    .as_dtype(Dtype::Float32)\n                    .unwrap()\n                    .abs()\n                    .unwrap()\n                    .max(None)\n                    .unwrap()\n                    .item::<f32>();\n                println!(\"FIDELITY {network:?} edit={edit} dense error={error} peak={peak}\");\n                if !error.is_finite() || !peak.is_finite() || error > 1e-6 * peak.max(1.0) {\n                    failures.push(format!(\"{network:?} edit={edit} dense: {error} vs {peak}\"));\n                }\n                // Compare reload with the same trained factors over an identical packed base.\n                // The direct in-memory reference MUST use the packed representation too:\n                // materialized bf16 kron and two bf16 contractions round at different places.\n                // Test that representation error separately per linear against an f64 oracle;\n                // serialization still has the strict dense velocity bound on every tier.\n                for bits in [4, 8] {\n                    let mut memory = tiny_dit();\n                    memory.cast_weights(Dtype::Bfloat16).unwrap();\n                    memory.quantize(bits).unwrap();\n                    adapter\n                        .install_as(\n                            &mut memory,\n                            &params,\n                            cfg.alpha,\n                            cfg.rank as f32,\n                            Some(Dtype::Bfloat16),\n                            LOKR_DTYPE,\n                        )\n                        .unwrap();\n                    if network == NetworkType::Lokr {\n                        let materialized = memory\n                            .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                            .unwrap();\n                        eval([&materialized]).unwrap();\n                        install_packed_lokr_reference(\n                            &mut memory,\n                            &params,\n                            &paths,\n                            cfg.alpha / cfg.rank as f32,\n                            &mut failures,\n                            &format!(\"edit={edit} q{bits}\"),\n                        );\n                        let structured = memory\n                            .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                            .unwrap();\n                        let representation_error = subtract(&materialized, &structured)\n                            .unwrap()\n                            .as_dtype(Dtype::Float32)\n                            .unwrap()\n                            .abs()\n                            .unwrap()\n                            .max(None)\n                            .unwrap()\n                            .item::<f32>();\n                        // Diagnostic only: a nonlinear model does not inherit a single\n                        // residual's componentwise rounding budget as a global peak ratio.\n                        println!(\"REPRESENTATION Lokr edit={edit} q{bits} velocity_error={representation_error}\");\n                    }\n                    let want = memory\n                        .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                        .unwrap();\n                    eval([&want]).unwrap();\n                    let mut reload = tiny_dit();\n                    reload.cast_weights(Dtype::Bfloat16).unwrap();\n                    reload.quantize(bits).unwrap();\n                    crate::apply_qwen_image_2_1_adapters(\n                        &mut reload,\n                        &[mlx_gen::runtime::AdapterSpec::new(file.clone(), 1.0, kind)],\n                    )\n                    .unwrap();\n                    let got = reload\n                        .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                        .unwrap();\n                    eval([&got]).unwrap();\n                    let error = subtract(&want, &got)\n                        .unwrap()\n                        .as_dtype(Dtype::Float32)\n                        .unwrap()\n                        .abs()\n                        .unwrap()\n                        .max(None)\n                        .unwrap()\n                        .item::<f32>();\n                    let peak = want\n                        .as_dtype(Dtype::Float32)\n                        .unwrap()\n                        .abs()\n                        .unwrap()\n                        .max(None)\n                        .unwrap()\n                        .item::<f32>();\n                    println!(\"FIDELITY {network:?} edit={edit} q{bits} error={error} peak={peak}\");\n                    if !error.is_finite() || !peak.is_finite() || error > 1e-6 * peak.max(1.0) {\n                        failures.push(format!(\n                            \"{network:?} edit={edit} q{bits}: {error} vs {peak}\"\n                        ));\n                    }\n                }\n            }\n        }\n        assert!(failures.is_empty(), \"{}\", failures.join(\"\\n\"));\n        crate::model_inference_device::record_model_inference_device();\n        println!(\"MODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads\");\n    }\nEXACT SAME-CASE WRITE/READ HELPER DEFINITIONS:\nmlx-gen-qwen-image-2-1/mlx_gen_qwen_image_2_1/lib/training::tests::streamed_1_block_matches_resident_checkpointed_grads\nfn trained_factors_preserve_velocity_through_save_and_reload() {\n        let mut failures = Vec::new();\n        for network in [NetworkType::Lora, NetworkType::Lokr] {\n            for edit in [false, true] {\n                let mut dit = tiny_dit();\n                dit.cast_weights(Dtype::Bfloat16).unwrap();\n                let Built {\n                    adapter,\n                    mut params,\n                    mut cfg,\n                    paths,\n                } = build(&mut dit, network);\n                cfg.alpha = 2.5; // Exercise a non-unit alpha/rank fold.\n                let blocks = block_trainables(&mut dit, &paths, &params, &cfg).unwrap();\n                let mut batch = fixed_edit_batch(&dit);\n                if !edit {\n                    let (x0, text, noise) = fixed_batch(&dit);\n                    batch = EditBatch {\n                        x0,\n                        text,\n                        noise,\n                        references: vec![],\n                        layout: t2i_layout(),\n                    };\n                }\n                let spec = LossSpec {\n                    adapter: &adapter,\n                    alpha: cfg.alpha,\n                    rank: cfg.rank as f32,\n                    mae: false,\n                    dtype: Dtype::Bfloat16,\n                    lora_dtype: Some(Dtype::Bfloat16),\n                    checkpoint: Some(&blocks),\n                };\n                let mut opt = TrainOptimizer::from_config(\"adamw\", 1e-3, 0.0).unwrap();\n                for _ in 0..3 {\n                    let (_, grads) = compute_loss_grads(\n                        &mut dit,\n                        &params,\n                        &spec,\n                        &StepInputs {\n                            x0: &batch.x0,\n                            text: &batch.text,\n                            noise: &batch.noise,\n                            t: 0.5,\n                            mask_weight: None,\n                            references: &batch.references,\n                            layout: &batch.layout,\n                        },\n                    )\n                    .unwrap();\n                    opt.step(&mut params, &grads).unwrap();\n                    eval(params.values()).unwrap();\n                }\n                adapter\n                    .install_as(\n                        &mut dit,\n                        &params,\n                        cfg.alpha,\n                        cfg.rank as f32,\n                        Some(Dtype::Bfloat16),\n                        LOKR_DTYPE,\n                    )\n                    .unwrap();\n                let (x_t, _) = build_batch(&batch.x0, &batch.noise, 0.5).unwrap();\n                let x_t = x_t.as_dtype(Dtype::Bfloat16).unwrap();\n                let images = joint_images(&batch.references, &x_t);\n                let before = dit\n                    .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                    .unwrap();\n                eval([&before]).unwrap();\n                let dir = tempfile::tempdir().unwrap();\n                let file = dir.path().join(\"adapter.safetensors\");\n                let provenance: Vec<_> = ADAPTER_PROVENANCE\n                    .into_iter()\n                    .chain(edit.then_some(EDIT_ADAPTER_MARKER))\n                    .collect();\n                adapter\n                    .save_with_meta(\n                        &params,\n                        cfg.alpha,\n                        cfg.rank as f32,\n                        cfg.decompose_factor,\n                        \"\",\n                        &provenance,\n                        &file,\n                    )\n                    .unwrap();\n                let mut fresh = tiny_dit();\n                fresh.cast_weights(Dtype::Bfloat16).unwrap();\n                let kind = if network == NetworkType::Lora {\n                    mlx_gen::runtime::AdapterKind::Lora\n                } else {\n                    mlx_gen::runtime::AdapterKind::Lokr\n                };\n                let report = crate::apply_qwen_image_2_1_adapters(\n                    &mut fresh,\n                    &[mlx_gen::runtime::AdapterSpec::new(file.clone(), 1.0, kind)],\n                )\n                .unwrap();\n                assert!(report.unmatched_paths.is_empty());\n                assert_eq!(report.applied, paths.len());\n                let after = fresh\n                    .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                    .unwrap();\n                eval([&after]).unwrap();\n                let error = subtract(&after, &before)\n                    .unwrap()\n                    .as_dtype(Dtype::Float32)\n                    .unwrap()\n                    .abs()\n                    .unwrap()\n                    .max(None)\n                    .unwrap()\n                    .item::<f32>();\n                let peak = before\n                    .as_dtype(Dtype::Float32)\n                    .unwrap()\n                    .abs()\n                    .unwrap()\n                    .max(None)\n                    .unwrap()\n                    .item::<f32>();\n                println!(\"FIDELITY {network:?} edit={edit} dense error={error} peak={peak}\");\n                if !error.is_finite() || !peak.is_finite() || error > 1e-6 * peak.max(1.0) {\n                    failures.push(format!(\"{network:?} edit={edit} dense: {error} vs {peak}\"));\n                }\n                // Compare reload with the same trained factors over an identical packed base.\n                // The direct in-memory reference MUST use the packed representation too:\n                // materialized bf16 kron and two bf16 contractions round at different places.\n                // Test that representation error separately per linear against an f64 oracle;\n                // serialization still has the strict dense velocity bound on every tier.\n                for bits in [4, 8] {\n                    let mut memory = tiny_dit();\n                    memory.cast_weights(Dtype::Bfloat16).unwrap();\n                    memory.quantize(bits).unwrap();\n                    adapter\n                        .install_as(\n                            &mut memory,\n                            &params,\n                            cfg.alpha,\n                            cfg.rank as f32,\n                            Some(Dtype::Bfloat16),\n                            LOKR_DTYPE,\n                        )\n                        .unwrap();\n                    if network == NetworkType::Lokr {\n                        let materialized = memory\n                            .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                            .unwrap();\n                        eval([&materialized]).unwrap();\n                        install_packed_lokr_reference(\n                            &mut memory,\n                            &params,\n                            &paths,\n                            cfg.alpha / cfg.rank as f32,\n                            &mut failures,\n                            &format!(\"edit={edit} q{bits}\"),\n                        );\n                        let structured = memory\n                            .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                            .unwrap();\n                        let representation_error = subtract(&materialized, &structured)\n                            .unwrap()\n                            .as_dtype(Dtype::Float32)\n                            .unwrap()\n                            .abs()\n                            .unwrap()\n                            .max(None)\n                            .unwrap()\n                            .item::<f32>();\n                        // Diagnostic only: a nonlinear model does not inherit a single\n                        // residual's componentwise rounding budget as a global peak ratio.\n                        println!(\"REPRESENTATION Lokr edit={edit} q{bits} velocity_error={representation_error}\");\n                    }\n                    let want = memory\n                        .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                        .unwrap();\n                    eval([&want]).unwrap();\n                    let mut reload = tiny_dit();\n                    reload.cast_weights(Dtype::Bfloat16).unwrap();\n                    reload.quantize(bits).unwrap();\n                    crate::apply_qwen_image_2_1_adapters(\n                        &mut reload,\n                        &[mlx_gen::runtime::AdapterSpec::new(file.clone(), 1.0, kind)],\n                    )\n                    .unwrap();\n                    let got = reload\n                        .forward_joint(&batch.text, &images, 0.5, &batch.layout)\n                        .unwrap();\n                    eval([&got]).unwrap();\n                    let error = subtract(&want, &got)\n                        .unwrap()\n                        .as_dtype(Dtype::Float32)\n                        .unwrap()\n                        .abs()\n                        .unwrap()\n                        .max(None)\n                        .unwrap()\n                        .item::<f32>();\n                    let peak = want\n                        .as_dtype(Dtype::Float32)\n                        .unwrap()\n                        .abs()\n                        .unwrap()\n                        .max(None)\n                        .unwrap()\n                        .item::<f32>();\n                    println!(\"FIDELITY {network:?} edit={edit} q{bits} error={error} peak={peak}\");\n                    if !error.is_finite() || !peak.is_finite() || error > 1e-6 * peak.max(1.0) {\n                        failures.push(format!(\n                            \"{network:?} edit={edit} q{bits}: {error} vs {peak}\"\n                        ));\n                    }\n                }\n            }\n        }\n        assert!(failures.is_empty(), \"{}\", failures.join(\"\\n\"));\n        crate::model_inference_device::record_model_inference_device();\n        println!(\"MODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads\");\n    }"
+          },
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "case-written-37c6c6b1d6912ed2b3"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-qwen-image-2-1/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads@43501123bccc67e569bbbb06d99c9a9794aa191f6820ae40c0eb087dee4e8e83"
+    }
+  },
+  {
+    "package": "mlx-gen-qwen-image-2-1",
+    "target": "mlx_gen_qwen_image_2_1",
+    "target_kind": "lib",
     "fqn": "training::tests::subject_mask_weight_is_resampled_per_bucket",
     "execution_role": "direct",
     "backend": "mlx",
@@ -263154,6 +264176,36 @@
         }
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/vae_wiring.rs::vae_wiring::sd3_vae_real_weights@dd4c48bacb7d3c8c5469dd022ea4403a415a72caae095b419f44a999904a1d38"
+    }
+  },
+  {
+    "package": "mlx-gen-sd3",
+    "target": "mlx_gen_sd3",
+    "target_kind": "lib",
+    "fqn": "training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "env-gated: SD3_LARGE_DIR,SD3_MEDIUM_DIR",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_sd3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-sd3/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/src/training.rs::training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads@4824d4d89889dfc5766a7867f341e6170cb8f799202ec8eabf98828c00a0b8a9"
     }
   },
   {
@@ -276277,6 +277329,62 @@
     "package": "mlx-gen-sdxl",
     "target": "mlx_gen_sdxl",
     "target_kind": "lib",
+    "fqn": "training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/src/training/mod.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": {
+      "kind": "source-defined synthetic fixture",
+      "source_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87",
+      "recipe": "crates/media/mlx-gen/mlx-gen-sdxl/src/training/mod.rs::two_buckets_keep_per_entry_references"
+    },
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sdxl/src/training/mod.rs::two_buckets_keep_per_entry_references and its unchanged helpers/assertions",
+    "output_contract": "Full original assertions/cases, late exact MODEL body completion and actual selected-stream observations; skipped assets are not proof",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_sdxl",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/src/training/mod.rs::training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads@d975cd522c8aec94f8607e625fab3fe32f9b3eeeed40fda82806105ae384d635",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-sdxl/src/training/mod.rs",
+            "case_source_sha256": "d975cd522c8aec94f8607e625fab3fe32f9b3eeeed40fda82806105ae384d635",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"HOOKS_SDXL_TOKENIZER\", \"reader\": \"crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322\", \"role\": \"artifact-input\", \"slot\": \"sdxl-bpe-tokenizer-assets\", \"written_paths\": [\"<tmp>/vocab.json\", \"<tmp>/merges.txt\"]}, \"exact_mapper_writer_read_group\": {\"writer\": {\"function\": \"hooks\", \"line\": 1051, \"source\": \"crates/media/mlx-gen/mlx-gen-sdxl/src/training/mod.rs\", \"source_sha256\": \"d975cd522c8aec94f8607e625fab3fe32f9b3eeeed40fda82806105ae384d635\", \"span_bytes\": [46886, 47436]}}, \"slot\": \"sdxl-bpe-tokenizer-assets\"}"
+          }
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input"
+      },
+      "case_generated_inputs": true
+    }
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "mlx_gen_sdxl",
+    "target_kind": "lib",
     "fqn": "training::depth_anchoring_tests::a_reverted_aux_step_trains_at_the_remapped_level",
     "source": "crates/media/mlx-gen/mlx-gen-sdxl/src/training/mod.rs",
     "execution_role": "direct",
@@ -286741,6 +287849,36 @@
         }
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/training.rs::training::first_step_repro::first_step_peak_sweep_ti2v_5b@93a7922df857829998f3f26f541872f845d5aa02ef9813afea30ecd1d4e609b2"
+    }
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "mlx_gen_wan",
+    "target_kind": "lib",
+    "fqn": "training::subject_mask_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "{}/tests/fixtures/s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/training.rs::training::subject_mask_tests::streamed_1_block_matches_resident_checkpointed_grads@93a7922df857829998f3f26f541872f845d5aa02ef9813afea30ecd1d4e609b2"
     }
   },
   {
@@ -298332,6 +299470,72 @@
         "mlx-gen::Weights::from_paths": "model-weights"
       },
       "case_generated_inputs": true
+    }
+  },
+  {
+    "package": "mlx-gen-z-image",
+    "target": "mlx_gen_z_image",
+    "fqn": "training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/training.rs",
+    "execution_role": "direct",
+    "backend": "metal",
+    "fixture_identity": "Committed synthetic safetensors under crates/media/mlx-gen/mlx-gen-z-image/tests/fixtures and/or source-defined deterministic tiny constructors/seeds; exact builders and assertions are in crates/media/mlx-gen/mlx-gen-z-image/src/training.rs; configuration_baseline_source_sha256=695fb68fd248710f1eca46eceedc79273aff6761cbcd1f2ae8ea36e9d3054f30; declared fixture/golden literals=[\"/tests/fixtures/z_transformer.safetensors\",\"tests/fixtures/z_transformer.safetensors\"]; declared environment inputs=[\"MLX_GEN_ZIMAGE_SNAPSHOT\",\"SC4874_LIMIT_GB\"]",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/training.rs :: training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_z_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/training.rs::training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads@adc2a14d837d642f1ffa7d4f09b66ec9035b7d27970977484d7ead69dc455859",
+      "requirements": [
+        {
+          "slot": "tiny-dit-parity-fixture",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/training.rs",
+            "case_source_sha256": "adc2a14d837d642f1ffa7d4f09b66ec9035b7d27970977484d7ead69dc455859",
+            "writer": "{\"current_format_rebound_case_sha256\": \"adc2a14d837d642f1ffa7d4f09b66ec9035b7d27970977484d7ead69dc455859\", \"current_format_rebound_case_source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/training.rs\", \"exact_token_equivalent_file_anchor\": {\"before_file_sha256\": \"193ce47ce73ed9e09c2643a32983e7ed5e99839b871e10f56b6210bd3316afcc\", \"current_file_sha256\": \"adc2a14d837d642f1ffa7d4f09b66ec9035b7d27970977484d7ead69dc455859\", \"current_file_token_span\": [0, 176223], \"format_patch_sha256\": \"41c9975d7f9a350a75f942e66f8806ec631c829bc78edc72fd8684b1b05a613f\", \"validation\": {\"closure_elisions\": 0, \"literal_comment_and_nonformat_tokens\": \"PASS\", \"new_tokens\": 24199, \"old_tokens\": 24199}}, \"historical_case_source_sha256\": \"e7bd8dbc55bf7d7e48a699c54fe52806a9d325e182210ab9881cd314cb4a2a9d\", \"historical_same_case_writer_read_evidence\": \"{\\\"exact_mapper_slot_anchor\\\": {\\\"grade\\\": \\\"reader-binding\\\", \\\"group\\\": \\\"ALREADY_ANCHORED\\\", \\\"reader\\\": \\\"mlx-gen::Weights::from_file\\\", \\\"role\\\": \\\"model-weights\\\", \\\"slot\\\": \\\"tiny-dit-parity-fixture\\\", \\\"written_paths\\\": [\\\"<tmp>/<case-named>.safetensors\\\"]}, \\\"exact_mapper_writer_read_group\\\": {\\\"writer\\\": {\\\"function\\\": \\\"write_adapter\\\", \\\"line\\\": 3370, \\\"source\\\": \\\"crates/media/mlx-gen/mlx-gen-z-image/src/training.rs\\\", \\\"source_sha256\\\": \\\"e7bd8dbc55bf7d7e48a699c54fe52806a9d325e182210ab9881cd314cb4a2a9d\\\", \\\"span_bytes\\\": [149325, 150387]}}, \\\"slot\\\": \\\"tiny-dit-parity-fixture\\\"}\", \"meaning\": \"Original per-slot same-case writer/read proof is preserved as history. The exact current whole-case source is token-equivalent across approved formatter lineage; no source-mode/role/grade/slot/cardinality/model-control change.\", \"preceding_authorized_source_refresh\": [{\"after\": \"193ce47ce73ed9e09c2643a32983e7ed5e99839b871e10f56b6210bd3316afcc\", \"authority\": \"H exact20 case-source refresh\", \"before\": \"e7bd8dbc55bf7d7e48a699c54fe52806a9d325e182210ab9881cd314cb4a2a9d\", \"identity_key\": \"mlx-gen-z-image|lib|mlx_gen_z_image|training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads\", \"packet_sha256\": \"e79555f1d5cbef8ff0d5647496b17728dfdd02f064c5b7895cf7ea2a634ce577\"}]}"
+          }
+        },
+        {
+          "slot": "written-training-adapter",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/training.rs",
+            "case_source_sha256": "adc2a14d837d642f1ffa7d4f09b66ec9035b7d27970977484d7ead69dc455859",
+            "writer": "{\"current_format_rebound_case_sha256\": \"adc2a14d837d642f1ffa7d4f09b66ec9035b7d27970977484d7ead69dc455859\", \"current_format_rebound_case_source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/training.rs\", \"exact_token_equivalent_file_anchor\": {\"before_file_sha256\": \"193ce47ce73ed9e09c2643a32983e7ed5e99839b871e10f56b6210bd3316afcc\", \"current_file_sha256\": \"adc2a14d837d642f1ffa7d4f09b66ec9035b7d27970977484d7ead69dc455859\", \"current_file_token_span\": [0, 176223], \"format_patch_sha256\": \"41c9975d7f9a350a75f942e66f8806ec631c829bc78edc72fd8684b1b05a613f\", \"validation\": {\"closure_elisions\": 0, \"literal_comment_and_nonformat_tokens\": \"PASS\", \"new_tokens\": 24199, \"old_tokens\": 24199}}, \"historical_case_source_sha256\": \"e7bd8dbc55bf7d7e48a699c54fe52806a9d325e182210ab9881cd314cb4a2a9d\", \"historical_same_case_writer_read_evidence\": \"{\\\"exact_mapper_slot_anchor\\\": {\\\"grade\\\": \\\"reader-binding\\\", \\\"group\\\": \\\"ALREADY_ANCHORED\\\", \\\"reader\\\": \\\"mlx-gen::Weights::from_file\\\", \\\"role\\\": \\\"model-weights\\\", \\\"slot\\\": \\\"written-training-adapter\\\", \\\"written_paths\\\": [\\\"<tmp>/<case-named>.safetensors\\\"]}, \\\"exact_mapper_writer_read_group\\\": {\\\"writer\\\": {\\\"function\\\": \\\"write_adapter\\\", \\\"line\\\": 3370, \\\"source\\\": \\\"crates/media/mlx-gen/mlx-gen-z-image/src/training.rs\\\", \\\"source_sha256\\\": \\\"e7bd8dbc55bf7d7e48a699c54fe52806a9d325e182210ab9881cd314cb4a2a9d\\\", \\\"span_bytes\\\": [149325, 150387]}}, \\\"slot\\\": \\\"written-training-adapter\\\"}\", \"meaning\": \"Original per-slot same-case writer/read proof is preserved as history. The exact current whole-case source is token-equivalent across approved formatter lineage; no source-mode/role/grade/slot/cardinality/model-control change.\", \"preceding_authorized_source_refresh\": [{\"after\": \"193ce47ce73ed9e09c2643a32983e7ed5e99839b871e10f56b6210bd3316afcc\", \"authority\": \"H exact20 case-source refresh\", \"before\": \"e7bd8dbc55bf7d7e48a699c54fe52806a9d325e182210ab9881cd314cb4a2a9d\", \"identity_key\": \"mlx-gen-z-image|lib|mlx_gen_z_image|training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads\", \"packet_sha256\": \"e79555f1d5cbef8ff0d5647496b17728dfdd02f064c5b7895cf7ea2a634ce577\"}]}"
+          }
+        }
+      ],
+      "case_generated_inputs": true,
+      "reader_roles": {
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
     }
   },
   {

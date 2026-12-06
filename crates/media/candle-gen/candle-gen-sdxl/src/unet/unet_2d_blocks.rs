@@ -7,7 +7,7 @@ use candle_core::{Module, Result, Tensor, D};
 use candle_gen::train::lora::LoraLinear;
 use candle_nn as nn;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Downsample2D {
     conv: Option<Conv2d>,
     padding: usize,
@@ -50,6 +50,10 @@ impl Downsample2D {
         }
         Ok(())
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.conv.as_ref().map_or(0, Conv2d::base_weight_bytes)
+    }
 }
 
 impl Module for Downsample2D {
@@ -72,7 +76,7 @@ impl Module for Downsample2D {
 }
 
 // This does not support the conv-transpose mode.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Upsample2D {
     conv: Conv2d,
     span: tracing::Span,
@@ -94,6 +98,10 @@ impl Upsample2D {
         f: &mut dyn FnMut(&mut Conv2d) -> candle_gen::Result<()>,
     ) -> candle_gen::Result<()> {
         f(&mut self.conv)
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.conv.base_weight_bytes()
     }
 }
 
@@ -139,7 +147,7 @@ impl Default for UNetMidBlock2DCrossAttnConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UNetMidBlock2DCrossAttn {
     resnet: ResnetBlock2D,
     attn_resnets: Vec<(SpatialTransformer, ResnetBlock2D)>,
@@ -239,6 +247,16 @@ impl UNetMidBlock2DCrossAttn {
         Ok(())
     }
 
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        let mut total = self.resnet.base_weight_bytes();
+        for (attn, resnet) in &self.attn_resnets {
+            total = total
+                .saturating_add(attn.base_weight_bytes())
+                .saturating_add(resnet.base_weight_bytes());
+        }
+        total
+    }
+
     /// Visit every conv in the mid block (the lead resnet + each attention block's trailing resnet) for
     /// a conv-LoRA additive install (sc-11682).
     pub fn visit_conv_lora_mut(
@@ -310,7 +328,7 @@ impl Default for DownBlock2DConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DownBlock2D {
     resnets: Vec<ResnetBlock2D>,
     downsampler: Option<Downsample2D>,
@@ -400,6 +418,18 @@ impl DownBlock2D {
         Ok(())
     }
 
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        let mut total: u64 = self
+            .resnets
+            .iter()
+            .map(ResnetBlock2D::base_weight_bytes)
+            .sum();
+        if let Some(d) = &self.downsampler {
+            total = total.saturating_add(d.base_weight_bytes());
+        }
+        total
+    }
+
     /// Visit every conv in this down block (each resnet's convs + the optional downsampler conv) for a
     /// conv-LoRA additive install (sc-11682).
     pub fn visit_conv_lora_mut(
@@ -438,7 +468,7 @@ impl Default for CrossAttnDownBlock2DConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CrossAttnDownBlock2D {
     downblock: DownBlock2D,
     attentions: Vec<SpatialTransformer>,
@@ -537,6 +567,15 @@ impl CrossAttnDownBlock2D {
         Ok(())
     }
 
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        let attns: u64 = self
+            .attentions
+            .iter()
+            .map(SpatialTransformer::base_weight_bytes)
+            .sum();
+        self.downblock.base_weight_bytes().saturating_add(attns)
+    }
+
     /// Visit every conv in this down block (delegates to the wrapped `DownBlock2D`) for a conv-LoRA
     /// additive install (sc-11682).
     pub fn visit_conv_lora_mut(
@@ -602,7 +641,7 @@ impl Default for UpBlock2DConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UpBlock2D {
     pub resnets: Vec<ResnetBlock2D>,
     upsampler: Option<Upsample2D>,
@@ -699,6 +738,18 @@ impl UpBlock2D {
         Ok(())
     }
 
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        let mut total: u64 = self
+            .resnets
+            .iter()
+            .map(ResnetBlock2D::base_weight_bytes)
+            .sum();
+        if let Some(u) = &self.upsampler {
+            total = total.saturating_add(u.base_weight_bytes());
+        }
+        total
+    }
+
     /// Visit every conv in this up block (each resnet's convs + the optional upsampler conv) for a
     /// conv-LoRA additive install (sc-11682).
     pub fn visit_conv_lora_mut(
@@ -737,7 +788,7 @@ impl Default for CrossAttnUpBlock2DConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CrossAttnUpBlock2D {
     pub upblock: UpBlock2D,
     pub attentions: Vec<SpatialTransformer>,
@@ -833,6 +884,15 @@ impl CrossAttnUpBlock2D {
             attention.move_norms_to(device)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        let attns: u64 = self
+            .attentions
+            .iter()
+            .map(SpatialTransformer::base_weight_bytes)
+            .sum();
+        self.upblock.base_weight_bytes().saturating_add(attns)
     }
 
     /// Visit every conv in this up block (delegates to the wrapped `UpBlock2D`) for a conv-LoRA additive

@@ -305,6 +305,12 @@ struct StreamedIrisBlocks {
     pixel_depth: usize,
 }
 
+enum IrisBlockLoadMode {
+    Resident,
+    Deferred,
+    Streamed(PathBuf, String, usize),
+}
+
 enum IrisBlocks {
     Resident {
         blocks: Vec<Block>,
@@ -472,7 +478,15 @@ impl IrisDiT {
         device: &Device,
         quant: Option<BackboneQuant>,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, device, cfg.in_channels, quant, None)
+        Self::build(
+            w,
+            cfg,
+            compute,
+            device,
+            cfg.in_channels,
+            quant,
+            IrisBlockLoadMode::Resident,
+        )
     }
 
     /// Build a block-streamed [`IrisDiT`] that retains only the trunk front/tail and pixel head
@@ -502,7 +516,26 @@ impl IrisDiT {
             device,
             input_channels,
             quant,
-            Some((path.to_path_buf(), prefix.to_owned(), window_size.max(1))),
+            IrisBlockLoadMode::Streamed(path.to_path_buf(), prefix.to_owned(), window_size.max(1)),
+        )
+    }
+
+    /// [`Self::from_checkpoint`] loading only the always-resident trunk (no trunk or pixel blocks),
+    /// for 1-block-window streamed adapter training (`SW-7433`).
+    pub fn from_checkpoint_deferred(
+        w: &Checkpoint,
+        cfg: &ModelConfig,
+        compute: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::build(
+            w,
+            cfg,
+            compute,
+            device,
+            cfg.in_channels,
+            None,
+            IrisBlockLoadMode::Deferred,
         )
     }
 
@@ -516,16 +549,20 @@ impl IrisDiT {
         device: &Device,
         input_channels: usize,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, device, input_channels, None, None)
+        Self::build(
+            w,
+            cfg,
+            compute,
+            device,
+            input_channels,
+            None,
+            IrisBlockLoadMode::Resident,
+        )
     }
 
-    fn load_trunk_block(
-        l: &Loader<'_>,
-        cfg: &ModelConfig,
-        i: usize,
-        eps: f32,
-        gqa: bool,
-    ) -> Result<Block> {
+    fn load_trunk_block_inner(l: &Loader<'_>, cfg: &ModelConfig, i: usize) -> Result<Block> {
+        let eps = cfg.norm_eps as f32;
+        let gqa = cfg.num_kv_heads.is_some_and(|kv| kv != cfg.num_heads);
         let p = |name: &str| format!("blocks.{i}.{name}");
         let text_out = cfg.final_block_text == "keep" || i + 1 < cfg.depth;
         let bias = |name: &str| -> Result<Modulation> {
@@ -597,7 +634,8 @@ impl IrisDiT {
         }
     }
 
-    fn load_pixel_block(l: &Loader<'_>, cfg: &ModelConfig, i: usize, eps: f32) -> Result<PitBlock> {
+    fn load_pixel_block_inner(l: &Loader<'_>, cfg: &ModelConfig, i: usize) -> Result<PitBlock> {
+        let eps = cfg.norm_eps as f32;
         let p = |name: &str| format!("pixel_blocks.{i}.{name}");
         Ok(PitBlock {
             norm1: l.norm(&p("norm1"), eps)?,
@@ -618,7 +656,7 @@ impl IrisDiT {
         device: &Device,
         input_channels: usize,
         quant: Option<BackboneQuant>,
-        streamed: Option<(PathBuf, String, usize)>,
+        block_mode: IrisBlockLoadMode,
     ) -> Result<Self> {
         let held_before = w.resident_bytes();
         let l = Loader {
@@ -627,7 +665,6 @@ impl IrisDiT {
             quant,
         };
         let eps = cfg.norm_eps as f32;
-        let gqa = cfg.num_kv_heads.is_some_and(|kv| kv != cfg.num_heads);
         let core_img = l.linear("modulation_cores.adaln_img", true)?;
         let core_txt = if cfg.dual_depth > 0 {
             Some(l.linear("modulation_cores.adaln_txt", true)?)
@@ -663,28 +700,35 @@ impl IrisDiT {
             norm: l.norm("y_embedder.refiner.norm", eps)?,
         };
 
-        let is_streamed = streamed.is_some();
-        let blocks = if let Some((path, prefix, window_size)) = streamed {
-            IrisBlocks::Streamed(StreamedIrisBlocks {
-                path,
-                prefix,
-                quant,
-                window_size,
-                trunk_depth: cfg.depth,
-                pixel_depth: cfg.pixel.depth,
-            })
-        } else {
-            let mut trunk = Vec::with_capacity(cfg.depth);
-            for i in 0..cfg.depth {
-                trunk.push(Self::load_trunk_block(&l, cfg, i, eps, gqa)?);
+        let skip_block_key_check = !matches!(block_mode, IrisBlockLoadMode::Resident);
+        let blocks = match block_mode {
+            IrisBlockLoadMode::Streamed(path, prefix, window_size) => {
+                IrisBlocks::Streamed(StreamedIrisBlocks {
+                    path,
+                    prefix,
+                    quant,
+                    window_size,
+                    trunk_depth: cfg.depth,
+                    pixel_depth: cfg.pixel.depth,
+                })
             }
-            let mut pixel_blocks = Vec::with_capacity(cfg.pixel.depth);
-            for i in 0..cfg.pixel.depth {
-                pixel_blocks.push(Self::load_pixel_block(&l, cfg, i, eps)?);
-            }
-            IrisBlocks::Resident {
-                blocks: trunk,
-                pixel_blocks,
+            IrisBlockLoadMode::Deferred => IrisBlocks::Resident {
+                blocks: Vec::new(),
+                pixel_blocks: Vec::new(),
+            },
+            IrisBlockLoadMode::Resident => {
+                let mut trunk = Vec::with_capacity(cfg.depth);
+                for i in 0..cfg.depth {
+                    trunk.push(Self::load_trunk_block_inner(&l, cfg, i)?);
+                }
+                let mut pixel_blocks = Vec::with_capacity(cfg.pixel.depth);
+                for i in 0..cfg.pixel.depth {
+                    pixel_blocks.push(Self::load_pixel_block_inner(&l, cfg, i)?);
+                }
+                IrisBlocks::Resident {
+                    blocks: trunk,
+                    pixel_blocks,
+                }
             }
         };
 
@@ -712,7 +756,8 @@ impl IrisDiT {
             .unused_keys()
             .into_iter()
             .filter(|key| {
-                !is_streamed || (!key.starts_with("blocks.") && !key.starts_with("pixel_blocks."))
+                !skip_block_key_check
+                    || (!key.starts_with("blocks.") && !key.starts_with("pixel_blocks."))
             })
             .collect();
         if !unused.is_empty() {
@@ -1007,8 +1052,8 @@ impl IrisDiT {
             kv_heads: cfg.num_kv_heads.unwrap_or(cfg.num_heads),
         };
         match &self.blocks {
-            IrisBlocks::Resident { blocks, .. } => {
-                for i in 0..blocks.len() {
+            IrisBlocks::Resident { .. } => {
+                for i in 0..self.cfg.depth {
                     (s, y) =
                         hooks.trunk_block(self, i, &ctx, &s, &y, &core_img, core_txt.as_ref())?;
                 }
@@ -1018,8 +1063,6 @@ impl IrisDiT {
                 let stack_cfg =
                     BlockStackConfig::windowed(streamed.window_size).with_cancel_per_block(true);
                 let cancel = candle_gen::gen_core::CancelFlag::default();
-                let eps = cfg.norm_eps as f32;
-                let gqa = cfg.num_kv_heads.is_some_and(|kv| kv != cfg.num_heads);
                 let ((next_s, _next_y), _) = candle_gen::block_stack::run_streamed(
                     &stack,
                     &self.device,
@@ -1045,7 +1088,7 @@ impl IrisDiT {
                             compute: self.compute,
                             quant: streamed.quant,
                         };
-                        Self::load_trunk_block(&loader, cfg, index, eps, gqa)
+                        Self::load_trunk_block_inner(&loader, cfg, index)
                     },
                     |blk, (s_state, y_state), _kv, _bctx| {
                         self.run_trunk_block_ref(
@@ -1094,8 +1137,8 @@ impl IrisDiT {
             n_patches,
         };
         match &self.blocks {
-            IrisBlocks::Resident { pixel_blocks, .. } => {
-                for i in 0..pixel_blocks.len() {
+            IrisBlocks::Resident { .. } => {
+                for i in 0..self.cfg.pixel.depth {
                     pixels = hooks.pixel_block(self, i, &pctx, &pixels, &s_cond)?;
                 }
             }
@@ -1104,7 +1147,6 @@ impl IrisDiT {
                 let stack_cfg =
                     BlockStackConfig::windowed(streamed.window_size).with_cancel_per_block(true);
                 let cancel = candle_gen::gen_core::CancelFlag::default();
-                let eps = cfg.norm_eps as f32;
                 let (next_pixels, _) = candle_gen::block_stack::run_streamed(
                     &stack,
                     &self.device,
@@ -1130,7 +1172,7 @@ impl IrisDiT {
                             compute: self.compute,
                             quant: streamed.quant,
                         };
-                        Self::load_pixel_block(&loader, cfg, index, eps)
+                        Self::load_pixel_block_inner(&loader, cfg, index)
                     },
                     |blk, state, _kv, _bctx| {
                         self.pit(
@@ -1463,7 +1505,101 @@ impl IrisDiT {
             ctx.n_patches,
         )
     }
+
+    /// Load a single trunk block `i` from a 1-block [`Checkpoint`] (`SW-7433`).
+    pub fn load_trunk_block(
+        w: &Checkpoint,
+        cfg: &ModelConfig,
+        compute: DType,
+        i: usize,
+    ) -> Result<TrunkBlock> {
+        let l = Loader {
+            weights: w,
+            compute,
+            quant: None,
+        };
+        Ok(TrunkBlock(Self::load_trunk_block_inner(&l, cfg, i)?))
+    }
+
+    /// Load a single pixel block `i` from a 1-block [`Checkpoint`] (`SW-7433`).
+    pub fn load_pixel_block(
+        w: &Checkpoint,
+        cfg: &ModelConfig,
+        compute: DType,
+        i: usize,
+    ) -> Result<PixelBlock> {
+        let l = Loader {
+            weights: w,
+            compute,
+            quant: None,
+        };
+        Ok(PixelBlock(Self::load_pixel_block_inner(&l, cfg, i)?))
+    }
+
+    /// Run a caller-staged [`TrunkBlock`] (`SW-7433`).
+    pub fn run_external_trunk_block(
+        &self,
+        blk: &TrunkBlock,
+        ctx: &TrunkCtx,
+        s: &Tensor,
+        y: &Tensor,
+        core_img: &Tensor,
+        core_txt: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        match &blk.0 {
+            Block::Dual(b) => {
+                let core_txt = core_txt.ok_or_else(|| {
+                    Error::Msg("iris: a dual-stream block needs the text modulation core".into())
+                })?;
+                self.dual(
+                    b,
+                    s,
+                    y,
+                    core_img,
+                    core_txt,
+                    &ctx.rope_img,
+                    &ctx.rope_txt,
+                    ctx.heads,
+                    ctx.kv_heads,
+                )
+            }
+            Block::Single(b) => self.single(
+                b,
+                s,
+                y,
+                core_img,
+                &ctx.rope_img,
+                &ctx.rope_txt,
+                ctx.heads,
+                ctx.kv_heads,
+            ),
+        }
+    }
+
+    /// Run a caller-staged [`PixelBlock`] (`SW-7433`).
+    pub fn run_external_pixel_block(
+        &self,
+        blk: &PixelBlock,
+        ctx: &PixelCtx,
+        pixels: &Tensor,
+        s_cond: &Tensor,
+    ) -> Result<Tensor> {
+        self.pit(
+            &blk.0,
+            pixels,
+            s_cond,
+            &ctx.rope_pix,
+            ctx.batch,
+            ctx.n_patches,
+        )
+    }
 }
+
+/// Opaque single trunk block staged on demand during 1-block-window training (`SW-7433`).
+pub struct TrunkBlock(Block);
+
+/// Opaque single pixel block staged on demand during 1-block-window training (`SW-7433`).
+pub struct PixelBlock(PitBlock);
 
 #[cfg(test)]
 mod tests {

@@ -193,6 +193,8 @@ pub struct LtxTrainer {
     text_encoder: Option<TrainingTextEncoder>,
     vae: LtxVideoVae,
     transformer: TrainingTransformer,
+    /// Backing safetensors source for lazy 1-block-window transformer block streaming (`SW-7433`).
+    transformer_source: Option<mlx_gen::train::block_swap::LazyBlockWeights>,
     cfg: LtxConfig,
 }
 

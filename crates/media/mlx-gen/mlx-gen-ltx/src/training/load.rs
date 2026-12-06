@@ -78,7 +78,11 @@ pub(super) fn load_weights_25(spec: &LoadSpec) -> Result<LtxTrainer> {
     ensure_ltx25_training_tier(split)?;
     let cfg = LtxConfig::from_bundle(&bundle)?;
     let vae_cfg = LtxVaeConfig::from_bundle(&bundle, LtxComponent::ConvVideoVae)?;
-    let transformer_w = Weights::from_file(bundle.require(LtxComponent::Transformer)?.path())?;
+    let transformer_path = bundle
+        .require(LtxComponent::Transformer)?
+        .path()
+        .to_path_buf();
+    let transformer_w = Weights::from_file(&transformer_path)?;
     let video_w = Weights::from_file(bundle.require(LtxComponent::ConvVideoVae)?.path())?;
     let connector_path = bundle
         .require(LtxComponent::Transformer)?
@@ -128,6 +132,9 @@ pub(super) fn load_weights_25(spec: &LoadSpec) -> Result<LtxTrainer> {
         text_encoder: Some(TrainingTextEncoder::Gemma4(text_encoder)),
         vae,
         transformer: TrainingTransformer::Ltx25(transformer),
+        transformer_source: Some(mlx_gen::train::block_swap::LazyBlockWeights::from_file(
+            transformer_path,
+        )),
         cfg,
     })
 }
@@ -156,7 +163,8 @@ pub(super) fn load_trainer_from_dir(
     let gemma_w = Weights::from_dir(&gemma_dir)?;
     let gemma_quant = crate::model::resolve_gemma_quant(&gemma_dir)?;
     let connector_w = Weights::from_file(root.join("connector.safetensors"))?;
-    let transformer_w = Weights::from_file(root.join("transformer.safetensors"))?;
+    let transformer_path = root.join("transformer.safetensors");
+    let transformer_w = Weights::from_file(&transformer_path)?;
     let vae_dec_w = Weights::from_file(root.join("vae_decoder.safetensors"))?;
     let vae_enc_w = Weights::from_file(root.join("vae_encoder.safetensors"))?;
 
@@ -197,6 +205,9 @@ pub(super) fn load_trainer_from_dir(
         text_encoder: Some(TrainingTextEncoder::Gemma3(text_encoder)),
         vae,
         transformer: TrainingTransformer::Ltx23(transformer),
+        transformer_source: Some(mlx_gen::train::block_swap::LazyBlockWeights::from_file(
+            transformer_path,
+        )),
         cfg,
     })
 }

@@ -451,6 +451,14 @@ pub struct Linear {
 }
 
 impl Linear {
+    pub(crate) fn from_adapted(inner: AdaptableLinear, compute: Dtype) -> Self {
+        Self {
+            inner,
+            compute,
+            in_pad: 0,
+        }
+    }
+
     pub fn forward(&self, x: &Array) -> Result<Array> {
         let x = x.as_dtype(self.compute)?;
         if self.in_pad > 0 {

@@ -144,6 +144,12 @@ impl MlpEmbed {
         self.linear_2.forward(&self.linear_1.forward(&x)?.silu()?)
     }
 
+    fn base_weight_bytes(&self) -> u64 {
+        self.linear_1
+            .base_weight_bytes()
+            .saturating_add(self.linear_2.base_weight_bytes())
+    }
+
     /// Visit the two embedder projections (`{prefix}.linear_1`, `{prefix}.linear_2`) — sc-11105.
     fn visit_adaptable_mut(
         &mut self,
@@ -202,6 +208,12 @@ impl CombinedTimestepTextEmbed {
         let t_emb = self.timestep.forward(&sin)?;
         let p_emb = self.text.forward(&pooled.to_dtype(DType::F32)?)?;
         t_emb + p_emb
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.timestep
+            .base_weight_bytes()
+            .saturating_add(self.text.base_weight_bytes())
     }
 }
 
@@ -285,6 +297,11 @@ impl PatchEmbed {
         let x = x.broadcast_add(&pos)?;
         Ok((x.reshape((b, h * w, self.inner))?, h, w))
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        candle_gen::train::block_swap::conv2d_bytes(&self.proj)
+            .saturating_add(candle_gen::train::block_swap::tensor_bytes(&self.pos_embed))
+    }
 }
 
 /// AdaLN-Zero: `silu(temb) -> linear -> n_chunks × [B,1,inner]`. The image norm uses 6 chunks; the
@@ -332,6 +349,21 @@ impl AdaLayerNormZero {
         (0..self.n_chunks)
             .map(|i| m.narrow(D::Minus1, i * inner, inner))
             .collect()
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.linear.base_weight_bytes()
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.linear.offload_frozen_base_to_host()
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            linear: self.linear.copy_base_to_device(device)?,
+            n_chunks: self.n_chunks,
+        })
     }
 }
 
@@ -610,6 +642,84 @@ impl JointAttention {
         };
         Ok((img_out, txt_out))
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        use candle_gen::train::block_swap::rms_norm_bytes;
+        self.to_q
+            .base_weight_bytes()
+            .saturating_add(self.to_k.base_weight_bytes())
+            .saturating_add(self.to_v.base_weight_bytes())
+            .saturating_add(self.to_out.base_weight_bytes())
+            .saturating_add(self.add_q.base_weight_bytes())
+            .saturating_add(self.add_k.base_weight_bytes())
+            .saturating_add(self.add_v.base_weight_bytes())
+            .saturating_add(
+                self.to_add_out
+                    .as_ref()
+                    .map_or(0, QLinear::base_weight_bytes),
+            )
+            .saturating_add(self.norm_q.as_ref().map_or(0, rms_norm_bytes))
+            .saturating_add(self.norm_k.as_ref().map_or(0, rms_norm_bytes))
+            .saturating_add(self.norm_added_q.as_ref().map_or(0, rms_norm_bytes))
+            .saturating_add(self.norm_added_k.as_ref().map_or(0, rms_norm_bytes))
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.qkv_pack = None;
+        self.added_qkv_pack = None;
+        self.to_q.offload_frozen_base_to_host()?;
+        self.to_k.offload_frozen_base_to_host()?;
+        self.to_v.offload_frozen_base_to_host()?;
+        self.to_out.offload_frozen_base_to_host()?;
+        self.add_q.offload_frozen_base_to_host()?;
+        self.add_k.offload_frozen_base_to_host()?;
+        self.add_v.offload_frozen_base_to_host()?;
+        if let Some(p) = &mut self.to_add_out {
+            p.offload_frozen_base_to_host()?;
+        }
+        self.migrate_norms_to(&Device::Cpu)
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            qkv_pack: None,
+            added_qkv_pack: None,
+            to_q: self.to_q.copy_base_to_device(device)?,
+            to_k: self.to_k.copy_base_to_device(device)?,
+            to_v: self.to_v.copy_base_to_device(device)?,
+            to_out: self.to_out.copy_base_to_device(device)?,
+            add_q: self.add_q.copy_base_to_device(device)?,
+            add_k: self.add_k.copy_base_to_device(device)?,
+            add_v: self.add_v.copy_base_to_device(device)?,
+            to_add_out: self
+                .to_add_out
+                .as_ref()
+                .map(|p| p.copy_base_to_device(device))
+                .transpose()?,
+            norm_q: self
+                .norm_q
+                .as_ref()
+                .map(|n| rms_norm_to(n, RMS_EPS, device))
+                .transpose()?,
+            norm_k: self
+                .norm_k
+                .as_ref()
+                .map(|n| rms_norm_to(n, RMS_EPS, device))
+                .transpose()?,
+            norm_added_q: self
+                .norm_added_q
+                .as_ref()
+                .map(|n| rms_norm_to(n, RMS_EPS, device))
+                .transpose()?,
+            norm_added_k: self
+                .norm_added_k
+                .as_ref()
+                .map(|n| rms_norm_to(n, RMS_EPS, device))
+                .transpose()?,
+            heads: self.heads,
+            head_dim: self.head_dim,
+        })
+    }
 }
 
 /// The **MMDiT-X** second attention (`attn2`): an image-token-ONLY self-attention (diffusers
@@ -724,6 +834,51 @@ impl SelfAttention {
         let o = attention(&q, &k, &v, hd, scores_budget)?; // [B, img_seq, inner]
         self.to_out.forward(&o)
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        use candle_gen::train::block_swap::rms_norm_bytes;
+        self.to_q
+            .base_weight_bytes()
+            .saturating_add(self.to_k.base_weight_bytes())
+            .saturating_add(self.to_v.base_weight_bytes())
+            .saturating_add(self.to_out.base_weight_bytes())
+            .saturating_add(self.norm_q.as_ref().map_or(0, rms_norm_bytes))
+            .saturating_add(self.norm_k.as_ref().map_or(0, rms_norm_bytes))
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.qkv_pack = None;
+        self.to_q.offload_frozen_base_to_host()?;
+        self.to_k.offload_frozen_base_to_host()?;
+        self.to_v.offload_frozen_base_to_host()?;
+        self.to_out.offload_frozen_base_to_host()?;
+        for rn in [&mut self.norm_q, &mut self.norm_k].into_iter().flatten() {
+            *rn = rms_norm_to(rn, RMS_EPS, &Device::Cpu)?;
+        }
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            qkv_pack: None,
+            to_q: self.to_q.copy_base_to_device(device)?,
+            to_k: self.to_k.copy_base_to_device(device)?,
+            to_v: self.to_v.copy_base_to_device(device)?,
+            to_out: self.to_out.copy_base_to_device(device)?,
+            norm_q: self
+                .norm_q
+                .as_ref()
+                .map(|n| rms_norm_to(n, RMS_EPS, device))
+                .transpose()?,
+            norm_k: self
+                .norm_k
+                .as_ref()
+                .map(|n| rms_norm_to(n, RMS_EPS, device))
+                .transpose()?,
+            heads: self.heads,
+            head_dim: self.head_dim,
+        })
+    }
 }
 
 /// GELU feed-forward (diffusers `FeedForward` with `gelu` activation): `proj -> gelu -> out`.
@@ -773,6 +928,25 @@ impl FeedForward {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.out.forward(&self.proj.forward(x)?.gelu()?)
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.proj
+            .base_weight_bytes()
+            .saturating_add(self.out.base_weight_bytes())
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.proj.offload_frozen_base_to_host()?;
+        self.out.offload_frozen_base_to_host()?;
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            proj: self.proj.copy_base_to_device(device)?,
+            out: self.out.copy_base_to_device(device)?,
+        })
     }
 }
 
@@ -981,6 +1155,60 @@ impl JointBlock {
     }
 }
 
+impl candle_gen::train::block_swap::SwappableBlock for JointBlock {
+    fn base_weight_bytes(&self) -> u64 {
+        self.norm1
+            .base_weight_bytes()
+            .saturating_add(self.norm1_context.base_weight_bytes())
+            .saturating_add(self.attn.base_weight_bytes())
+            .saturating_add(
+                self.attn2
+                    .as_ref()
+                    .map_or(0, SelfAttention::base_weight_bytes),
+            )
+            .saturating_add(self.ff.base_weight_bytes())
+            .saturating_add(
+                self.ff_context
+                    .as_ref()
+                    .map_or(0, FeedForward::base_weight_bytes),
+            )
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        self.norm1.offload_base_to_host()?;
+        self.norm1_context.offload_base_to_host()?;
+        self.attn.offload_base_to_host()?;
+        if let Some(a2) = &mut self.attn2 {
+            a2.offload_base_to_host()?;
+        }
+        self.ff.offload_base_to_host()?;
+        if let Some(ffc) = &mut self.ff_context {
+            ffc.offload_base_to_host()?;
+        }
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> candle_gen::Result<Self> {
+        Ok(Self {
+            norm1: self.norm1.stage_to_device(device)?,
+            norm1_context: self.norm1_context.stage_to_device(device)?,
+            attn: self.attn.stage_to_device(device)?,
+            attn2: self
+                .attn2
+                .as_ref()
+                .map(|a2| a2.stage_to_device(device))
+                .transpose()?,
+            ff: self.ff.stage_to_device(device)?,
+            ff_context: self
+                .ff_context
+                .as_ref()
+                .map(|ffc| ffc.stage_to_device(device))
+                .transpose()?,
+            context_pre_only: self.context_pre_only,
+        })
+    }
+}
+
 /// AdaLayerNormContinuous output head (the diffusers `norm_out`): `emb = linear(silu(temb))`, then
 /// `scale, shift = emb.chunk(2)` — **scale is the first half, shift the second** — and the result is
 /// `(1 + scale)·LN(x) + shift`. This chunk order is the one diffusers `AdaLayerNormContinuous` uses
@@ -1028,6 +1256,10 @@ impl AdaLayerNormContinuous {
         let scale = emb.narrow(D::Minus1, 0, inner)?;
         let shift = emb.narrow(D::Minus1, inner, inner)?;
         ln_modulate(x, &scale, &shift)
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.linear.base_weight_bytes()
     }
 }
 
@@ -1392,6 +1624,140 @@ impl Sd3Transformer {
         let img = self.norm_out.forward(&img, &temb)?;
         let img = self.proj_out.forward(&img)?; // [B, h*w, patch_dim]
         Ok(self.unpatchify(&img, h, w)?)
+    }
+
+    /// Frozen trunk (non-swapped) weight bytes for `SW-7433` block-residency planning.
+    pub fn trunk_weight_bytes(&self) -> u64 {
+        self.pos_embed
+            .base_weight_bytes()
+            .saturating_add(self.time_text_embed.base_weight_bytes())
+            .saturating_add(self.context_embedder.base_weight_bytes())
+            .saturating_add(self.norm_out.base_weight_bytes())
+            .saturating_add(self.proj_out.base_weight_bytes())
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    pub fn block_residency_plan(
+        &self,
+        cfg: &candle_gen::gen_core::TrainingConfig,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> candle_gen::Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        candle_gen::train::block_swap::plan_swappable_blocks(
+            &self.blocks,
+            cfg,
+            self.trunk_weight_bytes(),
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    /// Offload frozen joint-block base weights to host (`Device::Cpu`), keeping trainable adapter
+    /// `Var`s resident on device (`SW-7433`).
+    pub fn offload_blocks_to_host(&mut self) -> candle_gen::Result<u64> {
+        candle_gen::train::block_swap::offload_blocks_to_host(&mut self.blocks)
+    }
+
+    /// Per-block gradient-checkpointed backward with optional 1-block-window streaming (`SW-7433`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn checkpointed_backward_with_residency(
+        &self,
+        latent: &Tensor,
+        context: &Tensor,
+        pooled: &Tensor,
+        timesteps: &Tensor,
+        residency: gen_core_train::block_residency::ResolvedBlockResidency,
+        vars: &[candle_gen::candle_core::Var],
+        compute_loss: impl Fn(&Tensor) -> candle_gen::Result<Tensor>,
+    ) -> candle_gen::Result<(
+        f32,
+        candle_gen::candle_core::backprop::GradStore,
+        candle_gen::train::block_swap::BlockSwapDiagnostics,
+    )> {
+        use candle_gen::train::block_swap::{
+            checkpointed_backward_with_block_swap, HostBlockWindow,
+        };
+        use candle_gen::train::gradient_checkpoint::Segment;
+
+        let temb = self.time_text_embed.forward(timesteps, pooled)?;
+        let (img0, h, w) = self.pos_embed.forward(latent)?;
+        let txt0 = if let Some((_, base_id)) = self
+            .prepared_context_ids
+            .iter()
+            .find(|(id, _)| *id == context.id())
+        {
+            if self.context_embedder.is_adapted()
+                || self.context_embedder.dense_base().map(|b| b.weight().id()) != Some(*base_id)
+            {
+                return Err(candle_gen::CandleError::Msg(
+                    "prepared SD3 context invalidated by context embedder change".into(),
+                ));
+            }
+            candle_gen::train::profile::cohort_reuse("sd3:frozen-context-storage-hit");
+            context.to_dtype(img0.dtype())?
+        } else {
+            self.context_embedder
+                .forward(&context.to_dtype(img0.dtype())?)?
+        };
+
+        let window = HostBlockWindow::new(&self.blocks, latent.device().clone(), residency);
+        let mut segments: Vec<Segment<'_>> = Vec::with_capacity(self.blocks.len() + 1);
+        for i in 0..self.blocks.len() {
+            let window = &window;
+            segments.push(Box::new(move |state: &[Tensor]| {
+                let block = window
+                    .stage_block(i)
+                    .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                let (next_img, next_txt) = block.forward(
+                    &state[0],
+                    &state[1],
+                    &state[2],
+                    candle_gen::ATTN_SCORES_BUDGET,
+                )?;
+                Ok(vec![next_img, next_txt, state[2].clone()])
+            }));
+        }
+        segments.push(Box::new(|state: &[Tensor]| {
+            let img = self.norm_out.forward(&state[0], &state[2])?;
+            let img = self.proj_out.forward(&img)?;
+            let pred = self.unpatchify(&img, h, w)?;
+            let loss = compute_loss(&pred)
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            Ok(vec![loss])
+        }));
+
+        let (loss, mut grads, input_cotangents, diag) = checkpointed_backward_with_block_swap(
+            &window,
+            &segments,
+            &[img0.clone(), txt0.clone(), temb.clone()],
+            vars,
+        )?;
+
+        // Stitch cotangents back into upstream trunk embedders if any trunk linear was adapted.
+        let mut upstream_terms: Vec<Tensor> = Vec::new();
+        for (tensor, cot) in [&img0, &txt0, &temb].into_iter().zip(&input_cotangents) {
+            if tensor.track_op() {
+                upstream_terms.push(tensor.mul(&cot.detach())?.sum_all()?);
+            }
+        }
+        if let Some(first) = upstream_terms
+            .into_iter()
+            .reduce(|acc, t| acc.add(&t).unwrap())
+        {
+            let up_grads = first.backward()?;
+            for v in vars {
+                if let Some(g) = up_grads.get(v.as_tensor()) {
+                    if let Some(existing) = grads.get(v.as_tensor()) {
+                        let sum = existing.add(g)?;
+                        grads.insert(v.as_tensor(), sum);
+                    } else {
+                        grads.insert(v.as_tensor(), g.clone());
+                    }
+                }
+            }
+        }
+
+        Ok((loss, grads, diag))
     }
 }
 

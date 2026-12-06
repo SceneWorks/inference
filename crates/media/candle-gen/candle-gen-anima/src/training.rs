@@ -128,11 +128,6 @@ impl Trainer for AnimaTrainer {
                 "anima candle trainer does not yet support resume".into(),
             ));
         }
-        if req.config.gradient_checkpointing {
-            return Err(gen_core::Error::Unsupported(
-                "anima candle trainer does not yet support gradient checkpointing".into(),
-            ));
-        }
         if flow_match::parse_compute_dtype(&req.config.train_dtype) != DType::BF16 {
             return Err(gen_core::Error::Unsupported(format!(
                 "anima candle trainer runs its dense base at bf16; train_dtype '{}' is unsupported",
@@ -332,6 +327,71 @@ fn compute_step_loss_grads_with_rope(
     let (loss, losses) = combine_terms(diffusion, aux_term)?;
     let grads = loss.backward()?;
     Ok((losses, grads))
+}
+
+/// Checkpointed (and optionally 1-block-window streamed) micro-step (`SW-7433`).
+/// Threads `encoder` explicitly through every block segment so `llm_adapter` receives exact
+/// cotangents across all blocks.
+#[allow(clippy::too_many_arguments)]
+fn compute_step_loss_grads_checkpointed(
+    dit: &CosmosDiT,
+    conditioner: &AnimaTextConditioner,
+    x0: &Tensor,
+    source: &Tensor,
+    target_ids: &Tensor,
+    sigma: f64,
+    noise: &Tensor,
+    mask_weight: Option<&Tensor>,
+    mae: bool,
+    dtype: DType,
+    aux: Option<&AuxStep<'_>>,
+    residency: gen_core_train::block_residency::ResolvedBlockResidency,
+    vars: &[candle_gen::candle_core::Var],
+) -> Result<(
+    f32,
+    GradStore,
+    candle_gen::train::block_swap::BlockSwapDiagnostics,
+)> {
+    let device = x0.device();
+    let (x_t, target) = flow_match::build_batch(x0, noise, sigma)?;
+    let encoder = conditioner.forward(source, target_ids, dtype)?;
+    let sigma_tensor = Tensor::new(&[sigma as f32], device)?.to_dtype(dtype)?;
+    let compute_latent = x_t.to_dtype(dtype)?;
+    let (diffusion_on, aux_on) = step_terms(aux);
+    let x_t_f32 = x_t.to_dtype(DType::F32)?;
+    dit.checkpointed_backward_with_residency(
+        &compute_latent,
+        &sigma_tensor,
+        &encoder,
+        dtype,
+        residency,
+        vars,
+        |prediction| {
+            let prediction = prediction.to_dtype(DType::F32)?;
+            let diffusion = if diffusion_on {
+                Some(weighted_velocity_loss(
+                    &prediction,
+                    &target,
+                    mask_weight,
+                    mae,
+                )?)
+            } else {
+                None
+            };
+            let aux_term = match aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 {
+                        sigma: sigma as f32,
+                    }
+                    .recover_x0(&x_t_f32, &prediction)?;
+                    a.aux_loss(&latent_frames_nchw(&x0_hat)?)?
+                }
+                _ => None,
+            };
+            let (loss, _) = combine_terms(diffusion, aux_term)?;
+            Ok(loss)
+        },
+    )
 }
 
 /// A cached `[B, C, T, h, w]` latent (`T = 1` for a still) as the decoder's NCHW batch
@@ -598,6 +658,19 @@ impl AnimaTrainer {
                 .map(|entry| (&entry.1, &entry.2))
                 .collect::<Vec<_>>(),
         )?;
+        let budget = flow_match::device_training_budget_bytes(device, LABEL);
+        let edge = bucket_edges(cfg).iter().copied().max().unwrap_or(0);
+        let aux_bytes = candle_gen_perceptual::perceptual_footprint(
+            cfg,
+            &anima_decoder(),
+            candle_gen_perceptual::AuxGeometry::image(edge, cache.len()),
+        );
+        let residency_plan =
+            dit.block_residency_plan(cfg, geometry_bytes.saturating_add(aux_bytes), Some(budget))?;
+        let residency = residency_plan.residency;
+        if residency.is_streamed() {
+            dit.offload_blocks_to_host()?;
+        }
         let accum = cfg.gradient_accumulation.max(1);
         let weight_decay = flow_match::effective_weight_decay(cfg);
         let mut opt = TrainOptimizer::from_config(
@@ -654,23 +727,44 @@ impl AnimaTrainer {
                 flow_match::noise_seed(cfg.seed, step),
                 device,
             )?;
-            let (losses, grads) = compute_step_loss_grads(
-                &dit,
-                &conditioner,
-                x0,
-                source,
-                target_ids,
-                sigma,
-                &noise,
-                mask_weight.as_ref(),
-                flow_match::is_mae(cfg),
-                dtype,
-                aux.as_ref(),
-            )?;
+            let (losses_total, grads) = if cfg.gradient_checkpointing || residency.is_streamed() {
+                let (loss_val, grads, _) = compute_step_loss_grads_checkpointed(
+                    &dit,
+                    &conditioner,
+                    x0,
+                    source,
+                    target_ids,
+                    sigma,
+                    &noise,
+                    mask_weight.as_ref(),
+                    flow_match::is_mae(cfg),
+                    dtype,
+                    aux.as_ref(),
+                    residency,
+                    &set.vars,
+                )?;
+                (loss_val, grads)
+            } else {
+                let (losses, grads) = compute_step_loss_grads(
+                    &dit,
+                    &conditioner,
+                    x0,
+                    source,
+                    target_ids,
+                    sigma,
+                    &noise,
+                    mask_weight.as_ref(),
+                    flow_match::is_mae(cfg),
+                    dtype,
+                    aux.as_ref(),
+                )?;
+                (losses.total, grads)
+            };
             // The existing four-update manual case proves adoption and numerical
             // equivalence in its excluded warmup, with no reference optimizer update.
             #[cfg(feature = "model-inference-proof")]
-            if step == 1 && candle_gen::train::profile::cohort_active() {
+            if step == 1 && candle_gen::train::profile::cohort_active() && !residency.is_streamed()
+            {
                 let (reference, reference_grads) = compute_step_loss_grads_with_rope(
                     &dit,
                     &conditioner,
@@ -685,7 +779,7 @@ impl AnimaTrainer {
                     aux.as_ref(),
                     false,
                 )?;
-                if !reference.total.is_finite() || (losses.total - reference.total).abs() > 1e-5 {
+                if !reference.total.is_finite() || (losses_total - reference.total).abs() > 1e-5 {
                     return Err(CandleError::Msg(
                         "anima: prepared/fallback RoPE loss mismatch".into(),
                     ));
@@ -707,9 +801,9 @@ impl AnimaTrainer {
                     }
                     max_error = max_error.max(error);
                 }
-                eprintln!("ANIMA_ROPE_PARITY dtype={dtype:?} loss_error={} max_gradient_error={max_error} reference_optimizer_updates=0", (losses.total - reference.total).abs());
+                eprintln!("ANIMA_ROPE_PARITY dtype={dtype:?} loss_error={} max_gradient_error={max_error} reference_optimizer_updates=0", (losses_total - reference.total).abs());
             }
-            last_loss = losses.total;
+            last_loss = losses_total;
             accumulate_grads(&mut accumulated, grads, &set.vars)?;
             if step.is_multiple_of(accum) {
                 flow_match::apply_update(
@@ -897,7 +991,7 @@ mod tests {
         let trainer = trainer();
         let mut checkpointed = request();
         checkpointed.config.gradient_checkpointing = true;
-        assert!(trainer.validate(&checkpointed).is_err());
+        assert!(trainer.validate(&checkpointed).is_ok());
 
         let mut conditioned = request();
         conditioned.items[0].control_image_path = Some("/control.png".into());
@@ -1481,5 +1575,147 @@ mod depth_anchoring_tests {
             .unwrap()
             .to_string();
         assert!(err.contains("TAEW2.1"), "{err}");
+    }
+
+    #[test]
+    fn block_residency_planner_accounts_for_anima_1_block_plus_trunk() {
+        use candle_gen::gen_core::TrainerBlockResidency;
+        use gen_core_train::block_residency::{
+            ResolvedBlockResidency, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+        };
+
+        let f = fixture();
+        let trunk = f.dit.trunk_weight_bytes();
+        assert!(trunk > 0);
+
+        let mut cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            block_residency: TrainerBlockResidency::Auto,
+            ..Default::default()
+        };
+        let resident = f
+            .dit
+            .block_residency_plan(&cfg, 1024, Some(100_000_000))
+            .unwrap();
+        assert_eq!(resident.residency, ResolvedBlockResidency::Resident);
+        assert_eq!(resident.window_blocks, f.dit.config().num_layers);
+
+        let tight = resident.resident_estimated_device_bytes.saturating_sub(1);
+        let auto_streamed = f.dit.block_residency_plan(&cfg, 1024, Some(tight)).unwrap();
+        assert_eq!(
+            auto_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(auto_streamed.window_blocks, 1);
+        assert_eq!(
+            auto_streamed.peak_device_weight_bytes,
+            trunk + auto_streamed.max_block_weight_bytes
+        );
+
+        cfg.model_options.insert(
+            MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+            serde_json::Value::Bool(true),
+        );
+        let opt_streamed = f
+            .dit
+            .block_residency_plan(&cfg, 1024, Some(100_000_000))
+            .unwrap();
+        assert_eq!(
+            opt_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(
+            opt_streamed.peak_device_weight_bytes,
+            trunk + opt_streamed.max_block_weight_bytes
+        );
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        use gen_core_train::block_residency::ResolvedBlockResidency;
+
+        let res = fixture();
+        let mut str_f = fixture();
+        str_f.dit.offload_blocks_to_host().unwrap();
+
+        let (loss_res, grads_res, diag_res) = compute_step_loss_grads_checkpointed(
+            &res.dit,
+            &res.cond,
+            &res.x0,
+            &res.source,
+            &res.ids,
+            0.4,
+            &res.noise,
+            None,
+            false,
+            DType::F32,
+            None,
+            ResolvedBlockResidency::Resident,
+            &res.set.vars,
+        )
+        .unwrap();
+        assert_eq!(diag_res.block_stages, 0);
+
+        let (loss_str, grads_str, diag_str) = compute_step_loss_grads_checkpointed(
+            &str_f.dit,
+            &str_f.cond,
+            &str_f.x0,
+            &str_f.source,
+            &str_f.ids,
+            0.4,
+            &str_f.noise,
+            None,
+            false,
+            DType::F32,
+            None,
+            ResolvedBlockResidency::Streamed1Block,
+            &str_f.set.vars,
+        )
+        .unwrap();
+        assert_eq!(diag_str.peak_live_blocks, 1);
+        assert_eq!(diag_str.block_stages, 2 * str_f.dit.config().num_layers);
+        assert_eq!(diag_str.teardown_syncs, 1);
+        assert!(
+            (loss_res - loss_str).abs() <= 1e-5,
+            "loss mismatch: resident={loss_res} streamed={loss_str}"
+        );
+        let mut saw_llm_adapter = false;
+        for ((name, vr), (_, vs)) in res.set.named_vars().into_iter().zip(str_f.set.named_vars()) {
+            if name.contains("llm_adapter") {
+                saw_llm_adapter = true;
+            }
+            let gr = grads_res
+                .get(vr.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let gs = grads_str
+                .get(vs.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let max_diff = gr
+                .iter()
+                .zip(&gs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_diff <= 1e-5,
+                "grad mismatch for {name}: max_diff={max_diff}"
+            );
+        }
+        assert!(
+            saw_llm_adapter,
+            "parity test must cover llm_adapter conditioner gradients"
+        );
+        #[cfg(feature = "model-inference-proof")]
+        eprintln!(
+            "MODEL_INFERENCE_BODY_COMPLETED training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
     }
 }

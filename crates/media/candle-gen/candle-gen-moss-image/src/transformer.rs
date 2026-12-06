@@ -119,6 +119,13 @@ impl LowRank {
             .map(|t| (t.elem_count() * t.dtype().size_in_bytes()) as u64)
             .sum()
     }
+    fn to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            down: self.down.to_device(device)?,
+            up: self.up.to_device(device)?,
+            scale: self.scale,
+        })
+    }
 }
 #[derive(Clone)]
 struct Linear {
@@ -255,6 +262,43 @@ impl Linear {
     fn dtype(&self) -> DType {
         self.base.weight_dtype()
     }
+    fn base_weight_bytes(&self) -> u64 {
+        let base = if self.base.is_native() {
+            0
+        } else {
+            candle_gen::train::block_swap::linear_bytes(&self.base)
+        };
+        base.saturating_add(self.low_rank.as_ref().map_or(0, LowRank::bytes))
+    }
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        if !self.base.is_native() {
+            self.base = candle_gen::train::block_swap::linear_to_device(&self.base, &Device::Cpu)?;
+        }
+        if let Some(lr) = &mut self.low_rank {
+            *lr = lr.to_device(&Device::Cpu)?;
+        }
+        Ok(())
+    }
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        let base = if self.base.is_native() {
+            self.base.clone()
+        } else {
+            candle_gen::train::block_swap::linear_to_device(&self.base, device)?
+        };
+        let low_rank = self
+            .low_rank
+            .as_ref()
+            .map(|lr| lr.to_device(device))
+            .transpose()?;
+        Ok(Self {
+            base,
+            low_rank,
+            residuals: self.residuals.clone(),
+            residuals_frozen: self.residuals_frozen,
+            low_rank_in_base_dtype: self.low_rank_in_base_dtype,
+            edit_fused_bias: self.edit_fused_bias,
+        })
+    }
     fn base_forward(&self, x: &Tensor) -> Result<Tensor> {
         // Candle's CPU matmul has no BF16 kernel. This explicit FP32 accumulation over the
         // already-rounded BF16 operands, followed by BF16 rounding, is the CPU numerical oracle.
@@ -366,6 +410,12 @@ struct Norm(Tensor);
 impl Norm {
     fn load_vb(vb: &candle_nn::VarBuilder<'_>, name: &str, dim: usize) -> Result<Self> {
         Ok(Self(vb.get(dim, &format!("{name}.weight"))?))
+    }
+    fn bytes(&self) -> u64 {
+        candle_gen::train::block_swap::tensor_bytes(&self.0)
+    }
+    fn to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self(self.0.to_device(device)?))
     }
     fn load(w: &Weights, name: &str, dim: usize, keys: &mut BTreeSet<String>) -> Result<Self> {
         let key = format!("{name}.weight");
@@ -835,6 +885,18 @@ impl TextBlock {
                 .forward(&activation(&self.up.forward(&y)?, &self.gate.forward(&y)?)?)?,
         )?)
     }
+    fn base_weight_bytes(&self) -> u64 {
+        self.n1
+            .bytes()
+            .saturating_add(self.n2.bytes())
+            .saturating_add(self.qn.bytes())
+            .saturating_add(self.kn.bytes())
+            .saturating_add(self.qkv.base_weight_bytes())
+            .saturating_add(self.o.base_weight_bytes())
+            .saturating_add(self.up.base_weight_bytes())
+            .saturating_add(self.gate.base_weight_bytes())
+            .saturating_add(self.down.base_weight_bytes())
+    }
 }
 #[derive(Clone)]
 struct Block {
@@ -985,6 +1047,54 @@ impl Block {
             .down
             .forward(&situ(&hg.narrow(2, 0, f)?, &hg.narrow(2, f, f)?)?)?;
         gated_residual(&x, &residual, &part(5)?)
+    }
+}
+
+impl candle_gen::train::block_swap::SwappableBlock for Block {
+    fn base_weight_bytes(&self) -> u64 {
+        self.n1
+            .bytes()
+            .saturating_add(self.n2.bytes())
+            .saturating_add(self.qn.bytes())
+            .saturating_add(self.kn.bytes())
+            .saturating_add(self.q.base_weight_bytes())
+            .saturating_add(self.k.base_weight_bytes())
+            .saturating_add(self.v.base_weight_bytes())
+            .saturating_add(self.o.base_weight_bytes())
+            .saturating_add(self.up_gate.base_weight_bytes())
+            .saturating_add(self.down.base_weight_bytes())
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.projection_pack = None;
+        self.n1 = self.n1.to_device(&Device::Cpu)?;
+        self.n2 = self.n2.to_device(&Device::Cpu)?;
+        self.qn = self.qn.to_device(&Device::Cpu)?;
+        self.kn = self.kn.to_device(&Device::Cpu)?;
+        self.q.offload_base_to_host()?;
+        self.k.offload_base_to_host()?;
+        self.v.offload_base_to_host()?;
+        self.o.offload_base_to_host()?;
+        self.up_gate.offload_base_to_host()?;
+        self.down.offload_base_to_host()?;
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            projection_pack: None,
+            n1: self.n1.to_device(device)?,
+            n2: self.n2.to_device(device)?,
+            qn: self.qn.to_device(device)?,
+            kn: self.kn.to_device(device)?,
+            q: self.q.stage_to_device(device)?,
+            k: self.k.stage_to_device(device)?,
+            v: self.v.stage_to_device(device)?,
+            o: self.o.stage_to_device(device)?,
+            up_gate: self.up_gate.stage_to_device(device)?,
+            down: self.down.stage_to_device(device)?,
+            heads: self.heads,
+        })
     }
 }
 
@@ -1573,10 +1683,56 @@ impl Transformer {
         }
         Ok(set)
     }
-    /// Full production training graph. Recomputed boundary leaves preserve the derivatives of
-    /// frozen backbone operations to earlier adapter factors, not just the last adapted block.
+    /// Frozen trunk (non-swapped) weight bytes for `SW-7433` block-residency planning.
+    pub(crate) fn trunk_weight_bytes(&self) -> u64 {
+        let text_blocks: u64 = self
+            .text_blocks
+            .iter()
+            .map(TextBlock::base_weight_bytes)
+            .sum();
+        self.video
+            .base_weight_bytes()
+            .saturating_add(self.text.base_weight_bytes())
+            .saturating_add(text_blocks)
+            .saturating_add(self.time1.base_weight_bytes())
+            .saturating_add(self.time2.base_weight_bytes())
+            .saturating_add(self.shared.base_weight_bytes())
+            .saturating_add(self.head.base_weight_bytes())
+            .saturating_add(self.norm.bytes())
+            .saturating_add(self.final_linear.base_weight_bytes())
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    pub(crate) fn block_residency_plan(
+        &self,
+        cfg: &candle_gen::gen_core::TrainingConfig,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        candle_gen::train::block_swap::plan_swappable_blocks(
+            &self.layers,
+            cfg,
+            self.trunk_weight_bytes(),
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    /// Offload frozen transformer block base weights to host (`Device::Cpu`), keeping trainable
+    /// adapter residuals on device (`SW-7433`).
+    pub(crate) fn offload_blocks_to_host(&mut self) -> Result<u64> {
+        candle_gen::train::block_swap::offload_blocks_to_host(&mut self.layers)
+    }
+
+    /// Restore frozen transformer block base weights onto the trunk device (e.g. for preview).
+    pub(crate) fn restore_blocks_to_device(&mut self) -> Result<u64> {
+        let device = self.device().clone();
+        candle_gen::train::block_swap::restore_blocks_to_device(&mut self.layers, &device)
+    }
+
+    /// Full training step with explicit [`ResolvedBlockResidency`] (`SW-7433`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn loss_and_grads(
+    pub(crate) fn loss_and_grads_with_residency(
         &self,
         x: &Tensor,
         time: f32,
@@ -1585,14 +1741,19 @@ impl Transformer {
         mask: Option<&Tensor>,
         mae: bool,
         checkpoint: bool,
+        residency: gen_core_train::block_residency::ResolvedBlockResidency,
         vars: &[candle_gen::candle_core::Var],
         cancel: &CancelFlag,
-    ) -> Result<(f32, candle_gen::candle_core::backprop::GradStore)> {
+    ) -> Result<(
+        f32,
+        candle_gen::candle_core::backprop::GradStore,
+        Option<candle_gen::train::block_swap::BlockSwapDiagnostics>,
+    )> {
         // Cover frozen front-end blocks and detached checkpoint stash forwards too: the
         // absence of tracked operands alone does not make these calls inference.
         candle_gen::fused_attention::with_materialized_attention(|| {
             self.loss_and_grads_inner(
-                x, time, context, target, mask, mae, checkpoint, vars, cancel,
+                x, time, context, target, mask, mae, checkpoint, residency, vars, cancel,
             )
         })
     }
@@ -1607,9 +1768,17 @@ impl Transformer {
         mask: Option<&Tensor>,
         mae: bool,
         checkpoint: bool,
+        residency: gen_core_train::block_residency::ResolvedBlockResidency,
         vars: &[candle_gen::candle_core::Var],
         cancel: &CancelFlag,
-    ) -> Result<(f32, candle_gen::candle_core::backprop::GradStore)> {
+    ) -> Result<(
+        f32,
+        candle_gen::candle_core::backprop::GradStore,
+        Option<candle_gen::train::block_swap::BlockSwapDiagnostics>,
+    )> {
+        use candle_gen::train::block_swap::{
+            checkpointed_backward_with_block_swap, HostBlockWindow,
+        };
         use candle_gen::train::gradient_checkpoint::{checkpointed_backward, Segment};
         check_cancel(cancel)?;
         let (batch, c, h, w) = x.dims4()?;
@@ -1710,7 +1879,34 @@ impl Transformer {
                 &pred, target, mask, mae,
             )?)
         };
-        let result = if checkpoint {
+        let (loss, grads, diag) = if residency.is_streamed() {
+            let window = HostBlockWindow::new(&self.layers, x.device().clone(), residency);
+            let mut segments: Vec<Segment<'_>> = Vec::with_capacity(self.layers.len() + 1);
+            for i in 0..self.layers.len() {
+                let r = &r;
+                let m = &m;
+                let window = &window;
+                segments.push(Box::new(move |state| {
+                    check_cancel(cancel)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    let block = window
+                        .stage_block(i)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    let out = block
+                        .forward(&state[0], r, m)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    Ok(vec![out])
+                }));
+            }
+            segments.push(Box::new(|state| {
+                Ok(vec![finish(&state[0]).map_err(|e| {
+                    candle_gen::candle_core::Error::Msg(e.to_string())
+                })?])
+            }));
+            let (loss, grads, _in_grads, diag) =
+                checkpointed_backward_with_block_swap(&window, &segments, &[y], vars)?;
+            (loss, grads, Some(diag))
+        } else if checkpoint {
             let mut segments: Vec<Segment<'_>> = Vec::new();
             for block in &self.layers {
                 let r = &r;
@@ -1728,7 +1924,8 @@ impl Transformer {
                     candle_gen::candle_core::Error::Msg(e.to_string())
                 })?])
             }));
-            checkpointed_backward(&segments, &[y], vars)?
+            let (loss, grads) = checkpointed_backward(&segments, &[y], vars)?;
+            (loss, grads, None)
         } else {
             let mut y = y;
             for block in &self.layers {
@@ -1736,18 +1933,18 @@ impl Transformer {
                 y = block.forward(&y, &r, &m)?;
             }
             let loss = finish(&y)?;
-            (loss.to_scalar::<f32>()?, loss.backward()?)
+            (loss.to_scalar::<f32>()?, loss.backward()?, None)
         };
-        if !result.0.is_finite() {
+        if !loss.is_finite() {
             return Err(CandleError::Msg("MOSS nonfinite loss".into()));
         }
         for var in vars {
-            if let Some(g) = result.1.get(var.as_tensor()) {
+            if let Some(g) = grads.get(var.as_tensor()) {
                 crate::adapters::finite(g, "training gradient")?;
             }
         }
         check_cancel(cancel)?;
-        Ok(result)
+        Ok((loss, grads, diag))
     }
     /// [`rope`] for this model's head width on its device, remembered across steps.
     fn rope_table(&self, h: usize, w: usize, text: usize, dtype: DType) -> Result<Tensor> {

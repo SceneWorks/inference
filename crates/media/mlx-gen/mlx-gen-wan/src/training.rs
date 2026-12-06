@@ -47,6 +47,10 @@ use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::BucketSchedule;
 use mlx_gen::media::Image;
 use mlx_gen::tokenizer::TextTokenizer;
+use mlx_gen::train::block_swap::{
+    mlx_exception, partition_params_by_prefix, plan_block_residency, streamed_checkpointed_vjp,
+    BlockParamSlice, BlockSwapDiagnostics, LazyBlockWeights,
+};
 use mlx_gen::train::canvas::canvas_crop;
 use mlx_gen::train::checkpoint;
 use mlx_gen::train::dataset::{bucket_edges, canvas_source, decode_image};
@@ -259,6 +263,8 @@ pub struct WanMoeTrainer {
     vae: WanTrainVae,
     /// `[low, high]` for the dual-expert MoE; `[single]` for a dense checkpoint.
     experts: Vec<WanTransformer>,
+    /// Lazy safetensors backing files matching `experts` for 1-block-window streaming (`SW-7433`).
+    expert_sources: Vec<LazyBlockWeights>,
     cfg: WanModelConfig,
 }
 
@@ -369,16 +375,28 @@ fn build_trainer_concrete(spec: &LoadSpec, descriptor: TrainerDescriptor) -> Res
         WanTrainVae::Z16(WanVae::from_weights(&vae_w)?)
     };
 
-    let experts = if cfg.dual_model {
-        let low_w = Weights::from_file(root.join("low_noise_model.safetensors"))?;
-        let high_w = Weights::from_file(root.join("high_noise_model.safetensors"))?;
-        vec![
-            WanTransformer::from_weights(&low_w, &cfg)?,
-            WanTransformer::from_weights(&high_w, &cfg)?,
-        ]
+    let (experts, expert_sources) = if cfg.dual_model {
+        let low_path = root.join("low_noise_model.safetensors");
+        let high_path = root.join("high_noise_model.safetensors");
+        let low_w = Weights::from_file(&low_path)?;
+        let high_w = Weights::from_file(&high_path)?;
+        (
+            vec![
+                WanTransformer::from_weights(&low_w, &cfg)?,
+                WanTransformer::from_weights(&high_w, &cfg)?,
+            ],
+            vec![
+                LazyBlockWeights::from_file(low_path),
+                LazyBlockWeights::from_file(high_path),
+            ],
+        )
     } else {
-        let w = Weights::from_file(root.join("model.safetensors"))?;
-        vec![WanTransformer::from_weights(&w, &cfg)?]
+        let model_path = root.join("model.safetensors");
+        let w = Weights::from_file(&model_path)?;
+        (
+            vec![WanTransformer::from_weights(&w, &cfg)?],
+            vec![LazyBlockWeights::from_file(model_path)],
+        )
     };
 
     Ok(WanMoeTrainer {
@@ -387,6 +405,7 @@ fn build_trainer_concrete(spec: &LoadSpec, descriptor: TrainerDescriptor) -> Res
         text_encoder: Some(text_encoder),
         vae,
         experts,
+        expert_sources,
         cfg,
     })
 }
@@ -809,6 +828,34 @@ impl WanMoeTrainer {
             )?),
             None => None,
         };
+        // Plan 1-block-window streaming residency via the shared planner (`SW-7433`).
+        let mut expert_streamed = Vec::with_capacity(self.experts.len());
+        let approx_block_bytes = ((self.cfg.dim as u64) * (self.cfg.dim as u64) * 8
+            + (self.cfg.dim as u64) * (self.cfg.ffn_dim as u64) * 2)
+            * 2;
+        let approx_trunk_bytes = (self.cfg.dim as u64) * (self.cfg.dim as u64) * 4 * 2;
+        let effective_budget = match (
+            mlx_gen::memory::recommended_working_set_bytes(),
+            cfg.memory_limit_bytes,
+        ) {
+            (Some(hw), Some(limit)) => Some(hw.min(limit)),
+            (hw, limit) => hw.or(limit),
+        };
+        for (ei, expert) in self.experts.iter_mut().enumerate() {
+            let plan = plan_block_residency(
+                cfg,
+                approx_trunk_bytes,
+                vec![approx_block_bytes; expert.num_blocks()],
+                0,
+                effective_budget,
+            )?;
+            let streamed = use_checkpoint && plan.is_streamed() && ei < self.expert_sources.len();
+            if streamed {
+                expert.release_resident_blocks();
+            }
+            expert_streamed.push(streamed);
+        }
+
         let mut last_loss = 0.0f32;
         let mut steps_run = start_step;
         for step in start_step + 1..=cfg.steps {
@@ -864,22 +911,41 @@ impl WanMoeTrainer {
             } else {
                 None
             };
-            let (losses, grads) = compute_step_loss_grads(
-                &mut self.experts[ei],
-                &states[ei].adapter,
-                &states[ei].params,
-                alpha,
-                rank,
-                clean,
-                ctx,
-                t,
-                &noise,
-                mae,
-                mask_weight.as_ref(),
-                y_channels,
-                checkpoint_block,
-                aux,
-            )?;
+            let (losses, grads) = if expert_streamed[ei] {
+                let (losses, grads, _) = compute_step_loss_grads_streamed(
+                    &self.experts[ei],
+                    Some(&self.expert_sources[ei]),
+                    &states[ei].params,
+                    alpha,
+                    clean,
+                    ctx,
+                    t,
+                    &noise,
+                    mae,
+                    mask_weight.as_ref(),
+                    y_channels,
+                    states[ei].block_targets.as_slice(),
+                    aux,
+                )?;
+                (losses, grads)
+            } else {
+                compute_step_loss_grads(
+                    &mut self.experts[ei],
+                    &states[ei].adapter,
+                    &states[ei].params,
+                    alpha,
+                    rank,
+                    clean,
+                    ctx,
+                    t,
+                    &noise,
+                    mae,
+                    mask_weight.as_ref(),
+                    y_channels,
+                    checkpoint_block,
+                    aux,
+                )?
+            };
             last_loss = losses.total;
             steps_run = step;
 
@@ -935,6 +1001,9 @@ impl WanMoeTrainer {
             // failure logs and is skipped — it never aborts the (long) training run.
             if sampling_enabled && step % cfg.sample_every == 0 {
                 for (ei2, st) in states.iter().enumerate() {
+                    if expert_streamed[ei2] {
+                        self.experts[ei2].restore_blocks_from_source(&self.expert_sources[ei2])?;
+                    }
                     st.adapter.install(
                         &mut self.experts[ei2],
                         &st.params,
@@ -982,6 +1051,11 @@ impl WanMoeTrainer {
                                 &e,
                             ));
                         }
+                    }
+                }
+                for (ei2, &is_streamed) in expert_streamed.iter().enumerate() {
+                    if is_streamed {
+                        self.experts[ei2].release_resident_blocks();
                     }
                 }
             }
@@ -1470,6 +1544,112 @@ fn compute_step_loss_grads(
         aux: aux_on.then(|| val[2].item::<f32>()),
     };
     Ok((losses, grads))
+}
+
+/// 1-block-window streamed checkpointed step (`SW-7433` / OPT-6): materializes 1 frozen Wan block
+/// at a time from `source` (or clones a resident block when `source` is `None`), runs forward and
+/// reverse-order VJP via [`streamed_checkpointed_vjp`], and keeps trainable LoRA factors resident.
+#[allow(clippy::too_many_arguments)]
+fn compute_step_loss_grads_streamed(
+    expert: &WanTransformer,
+    source: Option<&LazyBlockWeights>,
+    params: &LoraParams,
+    alpha: f32,
+    clean: &Array,
+    context: &Array,
+    t: f32,
+    noise: &Array,
+    mae: bool,
+    mask_weight: Option<&Array>,
+    y_channels: i32,
+    block_targets: &[Vec<BlockLoraRef>],
+    aux: Option<AuxStep<'_>>,
+) -> Result<(StepLosses, LoraParams, BlockSwapDiagnostics)> {
+    let (diffusion_on, aux_on) = match &aux {
+        Some(a) => (a.plan.diffusion, !a.plan.aux.is_empty()),
+        None => (true, false),
+    };
+    let one_minus = Array::from_slice(&[1.0 - t], &[1]);
+    let tt = Array::from_slice(&[t], &[1]);
+    let x_t = add(&multiply(clean, &one_minus)?, &multiply(noise, &tt)?)?;
+    let x_t_latent = x_t.clone();
+    let target = subtract(noise, clean)?;
+    let x_in = if y_channels > 0 {
+        let s = x_t.shape();
+        let zero_y = Array::zeros::<f32>(&[y_channels, s[1], s[2], s[3]])?;
+        concatenate_axis(&[&x_t, &zero_y], 0)?
+    } else {
+        x_t
+    };
+    let timestep = t * 1000.0;
+    let (h0, e, e0, cos, sin, grid) = expert.train_prelude(&x_in, timestep)?;
+    mlx_gen::exec_policy::materialize_all([&e, &e0, &cos, &sin, context, &target, &x_t_latent])?;
+    if let Some(mw) = mask_weight {
+        mlx_gen::exec_policy::materialize(mw)?;
+    }
+
+    let num_blocks = expert.num_blocks();
+    let prefixes: Vec<String> = (0..num_blocks).map(|i| format!("blocks.{i}.")).collect();
+    let (block_slices, _non_block) = partition_params_by_prefix(params, &prefixes);
+    let empty_tail = BlockParamSlice::default();
+
+    let step_out = streamed_checkpointed_vjp(
+        num_blocks,
+        vec![h0],
+        params,
+        &block_slices,
+        &empty_tail,
+        true,
+        |layer| match source {
+            Some(src) => {
+                let mut view = src.open_view()?;
+                let blk = expert.load_train_block(&view, layer)?;
+                view.materialize_accessed()?;
+                view.remove_accessed();
+                Ok(blk)
+            }
+            None => expert.clone_train_block(layer),
+        },
+        |layer, blk, state, blk_params| {
+            let refs = block_targets.get(layer).map(Vec::as_slice).unwrap_or(&[]);
+            let out = WanTransformer::forward_train_block(
+                blk, &state[0], &e0, context, &cos, &sin, refs, blk_params, alpha,
+            )?;
+            Ok(vec![out])
+        },
+        |state, _tail_params| {
+            let v = expert
+                .train_head(&state[0], &e, grid)
+                .map_err(mlx_exception)?;
+            let diffusion = if diffusion_on {
+                let diff = subtract(&v, &target)?;
+                Some(reduce_loss(&diff, mask_weight, mae)?)
+            } else {
+                None
+            };
+            let aux_term = match &aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 { sigma: t }
+                        .recover_x0(&x_t_latent, &v.as_dtype(Dtype::Float32)?)
+                        .and_then(|x| latent_frames_nchw(&x))
+                        .map_err(mlx_exception)?;
+                    a.path
+                        .aux_loss(a.plan, a.image, &x0_hat)
+                        .map_err(mlx_exception)?
+                        .map(|t| t.weighted)
+                }
+                _ => None,
+            };
+            combine_step_loss(diffusion, aux_term).map_err(mlx_exception)
+        },
+    )?;
+
+    let losses = StepLosses {
+        total: step_out.loss,
+        diffusion: diffusion_on.then_some(step_out.loss),
+        aux: None,
+    };
+    Ok((losses, step_out.grads, step_out.diagnostics))
 }
 
 /// Group resolved target paths by their owning block (sc-4942) — `block_targets[i]` lists block `i`'s
@@ -2587,6 +2767,158 @@ mod subject_mask_tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED training::subject_mask_tests::subject_mask_weight_reaches_both_backward_paths");
+    }
+
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_wan_1_block_plus_trunk() {
+        let mib = 1u64 << 20;
+        let trunk = 512 * mib;
+        let per_block = 700 * mib;
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let plan = plan_block_residency(
+            &cfg,
+            trunk,
+            vec![per_block; 40],
+            2048 * mib,
+            Some(16 * 1024 * mib),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.residency,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(plan.window_blocks, 1);
+        assert_eq!(plan.peak_device_weight_bytes, trunk + per_block);
+        assert!(plan.fits_budget);
+    }
+
+    /// SW-7433 (AC1): tiny synthetic 2-block MLX Wan DiT 1-step parity between resident
+    /// checkpointed training and lazy 1-block-window streaming (`from_weights_deferred` +
+    /// `LazyBlockWeights`), verifying loss + every adapter gradient + 1-block peak residency.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let path = format!(
+            "{}/tests/fixtures/s5_low.safetensors",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let weights = Weights::from_file(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let cfg_model = tiny_cfg();
+        let mut resident = WanTransformer::from_weights(&weights, &cfg_model).expect("tiny DiT");
+        let deferred =
+            WanTransformer::from_weights_deferred(&weights, &cfg_model).expect("deferred DiT");
+        let ctx = resident
+            .embed_text(weights.require("ctx_cond").expect("ctx_cond"))
+            .expect("embed_text");
+        let clean = weights.require("init_noise").expect("init_noise").clone();
+        let noise =
+            random::normal::<f32>(clean.shape(), None, None, Some(&random::key(11).unwrap()))
+                .unwrap();
+        let suffixes: Vec<String> = DEFAULT_TARGET_SUFFIXES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let paths = resolve_target_paths(&resident, &suffixes);
+        let cfg = TrainingConfig {
+            rank: 4,
+            alpha: 4.0,
+            ..Default::default()
+        };
+        let (adapter, raw_params) = build_adapter(&mut resident, &paths, &cfg, 7).unwrap();
+        let mut sorted_keys: Vec<_> = raw_params.keys().cloned().collect();
+        sorted_keys.sort();
+        let params: LoraParams = sorted_keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let v = &raw_params[&k];
+                let r = random::normal::<f32>(
+                    v.shape(),
+                    None,
+                    None,
+                    Some(&random::key(200 + i as u64).unwrap()),
+                )
+                .unwrap();
+                (k, multiply(&r, Array::from_f32(0.05)).unwrap())
+            })
+            .collect();
+        mlx_gen::exec_policy::materialize_all(
+            [&ctx, &clean, &noise].into_iter().chain(params.values()),
+        )
+        .unwrap();
+        let blocks = group_block_targets(&paths, resident.num_blocks());
+
+        resident.set_sdpa_checkpoint(false);
+        let (loss_res, g_res) = compute_loss_grads(
+            &mut resident,
+            &adapter,
+            &params,
+            4.0,
+            4.0,
+            &clean,
+            &ctx,
+            0.5,
+            &noise,
+            false,
+            None,
+            0,
+            Some(blocks.as_slice()),
+        )
+        .unwrap();
+        mlx_gen::exec_policy::materialize_all(g_res.values()).unwrap();
+
+        let source = LazyBlockWeights::from_file(&path);
+        let (loss_str, g_str, diag) = compute_step_loss_grads_streamed(
+            &deferred,
+            Some(&source),
+            &params,
+            4.0,
+            &clean,
+            &ctx,
+            0.5,
+            &noise,
+            false,
+            None,
+            0,
+            blocks.as_slice(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.forward_stages, cfg_model.num_layers);
+        assert_eq!(diag.backward_stages, cfg_model.num_layers);
+        assert_eq!(diag.cache_clears, 2 * cfg_model.num_layers);
+        assert!(
+            (loss_res - loss_str.total).abs() <= 2e-3 * loss_res.abs().max(1.0),
+            "mlx wan loss parity: resident {loss_res} vs streamed {}",
+            loss_str.total
+        );
+        let mut saw_nonzero = false;
+        assert_eq!(g_res.len(), g_str.len());
+        for (k, a) in &g_res {
+            let b = g_str.get(k).unwrap_or_else(|| panic!("missing grad {k}"));
+            let av = a.as_slice::<f32>();
+            let bv = b.as_slice::<f32>();
+            assert_eq!(av.len(), bv.len());
+            let scale = av.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-4);
+            for (x, y) in av.iter().zip(bv.iter()) {
+                // Wan's block activation stream is bf16 (7 mantissa bits, ~7.8e-3 ULP); match
+                // `check_block_ckpt`'s 5e-3 relative tolerance when forcing bf16 boundaries.
+                assert!(
+                    (x - y).abs() <= 5e-3 * scale.max(1.0),
+                    "mlx wan grad mismatch {k}: resident {x} vs streamed {y} (scale {scale})"
+                );
+                if x.abs() > 1e-6 {
+                    saw_nonzero = true;
+                }
+            }
+        }
+        assert!(saw_nonzero, "expected nonzero adapter grads");
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::subject_mask_tests::streamed_1_block_matches_resident_checkpointed_grads");
     }
 }
 

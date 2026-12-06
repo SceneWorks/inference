@@ -639,6 +639,36 @@ impl Flux3Dit {
         self.0.is_flow_map()
     }
 
+    /// Release all resident early and single-stream blocks once 1-block-window training streaming
+    /// is armed (`SW-7433`).
+    pub fn release_resident_blocks(&mut self) -> usize {
+        let count = self.0.release_blocks();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Load a single FLUX.3 block on demand from `source` (or clone from resident blocks if
+    /// `source` is `None`, `SW-7433`).
+    pub fn load_train_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        id: gen_model_flux3::Flux3BlockId,
+    ) -> Result<BlockParts<Linear, Array>> {
+        if let Some(src) = source {
+            let mut view = src.open_view()?;
+            let l = Loader {
+                weights: &view,
+                compute: self.compute_dtype(),
+                affine: None,
+            };
+            let parts = load_block(&l, &id.prefix(), self.config())?;
+            view.materialize_accessed()?;
+            view.remove_accessed();
+            return Ok(parts);
+        }
+        self.0.clone_block_parts(id)
+    }
+
     /// Every parameter array, for an eager evaluation at load (never inside a forward).
     pub fn arrays(&self) -> Vec<&Array> {
         let mut out = Vec::new();

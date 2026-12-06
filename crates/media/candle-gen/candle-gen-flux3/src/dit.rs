@@ -802,6 +802,10 @@ impl Flux3Dit {
         &self.0
     }
 
+    pub(crate) fn inner_mut(&mut self) -> &mut gen_model_flux3::Flux3Dit<CandleFlux3Backend> {
+        &mut self.0
+    }
+
     pub(crate) fn prepare_training_projections(&mut self) -> Result<()> {
         self.0
             .prepare_block_packs(|q, k, v| Linear::prepare_frozen_group(&mut [q, k, v]))

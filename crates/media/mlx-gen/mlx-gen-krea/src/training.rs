@@ -141,6 +141,8 @@ pub struct KreaRawTrainer {
     encoder: Option<KreaTextEncoder>,
     transformer: Krea2Transformer,
     vae: QwenVae,
+    /// Snapshot `transformer/` directory for re-opening 1-block-window weights (`SW-7433`).
+    transformer_dir: PathBuf,
     /// The compute dtype (bf16 production / f32 tight-gate), fixed at load from `spec.precision`.
     dtype: Dtype,
 }
@@ -242,6 +244,7 @@ fn load_weights(spec: &LoadSpec) -> Result<KreaRawTrainer> {
         encoder: Some(encoder),
         transformer,
         vae,
+        transformer_dir: root.join("transformer"),
         dtype,
     })
 }
@@ -437,6 +440,36 @@ impl KreaRawTrainer {
             Some(path) => Some(aux_driver(path, &cache, &schedule, accum, &req.cancel)?),
             None => None,
         };
+        // SW-7433: plan 1-block-window streaming for checkpointed LoRA training.
+        let mib = 1024u64 * 1024;
+        let per_block_mib = if compute_dtype == Dtype::Float32 {
+            1700
+        } else {
+            850
+        };
+        let residency_plan = mlx_gen::train::block_swap::plan_block_residency(
+            cfg,
+            600 * mib,
+            vec![per_block_mib * mib; self.transformer.num_blocks()],
+            0,
+            mlx_gen::memory::recommended_working_set_bytes(),
+        )?;
+        let stream_source = if use_checkpoint
+            && residency_plan.is_streamed()
+            && self.transformer_dir.exists()
+        {
+            let src =
+                mlx_gen::train::block_swap::LazyBlockWeights::from_dir(&self.transformer_dir)?;
+            let freed = self.transformer.release_resident_blocks();
+            eprintln!(
+                "krea training (mlx): 1-block-window streaming enabled ({freed} blocks released; peak weights {} MiB vs resident {} MiB)",
+                residency_plan.peak_device_weight_bytes / mib,
+                residency_plan.resident_estimated_device_bytes / mib,
+            );
+            Some(src)
+        } else {
+            None
+        };
         let mut family = KreaLoop {
             transformer: &mut self.transformer,
             vae: &self.vae,
@@ -453,6 +486,7 @@ impl KreaRawTrainer {
             compute_dtype,
             lora_dtype,
             checkpoint_blocks: use_checkpoint.then_some(block_locals.as_slice()),
+            stream_source,
             sample_caps: &sample_caps,
             sample_neg: sample_neg.as_ref(),
             preview_size,
@@ -586,6 +620,7 @@ struct KreaLoop<'a> {
     compute_dtype: Dtype,
     lora_dtype: Option<Dtype>,
     checkpoint_blocks: Option<&'a [Vec<String>]>,
+    stream_source: Option<mlx_gen::train::block_swap::LazyBlockWeights>,
     sample_caps: &'a [SamplePrompt],
     sample_neg: Option<&'a Array>,
     /// The preview canvas `(width, height)`: item 0's training canvas at the largest bucket edge.
@@ -605,23 +640,47 @@ impl TrainLoopFamily for KreaLoop<'_> {
             plan: &p.plan,
             image: p.entry,
         });
-        let (losses, grads) = compute_step_loss_grads(
-            self.transformer,
-            params,
-            self.saver.adapter,
-            cfg.alpha,
-            cfg.rank as f32,
-            x0,
-            context,
-            draw.t,
-            &draw.noise,
-            self.mae,
-            mask_weight.as_ref(),
-            self.compute_dtype,
-            self.lora_dtype,
-            self.checkpoint_blocks,
-            aux,
-        )?;
+        let (losses, grads) = if let (Some(src), Some(locals)) =
+            (self.stream_source.as_ref(), self.checkpoint_blocks)
+        {
+            let (losses, grads, _diag) = compute_step_loss_grads_streamed(
+                self.transformer,
+                Some(src),
+                params,
+                self.saver.adapter,
+                cfg.alpha,
+                cfg.rank as f32,
+                x0,
+                context,
+                draw.t,
+                &draw.noise,
+                self.mae,
+                mask_weight.as_ref(),
+                self.compute_dtype,
+                self.lora_dtype,
+                locals,
+                aux,
+            )?;
+            (losses, grads)
+        } else {
+            compute_step_loss_grads(
+                self.transformer,
+                params,
+                self.saver.adapter,
+                cfg.alpha,
+                cfg.rank as f32,
+                x0,
+                context,
+                draw.t,
+                &draw.noise,
+                self.mae,
+                mask_weight.as_ref(),
+                self.compute_dtype,
+                self.lora_dtype,
+                self.checkpoint_blocks,
+                aux,
+            )?
+        };
         Ok((losses.total, grads))
     }
 
@@ -643,18 +702,25 @@ impl TrainLoopFamily for KreaLoop<'_> {
         sink: &mut PreviewSink<'_>,
     ) -> Result<()> {
         let cfg = &self.req.config;
-        self.saver.adapter.install_as(
-            self.transformer,
-            params,
-            cfg.alpha,
-            cfg.rank as f32,
-            self.lora_dtype,
-            LOKR_DTYPE,
-        )?;
+        if self.stream_source.is_none() {
+            self.saver.adapter.install_as(
+                self.transformer,
+                params,
+                cfg.alpha,
+                cfg.rank as f32,
+                self.lora_dtype,
+                LOKR_DTYPE,
+            )?;
+        }
         let neg = self
             .sample_neg
             .expect("neg context pre-encoded when sampling");
         let dit: &Krea2Transformer = self.transformer;
+        let stream_ctx = self
+            .stream_source
+            .as_ref()
+            .zip(self.checkpoint_blocks)
+            .map(|(src, locals)| (src, params, locals, cfg.alpha));
         render_preview_prompts(
             sink,
             step,
@@ -680,6 +746,7 @@ impl TrainLoopFamily for KreaLoop<'_> {
                     cfg.sample_steps.max(1) as usize,
                     cfg.sample_guidance_scale,
                     &self.req.cancel,
+                    stream_ctx,
                 )
             },
         );
@@ -1057,6 +1124,203 @@ fn compute_step_loss_grads(
     Ok((losses, grads))
 }
 
+/// 1-block-window streamed variant of [`compute_step_loss_grads`] (`SW-7433`): keeps at most 1
+/// frozen Krea 2 block materialized on device during checkpointed forward and reverse-order VJP
+/// backward while keeping all trainable LoRA factors resident on device. Any non-block global
+/// targets (e.g. `text_fusion.*`) are stitched cleanly via [`mlx_gen::train::block_swap::upstream_vjp`].
+#[allow(clippy::too_many_arguments)]
+fn compute_step_loss_grads_streamed(
+    transformer: &mut Krea2Transformer,
+    source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+    params: &LoraParams,
+    adapter: &TrainAdapter,
+    alpha: f32,
+    rank: f32,
+    x0: &Array,
+    context: &Array,
+    t: f32,
+    noise: &Array,
+    mae: bool,
+    mask_weight: Option<&Array>,
+    dtype: Dtype,
+    lora_dtype: Option<Dtype>,
+    block_locals: &[Vec<String>],
+    aux: Option<AuxStep<'_>>,
+) -> Result<(
+    StepLosses,
+    LoraParams,
+    mlx_gen::train::block_swap::BlockSwapDiagnostics,
+)> {
+    let (diffusion_on, aux_on) = match &aux {
+        Some(a) => (a.plan.diffusion, !a.plan.aux.is_empty()),
+        None => (true, false),
+    };
+    let (x_t, target) = flow_velocity_batch(x0, noise, t)?;
+    let x_t_f32 = x_t.clone();
+    let x_t = x_t.as_dtype(dtype)?;
+    let timestep = Array::from_slice(&[t], &[1]);
+    let num_blocks = transformer.num_blocks();
+
+    let block_prefixes: Vec<String> = (0..num_blocks)
+        .map(|i| format!("transformer_blocks.{i}."))
+        .collect();
+    let (block_slices, global_slice) =
+        mlx_gen::train::block_swap::partition_params_by_prefix(params, &block_prefixes);
+
+    let is_tail_path = |path: &str| path.starts_with("final_layer.") || path.starts_with("last.");
+    let mut tail_slice = mlx_gen::train::block_swap::BlockParamSlice::default();
+    let mut upstream_slice = mlx_gen::train::block_swap::BlockParamSlice::default();
+    for key in global_slice.keys {
+        if is_tail_path(key.as_ref()) {
+            tail_slice.keys.push(key);
+        } else {
+            upstream_slice.keys.push(key);
+        }
+    }
+
+    // Install only non-block adapters (e.g. text_fusion / trunk projections) onto the deferred
+    // transformer; `transformer_blocks.*` targets are installed per-block inside
+    // `forward_train_block`, and `final_layer.*` / `last.*` targets are installed inside
+    // `tail_loss` with traced `tail_params`.
+    let (upstream_target_paths, tail_target_paths): (Vec<String>, Vec<String>) = match adapter {
+        TrainAdapter::Lora { targets } => {
+            let mut up = Vec::new();
+            let mut tail = Vec::new();
+            for t in targets {
+                if t.path.starts_with("transformer_blocks.") {
+                    continue;
+                }
+                if is_tail_path(&t.path) {
+                    tail.push(t.path.clone());
+                } else {
+                    up.push(t.path.clone());
+                }
+            }
+            (up, tail)
+        }
+        TrainAdapter::Lokr { .. } => (Vec::new(), Vec::new()),
+    };
+    let install_subset =
+        |dit: &mut Krea2Transformer, paths: &[String], p: &LoraParams| -> MlxResult<()> {
+            use mlx_gen::adapters::{AdaptableHost, Adapter};
+            for path in paths {
+                let ak = format!("{path}.lora_a");
+                let bk = format!("{path}.lora_b");
+                let a_raw = p
+                    .get(ak.as_str())
+                    .ok_or_else(|| Exception::custom(format!("LoRA param missing: {ak}")))?;
+                let b_raw = p
+                    .get(bk.as_str())
+                    .ok_or_else(|| Exception::custom(format!("LoRA param missing: {bk}")))?;
+                let a = match lora_dtype {
+                    Some(dt) => a_raw.t().as_dtype(dt)?,
+                    None => a_raw.t(),
+                };
+                let bb = b_raw
+                    .t()
+                    .multiply(Array::from_slice(&[alpha / rank], &[1]))?;
+                let bb = match lora_dtype {
+                    Some(dt) => bb.as_dtype(dt)?,
+                    None => bb,
+                };
+                let segs: Vec<&str> = path.split('.').collect();
+                dit.adaptable_mut(&segs)
+                    .ok_or_else(|| Exception::custom(format!("LoRA target not found: {path}")))?
+                    .set_training_adapters(vec![Adapter::Lora {
+                        a,
+                        b: bb,
+                        scale: 1.0,
+                    }]);
+            }
+            Ok(())
+        };
+    if !upstream_target_paths.is_empty() {
+        install_subset(transformer, &upstream_target_paths, params)?;
+    }
+    let j = transformer.train_prepare(&x_t, &timestep, context)?;
+    materialize(&j.combined)?;
+
+    let dit_ref: &Krea2Transformer = transformer;
+    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp_with_aux(
+        num_blocks,
+        vec![j.combined.clone()],
+        params,
+        &block_slices,
+        &tail_slice,
+        true,
+        2,
+        |layer| dit_ref.load_train_block(source, layer),
+        |layer, blk, state, bparams| {
+            let locals = block_locals.get(layer).map(Vec::as_slice).unwrap_or(&[]);
+            Krea2Transformer::forward_train_block(layer, blk, state, &j, locals, bparams, alpha)
+        },
+        |final_state, tail_params| {
+            let v = if tail_target_paths.is_empty() {
+                dit_ref
+                    .train_finalize(&final_state[0], &j)
+                    .map_err(|e| Exception::custom(e.to_string()))?
+            } else {
+                let mut cloned = dit_ref.clone();
+                install_subset(&mut cloned, &tail_target_paths, tail_params)?;
+                cloned
+                    .train_finalize(&final_state[0], &j)
+                    .map_err(|e| Exception::custom(e.to_string()))?
+            };
+            let diffusion = if diffusion_on {
+                let diff = subtract(&v, &target)?;
+                Some(reduce_loss(&diff, mask_weight, mae)?)
+            } else {
+                None
+            };
+            let aux_term = match &aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 { sigma: t }
+                        .recover_x0(&x_t_f32, &v.as_dtype(Dtype::Float32)?)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    a.path
+                        .aux_loss(a.plan, a.image, &x0_hat)
+                        .map_err(|e| Exception::custom(e.to_string()))?
+                        .map(|term| term.weighted)
+                }
+                _ => None,
+            };
+            let zero = || Array::from_f32(0.0);
+            let d_out = diffusion.clone().unwrap_or_else(zero);
+            let a_out = aux_term.clone().unwrap_or_else(zero);
+            let total = combine_step_loss(diffusion, aux_term)
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            Ok(vec![total, d_out, a_out])
+        },
+    )?;
+
+    let mut grads = out.grads;
+    if !upstream_slice.keys.is_empty() {
+        let global_grads = mlx_gen::train::block_swap::upstream_vjp(
+            params,
+            &upstream_slice,
+            &out.input_cotangents,
+            |gp| {
+                let mut cloned = dit_ref.clone();
+                install_subset(&mut cloned, &upstream_target_paths, gp)?;
+                let j_traced = cloned
+                    .train_prepare(&x_t, &timestep, context)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Ok(vec![j_traced.combined])
+            },
+        )?;
+        for (k, v) in global_grads {
+            grads.insert(k, v);
+        }
+    }
+
+    let losses = StepLosses {
+        total: out.loss,
+        diffusion: diffusion_on.then(|| out.aux_scalars[0]),
+        aux: aux_on.then(|| out.aux_scalars[1]),
+    };
+    Ok((losses, grads, out.diagnostics))
+}
+
 /// Render a preview image from the in-progress (already-installed) adapter on the **Raw** DiT (sc-5637):
 /// the rectified-flow Euler integration with classifier-free guidance (`ctx_pos` vs the shared empty
 /// `ctx_neg`), at the Raw resolution-dynamic `mu` schedule. Indicative of the LoRA's learned content
@@ -1073,6 +1337,12 @@ fn render_sample(
     steps: usize,
     guidance: f32,
     cancel: &CancelFlag,
+    stream_ctx: Option<(
+        &mlx_gen::train::block_swap::LazyBlockWeights,
+        &LoraParams,
+        &[Vec<String>],
+        f32,
+    )>,
 ) -> Result<Image> {
     let (hl, wl) = ((height / 8) as i32, (width / 8) as i32);
     let noise = random::normal::<f32>(&[1, 16, hl, wl], None, None, Some(&random::key(seed)?))?;
@@ -1102,7 +1372,11 @@ fn render_sample(
         noise,
         |x, timestep| {
             let tt = Array::from_slice(&[timestep], &[1]);
-            let v_cond = dit.forward_prepared(x, &tt, &prep_pos)?;
+            let v_cond = if let Some((src, params, locals, alpha)) = stream_ctx {
+                dit.forward_streamed_train(Some(src), x, &tt, ctx_pos, params, locals, alpha)?
+            } else {
+                dit.forward_prepared(x, &tt, &prep_pos)?
+            };
             // CFG via the shared [`krea_cfg_combine`] (reference `sampling.py:129`
             // `v_cond + g·(v_cond − v_uncond)`, one source of truth with the Raw inference path). Prior
             // to sc-10009 this used the standard `v_uncond + g·Δ`, which at the shared default
@@ -1110,7 +1384,19 @@ fn render_sample(
             // washed-out previews. `guidance == 0` still collapses to the bare conditional velocity.
             let v = match &prep_neg {
                 Some(neg) => {
-                    let v_uncond = dit.forward_prepared(x, &tt, neg)?;
+                    let v_uncond = if let Some((src, params, locals, alpha)) = stream_ctx {
+                        dit.forward_streamed_train(
+                            Some(src),
+                            x,
+                            &tt,
+                            ctx_neg,
+                            params,
+                            locals,
+                            alpha,
+                        )?
+                    } else {
+                        dit.forward_prepared(x, &tt, neg)?
+                    };
                     krea_cfg_combine(&v_cond, &v_uncond, guidance)?
                 }
                 None => v_cond,
@@ -1576,6 +1862,181 @@ mod tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED training::tests::subject_mask_weight_reaches_both_backward_paths");
+    }
+
+    /// SW-7433 AC2: MLX Krea residency planner selects Resident when budget fits all 28 blocks +
+    /// trunk and Streamed1Block (1 block + trunk) under tight budget or explicit streaming mode.
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_krea_1_block_plus_trunk() {
+        let mib = 1024u64 * 1024;
+        let trunk = 600 * mib;
+        let per_blk = 850 * mib;
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let resident = mlx_gen::train::block_swap::plan_block_residency(
+            &cfg,
+            trunk,
+            vec![per_blk; 28],
+            0,
+            Some(trunk + 28 * per_blk + mib),
+        )
+        .unwrap();
+        assert!(!resident.is_streamed());
+        assert_eq!(resident.peak_device_weight_bytes, trunk + 28 * per_blk);
+
+        let streamed = mlx_gen::train::block_swap::plan_block_residency(
+            &cfg,
+            trunk,
+            vec![per_blk; 28],
+            0,
+            Some(trunk + 4 * per_blk),
+        )
+        .unwrap();
+        assert!(streamed.is_streamed());
+        assert_eq!(streamed.peak_device_weight_bytes, trunk + per_blk);
+        assert_eq!(streamed.window_blocks, 1);
+    }
+
+    /// SW-7433 AC1: 1-block-window streaming over deferred Krea blocks matches resident checkpointed
+    /// loss and adapter gradients on the checked-in tiny 2-block `dit_golden` fixture.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        use mlx_gen::train::block_swap::LazyBlockWeights;
+        use mlx_gen::weights::Weights;
+        let fixture_path = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/dit_golden.safetensors"
+        ));
+        let w = Weights::from_file(&fixture_path).unwrap();
+        let dit_cfg = crate::config::Krea2Config {
+            in_channels: 16,
+            patch_size: 2,
+            hidden_size: 128,
+            num_attention_heads: 4,
+            num_kv_heads: 2,
+            attention_head_dim: 32,
+            num_layers: 2,
+            intermediate_size: 384,
+            norm_eps: 1e-5,
+            axes_dims_rope: [8, 12, 12],
+            rope_theta: 1000.0,
+            timestep_embed_dim: 64,
+            num_text_layers: 3,
+            num_layerwise_text_blocks: 2,
+            num_refiner_text_blocks: 2,
+            text_hidden_dim: 64,
+            text_intermediate_size: 256,
+            text_num_attention_heads: 2,
+            text_num_kv_heads: 2,
+        };
+        let mut dit_res = Krea2Transformer::from_weights(&w, &dit_cfg).unwrap();
+        let cfg = TrainingConfig {
+            rank: 4,
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&dit_res, &cfg);
+        let (targets, params) = build_lora_targets(&mut dit_res, &target_paths, 4, 7).unwrap();
+        let scale = Array::from_slice(&[0.02f32], &[1]);
+        let params: LoraParams = params
+            .iter()
+            .enumerate()
+            .map(|(i, (k, v))| {
+                let r = random::normal::<f32>(
+                    v.shape(),
+                    None,
+                    None,
+                    Some(&random::key(100 + i as u64).unwrap()),
+                )
+                .unwrap();
+                (k.clone(), multiply(&r, &scale).unwrap())
+            })
+            .collect();
+        let adapter = TrainAdapter::Lora { targets };
+        let locals =
+            block_local_targets(&target_paths, "transformer_blocks.", dit_res.num_blocks());
+        let x0 = w.require("in.latent").unwrap().clone();
+        let context = w.require("in.context").unwrap().clone();
+        let noise =
+            random::normal::<f32>(x0.shape(), None, None, Some(&random::key(2).unwrap())).unwrap();
+
+        let (loss_res, g_res) = compute_step_loss_grads(
+            &mut dit_res,
+            &params,
+            &adapter,
+            4.0,
+            4.0,
+            &x0,
+            &context,
+            0.5,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            None,
+            Some(locals.as_slice()),
+            None,
+        )
+        .unwrap();
+        eval(g_res.values()).unwrap();
+
+        // Deferred transformer: 0 resident blocks; stream 1 block at a time from safetensors.
+        let mut dit_stream = Krea2Transformer::from_weights_deferred(&w, &dit_cfg).unwrap();
+        let lazy = LazyBlockWeights::from_file(&fixture_path);
+        let (loss_stream, g_stream, diag) = compute_step_loss_grads_streamed(
+            &mut dit_stream,
+            Some(&lazy),
+            &params,
+            &adapter,
+            4.0,
+            4.0,
+            &x0,
+            &context,
+            0.5,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            None,
+            locals.as_slice(),
+            None,
+        )
+        .unwrap();
+        eval(g_stream.values()).unwrap();
+
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.forward_stages, 2);
+        assert_eq!(diag.backward_stages, 2);
+        assert!(
+            (loss_res.total - loss_stream.total).abs() < 1e-4,
+            "krea mlx loss parity: resident={} streamed={}",
+            loss_res.total,
+            loss_stream.total
+        );
+        assert_eq!(g_res.len(), g_stream.len());
+        for (k, gr) in &g_res {
+            let gs = g_stream
+                .get(k)
+                .unwrap_or_else(|| panic!("missing streamed grad for {k}"));
+            let diff = subtract(gr, gs)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>();
+            assert!(
+                diff < 1e-4,
+                "krea mlx grad mismatch on {k}: max_abs_diff={diff}"
+            );
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        println!(
+            "MODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
     }
 }
 

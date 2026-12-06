@@ -52,6 +52,7 @@ use candle_gen::candle_nn::rotary_emb::rope_i_slow;
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::CancelFlag;
 use candle_gen::quant::AdaptLinear;
+use candle_gen::train::block_swap::{tensor_bytes, HostBlockWindow, SwappableBlock};
 use candle_gen::train::{norm::rms_normalize_f32, profile, projection::FrozenProjectionPack};
 use candle_gen::{CandleError as Error, Result};
 
@@ -478,6 +479,44 @@ struct Attention {
 }
 
 impl Attention {
+    fn base_weight_bytes(&self) -> u64 {
+        self.to_q
+            .base_weight_bytes()
+            .saturating_add(self.to_k.base_weight_bytes())
+            .saturating_add(self.to_v.base_weight_bytes())
+            .saturating_add(self.to_out.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.norm_q))
+            .saturating_add(tensor_bytes(&self.norm_k))
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            to_q: self.to_q.copy_base_to_device(device)?,
+            to_k: self.to_k.copy_base_to_device(device)?,
+            to_v: self.to_v.copy_base_to_device(device)?,
+            to_out: self.to_out.copy_base_to_device(device)?,
+            qkv_pack: None,
+            norm_q: self.norm_q.to_device(device)?,
+            norm_k: self.norm_k.to_device(device)?,
+            heads: self.heads,
+            head_dim: self.head_dim,
+            eps: self.eps,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.qkv_pack = None;
+        self.to_q.offload_frozen_base_to_host()?;
+        self.to_k.offload_frozen_base_to_host()?;
+        self.to_v.offload_frozen_base_to_host()?;
+        self.to_out.offload_frozen_base_to_host()?;
+        self.norm_q = self.norm_q.to_device(&Device::Cpu)?;
+        self.norm_k = self.norm_k.to_device(&Device::Cpu)?;
+        Ok(())
+    }
+}
+
+impl Attention {
     fn new(cfg: &TransformerConfig, vb: &VarBuilder) -> Result<Self> {
         let inner = cfg.inner_dim();
         Ok(Self {
@@ -678,6 +717,28 @@ impl FeedForward {
         let gated = (silu(&self.gate_layer.forward(x)?)? * self.proj.forward(x)?)?;
         Ok(self.out.forward(&gated)?)
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.gate_layer
+            .base_weight_bytes()
+            .saturating_add(self.proj.base_weight_bytes())
+            .saturating_add(self.out.base_weight_bytes())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            gate_layer: self.gate_layer.copy_base_to_device(device)?,
+            proj: self.proj.copy_base_to_device(device)?,
+            out: self.out.copy_base_to_device(device)?,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.gate_layer.offload_frozen_base_to_host()?;
+        self.proj.offload_frozen_base_to_host()?;
+        self.out.offload_frozen_base_to_host()?;
+        Ok(())
+    }
 }
 
 /// Optional per-stage capture for the parity tests: every named intermediate, cast to f32, in
@@ -715,10 +776,32 @@ enum BlockAttention<'a> {
     },
 }
 
-struct Block {
+pub(crate) struct Block {
     attn: Attention,
     mlp: FeedForward,
     eps: f64,
+}
+
+impl SwappableBlock for Block {
+    fn base_weight_bytes(&self) -> u64 {
+        self.attn
+            .base_weight_bytes()
+            .saturating_add(self.mlp.base_weight_bytes())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> candle_gen::Result<Self> {
+        Ok(Self {
+            attn: self.attn.stage_to_device(device)?,
+            mlp: self.mlp.stage_to_device(device)?,
+            eps: self.eps,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        self.attn.offload_base_to_host()?;
+        self.mlp.offload_base_to_host()?;
+        Ok(())
+    }
 }
 
 impl Block {
@@ -2183,6 +2266,46 @@ impl QwenImage21Transformer {
     ) -> Result<Tensor> {
         let out_scale = geometry.select(out_rows, 0)?;
         self.head(x, &out_scale, geometry, &mut Trace(None))
+    }
+
+    pub(crate) fn train_blocks(&self) -> Result<&[Block]> {
+        match &self.blocks {
+            TransformerBlocks::Resident(blocks) => Ok(blocks),
+            TransformerBlocks::Streamed { .. } => Err(Error::Unsupported(
+                "qwen_image_2_1: trainer block swap requires materialized/host-swappable blocks"
+                    .into(),
+            )),
+        }
+    }
+
+    pub(crate) fn train_blocks_mut(&mut self) -> Result<&mut [Block]> {
+        match &mut self.blocks {
+            TransformerBlocks::Resident(blocks) => Ok(blocks),
+            TransformerBlocks::Streamed { .. } => Err(Error::Unsupported(
+                "qwen_image_2_1: trainer block swap requires materialized/host-swappable blocks"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Frozen trunk weight bytes that remain device-resident when blocks stream 1 at a time (`SW-7433`).
+    pub fn trunk_weight_bytes(&self) -> u64 {
+        self.img_in
+            .base_weight_bytes()
+            .saturating_add(self.proj_out.base_weight_bytes())
+    }
+
+    /// Run block `index` through a [`HostBlockWindow`] for 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn train_block_windowed(
+        window: &HostBlockWindow<'_, Block>,
+        index: usize,
+        x: &Tensor,
+        modulation: &Tensor,
+        geometry: &JointGeometry,
+    ) -> Result<Tensor> {
+        let block = window.stage_block(index)?;
+        let m = geometry.modulation(modulation)?;
+        block.forward(index, x, &m, geometry, Ops::Composable, &mut Trace(None))
     }
 }
 

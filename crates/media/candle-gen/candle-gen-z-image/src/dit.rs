@@ -230,6 +230,27 @@ impl Projection {
             )),
         }
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        match self {
+            Self::Trainable(linear) => linear.base_weight_bytes(),
+            Self::Inference(linear) => linear.base_weight_bytes(),
+        }
+    }
+
+    fn offload_frozen_base_to_host(&mut self) -> Result<()> {
+        match self {
+            Self::Trainable(linear) => linear.offload_frozen_base_to_host(),
+            Self::Inference(linear) => linear.offload_frozen_base_to_host(),
+        }
+    }
+
+    fn copy_base_to_device(&self, device: &Device) -> Result<Self> {
+        match self {
+            Self::Trainable(linear) => Ok(Self::Trainable(linear.copy_base_to_device(device)?)),
+            Self::Inference(linear) => Ok(Self::Inference(linear.copy_base_to_device(device)?)),
+        }
+    }
 }
 
 /// Embedders and the final layer have no trainable adapter targets. Their differentiable
@@ -329,6 +350,18 @@ impl QkNorm {
             execution.rms(&self.norm_q, q)?,
             execution.rms(&self.norm_k, k)?,
         ))
+    }
+
+    fn weight_bytes(&self) -> u64 {
+        candle_gen::train::block_swap::rms_norm_bytes(&self.norm_q)
+            + candle_gen::train::block_swap::rms_norm_bytes(&self.norm_k)
+    }
+
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            norm_q: candle_gen::train::block_swap::rms_norm_to_device(&self.norm_q, 1e-5, device)?,
+            norm_k: candle_gen::train::block_swap::rms_norm_to_device(&self.norm_k, 1e-5, device)?,
+        })
     }
 }
 
@@ -635,6 +668,45 @@ impl ZImageAttention {
             })
             .transpose()
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.to_q.base_weight_bytes()
+            + self.to_k.base_weight_bytes()
+            + self.to_v.base_weight_bytes()
+            + self.to_out.base_weight_bytes()
+            + self.qk_norm.as_ref().map_or(0, QkNorm::weight_bytes)
+    }
+
+    fn offload_frozen_base_to_host(&mut self) -> Result<()> {
+        self.qkv_pack = None;
+        self.to_q.offload_frozen_base_to_host()?;
+        self.to_k.offload_frozen_base_to_host()?;
+        self.to_v.offload_frozen_base_to_host()?;
+        self.to_out.offload_frozen_base_to_host()?;
+        if let Some(ref mut qk) = self.qk_norm {
+            *qk = qk.copy_to_device(&Device::Cpu)?;
+        }
+        Ok(())
+    }
+
+    fn copy_base_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            qkv_pack: None,
+            to_q: self.to_q.copy_base_to_device(device)?,
+            to_k: self.to_k.copy_base_to_device(device)?,
+            to_v: self.to_v.copy_base_to_device(device)?,
+            to_out: self.to_out.copy_base_to_device(device)?,
+            qk_norm: self
+                .qk_norm
+                .as_ref()
+                .map(|qk| qk.copy_to_device(device))
+                .transpose()?,
+            n_heads: self.n_heads,
+            head_dim: self.head_dim,
+            use_accelerated_attn: self.use_accelerated_attn,
+            execution: self.execution,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -675,6 +747,24 @@ impl FeedForward {
         self.w2.visit_inference(&format!("{prefix}.w2"), f)?;
         self.w3.visit_inference(&format!("{prefix}.w3"), f)?;
         Ok(())
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.w1.base_weight_bytes() + self.w2.base_weight_bytes() + self.w3.base_weight_bytes()
+    }
+
+    fn offload_frozen_base_to_host(&mut self) -> Result<()> {
+        self.w1.offload_frozen_base_to_host()?;
+        self.w2.offload_frozen_base_to_host()?;
+        self.w3.offload_frozen_base_to_host()
+    }
+
+    fn copy_base_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            w1: self.w1.copy_base_to_device(device)?,
+            w2: self.w2.copy_base_to_device(device)?,
+            w3: self.w3.copy_base_to_device(device)?,
+        })
     }
 }
 
@@ -735,6 +825,7 @@ impl FinalLayer {
 #[derive(Debug, Clone)]
 pub(crate) struct ZImageTransformerBlock {
     execution: OpMode,
+    norm_eps: f64,
     attention: ZImageAttention,
     feed_forward: FeedForward,
     attention_norm1: RmsNorm,
@@ -829,6 +920,7 @@ impl ZImageTransformerBlock {
 
         Ok(Self {
             execution,
+            norm_eps: cfg.norm_eps,
             attention,
             feed_forward,
             attention_norm1,
@@ -1038,11 +1130,63 @@ struct ConditioningGeometry {
     unified: StreamGeometry,
 }
 
+impl candle_gen::train::block_swap::SwappableBlock for ZImageTransformerBlock {
+    fn base_weight_bytes(&self) -> u64 {
+        use candle_gen::train::block_swap::rms_norm_bytes;
+        self.attention.base_weight_bytes()
+            + self.feed_forward.base_weight_bytes()
+            + rms_norm_bytes(&self.attention_norm1)
+            + rms_norm_bytes(&self.attention_norm2)
+            + rms_norm_bytes(&self.ffn_norm1)
+            + rms_norm_bytes(&self.ffn_norm2)
+            + self
+                .adaln_modulation
+                .as_ref()
+                .map_or(0, Projection::base_weight_bytes)
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        use candle_gen::train::block_swap::rms_norm_to_device;
+        self.attention.offload_frozen_base_to_host()?;
+        self.feed_forward.offload_frozen_base_to_host()?;
+        self.attention_norm1 =
+            rms_norm_to_device(&self.attention_norm1, self.norm_eps, &Device::Cpu)?;
+        self.attention_norm2 =
+            rms_norm_to_device(&self.attention_norm2, self.norm_eps, &Device::Cpu)?;
+        self.ffn_norm1 = rms_norm_to_device(&self.ffn_norm1, self.norm_eps, &Device::Cpu)?;
+        self.ffn_norm2 = rms_norm_to_device(&self.ffn_norm2, self.norm_eps, &Device::Cpu)?;
+        if let Some(ref mut adaln) = self.adaln_modulation {
+            adaln.offload_frozen_base_to_host()?;
+        }
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> candle_gen::Result<Self> {
+        use candle_gen::train::block_swap::rms_norm_to_device;
+        Ok(Self {
+            execution: self.execution,
+            norm_eps: self.norm_eps,
+            attention: self.attention.copy_base_to_device(device)?,
+            feed_forward: self.feed_forward.copy_base_to_device(device)?,
+            attention_norm1: rms_norm_to_device(&self.attention_norm1, self.norm_eps, device)?,
+            attention_norm2: rms_norm_to_device(&self.attention_norm2, self.norm_eps, device)?,
+            ffn_norm1: rms_norm_to_device(&self.ffn_norm1, self.norm_eps, device)?,
+            ffn_norm2: rms_norm_to_device(&self.ffn_norm2, self.norm_eps, device)?,
+            adaln_modulation: self
+                .adaln_modulation
+                .as_ref()
+                .map(|a| a.copy_base_to_device(device))
+                .transpose()?,
+        })
+    }
+}
+
 /// One Z-Image graph with resident or bounded-window main layers.
 pub struct ZImageTransformer2DModel {
     t_embedder: TimestepEmbedder,
     execution: OpMode,
     device: Device,
+    block_swap_device: Option<Device>,
     preparation_owner: Arc<()>,
     cap_embedder_norm: RmsNorm,
     cap_embedder_linear: AdaptLinear,
@@ -1261,6 +1405,7 @@ impl ZImageTransformer2DModel {
             t_embedder,
             execution,
             device: device.clone(),
+            block_swap_device: None,
             preparation_owner: Arc::new(()),
             cap_embedder_norm,
             cap_embedder_linear,
@@ -2405,6 +2550,152 @@ impl ZImageTransformer2DModel {
                 })
             })
             .collect()
+    }
+
+    /// 1-block-window streamed variant of [`Self::main_layer_segments`] (`SW-7433`).
+    pub(crate) fn main_layer_segments_windowed<'a>(
+        &'a self,
+        ctx: &'a MainContext,
+        window: &'a candle_gen::train::block_swap::HostBlockWindow<'a, ZImageTransformerBlock>,
+    ) -> Vec<Segment<'a>> {
+        (0..self.resident_layers().len())
+            .map(|i| -> Segment<'a> {
+                Box::new(move |st: &[Tensor]| {
+                    let layer = window
+                        .stage_block(i)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                    Ok(vec![layer.forward(
+                        &st[0],
+                        Some(&ctx.unified_attn_mask),
+                        &ctx.unified_cos,
+                        &ctx.unified_sin,
+                        Some(&ctx.adaln_input),
+                    )?])
+                })
+            })
+            .collect()
+    }
+
+    /// Resident frozen trunk bytes outside main `layers` (embedders, refiners, final layer,
+    /// `SW-7433`).
+    pub(crate) fn trunk_weight_bytes(&self) -> u64 {
+        use candle_gen::train::block_swap::{rms_norm_bytes, SwappableBlock};
+        let nr: u64 = self
+            .noise_refiner
+            .iter()
+            .map(SwappableBlock::base_weight_bytes)
+            .sum();
+        let cr: u64 = self
+            .context_refiner
+            .iter()
+            .map(SwappableBlock::base_weight_bytes)
+            .sum();
+        self.t_embedder.linear1.base_weight_bytes()
+            + self.t_embedder.linear2.base_weight_bytes()
+            + rms_norm_bytes(&self.cap_embedder_norm)
+            + self.cap_embedder_linear.base_weight_bytes()
+            + self.x_embedder.base_weight_bytes()
+            + self.final_layer.linear.base_weight_bytes()
+            + self.final_layer.adaln_silu.base_weight_bytes()
+            + nr
+            + cr
+    }
+
+    /// Plan training block residency (`Resident` vs `Streamed1Block`, `SW-7433`).
+    pub(crate) fn plan_block_residency(
+        &self,
+        cfg: &gen_core::TrainingConfig,
+        budget_bytes: Option<u64>,
+    ) -> candle_gen::Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        candle_gen::train::block_swap::plan_swappable_blocks(
+            self.resident_layers(),
+            cfg,
+            self.trunk_weight_bytes(),
+            0,
+            budget_bytes,
+        )
+    }
+
+    /// Offload frozen main-layer base weights to CPU host memory while keeping installed
+    /// trainable adapter `Var`s resident on `device` (`SW-7433`).
+    pub(crate) fn offload_blocks_for_training(
+        &mut self,
+        device: &Device,
+    ) -> candle_gen::Result<usize> {
+        let layers = match &mut self.layers {
+            TransformerLayers::Resident(layers) => layers,
+            TransformerLayers::Streamed { .. } => {
+                return Err(candle_gen::CandleError::Msg(
+                    "z-image streamed layers cannot be offloaded for training".into(),
+                ));
+            }
+        };
+        let count = layers.len();
+        let _moved = candle_gen::train::block_swap::offload_blocks_to_host(layers)?;
+        self.block_swap_device = Some(device.clone());
+        Ok(count)
+    }
+
+    /// Whether main layers are host-offloaded for 1-block-window streaming (`SW-7433`).
+    pub(crate) fn is_block_swapped(&self) -> bool {
+        self.block_swap_device.is_some()
+    }
+
+    /// Number of resident/offloaded main transformer layers (`SW-7433`).
+    #[cfg(test)]
+    pub(crate) fn main_layer_count(&self) -> usize {
+        self.resident_layers().len()
+    }
+
+    /// Per-layer frozen base weight bytes (`SW-7433`).
+    #[cfg(test)]
+    pub(crate) fn main_layer_weight_bytes(&self) -> Vec<u64> {
+        use candle_gen::train::block_swap::SwappableBlock;
+        self.resident_layers()
+            .iter()
+            .map(SwappableBlock::base_weight_bytes)
+            .collect()
+    }
+
+    /// Build a 1-block-window host stager targeting `device` (`SW-7433`).
+    pub(crate) fn host_block_window<'a>(
+        &'a self,
+        device: &Device,
+    ) -> candle_gen::train::block_swap::HostBlockWindow<'a, ZImageTransformerBlock> {
+        let target = self.block_swap_device.as_ref().unwrap_or(device);
+        let residency = if self.block_swap_device.is_some() {
+            gen_core_train::block_residency::ResolvedBlockResidency::Streamed1Block
+        } else {
+            gen_core_train::block_residency::ResolvedBlockResidency::Resident
+        };
+        candle_gen::train::block_swap::HostBlockWindow::new(
+            self.resident_layers(),
+            target.clone(),
+            residency,
+        )
+    }
+
+    /// Preview forward pass staging 1 main layer at a time while host-offloaded (`SW-7433`).
+    pub(crate) fn forward_windowed(
+        &self,
+        latents: &Tensor,
+        timestep: &Tensor,
+        cap_feats: &Tensor,
+        cap_mask: &Tensor,
+    ) -> candle_gen::Result<Tensor> {
+        let (mut unified, ctx) = self.forward_pre_main(latents, timestep, cap_feats, cap_mask)?;
+        let window = self.host_block_window(latents.device());
+        for i in 0..self.resident_layers().len() {
+            let layer = window.stage_block(i)?;
+            unified = layer.forward(
+                &unified,
+                Some(&ctx.unified_attn_mask),
+                &ctx.unified_cos,
+                &ctx.unified_sin,
+                Some(&ctx.adaln_input),
+            )?;
+        }
+        Ok(self.velocity_out(&unified, &ctx)?)
     }
 
     /// The **post-main** head (DiT phases 12–13): take the image-token portion of the unified hidden

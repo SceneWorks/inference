@@ -46,7 +46,7 @@ impl Default for ResnetBlock2DConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ResnetBlock2D {
     norm1: DenseGroupNorm,
     conv1: Conv2d,
@@ -176,6 +176,24 @@ impl ResnetBlock2D {
     pub(crate) fn move_norms_to(&mut self, device: &candle_core::Device) -> Result<()> {
         self.norm1.move_to_device(device)?;
         self.norm2.move_to_device(device)
+    }
+
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        self.norm1
+            .base_weight_bytes()
+            .saturating_add(self.conv1.base_weight_bytes())
+            .saturating_add(self.norm2.base_weight_bytes())
+            .saturating_add(self.conv2.base_weight_bytes())
+            .saturating_add(
+                self.time_emb_proj
+                    .as_ref()
+                    .map_or(0, LoraLinear::base_weight_bytes),
+            )
+            .saturating_add(
+                self.conv_shortcut
+                    .as_ref()
+                    .map_or(0, Conv2d::base_weight_bytes),
+            )
     }
 
     /// Visit this resnet's convolutions (`conv1`, `conv2`, and the optional `conv_shortcut`) so a

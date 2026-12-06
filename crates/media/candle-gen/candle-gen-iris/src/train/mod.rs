@@ -1127,7 +1127,7 @@ impl Run {
                 )
             }
             art => {
-                let mut base = source.ok_or_else(|| {
+                let base = source.ok_or_else(|| {
                     Error::Msg("iris training: adapter runs need backbone weights".into())
                 })?;
                 let (kind, targets_paths) = match art {
@@ -1167,21 +1167,36 @@ impl Run {
                     });
                 }
                 let params = init_adapter(kind, &targets, plan.seed, &device)?;
-                (
-                    TrainModel {
-                        geometry: Default::default(),
-                        cfg: config.model.clone(),
-                        compute,
-                        device: device.clone(),
-                        trainable: Trainable::Adapter {
-                            kind,
-                            targets,
-                            packs: model::prepare_adapter_projection_packs(&mut base)?,
-                            base,
-                        },
+                let mut model = TrainModel {
+                    geometry: Default::default(),
+                    cfg: config.model.clone(),
+                    compute,
+                    device: device.clone(),
+                    trainable: Trainable::Adapter {
+                        kind,
+                        targets,
+                        packs: std::collections::BTreeMap::new(),
+                        base,
+                        host_blocks: None,
                     },
-                    params,
-                )
+                };
+                let budget = candle_gen::train::flow_match::device_training_budget_bytes(
+                    &device,
+                    "iris training",
+                );
+                let residency_plan =
+                    model.plan_block_residency(&req.config, plan.ac.active(), Some(budget))?;
+                if plan.ac.active() && residency_plan.is_streamed() {
+                    let offloaded = model.offload_blocks_for_training()?;
+                    eprintln!(
+                        "iris training: 1-block-window streaming enabled ({offloaded} blocks on host; peak weights {} MiB vs resident {} MiB)",
+                        residency_plan.peak_device_weight_bytes / (1024 * 1024),
+                        residency_plan.resident_estimated_device_bytes / (1024 * 1024),
+                    );
+                } else if let Trainable::Adapter { base, packs, .. } = &mut model.trainable {
+                    *packs = model::prepare_adapter_projection_packs(base)?;
+                }
+                (model, params)
             }
         };
         if let Some(r) = &plan.repa {

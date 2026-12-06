@@ -37,10 +37,16 @@
 
 use std::path::Path;
 
+use gen_core_train::block_residency::ResolvedBlockResidency;
 use gen_core_train::canvas::canvas_crop;
+use mlx_gen::adapters::{AdaptableConv2d, AdaptableHost, AdaptableLinear};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::BucketSchedule;
+use mlx_gen::train::block_swap::{
+    mlx_exception, partition_params_by_prefix, streamed_checkpointed_vjp, BlockSwapDiagnostics,
+    LazyBlockWeights,
+};
 use mlx_gen::train::checkpoint::{self, checkpoint_filename};
 use mlx_gen::train::dataset::{bucket_edges, canvas_source, decode_image};
 use mlx_gen::train::lora::{
@@ -66,7 +72,7 @@ use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::pipeline::encode_init_latents;
-use crate::unet::UNet2DConditionModel;
+use crate::unet::{StreamedUNetBlock, UNet2DConditionModel};
 use crate::vae::Autoencoder;
 
 /// Every training canvas side is a multiple of this: the VAE's 8 px cell times the SDXL UNet's two
@@ -178,6 +184,12 @@ pub trait SdxlFamilyHooks {
         steps: usize,
         dtype: Dtype,
     ) -> Result<Image>;
+
+    /// Exact U-Net safetensors file backing `unet` for 1-block-window streamed training
+    /// (`SW-7433`), when loaded from disk.
+    fn unet_weight_file(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Resolve the config's target-module *suffixes* (default `to_q`/`to_k`/`to_v`/`to_out.0`) to full
@@ -399,6 +411,215 @@ pub fn compute_step_loss_grads<H: SdxlFamilyHooks>(
         aux: aux_on.then(|| val[2].item::<f32>()),
     };
     Ok((losses, grads))
+}
+
+/// Thin [`AdaptableHost`] adapter routing full dotted UNet paths (`down_blocks.0.…`,
+/// `mid_block.…`, `up_blocks.1.…`) into one materialized [`StreamedUNetBlock`].
+struct PrefixedBlockHost<'a> {
+    prefix: Vec<&'a str>,
+    block: &'a mut StreamedUNetBlock,
+}
+
+impl AdaptableHost for PrefixedBlockHost<'_> {
+    fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+        if path.starts_with(&self.prefix) {
+            self.block.adaptable_mut(&path[self.prefix.len()..])
+        } else {
+            None
+        }
+    }
+
+    fn adaptable_conv_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableConv2d> {
+        if path.starts_with(&self.prefix) {
+            self.block.adaptable_conv_mut(&path[self.prefix.len()..])
+        } else {
+            None
+        }
+    }
+}
+
+/// 1-block-window streamed checkpointed forward + reverse-order VJP backward over the SDXL /
+/// Kolors U-Net (`SW-7433` / OPT-6).
+///
+/// Materializes ONLY one macro-block (`down_blocks.{i}`, `mid_block`, or `up_blocks.{k}`) at a
+/// time during forward and reverse-order backward via the shared
+/// [`streamed_checkpointed_vjp`] driver, preserving exact numerical parity with resident
+/// checkpointed training across LoRA and LoKr adapters (plus optional perceptual aux losses).
+///
+/// State layout across the `2n + 1` macro-blocks avoids duplicating any array in a VJP output
+/// vector (which would corrupt MLX's multi-output VJP):
+/// - Initial state: `[h0]` (`conv_in(noisy)`).
+/// - Down block `i` (`0..n`): reads `x = state.last()`, emits `[state.., new_res..]` (where
+///   `new_res.last()` is the block output and next stage's `x`).
+/// - Mid block (`n`): reads `x = state.last()`, emits `[mid_out, state..]` (`state[0]` = live
+///   hidden, `state[1..]` = skip stack in push order).
+/// - Up block `k` (`n + 1 + k`): reads `x = state[0]`, peels the last `up_skip_counts[k]` entries
+///   from `&state[1..]` in push order, emits `[out, remaining_skips..]`.
+/// - Tail: `final_state` has length 1 (`final_state[0]`), runs `conv_norm_out → silu → conv_out`
+///   and reduces diffusion + optional aux loss.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_step_loss_grads_streamed<H: SdxlFamilyHooks>(
+    hooks: &H,
+    unet: &UNet2DConditionModel,
+    lazy_weights: Option<&LazyBlockWeights>,
+    params: &LoraParams,
+    adapter: &TrainAdapter,
+    alpha: f32,
+    rank: f32,
+    x0: &Array,
+    cond: &Array,
+    pooled: &Array,
+    time_ids: &Array,
+    t: TrainTimestep,
+    noise: &Array,
+    mae: bool,
+    mask_weight: Option<&Array>,
+    dtype: Dtype,
+    aux: Option<AuxStep<'_>>,
+    clear_cache_per_block: bool,
+) -> Result<(StepLosses, LoraParams, BlockSwapDiagnostics)> {
+    let noisy_f32 = hooks.add_noise(x0, noise, t)?;
+    let noisy = noisy_f32.as_dtype(dtype)?;
+    let t_f = t.unet_time();
+    let target = noise.clone();
+    let mask_weight = mask_weight.cloned();
+    let cond = cond.as_dtype(dtype)?;
+    let pooled = pooled.as_dtype(dtype)?;
+    let lora_dtype = (dtype != Dtype::Float32).then_some(dtype);
+    let lokr_dtype = if dtype == Dtype::Float32 {
+        LOKR_DTYPE
+    } else {
+        dtype
+    };
+    let (diffusion_on, aux_on) = match &aux {
+        Some(a) => (a.plan.diffusion, !a.plan.aux.is_empty()),
+        None => (true, false),
+    };
+    let alpha_bar = if aux_on { hooks.alpha_bar(t)? } else { 1.0 };
+
+    let (h0, temb, encoder_x) = unet.train_pre_blocks(&noisy, t_f, &cond, &pooled, time_ids)?;
+    MlxExecPolicy::new().materialize_all([&h0, &temb, &encoder_x])?;
+
+    let n_down = unet.num_down_blocks();
+    let total_blocks = unet.num_swappable_blocks();
+    let up_skip_counts = unet.up_block_skip_counts().to_vec();
+    let prefixes = unet.block_prefixes();
+    let (block_slices, tail_slice) = partition_params_by_prefix(params, &prefixes);
+    if !tail_slice.is_empty() {
+        return Err(mlx_gen::Error::Msg(format!(
+            "{} block swap: unexpected non-block trainable params {:?}",
+            hooks.label(),
+            tail_slice.keys
+        )));
+    }
+
+    let step = streamed_checkpointed_vjp(
+        total_blocks,
+        vec![h0],
+        params,
+        &block_slices,
+        &tail_slice,
+        clear_cache_per_block,
+        |stage| unet.load_streamed_block(stage, lazy_weights, dtype),
+        |stage, block, state, block_params| -> MlxResult<Vec<Array>> {
+            let prefix_dot = &prefixes[stage];
+            let prefix_segs: Vec<&str> = prefix_dot.trim_end_matches('.').split('.').collect();
+            let mut host = PrefixedBlockHost {
+                prefix: prefix_segs,
+                block,
+            };
+            adapter.install_prefix_as(
+                &mut host,
+                prefix_dot,
+                block_params,
+                alpha,
+                rank,
+                lora_dtype,
+                lokr_dtype,
+            )?;
+            if stage < n_down {
+                let x = state
+                    .last()
+                    .ok_or_else(|| Exception::custom("sdxl block swap: empty down state"))?;
+                let (_out, new_res) = block
+                    .forward_down(x, &encoder_x, &temb)
+                    .map_err(mlx_exception)?;
+                let mut next = Vec::with_capacity(state.len() + new_res.len());
+                next.extend_from_slice(state);
+                next.extend(new_res);
+                Ok(next)
+            } else if stage == n_down {
+                let x = state
+                    .last()
+                    .ok_or_else(|| Exception::custom("sdxl block swap: empty mid state"))?;
+                let mid_out = block
+                    .forward_mid(x, &encoder_x, &temb)
+                    .map_err(mlx_exception)?;
+                let mut next = Vec::with_capacity(1 + state.len());
+                next.push(mid_out);
+                next.extend_from_slice(state);
+                Ok(next)
+            } else {
+                let k = stage - (n_down + 1);
+                let kskip = up_skip_counts[k];
+                let x = state
+                    .first()
+                    .ok_or_else(|| Exception::custom("sdxl block swap: empty up state"))?;
+                let stack = &state[1..];
+                if stack.len() < kskip {
+                    return Err(Exception::custom(format!(
+                        "sdxl block swap: up_blocks.{k} needs {kskip} skips, stack has {}",
+                        stack.len()
+                    )));
+                }
+                let rem = stack.len() - kskip;
+                let mut skips_v = stack[rem..].to_vec();
+                let out = block
+                    .forward_up(x, &encoder_x, &temb, &mut skips_v)
+                    .map_err(mlx_exception)?;
+                let mut next = Vec::with_capacity(1 + rem);
+                next.push(out);
+                next.extend_from_slice(&stack[..rem]);
+                Ok(next)
+            }
+        },
+        |final_state, _tail_params| -> MlxResult<Array> {
+            let x = final_state
+                .first()
+                .ok_or_else(|| Exception::custom("sdxl block swap: empty tail state"))?;
+            let eps = unet.train_post_blocks(x).map_err(mlx_exception)?;
+            let diffusion = if diffusion_on {
+                let diff = subtract(&eps, &target)?;
+                Some(reduce_loss(&diff, mask_weight.as_ref(), mae)?)
+            } else {
+                None
+            };
+            let aux_term = match &aux {
+                Some(a) if aux_on => {
+                    let param = Parameterization::Epsilon { alpha_bar };
+                    let x0_hat = param
+                        .recover_x0(&noisy_f32, &eps.as_dtype(Dtype::Float32)?)
+                        .and_then(|x| nchw(&x))
+                        .map_err(mlx_exception)?;
+                    let gain = Array::from_f32(param.aux_gain());
+                    a.path
+                        .aux_loss(a.plan, a.entry, &x0_hat)
+                        .map_err(mlx_exception)?
+                        .map(|term| multiply(&term.weighted, &gain))
+                        .transpose()?
+                }
+                _ => None,
+            };
+            combine_step_loss(diffusion, aux_term).map_err(mlx_exception)
+        },
+    )?;
+
+    let losses = StepLosses {
+        total: step.loss,
+        diffusion: (diffusion_on && !aux_on).then_some(step.loss),
+        aux: (aux_on && !diffusion_on).then_some(step.loss),
+    };
+    Ok((losses, step.grads, step.diagnostics))
 }
 
 /// The SDXL family's x0 decoder for the shared aux-loss builder (epic 2123 E8): TAESDXL
@@ -643,10 +864,44 @@ pub(crate) fn trained_timestep<H: SdxlFamilyHooks>(
 /// window, mapped back onto the family's timestep table), and run [`compute_step_loss_grads`]. With
 /// no perceptual path every step is the plain diffusion step, bit-identical to the pre-epic-2123
 /// loop.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_train_step<H: SdxlFamilyHooks>(
     hooks: &H,
     unet: &mut UNet2DConditionModel,
+    params: &LoraParams,
+    adapter: &TrainAdapter,
+    cfg: &TrainingConfig,
+    cache: &[CachedSample],
+    schedule: &BucketSchedule,
+    perceptual: Option<&mut AuxDriver>,
+    step: u32,
+    mae: bool,
+    compute_dtype: Dtype,
+    checkpoint_targets: Option<Vec<String>>,
+) -> Result<(StepLosses, LoraParams)> {
+    run_train_step_with_residency(
+        hooks,
+        unet,
+        None,
+        params,
+        adapter,
+        cfg,
+        cache,
+        schedule,
+        perceptual,
+        step,
+        mae,
+        compute_dtype,
+        checkpoint_targets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_train_step_with_residency<H: SdxlFamilyHooks>(
+    hooks: &H,
+    unet: &mut UNet2DConditionModel,
+    streamed_weights: Option<&LazyBlockWeights>,
     params: &LoraParams,
     adapter: &TrainAdapter,
     cfg: &TrainingConfig,
@@ -688,25 +943,49 @@ pub(crate) fn run_train_step<H: SdxlFamilyHooks>(
         plan: &p.plan,
         entry: p.entry,
     });
-    compute_step_loss_grads(
-        hooks,
-        unet,
-        params,
-        adapter,
-        cfg.alpha,
-        cfg.rank as f32,
-        x0,
-        cond,
-        pooled,
-        time_ids,
-        t,
-        &noise,
-        mae,
-        mask_weight.as_ref(),
-        compute_dtype,
-        checkpoint_targets,
-        aux,
-    )
+    if let Some(lazy_weights) = streamed_weights {
+        let (losses, grads, _diag) = compute_step_loss_grads_streamed(
+            hooks,
+            unet,
+            Some(lazy_weights),
+            params,
+            adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            x0,
+            cond,
+            pooled,
+            time_ids,
+            t,
+            &noise,
+            mae,
+            mask_weight.as_ref(),
+            compute_dtype,
+            aux,
+            true,
+        )?;
+        Ok((losses, grads))
+    } else {
+        compute_step_loss_grads(
+            hooks,
+            unet,
+            params,
+            adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            x0,
+            cond,
+            pooled,
+            time_ids,
+            t,
+            &noise,
+            mae,
+            mask_weight.as_ref(),
+            compute_dtype,
+            checkpoint_targets,
+            aux,
+        )
+    }
 }
 
 /// The subject-masked loss weight (sc-24828) for one cached latent whose shape is the family's
@@ -787,14 +1066,35 @@ pub fn train_family<H: SdxlFamilyHooks>(
     // distinct Kronecker reconstruction), where the pre-flight guard refuses a run that would exceed the
     // memory budget. The block recompute already covers attention, so the standalone SDPA-segment
     // checkpoint stays off (nesting = double recompute).
+    // SW-7433 (OPT-6): plan resident vs 1-block-window streamed residency before the preflight
+    // guard so optimized composition or tight budgets automatically drop resident blocks.
+    let aux_gb = perceptual_footprint_gb(cfg, max_edge, req.items.len() * edges.len());
+    let non_block_step_bytes = (aux_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+    let budget_bytes = mlx_gen::memory::recommended_working_set_bytes()
+        .or_else(|| Some(get_memory_limit() as u64));
+    let residency_plan =
+        unet.block_residency_plan(cfg, compute_dtype, non_block_step_bytes, budget_bytes)?;
+    let streamed_weights: Option<LazyBlockWeights> =
+        if residency_plan.residency == ResolvedBlockResidency::Streamed1Block {
+            hooks
+                .unet_weight_file()
+                .map(|path| LazyBlockWeights::from_file(path.to_path_buf()))
+        } else {
+            None
+        };
+    let use_streamed = streamed_weights.is_some();
+
     let use_checkpoint =
         matches!(cfg.network_type, NetworkType::Lora) && cfg.gradient_checkpointing;
-    // Epic 2123 E7: the training-time auxiliary models (TAESDXL + Depth-Anything-V2) count against
-    // the budget on BOTH paths; one cached depth reference per (item, bucket) entry, sized at the
-    // largest edge.
-    let aux_gb = perceptual_footprint_gb(cfg, max_edge, req.items.len() * edges.len());
-    // (A checkpointed run with no aux models is not guarded — see the guard.)
-    preflight_memory_guard(hooks, cfg, &edges, use_bf16, aux_gb, use_checkpoint)?;
+    // (A checkpointed or 1-block-streamed run with no aux models is not guarded — see the guard.)
+    preflight_memory_guard(
+        hooks,
+        cfg,
+        &edges,
+        use_bf16,
+        aux_gb,
+        use_checkpoint || use_streamed,
+    )?;
     unet.set_sdpa_checkpoint(false);
     if use_bf16 {
         unet.cast_weights(Dtype::Bfloat16)?;
@@ -932,6 +1232,12 @@ pub fn train_family<H: SdxlFamilyHooks>(
             (TrainAdapter::Lokr { targets }, params)
         }
     };
+    // SW-7433: adapter targets + shapes are resolved above while blocks are resident; now release
+    // all resident down/mid/up macro-blocks when 1-block-window streaming is active.
+    if use_streamed {
+        unet.release_resident_blocks();
+    }
+
     let alpha = cfg.alpha;
     let mae = {
         let lt = cfg.loss_type.to_ascii_lowercase();
@@ -986,9 +1292,10 @@ pub fn train_family<H: SdxlFamilyHooks>(
         if req.cancel.is_cancelled() {
             break;
         }
-        let (losses, grads) = run_train_step(
+        let (losses, grads) = run_train_step_with_residency(
             hooks,
             unet,
+            streamed_weights.as_ref(),
             &params,
             &adapter,
             cfg,
@@ -1057,6 +1364,9 @@ pub fn train_family<H: SdxlFamilyHooks>(
         // traced `loss_fn` re-installs them, so no teardown is needed. A render failure must NOT abort
         // the long training run — log and continue.
         if sampling_enabled && step % cfg.sample_every == 0 {
+            if let Some(lazy) = streamed_weights.as_ref() {
+                unet.restore_blocks_from_source(lazy, compute_dtype)?;
+            }
             let lora_dtype = (compute_dtype != Dtype::Float32).then_some(compute_dtype);
             adapter.install_as(unet, &params, alpha, rank, lora_dtype, LOKR_DTYPE)?;
             let total = sample_caps.len() as u32;
@@ -1101,7 +1411,14 @@ pub fn train_family<H: SdxlFamilyHooks>(
                     }
                 }
             }
+            if use_streamed {
+                unet.release_resident_blocks();
+            }
         }
+    }
+
+    if let Some(lazy) = streamed_weights.as_ref() {
+        unet.restore_blocks_from_source(lazy, compute_dtype)?;
     }
 
     // Cancelled before completing a single step (`steps == 0` is rejected upstream by `validate`): the

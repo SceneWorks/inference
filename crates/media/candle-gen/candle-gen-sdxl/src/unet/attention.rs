@@ -31,7 +31,7 @@ fn layer_norm_training(norm: &nn::LayerNorm, x: &Tensor) -> Result<Tensor> {
 // while convolutions + norms stay dense. A dense diffusers checkpoint has no `.scales` sibling, so
 // `linear_detect` takes the plain dense path unchanged (the vendored-vs-stock parity test still holds).
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct GeGlu {
     // sc-11103: `ff.net.0.proj` is a `LoraLinear` (frozen packed/dense base + optional forward-time
     // additive residual) rather than a bare `QLinear`, so a distill LoRA can ride it **additively** on a
@@ -66,7 +66,7 @@ impl Module for GeGlu {
 }
 
 /// A feed-forward layer.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FeedForward {
     project_in: GeGlu,
     // sc-11103: `ff.net.2` is a `LoraLinear` (see [`GeGlu::proj`]) so the FF output projection also takes
@@ -138,7 +138,7 @@ fn flash_attn(_: &Tensor, _: &Tensor, _: &Tensor, _: f32, _: bool) -> Result<Ten
 fn takes_native_fused_path(kernel: candle_gen::AttentionKernel) -> bool {
     kernel.is_fused()
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CrossAttention {
     training_pack: Option<FrozenProjectionPack>,
     self_attention: bool,
@@ -476,6 +476,19 @@ impl CrossAttention {
         Ok(())
     }
 
+    pub(crate) fn clear_training_caches(&mut self) {
+        self.training_pack = None;
+        self.training_kv.clear();
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.to_q
+            .base_weight_bytes()
+            .saturating_add(self.to_k.base_weight_bytes())
+            .saturating_add(self.to_v.base_weight_bytes())
+            .saturating_add(self.to_out.base_weight_bytes())
+    }
+
     /// Install the IP-Adapter decoupled K/V projections (sc-5491): `k_ip`/`v_ip` are the
     /// `ip_adapter.{n}.to_k_ip/to_v_ip` weights (`[inner, cross_attention_dim]`, bias-free).
     pub fn install_ip<P: Into<nn::Linear>>(&mut self, k_ip: P, v_ip: P) {
@@ -529,7 +542,7 @@ impl CrossAttention {
 }
 
 /// A basic Transformer block.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct BasicTransformerBlock {
     attn1: CrossAttention,
     ff: FeedForward,
@@ -633,6 +646,18 @@ impl BasicTransformerBlock {
         layer_norm_to_device(&mut self.norm2, device)?;
         layer_norm_to_device(&mut self.norm3, device)
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        use candle_gen::train::block_swap::layer_norm_bytes;
+        self.attn1
+            .base_weight_bytes()
+            .saturating_add(self.attn2.base_weight_bytes())
+            .saturating_add(self.ff.project_in.proj.base_weight_bytes())
+            .saturating_add(self.ff.linear.base_weight_bytes())
+            .saturating_add(layer_norm_bytes(&self.norm1))
+            .saturating_add(layer_norm_bytes(&self.norm2))
+            .saturating_add(layer_norm_bytes(&self.norm3))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -654,7 +679,7 @@ impl Default for SpatialTransformerConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 enum Proj {
     Conv2d(nn::Conv2d),
@@ -746,7 +771,7 @@ impl StreamedCrossAttnIp {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StreamedSpatialBlocks {
     stack: candle_gen::block_stack::CandleBlockStack,
     source: std::sync::Arc<SpatialTransformerStreamSource>,
@@ -761,7 +786,7 @@ struct StreamedSpatialBlocks {
 }
 
 // Aka Transformer2DModel
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SpatialTransformer {
     norm: DenseGroupNorm,
     proj_in: Proj,
@@ -1052,10 +1077,33 @@ impl SpatialTransformer {
 
     pub(crate) fn move_norms_to(&mut self, device: &candle_core::Device) -> Result<()> {
         self.norm.move_to_device(device)?;
+        if let Proj::Conv2d(c) = &mut self.proj_in {
+            *c = candle_gen::train::block_swap::conv2d_to_device(c, device)?;
+        }
+        if let Proj::Conv2d(c) = &mut self.proj_out {
+            *c = candle_gen::train::block_swap::conv2d_to_device(c, device)?;
+        }
         for block in &mut self.transformer_blocks {
             block.move_norms_to(device)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        let proj_bytes = |p: &Proj| match p {
+            Proj::Conv2d(c) => candle_gen::train::block_swap::conv2d_bytes(c),
+            Proj::Linear(l) => l.base_weight_bytes(),
+        };
+        let blocks: u64 = self
+            .transformer_blocks
+            .iter()
+            .map(BasicTransformerBlock::base_weight_bytes)
+            .sum();
+        self.norm
+            .base_weight_bytes()
+            .saturating_add(proj_bytes(&self.proj_in))
+            .saturating_add(blocks)
+            .saturating_add(proj_bytes(&self.proj_out))
     }
 
     /// Visit every transformer block's cross-attention for the IP-Adapter install / token-set walk

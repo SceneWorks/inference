@@ -199,29 +199,50 @@ fn compute_loss_grads(
         // The final segment's loss breakdown is read back through `parts` (declared before the
         // segments, which borrow it).
         let parts = std::cell::Cell::new(None);
-        let mut segs = dit.main_layer_segments(&ctx);
-        // Final segment: the post-main head + the negated-velocity flow-match regression (+ the
-        // planned perceptual term) -> [loss]. (`squeeze(2)` drops the singleton frame axis:
-        // (1, 16, 1, h, w) -> (1, 16, h, w).)
         let target_owned = target.clone();
         let ctx_ref = &ctx;
         let (x_t_ref, parts_ref) = (&x_t_f32, &parts);
-        segs.push(Box::new(move |st: &[Tensor]| {
-            let v = dit.velocity_out(&st[0], ctx_ref)?.squeeze(2)?.neg()?;
-            let (loss, losses) =
-                step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-            parts_ref.set(Some(losses));
-            Ok(vec![loss])
-        }));
         // Seed the checkpointed chain with the detached `unified` boundary, recovering its cotangent.
         let unified_d = unified.detach();
-        let (_, mut grads, input_cot) = checkpointed_backward_with_input_grad(
-            &segs,
-            std::slice::from_ref(&unified_d),
-            lora_vars,
-        )?;
-        drop(segs); // release the closures' borrows of `dit`/`ctx` before the stitch backward
+        let (mut grads, input_cot) = if dit.is_block_swapped() {
+            let window = dit.host_block_window(device);
+            let mut segs = dit.main_layer_segments_windowed(&ctx, &window);
+            segs.push(Box::new(move |st: &[Tensor]| {
+                let v = dit.velocity_out(&st[0], ctx_ref)?.squeeze(2)?.neg()?;
+                let (loss, losses) =
+                    step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                parts_ref.set(Some(losses));
+                Ok(vec![loss])
+            }));
+            let (_, grads, input_cot, _diag) =
+                candle_gen::train::block_swap::checkpointed_backward_with_block_swap(
+                    &window,
+                    &segs,
+                    std::slice::from_ref(&unified_d),
+                    lora_vars,
+                )?;
+            (grads, input_cot)
+        } else {
+            let mut segs = dit.main_layer_segments(&ctx);
+            // Final segment: the post-main head + the negated-velocity flow-match regression (+ the
+            // planned perceptual term) -> [loss]. (`squeeze(2)` drops the singleton frame axis:
+            // (1, 16, 1, h, w) -> (1, 16, h, w).)
+            segs.push(Box::new(move |st: &[Tensor]| {
+                let v = dit.velocity_out(&st[0], ctx_ref)?.squeeze(2)?.neg()?;
+                let (loss, losses) =
+                    step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                parts_ref.set(Some(losses));
+                Ok(vec![loss])
+            }));
+            let (_, grads, input_cot) = checkpointed_backward_with_input_grad(
+                &segs,
+                std::slice::from_ref(&unified_d),
+                lora_vars,
+            )?;
+            (grads, input_cot)
+        };
         let losses = parts.take().ok_or_else(|| {
             CandleError::Msg(format!("{LABEL}: the checkpointed loss segment never ran"))
         })?;
@@ -741,7 +762,7 @@ impl FlowMatchTrainer for ZImageTrainer {
         cache: &mut [Self::Cached],
         _aux: &mut Self::Aux,
         req: &TrainingRequest,
-        _device: &Device,
+        device: &Device,
     ) -> Result<()> {
         #[cfg(feature = "model-inference-proof")]
         if candle_gen::train::comparison::active_stage().is_some() {
@@ -750,7 +771,18 @@ impl FlowMatchTrainer for ZImageTrainer {
                 "entries": cache.iter().map(|(latent, caption, _)| serde_json::json!({"latent":latent.dims(),"caption":caption.dims(),"video_frames":1,"audio_mode":"none"})).collect::<Vec<_>>()
             }));
         }
-        dit.prepare_training_projections()?;
+        let budget = flow_match::device_training_budget_bytes(device, LABEL);
+        let plan = dit.plan_block_residency(&req.config, Some(budget))?;
+        if req.config.gradient_checkpointing && plan.is_streamed() {
+            let offloaded = dit.offload_blocks_for_training(device)?;
+            eprintln!(
+                "z_image training: 1-block-window streaming enabled ({offloaded} main layers on host; peak weights {} MiB vs resident {} MiB)",
+                plan.peak_device_weight_bytes / (1024 * 1024),
+                plan.resident_estimated_device_bytes / (1024 * 1024),
+            );
+        } else {
+            dit.prepare_training_projections()?;
+        }
         if !candle_gen::train::policy::cache_enabled() {
             return Ok(());
         }
@@ -922,9 +954,13 @@ fn render_preview(
             // `t` is the `1 − σ` conditioning the DiT embeds; the raw velocity is NEGATED to match
             // inference's `noise_pred.neg()` (the Z-Image sign convention).
             let t_tensor = Tensor::from_vec(vec![t], (1,), device)?;
-            let velocity = dit
-                .forward(latents, &t_tensor, &cap_feats, &cap_mask)?
-                .neg()?;
+            let velocity = if dit.is_block_swapped() {
+                dit.forward_windowed(latents, &t_tensor, &cap_feats, &cap_mask)?
+                    .neg()?
+            } else {
+                dit.forward(latents, &t_tensor, &cap_feats, &cap_mask)?
+                    .neg()?
+            };
             Ok(velocity)
         },
     )?;
@@ -981,6 +1017,137 @@ mod tests {
         cfg.cap_feat_dim = 64;
         let model = ZImageTransformer2DModel::new(&cfg, vb).unwrap();
         (model, cfg)
+    }
+
+    fn tiny_dit_layers(vb: VarBuilder, n_layers: usize) -> (ZImageTransformer2DModel, Config) {
+        let mut cfg = Config::z_image_turbo();
+        cfg.dim = 128;
+        cfg.n_heads = 1;
+        cfg.n_kv_heads = 1;
+        cfg.n_layers = n_layers;
+        cfg.n_refiner_layers = 1;
+        cfg.cap_feat_dim = 64;
+        let model = ZImageTransformer2DModel::new(&cfg, vb).unwrap();
+        (model, cfg)
+    }
+
+    /// SW-7433 AC2: Z-Image residency planner selects Resident when budget fits all main layers +
+    /// trunk (including refiners), and Streamed1Block (1 block + trunk) under tight budget.
+    #[test]
+    fn block_residency_planner_accounts_for_z_image_1_block_plus_trunk() {
+        let dev = Device::Cpu;
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let (dit, _cfg) = tiny_dit_layers(vb, 2);
+        let trunk = dit.trunk_weight_bytes();
+        let blocks = dit.main_layer_weight_bytes();
+        let max_blk = *blocks.iter().max().unwrap();
+        let all_blks: u64 = blocks.iter().sum();
+        assert_eq!(dit.main_layer_count(), 2);
+        assert!(max_blk > 0 && all_blks > max_blk);
+
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let resident = dit
+            .plan_block_residency(&cfg, Some(trunk + all_blks + 1024))
+            .unwrap();
+        assert!(!resident.is_streamed());
+        assert_eq!(resident.peak_device_weight_bytes, trunk + all_blks);
+
+        let streamed = dit
+            .plan_block_residency(&cfg, Some(trunk + max_blk + 1))
+            .unwrap();
+        assert!(streamed.is_streamed());
+        assert_eq!(streamed.peak_device_weight_bytes, trunk + max_blk);
+        assert_eq!(streamed.window_blocks, 1);
+    }
+
+    /// SW-7433 AC1: 1-block-window streaming over Z-Image main layers matches resident checkpointed
+    /// loss and adapter gradients across BOTH main-layer AND pre-main refiner adapters.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let dev = Device::Cpu;
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let (_fixture, cfg) = tiny_dit_layers(vb, 2);
+        let weights = vm
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_tensor().detach()))
+            .collect();
+        let (mut dit, _) = tiny_dit_layers(VarBuilder::from_tensors(weights, DType::F32, &dev), 2);
+        let suffixes: Vec<String> = Z_IMAGE_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        for (idx, v) in set.vars.iter().enumerate() {
+            let n: usize = v.as_tensor().dims().iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|j| (((idx * 29 + j * 11) % 19) as f32 - 9.0) * 0.01)
+                .collect();
+            v.set(&Tensor::from_vec(vals, v.as_tensor().dims(), &dev).unwrap())
+                .unwrap();
+        }
+        let x0 = Tensor::randn(0f32, 1f32, (1, cfg.in_channels, 4, 4), &dev).unwrap();
+        let cap = Tensor::randn(0f32, 1f32, (3usize, cfg.cap_feat_dim), &dev).unwrap();
+        let noise = Tensor::randn(0f32, 1f32, (1, cfg.in_channels, 4, 4), &dev).unwrap();
+
+        let (loss_res, g_res) = compute_loss_grads(
+            &dit,
+            &set.vars,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            DType::F32,
+            true,
+        )
+        .unwrap();
+
+        let offloaded = dit.offload_blocks_for_training(&dev).unwrap();
+        assert_eq!(offloaded, 2);
+        let (loss_stream, g_stream) = compute_loss_grads(
+            &dit,
+            &set.vars,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            DType::F32,
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            (loss_res - loss_stream).abs() < 1e-5,
+            "z-image loss parity: resident={loss_res} streamed={loss_stream}"
+        );
+        for (idx, v) in set.vars.iter().enumerate() {
+            let diff = (g_res.get(v.as_tensor()).unwrap() - g_stream.get(v.as_tensor()).unwrap())
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                diff < 1e-5,
+                "z-image streamed vs resident grad mismatch on var {idx}: {diff}"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
     }
 
     /// The pre-epic-2123 call shape (no perceptual step) for the legacy tests.

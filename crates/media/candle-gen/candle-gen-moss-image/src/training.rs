@@ -484,6 +484,7 @@ fn flow_batch(x0: &Tensor, noise: &Tensor, sigma: f32) -> Result<(Tensor, Tensor
         1000. * sigma,
     ))
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn loss_grads(
     model: &Transformer,
@@ -496,28 +497,61 @@ pub(crate) fn loss_grads(
     mask: Option<&Tensor>,
     cancel: &CancelFlag,
 ) -> Result<(f32, GradStore)> {
+    let (loss, grads, _) = loss_grads_with_residency(
+        model,
+        set,
+        c,
+        x0,
+        context,
+        noise,
+        sigma,
+        mask,
+        gen_core_train::block_residency::ResolvedBlockResidency::Resident,
+        cancel,
+    )?;
+    Ok((loss, grads))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn loss_grads_with_residency(
+    model: &Transformer,
+    set: &LoraSet,
+    c: &TrainingConfig,
+    x0: &Tensor,
+    context: &Tensor,
+    noise: &Tensor,
+    sigma: f32,
+    mask: Option<&Tensor>,
+    residency: gen_core_train::block_residency::ResolvedBlockResidency,
+    cancel: &CancelFlag,
+) -> Result<(
+    f32,
+    GradStore,
+    Option<candle_gen::train::block_swap::BlockSwapDiagnostics>,
+)> {
     let (x, target, time) = flow_batch(x0, noise, sigma)?;
-    let result = model.loss_and_grads(
+    let (loss, grads, diag) = model.loss_and_grads_with_residency(
         &x,
         time,
         context,
         &target,
         mask,
         matches!(c.loss_type.as_str(), "mae" | "l1"),
-        c.gradient_checkpointing,
+        c.gradient_checkpointing || residency.is_streamed(),
+        residency,
         &set.vars,
         cancel,
     )?;
     // A mathematically zero gradient is valid (including zero-initialized LoRA A), but
     // a missing leaf means the graph was detached. Never silently publish a partial update.
     for (name, var) in set.named_vars() {
-        if result.1.get(var.as_tensor()).is_none() {
+        if grads.get(var.as_tensor()).is_none() {
             return Err(CandleError::Msg(format!(
                 "MOSS autograd omitted trainable factor {name}; no adapter update was performed"
             )));
         }
     }
-    Ok(result)
+    Ok((loss, grads, diag))
 }
 fn encode_entry(
     req: &TrainingRequest,
@@ -962,6 +996,16 @@ impl MossImageTrainer {
             return Err(CandleError::Msg(format!("MOSS frozen preparation needs {preparation_peak} device bytes including {preparation_bytes} retained cache bytes, budget {budget}")));
         }
         transformer.prepare_training(&preparation_inputs)?;
+        let non_block_step_bytes = estimate
+            .backward
+            .saturating_sub(transformer.resident_bytes())
+            .saturating_add(preparation_bytes);
+        let residency_plan =
+            transformer.block_residency_plan(c, non_block_step_bytes, Some(budget))?;
+        let residency = residency_plan.residency;
+        if residency.is_streamed() {
+            transformer.offload_blocks_to_host()?;
+        }
         let (updates, warmup) =
             schedule_updates(c.steps, c.gradient_accumulation, c.lr_warmup_steps);
 
@@ -1056,7 +1100,7 @@ impl MossImageTrainer {
                     &fresh_context
                 };
                 let noise = sample_noise(latent.dims(), seed, &self.device)?;
-                let (loss, grads) = loss_grads(
+                let (loss, grads, _) = loss_grads_with_residency(
                     &transformer,
                     &set,
                     c,
@@ -1065,6 +1109,7 @@ impl MossImageTrainer {
                     &noise,
                     sigma(c, seed ^ 0xd1b54a32d192ed03)?,
                     mask,
+                    residency,
                     &req.cancel,
                 )?;
                 #[cfg(feature = "test-support")]
@@ -1152,6 +1197,9 @@ impl MossImageTrainer {
                 estimate
                     .check(admission::Phase::Preview, budget)
                     .map_err(admission_error)?;
+                if residency.is_streamed() {
+                    transformer.restore_blocks_to_device()?;
+                }
                 let mode = contract::preview_acceleration(self.variant, c)?;
                 let dmd = if mode != MossImageAcceleration::Off {
                     let assets = self.sources.assets(mode)?;
@@ -1233,6 +1281,9 @@ impl MossImageTrainer {
                         prompt: prompt.clone(),
                         image: preview?,
                     });
+                }
+                if residency.is_streamed() {
+                    transformer.offload_blocks_to_host()?;
                 }
             }
         }
@@ -1552,6 +1603,254 @@ mod control_tests {
                 .to_vec1::<f32>()
                 .unwrap(),
             [7.]
+        );
+    }
+
+    fn tiny_moss_geometry() -> Geometry {
+        Geometry {
+            dim: 32,
+            ffn: 48,
+            heads: 2,
+            layers: 2,
+            text: 16,
+            freq: 16,
+            channels: 8,
+        }
+    }
+
+    fn tiny_moss_transformer(g: Geometry) -> Transformer {
+        use candle_gen::weights::Weights;
+        let mut map = HashMap::new();
+        let mut seed = 0x51a7_3c91_u64;
+        let mut next_tensor = |dims: &[usize]| {
+            let n: usize = dims.iter().product();
+            let data: Vec<f32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let u = ((seed >> 33) as f32) / (u32::MAX as f32);
+                    (u - 0.5) * 0.2
+                })
+                .collect();
+            Tensor::from_vec(data, dims, &Device::Cpu).unwrap()
+        };
+        let add_norm = |map: &mut HashMap<String, Tensor>, name: String, d: usize| {
+            map.insert(
+                format!("{name}.weight"),
+                Tensor::ones(d, DType::F32, &Device::Cpu).unwrap(),
+            );
+        };
+        let mut add_lin = |map: &mut HashMap<String, Tensor>,
+                           name: String,
+                           inp: usize,
+                           out: usize,
+                           bias: bool| {
+            map.insert(format!("{name}.weight"), next_tensor(&[out, inp]));
+            if bias {
+                map.insert(format!("{name}.bias"), next_tensor(&[out]));
+            }
+        };
+        add_lin(&mut map, "video_embedder".into(), g.channels, g.dim, true);
+        add_lin(&mut map, "text_embedder.proj".into(), g.text, g.dim, true);
+        for i in 0..2 {
+            let p = format!("text_embedder.blocks.{i}");
+            add_norm(&mut map, format!("{p}.norm1"), g.dim);
+            add_norm(&mut map, format!("{p}.norm2"), g.dim);
+            add_norm(&mut map, format!("{p}.q_norm"), g.dim / g.heads);
+            add_norm(&mut map, format!("{p}.k_norm"), g.dim / g.heads);
+            add_lin(&mut map, format!("{p}.qkv"), g.dim, 3 * g.dim, true);
+            add_lin(&mut map, format!("{p}.proj"), g.dim, g.dim, true);
+            add_lin(&mut map, format!("{p}.ffn_gate"), g.dim, g.ffn, true);
+            add_lin(&mut map, format!("{p}.ffn_up"), g.dim, g.ffn, true);
+            add_lin(&mut map, format!("{p}.ffn_down"), g.ffn, g.dim, true);
+        }
+        add_lin(&mut map, "time_embedding.0".into(), g.freq, g.dim, true);
+        add_lin(&mut map, "time_embedding.2".into(), g.dim, g.dim, true);
+        add_lin(
+            &mut map,
+            "shared_block_modulation".into(),
+            g.dim,
+            6 * g.dim,
+            true,
+        );
+        add_lin(
+            &mut map,
+            "video_head_modulation".into(),
+            g.dim,
+            2 * g.dim,
+            true,
+        );
+        for i in 0..g.layers {
+            let p = format!("layers.{i}");
+            add_norm(&mut map, format!("{p}.norm1"), g.dim);
+            add_norm(&mut map, format!("{p}.norm2"), g.dim);
+            add_norm(&mut map, format!("{p}.q_norm"), g.dim / g.heads);
+            add_norm(&mut map, format!("{p}.k_norm"), g.dim / g.heads);
+            add_lin(&mut map, format!("{p}.proj.q"), g.dim, g.dim, false);
+            add_lin(&mut map, format!("{p}.proj.k"), g.dim, g.dim, false);
+            add_lin(&mut map, format!("{p}.proj.v"), g.dim, g.dim, false);
+            add_lin(&mut map, format!("{p}.proj.o"), g.dim, g.dim, false);
+            add_lin(
+                &mut map,
+                format!("{p}.proj.ffn_up_gate"),
+                g.dim,
+                2 * g.ffn,
+                false,
+            );
+            add_lin(&mut map, format!("{p}.proj.ffn_down"), g.ffn, g.dim, false);
+        }
+        add_norm(&mut map, "final_norm_video".into(), g.dim);
+        add_lin(
+            &mut map,
+            "final_linear_video".into(),
+            g.dim,
+            g.channels,
+            false,
+        );
+        let w = Weights::from_map(map);
+        Transformer::load(&w, g, None).unwrap()
+    }
+
+    #[test]
+    fn block_residency_planner_accounts_for_moss_image_1_block_plus_trunk() {
+        use candle_gen::gen_core::TrainerBlockResidency;
+        use gen_core_train::block_residency::ResolvedBlockResidency;
+
+        let g = tiny_moss_geometry();
+        let model = tiny_moss_transformer(g);
+        let trunk = model.trunk_weight_bytes();
+        assert!(trunk > 0);
+
+        let mut cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            block_residency: TrainerBlockResidency::Auto,
+            ..Default::default()
+        };
+        let resident = model
+            .block_residency_plan(&cfg, 1024, Some(100_000_000))
+            .unwrap();
+        assert_eq!(resident.residency, ResolvedBlockResidency::Resident);
+        assert_eq!(resident.window_blocks, g.layers);
+
+        let tight = resident.resident_estimated_device_bytes.saturating_sub(1);
+        let auto_streamed = model.block_residency_plan(&cfg, 1024, Some(tight)).unwrap();
+        assert_eq!(
+            auto_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(auto_streamed.window_blocks, 1);
+        assert_eq!(
+            auto_streamed.peak_device_weight_bytes,
+            trunk + auto_streamed.max_block_weight_bytes
+        );
+
+        cfg.model_options.insert(
+            gen_core_train::block_residency::MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+            serde_json::Value::Bool(true),
+        );
+        let opt_streamed = model
+            .block_residency_plan(&cfg, 1024, Some(100_000_000))
+            .unwrap();
+        assert_eq!(
+            opt_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(
+            opt_streamed.peak_device_weight_bytes,
+            trunk + opt_streamed.max_block_weight_bytes
+        );
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        use gen_core_train::block_residency::ResolvedBlockResidency;
+
+        let g = tiny_moss_geometry();
+        let cfg = TrainingConfig {
+            rank: 4,
+            alpha: 4.0,
+            seed: 42,
+            gradient_checkpointing: true,
+            lora_target_modules: vec!["q".into(), "o".into(), "ffn_down".into()],
+            ..Default::default()
+        };
+        let cancel = CancelFlag::new();
+        let mut resident = tiny_moss_transformer(g);
+        let set_res = resident.training_adapter(&cfg).unwrap();
+        let mut streamed = tiny_moss_transformer(g);
+        let set_str = streamed.training_adapter(&cfg).unwrap();
+        streamed.offload_blocks_to_host().unwrap();
+
+        let x0 = Tensor::randn(0f32, 0.5, (1, g.channels, 2, 2), &Device::Cpu).unwrap();
+        let noise = Tensor::randn(0f32, 0.5, (1, g.channels, 2, 2), &Device::Cpu).unwrap();
+        let context = Tensor::randn(0f32, 0.5, (1, 3, g.text), &Device::Cpu).unwrap();
+
+        let (loss_res, grads_res, diag_res) = loss_grads_with_residency(
+            &resident,
+            &set_res,
+            &cfg,
+            &x0,
+            &context,
+            &noise,
+            0.35,
+            None,
+            ResolvedBlockResidency::Resident,
+            &cancel,
+        )
+        .unwrap();
+        assert!(diag_res.is_none());
+
+        let (loss_str, grads_str, diag_str) = loss_grads_with_residency(
+            &streamed,
+            &set_str,
+            &cfg,
+            &x0,
+            &context,
+            &noise,
+            0.35,
+            None,
+            ResolvedBlockResidency::Streamed1Block,
+            &cancel,
+        )
+        .unwrap();
+        let diag = diag_str.expect("streamed diagnostics");
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.block_stages, 2 * g.layers);
+        assert_eq!(diag.teardown_syncs, 1);
+        assert!(
+            (loss_res - loss_str).abs() <= 1e-5,
+            "loss mismatch: resident={loss_res} streamed={loss_str}"
+        );
+        for ((name, var_r), (_, var_s)) in
+            set_res.named_vars().into_iter().zip(set_str.named_vars())
+        {
+            let gr = grads_res
+                .get(var_r.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let gs = grads_str
+                .get(var_s.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let max_diff = gr
+                .iter()
+                .zip(&gs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_diff <= 1e-5,
+                "grad mismatch for {name}: max_diff={max_diff}"
+            );
+        }
+        #[cfg(feature = "model-inference-proof")]
+        eprintln!(
+            "MODEL_INFERENCE_BODY_COMPLETED training::control_tests::streamed_1_block_matches_resident_checkpointed_grads"
         );
     }
 }
