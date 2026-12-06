@@ -1,5 +1,7 @@
 //! Dedicated CUDA proof. The fixture receipt binds the independent PEFT reference to
 //! the original BF16 weights, both adapters, prompt lengths, and numerical tolerance.
+#![cfg(test)]
+
 use super::*;
 use crate::decode::{generate_step, GenerationConfig, GraphRunner};
 use crate::LlamaProvider;
