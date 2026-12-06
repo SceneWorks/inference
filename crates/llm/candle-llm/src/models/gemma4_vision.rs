@@ -35,6 +35,10 @@ use crate::primitives::Weights;
 /// Default per-frame soft-token budget for Gemma 4 video frames (`video_processor.max_soft_tokens`).
 pub const DEFAULT_VIDEO_SOFT_TOKEN_BUDGET: usize = 70;
 
+#[cfg(test)]
+pub(crate) static GEMMA4_VISION_FORWARDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Compute the aspect-ratio-preserving resized image dimensions `(target_h, target_w)` matching
 /// `transformers`' `get_aspect_ratio_preserving_size` for Gemma 4.
 pub fn aspect_preserving_resize_dims(
@@ -170,7 +174,7 @@ pub fn preprocess_gemma4_image(
     let grid_w = target_w / patch_size;
     let num_patches = grid_h * grid_w;
     let k2 = pool_k * pool_k;
-    if num_patches % k2 != 0 {
+    if !num_patches.is_multiple_of(k2) {
         return Err(Error::Msg(format!(
             "gemma4_vision: patch count {num_patches} ({grid_h}x{grid_w}) is not divisible by {k2}"
         )));
@@ -594,6 +598,8 @@ impl Gemma4VisionModel {
     /// normalized patch pixels `[B, L, P*P*3]` (`[0, 1]`) and `(x, y)` coordinates `[B, L, 2]`
     /// (with `(-1, -1)` marking padding patches). Returns `[total_soft_tokens, vis_hidden]`.
     pub fn forward_tower(&self, pixel_values: &Tensor, position_ids: &Tensor) -> Result<Tensor> {
+        #[cfg(test)]
+        GEMMA4_VISION_FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (b, seq_len, _) = pixel_values.dims3()?;
         let (pb, pl, p2) = position_ids.dims3()?;
         if pb != b || pl != seq_len || p2 != 2 {

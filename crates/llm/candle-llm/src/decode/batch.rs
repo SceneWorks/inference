@@ -65,6 +65,17 @@ pub struct BatchRequest {
     pub stop_tokens: Vec<i32>,
 }
 
+/// Result and forward telemetry returned by [`generate_embeds_batch_with_cancels`].
+#[derive(Clone, Debug)]
+pub struct BatchedEmbedsOutcome {
+    /// Per-request generated token sequences and finish reasons (in request order).
+    pub outputs: Vec<GenerationOutput>,
+    /// Prefill forwards executed per request (`1` for the batched prefill).
+    pub prefill_forwards: Vec<u64>,
+    /// Decode forwards executed per request (excluding the batched prefill forward).
+    pub decode_steps: Vec<u64>,
+}
+
 /// Request carrying pre-spliced input embeddings and optional Gemma 4 vision-span block IDs for
 /// one row in a left-padded batched run ([`generate_embeds_batch`]).
 #[derive(Clone, Debug)]
@@ -158,9 +169,18 @@ pub fn generate_batch(
     let mask = Tensor::from_vec(mask_h, (n, 1, mp, mp), &device)?.to_dtype(dtype)?;
     let logits = model.decode_logits_masked(&ids, cache.as_mut(), &tables, &mask)?;
 
-    finish_batch_from_prefill(
-        model, &mut sched, seq_ids, lanes, cache, &logits, cancel, on_event,
-    )
+    Ok(finish_batch_from_prefill(
+        model,
+        &mut sched,
+        seq_ids,
+        lanes,
+        cache,
+        &logits,
+        &[],
+        cancel,
+        on_event,
+    )?
+    .outputs)
 }
 
 /// Left-padded batched generation from precomputed per-request embeddings (`[prompt_len, hidden]`),
@@ -172,8 +192,27 @@ pub fn generate_embeds_batch(
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
 ) -> Result<Vec<GenerationOutput>> {
+    Ok(generate_embeds_batch_with_cancels(model, requests, &[], cancel, on_event)?.outputs)
+}
+
+/// [`generate_embeds_batch`] with per-lane cancellation flags (`cancels`, empty or `requests.len()`)
+/// and per-request prefill/decode forward tallies ([`BatchedEmbedsOutcome`]).
+pub fn generate_embeds_batch_with_cancels(
+    model: &CausalLm,
+    requests: &[EmbedsBatchRequest],
+    cancels: &[CancelFlag],
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<BatchedEmbedsOutcome> {
     if requests.is_empty() {
         return Err(Error::Msg("generate_embeds_batch: no requests".into()));
+    }
+    if !cancels.is_empty() && cancels.len() != requests.len() {
+        return Err(Error::Msg(format!(
+            "generate_embeds_batch: expected {} per-request cancel flags, got {}",
+            requests.len(),
+            cancels.len()
+        )));
     }
     for (i, r) in requests.iter().enumerate() {
         let plen = r.request.prompt_ids.len();
@@ -190,7 +229,9 @@ pub fn generate_embeds_batch(
             )));
         }
     }
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled()
+        || (!cancels.is_empty() && cancels.iter().all(CancelFlag::is_cancelled))
+    {
         return Err(Error::Canceled);
     }
 
@@ -267,7 +308,7 @@ pub fn generate_embeds_batch(
     )?;
 
     finish_batch_from_prefill(
-        model, &mut sched, seq_ids, lanes, cache, &logits, cancel, on_event,
+        model, &mut sched, seq_ids, lanes, cache, &logits, cancels, cancel, on_event,
     )
 }
 
@@ -279,17 +320,30 @@ fn finish_batch_from_prefill(
     lanes: Vec<Lane>,
     mut cache: Box<dyn KvCache>,
     logits: &Tensor,
+    cancels: &[CancelFlag],
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
-) -> Result<Vec<GenerationOutput>> {
+) -> Result<BatchedEmbedsOutcome> {
     let n = lanes.len();
     let device = model.device().clone();
     let dtype = model.compute_dtype();
+    let prefill_forwards = vec![1u64; n];
+    let mut decode_steps = vec![0u64; n];
 
     // Sample the first token per sequence; keep the lanes that did not immediately retire.
     let mut active: Vec<Lane> = Vec::new();
     let mut keep: Vec<i32> = Vec::new();
     for (ri, mut lane) in lanes.into_iter().enumerate() {
+        if cancel.is_cancelled() || cancels.get(ri).is_some_and(CancelFlag::is_cancelled) {
+            on_event(
+                ri,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: 0,
+                },
+            );
+            continue;
+        }
         if !sched.is_active(lane.seq) {
             // Zero-budget sequence: admitted already finished, never generates.
             on_event(
@@ -307,7 +361,7 @@ fn finish_batch_from_prefill(
             active.push(lane);
         }
     }
-    // Compact away any sequence that finished during prefill before the first decode step.
+    // Compact away any sequence that finished or cancelled during prefill before the first decode step.
     if !keep.is_empty() && keep.len() < n {
         cache.retain_sequences(&keep)?;
     }
@@ -327,6 +381,33 @@ fn finish_batch_from_prefill(
             }
             break;
         }
+        if !cancels.is_empty() {
+            let prev_len = active.len();
+            let mut keep_rows = Vec::with_capacity(prev_len);
+            let mut survivors = Vec::with_capacity(prev_len);
+            for (row, lane) in std::mem::take(&mut active).into_iter().enumerate() {
+                if cancels[lane.seq.0].is_cancelled() {
+                    let generated = sched.generated(lane.seq).len();
+                    on_event(
+                        lane.seq.0,
+                        StreamEvent::Done {
+                            reason: FinishReason::Cancelled,
+                            generated,
+                        },
+                    );
+                } else {
+                    keep_rows.push(row as i32);
+                    survivors.push(lane);
+                }
+            }
+            active = survivors;
+            if active.is_empty() {
+                break;
+            }
+            if active.len() < prev_len {
+                cache.retain_sequences(&keep_rows)?;
+            }
+        }
 
         let b = active.len();
         let width = cache.offset(); // cached columns so far; the new token lands at `width`
@@ -342,6 +423,9 @@ fn finish_batch_from_prefill(
         let tables = model.rope_tables(&positions, b as i32, 1)?;
         let mask = decode_mask(&active, k_total, dtype, &device)?;
 
+        for lane in &active {
+            decode_steps[lane.seq.0] += 1;
+        }
         let step_logits = model.decode_logits_masked(&feed, cache.as_mut(), &tables, &mask)?;
 
         let mut next_keep: Vec<i32> = Vec::new();
@@ -363,7 +447,7 @@ fn finish_batch_from_prefill(
     }
 
     // ---- Assemble per-request outputs in request order. ----
-    Ok(seq_ids
+    let outputs = seq_ids
         .iter()
         .map(|&seq| GenerationOutput {
             tokens: sched.generated(seq).to_vec(),
@@ -374,7 +458,12 @@ fn finish_batch_from_prefill(
                 _ => FinishReason::Cancelled,
             },
         })
-        .collect())
+        .collect();
+    Ok(BatchedEmbedsOutcome {
+        outputs,
+        prefill_forwards,
+        decode_steps,
+    })
 }
 
 /// Build the left-padded prefill inputs: token ids (u32), per-row RoPE positions, and the additive

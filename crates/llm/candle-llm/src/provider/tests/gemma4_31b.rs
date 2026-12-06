@@ -8,16 +8,24 @@
 
 use candle_core::{DType, Device, IndexOp, Tensor};
 use core_llm::{
-    Content, ImageRef, ImageSoftTokenBudget, Message, Role, Sampling, Speculative, TextLlm,
-    TextLlmRequest, ThinkingMode, VideoRef,
+    Content, Error as CoreError, FinishReason as CoreFinish, ImageRef, ImageSoftTokenBudget,
+    Message, Role, Sampling, Speculative, StreamEvent as CoreStreamEvent, TextLlm, TextLlmRequest,
+    ThinkingMode, VideoRef,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::*;
+use super::prefix_cache::MemoryOverride;
 use super::spec_at;
-use crate::decode::batch::{generate_embeds_batch, BatchRequest, EmbedsBatchRequest};
+use crate::decode::batch::{
+    generate_embeds_batch, generate_embeds_batch_with_cancels, BatchRequest, EmbedsBatchRequest,
+};
 use crate::decode::step::{StepModel, StepRequest};
+use crate::decode::stream::{FinishReason, StreamEvent};
 use crate::decode::CancelFlag;
+use crate::models::gemma4_vision::GEMMA4_VISION_FORWARDS;
 use crate::models::llama::gemma4_vision_block_ids;
+use crate::primitives::kv_cache::KvCacheKind;
 use crate::primitives::nn::input_ids;
 use crate::primitives::sampler::SamplingParams;
 
@@ -220,6 +228,10 @@ fn gemma4_31b_weightless_probes_and_budget_contract_match_requirements() {
         can_load_vision(&spec_31b),
         "Architecture::Gemma4 vision config must pass can_load_vision"
     );
+    assert!(
+        !can_load_audio(&spec_31b),
+        "google_31b_config.json has `audio_config: null` and must return false for can_load_audio"
+    );
 
     let tmp_26b = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -230,10 +242,75 @@ fn gemma4_31b_weightless_probes_and_budget_contract_match_requirements() {
     let spec_26b = LoadSpec::dense(tmp_26b.path().to_string_lossy());
     assert!(can_load(&spec_26b));
     assert!(can_load_vision(&spec_26b));
+    assert!(
+        !can_load_audio(&spec_26b),
+        "google_26b_config.json has `audio_config: null` and must return false for can_load_audio"
+    );
 
     let tiny_spec = LoadSpec::dense(gemma4_testdata("tiny_31b").to_string_lossy());
     assert!(can_load(&tiny_spec));
     assert!(can_load_vision(&tiny_spec));
+    assert!(!can_load_audio(&tiny_spec));
+
+    // Explicit `null` modality blocks must never masquerade as active vision/audio configs.
+    let tmp_null_media = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp_null_media.path().join("config.json"),
+        serde_json::json!({
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "model_type": "gemma4",
+            "image_token_id": 258880,
+            "audio_token_id": 258881,
+            "vision_config": serde_json::Value::Null,
+            "audio_config": serde_json::Value::Null,
+            "text_config": {
+                "model_type": "gemma4_text",
+                "hidden_size": 3072,
+                "intermediate_size": 12288,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "vocab_size": 262208
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let null_media_spec = LoadSpec::dense(tmp_null_media.path().to_string_lossy());
+    assert!(can_load(&null_media_spec));
+    assert!(
+        !can_load_vision(&null_media_spec),
+        "`vision_config: null` must not satisfy can_load_vision"
+    );
+    assert!(
+        !can_load_audio(&null_media_spec),
+        "`audio_config: null` must not satisfy can_load_audio"
+    );
+
+    // Non-multimodal architecture with explicit `"vision_config": null` stays text-loadable.
+    let tmp_llama_null_vis = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp_llama_null_vis.path().join("config.json"),
+        serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "vision_config": serde_json::Value::Null,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "vocab_size": 256
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let llama_null_vis_spec = LoadSpec::dense(tmp_llama_null_vis.path().to_string_lossy());
+    assert!(
+        can_load(&llama_null_vis_spec),
+        "`vision_config: null` must not trigger the VLM refusal in can_load"
+    );
 
     // Gemma4Unified (12B) must stay disabled on vision (`gemma4_vision_is_validated() == false`).
     let tmp_unified = tempfile::tempdir().unwrap();
@@ -733,7 +810,7 @@ fn batch_pair_mixed_vision_and_text_matches_single_requests() {
         EmbedsBatchRequest {
             request: BatchRequest {
                 prompt_ids: ids0,
-                sampling: greedy_params.clone(),
+                sampling: greedy_params,
                 seed: Some(0),
                 max_new_tokens: 3,
                 stop_tokens: vec![],
@@ -774,7 +851,7 @@ fn batch_pair_mixed_vision_and_text_matches_single_requests() {
 
     let single0 = provider.generate(&r0, &mut |_| {}).unwrap();
     let single1 = provider.generate(&r1, &mut |_| {}).unwrap();
-    let batched = provider.generate_batch(&[r0, r1], &mut |_, _| {});
+    let batched = provider.generate_batch(&[r0.clone(), r1.clone()], &mut |_, _| {});
     let b0 = batched[0].as_ref().unwrap();
     let b1 = batched[1].as_ref().unwrap();
     assert_eq!(b0.text, single0.text);
@@ -782,8 +859,293 @@ fn batch_pair_mixed_vision_and_text_matches_single_requests() {
     assert_eq!(b1.text, single1.text);
     assert_eq!(b1.usage, single1.usage);
 
+    // 3. Execution reports from Gemma 4 batched path must report batched growing-cache metadata
+    //    and real prefill/target forward counts (never hardcoded "continuous"/"paged"/0).
+    for out in [b0, b1] {
+        let decode = out
+            .decode
+            .as_ref()
+            .expect("batched Gemma 4 output must carry DecodeReport");
+        assert_eq!(decode.path, "batched");
+        assert_eq!(decode.kv_cache, KvCacheKind::Growing.label());
+        assert_eq!(decode.prefill_forwards, 1);
+        let expected_decode_steps = out.usage.generated_tokens.saturating_sub(1) as u64;
+        assert_eq!(decode.verify_steps, expected_decode_steps);
+        assert_eq!(decode.target_forwards, 1 + expected_decode_steps);
+    }
+
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::batch_pair_mixed_vision_and_text_matches_single_requests"
+    );
+}
+
+/// Regression tests for `SW-7407` review findings:
+/// - `VideoRef::validate()` rejects malformed videos up front before any ViT forward.
+/// - Batch admission prices padded `mp` KV cache + dense `[N, 1, mp, mp]` masks and defers ViT
+///   until `>= 2` requests admit (so `< 2` fallback executes ViT at most once).
+/// - Pre-inference and mid-flight cancellation retire cancelled lanes cleanly while letting
+///   uncancelled lanes finish identically, and exit early when all lanes cancel.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn batch_gemma4_admission_defers_vit_validates_video_and_honors_mid_flight_cancel() {
+    let provider = load_tiny_31b();
+    let vis = provider.gemma4_vision.as_ref().unwrap();
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected CausalLm");
+    };
+    let refs = load_reference_tensors(model.device());
+    let img0 = tensor_to_image_ref(&refs["batch_pair.req0.raw_rgb"]);
+
+    // 1. Malformed `VideoRef` is rejected up front before ViT encode or `< 2` fallback runs ViT twice.
+    let mut r_good = greedy_request(
+        vec![
+            Content::text("Tag "),
+            Content::Image(img0.clone()),
+            Content::text("!"),
+        ],
+        3,
+    );
+    r_good.image_soft_token_budget = Some(ImageSoftTokenBudget::B70);
+    let bad_vid = VideoRef {
+        frames: vec![img0.clone(), img0.clone()],
+        timestamps: vec![2.0, 1.0],
+    };
+    let r_bad_vid = greedy_request(vec![Content::text("Watch "), Content::Video(bad_vid)], 3);
+
+    GEMMA4_VISION_FORWARDS.store(0, Ordering::SeqCst);
+    let bad_batch = provider.generate_batch(&[r_good.clone(), r_bad_vid], &mut |_, _| {});
+    assert!(
+        matches!(bad_batch[1], Err(CoreError::InvalidRequest(_))),
+        "malformed VideoRef must be refused with InvalidRequest, got {:?}",
+        bad_batch[1]
+    );
+    assert!(bad_batch[0].is_ok());
+    assert_eq!(
+        GEMMA4_VISION_FORWARDS.load(Ordering::SeqCst),
+        1,
+        "ViT encoder must run only once in single fallback when malformed peer prevents batching"
+    );
+
+    // 2. Padded-width + mask admission math & deferred ViT on tight memory budget.
+    let r_text_short = greedy_request(vec![Content::text("Hi!")], 3);
+    let single_img = provider.generate(&r_good, &mut |_| {}).unwrap();
+    let single_txt = provider.generate(&r_text_short, &mut |_| {}).unwrap();
+    let p_img = single_img.usage.prompt_tokens as usize;
+    let p_txt = single_txt.usage.prompt_tokens as usize;
+    assert!(p_img > p_txt);
+
+    let media_ws = request_media_workspace_bytes(&r_good.messages).unwrap();
+    let vis_ws = vis.max_workspace_bytes();
+    let dtype_bytes = model.compute_dtype().size_in_bytes() as u64;
+    let per_padded_kv = provider
+        .request_bytes(DecodeRoute::Reference, p_img, 3, 0)
+        .unwrap();
+    let per_mask_bytes = (2 * p_img * p_img) as u64 * (4 + dtype_bytes);
+    let batch_req_bytes = provider
+        .gemma4_batch_required_bytes(
+            model,
+            &[(p_img, 3, true), (p_txt, 3, false)],
+            vis_ws + media_ws,
+        )
+        .unwrap();
+    // 2 sequences padded to `p_img` + both `[2, 1, p_img, p_img]` full & sliding masks + workspace.
+    assert!(
+        batch_req_bytes >= 2 * per_padded_kv + 2 * per_mask_bytes + vis_ws + media_ws,
+        "batch_req_bytes={batch_req_bytes} must include padded KV and both masks"
+    );
+    let single_need = provider
+        .spliced_request_bytes(DecodeRoute::Reference, p_img, 3)
+        .unwrap()
+        .max(per_padded_kv + media_ws);
+    assert!(
+        single_need < batch_req_bytes,
+        "single request need ({single_need}) must fit strictly below batched need ({batch_req_bytes})"
+    );
+
+    {
+        let _tight = MemoryOverride::set(batch_req_bytes - 1);
+        GEMMA4_VISION_FORWARDS.store(0, Ordering::SeqCst);
+        let fallback_batch =
+            provider.generate_batch(&[r_good.clone(), r_text_short.clone()], &mut |_, _| {});
+        let fb0 = fallback_batch[0].as_ref().unwrap();
+        let fb1 = fallback_batch[1].as_ref().unwrap();
+        assert_eq!(fb0.text, single_img.text);
+        assert_eq!(fb1.text, single_txt.text);
+        assert_ne!(
+            fb0.decode.as_ref().unwrap().path,
+            "batched",
+            "tight memory below padded batch admission must fall back before batching"
+        );
+        assert_eq!(
+            GEMMA4_VISION_FORWARDS.load(Ordering::SeqCst),
+            1,
+            "deferred ViT must execute once during fallback, never twice"
+        );
+    }
+
+    // 3. Low-level `generate_embeds_batch_with_cancels`: mid-flight per-lane cancel & all-cancel exit.
+    let (proj0, _) = vis
+        .encode_image(&img0, Some(ImageSoftTokenBudget::B70))
+        .unwrap();
+    let ids0 = tensor_to_i32_vec(&refs["batch_pair.req0.input_ids"]);
+    let ids1 = tensor_to_i32_vec(&refs["batch_pair.req1.input_ids"]);
+    let tokens = vis.tokens();
+    let img_id = tokens.image_token_id.unwrap();
+    let emb0 = splice_embeddings(model, &ids0, &proj0, img_id)
+        .squeeze(0)
+        .unwrap();
+    let emb1 = model
+        .embed_input_ids(&input_ids(&ids1, model.device()).unwrap())
+        .unwrap()
+        .squeeze(0)
+        .unwrap();
+    let block0 = gemma4_vision_block_ids(&ids0, img_id, tokens.video_token_id);
+    let block1 = vec![-1i32; ids1.len()];
+    let greedy_params = SamplingParams::from(&Sampling::greedy());
+
+    let pair = vec![
+        EmbedsBatchRequest {
+            request: BatchRequest {
+                prompt_ids: ids0.clone(),
+                sampling: greedy_params,
+                seed: Some(0),
+                max_new_tokens: 5,
+                stop_tokens: vec![],
+            },
+            embeds: emb0.clone(),
+            block_ids: block0.clone(),
+        },
+        EmbedsBatchRequest {
+            request: BatchRequest {
+                prompt_ids: ids1.clone(),
+                sampling: greedy_params,
+                seed: Some(0),
+                max_new_tokens: 5,
+                stop_tokens: vec![],
+            },
+            embeds: emb1.clone(),
+            block_ids: block1.clone(),
+        },
+    ];
+    let baseline =
+        generate_embeds_batch_with_cancels(model, &pair, &[], &CancelFlag::new(), &mut |_, _| {})
+            .unwrap();
+    assert_eq!(baseline.outputs[1].tokens.len(), 5);
+
+    // 3a. Cancel lane 0 after prefill token (`step == 0`), keeping lane 1 active for all 5 tokens.
+    let c0 = CancelFlag::new();
+    let c1 = CancelFlag::new();
+    let cancels = [c0.clone(), c1.clone()];
+    let mid_outcome = generate_embeds_batch_with_cancels(
+        model,
+        &pair,
+        &cancels,
+        &CancelFlag::new(),
+        &mut |b, ev| {
+            if b == 0 && matches!(ev, StreamEvent::Token { step: 0, .. }) {
+                c0.cancel();
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        mid_outcome.outputs[0].finish_reason,
+        FinishReason::Cancelled
+    );
+    assert_eq!(mid_outcome.outputs[0].tokens.len(), 1);
+    assert_eq!(mid_outcome.decode_steps[0], 0);
+    assert_eq!(mid_outcome.outputs[1].tokens, baseline.outputs[1].tokens);
+    assert_eq!(mid_outcome.decode_steps[1], 4);
+
+    // 3b. Cancel ALL lanes mid-flight (`step == 1`), stopping decode early before remaining steps.
+    let ca = CancelFlag::new();
+    let cb = CancelFlag::new();
+    let all_cancels = [ca.clone(), cb.clone()];
+    let all_outcome = generate_embeds_batch_with_cancels(
+        model,
+        &pair,
+        &all_cancels,
+        &CancelFlag::new(),
+        &mut |_, ev| {
+            if matches!(ev, StreamEvent::Token { step: 1, .. }) {
+                ca.cancel();
+                cb.cancel();
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        all_outcome.outputs[0].finish_reason,
+        FinishReason::Cancelled
+    );
+    assert_eq!(
+        all_outcome.outputs[1].finish_reason,
+        FinishReason::Cancelled
+    );
+    assert_eq!(all_outcome.outputs[0].tokens.len(), 2);
+    assert_eq!(all_outcome.outputs[1].tokens.len(), 2);
+    assert_eq!(all_outcome.decode_steps, vec![1, 1]);
+
+    // 4. End-to-end `TextLlm::generate_batch` + `generate_batch_with_execution_report` cancellation.
+    // 4a. Pre-inference cancel returns `CoreError::Canceled` without affecting peer.
+    let mut r_pre_cancel = r_good.clone();
+    r_pre_cancel.cancel = Default::default();
+    r_pre_cancel.cancel.cancel();
+    let pre_res = provider.generate_batch(&[r_pre_cancel, r_text_short.clone()], &mut |_, _| {});
+    assert!(matches!(pre_res[0], Err(CoreError::Canceled)));
+    assert_eq!(pre_res[1].as_ref().unwrap().text, single_txt.text);
+
+    // 4b. Mid-flight cancel of lane 0 inside `TextLlm::generate_batch` callback preserves peer output.
+    let mut r0_mid = r_good;
+    r0_mid.cancel = Default::default();
+    r0_mid.max_new_tokens = 8;
+    let r1_keep = greedy_request(vec![Content::text("Hi!")], 8);
+    let single_keep = provider.generate(&r1_keep, &mut |_| {}).unwrap();
+    let fired = AtomicUsize::new(0);
+    let mid_batch = provider.generate_batch(&[r0_mid.clone(), r1_keep.clone()], &mut |slot, ev| {
+        if slot == 0
+            && matches!(ev, CoreStreamEvent::Token { .. })
+            && fired.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            r0_mid.cancel.cancel();
+        }
+    });
+    assert!(
+        fired.load(Ordering::Relaxed) > 0,
+        "lane 0 must emit Token to exercise mid-flight cancel"
+    );
+    let m0 = mid_batch[0].as_ref().unwrap();
+    assert_eq!(m0.finish_reason, Some(CoreFinish::Cancelled));
+    assert!(m0.usage.generated_tokens < 8);
+    let m1 = mid_batch[1].as_ref().unwrap();
+    assert_eq!(m1.text, single_keep.text);
+    assert_eq!(m1.usage, single_keep.usage);
+
+    // 4c. `generate_batch_with_execution_report` surfaces `CoreError::Canceled` for cancelled lane
+    //     while delivering the completed report for the uncancelled lane.
+    r0_mid.cancel = Default::default();
+    let fired_rep = AtomicUsize::new(0);
+    let mid_rep = provider.generate_batch_with_execution_report(
+        &[r0_mid.clone(), r1_keep],
+        &mut |slot, ev| {
+            if slot == 0
+                && matches!(ev, CoreStreamEvent::Token { .. })
+                && fired_rep.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                r0_mid.cancel.cancel();
+            }
+        },
+    );
+    assert!(
+        fired_rep.load(Ordering::Relaxed) > 0,
+        "lane 0 must emit Token in execution report test"
+    );
+    assert!(matches!(mid_rep[0], Err(CoreError::Canceled)));
+    assert_eq!(mid_rep[1].as_ref().unwrap().output.text, single_keep.text);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::gemma4_31b::batch_gemma4_admission_defers_vit_validates_video_and_honors_mid_flight_cancel"
     );
 }

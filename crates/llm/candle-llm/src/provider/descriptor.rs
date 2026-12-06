@@ -273,7 +273,7 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
             && v.get("vision_config").is_some()
             && v.pointer("/components/vision").and_then(Value::as_bool) == Some(true);
     }
-    let qwen_vl = v.get("vision_config").is_some()
+    let qwen_vl = v.get("vision_config").is_some_and(Value::is_object)
         && matches!(
             Architecture::from_config(&v),
             Ok(Architecture::Qwen35) | Ok(Architecture::Qwen3Vl)
@@ -322,7 +322,7 @@ pub(super) fn probe_config(spec: &LoadSpec) -> Option<serde_json::Value> {
 /// exactly the advertised-but-absent case. The load path refuses such a config for the same reason,
 /// which keeps probe and loader agreeing.
 pub(super) fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> bool {
-    if v.get(block).is_none() {
+    if !v.get(block).is_some_and(Value::is_object) {
         return false;
     }
     if !matches!(Architecture::from_config(v), Ok(a) if a.is_gemma4()) {
@@ -392,7 +392,7 @@ pub fn can_load(spec: &LoadSpec) -> bool {
     let arch = Architecture::from_config(&v);
     let serves_multimodal = matches!(arch, Ok(Architecture::Qwen35) | Ok(Architecture::Qwen3Vl))
         || matches!(arch, Ok(a) if a.is_gemma4());
-    if v.get("vision_config").is_some() && !serves_multimodal {
+    if v.get("vision_config").is_some_and(Value::is_object) && !serves_multimodal {
         return false;
     }
     arch.is_ok() && Qwen4Moe::from_config(&v).is_ok()

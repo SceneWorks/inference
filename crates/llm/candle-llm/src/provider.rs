@@ -4066,6 +4066,7 @@ impl LlamaProvider {
                             .saturating_add(framing_extra + soft);
                     }
                     Content::Video(vid) => {
+                        vid.validate().map_err(CoreError::InvalidRequest)?;
                         expanded_total = expanded_total.saturating_sub(1);
                         for (k, fr) in vid.frames.iter().enumerate() {
                             let (th, tw) = gemma4_vision::aspect_preserving_resize_dims(
