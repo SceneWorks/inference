@@ -664,8 +664,7 @@ mod tests {
             "/../../../docs/reference/sc-18756-headers/vae/ltx-2.5-audio-vae-bf16.safetensors.json"
         )))
         .unwrap();
-        let config: serde_json::Value =
-            serde_json::from_str(reference["metadata"]["config"].as_str().unwrap()).unwrap();
+        let config = &reference["metadata"]["config"];
         let directory = tempfile::tempdir().unwrap();
         let video = directory.path().join("video.safetensors");
         std::fs::write(&video, b"unused video encoder placeholder").unwrap();
@@ -690,7 +689,7 @@ mod tests {
         };
         let cancel = CancelFlag::new();
         let video_config = serde_json::json!({});
-        write_audio_header(&config);
+        write_audio_header(config);
         assert!(Ltx25ClipAssets::load(&video, &video_config, &audio, &cancel).is_ok());
         for (key, bad) in [
             ("causality_axis", serde_json::json!("width")),
@@ -699,7 +698,7 @@ mod tests {
             ("mid_block_add_attention", serde_json::json!(true)),
             ("double_z", serde_json::json!(false)),
         ] {
-            let mut modified = config.clone();
+            let mut modified = (*config).clone();
             modified["audio_vae"]["model"]["params"]["ddconfig"][key] = bad;
             write_audio_header(&modified);
             assert!(matches!(
