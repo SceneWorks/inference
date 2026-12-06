@@ -341,8 +341,19 @@ fn copied_or_replaced_shards_fail_with_valid_provenance() {
             sha256: stream_sha256_hex(&shard).unwrap(),
         }],
     };
+    use crate::seal::{test_full_hash_work_count, ArtifactIdentityAttestation, SourceSeal};
+    let attest = || {
+        let identity = ArtifactIdentityAttestation::capture(&shard).unwrap();
+        let seal = SourceSeal::pin_identity_attested(&shard, &identity).unwrap();
+        assert!(seal.content_sha256().is_none());
+    };
+    attest();
+    let initial = test_full_hash_work_count();
     build.verify_weights(&folder, None).unwrap();
+    build.verify_weights(&folder, None).unwrap();
+    assert_eq!(test_full_hash_work_count() - initial, 1);
     std::fs::write(&shard, b"modified weights").unwrap();
+    attest();
     let err = build.verify_weights(&folder, None).unwrap_err();
     assert!(
         err.to_string().contains("model.safetensors") && err.to_string().contains("sha256"),
@@ -356,13 +367,25 @@ fn a_regex_selecting_an_allowed_projection_and_an_unsupported_module_fails_close
     let bad = "model.language_model.layers.39.self_attn.indexer.index_qk_proj";
     let index = json!({"weight_map":{
         "model.language_model.layers.39.self_attn.q_proj.weight":"model.safetensors",
-        format!("{bad}.weight"):"model.safetensors"
+        format!("{bad}.weight"):"model.safetensors",
+        "model.language_model.layers.39.self_attn.o_proj.weight":"model.safetensors",
+        "mtp.layers.0.self_attn.o_proj.weight":"model.safetensors",
+        "model.visual.blocks.0.attn.qkv.weight":"model.safetensors"
     }});
     std::fs::write(
         temp.path().join("model.safetensors.index.json"),
         index.to_string(),
     )
     .unwrap();
+    verify_regex_scope(temp.path(), r".*\.o_proj").unwrap();
+    let vision_err = verify_regex_scope(
+        temp.path(),
+        r"(.*\.o_proj|model\.visual\.blocks\.0\.attn\.qkv)",
+    )
+    .unwrap_err();
+    assert!(vision_err
+        .to_string()
+        .contains("model.visual.blocks.0.attn.qkv"));
     verify_regex_scope(temp.path(), r".*layers\.39\.self_attn\.(q_proj|v_proj)$").unwrap();
     let err = verify_regex_scope(
         temp.path(),
@@ -370,4 +393,60 @@ fn a_regex_selecting_an_allowed_projection_and_an_unsupported_module_fails_close
     )
     .unwrap_err();
     assert!(err.to_string().contains(bad), "{err}");
+}
+
+#[test]
+fn qwen4_rank_and_alpha_follow_first_matching_peft_regex() {
+    let mut raw = config(json!(["layers.39.self_attn.v_proj"]), Value::Null);
+    let root = r"^model\.language_model\.layers\.39\.self_attn\.(q_proj|v_proj)";
+    // The short key sorts last in a BTreeMap, but PEFT selects it first. The
+    // anchored regex in the other map must match the actual unwrapped model name.
+    raw["rank_pattern"] = json!({"v_proj":3,root:11});
+    raw["alpha_pattern"] = json!({root:12,"v_proj":21});
+    let cfg = PeftLoraConfig::from_json_value(&raw).unwrap();
+    let mut data = header("parameter");
+    data.tensors.clear();
+    for (role, shape) in [("A", vec![3, 2048]), ("B", vec![512, 3])] {
+        data.tensors.insert(format!("base_model.model.model.language_model.layers.39.self_attn.v_proj.lora_{role}.weight"),
+            SafetensorsTensorMeta{dtype:SafetensorsDType::BF16,shape,data_offsets:[0,0]});
+    }
+    let p = resolve_projections(&geometry(), &cfg, &data).unwrap().0;
+    assert_eq!((p[0].rank, p[0].lora_alpha, p[0].scale), (3, 12.0, 4.0));
+}
+
+#[test]
+fn adapter_digest_reuses_unchanged_content_and_stops_on_cancellation() {
+    use crate::seal::{test_full_hash_work_count, ArtifactIdentityAttestation, SourceSeal};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("adapter_model.safetensors");
+    std::fs::write(&path, b"adapter bytes").unwrap();
+    let source = ArtifactIdentityAttestation::capture(&path).unwrap();
+    SourceSeal::pin_identity_attested(&path, &source).unwrap();
+    let cancel = crate::CancelFlag::new();
+    cancel.cancel();
+    let canceled = LoadSpec::default().with_cancel(cancel);
+    let initial = test_full_hash_work_count();
+    assert!(matches!(
+        verified_digest(&path, Some(&canceled)),
+        Err(Error::Canceled)
+    ));
+    assert_eq!(test_full_hash_work_count(), initial);
+    let expected = stream_sha256_hex(&path).unwrap();
+    assert_eq!(verified_digest(&path, None).unwrap(), expected);
+    assert_eq!(verified_digest(&path, None).unwrap(), expected);
+    assert_eq!(test_full_hash_work_count() - initial, 1);
+    let request = canceled.with_adapter_spec(LlmAdapterSpec::from_source("unopened"));
+    assert!(matches!(
+        validate_qwen_adapter_load(&request),
+        Err(Error::Canceled)
+    ));
+}
+
+#[test]
+fn dense_geometry_preserves_original_wire_fields() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/reference/qwen38/config.json");
+    let geom = QwenAdapterGeometry::from_config_path(&path).unwrap().0;
+    let wire = serde_json::to_value(geom).unwrap();
+    assert!(wire.get("num_experts").is_none() && wire.get("moe_intermediate_size").is_none());
 }

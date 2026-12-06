@@ -26,7 +26,8 @@ fn inventory(folder: &Path) -> Result<BTreeMap<String, String>> {
         {
             files.insert(
                 name,
-                crate::seal::SourceSeal::pin(entry.path())?.require_content_sha256_hex()?,
+                crate::seal::SourceSeal::pin_content(&entry.path(), None)?
+                    .require_content_sha256_hex()?,
             );
         }
     }

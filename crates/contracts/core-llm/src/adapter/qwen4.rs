@@ -142,6 +142,39 @@ pub(super) fn declared_targets(
     Ok(out)
 }
 
+/// PEFT get_pattern_key matches the first configured regex against the unwrapped
+/// Transformers module/parameter name. A leading ^ inside a pattern anchors it
+/// at the model root; other patterns may start after a dotted path component.
+pub(super) fn patterns(keys: &[String]) -> Result<Vec<(&str, regex::Regex)>> {
+    keys.iter()
+        .map(|key| {
+            let regex = regex::Regex::new(&format!(r"\A(?:.*\.)?(?:{key})\z")).map_err(|e| {
+                Error::Unsupported(format!("unsupported PEFT override regex `{key}`: {e}"))
+            })?;
+            Ok((key.as_str(), regex))
+        })
+        .collect()
+}
+
+pub(super) fn pattern_override<T: Copy>(
+    rules: &[(&str, regex::Regex)],
+    values: &BTreeMap<String, T>,
+    module: &str,
+    matched: &mut BTreeSet<String>,
+) -> Option<T> {
+    let unwrapped = module.strip_prefix("base_model.model.").unwrap_or(module);
+    let mut first = None;
+    for (key, regex) in rules {
+        if regex.is_match(unwrapped) {
+            matched.insert((*key).to_owned());
+            if first.is_none() {
+                first = values.get(*key).copied();
+            }
+        }
+    }
+    first
+}
+
 fn module_regex(pattern: &str) -> Result<regex::Regex> {
     regex::Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(|e| {
         Error::Unsupported(format!("unsupported target_modules regex `{pattern}`: {e}"))
@@ -160,7 +193,9 @@ fn verify_regex_scope(folder: &Path, pattern: &str) -> Result<()> {
         .ok_or_else(|| Error::Load(format!("{} missing weight_map", path.display())))?;
     let regex = module_regex(pattern)?;
     let mut modules = BTreeSet::new();
-    for key in weights.keys() {
+    // The official snapshot includes standalone MTP diagnostic weights. Transformers
+    // does not register them as modules of the PEFT text model.
+    for key in weights.keys().filter(|key| !key.starts_with("mtp.")) {
         let mut component = key.as_str();
         while let Some((parent, _)) = component.rsplit_once('.') {
             if !modules.insert(parent) {
@@ -361,21 +396,7 @@ impl Build {
                     file.size
                 )));
             }
-            let cancel = load.and_then(|s| s.cancel.as_ref());
-            if let Some(flag) = cancel {
-                flag.check()?;
-            }
-            let pinned = load
-                .and_then(|s| s.prepared_pins.as_ref())
-                .and_then(|pins| pins.get(&path))
-                .filter(|seal| seal.content_sha256().is_some());
-            let digest = if let Some(seal) = pinned {
-                seal.ensure_unchanged()?;
-                seal.require_content_sha256_hex()?
-            } else {
-                crate::seal::SourceSeal::pin_with_cancel(&path, cancel)?
-                    .require_content_sha256_hex()?
-            };
+            let digest = verified_digest(&path, load)?;
             if digest != file.sha256 {
                 return Err(Error::Load(format!("Qwen4 base file `{}` has sha256 {digest}, expected {} for {BASE_MODEL}@{BASE_REVISION}",path.display(),file.sha256)));
             }
