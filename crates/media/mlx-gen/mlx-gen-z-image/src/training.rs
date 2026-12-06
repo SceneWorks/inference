@@ -388,12 +388,19 @@ impl ZImageTurboTrainer {
         } else {
             390
         };
+        let effective_budget = match (
+            mlx_gen::memory::recommended_working_set_bytes(),
+            cfg.memory_limit_bytes,
+        ) {
+            (Some(hw), Some(limit)) => Some(hw.min(limit)),
+            (hw, limit) => hw.or(limit),
+        };
         let residency_plan = mlx_gen::train::block_swap::plan_block_residency(
             cfg,
             350 * mib,
             vec![per_blk_mib * mib; self.transformer.num_main_layers()],
             0,
-            mlx_gen::memory::recommended_working_set_bytes(),
+            effective_budget,
         )?;
         let stream_source = if use_checkpoint
             && residency_plan.is_streamed()
@@ -714,18 +721,8 @@ impl TrainLoopFamily for ZImageLoop<'_> {
             .sample_scheduler
             .expect("previews render only with a sample scheduler");
         let lora_dtype = (self.compute_dtype != Dtype::Float32).then_some(self.compute_dtype);
-        if self.stream_source.is_some() {
-            install_z_image_non_layer_adapters(
-                self.transformer,
-                self.saver.adapter,
-                params,
-                cfg.alpha,
-                cfg.rank as f32,
-                lora_dtype,
-            )?;
-            // Previews skip resident layer install while main layers are released;
-            // forward_streamed_train stages 1 layer at a time.
-            return Ok(());
+        if let Some(ref src) = self.stream_source {
+            self.transformer.restore_layers_from_source(src, "")?;
         }
         self.saver.adapter.install_as(
             self.transformer,
@@ -774,6 +771,9 @@ impl TrainLoopFamily for ZImageLoop<'_> {
         );
         if let Some(merged) = self.training_adapter.as_ref() {
             merged.pop_cancel(self.transformer)?;
+        }
+        if self.stream_source.is_some() {
+            self.transformer.release_resident_layers();
         }
         Ok(())
     }
@@ -1335,16 +1335,15 @@ fn compute_loss_grads_streamed(
     mlx_gen::exec_policy::materialize_all([&unified0, &t_emb])?;
 
     let empty_tail = mlx_gen::train::block_swap::BlockParamSlice::default();
-    let d_val = std::cell::Cell::new(None);
-    let a_val = std::cell::Cell::new(None);
     let dit_ref: &ZImageTransformer = transformer;
-    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp(
+    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp_with_aux(
         num_layers,
         vec![unified0],
         params,
         &block_slices,
         &empty_tail,
         true,
+        2,
         |layer| dit_ref.load_train_layer(source, weight_prefix, layer),
         |layer, blk, state, bparams| {
             let locals = main_block_locals
@@ -1385,13 +1384,12 @@ fn compute_loss_grads_streamed(
                 }
                 _ => None,
             };
-            if let Some(ref d) = diffusion {
-                d_val.set(Some(d.item::<f32>()));
-            }
-            if let Some(ref a) = aux_term {
-                a_val.set(Some(a.item::<f32>()));
-            }
-            combine_step_loss(diffusion, aux_term).map_err(|e| Exception::custom(e.to_string()))
+            let zero = || Array::from_f32(0.0);
+            let d_out = diffusion.clone().unwrap_or_else(zero);
+            let a_out = aux_term.clone().unwrap_or_else(zero);
+            let total = combine_step_loss(diffusion, aux_term)
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            Ok(vec![total, d_out, a_out])
         },
     )?;
 
@@ -1423,8 +1421,8 @@ fn compute_loss_grads_streamed(
 
     let losses = StepLosses {
         total: out.loss,
-        diffusion: diffusion_on.then(|| d_val.get().unwrap_or(out.loss)),
-        aux: aux_on.then(|| a_val.get().unwrap_or(0.0)),
+        diffusion: diffusion_on.then(|| out.aux_scalars[0]),
+        aux: aux_on.then(|| out.aux_scalars[1]),
     };
     Ok((losses, grads, out.diagnostics))
 }
@@ -4239,8 +4237,10 @@ mod block_swap_tests {
             );
         }
 
+        #[cfg(target_os = "macos")]
+        crate::test_metal_guard::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
-        println!(
+        eprintln!(
             "\nMODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads"
         );
     }

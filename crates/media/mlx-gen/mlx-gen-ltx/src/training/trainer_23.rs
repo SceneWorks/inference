@@ -218,14 +218,25 @@ impl LtxTrainer {
             (inner * inner * 12) * 2
         };
         let approx_trunk_bytes = (self.cfg.inner_dim() as u64) * (self.cfg.inner_dim() as u64) * 4;
+        let effective_budget = match (
+            mlx_gen::memory::recommended_working_set_bytes(),
+            cfg.memory_limit_bytes,
+        ) {
+            (Some(hw), Some(limit)) => Some(hw.min(limit)),
+            (hw, limit) => hw.or(limit),
+        };
         let residency_plan = plan_block_residency(
             cfg,
             approx_trunk_bytes,
             vec![approx_block_bytes; n_layers],
             0,
-            cfg.memory_limit_bytes,
+            effective_budget,
         )?;
-        let use_streamed_blocks = use_checkpoint && residency_plan.is_streamed();
+        let use_streamed_blocks =
+            use_checkpoint && residency_plan.is_streamed() && self.transformer_source.is_some();
+        if use_streamed_blocks {
+            transformer.release_resident_blocks();
+        }
         let checkpoint_block: Option<&[Vec<BlockLoraRef>]> = if use_checkpoint {
             Some(&block_targets)
         } else {
@@ -330,7 +341,7 @@ impl LtxTrainer {
             let (losses, grads) = if use_streamed_blocks {
                 let (losses, grads, _) = compute_step_loss_grads_streamed(
                     transformer,
-                    None,
+                    self.transformer_source.as_ref(),
                     &params,
                     alpha,
                     clean,
@@ -409,6 +420,11 @@ impl LtxTrainer {
             // current factors concretely for the forward-only render (the next step's traced `loss_fn`
             // re-installs them); a render failure logs and is skipped, never failing the training run.
             if sampling_enabled && cfg.sample_every > 0 && step % cfg.sample_every == 0 {
+                if use_streamed_blocks {
+                    if let Some(src) = self.transformer_source.as_ref() {
+                        transformer.restore_blocks_from_source(src)?;
+                    }
+                }
                 let lora_dtype = (compute_dtype != Dtype::Float32).then_some(compute_dtype);
                 install_train_lora(transformer, &params, &targets, alpha, rank, lora_dtype)?;
                 let total = sample_ctxs.len() as u32;
@@ -450,6 +466,9 @@ impl LtxTrainer {
                             ));
                         }
                     }
+                }
+                if use_streamed_blocks {
+                    transformer.release_resident_blocks();
                 }
             }
         }

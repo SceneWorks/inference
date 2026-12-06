@@ -464,6 +464,37 @@ impl LtxDiT {
         })
     }
 
+    /// Release all resident transformer blocks once 1-block-window training streaming is armed
+    /// (`SW-7433`), reclaiming device memory before the training loop begins.
+    pub(crate) fn release_resident_blocks(&mut self) -> usize {
+        let count = self.blocks.len();
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Re-materialize resident transformer blocks from `source` (for periodic preview rendering
+    /// while 1-block-window streaming is enabled, `SW-7433`).
+    pub(crate) fn restore_blocks_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+    ) -> Result<()> {
+        let n = self.num_blocks();
+        if self.blocks.len() == n {
+            return Ok(());
+        }
+        let mut view = source.open_view()?;
+        let mut blocks = Vec::with_capacity(n);
+        for layer in 0..n {
+            blocks.push(self.load_train_block(&view, layer)?);
+        }
+        view.materialize_accessed()?;
+        view.remove_accessed();
+        self.blocks = blocks;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_train_block(
         blk: &mut VideoBlock,

@@ -2614,12 +2614,16 @@ impl QwenImage21Trainer {
         let mut pending = 0u32;
         let mut last_loss = 0.0f32;
         let mut steps_run = start_step;
+        let hw_budget = flow_match::device_training_budget_bytes(&device, LABEL);
+        let effective_budget = cfg
+            .memory_limit_bytes
+            .map_or(hw_budget, |limit| hw_budget.min(limit));
         let residency_plan = plan_swappable_blocks(
             dit.train_blocks()?,
             cfg,
             dit.trunk_weight_bytes(),
             0,
-            cfg.memory_limit_bytes,
+            Some(effective_budget),
         )?;
         let block_residency = residency_plan.residency;
         if block_residency.is_streamed() {

@@ -1856,6 +1856,7 @@ fn aux_driver(
 #[allow(clippy::too_many_arguments)]
 fn run_train_step(
     transformer: &mut QwenImage21Transformer,
+    stream_source: Option<&LazyBlockWeights>,
     params: &LoraParams,
     spec: &LossSpec<'_>,
     cfg: &TrainingConfig,
@@ -1882,28 +1883,17 @@ fn run_train_step(
         t: draw.t,
         mask_weight: item.mask_weight.as_ref(),
     };
-    if let Some(blocks) = spec.checkpoint {
-        let mib = 1u64 << 20;
-        let plan = plan_block_residency(
-            cfg,
-            512 * mib,
-            vec![650 * mib; transformer.num_blocks()],
-            0,
-            cfg.memory_limit_bytes,
+    if let (Some(blocks), Some(src)) = (spec.checkpoint, stream_source) {
+        let (losses, grads, _) = compute_step_loss_grads_streamed(
+            transformer,
+            Some(src),
+            params,
+            spec,
+            blocks,
+            &step_inputs,
+            aux,
         )?;
-        let only_block_targets = blocks.iter().map(|b| b.keys.len()).sum::<usize>() == params.len();
-        if plan.is_streamed() && only_block_targets {
-            let (losses, grads, _) = compute_step_loss_grads_streamed(
-                transformer,
-                None,
-                params,
-                spec,
-                blocks,
-                &step_inputs,
-                aux,
-            )?;
-            return Ok((losses, grads));
-        }
+        return Ok((losses, grads));
     }
     compute_step_loss_grads(transformer, params, spec, &step_inputs, aux)
 }
@@ -2219,8 +2209,41 @@ impl QwenImage21Trainer {
             )?),
             None => None,
         };
+        // SW-7433 (OPT-6): plan resident vs 1-block-window streamed residency against the
+        // physical device working-set budget intersected with any explicit `memory_limit_bytes`,
+        // releasing resident blocks and attaching `LazyBlockWeights` when streaming is selected.
+        let stream_source = if let Some(blocks_slice) = blocks.as_deref() {
+            let mib = 1u64 << 20;
+            let effective_budget = match (
+                self.memory_budget_override
+                    .or_else(mlx_gen::memory::recommended_working_set_bytes),
+                cfg.memory_limit_bytes,
+            ) {
+                (Some(hw), Some(limit)) => Some(hw.min(limit)),
+                (hw, limit) => hw.or(limit),
+            };
+            let residency_plan = plan_block_residency(
+                cfg,
+                512 * mib,
+                vec![650 * mib; transformer.num_blocks()],
+                0,
+                effective_budget,
+            )?;
+            let only_block_targets =
+                blocks_slice.iter().map(|b| b.keys.len()).sum::<usize>() == start.params.len();
+            if residency_plan.is_streamed() && only_block_targets {
+                let src = LazyBlockWeights::from_dir(&self.root.join("transformer"))?;
+                transformer.release_resident_blocks();
+                Some(src)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut family = QwenLoop {
             transformer: &mut transformer,
+            stream_source,
             req,
             saver: AdapterSaver {
                 adapter: &adapter,
@@ -2655,6 +2678,7 @@ fn resume_admitted(
 /// (edit-conditioned) previews.
 struct QwenLoop<'a> {
     transformer: &'a mut QwenImage21Transformer,
+    stream_source: Option<LazyBlockWeights>,
     req: &'a TrainingRequest,
     saver: AdapterSaver<'a>,
     spec: &'a LossSpec<'a>,
@@ -2677,6 +2701,7 @@ impl TrainLoopFamily for QwenLoop<'_> {
     fn micro_step(&mut self, step: u32, params: &LoraParams) -> Result<(f32, LoraParams)> {
         let (losses, grads) = run_train_step(
             self.transformer,
+            self.stream_source.as_ref(),
             params,
             self.spec,
             &self.req.config,
@@ -2744,6 +2769,9 @@ impl TrainLoopFamily for QwenLoop<'_> {
     ) -> Result<()> {
         let cfg = &self.req.config;
         let vae = self.vae.expect("previews render only with a resident VAE");
+        if let Some(ref src) = self.stream_source {
+            self.transformer.restore_blocks_from_source(src)?;
+        }
         self.saver.adapter.install_as(
             self.transformer,
             params,
@@ -2789,6 +2817,9 @@ impl TrainLoopFamily for QwenLoop<'_> {
                 )
             },
         );
+        if self.stream_source.is_some() {
+            self.transformer.release_resident_blocks();
+        }
         mlx_rs::memory::clear_cache();
         Ok(())
     }
@@ -5885,8 +5916,10 @@ mod depth_anchoring_tests {
             lora_dtype: None,
             checkpoint: ckpt.then_some(f.blocks.as_slice()),
         };
-        let (l, g) =
-            run_train_step(&mut f.dit, &f.params, &spec, cfg, cache, schedule, path, n).unwrap();
+        let (l, g) = run_train_step(
+            &mut f.dit, None, &f.params, &spec, cfg, cache, schedule, path, n,
+        )
+        .unwrap();
         eval(g.values()).unwrap();
         (l, g)
     }

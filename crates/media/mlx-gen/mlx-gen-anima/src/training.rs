@@ -1568,8 +1568,8 @@ fn compute_step_loss_grads_streamed(
     mlx_gen::train::block_swap::BlockSwapDiagnostics,
 )> {
     use mlx_gen::train::block_swap::{
-        mlx_exception, partition_params_by_prefix, streamed_checkpointed_vjp, upstream_vjp,
-        BlockParamSlice,
+        mlx_exception, partition_params_by_prefix, streamed_checkpointed_vjp_with_aux,
+        upstream_vjp, BlockParamSlice,
     };
 
     let (diffusion_on, aux_on) = match &aux {
@@ -1633,15 +1633,14 @@ fn compute_step_loss_grads_streamed(
         &hidden0, &enc0, &embedded0, &temb0, &rope.cos, &rope.sin,
     ])?;
 
-    let mut diff_val: Option<f32> = None;
-    let mut aux_val: Option<f32> = None;
-    let out = streamed_checkpointed_vjp(
+    let out = streamed_checkpointed_vjp_with_aux(
         n_blocks,
         vec![hidden0, enc0, embedded0, temb0],
         params,
         &block_slices,
         &tail_slice,
         true,
+        2,
         |i| dit.load_train_block(source, i),
         |i, blk, state, blk_params| {
             let locals = block_locals.get(i).map(Vec::as_slice).unwrap_or(&[]);
@@ -1689,13 +1688,12 @@ fn compute_step_loss_grads_streamed(
                 }
                 _ => None,
             };
-            if let Some(d) = &diffusion {
-                diff_val = Some(d.item::<f32>());
-            }
-            if let Some(a_t) = &aux_term {
-                aux_val = Some(a_t.item::<f32>());
-            }
-            combine_step_loss(diffusion, aux_term).map_err(|e| Exception::custom(e.to_string()))
+            let zero = || Array::from_f32(0.0);
+            let d_out = diffusion.clone().unwrap_or_else(zero);
+            let a_out = aux_term.clone().unwrap_or_else(zero);
+            let total = combine_step_loss(diffusion, aux_term)
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            Ok(vec![total, d_out, a_out])
         },
     )?;
 
@@ -1718,8 +1716,8 @@ fn compute_step_loss_grads_streamed(
 
     let losses = StepLosses {
         total: out.loss,
-        diffusion: diff_val,
-        aux: aux_val,
+        diffusion: diffusion_on.then(|| out.aux_scalars[0]),
+        aux: aux_on.then(|| out.aux_scalars[1]),
     };
     Ok((losses, grads, out.diagnostics))
 }
@@ -3940,6 +3938,8 @@ mod block_swap_tests {
             saw_llm_adapter,
             "parity test must cover llm_adapter conditioner gradients"
         );
-        println!("\nMODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads");
+        #[cfg(target_os = "macos")]
+        crate::test_metal_guard::record_model_inference_device();
+        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads");
     }
 }

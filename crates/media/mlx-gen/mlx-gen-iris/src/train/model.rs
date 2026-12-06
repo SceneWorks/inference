@@ -343,7 +343,7 @@ impl TrainModel {
         )
     }
 
-    fn dit_deferred_trunk(&self, trainable: &HashMap<Rc<str>, Array>) -> Result<IrisDiT> {
+    fn dit_deferred_trunk_upstream(&self, trainable: &HashMap<Rc<str>, Array>) -> Result<IrisDiT> {
         let Trainable::Adapter {
             kind,
             targets,
@@ -356,7 +356,7 @@ impl TrainModel {
         let mut linears = BTreeMap::new();
         let mut adapted = BTreeSet::new();
         for t in targets {
-            if iris_block_slot(&t.path, self.cfg.depth, self.cfg.pixel.depth).is_none() {
+            if is_iris_upstream_target(&t.path) {
                 let w = base.get(&format!("{}.weight", t.path)).ok_or_else(|| {
                     Error::Msg(format!("iris adapter: base has no {}.weight", t.path))
                 })?;
@@ -377,6 +377,35 @@ impl TrainModel {
             self.compute,
             adapted.as_ref(),
         )
+    }
+
+    fn single_linear_adapted(
+        &self,
+        target_path: &str,
+        trainable: &HashMap<Rc<str>, Array>,
+    ) -> Result<Option<crate::nn::Linear>> {
+        let Trainable::Adapter {
+            kind,
+            targets,
+            base,
+            ..
+        } = &self.trainable
+        else {
+            return Ok(None);
+        };
+        let Some(t) = targets.iter().find(|t| t.path == target_path) else {
+            return Ok(None);
+        };
+        let w = base
+            .get(&format!("{}.weight", t.path))
+            .ok_or_else(|| Error::Msg(format!("iris adapter: base has no {}.weight", t.path)))?;
+        let bias = base
+            .get(&format!("{}.bias", t.path))
+            .map(|b| b.as_dtype(self.compute))
+            .transpose()?;
+        let mut lin = AdaptableLinear::dense(w.as_dtype(self.compute)?, bias);
+        lin.set_adapters(vec![provider_adapter(self.compute, *kind, t, trainable)?]);
+        Ok(Some(crate::nn::Linear::from_adapted(lin, self.compute)))
     }
 
     fn load_streamed_block_weights(
@@ -1075,6 +1104,21 @@ pub fn loss_and_grads_ext(
     Ok((super::scalar_f32(&flow)?, rl, grads))
 }
 
+fn is_iris_upstream_target(path: &str) -> bool {
+    path.starts_with("s_embedder.")
+        || path.starts_with("t_embedder.")
+        || path.starts_with("modulation_cores.")
+        || path.starts_with("y_embedder.")
+}
+
+fn is_iris_pixel_embed_target(path: &str) -> bool {
+    path.starts_with("pixel_embedder.")
+}
+
+fn is_iris_tail_target(path: &str) -> bool {
+    path.starts_with("final_layer.") || path.starts_with(PROJECTOR_PREFIX)
+}
+
 /// 1-block-window streamed checkpointed forward + reverse-order VJP backward for Iris adapter
 /// training (`SW-7433`): keeps at most 1 frozen trunk or pixel block materialized on device at
 /// a time while all trainable adapter factors stay resident.
@@ -1098,6 +1142,11 @@ pub fn loss_and_grads_streamed(
     let trunk_depth = cfg.depth;
     let pixel_depth = cfg.pixel.depth;
     let total_blocks = trunk_depth + pixel_depth;
+    if trunk_depth == 0 {
+        return Err(Error::Msg(
+            "iris streamed block swap requires at least 1 trunk block".into(),
+        ));
+    }
 
     let one_minus = Array::from_f32(1.0).subtract(&batch.sigma)?;
     let x_t = one_minus
@@ -1109,18 +1158,25 @@ pub fn loss_and_grads_streamed(
     let p = cfg.patch_size as i32;
     let (hp, wp) = (h_dim / p, w_dim / p);
 
-    let dit = model.dit_deferred_trunk(trainable)?;
+    let dit = model.dit_deferred_trunk_upstream(trainable)?;
     let emb = dit.embed_body(&x_t, &batch.t)?;
     let y0 = dit.text_positions(&dit.text_adapter(&TextBatch {
         states: &batch.states,
         mask: &batch.masks,
     })?)?;
     let n_txt = y0.shape()[1];
-    let mut pre_arrays = vec![&emb.s, &y0, &emb.t_emb, &emb.core_img];
+    let has_core_txt = emb.core_txt.is_some();
+    let trunk_base_arity = if has_core_txt { 5 } else { 4 };
+    let mut initial_state = vec![
+        emb.s.clone(),
+        y0.clone(),
+        emb.t_emb.clone(),
+        emb.core_img.clone(),
+    ];
     if let Some(ref ct) = emb.core_txt {
-        pre_arrays.push(ct);
+        initial_state.push(ct.clone());
     }
-    materialize_all(pre_arrays)?;
+    materialize_all(initial_state.iter())?;
 
     let tctx = dit.trunk_ctx(hp, wp, n_txt, mlx_gen::AttentionPlan::UNBOUNDED);
     let pctx = dit.pixel_ctx(b_dim, hp, wp, mlx_gen::AttentionPlan::UNBOUNDED);
@@ -1132,30 +1188,35 @@ pub fn loss_and_grads_streamed(
     for j in 0..pixel_depth {
         prefixes.push(format!("pixel_blocks.{j}."));
     }
-    let (block_slices, residual_slice) =
+    let (mut block_slices, residual_slice) =
         mlx_gen::train::block_swap::partition_params_by_prefix(trainable, &prefixes);
 
     let mut tail_slice = mlx_gen::train::block_swap::BlockParamSlice::default();
     let mut upstream_slice = mlx_gen::train::block_swap::BlockParamSlice::default();
     for key in residual_slice.keys {
-        if key.starts_with(PROJECTOR_PREFIX) || key.starts_with("final_layer.") {
+        if is_iris_tail_target(key.as_ref()) {
             tail_slice.keys.push(key);
-        } else {
+        } else if is_iris_pixel_embed_target(key.as_ref()) {
+            block_slices[trunk_depth - 1].keys.push(key);
+        } else if is_iris_upstream_target(key.as_ref()) {
             upstream_slice.keys.push(key);
+        } else {
+            return Err(Error::Msg(format!(
+                "iris streamed block swap: unsupported non-block trainable key '{key}'"
+            )));
         }
     }
 
     let capture_layer = extras.repa.as_ref().map(|r| r.layer);
-    let flow_val = std::cell::Cell::new(0.0f32);
-    let repa_val = std::cell::Cell::new(None::<f32>);
 
-    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp(
+    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp_with_aux(
         total_blocks,
-        vec![emb.s.clone(), y0.clone()],
+        initial_state,
         trainable,
         &block_slices,
         &tail_slice,
         true,
+        2,
         |layer| model.load_streamed_block_weights(source, &prefixes[layer]),
         |layer, block_weights, state, bparams| {
             let prefix = &prefixes[layer];
@@ -1167,23 +1228,21 @@ pub fn loss_and_grads_streamed(
                 let blk =
                     IrisDiT::load_trunk_block(&w, cfg, model.compute, layer, adapted.as_ref())
                         .map_err(to_exc)?;
+                let core_txt = has_core_txt.then(|| &state[4]);
                 let (so, yo) = blk
-                    .run(
-                        &tctx,
-                        &state[0],
-                        &state[1],
-                        &emb.core_img,
-                        emb.core_txt.as_ref(),
-                    )
+                    .run(&tctx, &state[0], &state[1], &state[3], core_txt)
                     .map_err(to_exc)?;
                 let captured = if capture_layer == Some(layer + 1) {
                     Some(so.clone())
                 } else {
-                    state.get(2).cloned()
+                    state.get(trunk_base_arity).cloned()
                 };
                 if layer + 1 == trunk_depth {
+                    let pixel_proj = model
+                        .single_linear_adapted("pixel_embedder.proj", bparams)
+                        .map_err(to_exc)?;
                     let (s_cond, pixels0) = dit
-                        .pixel_embed_body(&x_t, &emb.t_emb, &so)
+                        .pixel_embed_body_with_proj(&x_t, &state[2], &so, pixel_proj.as_ref())
                         .map_err(to_exc)?;
                     let mut next = vec![pixels0, s_cond];
                     if let Some(c) = captured {
@@ -1191,7 +1250,10 @@ pub fn loss_and_grads_streamed(
                     }
                     Ok(next)
                 } else {
-                    let mut next = vec![so, yo];
+                    let mut next = vec![so, yo, state[2].clone(), state[3].clone()];
+                    if has_core_txt {
+                        next.push(state[4].clone());
+                    }
                     if let Some(c) = captured {
                         next.push(c);
                     }
@@ -1211,8 +1273,17 @@ pub fn loss_and_grads_streamed(
             }
         },
         |final_state, tail_params| {
+            let final_linear = model
+                .single_linear_adapted("final_layer.linear", tail_params)
+                .map_err(to_exc)?;
             let pred_raw = dit
-                .output_body(&final_state[0], b_dim, h_dim, w_dim)
+                .output_body_with_linear(
+                    &final_state[0],
+                    b_dim,
+                    h_dim,
+                    w_dim,
+                    final_linear.as_ref(),
+                )
                 .map_err(to_exc)?;
             let pred = match obj.prediction {
                 Prediction::Velocity => pred_raw,
@@ -1238,17 +1309,15 @@ pub fn loss_and_grads_streamed(
                 }
                 _ => None,
             };
-            flow_val.set(flow.item::<f32>());
-            if let Some(ref rl) = repa_l {
-                repa_val.set(Some(rl.item::<f32>()));
-            }
             let total = match (&repa_l, &extras.repa) {
                 (Some(r), Some(plan)) => {
                     flow.add(&r.multiply(Array::from_f32(plan.weight as f32))?)?
                 }
-                _ => flow,
+                _ => flow.clone(),
             };
-            total.multiply(Array::from_f32(grad_scale))
+            let scaled = total.multiply(Array::from_f32(grad_scale))?;
+            let repa_out = repa_l.unwrap_or_else(|| Array::from_f32(0.0));
+            Ok(vec![scaled, flow, repa_out])
         },
     )?;
 
@@ -1259,7 +1328,9 @@ pub fn loss_and_grads_streamed(
             &upstream_slice,
             &out.input_cotangents,
             |up_params| {
-                let dit_up = model.dit_deferred_trunk(up_params).map_err(to_exc)?;
+                let dit_up = model
+                    .dit_deferred_trunk_upstream(up_params)
+                    .map_err(to_exc)?;
                 let emb_up = dit_up.embed_body(&x_t, &batch.t).map_err(to_exc)?;
                 let y_up = dit_up
                     .text_positions(
@@ -1271,7 +1342,11 @@ pub fn loss_and_grads_streamed(
                             .map_err(to_exc)?,
                     )
                     .map_err(to_exc)?;
-                Ok(vec![emb_up.s, y_up])
+                let mut outs = vec![emb_up.s, y_up, emb_up.t_emb, emb_up.core_img];
+                if let Some(ct) = emb_up.core_txt {
+                    outs.push(ct);
+                }
+                Ok(outs)
             },
         )?;
         for (k, v) in up_grads {
@@ -1283,7 +1358,9 @@ pub fn loss_and_grads_streamed(
             grads.insert(k.clone(), Array::zeros::<f32>(v.shape())?);
         }
     }
-    Ok((flow_val.get(), repa_val.get(), grads, out.diagnostics))
+    let flow_val = out.aux_scalars[0];
+    let repa_val = extras.repa.is_some().then(|| out.aux_scalars[1]);
+    Ok((flow_val, repa_val, grads, out.diagnostics))
 }
 
 /// PyTorch-default init of the REPA projector (`U(±1/√fan_in)` weights and biases), from MLX's RNG
@@ -1381,12 +1458,22 @@ mod block_swap_tests {
             .iter()
             .filter_map(|(k, v)| {
                 let path = k.strip_suffix(".weight")?;
-                if v.shape().len() == 2
-                    && (path.starts_with("blocks.") || path.starts_with("pixel_blocks."))
+                let is_block_target = (path.starts_with("blocks.")
+                    || path.starts_with("pixel_blocks."))
                     && (path.ends_with("proj_x")
                         || path.ends_with("attn_proj")
-                        || path.ends_with("compress"))
-                {
+                        || path.ends_with("compress"));
+                let is_boundary_target = matches!(
+                    path,
+                    "final_layer.linear"
+                        | "pixel_embedder.proj"
+                        | "s_embedder.proj"
+                        | "t_embedder.mlp.0"
+                        | "modulation_cores.adaln_img"
+                        | "modulation_cores.adaln_txt"
+                        | "y_embedder.layer_pool"
+                );
+                if v.shape().len() == 2 && (is_block_target || is_boundary_target) {
                     let sh = v.shape();
                     Some(AdapterTarget {
                         path: path.to_owned(),
@@ -1398,7 +1485,13 @@ mod block_swap_tests {
                 }
             })
             .collect();
-        assert!(!targets.is_empty());
+        assert!(targets.iter().any(|t| t.path == "final_layer.linear"));
+        assert!(targets.iter().any(|t| t.path == "s_embedder.proj"));
+        assert!(targets.iter().any(|t| t.path == "t_embedder.mlp.0"));
+        assert!(targets
+            .iter()
+            .any(|t| t.path == "modulation_cores.adaln_img"));
+        assert!(targets.iter().any(|t| t.path == "pixel_embedder.proj"));
 
         let mut params = Params::new();
         for (idx, t) in targets.iter().enumerate() {
@@ -1510,8 +1603,29 @@ mod block_swap_tests {
             );
         }
 
+        for required_nonzero in [
+            "final_layer.linear.lora_A.weight",
+            "s_embedder.proj.lora_A.weight",
+            "t_embedder.mlp.0.lora_A.weight",
+            "modulation_cores.adaln_img.lora_A.weight",
+            "pixel_embedder.proj.lora_A.weight",
+        ] {
+            let max_abs = g_stream[required_nonzero]
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>();
+            assert!(
+                max_abs > 1e-7,
+                "iris mlx streamed grad unexpectedly zero on {required_nonzero}: {max_abs}"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        crate::test_metal_guard::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
-        println!(
+        eprintln!(
             "\nMODEL_INFERENCE_BODY_COMPLETED train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads"
         );
     }

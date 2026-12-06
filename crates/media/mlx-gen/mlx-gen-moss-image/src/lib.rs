@@ -57,4 +57,9 @@ impl Drop for CpuTestDevice {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/common/model_inference_device.rs"]
+pub(crate) mod model_inference_device;
+
+#[cfg(test)]
 mod portable_exchange_tests;

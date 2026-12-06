@@ -592,7 +592,12 @@ impl Linear {
     /// resident on the training device (`SW-7433`).
     pub(crate) fn offload_frozen_base_to_host(&mut self) -> Result<()> {
         if let Base::Dense(weight) = &mut self.base {
-            *weight = weight.to_device(&Device::Cpu)?;
+            let cpu_weight = weight.to_device(&Device::Cpu)?;
+            *weight = cpu_weight.clone();
+            if let Some(adapted) = &mut self.adapted {
+                *adapted = adapted.copy_with_dense_weight(cpu_weight, &Device::Cpu)?;
+            }
+            return Ok(());
         }
         if let Some(adapted) = &mut self.adapted {
             adapted.offload_frozen_base_to_host()?;
@@ -601,10 +606,11 @@ impl Linear {
     }
 
     /// Stage the frozen dense base weight onto `device` while sharing any device-resident
-    /// trainable adapter `Var`s (`SW-7433`).
+    /// trainable adapter `Var`s (`SW-7433`). Performs a single H2D copy shared between `self.base`
+    /// and the `self.adapted` facade.
     pub(crate) fn copy_base_to_device(&self, device: &Device) -> Result<Self> {
-        let base = match &self.base {
-            Base::Dense(weight) => Base::Dense(weight.to_device(device)?),
+        let weight_dev = match &self.base {
+            Base::Dense(weight) => weight.to_device(device)?,
             _ => {
                 return Err(Error::Unsupported(
                     "flux3 training block swap requires dense base projections".into(),
@@ -612,10 +618,13 @@ impl Linear {
             }
         };
         let adapted = match &self.adapted {
-            Some(a) => Some(a.copy_base_to_device(device)?),
+            Some(a) => Some(a.copy_with_dense_weight(weight_dev.clone(), device)?),
             None => None,
         };
-        Ok(Self { base, adapted })
+        Ok(Self {
+            base: Base::Dense(weight_dev),
+            adapted,
+        })
     }
 
     pub(crate) fn prepare_frozen_group(

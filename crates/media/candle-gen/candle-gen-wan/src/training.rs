@@ -1426,6 +1426,10 @@ impl WanMoeTrainer {
         // Candle's dense backward materializes frozen-base gradients, but a false flag must retain
         // the dense kernel rather than silently changing the requested execution semantics.
         let use_checkpoint = use_checkpointed_backward(cfg);
+        let hw_budget = flow_match::device_training_budget_bytes(device, LABEL);
+        let effective_budget = cfg
+            .memory_limit_bytes
+            .map_or(hw_budget, |limit| hw_budget.min(limit));
         let mut expert_residencies = Vec::with_capacity(experts.len());
         for expert in &mut experts {
             let plan = plan_swappable_blocks(
@@ -1433,7 +1437,7 @@ impl WanMoeTrainer {
                 cfg,
                 expert.dit.trunk_weight_bytes(),
                 0,
-                cfg.memory_limit_bytes,
+                Some(effective_budget),
             )?;
             if plan.is_streamed() {
                 offload_blocks_to_host(expert.dit.blocks_mut())?;

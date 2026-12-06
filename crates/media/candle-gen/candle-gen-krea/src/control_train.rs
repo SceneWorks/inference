@@ -121,6 +121,10 @@ pub struct ControlTrainConfig {
     pub control_type: Option<String>,
     /// Base-DiT block residency mode (`Auto`, `Resident`, or `Streamed1Block`, `SW-7433`).
     pub block_residency: candle_gen::gen_core::TrainerBlockResidency,
+    /// Whether minimum-memory optimized composition is requested (`SW-7433`).
+    pub optimized_composition: bool,
+    /// Optional explicit device memory limit in bytes (`SW-7433`).
+    pub memory_limit_bytes: Option<u64>,
 }
 
 impl Default for ControlTrainConfig {
@@ -141,6 +145,8 @@ impl Default for ControlTrainConfig {
             resolution: 512,
             control_type: None,
             block_residency: candle_gen::gen_core::TrainerBlockResidency::Auto,
+            optimized_composition: false,
+            memory_limit_bytes: None,
         }
     }
 }
@@ -349,13 +355,24 @@ impl ControlTrainer {
             .iter()
             .map(|v| candle_gen::train::block_swap::tensor_bytes(v.as_tensor()))
             .sum();
-        let residency_cfg = candle_gen::gen_core::TrainingConfig {
+        let mut residency_cfg = candle_gen::gen_core::TrainingConfig {
             gradient_checkpointing: cfg.grad_checkpoint,
             block_residency: cfg.block_residency,
+            memory_limit_bytes: cfg.memory_limit_bytes,
             ..Default::default()
         };
-        let budget = flow_match::device_training_budget_bytes(&device, LABEL);
-        let plan = dit.plan_block_residency(&residency_cfg, branch_bytes, Some(budget))?;
+        if cfg.optimized_composition {
+            residency_cfg.model_options.insert(
+                "optimized_composition".into(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        let hw_budget = flow_match::device_training_budget_bytes(&device, LABEL);
+        let effective_budget = cfg
+            .memory_limit_bytes
+            .map_or(hw_budget, |limit| hw_budget.min(limit));
+        let plan =
+            dit.plan_block_residency(&residency_cfg, branch_bytes, Some(effective_budget))?;
         if cfg.grad_checkpoint && plan.is_streamed() {
             let offloaded = dit.offload_blocks_for_training(&device)?;
             eprintln!(

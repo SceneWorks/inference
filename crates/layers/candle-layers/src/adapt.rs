@@ -2390,7 +2390,7 @@ impl AdaptLinear {
                     ));
                 }
             }
-            Base::Packed(q) => q.to_device(device)?,
+            Base::Packed(q) => *q = q.copy_to_device(device)?,
             Base::Nvfp4(q) => {
                 if !q.device().same_device(device) {
                     return Err(candle_core::Error::Msg(format!(
@@ -2458,10 +2458,47 @@ impl AdaptLinear {
                 | Adapter::TrainableLokr { .. } => {}
             }
         }
-        if let Base::Packed(base) = &self.base {
-            copy.base = Base::Packed(base.copy_to_device(device)?);
-        }
         copy.migrate_frozen_base(device)?;
+        Ok(copy)
+    }
+
+    /// Stage a copy of this projection onto `device` reusing an already-staged dense `weight`
+    /// tensor, avoiding a duplicate H2D/D2H copy when a wrapper owns both a dense weight tensor
+    /// and an `AdaptLinear` facade over the same matrix (`SW-7433`).
+    pub fn copy_with_dense_weight(
+        &self,
+        weight: Tensor,
+        device: &Device,
+    ) -> candle_core::Result<Self> {
+        let mut copy = self.clone();
+        for adapter in &mut copy.adapters {
+            match adapter {
+                Adapter::Lora { prepared, .. } => {
+                    *prepared = if prepared.preserves_precision() {
+                        PreparedLora::preserving_precision()
+                    } else {
+                        PreparedLora::default()
+                    };
+                }
+                Adapter::LokrStructured { factors } => factors.prepared = Arc::default(),
+                Adapter::MatrixDelta(_)
+                | Adapter::TrainableLora { .. }
+                | Adapter::TrainableLokr { .. } => {}
+            }
+        }
+        match &mut copy.base {
+            Base::Dense(l) => {
+                let b = match l.bias() {
+                    Some(b) => Some(b.to_device(device)?),
+                    None => None,
+                };
+                *l = CandleNnLinear::new(weight, b);
+                for ad in &mut copy.adapters {
+                    ad.migrate_frozen_to(device)?;
+                }
+            }
+            _ => copy.migrate_frozen_base(device)?,
+        }
         Ok(copy)
     }
 }

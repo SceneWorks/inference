@@ -2907,6 +2907,18 @@ impl IrisDiT {
         t_emb: &Array,
         s: &Array,
     ) -> Result<(Array, Array)> {
+        self.pixel_embed_body_with_proj(x, t_emb, s, None)
+    }
+
+    /// [`Self::pixel_embed_body`] with an optional traced `pixel_embedder.proj` override for
+    /// 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn pixel_embed_body_with_proj(
+        &self,
+        x: &Array,
+        t_emb: &Array,
+        s: &Array,
+        pixel_proj: Option<&Linear>,
+    ) -> Result<(Array, Array)> {
         let cfg = &self.cfg;
         let sh = x.shape();
         let (b, h, w) = (sh[0], sh[2], sh[3]);
@@ -2918,7 +2930,8 @@ impl IrisDiT {
         let s_cond = s.reshape(&[b * n_patches, -1])?;
 
         // PixelEmbedder: per-pixel Linear + full-resolution sincos, grouped per patch.
-        let tokens = self.pixel_proj.forward(&x.transpose_axes(&[0, 2, 3, 1])?)?;
+        let proj = pixel_proj.unwrap_or(&self.pixel_proj);
+        let tokens = proj.forward(&x.transpose_axes(&[0, 2, 3, 1])?)?;
         let tokens = tokens.add(
             &self
                 .pixel_pos(h as usize, w as usize)?
@@ -2962,11 +2975,24 @@ impl IrisDiT {
     /// Body of the final norm, the final projection and the fold back to `[B, C, H, W]` f32 (one
     /// quantum).
     pub(crate) fn output_body(&self, pixels: &Array, b: i32, h: i32, w: i32) -> Result<Array> {
+        self.output_body_with_linear(pixels, b, h, w, None)
+    }
+
+    /// [`Self::output_body`] with an optional traced `final_layer.linear` override for
+    /// 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn output_body_with_linear(
+        &self,
+        pixels: &Array,
+        b: i32,
+        h: i32,
+        w: i32,
+        final_linear: Option<&Linear>,
+    ) -> Result<Array> {
         let cfg = &self.cfg;
         let p = cfg.patch_size as i32;
         let (hp, wp) = (h / p, w / p);
-        let out = self
-            .final_linear
+        let out = final_linear
+            .unwrap_or(&self.final_linear)
             .forward(&self.final_norm.forward(pixels)?)?;
         // fold: [B·L, p·p, C] → [B, C, H, W] (C = model.in_channels, whatever x carried)
         let c_out = cfg.in_channels as i32;

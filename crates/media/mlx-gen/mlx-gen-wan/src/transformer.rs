@@ -1536,6 +1536,30 @@ impl WanTransformer {
         self.blocks.clear();
         self.blocks.shrink_to_fit();
         self.blocks_deferred = true;
+        mlx_rs::memory::clear_cache();
+    }
+
+    /// Re-materialize resident blocks from `source` (used around periodic preview rendering while
+    /// 1-block-window streaming is enabled, `SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn restore_blocks_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+    ) -> Result<()> {
+        let n = self.num_blocks();
+        if self.blocks.len() == n && !self.blocks_deferred {
+            return Ok(());
+        }
+        let mut view = source.open_view()?;
+        let mut blocks = Vec::with_capacity(n);
+        for layer in 0..n {
+            blocks.push(self.load_train_block(&view, layer)?);
+        }
+        view.materialize_accessed()?;
+        view.remove_accessed();
+        self.blocks = blocks;
+        self.blocks_deferred = false;
+        Ok(())
     }
 
     /// Execute one Wan block with the given block-local LoRA params installed (`SW-7433`).

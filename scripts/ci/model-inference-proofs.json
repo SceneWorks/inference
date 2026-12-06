@@ -162625,9 +162625,8 @@
     "target": "mlx_gen_iris",
     "source": "crates/media/mlx-gen/mlx-gen-iris/src/train/model.rs",
     "fqn": "train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
-    "execution_role": "cpu_child",
-    "backend": "cpu",
-    "protocol": "model-inference-cpu-child-v1",
+    "execution_role": "direct",
+    "backend": "mlx",
     "fixture_identity": {
       "kind": "committed-and-source-defined-miniature",
       "fixture_root": "crates/media/mlx-gen/mlx-gen-iris/tests/fixtures",
@@ -162641,7 +162640,7 @@
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
     "expected_devices": [
-      "mlx-cpu"
+      "mlx-metal"
     ],
     "device_observation": "Actual selected/task-local execution stream device; source scope preserved; default device is not counted as used",
     "device_environment": "MODEL_INFERENCE_CASE_FQN",

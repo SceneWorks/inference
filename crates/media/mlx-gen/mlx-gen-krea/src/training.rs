@@ -1167,75 +1167,105 @@ fn compute_step_loss_grads_streamed(
     let (block_slices, global_slice) =
         mlx_gen::train::block_swap::partition_params_by_prefix(params, &block_prefixes);
 
-    // Install only non-block adapters (e.g. text_fusion / trunk projections) onto the deferred
-    // transformer; `transformer_blocks.*` targets are installed per-block inside `forward_train_block`.
-    let global_target_paths: Vec<String> = match adapter {
-        TrainAdapter::Lora { targets } => targets
-            .iter()
-            .filter(|t| !t.path.starts_with("transformer_blocks."))
-            .map(|t| t.path.clone())
-            .collect(),
-        TrainAdapter::Lokr { .. } => Vec::new(),
-    };
-    let install_globals = |dit: &mut Krea2Transformer, p: &LoraParams| -> MlxResult<()> {
-        use mlx_gen::adapters::{AdaptableHost, Adapter};
-        for path in &global_target_paths {
-            let ak = format!("{path}.lora_a");
-            let bk = format!("{path}.lora_b");
-            let a_raw = p
-                .get(ak.as_str())
-                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {ak}")))?;
-            let b_raw = p
-                .get(bk.as_str())
-                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {bk}")))?;
-            let a = match lora_dtype {
-                Some(dt) => a_raw.t().as_dtype(dt)?,
-                None => a_raw.t(),
-            };
-            let bb = b_raw
-                .t()
-                .multiply(Array::from_slice(&[alpha / rank], &[1]))?;
-            let bb = match lora_dtype {
-                Some(dt) => bb.as_dtype(dt)?,
-                None => bb,
-            };
-            let segs: Vec<&str> = path.split('.').collect();
-            dit.adaptable_mut(&segs)
-                .ok_or_else(|| Exception::custom(format!("LoRA target not found: {path}")))?
-                .set_training_adapters(vec![Adapter::Lora {
-                    a,
-                    b: bb,
-                    scale: 1.0,
-                }]);
+    let is_tail_path = |path: &str| path.starts_with("final_layer.") || path.starts_with("last.");
+    let mut tail_slice = mlx_gen::train::block_swap::BlockParamSlice::default();
+    let mut upstream_slice = mlx_gen::train::block_swap::BlockParamSlice::default();
+    for key in global_slice.keys {
+        if is_tail_path(key.as_ref()) {
+            tail_slice.keys.push(key);
+        } else {
+            upstream_slice.keys.push(key);
         }
-        Ok(())
+    }
+
+    // Install only non-block adapters (e.g. text_fusion / trunk projections) onto the deferred
+    // transformer; `transformer_blocks.*` targets are installed per-block inside
+    // `forward_train_block`, and `final_layer.*` / `last.*` targets are installed inside
+    // `tail_loss` with traced `tail_params`.
+    let (upstream_target_paths, tail_target_paths): (Vec<String>, Vec<String>) = match adapter {
+        TrainAdapter::Lora { targets } => {
+            let mut up = Vec::new();
+            let mut tail = Vec::new();
+            for t in targets {
+                if t.path.starts_with("transformer_blocks.") {
+                    continue;
+                }
+                if is_tail_path(&t.path) {
+                    tail.push(t.path.clone());
+                } else {
+                    up.push(t.path.clone());
+                }
+            }
+            (up, tail)
+        }
+        TrainAdapter::Lokr { .. } => (Vec::new(), Vec::new()),
     };
-    if !global_target_paths.is_empty() {
-        install_globals(transformer, params)?;
+    let install_subset =
+        |dit: &mut Krea2Transformer, paths: &[String], p: &LoraParams| -> MlxResult<()> {
+            use mlx_gen::adapters::{AdaptableHost, Adapter};
+            for path in paths {
+                let ak = format!("{path}.lora_a");
+                let bk = format!("{path}.lora_b");
+                let a_raw = p
+                    .get(ak.as_str())
+                    .ok_or_else(|| Exception::custom(format!("LoRA param missing: {ak}")))?;
+                let b_raw = p
+                    .get(bk.as_str())
+                    .ok_or_else(|| Exception::custom(format!("LoRA param missing: {bk}")))?;
+                let a = match lora_dtype {
+                    Some(dt) => a_raw.t().as_dtype(dt)?,
+                    None => a_raw.t(),
+                };
+                let bb = b_raw
+                    .t()
+                    .multiply(Array::from_slice(&[alpha / rank], &[1]))?;
+                let bb = match lora_dtype {
+                    Some(dt) => bb.as_dtype(dt)?,
+                    None => bb,
+                };
+                let segs: Vec<&str> = path.split('.').collect();
+                dit.adaptable_mut(&segs)
+                    .ok_or_else(|| Exception::custom(format!("LoRA target not found: {path}")))?
+                    .set_training_adapters(vec![Adapter::Lora {
+                        a,
+                        b: bb,
+                        scale: 1.0,
+                    }]);
+            }
+            Ok(())
+        };
+    if !upstream_target_paths.is_empty() {
+        install_subset(transformer, &upstream_target_paths, params)?;
     }
     let j = transformer.train_prepare(&x_t, &timestep, context)?;
     materialize(&j.combined)?;
 
-    let empty_tail = mlx_gen::train::block_swap::BlockParamSlice::default();
-    let d_val = std::cell::Cell::new(None);
-    let a_val = std::cell::Cell::new(None);
     let dit_ref: &Krea2Transformer = transformer;
-    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp(
+    let out = mlx_gen::train::block_swap::streamed_checkpointed_vjp_with_aux(
         num_blocks,
         vec![j.combined.clone()],
         params,
         &block_slices,
-        &empty_tail,
+        &tail_slice,
         true,
+        2,
         |layer| dit_ref.load_train_block(source, layer),
         |layer, blk, state, bparams| {
             let locals = block_locals.get(layer).map(Vec::as_slice).unwrap_or(&[]);
             Krea2Transformer::forward_train_block(layer, blk, state, &j, locals, bparams, alpha)
         },
-        |final_state, _tail| {
-            let v = dit_ref
-                .train_finalize(&final_state[0], &j)
-                .map_err(|e| Exception::custom(e.to_string()))?;
+        |final_state, tail_params| {
+            let v = if tail_target_paths.is_empty() {
+                dit_ref
+                    .train_finalize(&final_state[0], &j)
+                    .map_err(|e| Exception::custom(e.to_string()))?
+            } else {
+                let mut cloned = dit_ref.clone();
+                install_subset(&mut cloned, &tail_target_paths, tail_params)?;
+                cloned
+                    .train_finalize(&final_state[0], &j)
+                    .map_err(|e| Exception::custom(e.to_string()))?
+            };
             let diffusion = if diffusion_on {
                 let diff = subtract(&v, &target)?;
                 Some(reduce_loss(&diff, mask_weight, mae)?)
@@ -1254,25 +1284,24 @@ fn compute_step_loss_grads_streamed(
                 }
                 _ => None,
             };
-            if let Some(ref d) = diffusion {
-                d_val.set(Some(d.item::<f32>()));
-            }
-            if let Some(ref a) = aux_term {
-                a_val.set(Some(a.item::<f32>()));
-            }
-            combine_step_loss(diffusion, aux_term).map_err(|e| Exception::custom(e.to_string()))
+            let zero = || Array::from_f32(0.0);
+            let d_out = diffusion.clone().unwrap_or_else(zero);
+            let a_out = aux_term.clone().unwrap_or_else(zero);
+            let total = combine_step_loss(diffusion, aux_term)
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            Ok(vec![total, d_out, a_out])
         },
     )?;
 
     let mut grads = out.grads;
-    if !global_slice.keys.is_empty() {
+    if !upstream_slice.keys.is_empty() {
         let global_grads = mlx_gen::train::block_swap::upstream_vjp(
             params,
-            &global_slice,
+            &upstream_slice,
             &out.input_cotangents,
             |gp| {
                 let mut cloned = dit_ref.clone();
-                install_globals(&mut cloned, gp)?;
+                install_subset(&mut cloned, &upstream_target_paths, gp)?;
                 let j_traced = cloned
                     .train_prepare(&x_t, &timestep, context)
                     .map_err(|e| Exception::custom(e.to_string()))?;
@@ -1286,8 +1315,8 @@ fn compute_step_loss_grads_streamed(
 
     let losses = StepLosses {
         total: out.loss,
-        diffusion: diffusion_on.then(|| d_val.get().unwrap_or(out.loss)),
-        aux: aux_on.then(|| a_val.get().unwrap_or(0.0)),
+        diffusion: diffusion_on.then(|| out.aux_scalars[0]),
+        aux: aux_on.then(|| out.aux_scalars[1]),
     };
     Ok((losses, grads, out.diagnostics))
 }

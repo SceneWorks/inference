@@ -69,6 +69,10 @@ pub struct BlockSwapDiagnostics {
 pub struct StreamedStepOutput {
     /// Scalar f32 training loss.
     pub loss: f32,
+    /// Reporting-only auxiliary scalars returned by [`streamed_checkpointed_vjp_with_aux`]
+    /// (materialized strictly outside the VJP trace with zero cotangents). Empty for
+    /// [`streamed_checkpointed_vjp`].
+    pub aux_scalars: Vec<f32>,
     /// Accumulated gradients for all block and tail trainable parameters.
     pub grads: LoraParams,
     /// Cotangent at the initial block-stack input boundary (`dL / d initial_state`), for chaining
@@ -240,6 +244,42 @@ pub fn streamed_checkpointed_vjp<B, Load, Fwd, Tail>(
     block_slices: &[BlockParamSlice],
     tail_slice: &BlockParamSlice,
     clear_cache_per_block: bool,
+    load_block: Load,
+    forward_block: Fwd,
+    mut tail_loss: Tail,
+) -> Result<StreamedStepOutput>
+where
+    Load: FnMut(usize) -> Result<B>,
+    Fwd: FnMut(usize, &mut B, &[Array], &LoraParams) -> MlxResult<Vec<Array>>,
+    Tail: FnMut(&[Array], &LoraParams) -> MlxResult<Array>,
+{
+    streamed_checkpointed_vjp_with_aux(
+        num_blocks,
+        initial_state,
+        params,
+        block_slices,
+        tail_slice,
+        clear_cache_per_block,
+        0,
+        load_block,
+        forward_block,
+        move |state, tail_params| Ok(vec![tail_loss(state, tail_params)?]),
+    )
+}
+
+/// Variant of [`streamed_checkpointed_vjp`] whose `tail_loss` returns `1 + num_aux` scalar arrays:
+/// element `0` is differentiated with cotangent `1.0`, while elements `1..` are reporting-only
+/// scalars differentiated with cotangent `0.0` (matching `keyed_value_and_grad`) and materialized
+/// strictly AFTER `fallible_vjp` exits the MLX trace.
+#[allow(clippy::too_many_arguments)]
+pub fn streamed_checkpointed_vjp_with_aux<B, Load, Fwd, Tail>(
+    num_blocks: usize,
+    initial_state: Vec<Array>,
+    params: &LoraParams,
+    block_slices: &[BlockParamSlice],
+    tail_slice: &BlockParamSlice,
+    clear_cache_per_block: bool,
+    num_aux: usize,
     mut load_block: Load,
     mut forward_block: Fwd,
     mut tail_loss: Tail,
@@ -247,7 +287,7 @@ pub fn streamed_checkpointed_vjp<B, Load, Fwd, Tail>(
 where
     Load: FnMut(usize) -> Result<B>,
     Fwd: FnMut(usize, &mut B, &[Array], &LoraParams) -> MlxResult<Vec<Array>>,
-    Tail: FnMut(&[Array], &LoraParams) -> MlxResult<Array>,
+    Tail: FnMut(&[Array], &LoraParams) -> MlxResult<Vec<Array>>,
 {
     if block_slices.len() != num_blocks {
         return Err(Error::Msg(format!(
@@ -298,6 +338,8 @@ where
     }
 
     // 3. Tail VJP: scalar loss + initial cotangent for block `num_blocks - 1` (+ any tail grads).
+    // Reporting-only auxiliary scalars receive cotangent `0.0` and are materialized outside the
+    // VJP trace so `.item::<f32>()` is never invoked on an MLX tracer array.
     let last_state = saved
         .last()
         .expect("saved always holds at least initial_state");
@@ -310,7 +352,12 @@ where
             .ok_or_else(|| Error::Msg(format!("trainer block swap: missing tail param '{key}'")))?;
         tail_primals.push(p.clone());
     }
-    let unit = Array::from_f32(1.0);
+    let expected_outputs = 1 + num_aux;
+    let mut tail_cotangents = Vec::with_capacity(expected_outputs);
+    tail_cotangents.push(Array::from_f32(1.0));
+    for _ in 0..num_aux {
+        tail_cotangents.push(Array::from_f32(0.0));
+    }
     let (tail_outs, tail_grads) = fallible_vjp(
         |xs: &[Array]| -> MlxResult<Vec<Array>> {
             let traced: LoraParams = tail_slice
@@ -319,24 +366,46 @@ where
                 .cloned()
                 .zip(xs[last_arity..].iter().cloned())
                 .collect();
-            Ok(vec![tail_loss(&xs[..last_arity], &traced)?])
+            let outs = tail_loss(&xs[..last_arity], &traced)?;
+            if outs.len() != expected_outputs {
+                return Err(mlx_rs::error::Exception::custom(format!(
+                    "trainer block swap: tail_loss produced {} outputs, expected {expected_outputs}",
+                    outs.len()
+                )));
+            }
+            Ok(outs)
         },
         &tail_primals,
-        std::slice::from_ref(&unit),
+        &tail_cotangents,
     )?;
-    let loss_arr = tail_outs.into_iter().next().ok_or_else(|| {
-        Error::Msg("trainer block swap: tail_loss produced no scalar output".into())
-    })?;
+    let tail_outs_f32: Vec<Array> = tail_outs
+        .into_iter()
+        .map(|a| {
+            if a.dtype() == mlx_rs::Dtype::Float32 {
+                Ok(a)
+            } else {
+                a.as_dtype(mlx_rs::Dtype::Float32)
+            }
+        })
+        .collect::<MlxResult<Vec<_>>>()?;
     let mut tail_grad_iter = tail_grads.into_iter();
     let mut cotangent: Vec<Array> = tail_grad_iter.by_ref().take(last_arity).collect();
     let tail_param_grads: Vec<Array> = tail_grad_iter.collect();
 
     crate::exec_policy::materialize_all(
-        std::iter::once(&loss_arr)
+        tail_outs_f32
+            .iter()
             .chain(cotangent.iter())
             .chain(tail_param_grads.iter()),
     )?;
-    let loss = loss_arr.item::<f32>();
+    let mut out_iter = tail_outs_f32.into_iter();
+    let loss = out_iter
+        .next()
+        .ok_or_else(|| {
+            Error::Msg("trainer block swap: tail_loss produced no scalar output".into())
+        })?
+        .item::<f32>();
+    let aux_scalars: Vec<f32> = out_iter.map(|a| a.item::<f32>()).collect();
 
     let mut master_grads: LoraParams = HashMap::with_capacity(params.len());
     for (key, g) in tail_slice.keys.iter().cloned().zip(tail_param_grads) {
@@ -415,6 +484,7 @@ where
 
     Ok(StreamedStepOutput {
         loss,
+        aux_scalars,
         grads: master_grads,
         input_cotangents: cotangent,
         diagnostics: BlockSwapDiagnostics {

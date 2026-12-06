@@ -249,6 +249,12 @@ impl KreaControlTrainer {
         // of them, so the trainer's update budget = steps / accumulation.
         let batch = req.config.gradient_accumulation.max(1);
         let max_steps = (req.config.steps / batch).max(1);
+        let block_residency =
+            gen_core_train::block_residency::trainer_block_residency_from_config(&req.config)
+                .map_err(|e| CandleError::Msg(e.to_string()))?;
+        let optimized_composition =
+            gen_core_train::block_residency::optimized_composition_from_config(&req.config)
+                .map_err(|e| CandleError::Msg(e.to_string()))?;
         let ctrl_cfg = ControlTrainConfig {
             lr: req.config.learning_rate,
             batch,
@@ -262,7 +268,9 @@ impl KreaControlTrainer {
             save_every: req.config.save_every,
             resolution: edge,
             control_type: req.config.control_type.clone(),
-            block_residency: req.config.block_residency,
+            block_residency,
+            optimized_composition,
+            memory_limit_bytes: req.config.memory_limit_bytes,
             ..ControlTrainConfig::default()
         };
 

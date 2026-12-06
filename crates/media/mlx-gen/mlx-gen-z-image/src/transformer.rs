@@ -1415,6 +1415,25 @@ impl ZImageTransformer {
         count
     }
 
+    /// Re-materialize resident main `layers` from `source` (used around periodic preview rendering
+    /// while 1-block-window streaming is enabled, `SW-7433`).
+    pub(crate) fn restore_layers_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+        weight_prefix: &str,
+    ) -> Result<()> {
+        let n = self.num_main_layers();
+        if self.layers.len() == n {
+            return Ok(());
+        }
+        let mut layers = Vec::with_capacity(n);
+        for layer in 0..n {
+            layers.push(self.load_train_layer(Some(source), weight_prefix, layer)?);
+        }
+        self.layers = layers;
+        Ok(())
+    }
+
     /// Run pre-main embedders + `noise_refiner` + `context_refiner`, returning
     /// `(unified, t_emb, x_len)` (`SW-7433`).
     pub(crate) fn train_pre_main(

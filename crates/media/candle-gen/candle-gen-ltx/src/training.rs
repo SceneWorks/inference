@@ -3822,7 +3822,7 @@ impl FlowMatchTrainer for LtxTrainer {
         cache: &mut [Self::Cached],
         _aux: &mut Self::Aux,
         req: &TrainingRequest,
-        _device: &Device,
+        device: &Device,
     ) -> Result<()> {
         match dit {
             TrainingDiT::Ltx23 { dit, residency } => {
@@ -3836,12 +3836,17 @@ impl FlowMatchTrainer for LtxTrainer {
                         dit.prepare_training_positions(Some(positions), None)?;
                     }
                 }
+                let hw_budget = flow_match::device_training_budget_bytes(device, LABEL);
+                let effective_budget = req
+                    .config
+                    .memory_limit_bytes
+                    .map_or(hw_budget, |limit| hw_budget.min(limit));
                 let plan = plan_swappable_blocks(
                     dit.train_blocks()?,
                     &req.config,
                     dit.trunk_weight_bytes(),
                     0,
-                    req.config.memory_limit_bytes,
+                    Some(effective_budget),
                 )?;
                 if plan.is_streamed() {
                     offload_blocks_to_host(dit.train_blocks_mut()?)?;

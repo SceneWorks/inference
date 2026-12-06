@@ -1418,6 +1418,10 @@ impl LoadedTrainer {
 
         #[cfg(feature = "test-support")]
         if let Some(probe) = &probe {
+            if let Some(ref src) = streamed_source {
+                self.transformer
+                    .restore_blocks_from_source(src, dtype, &req.cancel)?;
+            }
             let loss = evaluation.as_ref().expect("heldout prepared").loss(
                 &mut self.transformer,
                 &params,
@@ -1975,7 +1979,6 @@ mod review_admission_tests {
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn streamed_1_block_matches_resident_checkpointed_grads() {
-        let _device = crate::cpu_test_device();
         let g = tiny_mlx_moss_geometry();
         let raw = build_tiny_mlx_moss_weights(&g);
         let tmp = tempfile::tempdir().unwrap();
@@ -2080,6 +2083,7 @@ mod review_admission_tests {
                 "grad mismatch for {key}: max_diff={max_diff}"
             );
         }
+        crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         eprintln!(
             "MODEL_INFERENCE_BODY_COMPLETED training::review_admission_tests::streamed_1_block_matches_resident_checkpointed_grads"

@@ -798,7 +798,7 @@ impl LoraLinear {
                 };
                 *l = Linear::new(w, b);
             }
-            SpineBase::Packed(q) => q.to_device(device)?,
+            SpineBase::Packed(q) => *q = q.copy_to_device(device)?,
             SpineBase::External { device: owner, .. } => {
                 if !owner.same_device(device) {
                     candle_core::bail!("LoraLinear external base refuses cross-device migration");
@@ -860,9 +860,6 @@ impl LoraLinear {
     /// with their exact `Var::id()` identity (`SW-7433` / OPT-6).
     pub fn copy_base_to_device(&self, device: &Device) -> candle_core::Result<Self> {
         let mut copy = self.clone();
-        if let SpineBase::Packed(base) = &self.base {
-            copy.base = SpineBase::Packed(base.copy_to_device(device)?);
-        }
         copy.migrate_frozen_base(device)?;
         Ok(copy)
     }

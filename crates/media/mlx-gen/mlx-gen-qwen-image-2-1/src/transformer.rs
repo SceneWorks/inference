@@ -1103,15 +1103,20 @@ impl QwenImage21Transformer {
         }
         self.txt_norm = self.txt_norm.as_dtype(dtype)?;
         for block in &mut self.blocks {
-            for lin in block.attn.linears() {
-                lin.cast_weights(dtype)?;
-            }
-            for lin in block.mlp.0.projections_mut() {
-                lin.cast_weights(dtype)?;
-            }
-            block.attn.norm_q = block.attn.norm_q.as_dtype(dtype)?;
-            block.attn.norm_k = block.attn.norm_k.as_dtype(dtype)?;
+            Self::cast_block_weights(block, dtype)?;
         }
+        Ok(())
+    }
+
+    fn cast_block_weights(block: &mut Block, dtype: Dtype) -> Result<()> {
+        for lin in block.attn.linears() {
+            lin.cast_weights(dtype)?;
+        }
+        for lin in block.mlp.0.projections_mut() {
+            lin.cast_weights(dtype)?;
+        }
+        block.attn.norm_q = block.attn.norm_q.as_dtype(dtype)?;
+        block.attn.norm_k = block.attn.norm_k.as_dtype(dtype)?;
         Ok(())
     }
 
@@ -2007,7 +2012,11 @@ impl QwenImage21Transformer {
         if let Some(src) = source {
             let mut view = src.open_view()?;
             let prefix = format!("transformer_blocks.{index}");
-            let block = Block::from_weights(&view, &prefix, &self.cfg)?;
+            let mut block = Block::from_weights(&view, &prefix, &self.cfg)?;
+            let target_dt = self.compute_dtype();
+            if block.attn.norm_q.dtype() != target_dt {
+                Self::cast_block_weights(&mut block, target_dt)?;
+            }
             view.materialize_accessed()?;
             view.remove_accessed();
             return Ok(block);
@@ -2021,6 +2030,43 @@ impl QwenImage21Transformer {
                 "qwen_image_2_1 block swap: block {index} is neither streamed nor resident"
             ))
         })
+    }
+
+    /// Release all resident transformer blocks once 1-block-window training streaming is armed
+    /// (`SW-7433`), reclaiming device allocations before the training loop begins.
+    pub(crate) fn release_resident_blocks(&mut self) -> usize {
+        let count = self.blocks.len();
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Re-materialize resident transformer blocks from `source` (used around periodic preview
+    /// rendering while 1-block-window streaming is enabled, `SW-7433`).
+    pub(crate) fn restore_blocks_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+    ) -> Result<()> {
+        let n = self.num_blocks();
+        if self.blocks.len() == n {
+            return Ok(());
+        }
+        let target_dt = self.compute_dtype();
+        let mut view = source.open_view()?;
+        let mut blocks = Vec::with_capacity(n);
+        for index in 0..n {
+            let prefix = format!("transformer_blocks.{index}");
+            let mut block = Block::from_weights(&view, &prefix, &self.cfg)?;
+            if block.attn.norm_q.dtype() != target_dt {
+                Self::cast_block_weights(&mut block, target_dt)?;
+            }
+            blocks.push(block);
+        }
+        view.materialize_accessed()?;
+        view.remove_accessed();
+        self.blocks = blocks;
+        Ok(())
     }
 
     /// Run one Qwen-Image 2.1 block with `block_params` installed via [`BlockHost`] (`SW-7433`).
