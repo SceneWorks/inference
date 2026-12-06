@@ -1,0 +1,133 @@
+name: Qwen 4 released runtime consumer
+
+# AT1 imports the tagged bundle from outside the inference workspace. The existing Qwen4
+# real-weight jobs build backend examples and cannot establish this release's Cargo contract.
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_tag:
+        description: Final runtime-* tag with passing tagged-source CI
+        required: true
+        type: string
+      bundle_run:
+        description: Passing tag CI run ID containing the verified tag-source artifact
+        required: true
+        type: string
+      backend:
+        description: Platform runtime to qualify
+        required: true
+        type: choice
+        options: [mlx, candle]
+      mac_runner:
+        description: Runner label for MLX only
+        type: choice
+        options: [rw-llm, cv-validation]
+        default: rw-llm
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  consumer:
+    name: Official q4 tool chat (${{ inputs.backend }})
+    runs-on: ${{ inputs.backend == 'candle' && fromJSON('["self-hosted","windows","cuda","real-weights"]') || fromJSON(format('["self-hosted","macOS","ARM64","{0}"]', inputs.mac_runner)) }}
+    timeout-minutes: 360
+    env:
+      QWEN4_AT1_BACKEND: ${{ inputs.backend }}
+      QWEN4_AT1_TAG: ${{ inputs.runtime_tag }}
+      QWEN4_AT1_BUNDLE_RUN: ${{ inputs.bundle_run }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
+      MACOSX_DEPLOYMENT_TARGET: "26.2"
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_COMPUTE_CAP: "80"
+      CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
+      VCVARS: 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ inputs.runtime_tag }}
+          persist-credentials: false
+      - name: Select Git Bash on Windows
+        if: inputs.backend == 'candle'
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        with:
+          toolchain: 1.96.0
+      - name: Disable unstable sccache on Windows
+        if: inputs.backend == 'candle'
+        shell: powershell
+        run: Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+      - name: Set the task-owned output directory
+        shell: bash
+        run: echo "QWEN4_AT1_OUT=$RUNNER_TEMP/qwen4-at1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      - name: Install reviewed CPython
+        shell: bash
+        run: uv python install 3.12.10 --managed-python --no-bin --no-config
+      - name: Download the passing tag CI source bundle
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$QWEN4_AT1_TAG" =~ ^runtime-[0-9]{4}\.[0-9]{2}\.[0-9]+$ ]]
+          mkdir -p "$QWEN4_AT1_OUT"
+          [[ "$QWEN4_AT1_BUNDLE_RUN" =~ ^[1-9][0-9]*$ ]]
+          gh run view "$QWEN4_AT1_BUNDLE_RUN" --repo "$GITHUB_REPOSITORY" \
+            --json databaseId,headSha,headBranch,conclusion,event,workflowName > "$QWEN4_AT1_OUT/bundle-run.json"
+          gh run download "$QWEN4_AT1_BUNDLE_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name "$QWEN4_AT1_TAG-source" --dir "$QWEN4_AT1_OUT/bundle"
+      - name: Verify runtime identity, generate consumer and resolve Cargo graph
+        shell: bash
+        run: |
+          uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py prepare \
+            --tag "$QWEN4_AT1_TAG" --backend "$QWEN4_AT1_BACKEND" --output "$QWEN4_AT1_OUT"
+      - name: Verify and cache the immutable model files
+        shell: bash
+        env:
+          CANDLE_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+          MLX_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
+        run: |
+          if [[ "$QWEN4_AT1_BACKEND" == candle ]]; then
+            root="$CANDLE_ROOT"
+          else
+            root="$MLX_ROOT"
+          fi
+          MODEL_PROOF_HUB_ROOT="$root" RUNNER_TEMP="$QWEN4_AT1_OUT" \
+            uv run --python 3.12.10 --no-project python -I scripts/ci/stage_pinned_hub_snapshots.py \
+            --plan "$QWEN4_AT1_OUT/plan.json"
+      - name: Build the clean consumer and require a tool chat (MLX)
+        if: inputs.backend == 'mlx'
+        shell: bash
+        run: |
+          uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run \
+            --backend mlx --output "$QWEN4_AT1_OUT"
+      - name: Build the clean consumer and require a tool chat (CUDA)
+        if: inputs.backend == 'candle'
+        shell: cmd
+        run: |
+          call "%VCVARS%" || exit /b 1
+          uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run --backend candle --output "%QWEN4_AT1_OUT%"
+      - name: Upload tool chat evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qwen4-runtime-consumer-${{ inputs.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.QWEN4_AT1_OUT }}/*.json
+            ${{ env.QWEN4_AT1_OUT }}/*.log
+            ${{ env.QWEN4_AT1_OUT }}/consumer-Cargo.*
+          if-no-files-found: error
+          retention-days: 90
+      - name: Remove this run's build and scratch files
+        if: always()
+        shell: bash
+        run: test -z "${QWEN4_AT1_OUT:-}" || rm -rf -- "$QWEN4_AT1_OUT"
