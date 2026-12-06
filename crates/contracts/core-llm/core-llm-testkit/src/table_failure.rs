@@ -155,7 +155,8 @@ impl Break {
 }
 
 /// Reply at length and break every table file after [`CUT_AFTER_TOKENS`] tokens. The reply must
-/// fail with [`Error::FileUnreadable`] of the break's kind, naming one of `files`. Returns the
+/// fail before it ends with [`Error::FileUnreadable`] of the break's kind, naming one of `files`; a
+/// removal may let a few tokens through first (`tokens_after_break`). Returns the
 /// record and pushes what went wrong to `failures`.
 fn break_mid_reply(
     model: &dyn TextLlm,
@@ -180,6 +181,9 @@ fn break_mid_reply(
         "break": how.name(),
         "done": cut == Some(Ok(())),
         "streamed_tokens": streamed,
+        // A removal is caught by the first read after the table's check window (100 ms), so the
+        // reply may stream a few tokens past the break; it must still fail before it ends.
+        "tokens_after_break": streamed.saturating_sub(CUT_AFTER_TOKENS),
         "reply": reply_json(&reply, seconds),
     });
     if let Some(Err(error)) = &cut {
@@ -361,6 +365,8 @@ mod tests {
                 if let Some((hasher, table)) = &self.table {
                     let mut history = hasher.history_after(&[]);
                     table.read(&hasher.rows(&mut history, &[index as u32 + 5]))?;
+                    // About a step's time, so the table's check window ends within the reply.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 text.push('x');
                 on_event(StreamEvent::Token {
@@ -467,7 +473,12 @@ mod tests {
         {
             assert_eq!(record["break"], name);
             assert_eq!(record["done"], true);
-            assert_eq!(record["streamed_tokens"], CUT_AFTER_TOKENS);
+            let streamed = record["streamed_tokens"].as_u64().unwrap() as usize;
+            assert!(
+                (CUT_AFTER_TOKENS..LONG_REPLY_TOKENS as usize).contains(&streamed),
+                "{record}"
+            );
+            assert_eq!(record["tokens_after_break"], streamed - CUT_AFTER_TOKENS);
             let unreadable = &record["reply"]["file_unreadable"];
             assert!(
                 unreadable["path"]

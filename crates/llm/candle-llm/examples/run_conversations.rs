@@ -304,7 +304,8 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                 true => (context - short_tokens - MAX_DEVICE_STEP_TOKENS) as u32,
                 false => PROFILED_TOKENS,
             };
-            let (reply, steps) = loop {
+            // The lookup table's reads in the request: their time and number (SW-7389).
+            let (reply, steps, table_reads) = loop {
                 let request = TextLlmRequest {
                     sampling: Sampling::greedy(),
                     seed: Some(0),
@@ -319,12 +320,18 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                     step_profile::start(timing);
                 }
                 let mut read = 0;
+                let table_before = core_llm::qwen4::table_read_totals();
                 let reply = provider.generate(&request, &mut |event| {
                     read += u32::from(matches!(event, StreamEvent::Token { .. }));
                     if large && read == PROFILED_TOKENS {
                         request.cancel.cancel();
                     }
                 });
+                let table_after = core_llm::qwen4::table_read_totals();
+                let table_reads = (
+                    table_after.0 - table_before.0,
+                    table_after.1 - table_before.1,
+                );
                 let steps = step_profile::finish();
                 // Not admitted, or only without the head.
                 let refused = match &reply {
@@ -337,7 +344,7 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                 };
                 if !(large && refused && max_new_tokens > PROFILED_TOKENS) {
                     let reply = reply.map_err(|e| format!("{speculative:?} {pass}: {e}"))?;
-                    break (reply, steps);
+                    break (reply, steps, table_reads);
                 }
                 max_new_tokens = (max_new_tokens / 8 * 7).max(PROFILED_TOKENS);
             };
@@ -350,8 +357,9 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
             let mut parts: Vec<_> = steps.parts.iter().collect();
             parts.sort_by_key(|(_, (time, _))| std::cmp::Reverse(*time));
             println!(
-                "{speculative:?}, {pass}: {} prompt tokens, {} generated of at most {max_new_tokens}, decode {decode_seconds:?} s",
-                reply.usage.prompt_tokens, reply.usage.generated_tokens
+                "{speculative:?}, {pass}: {} prompt tokens, {} generated of at most {max_new_tokens}, decode {decode_seconds:?} s, {} table reads in {:.1} ms",
+                reply.usage.prompt_tokens, reply.usage.generated_tokens, table_reads.1,
+                table_reads.0.as_secs_f64() * 1e3
             );
             if timing.is_some() {
                 println!(
@@ -376,6 +384,8 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                 "generated_tokens": reply.usage.generated_tokens,
                 "max_new_tokens": max_new_tokens,
                 "decode_seconds": decode_seconds,
+                "table_read_ms": table_reads.0.as_secs_f64() * 1e3,
+                "table_reads": table_reads.1,
                 "decode": provider.last_decode_record().map(|r| format!("{r:?}")),
                 "steps": steps.steps,
                 "step_ms": per_step(steps.in_steps),

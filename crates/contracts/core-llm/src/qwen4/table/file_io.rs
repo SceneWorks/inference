@@ -9,8 +9,15 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, FileUnreadable, Result};
+
+/// How long after `path` was last found to name the opened file a read takes that as still so.
+/// A removal is then caught by the first read after the window ends: with a step every 10 ms or
+/// so, a few tokens after the removal.
+pub(super) const CHECK_EVERY: Duration = Duration::from_millis(100);
 
 /// One file of a table, open since the table was.
 #[derive(Debug)]
@@ -19,6 +26,9 @@ pub(super) struct TableFile {
     file: File,
     /// What the file is, as opened, to tell whether `path` still names it.
     identity: Identity,
+    /// When `path` was last found to name the file, if ever.
+    checked: Mutex<Option<Instant>>,
+    pub(super) check_every: Duration,
 }
 
 /// One read of `out.len()` bytes of `file` at `offset`.
@@ -39,6 +49,8 @@ impl TableFile {
             path: path.to_owned(),
             file,
             identity,
+            checked: Mutex::new(None),
+            check_every: CHECK_EVERY,
         })
     }
 
@@ -52,7 +64,21 @@ impl TableFile {
     /// open of the path for attributes, `GetFileInformationByHandle` and a close; when that open
     /// fails, a query of the open handle tells a pending delete (a deleted file keeps its name
     /// while open, unless the delete had POSIX semantics) from another failure.
+    ///
+    /// Done at most once per [`Self::check_every`]: a failed check is not remembered, so every read
+    /// after it checks again and fails while the file stays away.
     pub(super) fn check_still_there(&self) -> Result<()> {
+        let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if checked.is_some_and(|at| now.duration_since(at) < self.check_every) {
+            return Ok(());
+        }
+        self.check_now()?;
+        *checked = Some(now);
+        Ok(())
+    }
+
+    fn check_now(&self) -> Result<()> {
         let removed = || Err(Error::FileUnreadable(FileUnreadable::removed(&self.path)));
         match identity_at(&self.path) {
             Ok(identity) if identity == self.identity => Ok(()),

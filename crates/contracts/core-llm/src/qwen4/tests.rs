@@ -640,7 +640,9 @@ fn opened_copy() -> (tempfile::TempDir, NgramTable) {
         let file = file.unwrap();
         std::fs::copy(file.path(), dir.path().join(file.file_name())).unwrap();
     }
-    let table = NgramTable::open(dir.path(), &tiny_config(), 0).unwrap();
+    let table = NgramTable::open(dir.path(), &tiny_config(), 0)
+        .unwrap()
+        .checked_every(std::time::Duration::ZERO);
     (dir, table)
 }
 
@@ -762,6 +764,28 @@ fn a_removed_or_replaced_table_file_fails_the_read_by_name() {
     std::fs::remove_file(&removed).unwrap();
     std::fs::rename(&kept, &removed).unwrap();
     assert_eq!(table.read(&all).unwrap(), before);
+}
+
+/// SW-7389: the path is checked at most once per window, and a removal is caught by the first read
+/// after it ends.
+#[test]
+fn a_removal_is_caught_by_the_first_read_after_the_check_window() {
+    let (dir, table) = opened_copy();
+    let table = table.checked_every(std::time::Duration::from_secs(3600));
+    let shards = stored_shards(dir.path());
+    let removed = shards[0].path.clone();
+    let before = table.read(&[0]).unwrap();
+    let kept = removed.with_extension("kept");
+    std::fs::rename(&removed, &kept).unwrap();
+    // Within the window the open file is read without a look at its path.
+    assert_eq!(table.read(&[0]).unwrap(), before);
+    let table = table.checked_every(std::time::Duration::ZERO);
+    for _ in 0..2 {
+        let error = unreadable(table.read(&[0]).unwrap_err());
+        assert_eq!(error, FileUnreadable::removed(&removed));
+    }
+    std::fs::rename(&kept, &removed).unwrap();
+    assert_eq!(table.read(&[0]).unwrap(), before);
 }
 
 // ---- the chat format ---------------------------------------------------------------------------

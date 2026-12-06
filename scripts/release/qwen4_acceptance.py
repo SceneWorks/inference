@@ -1253,8 +1253,8 @@ def summarize_table_failure(output: Path) -> bool:
              f"- decode before the breaks: {before.get('decode_tok_s')} tokens/s"]
     for broken in record.get("breaks", []):
         reply = broken.get("reply") or {}
-        lines.append(f"- {broken.get('break')} after {broken.get('streamed_tokens')} tokens: "
-                     f"{reply.get('error', 'no error')}")
+        lines.append(f"- {broken.get('break')} after {broken.get('streamed_tokens')} tokens "
+                     f"({broken.get('tokens_after_break')} past the break): {reply.get('error', 'no error')}")
         if broken.get("break") == "remove":
             lines.append(f"- the reply after the table was put back: {put_back.get('text', put_back.get('error'))!r}")
     lines += [f"- the second model ({record.get('second_model')}): {second.get('text', second.get('error'))!r}"]
@@ -1372,9 +1372,13 @@ def compare_profiles(base: dict[str, Any], task: dict[str, Any]) -> dict[str, An
         if key not in tasks:
             continue
         before, after = decode_rate(entry), decode_rate(tasks[key])
+        # The candle profile's time in table reads per pass; none at a commit before SW-7389.
+        read_before, read_after = entry.get("table_read_ms"), tasks[key].get("table_read_ms")
         passes.append({"speculative": key[0], "pass": key[1],
                        "rows": "cold" if str(key[1]).startswith(COLD_PASSES) else "warm",
-                       "base_tok_s": before, "task_tok_s": after, "change_percent": change(before, after)})
+                       "base_tok_s": before, "task_tok_s": after, "change_percent": change(before, after),
+                       "base_table_read_ms": read_before, "task_table_read_ms": read_after,
+                       "table_read_change_percent": change(read_before, read_after)})
     reads = []
     for name, entry in (base.get("table") or {}).items():
         other = (task.get("table") or {}).get(name)
@@ -1391,9 +1395,11 @@ def comparison_markdown(comparison: dict[str, Any]) -> str:
     def number(value: float | None) -> str:
         return "-" if value is None else f"{value:.2f}"
     lines = ["## Qwen4 decode speed, base against task (SW-7389)", "",
-             "| speculative | pass | table rows | base tok/s | task tok/s | change % |", "|---|---|---|---|---|---|"]
+             "| speculative | pass | table rows | base tok/s | task tok/s | change % | base table ms | task table ms |",
+             "|---|---|---|---|---|---|---|---|"]
     lines += [f"| {p['speculative']} | {p['pass']} | {p['rows']} | {number(p['base_tok_s'])} | "
-              f"{number(p['task_tok_s'])} | {number(p['change_percent'])} |" for p in comparison["passes"]]
+              f"{number(p['task_tok_s'])} | {number(p['change_percent'])} | "
+              f"{number(p['base_table_read_ms'])} | {number(p['task_table_read_ms'])} |" for p in comparison["passes"]]
     if comparison["table_reads"]:
         lines += ["", "| table read | rows | base ms | task ms | change % |", "|---|---|---|---|---|"]
         lines += [f"| {r['read']} | {r['rows']} | {number(r['base_ms'])} | {number(r['task_ms'])} | "
