@@ -1195,9 +1195,13 @@ pub struct LlamaProvider {
     /// `model.visual.*`. Drives the image path in [`LlamaProvider::generate`].
     vision: Option<Qwen35Vision>,
     /// Gemma 4's encoder-free vision embedder and/or audio projector, present iff this is a Gemma 4
-    /// checkpoint that actually ships them (sc-18772). Independent of [`vision`](Self::vision):
-    /// Gemma 4 does not use the Qwen-VL ViT/M-RoPE/DeepStack machinery at all.
+    /// (`Gemma4Unified`) checkpoint that actually ships them (sc-18772). Independent of
+    /// [`vision`](Self::vision): Gemma 4 does not use the Qwen-VL ViT/M-RoPE/DeepStack machinery at all.
     gemma4: Option<Gemma4Runtime>,
+    /// Canonical Gemma 4 ViT vision tower + projector (`model.vision_tower.*` +
+    /// `model.embed_vision.*`), present iff this is a [`Architecture::Gemma4`] checkpoint that
+    /// ships them (SW-7406).
+    gemma4_vision: Option<crate::models::Gemma4VisionTower>,
     /// Campaign-only prefix cache; ordinary serving never consults this state.
     #[cfg_attr(not(feature = "campaign"), allow(dead_code))]
     campaign_prefix_cache: RefCell<Option<crate::decode::PrefixCache>>,
@@ -2517,11 +2521,13 @@ impl LlamaProvider {
             None
         };
 
-        // Gemma 4 multimodal (sc-18772): load whichever front-ends the checkpoint actually ships.
-        // The capability flags are set from the LOADED tensors, never from the config alone — a
-        // `vision_config` with no `model.vision_embedder.*` yields `None` and stays unadvertised,
-        // which is the difference between declaring a capability and having one.
-        let gemma4 = if arch.is_gemma4() {
+        // Gemma 4 multimodal:
+        // - `Architecture::Gemma4Unified` (`sc-18772`): encoder-free `Gemma4Mm` front-ends (audio
+        //   advertised when present; unvalidated encoder-free vision stays unadvertised).
+        // - `Architecture::Gemma4` (`SW-7406`): ViT `model.vision_tower.*` + `model.embed_vision.*`
+        //   loaded via `Gemma4VisionTower`, advertising both vision & video and supported soft-token
+        //   budgets only when those weights are actually resident.
+        let (gemma4, gemma4_vision) = if arch == Architecture::Gemma4Unified {
             let layout = Gemma4Layout::detect(&weights).map_err(to_core)?;
             let processor = read_json(dir, "processor_config.json");
             let mm_cfg =
@@ -2534,9 +2540,35 @@ impl LlamaProvider {
             if let Decoder::Causal(m) = &model {
                 sync_gemma4_vision_budgets(&mut descriptor, m.config());
             }
-            mm.audio.is_some().then_some(Gemma4Runtime { mm })
+            (mm.audio.is_some().then_some(Gemma4Runtime { mm }), None)
+        } else if arch == Architecture::Gemma4 {
+            let g4_desc = core_llm::Gemma4Descriptor::from_json(&cfg_value)
+                .map_err(|e| CoreError::Load(format!("gemma4: invalid config descriptor: {e}")))?;
+            let vis = if let Some(ref desc) = g4_desc {
+                let compute_dtype = match &model {
+                    Decoder::Causal(m) => m.compute_dtype(),
+                    Decoder::Qwen35(_) => mlx_rs::Dtype::Bfloat16,
+                };
+                crate::models::Gemma4VisionTower::try_from_weights(
+                    &weights,
+                    desc,
+                    compute_dtype,
+                    compute_dtype,
+                )
+                .map_err(to_core)?
+            } else {
+                None
+            };
+            if let Some(ref tower) = vis {
+                descriptor.capabilities.supports_vision = true;
+                descriptor.capabilities.supports_video = tower.tokens.video_token_id.is_some();
+                if let Decoder::Causal(m) = &model {
+                    sync_gemma4_vision_budgets(&mut descriptor, m.config());
+                }
+            }
+            (None, vis)
         } else {
-            None
+            (None, None)
         };
 
         let qwen4 = Qwen4Moe::from_config(&cfg_value).map_err(CoreError::Unsupported)?;
@@ -2592,6 +2624,7 @@ impl LlamaProvider {
             constraint_table: OnceCell::new(),
             vision,
             gemma4,
+            gemma4_vision,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -2726,6 +2759,7 @@ impl LlamaProvider {
             constraint_table: OnceCell::new(),
             vision,
             gemma4: None,
+            gemma4_vision: None,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -2871,6 +2905,7 @@ impl LlamaProvider {
             constraint_table: OnceCell::new(),
             vision: None,
             gemma4: None,
+            gemma4_vision: None,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -3033,6 +3068,234 @@ impl LlamaProvider {
             let all = gemma4_mm::concat_features(&audio_feats).map_err(to_core)?;
             embeds = model
                 .splice_vision_features(&embeds, &expanded, &all, &[cfg.audio_token_id])
+                .map_err(to_core)?;
+        }
+
+        Ok(Gemma4Prefill {
+            expanded_ids: expanded,
+            embeds,
+        })
+    }
+
+    /// Format a frame timestamp as Gemma 4's `mm:ss ` prefix (`processing_gemma4.replace_video_token`).
+    fn gemma4_timestamp_tokens(&self, timestamp_secs: f32) -> CoreResult<Vec<i32>> {
+        let secs = timestamp_secs.max(0.0).floor() as u64;
+        let label = format!("{:02}:{:02} ", secs / 60, secs % 60);
+        self.tokenizer
+            .encode(&label, false)
+            .map(|ids| ids.into_iter().map(|id| id as i32).collect())
+    }
+
+    /// Resolve `(image_budget, video_frame_budget)` for a canonical Gemma 4 vision request.
+    fn gemma4_vision_budgets(
+        req: &TextLlmRequest,
+        vcfg: &core_llm::Gemma4VisionConfig,
+    ) -> (
+        core_llm::ImageSoftTokenBudget,
+        core_llm::ImageSoftTokenBudget,
+    ) {
+        let image_budget = req
+            .image_soft_token_budget
+            .unwrap_or(vcfg.default_output_length);
+        let video_budget = core_llm::ImageSoftTokenBudget::DEFAULT_VIDEO_FRAME;
+        (image_budget, video_budget)
+    }
+
+    /// Pure request-geometry `(admitted_prompt_len, vision_workspace_bytes)` for canonical Gemma 4
+    /// vision + video requests before any MLX forward executes.
+    fn gemma4_vision_admission(
+        &self,
+        req: &TextLlmRequest,
+        prompt_ids: &[i32],
+        images: &[&ImageRef],
+        videos: &[&VideoRef],
+    ) -> CoreResult<(usize, u64)> {
+        let Some(tower) = self.gemma4_vision.as_ref() else {
+            return Ok((prompt_ids.len(), 0));
+        };
+        if images.is_empty() && videos.is_empty() {
+            return Ok((prompt_ids.len(), 0));
+        }
+        let vcfg = tower.vision.config();
+        let (img_budget, vid_budget) = Self::gemma4_vision_budgets(req, vcfg);
+        let space_len = self.tokenizer.encode(" ", false)?.len();
+        let mut visual_tokens = 0usize;
+        let mut workspace = 0u64;
+        let hidden_bytes = (vcfg.hidden_size.max(1) as u64).saturating_mul(16);
+
+        for &img in images {
+            let geom = crate::models::soft_token_geometry(
+                img.width as usize,
+                img.height as usize,
+                vcfg,
+                img_budget,
+            )
+            .map_err(to_core)?;
+            visual_tokens = visual_tokens
+                .checked_add(2 + geom.num_soft_tokens())
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                })?;
+            workspace =
+                workspace.saturating_add((geom.num_patches() as u64).saturating_mul(hidden_bytes));
+        }
+
+        for &vid in videos {
+            if tower.tokens.video_token_id.is_none() {
+                return Err(CoreError::Unsupported(
+                    "[mlx-llama] Gemma 4: this checkpoint declares no `video_token_id`".into(),
+                ));
+            }
+            for (frame_idx, (frame, &ts)) in vid.frames.iter().zip(&vid.timestamps).enumerate() {
+                let geom = crate::models::soft_token_geometry(
+                    frame.width as usize,
+                    frame.height as usize,
+                    vcfg,
+                    vid_budget,
+                )
+                .map_err(to_core)?;
+                let ts_len = self.gemma4_timestamp_tokens(ts)?.len();
+                let sep = usize::from(frame_idx > 0) * space_len;
+                visual_tokens = visual_tokens
+                    .checked_add(sep + ts_len + 2 + geom.num_soft_tokens())
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                    })?;
+                workspace = workspace
+                    .saturating_add((geom.num_patches() as u64).saturating_mul(hidden_bytes));
+            }
+        }
+
+        let replaced = prompt_ids
+            .iter()
+            .filter(|&&id| {
+                id == tower.tokens.image_token_id || Some(id) == tower.tokens.video_token_id
+            })
+            .count();
+        let admitted_prompt = prompt_ids
+            .len()
+            .checked_sub(replaced)
+            .and_then(|n| n.checked_add(visual_tokens))
+            .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
+        Ok((admitted_prompt, workspace))
+    }
+
+    /// Encode images and sampled video frames through `model.vision_tower.*` +
+    /// `model.embed_vision.*`, expand `<|image|>` / `<|video|>` placeholders into framed BOI..EOI
+    /// spans (with per-frame `mm:ss` timestamps for video), and splice projected rows into decoder
+    /// `input_embeds`.
+    fn prepare_gemma4_vision(
+        &self,
+        prompt_ids: &[i32],
+        req: &TextLlmRequest,
+    ) -> CoreResult<Gemma4Prefill> {
+        let tower = self.gemma4_vision.as_ref().ok_or_else(|| {
+            CoreError::Load("gemma 4 vision: provider has no ViT vision tower".into())
+        })?;
+        let model = match &self.model {
+            Decoder::Causal(m) => m,
+            Decoder::Qwen35(_) => {
+                return Err(CoreError::Load(
+                    "gemma 4 vision: requires the generic causal decoder".into(),
+                ))
+            }
+        };
+
+        let images = collect_images(&req.messages);
+        let videos = collect_videos(&req.messages);
+        let (img_budget, vid_budget) = Self::gemma4_vision_budgets(req, tower.vision.config());
+
+        let mut img_encoded = Vec::with_capacity(images.len());
+        for img in &images {
+            img_encoded.push(tower.encode_image(img, img_budget).map_err(to_core)?);
+        }
+
+        let mut vid_encoded = Vec::with_capacity(videos.len());
+        for vid in &videos {
+            if tower.tokens.video_token_id.is_none() {
+                return Err(CoreError::Unsupported(
+                    "[mlx-llama] Gemma 4: this checkpoint declares no `video_token_id`".into(),
+                ));
+            }
+            vid.validate().map_err(CoreError::InvalidRequest)?;
+            vid_encoded.push(tower.encode_video(vid, vid_budget).map_err(to_core)?);
+        }
+
+        let space_tokens: Vec<i32> = if !videos.is_empty() {
+            self.tokenizer
+                .encode(" ", false)?
+                .into_iter()
+                .map(|id| id as i32)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut expanded = Vec::with_capacity(prompt_ids.len() + 256);
+        let mut ordered_feats: Vec<&mlx_rs::Array> =
+            Vec::with_capacity(img_encoded.len() + vid_encoded.len());
+        let mut img_cursor = 0usize;
+        let mut vid_cursor = 0usize;
+
+        for &id in prompt_ids {
+            if id == tower.tokens.image_token_id {
+                let (ref feat, n_soft) = img_encoded.get(img_cursor).ok_or_else(|| {
+                    CoreError::InvalidRequest(
+                        "gemma4 vision: prompt has more `<|image|>` placeholders than images"
+                            .into(),
+                    )
+                })?;
+                img_cursor += 1;
+                expanded.push(tower.tokens.boi_token_id);
+                expanded.extend(std::iter::repeat_n(tower.tokens.image_token_id, *n_soft));
+                expanded.push(tower.tokens.eoi_token_id);
+                ordered_feats.push(feat);
+            } else if Some(id) == tower.tokens.video_token_id {
+                let vid_tok = tower.tokens.video_token_id.expect("checked Some above");
+                let vid = videos.get(vid_cursor).ok_or_else(|| {
+                    CoreError::InvalidRequest(
+                        "gemma4 vision: prompt has more `<|video|>` placeholders than videos"
+                            .into(),
+                    )
+                })?;
+                let (ref feat, n_soft_frame) = vid_encoded[vid_cursor];
+                vid_cursor += 1;
+                for (f_idx, &ts) in vid.timestamps.iter().enumerate() {
+                    if f_idx > 0 {
+                        expanded.extend_from_slice(&space_tokens);
+                    }
+                    expanded.extend(self.gemma4_timestamp_tokens(ts)?);
+                    expanded.push(tower.tokens.boi_token_id);
+                    expanded.extend(std::iter::repeat_n(vid_tok, n_soft_frame));
+                    expanded.push(tower.tokens.eoi_token_id);
+                }
+                ordered_feats.push(feat);
+            } else {
+                expanded.push(id);
+            }
+        }
+
+        if img_cursor != img_encoded.len() || vid_cursor != vid_encoded.len() {
+            return Err(CoreError::InvalidRequest(format!(
+                "gemma4 vision: placeholder count mismatch (consumed {img_cursor}/{} images, \
+                 {vid_cursor}/{} videos)",
+                img_encoded.len(),
+                vid_encoded.len()
+            )));
+        }
+
+        let mut embeds = model
+            .embed_input_ids(&input_ids(&expanded))
+            .map_err(to_core)?;
+        if !ordered_feats.is_empty() {
+            let refs: Vec<mlx_rs::Array> = ordered_feats.into_iter().cloned().collect();
+            let all_feats = gemma4_mm::concat_features(&refs).map_err(to_core)?;
+            let mut placeholders = vec![tower.tokens.image_token_id];
+            if let Some(vid_tok) = tower.tokens.video_token_id {
+                placeholders.push(vid_tok);
+            }
+            embeds = model
+                .splice_vision_features(&embeds, &expanded, &all_feats, &placeholders)
                 .map_err(to_core)?;
         }
 
@@ -4109,8 +4372,9 @@ impl LlamaProvider {
         }
         match &self.model {
             Decoder::Causal(_) => {
-                collect_images(&req.messages).is_empty()
-                    && collect_videos(&req.messages).is_empty()
+                (self.gemma4_vision.is_some()
+                    || (collect_images(&req.messages).is_empty()
+                        && collect_videos(&req.messages).is_empty()))
                     && req.constraint.is_none()
                     && req.tools.is_empty()
                     && req.stop.is_empty()
@@ -4236,29 +4500,53 @@ impl LlamaProvider {
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        struct AdmittedCausalSlot {
+            orig_index: usize,
+            opens_thinking: bool,
+            prompt_ids: Vec<i32>,
+            admitted_prompt: usize,
+            multimodal: bool,
+        }
         let mut results = Vec::new();
-        let mut admitted: Vec<(usize, bool, Vec<i32>)> = Vec::new();
+        let mut admitted: Vec<AdmittedCausalSlot> = Vec::new();
         let available = core_llm::operational_memory_override().and_then(|operational| {
             core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), operational)
         });
         let mut required_total = 0_u64;
         for &i in indices {
             let req = &reqs[i];
-            let prepared = (|| -> CoreResult<Option<(bool, Vec<i32>)>> {
+            let prepared = (|| -> CoreResult<Option<AdmittedCausalSlot>> {
                 self.validate(req)?;
                 if req.cancel.is_cancelled() {
                     return Err(CoreError::Canceled);
                 }
                 let _progress = req.install_progress();
+                let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
+                    if self.gemma4_vision.is_some() {
+                        (collect_images(&req.messages), collect_videos(&req.messages))
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                let multimodal =
+                    self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
+                let msgs = self.vision_messages(&req.messages, &videos, false)?;
                 let (_prompt, prompt_ids, opens_thinking) =
-                    self.render_prompt_with_segments(req, &req.messages)?;
+                    self.render_prompt_with_segments(req, &msgs)?;
+                let (admitted_prompt, vision_ws) = if multimodal {
+                    self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
+                } else {
+                    (prompt_ids.len(), 0)
+                };
+                let vision_workspace = vision_ws
+                    .checked_add(request_media_workspace_bytes(&req.messages)?)
+                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
                 let max_context = self.descriptor.capabilities.max_context_tokens;
-                validate_context_window(max_context, prompt_ids.len(), req.max_new_tokens)?;
+                validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
                 let required = estimate_mlx_request_bytes(
-                    prompt_ids.len(),
+                    admitted_prompt,
                     req.max_new_tokens,
                     self.model.memory_geometry(),
-                    0,
+                    vision_workspace,
                     0,
                     self.model.workspace_contract(),
                 )
@@ -4270,7 +4558,7 @@ impl LlamaProvider {
                     .map_err(|error| CoreError::InvalidRequest(error.to_string()))?;
                 let total = required_total.saturating_add(required);
                 if core_llm::admit_request_memory_with_geometry(
-                    prompt_ids.len(),
+                    admitted_prompt,
                     req.max_new_tokens,
                     max_context,
                     total,
@@ -4281,12 +4569,16 @@ impl LlamaProvider {
                     return Ok(None);
                 }
                 required_total = total;
-                Ok(Some((opens_thinking, prompt_ids)))
+                Ok(Some(AdmittedCausalSlot {
+                    orig_index: i,
+                    opens_thinking,
+                    prompt_ids,
+                    admitted_prompt,
+                    multimodal,
+                }))
             })();
             match prepared {
-                Ok(Some((opens_thinking, prompt_ids))) => {
-                    admitted.push((i, opens_thinking, prompt_ids))
-                }
+                Ok(Some(slot)) => admitted.push(slot),
                 Ok(None) => {}
                 Err(error) => results.push((i, Err(error))),
             }
@@ -4296,11 +4588,12 @@ impl LlamaProvider {
         }
         if let Err(error) = self.note_execution_stream() {
             let message = error.to_string();
-            results.extend(
-                admitted
-                    .into_iter()
-                    .map(|(index, _, _)| (index, Err(to_core(crate::Error::Msg(message.clone()))))),
-            );
+            results.extend(admitted.into_iter().map(|s| {
+                (
+                    s.orig_index,
+                    Err(to_core(crate::Error::Msg(message.clone()))),
+                )
+            }));
             return results;
         }
 
@@ -4312,10 +4605,10 @@ impl LlamaProvider {
             .collect::<Vec<_>>();
         let mut pipelines = admitted
             .iter()
-            .map(|(_, opens_thinking, _)| {
+            .map(|s| {
                 TextPipeline::new(
                     &self.tokenizer,
-                    self.thinking_segmenter(*opens_thinking),
+                    self.thinking_segmenter(s.opens_thinking),
                     None,
                     StopMatcher::new(Vec::new()),
                 )
@@ -4323,78 +4616,195 @@ impl LlamaProvider {
             .collect::<Vec<_>>();
         let resolved_seeds = admitted
             .iter()
-            .map(|(i, _, _)| {
-                reqs[*i]
+            .map(|s| {
+                reqs[s.orig_index]
                     .seed
                     .unwrap_or_else(crate::decode::stream::default_seed)
             })
             .collect::<Vec<_>>();
-        let batch = admitted
-            .iter()
-            .zip(&resolved_seeds)
-            .map(|((i, _, prompt_ids), &seed)| {
-                let req = &reqs[*i];
-                crate::decode::BatchRequest {
-                    prompt_ids: prompt_ids.clone(),
-                    sampling: SamplingParams::from(&req.sampling),
-                    seed: Some(seed),
-                    max_new_tokens: req.max_new_tokens as usize,
-                    stop_tokens: self.stop_tokens.clone(),
-                }
-            })
-            .collect::<Vec<_>>();
-        let cancels = admitted
-            .iter()
-            .map(|(i, _, _)| reqs[*i].cancel.clone())
-            .collect::<Vec<_>>();
-        let policies = admitted
-            .iter()
-            .map(|(i, _, _)| reqs[*i].kv_compression)
-            .collect::<Vec<_>>();
-        let kv = crate::decode::ContinuousKv {
-            policy: core_llm::KvCompressionPolicy::Off,
-            family: self.kv_family,
-            page_tokens: BATCH_PAGE_TOKENS,
-            reader: None,
-            prefix: None,
-            pool: None,
-            model_identity: &self.kv_model_name,
-            cancels: &cancels,
-            policies: &policies,
-            #[cfg(test)]
-            experimental_per_sequence_compression: false,
-        };
+        let any_multimodal = admitted.iter().any(|s| s.multimodal);
         let config = crate::decode::ContinuousConfig {
-            max_batch: batch.len(),
+            max_batch: admitted.len(),
             block_size: 16,
             exactness: crate::decode::BatchExactness::Throughput,
         };
         let _progress = core_llm::install_generation_batch_progress(
-            admitted.iter().map(|(i, _, _)| reqs[*i].progress.clone()),
+            admitted.iter().map(|s| reqs[s.orig_index].progress.clone()),
         );
-        let outputs = crate::decode::generate_continuous_kv(
-            model,
-            &batch,
-            &config,
-            kv,
-            &crate::decode::CancelFlag::new(),
-            &mut |b, event| {
-                if let StreamEvent::Token { id, .. } = event {
-                    let index = admitted[b].0;
-                    pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
-                }
-            },
-        );
-        let outputs = match outputs {
+
+        type BatchSlotOutcomes = Vec<
+            CoreResult<(
+                crate::decode::GenerationOutput,
+                usize,
+                Option<core_llm::KvCacheReport>,
+            )>,
+        >;
+        let outcomes: CoreResult<BatchSlotOutcomes> = if any_multimodal {
+            let slots = admitted
+                .iter()
+                .zip(&resolved_seeds)
+                .map(|(s, &seed)| {
+                    let req = &reqs[s.orig_index];
+                    let prompt_ids = s.prompt_ids.clone();
+                    let multimodal = s.multimodal;
+                    let max_context = self.descriptor.capabilities.max_context_tokens;
+                    let max_new_tokens = req.max_new_tokens;
+                    let prefill: crate::decode::continuous::CausalPrefillFn<'_> =
+                        Box::new(move |m, pool| {
+                            let mut cache = crate::primitives::PagedKvCache::with_pool(
+                                pool,
+                                m.config().num_layers,
+                            );
+                            if multimodal {
+                                let g4 = self
+                                    .prepare_gemma4_vision(&prompt_ids, req)
+                                    .map_err(crate::decode::continuous::CausalPrefillError::Core)?;
+                                validate_context_window(
+                                    max_context,
+                                    g4.expanded_ids.len(),
+                                    max_new_tokens,
+                                )
+                                .map_err(crate::decode::continuous::CausalPrefillError::Core)?;
+                                let (vis_img, vis_vid) =
+                                    self.gemma4_vision.as_ref().map_or((None, None), |v| {
+                                        (Some(v.tokens.image_token_id), v.tokens.video_token_id)
+                                    });
+                                let logits = m
+                                    .decode_logits_from_embeds_mm(
+                                        &g4.embeds,
+                                        &g4.expanded_ids,
+                                        vis_img,
+                                        vis_vid,
+                                        &mut cache,
+                                        0,
+                                    )
+                                    .map_err(
+                                        crate::decode::continuous::CausalPrefillError::Backend,
+                                    )?;
+                                Ok(crate::decode::continuous::PrefilledCausalSlot {
+                                    cache,
+                                    logits,
+                                    history: g4.expanded_ids,
+                                })
+                            } else {
+                                let logits = m
+                                    .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                                    .map_err(
+                                        crate::decode::continuous::CausalPrefillError::Backend,
+                                    )?;
+                                Ok(crate::decode::continuous::PrefilledCausalSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                })
+                            }
+                        });
+                    crate::decode::continuous::CausalContinuousSlot {
+                        request: crate::decode::BatchRequest {
+                            prompt_ids: s.prompt_ids.clone(),
+                            sampling: SamplingParams::from(&req.sampling),
+                            seed: Some(seed),
+                            max_new_tokens: req.max_new_tokens as usize,
+                            stop_tokens: self.stop_tokens.clone(),
+                        },
+                        prompt_len: s.admitted_prompt,
+                        cancel: req.cancel.clone(),
+                        prefill,
+                    }
+                })
+                .collect();
+            crate::decode::continuous::generate_continuous_causal_slots(
+                model,
+                slots,
+                &config,
+                &crate::decode::CancelFlag::new(),
+                &mut |b, event| {
+                    if let StreamEvent::Token { id, .. } = event {
+                        let index = admitted[b].orig_index;
+                        pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
+                    }
+                },
+            )
+            .map_err(to_core)
+            .map(|vec| {
+                vec.into_iter()
+                    .map(|res| match res {
+                        Ok(o) => Ok((o.output, o.prompt_len, None)),
+                        Err(crate::decode::continuous::CausalPrefillError::Core(e)) => Err(e),
+                        Err(crate::decode::continuous::CausalPrefillError::Backend(e)) => {
+                            Err(to_core(e))
+                        }
+                    })
+                    .collect()
+            })
+        } else {
+            let batch = admitted
+                .iter()
+                .zip(&resolved_seeds)
+                .map(|(s, &seed)| {
+                    let req = &reqs[s.orig_index];
+                    crate::decode::BatchRequest {
+                        prompt_ids: s.prompt_ids.clone(),
+                        sampling: SamplingParams::from(&req.sampling),
+                        seed: Some(seed),
+                        max_new_tokens: req.max_new_tokens as usize,
+                        stop_tokens: self.stop_tokens.clone(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let cancels = admitted
+                .iter()
+                .map(|s| reqs[s.orig_index].cancel.clone())
+                .collect::<Vec<_>>();
+            let policies = admitted
+                .iter()
+                .map(|s| reqs[s.orig_index].kv_compression)
+                .collect::<Vec<_>>();
+            let kv = crate::decode::ContinuousKv {
+                policy: core_llm::KvCompressionPolicy::Off,
+                family: self.kv_family,
+                page_tokens: BATCH_PAGE_TOKENS,
+                reader: None,
+                prefix: None,
+                pool: None,
+                model_identity: &self.kv_model_name,
+                cancels: &cancels,
+                policies: &policies,
+                #[cfg(test)]
+                experimental_per_sequence_compression: false,
+            };
+            crate::decode::generate_continuous_kv(
+                model,
+                &batch,
+                &config,
+                kv,
+                &crate::decode::CancelFlag::new(),
+                &mut |b, event| {
+                    if let StreamEvent::Token { id, .. } = event {
+                        let index = admitted[b].orig_index;
+                        pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
+                    }
+                },
+            )
+            .map_err(to_core)
+            .map(|vec| {
+                vec.into_iter()
+                    .zip(&admitted)
+                    .map(|(o, s)| Ok((o.output, s.admitted_prompt, Some(o.kv_cache))))
+                    .collect()
+            })
+        };
+
+        let outputs = match outcomes {
             Ok(outputs) => outputs,
             Err(error) => {
                 let message = error.to_string();
-                let mut error = Some(to_core(error));
-                for (i, _, _) in &admitted {
-                    let error = error
+                let mut err_opt = Some(error);
+                for s in &admitted {
+                    let err = err_opt
                         .take()
                         .unwrap_or_else(|| CoreError::Msg(message.clone()));
-                    results.push((*i, Err(error)));
+                    results.push((s.orig_index, Err(err)));
                 }
                 return results;
             }
@@ -4402,62 +4812,71 @@ impl LlamaProvider {
         let fused_path = crate::primitives::fused::fused_tally()
             .since(&fused_start)
             .path_report();
-        for ((((index, _, prompt_ids), (pipeline, halt)), out), &seed) in admitted
+        for (((s, (pipeline, halt)), slot_res), &seed) in admitted
             .iter()
             .zip(pipelines.into_iter().zip(&halts))
             .zip(outputs)
             .zip(&resolved_seeds)
         {
+            let (out, prompt_len, kv_cache) = match slot_res {
+                Ok(v) => v,
+                Err(error) => {
+                    results.push((s.orig_index, Err(error)));
+                    continue;
+                }
+            };
             let (streamed, thinking_buf, _) =
-                pipeline.finish(halt, false, &mut |e| on_event(*index, e));
+                pipeline.finish(halt, false, &mut |e| on_event(s.orig_index, e));
             let text = if thinking_active {
                 Ok(streamed)
             } else {
-                let ids = out
-                    .output
-                    .tokens
-                    .iter()
-                    .map(|&t| t as u32)
-                    .collect::<Vec<_>>();
+                let ids = out.tokens.iter().map(|&t| t as u32).collect::<Vec<_>>();
                 self.tokenizer.decode(&ids, true)
             };
             let text = match text {
                 Ok(text) => text,
                 Err(error) => {
-                    results.push((*index, Err(error)));
+                    results.push((s.orig_index, Err(error)));
                     continue;
                 }
             };
             let finish = if halt.get() {
                 CoreFinish::Stop
             } else {
-                map_finish(out.output.finish_reason)
+                map_finish(out.finish_reason)
             };
             let usage = Usage {
-                prompt_tokens: prompt_ids.len() as u32,
-                generated_tokens: out.output.tokens.len() as u32,
+                prompt_tokens: prompt_len as u32,
+                generated_tokens: out.tokens.len() as u32,
             };
-            let decode_report = self.continuous_decode_report(
-                &reqs[*index],
+            let mut decode_report = self.continuous_decode_report(
+                &reqs[s.orig_index],
                 ContinuousReportSpec {
                     constrained: false,
-                    prompt_len: prompt_ids.len(),
-                    generated_tokens: out.output.tokens.len(),
-                    target_forwards: 0,
-                    prefill_forwards: 0,
-                    multimodal: false,
+                    prompt_len,
+                    generated_tokens: out.tokens.len(),
+                    target_forwards: if s.multimodal {
+                        1 + out.tokens.len() as u64
+                    } else {
+                        0
+                    },
+                    prefill_forwards: u64::from(s.multimodal),
+                    multimodal: s.multimodal,
                     fused_path: fused_path.clone(),
                 },
             );
+            if s.multimodal {
+                decode_report.verify_steps = out.tokens.len() as u64;
+            }
             on_event(
-                *index,
+                s.orig_index,
                 CoreEvent::Done {
                     finish_reason: finish,
                     usage,
                 },
             );
             results.push((
-                *index,
+                s.orig_index,
                 Ok((
                     TextLlmOutput {
                         text,
@@ -4467,12 +4886,12 @@ impl LlamaProvider {
                         mtp: None,
                         timings: None,
                         decode: Some(decode_report),
-                        kv_cache: Some(out.kv_cache),
+                        kv_cache,
                         finish_reason: Some(finish),
                     },
                     BatchExecutionMeta {
                         resolved_seed: seed,
-                        prompt_len: prompt_ids.len(),
+                        prompt_len,
                     },
                 )),
             ));
@@ -5527,27 +5946,33 @@ impl LlamaProvider {
         // run outside the engine included — are what its report names (E3).
         let fused_start = crate::primitives::fused::fused_tally();
 
-        let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) = match &self.vision {
-            Some(_) => (collect_images(&req.messages), collect_videos(&req.messages)),
-            None => (Vec::new(), Vec::new()),
-        };
-        let multimodal = !images.is_empty() || !videos.is_empty();
+        let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
+            if self.vision.is_some() || self.gemma4_vision.is_some() {
+                (collect_images(&req.messages), collect_videos(&req.messages))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let multimodal = self.vision.is_some() && (!images.is_empty() || !videos.is_empty());
+        let gemma4_vision_request =
+            self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
         // Gemma 4 multimodal (sc-18772): its own marker substitution and prefill, taken whenever
-        // this is a Gemma 4 checkpoint with front-ends AND the request actually carries a visual or
-        // a clip. `validate` has already rejected a modality this checkpoint does not ship.
+        // this is a `Gemma4Unified` checkpoint with front-ends AND the request carries a visual
+        // or clip. Canonical `Architecture::Gemma4` skips placeholder substitution and uses
+        // `gemma4_vision_request` instead.
         let gemma4_mm_request = uses_gemma4_placeholder_substitution(
             self.gemma4.is_some(),
             self.architecture,
             &req.messages,
         );
+        let any_gemma4_mm = gemma4_mm_request || gemma4_vision_request;
         // The compressed arm is wired only through the observed text decode; any other route would
         // silently run dense under a compressed label.
-        if packed.is_some() && (observer.is_none() || multimodal || gemma4_mm_request) {
+        if packed.is_some() && (observer.is_none() || multimodal || any_gemma4_mm) {
             return Err(CoreError::Unsupported(
                 "compressed campaign decode supports only observed text generation".into(),
             ));
         }
-        if prefix_cache.is_some() && (observer.is_none() || multimodal || gemma4_mm_request) {
+        if prefix_cache.is_some() && (observer.is_none() || multimodal || any_gemma4_mm) {
             return Err(CoreError::Unsupported(
                 "campaign prompt-cache decode supports only observed text generation".into(),
             ));
@@ -5566,28 +5991,37 @@ impl LlamaProvider {
 
         // MLX uses unified memory. Admit from a fresh host availability snapshot before visual
         // preprocessing or model execution, using pure request geometry for visual expansion.
-        let (visual_tokens, vision_workspace) = match &self.vision {
-            Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
-            _ => (0, 0),
+        let (admitted_prompt, vision_workspace) = if gemma4_vision_request {
+            self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
+        } else {
+            let (visual_tokens, vision_workspace) = match &self.vision {
+                Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
+                _ => (0, 0),
+            };
+            let replaced_visual_placeholders =
+                self.vision
+                    .as_ref()
+                    .filter(|_| multimodal)
+                    .map_or(0, |vision| {
+                        prompt_ids
+                            .iter()
+                            .filter(|&&id| {
+                                id == vision.image_token_id || id == vision.video_token_id
+                            })
+                            .count()
+                    });
+            let admitted_prompt = prompt_ids
+                .len()
+                .checked_sub(replaced_visual_placeholders)
+                .and_then(|n| n.checked_add(visual_tokens))
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                })?;
+            (admitted_prompt, vision_workspace)
         };
         let vision_workspace = vision_workspace
             .checked_add(request_media_workspace_bytes(&req.messages)?)
             .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
-        let replaced_visual_placeholders =
-            self.vision
-                .as_ref()
-                .filter(|_| multimodal)
-                .map_or(0, |vision| {
-                    prompt_ids
-                        .iter()
-                        .filter(|&&id| id == vision.image_token_id || id == vision.video_token_id)
-                        .count()
-                });
-        let admitted_prompt = prompt_ids
-            .len()
-            .checked_sub(replaced_visual_placeholders)
-            .and_then(|n| n.checked_add(visual_tokens))
-            .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
         // The tokenized prompt plus pure visual expansion geometry is known before any native
         // preprocessing. Reject architectural overflow before consulting transient capacity so a
         // valid context error cannot be masked by the machine's current memory pressure.
@@ -5626,7 +6060,7 @@ impl LlamaProvider {
                         max_new_tokens: req.max_new_tokens,
                     },
                 );
-                let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
+                let filtered = self.filter_auto_plan(raw_plan, any_gemma4_mm, flags);
                 let primary = filtered.primary();
                 let plan = match primary.proposer {
                     ProposerKind::None => core_llm::SpeculativePlan::Off,
@@ -5678,14 +6112,14 @@ impl LlamaProvider {
             }
             plan => plan,
         };
-        let route = self.speculative_route(plan, gemma4_mm_request, &mut fallbacks);
+        let route = self.speculative_route(plan, any_gemma4_mm, &mut fallbacks);
         // A `draft_model` request reaching past the draft's own context window runs `auto`
         // instead, by name (sc-24436, E2).
         let route = self.fit_draft_route(
             route,
             admitted_prompt,
             req.max_new_tokens,
-            gemma4_mm_request,
+            any_gemma4_mm,
             &mut fallbacks,
         );
         let adaptive_ceiling = if let Some(ref ap) = adaptive_plan {
@@ -5733,7 +6167,7 @@ impl LlamaProvider {
                 admitted_prompt,
                 req.max_new_tokens,
                 1,
-                multimodal || gemma4_mm_request,
+                multimodal || any_gemma4_mm,
             )
         };
         let compressed_format = match &kv_plan {
@@ -5750,7 +6184,7 @@ impl LlamaProvider {
         // The cross-turn prefix cache (sc-24437 / SW-F356 / SW-7357) keys on pure-text token ids:
         // Gemma 4 multimodal prompts bypass it, and Qwen-VL multimodal prompts participate only up
         // to `raw_pre_vision_len` strictly before the first vision token (zero pre-vision bypasses).
-        let raw_pre_vision_len = if multimodal && !gemma4_mm_request {
+        let raw_pre_vision_len = if multimodal && !any_gemma4_mm {
             self.vision.as_ref().map_or(0, |v| {
                 let split = core_llm::pre_vision_split_point(
                     &prompt_ids,
@@ -5767,13 +6201,13 @@ impl LlamaProvider {
         } else {
             0
         };
-        let mm_prefix_candidate = multimodal && !gemma4_mm_request && raw_pre_vision_len > 0;
+        let mm_prefix_candidate = multimodal && !any_gemma4_mm && raw_pre_vision_len > 0;
         let checkpoint_policy = req.prefix_checkpoints_or(self.prefix_checkpoints_default);
         let mut checkpoint_fallbacks: Vec<String> = Vec::new();
         let (mut prefix_path, mut prefix_reason) = prefix_path_for(
             self.prefix.borrow().budget_bytes() > 0,
             multimodal && raw_pre_vision_len == 0,
-            gemma4_mm_request,
+            any_gemma4_mm,
         );
         if let Some(reason) = prefix_reason {
             checkpoint_fallbacks.push(reason.to_string());
@@ -6236,8 +6670,8 @@ impl LlamaProvider {
 
         // Encode + splice the visuals and compute M-RoPE positions (the placeholder-expanded prompt
         // becomes the effective sequence). `None` on the text-only path.
-        let qwen_prefill_started = (multimodal && !gemma4_mm_request).then(Instant::now);
-        let mm = if multimodal && !gemma4_mm_request {
+        let qwen_prefill_started = (multimodal && !any_gemma4_mm).then(Instant::now);
+        let mm = if multimodal && !any_gemma4_mm {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             let waits = waits_for_the_encoder(
                 required.saturating_add(snapshot_bytes),
@@ -6256,6 +6690,9 @@ impl LlamaProvider {
         let g4 = if gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             Some(self.prepare_gemma4(&prompt_ids, &req.messages)?)
+        } else if gemma4_vision_request {
+            core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
+            Some(self.prepare_gemma4_vision(&prompt_ids, req)?)
         } else {
             None
         };
@@ -6276,7 +6713,7 @@ impl LlamaProvider {
             route,
             prompt_len,
             req.max_new_tokens,
-            gemma4_mm_request,
+            any_gemma4_mm,
             &mut fallbacks,
         );
         let provisioned_width = if route == SpeculativeRoute::Plain {
@@ -6710,8 +7147,19 @@ impl LlamaProvider {
                             )),
                         };
                     let mut cache = model.new_cache();
+                    let (vis_img, vis_vid) =
+                        self.gemma4_vision.as_ref().map_or((None, None), |v| {
+                            (Some(v.tokens.image_token_id), v.tokens.video_token_id)
+                        });
                     let logits = model
-                        .decode_logits_from_embeds(&m.embeds, &mut cache, 0)
+                        .decode_logits_from_embeds_mm(
+                            &m.embeds,
+                            &m.expanded_ids,
+                            vis_img,
+                            vis_vid,
+                            &mut cache,
+                            0,
+                        )
                         .map_err(to_core)?;
                     generate_speculative(
                         model,
@@ -9399,22 +9847,32 @@ pub fn weightless_vision(spec: &LoadSpec) -> bool {
 }
 
 /// Pure per-snapshot vision decision over a parsed `config.json` (split out for unit testing). True
-/// iff this provider both *claims* the snapshot ([`can_load_value`]) AND the snapshot is a Qwen-VL
-/// wrapper that loads its vision tower: a `vision_config` is present and the architecture dispatches
-/// to a Qwen-VL decoder (`qwen3_vl` or the Qwen3.6 `qwen3_5` hybrid) — exactly the post-load
-/// condition that flips `supports_vision` on in [`LlamaProvider::load`]. A plain text checkpoint (no
-/// `vision_config`) or a ceded LLaVA snapshot returns false.
+/// iff this provider both *claims* the snapshot ([`can_load_value`]) AND the snapshot has a
+/// supported vision front-end (`qwen3_vl`, `qwen3_5`, or canonical `gemma4` with `vision_config`
+/// and vision token ids) — exactly the post-load condition that flips `supports_vision` on in
+/// [`LlamaProvider::load`]. Plain text checkpoints, ceded LLaVA snapshots, and unvalidated
+/// `gemma4_unified` checkpoints return `false`.
 fn weightless_vision_value(v: &serde_json::Value) -> bool {
-    if !can_load_value(v) || v.get("vision_config").is_none() {
+    if !can_load_value(v)
+        || v.get("vision_config")
+            .is_none_or(serde_json::Value::is_null)
+    {
         return false;
     }
-    matches!(
-        Architecture::from_config(v),
-        Ok(Architecture::Qwen3Vl) | Ok(Architecture::Qwen35)
-    )
-    // Gemma 4 is deliberately absent: its vision path is loaded but unvalidated and therefore
-    // unadvertised (see `gemma4_vision_is_validated`). The probe must agree with the loaded
-    // descriptor, or a model-first vision-required load would resolve here and then be rejected.
+    match Architecture::from_config(v) {
+        Ok(Architecture::Qwen3Vl) | Ok(Architecture::Qwen35) => true,
+        Ok(Architecture::Gemma4) => core_llm::Gemma4Descriptor::from_json(v)
+            .ok()
+            .flatten()
+            .is_some_and(|d| {
+                d.vision.is_some()
+                    && d.tokens.boi_token_id.is_some()
+                    && d.tokens.image_token_id.is_some()
+                    && d.tokens.eoi_token_id.is_some()
+            }),
+        // `Gemma4Unified` stays `false`: its encoder-free vision path is unvalidated (`sc-18772`).
+        _ => false,
+    }
 }
 
 /// **Weightless** per-snapshot audio probe (sc-18772): does `mlx-llama` serve the snapshot at
@@ -9454,7 +9912,7 @@ fn weightless_audio_value(v: &serde_json::Value) -> bool {
 /// advertising vision for it would be exactly the advertised-but-absent case. The load path refuses
 /// such a config for the same reason, which keeps probe and loader agreeing.
 fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> bool {
-    if !can_load_value(v) || v.get(block).is_none() {
+    if !can_load_value(v) || v.get(block).is_none_or(serde_json::Value::is_null) {
         return false;
     }
     if !matches!(Architecture::from_config(v), Ok(a) if a.is_gemma4()) {

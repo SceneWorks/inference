@@ -1062,6 +1062,7 @@ fn qwen35_provider(model: Qwen35Model) -> LlamaProvider {
         constraint_table: OnceCell::new(),
         vision: None,
         gemma4: None,
+        gemma4_vision: None,
         campaign_prefix_cache: RefCell::new(None),
         execution_fence: LlamaProvider::new_execution_fence(),
         campaign_template_date: None,
@@ -1100,6 +1101,7 @@ fn qwen35_moe_provider() -> LlamaProvider {
         constraint_table: OnceCell::new(),
         vision: None,
         gemma4: None,
+        gemma4_vision: None,
         campaign_prefix_cache: RefCell::new(None),
         execution_fence: LlamaProvider::new_execution_fence(),
         campaign_template_date: None,
@@ -9393,4 +9395,41 @@ fn campaign_preflight_resolves_gemma4_and_escapes_user_control_tokens() {
     let provider = gemma4_test_provider(dir.path());
     let (_prompt, prompt_ids) = provider.render_prompt(&req, &req.messages).unwrap();
     assert_eq!(total, prompt_ids.len() as u64 + 10);
+}
+
+#[test]
+fn weightless_probes_enable_gemma4_31b_vision_while_keeping_unified_and_null_audio_off() {
+    let cfg_31b: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/gemma4/google_31b_config.json"
+    ))
+    .unwrap();
+    let cfg_tiny: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/gemma4/tiny_31b/config.json"
+    ))
+    .unwrap();
+    let cfg_unified: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/gemma4/gemma4_unified_config.json"
+    ))
+    .unwrap();
+
+    assert!(weightless_vision_value(&cfg_31b));
+    assert!(weightless_vision_value(&cfg_tiny));
+    assert!(
+        !weightless_audio_value(&cfg_31b),
+        "31B sets audio_config: null and must not advertise audio"
+    );
+    assert!(!weightless_audio_value(&cfg_tiny));
+
+    // Out-of-scope 12B Gemma4Unified vision stays disabled.
+    assert!(!weightless_vision_value(&cfg_unified));
+    assert!(!gemma4_vision_is_validated());
+
+    // Missing vision_config or boi_token_id refuses weightless vision.
+    let mut no_boi = cfg_tiny.clone();
+    no_boi.as_object_mut().unwrap().remove("boi_token_id");
+    assert!(!weightless_vision_value(&no_boi));
+
+    let mut null_vision = cfg_tiny;
+    null_vision["vision_config"] = serde_json::Value::Null;
+    assert!(!weightless_vision_value(&null_vision));
 }

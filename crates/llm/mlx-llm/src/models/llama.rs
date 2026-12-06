@@ -1540,6 +1540,282 @@ impl CausalLm {
         self.forward_to_last_logits(input_embeds, cache, &ropes, AttnMask::Causal)
     }
 
+    fn gemma4_sliding_window(&self, fallback: usize) -> isize {
+        self.cfg
+            .gemma4
+            .as_ref()
+            .and_then(|g| g.sliding.sliding_window)
+            .unwrap_or(fallback as i32) as isize
+    }
+
+    /// Build Gemma 4's `[1, 1, s, s]` additive mask for `sliding_attention` layers in
+    /// `self.compute_dtype`: causal OR same contiguous vision span (`block_id >= 0`), intersected
+    /// with the sliding window (`q - kv < window`).
+    pub fn build_gemma4_vision_sliding_mask(&self, block_ids: &[i32]) -> Result<Array> {
+        let s = block_ids.len();
+        let window = self.gemma4_sliding_window(s);
+        let mut data = vec![f32::NEG_INFINITY; s * s];
+        for q in 0..s {
+            let bq = block_ids[q];
+            let row_base = q * s;
+            for kv in 0..s {
+                let bkv = block_ids[kv];
+                let same_vision = bq >= 0 && bq == bkv;
+                let in_window = (q as isize - kv as isize) < window;
+                if (kv <= q || same_vision) && in_window {
+                    data[row_base + kv] = 0.0;
+                }
+            }
+        }
+        let arr = Array::from_slice(&data, &[1, 1, s as i32, s as i32]);
+        Ok(if arr.dtype() != self.compute_dtype {
+            arr.as_dtype(self.compute_dtype)?
+        } else {
+            arr
+        })
+    }
+
+    /// Build Gemma 4 left-padded batched prefill `(positions, full_mask, sliding_mask)` for a
+    /// mixed batch of multimodal and text sequences. `full_mask` is strictly causal + left-pad;
+    /// `sliding_mask` overlays per-span vision bidirectionality and `sliding_window`. Both masks
+    /// keep the diagonal unmasked on left-padding rows to avoid NaN softmax.
+    pub fn build_gemma4_batched_prefill_masks(
+        &self,
+        seq_lens: &[usize],
+        block_ids_per_row: &[Option<Vec<i32>>],
+    ) -> Result<(Vec<i32>, Array, Array)> {
+        let b = seq_lens.len();
+        if b == 0 || b != block_ids_per_row.len() {
+            return Err(Error::Msg(
+                "build_gemma4_batched_prefill_masks: mismatched batch sizes".into(),
+            ));
+        }
+        let width = *seq_lens.iter().max().unwrap_or(&0);
+        let window = self.gemma4_sliding_window(width);
+        let mut positions = Vec::with_capacity(b * width);
+        let mut full_data = vec![f32::NEG_INFINITY; b * width * width];
+        let mut sliding_data = vec![f32::NEG_INFINITY; b * width * width];
+        for (row, &len) in seq_lens.iter().enumerate() {
+            let pad = width - len;
+            let row_blocks = block_ids_per_row[row].as_deref();
+            if let Some(blks) = row_blocks {
+                if blks.len() != len {
+                    return Err(Error::Msg(format!(
+                        "build_gemma4_batched_prefill_masks: block_ids len {} != seq len {len}",
+                        blks.len()
+                    )));
+                }
+            }
+            for c in 0..width {
+                positions.push(if c < pad { 0 } else { (c - pad) as i32 });
+            }
+            let row_off = row * width * width;
+            for q in 0..width {
+                let bq = if q >= pad {
+                    row_blocks.map_or(-1, |blks| blks[q - pad])
+                } else {
+                    -1
+                };
+                for kv in 0..width {
+                    let ok_full = kv <= q && (kv >= pad || kv == q);
+                    if ok_full {
+                        full_data[row_off + q * width + kv] = 0.0;
+                    }
+                    let ok_sliding = if q < pad {
+                        kv == q
+                    } else if kv < pad {
+                        false
+                    } else {
+                        let bkv = row_blocks.map_or(-1, |blks| blks[kv - pad]);
+                        let same_vision = bq >= 0 && bq == bkv;
+                        let in_window = (q as isize - kv as isize) < window;
+                        (kv <= q || same_vision) && in_window
+                    };
+                    if ok_sliding {
+                        sliding_data[row_off + q * width + kv] = 0.0;
+                    }
+                }
+            }
+        }
+        let full_mask = Array::from_slice(&full_data, &[b as i32, 1, width as i32, width as i32])
+            .as_dtype(self.compute_dtype)?;
+        let sliding_mask =
+            Array::from_slice(&sliding_data, &[b as i32, 1, width as i32, width as i32])
+                .as_dtype(self.compute_dtype)?;
+        Ok((positions, full_mask, sliding_mask))
+    }
+
+    /// Build per-layer-type `(full_mask, sliding_mask)` `[B, 1, 1, k_len]` for one batched `q_len=1`
+    /// decode step after a left-padded prefill of `prefill_width` + `steps_taken` steps.
+    pub fn build_gemma4_batched_decode_masks(
+        &self,
+        seq_lens: &[usize],
+        prefill_width: usize,
+        steps_taken: usize,
+    ) -> Result<(Array, Array)> {
+        let b = seq_lens.len();
+        let k_len = prefill_width + steps_taken + 1;
+        let q_pos = k_len - 1;
+        let window = self.gemma4_sliding_window(k_len);
+        let mut full_data = vec![f32::NEG_INFINITY; b * k_len];
+        let mut sliding_data = vec![f32::NEG_INFINITY; b * k_len];
+        for (row, &len) in seq_lens.iter().enumerate() {
+            let pad = prefill_width - len;
+            let row_off = row * k_len;
+            for kv in pad..k_len {
+                full_data[row_off + kv] = 0.0;
+                if (q_pos as isize - kv as isize) < window {
+                    sliding_data[row_off + kv] = 0.0;
+                }
+            }
+        }
+        let full_mask = Array::from_slice(&full_data, &[b as i32, 1, 1, k_len as i32])
+            .as_dtype(self.compute_dtype)?;
+        let sliding_mask = Array::from_slice(&sliding_data, &[b as i32, 1, 1, k_len as i32])
+            .as_dtype(self.compute_dtype)?;
+        Ok((full_mask, sliding_mask))
+    }
+
+    fn gemma4_mm_stack_hidden(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<Array> {
+        self.require_causal_capable("decode_logits_from_embeds_mm")?;
+        let sh = input_embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        if b != 1 {
+            return Err(Error::Msg(format!(
+                "decode_logits_from_embeds_mm expects batch 1, got {b}"
+            )));
+        }
+        if input_ids.len() != s as usize {
+            return Err(Error::Msg(format!(
+                "decode_logits_from_embeds_mm: input_ids len {} != embeds seq len {s}",
+                input_ids.len()
+            )));
+        }
+        let ropes = self.stack_rope(s, offset)?;
+        let uses_bidir_vision = self
+            .cfg
+            .gemma4
+            .as_ref()
+            .is_some_and(|g| g.bidirectional == Some(BidirectionalAttention::Vision));
+        let blocks = uses_bidir_vision
+            .then(|| gemma4_vision_block_ids(input_ids, image_token_id, video_token_id))
+            .flatten();
+        if let Some(block_ids) = blocks {
+            if offset != 0 {
+                return Err(Error::Msg(
+                    "decode_logits_from_embeds_mm with vision bidirectional spans requires offset == 0"
+                        .to_string(),
+                ));
+            }
+            let sliding_mask = self.build_gemma4_vision_sliding_mask(&block_ids)?;
+            return self.run_decoder_stack_with_policy(
+                input_embeds,
+                cache,
+                &ropes,
+                StackMaskPolicy::PerLayerType {
+                    full: AttnMask::Causal,
+                    full_narrowing: MaskNarrowing::Causal,
+                    sliding: AttnMask::Additive(&sliding_mask),
+                    sliding_narrowing: MaskNarrowing::Explicit,
+                },
+            );
+        }
+        self.run_decoder_stack(input_embeds, cache, &ropes, AttnMask::Causal)
+    }
+
+    /// Multimodal Gemma 4 prefill over spliced `input_embeds` `[1, S, hidden]`: keeps
+    /// `full_attention` layers strictly causal and applies per-span bidirectional vision
+    /// attention on `sliding_attention` layers when `use_bidirectional_attention == "vision"`.
+    pub fn decode_logits_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<Array> {
+        let s = input_embeds.shape()[1];
+        let h = self.gemma4_mm_stack_hidden(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+        )?;
+        let last_h = take_last(&h, s)?;
+        let logits = self.project_logits(&last_h)?;
+        Ok(logits.reshape(&[1, self.cfg.vocab_size])?)
+    }
+
+    /// All-position counterpart of [`CausalLm::decode_logits_from_embeds_mm`] (`[1, S, vocab]`).
+    pub fn decode_logits_all_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<Array> {
+        let h = self.gemma4_mm_stack_hidden(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+        )?;
+        self.project_logits(&h)
+    }
+
+    /// Batched masked prefill / decode over precomputed `input_embeds` `[batch, seq, hidden]`
+    /// with per-sequence RoPE `positions` and separate `full_attention` / `sliding_attention`
+    /// additive masks (both using [`MaskNarrowing::Explicit`] so `LlamaAttention::windowed` keeps
+    /// `sliding_mask` verbatim).
+    pub fn decode_logits_from_embeds_masked_split(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: &Array,
+        sliding_mask: &Array,
+    ) -> Result<Array> {
+        self.require_causal_capable("decode_logits_from_embeds_masked_split")?;
+        let sh = input_embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        if positions.len() != (b * s) as usize {
+            return Err(Error::Msg(format!(
+                "decode_logits_from_embeds_masked_split: {} positions for a {b}x{s} step",
+                positions.len()
+            )));
+        }
+        let ropes = self.stack_rope_at(positions, b, s)?;
+        let h = self.run_decoder_stack_with_policy(
+            input_embeds,
+            cache,
+            &ropes,
+            StackMaskPolicy::PerLayerType {
+                full: AttnMask::Additive(full_mask),
+                full_narrowing: MaskNarrowing::Explicit,
+                sliding: AttnMask::Additive(sliding_mask),
+                sliding_narrowing: MaskNarrowing::Explicit,
+            },
+        )?;
+        let last_h = take_last(&h, s)?;
+        let logits = self.project_logits(&last_h)?;
+        Ok(logits.reshape(&[b, self.cfg.vocab_size])?)
+    }
+
     /// Embed token ids `[1, S]` → `[1, S, hidden]` in the compute dtype — the Qwen3-VL multimodal
     /// splice point (image-token rows are overwritten with the vision tower's merged patch features).
     pub fn embed_input_ids(&self, input_ids: &Array) -> Result<Array> {
@@ -2348,7 +2624,25 @@ impl CausalLm {
         ropes: &RopeTables,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
-        self.run_decoder_stack_collecting(input_embeds, cache, ropes, mask, None)
+        self.run_decoder_stack_with_policy(
+            input_embeds,
+            cache,
+            ropes,
+            StackMaskPolicy::Uniform {
+                mask,
+                narrowing: MaskNarrowing::Causal,
+            },
+        )
+    }
+
+    fn run_decoder_stack_with_policy(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        ropes: &RopeTables,
+        masks: StackMaskPolicy<'_>,
+    ) -> Result<Array> {
+        self.run_decoder_stack_collecting_with_policy(input_embeds, cache, ropes, masks, None)
     }
 
     /// [`CausalLm::run_decoder_stack`] with an optional sink for **every** layer's output — one
@@ -2363,23 +2657,58 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         ropes: &RopeTables,
         mask: AttnMask<'_>,
+        collect: Option<&mut Vec<Array>>,
+    ) -> Result<Array> {
+        self.run_decoder_stack_collecting_with_policy(
+            input_embeds,
+            cache,
+            ropes,
+            StackMaskPolicy::Uniform {
+                mask,
+                narrowing: MaskNarrowing::Causal,
+            },
+            collect,
+        )
+    }
+
+    fn run_decoder_stack_collecting_with_policy(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        ropes: &RopeTables,
+        masks: StackMaskPolicy<'_>,
         mut collect: Option<&mut Vec<Array>>,
     ) -> Result<Array> {
         let mut h = input_embeds.clone();
         if let Some(sink) = collect.as_deref_mut() {
             sink.push(h.clone());
         }
+        let mask_for = |i: usize| -> (AttnMask<'_>, MaskNarrowing) {
+            match masks {
+                StackMaskPolicy::Uniform { mask, narrowing } => (mask, narrowing),
+                StackMaskPolicy::PerLayerType {
+                    full,
+                    full_narrowing,
+                    sliding,
+                    sliding_narrowing,
+                } => match self.cfg.gemma4.as_ref().map(|g| g.layer_type(i)) {
+                    Some(LayerAttentionType::Sliding) => (sliding, sliding_narrowing),
+                    Some(LayerAttentionType::Full) | None => (full, full_narrowing),
+                },
+            }
+        };
         let mut shared = SharedKv::default();
         match &self.stack {
             Stack::Resident(layers) => {
                 let checkpoint_prefill = input_embeds.shape()[1] > SDPA_EVAL_GROUP_QLEN;
                 for (i, layer) in layers.iter().enumerate() {
                     crate::layer_gate::before_layer(i)?;
+                    let (layer_mask, layer_narrowing) = mask_for(i);
                     h = layer.forward(
                         &h,
                         ropes,
-                        mask,
-                        MaskNarrowing::Causal,
+                        layer_mask,
+                        layer_narrowing,
                         Some(cache),
                         i,
                         &mut shared,
@@ -2409,6 +2738,7 @@ impl CausalLm {
                 let mut view = stream.open_for(n_layers)?;
                 for i in 0..n_layers {
                     crate::layer_gate::before_layer(i)?;
+                    let (layer_mask, layer_narrowing) = mask_for(i);
                     let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
                     h = stream.run_layer_in_window(
                         &mut view,
@@ -2416,8 +2746,8 @@ impl CausalLm {
                         i,
                         &h,
                         ropes,
-                        mask,
-                        MaskNarrowing::Causal,
+                        layer_mask,
+                        layer_narrowing,
                         Some(cache),
                         &mut shared,
                         flush_window,
@@ -2857,6 +3187,46 @@ impl crate::models::VlmDecode for CausalLm {
             deepstack,
         )
     }
+}
+
+/// Assign a distinct non-negative block id (`0, 1, 2, ...`) to each contiguous span of vision
+/// soft-token placeholders (`image_token_id` or `video_token_id`), and `-1` to every other token
+/// (text, BOI, EOI, padding). Returns `None` when the prompt contains no vision tokens.
+pub fn gemma4_vision_block_ids(
+    input_ids: &[i32],
+    image_token_id: Option<i32>,
+    video_token_id: Option<i32>,
+) -> Option<Vec<i32>> {
+    let mut block_ids = Vec::with_capacity(input_ids.len());
+    let mut current_block = -1i32;
+    let mut prev_is_vis = false;
+    for &id in input_ids {
+        let is_vis = image_token_id == Some(id) || video_token_id == Some(id);
+        if is_vis {
+            if !prev_is_vis {
+                current_block += 1;
+            }
+            block_ids.push(current_block);
+        } else {
+            block_ids.push(-1);
+        }
+        prev_is_vis = is_vis;
+    }
+    (current_block >= 0).then_some(block_ids)
+}
+
+#[derive(Clone, Copy)]
+enum StackMaskPolicy<'a> {
+    Uniform {
+        mask: AttnMask<'a>,
+        narrowing: MaskNarrowing,
+    },
+    PerLayerType {
+        full: AttnMask<'a>,
+        full_narrowing: MaskNarrowing,
+        sliding: AttnMask<'a>,
+        sliding_narrowing: MaskNarrowing,
+    },
 }
 
 /// Slice the last position off the seq axis, keeping the axis (`[b, 1, hidden]`).
@@ -4823,6 +5193,17 @@ mod tests {
             f32_rope_lm.with_rope_dtype(Dtype::Int32),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn gemma4_vision_block_ids_assigns_separate_spans() {
+        // Text-only returns None.
+        assert!(gemma4_vision_block_ids(&[2, 10, 11], Some(250), Some(252)).is_none());
+
+        // BOI (249), 2x image (250), EOI (251), text (40), BOI (249), 2x video (252), EOI (251)
+        let ids = [2, 249, 250, 250, 251, 40, 249, 252, 252, 251, 41];
+        let blocks = gemma4_vision_block_ids(&ids, Some(250), Some(252)).unwrap();
+        assert_eq!(blocks, vec![-1, -1, 0, 0, -1, -1, -1, 1, 1, -1, -1]);
     }
 }
 

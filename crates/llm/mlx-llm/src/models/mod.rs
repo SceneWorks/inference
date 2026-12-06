@@ -10,6 +10,7 @@ pub mod deepstack;
 pub mod dflash2;
 pub mod dspine;
 pub mod gemma4_mm;
+pub mod gemma4_vision;
 pub mod gpt_bigcode;
 pub mod llama;
 pub mod qwen25_vision;
@@ -27,6 +28,11 @@ pub use dspine::{DSpineBlock, DSpineDraft};
 pub use gemma4_mm::{
     Gemma4AudioConfig, Gemma4AudioEmbedder, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
     Gemma4VisionConfig, Gemma4VisionEmbedder,
+};
+pub use gemma4_vision::{
+    aspect_ratio_preserving_size, preprocess_gemma4_image, soft_token_geometry,
+    Gemma4PreprocessedPatches, Gemma4VisionEmbedder as Gemma4VitEmbedder, Gemma4VisionGeometry,
+    Gemma4VisionModel, Gemma4VisionTokens, Gemma4VisionTower,
 };
 pub use gpt_bigcode::{GptBigCode, GptBigCodeConfig};
 pub use llama::{CausalLm, DecoderLayer, DeepStackFeatures, TapOutput, TapPositions};
