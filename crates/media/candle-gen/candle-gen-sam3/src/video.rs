@@ -20,6 +20,7 @@ use candle_gen::gen_core::{CancelFlag, Quant};
 use candle_gen::{CandleError, Result};
 
 use crate::config::Sam3VisionConfig;
+use crate::precision::Sam3Precision;
 use crate::tracker::TrackerFrameOutput;
 use crate::vision::Backbone;
 use crate::{Sam3ImageSegmenter, Sam3Tracker};
@@ -140,16 +141,62 @@ impl Sam3VideoModel {
         })
     }
 
+    /// Load the video model with an explicit [`Sam3Precision`] policy (OPT-24 / SW-7451): verifies
+    /// `w.dtype()` matches `precision.compute_dtype()`, builds the shared-backbone model, and
+    /// selectively folds non-backbone heads (segmenter + tracker heads) to `Q8_0` when `precision`
+    /// requests selective Q8 (never quantizing the `sc-6361` PE ViT vision backbone).
+    pub fn from_weights_with_precision(
+        w: &crate::Weights,
+        precision: Sam3Precision,
+    ) -> Result<Self> {
+        if w.dtype() != precision.compute_dtype() {
+            return Err(CandleError::Msg(format!(
+                "sam3 video model precision {:?} expects weights in {:?}, got {:?}",
+                precision,
+                precision.compute_dtype(),
+                w.dtype()
+            )));
+        }
+        let mut model = Self::from_weights(w)?;
+        if let Some(quant) = precision.heads_quant() {
+            model.quantize_selective(quant)?;
+        }
+        Ok(model)
+    }
+
     /// Affine-quantize the whole video model to Q4/Q8. The PE backbone is shared (one `Arc`) between
     /// the detector segmenter and the tracker (F-028), so it is quantized **once** — via the
     /// segmenter, whose `Arc::make_mut` clones the shared backbone, quantizes the copy, and leaves the
     /// segmenter holding the quantized one — then reinstalled into the tracker, which only quantizes
     /// its own heads. Quantizing both independently would re-duplicate the weights we deduplicated.
+    ///
+    /// Note: quantizing the PE ViT backbone can trigger `sc-6361` GGUF f16 block-scale overflow on
+    /// real SAM3 checkpoints; prefer [`Self::quantize_selective`] or
+    /// [`Self::from_weights_with_precision`].
     pub fn quantize(&mut self, quant: Quant) -> Result<()> {
         self.segmenter.quantize(quant)?; // backbone (clone-on-write) + segmenter heads
         self.tracker
             .set_backbone(self.segmenter.vision_backbone_arc());
         self.tracker.quantize_heads(quant)
+    }
+
+    /// Selective quantization (`sc-6361`-safe): quantizes both the segmenter heads (CLIP text,
+    /// DETR encoder/decoder + scoring, geometry, mask) and the tracker heads (mask decoder, memory
+    /// attention, pointer/tpos projections), while keeping the shared PE ViT vision backbone dense
+    /// (`BF16` or `F32`) and tiny DETR coordinate-regression heads dense F32.
+    pub fn quantize_selective(&mut self, quant: Quant) -> Result<()> {
+        self.segmenter.quantize_selective(quant)?;
+        self.tracker.quantize_heads(quant)
+    }
+
+    /// Compute dtype of this video model (`DType::F32` or `DType::BF16`).
+    pub fn compute_dtype(&self) -> DType {
+        self.segmenter.compute_dtype()
+    }
+
+    /// Total resident weight bytes of the video model (counting the shared PE backbone once).
+    pub fn resident_weight_bytes(&self) -> u64 {
+        self.segmenter.resident_weight_bytes() + self.tracker.heads_resident_weight_bytes() as u64
     }
 
     /// The detector segmenter (read-only) — for the F-028 shared-backbone parity check.
@@ -342,10 +389,10 @@ impl Sam3VideoModel {
         let seg = self
             .segmenter
             .forward_from_backbone_with_text(features, text, text_mask)?;
-        let presence = sigmoid(&seg.presence_logits)?
+        let presence = sigmoid(&seg.presence_logits.to_dtype(DType::F32)?)?
             .flatten_all()?
             .to_vec1::<f32>()?[0];
-        let probs: Vec<f32> = sigmoid(&seg.pred_logits)?
+        let probs: Vec<f32> = sigmoid(&seg.pred_logits.to_dtype(DType::F32)?)?
             .flatten_all()?
             .to_vec1::<f32>()?
             .iter()
@@ -943,13 +990,19 @@ fn check_canceled(cancel: Option<&CancelFlag>) -> Result<()> {
 }
 
 /// Flatten the memory encoder's NHWC `[1,72,72,64]` output to seq-first `[5184,1,64]`. The reference
-/// stores `maskmem_features` as **bfloat16** (`bf16 = true`) but `maskmem_pos_enc` stays f32, so the
-/// two round-trip differently.
+/// stores `maskmem_features` as **bfloat16** (`bf16 = true`) while `maskmem_pos_enc` stays in the
+/// model's compute dtype: in F32 mode this round-trips `F32 → BF16 → F32` to match reference
+/// quantization, and in BF16 mode the tensor stays natively BF16 with zero upcast.
 fn seq_first(a: &Tensor, bf16: bool) -> Result<Tensor> {
     let (_, g, _, c) = a.dims4()?;
     let flat = a.reshape((g * g, 1, c))?;
     if bf16 {
-        Ok(flat.to_dtype(DType::BF16)?.to_dtype(DType::F32)?)
+        let orig = flat.dtype();
+        if orig == DType::BF16 {
+            Ok(flat)
+        } else {
+            Ok(flat.to_dtype(DType::BF16)?.to_dtype(orig)?)
+        }
     } else {
         Ok(flat)
     }

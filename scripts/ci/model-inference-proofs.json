@@ -79456,6 +79456,76 @@
     "package": "candle-gen-sam3",
     "target": "candle_gen_sam3",
     "target_kind": "lib",
+    "fqn": "model::tests::synthetic_sam3_bf16_and_selective_q8_match_f32_iou_and_halve_weights",
+    "source": "crates/media/candle-gen/candle-gen-sam3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sam3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed tiny end-to-end SAM3 synthetic BF16 and selective-Q8 vs F32 parity proof; crates/media/candle-gen/candle-gen-sam3/src/model.rs::model::tests::synthetic_sam3_bf16_and_selective_q8_match_f32_iou_and_halve_weights",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sam3/src/model.rs::model::tests::synthetic_sam3_bf16_and_selective_q8_match_f32_iou_and_halve_weights",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source_default_cpu",
+    "configurations": {
+      "source_default_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sam3/src/model.rs::model::tests::synthetic_sam3_bf16_and_selective_q8_match_f32_iou_and_halve_weights/source_default_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sam3/src/model.rs::model::tests::synthetic_sam3_bf16_and_selective_q8_match_f32_iou_and_halve_weights/source_selected_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sam3/src/model.rs::model::tests::synthetic_sam3_bf16_and_selective_q8_match_f32_iou_and_halve_weights",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-sam3",
+    "target": "candle_gen_sam3",
+    "target_kind": "lib",
     "fqn": "video::tests::propagate_twice_matches_fresh_model",
     "source": "crates/media/candle-gen/candle-gen-sam3/src/video.rs",
     "cargo_target_metadata": {
@@ -80446,6 +80516,107 @@
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/media/candle-gen/candle-gen-sam3/tests/memory_parity.rs::memory_parity::memory_encoder_matches_oracle",
+      "requirements": [
+        {
+          "slot": "sam3-actual-tensor-inputs",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::load"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-sam3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "quant_smoke::bf16_and_selective_q8_segmenter_match_f32_oracle",
+    "source": "crates/media/candle-gen/candle-gen-sam3/tests/quant_smoke.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Real F32/BF16/selective-Q8 SAM3 image segmenter oracle parity (OPT-24 / SW-7451); crates/media/candle-gen/candle-gen-sam3/tests/quant_smoke.rs::quant_smoke::bf16_and_selective_q8_segmenter_match_f32_oracle",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sam3/tests/quant_smoke.rs::quant_smoke::bf16_and_selective_q8_segmenter_match_f32_oracle",
+    "required_environment": [
+      "SAM3_E2E_FIXTURE",
+      "SAM3_WEIGHTS"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source_default_cpu",
+    "configurations": {
+      "source_default_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sam3/tests/quant_smoke.rs::quant_smoke::bf16_and_selective_q8_segmenter_match_f32_oracle/source_default_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sam3/tests/quant_smoke.rs::quant_smoke::bf16_and_selective_q8_segmenter_match_f32_oracle/source_selected_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "source_selected_metal": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sam3/tests/quant_smoke.rs::quant_smoke::bf16_and_selective_q8_segmenter_match_f32_oracle/source_selected_metal",
+        "environment": {},
+        "cargo_features": [
+          "metal",
+          "model-inference-proof"
+        ],
+        "backend": "candle-metal",
+        "expected_devices": [
+          "candle-metal"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-sam3/tests/quant_smoke.rs::quant_smoke::bf16_and_selective_q8_segmenter_match_f32_oracle",
       "requirements": [
         {
           "slot": "sam3-actual-tensor-inputs",
