@@ -580,7 +580,8 @@ impl LlamaProvider {
         }
         let has_mtp = matches!(&self.model, Decoder::Qwen35(_)) && self.mtp.is_some();
         let has_block = matches!(&self.model, Decoder::Qwen35(_)) && self.block_draft.is_some();
-        let has_draft = self.draft.is_some();
+        let has_draft = self.draft.is_some()
+            || (self.gemma4_assistant.is_some() && self.auto_prefers_gemma4_assistant());
         plan.candidates.retain(|c| match c.proposer {
             ProposerKind::Mtp => has_mtp && !flags.mtp_withheld,
             ProposerKind::BlockDraft => has_block,
@@ -2223,11 +2224,12 @@ impl LlamaProvider {
                                 m.expanded_ids.len(),
                             )
                             .map_err(to_core)?;
-                        let logits = model
-                            .step_prefill_from_embeds_vision(
+                        let (logits, prefill_hidden) = model
+                            .step_prefill_from_embeds_vision_with_hidden(
                                 &m.embeds,
                                 &mut cache,
                                 sliding_mask.as_ref(),
+                                proposer.wants_hidden(),
                             )
                             .map_err(to_core)?;
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
@@ -2239,7 +2241,7 @@ impl LlamaProvider {
                             SpeculativePrompt::Prefilled {
                                 cache: &mut cache,
                                 logits,
-                                hidden: None,
+                                hidden: prefill_hidden,
                                 history: &m.expanded_ids,
                                 position_delta: 0,
                                 warm_proposer: true,
@@ -2294,7 +2296,7 @@ impl LlamaProvider {
                             restore_outcome,
                             &prompt_ids,
                             &kept_boundaries,
-                            false,
+                            proposer.wants_hidden(),
                             &req.cancel,
                         )
                         .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
@@ -2324,7 +2326,7 @@ impl LlamaProvider {
                             SpeculativePrompt::Prefilled {
                                 cache: &mut cache,
                                 logits: prefilled.logits,
-                                hidden: None,
+                                hidden: prefilled.hidden,
                                 history: &prompt_ids,
                                 position_delta: 0,
                                 warm_proposer: true,
@@ -2657,6 +2659,35 @@ impl LlamaProvider {
 }
 
 impl LlamaProvider {
+    /// Whether `auto` runs this provider's resident Gemma 4 assistant draft ahead of prompt
+    /// lookup (`SW-7412`).
+    pub(crate) fn auto_prefers_gemma4_assistant(&self) -> bool {
+        if self.gemma4_assistant.is_none() {
+            return false;
+        }
+        let Decoder::Causal(model) = &self.model else {
+            return false;
+        };
+        let tier = match self.load_record.target_quantization() {
+            core_llm::ResidentQuantization::Dense => {
+                if self.model.device().is_cuda() {
+                    Some("bf16")
+                } else {
+                    Some("f32")
+                }
+            }
+            core_llm::ResidentQuantization::Bits(8) => Some("q8"),
+            core_llm::ResidentQuantization::Bits(4) => Some("q4"),
+            core_llm::ResidentQuantization::Nvfp4 => Some("nvfp4"),
+            _ => None,
+        };
+        crate::models::auto_prefers_gemma4_assistant(
+            crate::device::decode_backend(self.model.device()),
+            model.config(),
+            tier,
+        )
+    }
+
     /// Whether `auto` runs this provider's resident block draft ahead of MTP (SW-7200): the
     /// decision recorded for this device's backend, the target's family and resident tier and the
     /// draft's format.
@@ -3029,6 +3060,8 @@ struct BatchOutputSlot {
     multimodal: bool,
     prefill_forwards: u64,
     decode_steps: u64,
+    speculative: Option<(crate::SpeculativeStats, u32)>,
+    fallbacks: Vec<String>,
 }
 
 struct ContinuousReportSpec {
@@ -3043,9 +3076,63 @@ struct ContinuousReportSpec {
     multimodal: bool,
     fused_path: core_llm::PathReport,
     nvfp4_path: core_llm::PathReport,
+    speculative: Option<(crate::SpeculativeStats, u32)>,
+    fallbacks: Vec<String>,
 }
 
 impl LlamaProvider {
+    fn gemma4_batch_assistant_plan(
+        &self,
+        req: &TextLlmRequest,
+        prompt_len: usize,
+    ) -> Option<(u32, bool)> {
+        self.gemma4_assistant.as_ref()?;
+        let spec = req.speculative_or(self.speculative_default);
+        match spec {
+            core_llm::Speculative::Off => None,
+            core_llm::Speculative::Auto => {
+                if !self.auto_prefers_gemma4_assistant() {
+                    return None;
+                }
+                let raw = core_llm::resolve_auto_candidates(
+                    &self.descriptor.capabilities,
+                    core_llm::AutoCandidateContext {
+                        auto_prefers_block_draft: false,
+                        block_draft_withheld: false,
+                        draft_model_withheld: false,
+                        draft_context: self.draft_context(),
+                        prompt_tokens: prompt_len,
+                        max_new_tokens: req.max_new_tokens,
+                    },
+                );
+                let filtered = self.filter_auto_plan(raw, AutoResolveFlags::default());
+                let primary = filtered.primary();
+                (primary.proposer == ProposerKind::DraftModel)
+                    .then_some((primary.recommended_depth, true))
+            }
+            core_llm::Speculative::Proposer {
+                proposer: core_llm::SpeculativeProposer::DraftModel,
+                ..
+            } => {
+                let res = core_llm::fit_draft_context(
+                    core_llm::resolve_speculative_with(spec, &self.descriptor.capabilities, false),
+                    &self.descriptor.capabilities,
+                    self.draft_context(),
+                    prompt_len,
+                    req.max_new_tokens,
+                );
+                match res.plan {
+                    core_llm::SpeculativePlan::Run {
+                        proposer: core_llm::SpeculativeProposer::DraftModel,
+                        depth,
+                    } => Some((depth, false)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `req` is eligible for continuous batched execution on the active decoder.
     pub(super) fn batchable(&self, req: &TextLlmRequest) -> bool {
         if !collect_audio(&req.messages).is_empty() || self.gemma4.is_some() {
@@ -3059,13 +3146,24 @@ impl LlamaProvider {
                 let gemma4_batchable = model.config().is_gemma4()
                     && !model.uses_kv_sharing()
                     && (!multimodal_req || self.gemma4_vision.is_some());
+                let spec = req.speculative_or(self.speculative_default);
+                let gemma4_spec_ok = gemma4_batchable
+                    && self.gemma4_assistant.is_some()
+                    && match spec {
+                        core_llm::Speculative::Auto => self.auto_prefers_gemma4_assistant(),
+                        core_llm::Speculative::Proposer {
+                            proposer: core_llm::SpeculativeProposer::DraftModel,
+                            ..
+                        } => true,
+                        _ => false,
+                    };
                 ((model.is_continuous_capable() && !multimodal_req) || gemma4_batchable)
                     && req.constraint.is_none()
                     && req.tools.is_empty()
                     && req.stop.is_empty()
-                    // The batched decode has no proposer: a request that resolves to speculation
-                    // runs on its own through the engine, never a silent plain decode.
-                    && req.speculative_or(self.speculative_default) == core_llm::Speculative::Off
+                    // The continuous non-Gemma4 batch has no proposer; Gemma 4 batches also admit
+                    // Google's KV-sharing assistant draft when installed.
+                    && (spec == core_llm::Speculative::Off || gemma4_spec_ok)
             }
             Decoder::Qwen35(model) => {
                 model.is_continuous_capable()
@@ -3102,27 +3200,57 @@ impl LlamaProvider {
         let prefix_on = self.prefix_cache().budget_bytes() > 0;
         let (prefix_path, prefix_reason) =
             core_llm::prefix_path_before_lookup(prefix_on, spec.multimodal);
-        let mut fallbacks = Vec::new();
-        let adaptive_speculative = if requested_speculative == core_llm::Speculative::Auto {
-            let reason =
-                "batched continuous decode executes without per-step speculative proposers";
-            fallbacks.push(reason.to_string());
-            Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
-                reason,
-                vec![ProposerKind::None],
-            ))
-        } else {
-            Some(core_llm::AdaptiveSpeculativeReport::explicit(
-                ProposerKind::None,
-                0,
-                None,
-                None,
-            ))
-        };
+        let mut fallbacks = spec.fallbacks;
+        let (proposer, draft_tokens, proposed_tokens, accepted_tokens, adaptive_speculative) =
+            if let Some((st, depth)) = spec.speculative {
+                (
+                    ProposerKind::DraftModel,
+                    Some(depth),
+                    st.proposed as u64,
+                    st.accepted as u64,
+                    Some(core_llm::AdaptiveSpeculativeReport::explicit(
+                        ProposerKind::DraftModel,
+                        depth,
+                        None,
+                        None,
+                    )),
+                )
+            } else if requested_speculative == core_llm::Speculative::Auto {
+                let reason = fallbacks.first().cloned().unwrap_or_else(|| {
+                    "batched continuous decode executes without per-step speculative proposers"
+                        .to_string()
+                });
+                if fallbacks.is_empty() {
+                    fallbacks.push(reason.clone());
+                }
+                (
+                    ProposerKind::None,
+                    None,
+                    0,
+                    0,
+                    Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
+                        reason,
+                        vec![ProposerKind::None],
+                    )),
+                )
+            } else {
+                (
+                    ProposerKind::None,
+                    None,
+                    0,
+                    0,
+                    Some(core_llm::AdaptiveSpeculativeReport::explicit(
+                        ProposerKind::None,
+                        0,
+                        None,
+                        None,
+                    )),
+                )
+            };
         core_llm::DecodeReport {
             path: spec.path.into(),
-            proposer: ProposerKind::None,
-            draft_tokens: None,
+            proposer,
+            draft_tokens,
             draft: None,
             sampler: sampler_path,
             kv_cache: spec.kv_cache.into(),
@@ -3137,8 +3265,8 @@ impl LlamaProvider {
             fused_primitives: spec.fused_path,
             target_forwards: spec.target_forwards,
             prefill_forwards: spec.prefill_forwards,
-            proposed_tokens: 0,
-            accepted_tokens: 0,
+            proposed_tokens,
+            accepted_tokens,
             verify_steps: spec.verify_steps,
             replay_forwards: 0,
             discarded_forwards: 0,
@@ -3332,6 +3460,8 @@ impl LlamaProvider {
                 multimodal: false,
                 prefill_forwards: 0,
                 decode_steps: 0,
+                speculative: None,
+                fallbacks: Vec::new(),
             })
             .collect();
         results.extend(self.finish_causal_batch_outputs(
@@ -3402,6 +3532,7 @@ impl LlamaProvider {
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         let mut results = Vec::new();
+        #[derive(Clone)]
         struct CandidateGemma4 {
             orig_index: usize,
             opens_thinking: bool,
@@ -3410,6 +3541,7 @@ impl LlamaProvider {
             admitted_prompt: usize,
             max_new_tokens: u32,
             vision_ws: u64,
+            assistant_plan: Option<(u32, bool)>,
         }
         struct PreparedGemma4Slot {
             orig_index: usize,
@@ -3463,6 +3595,7 @@ impl LlamaProvider {
                     (prompt_ids.len(), media_ws)
                 };
                 validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
+                let assistant_plan = self.gemma4_batch_assistant_plan(req, admitted_prompt);
                 Ok(CandidateGemma4 {
                     orig_index: i,
                     opens_thinking,
@@ -3471,6 +3604,7 @@ impl LlamaProvider {
                     admitted_prompt,
                     max_new_tokens: req.max_new_tokens,
                     vision_ws,
+                    assistant_plan,
                 })
             })();
             match res {
@@ -3482,208 +3616,317 @@ impl LlamaProvider {
             return results;
         }
 
-        // Stage 2: memory admission over shared padded width `mp` and dense `[N, 1, mp, mp]` masks.
-        let mut admitted_cands: Vec<CandidateGemma4> = Vec::new();
-        for cand in candidates {
-            let mut trial: Vec<(usize, u32, bool)> = admitted_cands
-                .iter()
-                .map(|c| (c.admitted_prompt, c.max_new_tokens, c.has_media))
-                .collect();
-            trial.push((cand.admitted_prompt, cand.max_new_tokens, cand.has_media));
-            let trial_mp = trial.iter().map(|&(p, _, _)| p).max().unwrap_or(0);
-            let trial_gen = trial.iter().map(|&(_, g, _)| g).max().unwrap_or(0);
-            let trial_vis_ws = admitted_cands
-                .iter()
-                .map(|c| c.vision_ws)
-                .fold(cand.vision_ws, u64::max);
-            let Ok(required) = self
-                .gemma4_batch_required_bytes(model, &trial, trial_vis_ws)
-                .ok_or_else(|| {
-                    CoreError::InvalidRequest("request memory estimate overflow".into())
-                })
-            else {
-                continue;
-            };
-            if core_llm::admit_request_memory_with_geometry(
-                trial_mp,
-                trial_gen,
-                max_context,
-                required,
-                available,
-            )
-            .is_ok()
-            {
-                admitted_cands.push(cand);
-            }
-        }
-        if admitted_cands.len() < 2 {
-            return results;
-        }
+        let (spec_cands, plain_cands): (Vec<CandidateGemma4>, Vec<CandidateGemma4>) = candidates
+            .into_iter()
+            .partition(|c| c.assistant_plan.is_some());
 
-        // Stage 3: encode visuals and build token embeddings only once `>= 2` slots are admitted.
-        let mut uncancelled_cands = Vec::with_capacity(admitted_cands.len());
-        for cand in admitted_cands {
-            if reqs[cand.orig_index].cancel.is_cancelled() {
-                results.push((cand.orig_index, Err(CoreError::Canceled)));
-            } else {
-                uncancelled_cands.push(cand);
+        for (wave_wants_asst, wave) in [(true, spec_cands), (false, plain_cands)] {
+            if wave.len() < 2 {
+                continue;
             }
-        }
-        if uncancelled_cands.len() < 2 {
-            return results;
-        }
-        let mut admitted: Vec<PreparedGemma4Slot> = Vec::with_capacity(uncancelled_cands.len());
-        for cand in uncancelled_cands {
-            let req = &reqs[cand.orig_index];
-            let prepared = (|| -> CoreResult<PreparedGemma4Slot> {
-                if req.cancel.is_cancelled() {
-                    return Err(CoreError::Canceled);
+            let asst_extra_bytes = |slots: &[(usize, u32, bool)], k: u32| -> Option<u64> {
+                let asst = self.gemma4_assistant.as_ref()?;
+                let n = u64::try_from(slots.len()).ok()?;
+                let step = crate::models::gemma4_assistant_request_bytes(&asst.model)?;
+                let per_pos = u64::try_from(model.kv_layout().bytes_per_position()).ok()?;
+                let verify_kv = n.checked_mul(u64::from(k))?.checked_mul(per_pos)?;
+                n.checked_mul(step)?.checked_add(verify_kv)
+            };
+
+            let admit_wave = |cands: &[CandidateGemma4], with_asst: bool| -> Vec<CandidateGemma4> {
+                let mut out: Vec<CandidateGemma4> = Vec::new();
+                for cand in cands {
+                    let mut trial: Vec<(usize, u32, bool)> = out
+                        .iter()
+                        .map(|c| (c.admitted_prompt, c.max_new_tokens, c.has_media))
+                        .collect();
+                    trial.push((cand.admitted_prompt, cand.max_new_tokens, cand.has_media));
+                    let trial_mp = trial.iter().map(|&(p, _, _)| p).max().unwrap_or(0);
+                    let trial_gen = trial.iter().map(|&(_, g, _)| g).max().unwrap_or(0);
+                    let trial_vis_ws = out
+                        .iter()
+                        .map(|c| c.vision_ws)
+                        .fold(cand.vision_ws, u64::max);
+                    let Ok(base_req) = self
+                        .gemma4_batch_required_bytes(model, &trial, trial_vis_ws)
+                        .ok_or_else(|| {
+                            CoreError::InvalidRequest("request memory estimate overflow".into())
+                        })
+                    else {
+                        continue;
+                    };
+                    let required = if with_asst {
+                        let k = out
+                            .iter()
+                            .chain(std::iter::once(cand))
+                            .filter_map(|c| c.assistant_plan.map(|(d, _)| d))
+                            .min()
+                            .unwrap_or(1);
+                        let Some(extra) = asst_extra_bytes(&trial, k) else {
+                            continue;
+                        };
+                        let Some(sum) = base_req.checked_add(extra) else {
+                            continue;
+                        };
+                        sum
+                    } else {
+                        base_req
+                    };
+                    if core_llm::admit_request_memory_with_geometry(
+                        trial_mp,
+                        trial_gen,
+                        max_context,
+                        required,
+                        available,
+                    )
+                    .is_ok()
+                    {
+                        out.push(cand.clone());
+                    }
                 }
-                let _progress = req.install_progress();
-                let (expanded_ids, embeds, block_ids) = if cand.has_media {
-                    let prefill = self.prepare_gemma4_31b(
-                        &cand.prompt_ids,
-                        &req.messages,
-                        req.image_soft_token_budget,
-                    )?;
+                out
+            };
+
+            let all_auto = wave
+                .iter()
+                .all(|c| c.assistant_plan.is_some_and(|(_, a)| a));
+            let (admitted_cands, run_with_assistant, fallback_msg) = if wave_wants_asst {
+                let with_asst = admit_wave(&wave, true);
+                if with_asst.len() >= 2 {
+                    (with_asst, true, None)
+                } else if all_auto {
+                    let plain_fallback = admit_wave(&wave, false);
                     (
-                        prefill.expanded_ids,
-                        prefill.embeds.squeeze(0).map_err(|e| to_core(e.into()))?,
-                        prefill.block_ids,
+                        plain_fallback,
+                        false,
+                        Some(core_llm::AUTO_DRAFT_MODEL_NOT_ADMITTED.to_string()),
                     )
                 } else {
-                    let ids_t = input_ids(&cand.prompt_ids, model.device()).map_err(to_core)?;
-                    let emb = model
-                        .embed_input_ids(&ids_t)
-                        .and_then(|t| Ok(t.squeeze(0)?))
-                        .map_err(to_core)?;
-                    let n = cand.prompt_ids.len();
-                    (cand.prompt_ids, emb, vec![-1i32; n])
-                };
-                Ok(PreparedGemma4Slot {
-                    orig_index: cand.orig_index,
-                    opens_thinking: cand.opens_thinking,
-                    multimodal: cand.has_media,
-                    expanded_ids,
-                    embeds,
-                    block_ids,
-                })
-            })();
-            match prepared {
-                Ok(slot) => admitted.push(slot),
-                Err(error) => results.push((cand.orig_index, Err(error))),
-            }
-        }
-        if admitted.len() < 2 {
-            return results;
-        }
+                    (with_asst, true, None)
+                }
+            } else {
+                (admit_wave(&wave, false), false, None)
+            };
 
-        let halts: Vec<std::cell::Cell<bool>> = (0..admitted.len())
-            .map(|_| std::cell::Cell::new(false))
-            .collect();
-        let mut pipelines: Vec<TextPipeline<'_>> = admitted
-            .iter()
-            .map(|slot| {
-                TextPipeline::new(
-                    &self.tokenizer,
-                    self.thinking_segmenter(slot.opens_thinking),
-                    None,
-                    StopMatcher::new(Vec::new()),
-                )
-            })
-            .collect();
-        let resolved_seeds: Vec<u64> = admitted
-            .iter()
-            .map(|slot| {
-                reqs[slot.orig_index]
-                    .seed
-                    .unwrap_or_else(crate::decode::stream::default_seed)
-            })
-            .collect();
-        let cancels: Vec<crate::decode::CancelFlag> = admitted
-            .iter()
-            .map(|slot| reqs[slot.orig_index].cancel.clone())
-            .collect();
-        let batch: Vec<crate::decode::EmbedsBatchRequest> = admitted
-            .iter()
-            .zip(&resolved_seeds)
-            .map(|(slot, &seed)| {
-                let req = &reqs[slot.orig_index];
-                crate::decode::EmbedsBatchRequest {
-                    request: crate::decode::BatchRequest {
-                        prompt_ids: slot.expanded_ids.clone(),
-                        sampling: SamplingParams::from(&req.sampling),
-                        seed: Some(seed),
-                        max_new_tokens: req.max_new_tokens as usize,
-                        stop_tokens: self.stop_tokens.clone(),
-                    },
-                    embeds: slot.embeds.clone(),
-                    block_ids: slot.block_ids.clone(),
-                }
-            })
-            .collect();
-        let request_span = RequestSpan::begin();
-        let _progress = core_llm::install_generation_batch_progress(
-            admitted
-                .iter()
-                .map(|slot| reqs[slot.orig_index].progress.clone()),
-        );
-        let outcome = match crate::decode::batch::generate_embeds_batch_with_cancels(
-            model,
-            &batch,
-            &cancels,
-            &crate::decode::CancelFlag::new(),
-            &mut |b, event| {
-                if let StreamEvent::Token { id, step } = event {
-                    let index = admitted[b].orig_index;
-                    pipelines[b].push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
-                }
-            },
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let message = error.to_string();
-                let mut error = Some(to_core(error));
-                for slot in &admitted {
-                    let err = error
-                        .take()
-                        .unwrap_or_else(|| CoreError::Msg(message.clone()));
-                    results.push((slot.orig_index, Err(err)));
-                }
-                return results;
+            if admitted_cands.len() < 2 {
+                continue;
             }
-        };
-        let _ = sync_device(self.model.device());
-        let fused_path = request_span.fused_primitives().path_report();
-        let nvfp4 = request_span.nvfp4_projections();
-        let nvfp4_path = core_llm::PathReport {
-            path: nvfp4.label().to_string(),
-            reason: nvfp4.cublaslt_reason.map(str::to_string),
-        };
-        let slots: Vec<BatchOutputSlot> = admitted
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| BatchOutputSlot {
-                orig_index: s.orig_index,
-                prompt_len: s.expanded_ids.len(),
-                multimodal: s.multimodal,
-                prefill_forwards: outcome.prefill_forwards[idx],
-                decode_steps: outcome.decode_steps[idx],
-            })
-            .collect();
-        results.extend(self.finish_causal_batch_outputs(
-            reqs,
-            &slots,
-            "batched",
-            crate::primitives::kv_cache::KvCacheKind::Growing.label(),
-            pipelines,
-            &halts,
-            outcome.outputs,
-            &resolved_seeds,
-            fused_path,
-            nvfp4_path,
-            on_event,
-        ));
+
+            // Stage 3: encode visuals and build token embeddings only once `>= 2` slots are admitted.
+            let mut uncancelled_cands = Vec::with_capacity(admitted_cands.len());
+            for cand in admitted_cands {
+                if reqs[cand.orig_index].cancel.is_cancelled() {
+                    results.push((cand.orig_index, Err(CoreError::Canceled)));
+                } else {
+                    uncancelled_cands.push(cand);
+                }
+            }
+            if uncancelled_cands.len() < 2 {
+                continue;
+            }
+            let wave_drafts = uncancelled_cands
+                .iter()
+                .filter_map(|c| c.assistant_plan.map(|(d, _)| d))
+                .min()
+                .unwrap_or(1) as usize;
+            let mut admitted: Vec<PreparedGemma4Slot> = Vec::with_capacity(uncancelled_cands.len());
+            for cand in uncancelled_cands {
+                let req = &reqs[cand.orig_index];
+                let prepared = (|| -> CoreResult<PreparedGemma4Slot> {
+                    if req.cancel.is_cancelled() {
+                        return Err(CoreError::Canceled);
+                    }
+                    let _progress = req.install_progress();
+                    let (expanded_ids, embeds, block_ids) = if cand.has_media {
+                        let prefill = self.prepare_gemma4_31b(
+                            &cand.prompt_ids,
+                            &req.messages,
+                            req.image_soft_token_budget,
+                        )?;
+                        (
+                            prefill.expanded_ids,
+                            prefill.embeds.squeeze(0).map_err(|e| to_core(e.into()))?,
+                            prefill.block_ids,
+                        )
+                    } else {
+                        let ids_t = input_ids(&cand.prompt_ids, model.device()).map_err(to_core)?;
+                        let emb = model
+                            .embed_input_ids(&ids_t)
+                            .and_then(|t| Ok(t.squeeze(0)?))
+                            .map_err(to_core)?;
+                        let n = cand.prompt_ids.len();
+                        (cand.prompt_ids, emb, vec![-1i32; n])
+                    };
+                    Ok(PreparedGemma4Slot {
+                        orig_index: cand.orig_index,
+                        opens_thinking: cand.opens_thinking,
+                        multimodal: cand.has_media,
+                        expanded_ids,
+                        embeds,
+                        block_ids,
+                    })
+                })();
+                match prepared {
+                    Ok(slot) => admitted.push(slot),
+                    Err(error) => results.push((cand.orig_index, Err(error))),
+                }
+            }
+            if admitted.len() < 2 {
+                continue;
+            }
+
+            let halts: Vec<std::cell::Cell<bool>> = (0..admitted.len())
+                .map(|_| std::cell::Cell::new(false))
+                .collect();
+            let mut pipelines: Vec<TextPipeline<'_>> = admitted
+                .iter()
+                .map(|slot| {
+                    TextPipeline::new(
+                        &self.tokenizer,
+                        self.thinking_segmenter(slot.opens_thinking),
+                        None,
+                        StopMatcher::new(Vec::new()),
+                    )
+                })
+                .collect();
+            let resolved_seeds: Vec<u64> = admitted
+                .iter()
+                .map(|slot| {
+                    reqs[slot.orig_index]
+                        .seed
+                        .unwrap_or_else(crate::decode::stream::default_seed)
+                })
+                .collect();
+            let cancels: Vec<crate::decode::CancelFlag> = admitted
+                .iter()
+                .map(|slot| reqs[slot.orig_index].cancel.clone())
+                .collect();
+            let batch: Vec<crate::decode::EmbedsBatchRequest> = admitted
+                .iter()
+                .zip(&resolved_seeds)
+                .map(|(slot, &seed)| {
+                    let req = &reqs[slot.orig_index];
+                    crate::decode::EmbedsBatchRequest {
+                        request: crate::decode::BatchRequest {
+                            prompt_ids: slot.expanded_ids.clone(),
+                            sampling: SamplingParams::from(&req.sampling),
+                            seed: Some(seed),
+                            max_new_tokens: req.max_new_tokens as usize,
+                            stop_tokens: self.stop_tokens.clone(),
+                        },
+                        embeds: slot.embeds.clone(),
+                        block_ids: slot.block_ids.clone(),
+                    }
+                })
+                .collect();
+            let request_span = RequestSpan::begin();
+            let _progress = core_llm::install_generation_batch_progress(
+                admitted
+                    .iter()
+                    .map(|slot| reqs[slot.orig_index].progress.clone()),
+            );
+            let (outcome, spec_stats) = if run_with_assistant {
+                let asst = &self
+                    .gemma4_assistant
+                    .as_ref()
+                    .expect("admitted assistant")
+                    .model;
+                match crate::decode::generate_gemma4_speculative_batch(
+                    model,
+                    asst,
+                    &batch,
+                    &cancels,
+                    wave_drafts,
+                    &mut |b, event| {
+                        if let StreamEvent::Token { id, step } = event {
+                            let index = admitted[b].orig_index;
+                            pipelines[b]
+                                .push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
+                        }
+                    },
+                ) {
+                    Ok(spec_out) => (
+                        spec_out.batched,
+                        Some((spec_out.speculative, spec_out.draft_depth)),
+                    ),
+                    Err(error) => {
+                        let message = error.to_string();
+                        let mut error = Some(to_core(error));
+                        for slot in &admitted {
+                            let err = error
+                                .take()
+                                .unwrap_or_else(|| CoreError::Msg(message.clone()));
+                            results.push((slot.orig_index, Err(err)));
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                match crate::decode::batch::generate_embeds_batch_with_cancels(
+                    model,
+                    &batch,
+                    &cancels,
+                    &crate::decode::CancelFlag::new(),
+                    &mut |b, event| {
+                        if let StreamEvent::Token { id, step } = event {
+                            let index = admitted[b].orig_index;
+                            pipelines[b]
+                                .push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
+                        }
+                    },
+                ) {
+                    Ok(outcome) => (outcome, None),
+                    Err(error) => {
+                        let message = error.to_string();
+                        let mut error = Some(to_core(error));
+                        for slot in &admitted {
+                            let err = error
+                                .take()
+                                .unwrap_or_else(|| CoreError::Msg(message.clone()));
+                            results.push((slot.orig_index, Err(err)));
+                        }
+                        continue;
+                    }
+                }
+            };
+            let _ = sync_device(self.model.device());
+            let fused_path = request_span.fused_primitives().path_report();
+            let nvfp4 = request_span.nvfp4_projections();
+            let nvfp4_path = core_llm::PathReport {
+                path: nvfp4.label().to_string(),
+                reason: nvfp4.cublaslt_reason.map(str::to_string),
+            };
+            let slots: Vec<BatchOutputSlot> = admitted
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| BatchOutputSlot {
+                    orig_index: s.orig_index,
+                    prompt_len: s.expanded_ids.len(),
+                    multimodal: s.multimodal,
+                    prefill_forwards: outcome.prefill_forwards[idx],
+                    decode_steps: outcome.decode_steps[idx],
+                    speculative: spec_stats.as_ref().map(|(v, d)| (v[idx], *d)),
+                    fallbacks: fallback_msg.clone().into_iter().collect(),
+                })
+                .collect();
+            results.extend(self.finish_causal_batch_outputs(
+                reqs,
+                &slots,
+                if run_with_assistant {
+                    "batched_speculative"
+                } else {
+                    "batched"
+                },
+                crate::primitives::kv_cache::KvCacheKind::Growing.label(),
+                pipelines,
+                &halts,
+                outcome.outputs,
+                &resolved_seeds,
+                fused_path,
+                nvfp4_path,
+                on_event,
+            ));
+        }
         results
     }
 
@@ -3758,6 +4001,8 @@ impl LlamaProvider {
                     multimodal: slot.multimodal,
                     fused_path: fused_path.clone(),
                     nvfp4_path: nvfp4_path.clone(),
+                    speculative: slot.speculative,
+                    fallbacks: slot.fallbacks.clone(),
                 },
             );
             on_event(
@@ -4210,6 +4455,8 @@ impl LlamaProvider {
                     multimodal: p.multimodal,
                     fused_path: fused_path.clone(),
                     nvfp4_path: nvfp4_path.clone(),
+                    speculative: None,
+                    fallbacks: Vec::new(),
                 },
             );
             decode_report.verify_steps = out.decode_steps;
