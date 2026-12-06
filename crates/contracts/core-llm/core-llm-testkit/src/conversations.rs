@@ -28,8 +28,9 @@
 use crate::speculative::{bench_sample, load_report_json, observe_with, Observed};
 use crate::{parse_bench_sampling, BenchMemory, BenchOption, BenchThinking};
 use core_llm::{
-    AdaptiveSpeculativeReport, Constraint, Content, ImageRef, JsonSchema, Message, Role,
-    SpeculativeProposer, TextLlm, TextLlmRequest, ToolSpec,
+    AdaptiveSpeculativeReport, Constraint, ConstraintKind, Content, ImageRef, JsonSchema, Message,
+    ReasoningEffort, Role, Sampling, SpeculativeProposer, TextLlm, TextLlmCapabilities,
+    TextLlmRequest, ToolSpec,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -66,6 +67,7 @@ pub fn run_conversations(
         .into_iter()
         .filter(|&p| capabilities.proposer(p).is_some());
     header.insert("proposers".into(), json!(proposers.collect::<Vec<_>>()));
+    header.insert("capabilities".into(), capabilities_json(capabilities));
     header.insert(
         "memory".into(),
         memory.map_or(Value::Null, BenchMemory::to_json),
@@ -89,6 +91,53 @@ pub fn run_conversations(
             "error": error,
         }));
     }
+}
+
+/// What the loaded model advertises (its descriptor's [`TextLlmCapabilities`]), as the record's
+/// `capabilities` (SW-7388): a release manifest takes a build's efforts and capabilities from it.
+pub fn capabilities_json(caps: &TextLlmCapabilities) -> Value {
+    let sampling = |s: &Sampling| {
+        json!({
+            "temperature": s.temperature,
+            "top_p": s.top_p,
+            "top_k": s.top_k,
+            "presence_penalty": s.presence_penalty,
+            "repetition_penalty": s.repetition_penalty,
+        })
+    };
+    json!({
+        "max_context_tokens": caps.max_context_tokens,
+        "max_new_tokens": caps.max_new_tokens,
+        "supports_system_prompt": caps.supports_system_prompt,
+        "supports_vision": caps.supports_vision,
+        "supports_video": caps.supports_video,
+        "supports_audio": caps.supports_audio,
+        "supports_thinking": caps.supports_thinking,
+        "supports_reasoning_effort": caps.supports_reasoning_effort,
+        "reasoning_efforts": caps
+            .reasoning_efforts
+            .iter()
+            .map(|effort| ReasoningEffort::as_str(*effort))
+            .collect::<Vec<_>>(),
+        "model_sampling_defaults": caps.model_sampling_defaults.map(|d| json!({
+            "thinking": sampling(&d.thinking),
+            "non_thinking": sampling(&d.non_thinking),
+        })),
+        "supports_preserve_thinking": caps.supports_preserve_thinking,
+        "supports_tools": caps.supports_tools,
+        "speculative": caps.speculative_proposers(),
+        "tree_verify": caps.tree_verify,
+        "prefix_checkpoints": caps.prefix_checkpoints,
+        "supported_constraints": caps
+            .supported_constraints
+            .iter()
+            .map(|kind| match kind {
+                ConstraintKind::Json => "json",
+                ConstraintKind::JsonSchema => "json_schema",
+            })
+            .collect::<Vec<_>>(),
+        "supports_lora_adapter": caps.supports_lora_adapter,
+    })
 }
 
 /// What a backend's decoder was given for a sequence, without the backend's tensors.
@@ -430,6 +479,9 @@ mod tests {
                         max_draft_tokens: 3,
                         recommended_draft_tokens: 2,
                     }),
+                    supports_thinking: true,
+                    reasoning_efforts: vec![ReasoningEffort::XHigh, ReasoningEffort::Low],
+                    supported_constraints: vec![ConstraintKind::JsonSchema],
                     ..Default::default()
                 },
             },
@@ -466,6 +518,14 @@ mod tests {
         assert_eq!(record["conversations"][2]["replies"][0]["text"], "hi");
         // What was asked for, and what was used.
         assert_eq!(record["proposers"], json!(["mtp"]));
+        let capabilities = &record["capabilities"];
+        assert_eq!(capabilities["supports_thinking"], true);
+        assert_eq!(capabilities["reasoning_efforts"], json!(["xhigh", "low"]));
+        assert_eq!(
+            capabilities["supported_constraints"],
+            json!(["json_schema"])
+        );
+        assert_eq!(capabilities["speculative"][0]["max_depth"], 3);
         assert_eq!(chat["speculative"], "auto");
         assert_eq!(record["conversations"][2]["speculative"], Value::Null);
         let decode = &chat["replies"][0]["decode"];
