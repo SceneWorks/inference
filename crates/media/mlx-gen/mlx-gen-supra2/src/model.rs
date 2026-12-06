@@ -2,7 +2,9 @@
 //! upstream's `generate()` — tokenize/truncate/mask, encode, stored-or-fallback unconditional
 //! context, CFG-or-plain Euler flow integration, VAE decode, `save_image` quantization.
 
+use std::ops::Deref;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::sampling::{self, ContextBatch};
 use gen_core_checkpoint::{
@@ -98,7 +100,7 @@ pub(crate) fn route_supra2() -> gen_core::RouteRecord {
                         false,
                     ),
                 ],
-                supports_sequential_offload: false,
+                supports_sequential_offload: true,
                 ..Default::default()
             },
             memory_contract: Some(memory_strategy::supra2_memory_contract_spec()),
@@ -145,6 +147,7 @@ pub(crate) fn route_supra2() -> gen_core::RouteRecord {
         bindings: gen_core::RouteBindings::generator(descriptor, load)
             .with_footprint(footprint)
             .with_memory_registration(MEMORY)
+            .with_memory_execution_registration(memory_strategy::memory_execution())
             .with_memory_runtime_facts(memory_strategy::runtime_facts),
     }
 }
@@ -320,15 +323,38 @@ fn check(cancel: &CancelFlag) -> Result<()> {
     }
 }
 
+struct ResidentSupra2 {
+    text_encoder: T5TextEncoder,
+    dit: SupraDit,
+    vae: Autoencoder,
+}
+
+/// Guard referencing a warm resident Supra2 component.
+pub struct ResidentRef<'a, T> {
+    guard: MutexGuard<'a, Option<ResidentSupra2>>,
+    project: fn(&ResidentSupra2) -> &T,
+}
+
+impl<T> Deref for ResidentRef<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        (self.project)(
+            self.guard
+                .as_ref()
+                .expect("supra2: resident component is not loaded"),
+        )
+    }
+}
+
 /// Native Supra2-IMG generator.
 pub struct Supra2Image {
     descriptor: ModelDescriptor,
     spec: LoadSpec,
     config: Supra2Config,
     tokenizer: Supra2Tokenizer,
-    text_encoder: T5TextEncoder,
-    dit: SupraDit,
-    vae: Autoencoder,
+    sources: Option<Supra2Sources>,
+    resident: Mutex<Option<ResidentSupra2>>,
     stored_unconditional: Option<TextConditioning>,
     memory: MemoryProviderContract,
 }
@@ -339,28 +365,22 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
 }
 
 impl Supra2Image {
-    /// Load every component resident (f32). Supra2 is small (~1.5 GB of f32 weights in total), so
-    /// only the resident, eager, default-precision shape is offered.
+    /// Load Supra2-IMG in Resident or Sequential (staged/deferred-streamed) mode.
     pub fn load(spec: &LoadSpec) -> Result<Self> {
         if spec.precision != Precision::Bf16
-            || spec.offload_policy != OffloadPolicy::Resident
-            || spec.load_shape != LoadShape::EagerMaterialization
             || spec.quantize.is_some()
             || !spec.adapters.is_empty()
             || spec.control.is_some()
             || spec.pid.is_some()
         {
             return Err(Error::Unsupported(format!(
-                "{PROVIDER_ID}: only the resident f32 checkpoint load is supported (no quantization, \
-                 adapters, controls, PiD, staging or deferred materialization)"
+                "{PROVIDER_ID}: only dense f32 checkpoint loads are supported (no quantization, \
+                 adapters, controls, or PiD)"
             )));
         }
         let sources = Supra2Sources::resolve(spec)?;
-        let memory = memory_strategy::contract_for(&sources)?;
+        let memory = memory_strategy::contract_for(spec, &sources)?;
         let tokenizer = Supra2Tokenizer::from_dir(&sources.text_encoder)?;
-        let text_encoder = load_text_encoder(&sources.text_encoder)?;
-        let dit = load_denoiser(&sources.bundle)?;
-        let vae = load_vae(&sources.vae)?;
         let stored_unconditional = match sources.bundle.conditioning_path() {
             Some(path) => {
                 let w = Weights::from_file(&path)?;
@@ -377,14 +397,28 @@ impl Supra2Image {
             }
             None => None,
         };
+        let resident = if spec.offload_policy == OffloadPolicy::Resident
+            && spec.load_shape == LoadShape::EagerMaterialization
+        {
+            let text_encoder = load_text_encoder(&sources.text_encoder)?;
+            let dit = load_denoiser(&sources.bundle)?;
+            let vae = load_vae(&sources.vae)?;
+            Some(ResidentSupra2 {
+                text_encoder,
+                dit,
+                vae,
+            })
+        } else {
+            None
+        };
+        let config = sources.bundle.manifest.config;
         Ok(Self {
             descriptor: descriptor(),
             spec: spec.clone(),
-            config: sources.bundle.manifest.config,
+            config,
             tokenizer,
-            text_encoder,
-            dit,
-            vae,
+            sources: Some(sources),
+            resident: Mutex::new(resident),
             stored_unconditional,
             memory,
         })
@@ -408,9 +442,12 @@ impl Supra2Image {
             spec: LoadSpec::new(WeightsSource::Dir(std::path::PathBuf::new())),
             config,
             tokenizer,
-            text_encoder,
-            dit,
-            vae,
+            sources: None,
+            resident: Mutex::new(Some(ResidentSupra2 {
+                text_encoder,
+                dit,
+                vae,
+            })),
             stored_unconditional,
             memory: memory_strategy::contract_with_facts(&config, MemoryAssetFacts::default()),
         }
@@ -429,12 +466,68 @@ impl Supra2Image {
         &self.config
     }
 
-    pub fn denoiser(&self) -> &SupraDit {
-        &self.dit
+    fn ensure_resident(&self) -> Result<MutexGuard<'_, Option<ResidentSupra2>>> {
+        let mut guard = self
+            .resident
+            .lock()
+            .map_err(|_| Error::Msg("supra2: resident lock poisoned".into()))?;
+        if guard.is_none() {
+            let sources = self.sources.as_ref().ok_or_else(|| {
+                Error::Unsupported("supra2: resident components unavailable without sources".into())
+            })?;
+            let text_encoder = load_text_encoder(&sources.text_encoder)?;
+            let dit = if self.spec.load_shape == LoadShape::DeferredMaterialization {
+                SupraDit::load_streamed(
+                    &sources.bundle.denoiser_path(),
+                    &self.config,
+                    memory_strategy::TRANSFORMER_WINDOW_SIZE as usize,
+                )?
+            } else {
+                load_denoiser(&sources.bundle)?
+            };
+            let vae = load_vae(&sources.vae)?;
+            *guard = Some(ResidentSupra2 {
+                text_encoder,
+                dit,
+                vae,
+            });
+        }
+        Ok(guard)
     }
 
-    pub fn vae(&self) -> &Autoencoder {
-        &self.vae
+    fn evict_resident_and_clear_cache(&self) -> Result<()> {
+        let evicted = {
+            let mut guard = self
+                .resident
+                .lock()
+                .map_err(|_| Error::Msg("supra2: resident lock poisoned".into()))?;
+            guard.take()
+        };
+        if evicted.is_some() {
+            drop(evicted);
+            mlx_rs::memory::clear_cache();
+        }
+        Ok(())
+    }
+
+    pub fn denoiser(&self) -> ResidentRef<'_, SupraDit> {
+        let guard = self
+            .ensure_resident()
+            .expect("supra2: denoiser() requires resident weights");
+        ResidentRef {
+            guard,
+            project: |r| &r.dit,
+        }
+    }
+
+    pub fn vae(&self) -> ResidentRef<'_, Autoencoder> {
+        let guard = self
+            .ensure_resident()
+            .expect("supra2: vae() requires resident weights");
+        ResidentRef {
+            guard,
+            project: |r| &r.vae,
+        }
     }
 
     /// The checkpoint-stored unconditional conditioning, when the bundle has one.
@@ -442,8 +535,11 @@ impl Supra2Image {
         self.stored_unconditional.as_ref()
     }
 
-    /// Tokenize (truncate to `ctx_len`, pad, mask) and encode one prompt with Flan-T5.
-    pub fn encode_prompt(&self, prompt: &str) -> Result<(TextConditioning, s2::Supra2Tokens)> {
+    fn encode_prompt_with(
+        &self,
+        t5: &T5TextEncoder,
+        prompt: &str,
+    ) -> Result<(TextConditioning, s2::Supra2Tokens)> {
         let ctx_len = self.config().ctx_len;
         let tokens = self.tokenizer.encode(prompt, ctx_len)?;
         let ids = Array::from_slice(&tokens.ids, &[1, ctx_len as i32]);
@@ -453,7 +549,7 @@ impl Supra2Image {
             .map(|&m| if m == 1 { 0.0 } else { f32::NEG_INFINITY })
             .collect();
         let mask = Array::from_slice(&additive, &[1, 1, 1, ctx_len as i32]);
-        let context = self.text_encoder.forward_masked(&ids, Some(&mask))?;
+        let context = t5.forward_masked(&ids, Some(&mask))?;
         MlxExecPolicy::new().materialize(&context)?;
         Ok((
             TextConditioning {
@@ -462,6 +558,15 @@ impl Supra2Image {
             },
             tokens,
         ))
+    }
+
+    /// Tokenize (truncate to `ctx_len`, pad, mask) and encode one prompt with Flan-T5.
+    pub fn encode_prompt(&self, prompt: &str) -> Result<(TextConditioning, s2::Supra2Tokens)> {
+        let guard = self.ensure_resident()?;
+        let resident = guard
+            .as_ref()
+            .ok_or_else(|| Error::Msg("supra2: resident encoder missing".into()))?;
+        self.encode_prompt_with(&resident.text_encoder, prompt)
     }
 
     /// Unconditional conditioning: the checkpoint's stored embedding when present, else the
@@ -477,6 +582,22 @@ impl Supra2Image {
         sampling::broadcast(&c.context, &c.mask, n)
     }
 
+    fn decode_nhwc_with(
+        vae: &Autoencoder,
+        zi: &Array,
+        tiling: Option<&mlx_gen::tiling::TilingConfig>,
+        cancel: &CancelFlag,
+    ) -> Result<Array> {
+        let decoded = if let Some(cfg) = tiling {
+            vae.decode_tiled(zi, cfg, Some(cancel))?
+        } else {
+            vae.decode(zi)?
+        };
+        let out = mlx_gen::array::contiguous(&decoded.as_dtype(mlx_rs::Dtype::Float32)?)?;
+        MlxExecPolicy::new().materialize(&out)?;
+        Ok(out)
+    }
+
     /// Full generation. `noise` overrides the seeded initial latents (`count × C×S×S` f32) so a
     /// reference run can feed both sides the identical tensor.
     pub fn generate_with(
@@ -486,30 +607,14 @@ impl Supra2Image {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Supra2Output> {
         self.validate_request(request)?;
+        let mem_opts = memory_strategy::resolve_request_memory_options(&self.spec, request)?;
         let r = Supra2Resolved::resolve(request)?;
         let cfg = *self.config();
         let n = r.count as usize;
         let per_image = cfg.latent_numel();
         check(&request.cancel)?;
 
-        let (_cond, cond_ctx, cond_mask, uncond, used_stored, tokens) =
-            mlx_gen::gen_core::with_prompt_encoding(
-                progress,
-                || -> std::result::Result<_, mlx_gen::Error> {
-                    let (cond, tokens) = self.encode_prompt(&request.prompt)?;
-                    let (cond_ctx, cond_mask) = Self::broadcast(&cond, n)?;
-                    let (uncond, used_stored) = if r.use_cfg {
-                        let (u, stored) = self.unconditional()?;
-                        (Some(Self::broadcast(&u, n)?), stored)
-                    } else {
-                        (None, false)
-                    };
-                    Ok((cond, cond_ctx, cond_mask, uncond, used_stored, tokens))
-                },
-            )?;
-        check(&request.cancel)?;
-
-        let z0: Vec<f32> = match noise {
+        let z0_vec: Vec<f32> = match noise {
             Some(values) => {
                 if values.len() != n * per_image {
                     return Err(Error::Msg(format!(
@@ -525,29 +630,197 @@ impl Supra2Image {
                 .collect(),
         };
         let s = cfg.latent_size as i32;
-        let z0 = Array::from_slice(&z0, &[n as i32, cfg.latent_channels as i32, s, s]);
-        let z = sampling::denoise(
-            &self.dit,
-            z0,
-            r.steps,
-            r.guidance,
-            ContextBatch {
-                context: &cond_ctx,
-                mask: &cond_mask,
-            },
-            uncond
-                .as_ref()
-                .map(|(context, mask)| ContextBatch { context, mask }),
-            &request.cancel,
-            progress,
-        )?;
+
+        if mem_opts.stage_residency {
+            let sources = self.sources.as_ref().ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "{PROVIDER_ID}: staged/streamed execution requires resolved checkpoint sources"
+                ))
+            })?;
+            // Warm-cache eviction + Metal cache clear before loading Phase 1 weights.
+            self.evict_resident_and_clear_cache()?;
+
+            // Phase 1: Conditioning (T5) -> encode -> drop + clear_cache.
+            let (_cond, cond_ctx, cond_mask, uncond, used_stored, tokens) =
+                mlx_gen::gen_core::with_prompt_encoding(
+                    progress,
+                    || -> std::result::Result<_, mlx_gen::Error> {
+                        let t5 = load_text_encoder(&sources.text_encoder)?;
+                        let (cond, tokens) = self.encode_prompt_with(&t5, &request.prompt)?;
+                        let (cond_ctx, cond_mask) = Self::broadcast(&cond, n)?;
+                        let (uncond, used_stored) = if r.use_cfg {
+                            let (u, stored) = match &self.stored_unconditional {
+                                Some(stored) => (stored.clone(), true),
+                                None => (self.encode_prompt_with(&t5, "")?.0, false),
+                            };
+                            (Some(Self::broadcast(&u, n)?), stored)
+                        } else {
+                            (None, false)
+                        };
+                        drop(t5);
+                        mlx_rs::memory::clear_cache();
+                        Ok((cond, cond_ctx, cond_mask, uncond, used_stored, tokens))
+                    },
+                )?;
+            check(&request.cancel)?;
+
+            // Phase 2: Denoise (DiT resident or MlxBlockStack streamed) -> materialize -> drop + clear_cache.
+            let z0 = Array::from_slice(&z0_vec, &[n as i32, cfg.latent_channels as i32, s, s]);
+            let dit = if let Some(window) = mem_opts.stream_window_size {
+                SupraDit::load_streamed(&sources.bundle.denoiser_path(), &self.config, window)?
+            } else {
+                load_denoiser(&sources.bundle)?
+            };
+            let z = crate::dit::with_attention_budget(mem_opts.attn_budget, || {
+                sampling::denoise(
+                    &dit,
+                    z0,
+                    r.steps,
+                    r.guidance,
+                    ContextBatch {
+                        context: &cond_ctx,
+                        mask: &cond_mask,
+                    },
+                    uncond
+                        .as_ref()
+                        .map(|(context, mask)| ContextBatch { context, mask }),
+                    &request.cancel,
+                    progress,
+                )
+            })?;
+            let flat = mlx_gen::array::contiguous(&z)?;
+            MlxExecPolicy::new().materialize(&flat)?;
+            drop(dit);
+            mlx_rs::memory::clear_cache();
+            check(&request.cancel)?;
+
+            mlx_gen::image_execution::scalar("supra2.guidance", r.guidance);
+            mlx_gen::image_execution::policy_debug("supra2.use_cfg", &r.use_cfg);
+            mlx_gen::image_execution::policy_debug("supra2.stored_unconditional", &used_stored);
+            mlx_gen::image_execution::policy_debug(
+                "supra2.decoder",
+                &if mem_opts.decode_tiling.is_some() {
+                    "staged-tiled-sd-vae-rgb8-round-half-up-v1"
+                } else {
+                    "staged-sd-vae-rgb8-round-half-up-v1"
+                },
+            );
+            if noise.is_some() {
+                mlx_gen::image_execution::unavailable(
+                    "supra2_external_noise",
+                    "explicit initial noise bypassed the seeded producer and has no recorded digest",
+                    "initial_noise",
+                );
+            } else {
+                let consumed = s2::euler_timesteps(r.steps);
+                for i in 0..r.count {
+                    mlx_gen::image_execution::sampled_native_with_rng(
+                        "supra2-euler-v1",
+                        "clean-fraction",
+                        z.dtype(),
+                        &consumed,
+                        image_seed(r.seed, i),
+                        "splitmix64-box-muller-f64-to-f32-v1;initial=output-seed;no-step-draws",
+                    );
+                }
+            }
+            let latents = flat.as_slice::<f32>().to_vec();
+            if latents.iter().any(|v| !v.is_finite()) {
+                return Err(Error::Msg("supra2: non-finite latents".into()));
+            }
+
+            // Phase 3: Decode (VAE, optional tiled decode) -> drop + clear_cache.
+            progress(Progress::Decoding);
+            let vae = load_vae(&sources.vae)?;
+            let mut images = Vec::with_capacity(n);
+            for i in 0..n {
+                check(&request.cancel)?;
+                let zi = mlx_gen::attention::slice_axis(&z, 0, i as i32, 1)?
+                    .transpose_axes(&[0, 2, 3, 1])?;
+                let decoded = Self::decode_nhwc_with(
+                    &vae,
+                    &zi,
+                    mem_opts.decode_tiling.as_ref(),
+                    &request.cancel,
+                )?;
+                let sh = decoded.shape();
+                images.push(Image {
+                    width: sh[2] as u32,
+                    height: sh[1] as u32,
+                    pixels: quantize_rgb(decoded.as_slice::<f32>()),
+                });
+            }
+            drop(vae);
+            mlx_rs::memory::clear_cache();
+            check(&request.cancel)?;
+            return Ok(Supra2Output {
+                latents,
+                images,
+                prompt_tokens: tokens.prompt_tokens,
+                truncated: tokens.truncated,
+                used_stored_unconditional: used_stored,
+            });
+        }
+
+        // Resident execution path.
+        let guard = self.ensure_resident()?;
+        let resident = guard
+            .as_ref()
+            .ok_or_else(|| Error::Msg("supra2: resident components missing".into()))?;
+
+        let (_cond, cond_ctx, cond_mask, uncond, used_stored, tokens) =
+            mlx_gen::gen_core::with_prompt_encoding(
+                progress,
+                || -> std::result::Result<_, mlx_gen::Error> {
+                    let (cond, tokens) =
+                        self.encode_prompt_with(&resident.text_encoder, &request.prompt)?;
+                    let (cond_ctx, cond_mask) = Self::broadcast(&cond, n)?;
+                    let (uncond, used_stored) = if r.use_cfg {
+                        let (u, stored) = match &self.stored_unconditional {
+                            Some(stored) => (stored.clone(), true),
+                            None => (
+                                self.encode_prompt_with(&resident.text_encoder, "")?.0,
+                                false,
+                            ),
+                        };
+                        (Some(Self::broadcast(&u, n)?), stored)
+                    } else {
+                        (None, false)
+                    };
+                    Ok((cond, cond_ctx, cond_mask, uncond, used_stored, tokens))
+                },
+            )?;
+        check(&request.cancel)?;
+
+        let z0 = Array::from_slice(&z0_vec, &[n as i32, cfg.latent_channels as i32, s, s]);
+        let z = crate::dit::with_attention_budget(mem_opts.attn_budget, || {
+            sampling::denoise(
+                &resident.dit,
+                z0,
+                r.steps,
+                r.guidance,
+                ContextBatch {
+                    context: &cond_ctx,
+                    mask: &cond_mask,
+                },
+                uncond
+                    .as_ref()
+                    .map(|(context, mask)| ContextBatch { context, mask }),
+                &request.cancel,
+                progress,
+            )
+        })?;
         check(&request.cancel)?;
         mlx_gen::image_execution::scalar("supra2.guidance", r.guidance);
         mlx_gen::image_execution::policy_debug("supra2.use_cfg", &r.use_cfg);
         mlx_gen::image_execution::policy_debug("supra2.stored_unconditional", &used_stored);
         mlx_gen::image_execution::policy_debug(
             "supra2.decoder",
-            &"resident-sd-vae-rgb8-round-half-up-v1",
+            &if mem_opts.decode_tiling.is_some() {
+                "resident-tiled-sd-vae-rgb8-round-half-up-v1"
+            } else {
+                "resident-sd-vae-rgb8-round-half-up-v1"
+            },
         );
         if noise.is_some() {
             mlx_gen::image_execution::unavailable(
@@ -581,10 +854,12 @@ impl Supra2Image {
             check(&request.cancel)?;
             let zi = mlx_gen::attention::slice_axis(&z, 0, i as i32, 1)?
                 .transpose_axes(&[0, 2, 3, 1])?;
-            let decoded = mlx_gen::array::contiguous(
-                &self.vae.decode(&zi)?.as_dtype(mlx_rs::Dtype::Float32)?,
+            let decoded = Self::decode_nhwc_with(
+                &resident.vae,
+                &zi,
+                mem_opts.decode_tiling.as_ref(),
+                &request.cancel,
             )?;
-            MlxExecPolicy::new().materialize(&decoded)?;
             let sh = decoded.shape();
             images.push(Image {
                 width: sh[2] as u32,
@@ -606,14 +881,7 @@ impl Supra2Image {
         self.descriptor
             .capabilities
             .validate_request(PROVIDER_ID, request)?;
-        if request
-            .memory
-            .is_some_and(|m| m != gen_core::GenerationMemory::default())
-        {
-            return Err(Error::Unsupported(format!(
-                "{PROVIDER_ID}: only resident execution is implemented"
-            )));
-        }
+        let _ = memory_strategy::resolve_request_memory_options(&self.spec, request)?;
         if request.use_pid() {
             return Err(Error::Unsupported(format!(
                 "{PROVIDER_ID}: PiD decoding is not available for the SD VAE latent space"
@@ -659,6 +927,20 @@ impl Generator for Supra2Image {
 
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         memory_strategy::safety(&self.spec, &self.memory, context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        memory_strategy::prepare_execution_with_cleanup(
+            &self.spec,
+            &self.memory,
+            context,
+            mlx_gen::request_scope::MlxScopeCleanup::Device,
+        )
     }
 
     fn generate_with_execution_report(

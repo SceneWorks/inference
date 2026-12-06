@@ -541,6 +541,21 @@ fn push_mode<'a, B: Flux3Backend>(
 impl<B: Flux3Backend> Flux3Dit<B> {
     /// Construct from backend-validated projections and state.
     pub fn from_parts(backend: B, parts: Flux3DitParts<B>) -> Result<Self, B::Error> {
+        Self::from_parts_inner(backend, parts, false)
+    }
+
+    /// Construct a streamed-block DiT whose early and single blocks are materialized on demand
+    /// through [`Flux3Backend::run_streamed_early_blocks`] and
+    /// [`Flux3Backend::run_streamed_single_blocks`].
+    pub fn from_parts_streamed(backend: B, parts: Flux3DitParts<B>) -> Result<Self, B::Error> {
+        Self::from_parts_inner(backend, parts, true)
+    }
+
+    fn from_parts_inner(
+        backend: B,
+        parts: Flux3DitParts<B>,
+        streamed: bool,
+    ) -> Result<Self, B::Error> {
         if parts.ref_time_in.is_some() != parts.cfg.flow_map {
             return Err(CoreError::Unsupported(format!(
                 "flux3: ref_time_in presence ({}) disagrees with cfg.flow_map ({})",
@@ -549,25 +564,27 @@ impl<B: Flux3Backend> Flux3Dit<B> {
             ))
             .into());
         }
-        for (name, got, want) in [
-            ("image_blocks", parts.image_blocks.len(), parts.cfg.depth),
-            (
-                "image_cond_blocks",
-                parts.image_cond_blocks.len(),
-                parts.cfg.depth,
-            ),
-            ("txt_blocks", parts.txt_blocks.len(), parts.cfg.depth),
-            (
-                "single_blocks",
-                parts.single_blocks.len(),
-                parts.cfg.depth_single,
-            ),
-        ] {
-            if got != want {
-                return Err(CoreError::Msg(format!(
-                    "flux3: {name} has {got} blocks, config implies {want}"
-                ))
-                .into());
+        if !streamed {
+            for (name, got, want) in [
+                ("image_blocks", parts.image_blocks.len(), parts.cfg.depth),
+                (
+                    "image_cond_blocks",
+                    parts.image_cond_blocks.len(),
+                    parts.cfg.depth,
+                ),
+                ("txt_blocks", parts.txt_blocks.len(), parts.cfg.depth),
+                (
+                    "single_blocks",
+                    parts.single_blocks.len(),
+                    parts.cfg.depth_single,
+                ),
+            ] {
+                if got != want {
+                    return Err(CoreError::Msg(format!(
+                        "flux3: {name} has {got} blocks, config implies {want}"
+                    ))
+                    .into());
+                }
             }
         }
         let [em0, em1, em2] = parts.early_mod;
@@ -1287,31 +1304,80 @@ impl<B: Flux3Backend> Flux3Dit<B> {
                 _ => &self.txt_blocks,
             };
             let mut x = x;
-            for (idx, block) in blocks.iter().enumerate() {
-                let pag_placements = (mode == 0)
-                    .then(|| {
-                        pag_layers.and_then(|layers| {
-                            layers
-                                .binary_search(&(idx as u32))
-                                .ok()
-                                .map(|_| bounds[0].as_slice())
+            if blocks.is_empty() && self.cfg.depth > 0 {
+                let Some(streamed_x) =
+                    b.run_streamed_early_blocks(&self.state, mode, x, |idx, parts, cur| {
+                        let pag_placements = (mode == 0)
+                            .then(|| {
+                                pag_layers.and_then(|layers| {
+                                    layers
+                                        .binary_search(&(idx as u32))
+                                        .ok()
+                                        .map(|_| bounds[0].as_slice())
+                                })
+                            })
+                            .flatten();
+                        forward_block_with_linears(
+                            b,
+                            [
+                                &parts.q_proj,
+                                &parts.k_proj,
+                                &parts.v_proj,
+                                &parts.mlp_in,
+                                &parts.attn_out,
+                                &parts.mlp_out,
+                            ],
+                            None,
+                            &parts.query_norm,
+                            &parts.key_norm,
+                            &cur,
+                            &rope,
+                            &bounds[mode],
+                            Modulation {
+                                shift: &m[0],
+                                scale: &m[1],
+                                gate: &m[2],
+                            },
+                            heads,
+                            compute,
+                            pag_placements,
+                        )
+                    })?
+                else {
+                    return Err(CoreError::Msg(format!(
+                        "flux3: early blocks (mode {mode}) are not resident (depth={}) and backend returned no streamed execution",
+                        self.cfg.depth
+                    ))
+                    .into());
+                };
+                x = streamed_x;
+            } else {
+                for (idx, block) in blocks.iter().enumerate() {
+                    let pag_placements = (mode == 0)
+                        .then(|| {
+                            pag_layers.and_then(|layers| {
+                                layers
+                                    .binary_search(&(idx as u32))
+                                    .ok()
+                                    .map(|_| bounds[0].as_slice())
+                            })
                         })
-                    })
-                    .flatten();
-                x = block.forward(
-                    b,
-                    &x,
-                    &rope,
-                    &bounds[mode],
-                    Modulation {
-                        shift: &m[0],
-                        scale: &m[1],
-                        gate: &m[2],
-                    },
-                    heads,
-                    compute,
-                    pag_placements,
-                )?;
+                        .flatten();
+                    x = block.forward(
+                        b,
+                        &x,
+                        &rope,
+                        &bounds[mode],
+                        Modulation {
+                            shift: &m[0],
+                            scale: &m[1],
+                            gate: &m[2],
+                        },
+                        heads,
+                        compute,
+                        pag_placements,
+                    )?;
+                }
             }
             streams[mode] = Some(x);
         }
@@ -1359,27 +1425,72 @@ impl<B: Flux3Backend> Flux3Dit<B> {
         };
         let m = [expand(&mods[0])?, expand(&mods[1])?, expand(&mods[2])?];
         let depth = self.cfg.depth;
-        for (idx, block) in self.single_blocks.iter().enumerate() {
-            let pag_placements = pag_layers.and_then(|layers| {
-                layers
-                    .binary_search(&((depth + idx) as u32))
-                    .ok()
-                    .map(|_| placement.as_slice())
-            });
-            h = block.forward(
-                b,
-                &h,
-                &rope,
-                &sample_bounds,
-                Modulation {
-                    shift: &m[0],
-                    scale: &m[1],
-                    gate: &m[2],
-                },
-                heads,
-                compute,
-                pag_placements,
-            )?;
+        if self.single_blocks.is_empty() && self.cfg.depth_single > 0 {
+            let Some(streamed_h) =
+                b.run_streamed_single_blocks(&self.state, h, |idx, parts, cur| {
+                    let pag_placements = pag_layers.and_then(|layers| {
+                        layers
+                            .binary_search(&((depth + idx) as u32))
+                            .ok()
+                            .map(|_| placement.as_slice())
+                    });
+                    forward_block_with_linears(
+                        b,
+                        [
+                            &parts.q_proj,
+                            &parts.k_proj,
+                            &parts.v_proj,
+                            &parts.mlp_in,
+                            &parts.attn_out,
+                            &parts.mlp_out,
+                        ],
+                        None,
+                        &parts.query_norm,
+                        &parts.key_norm,
+                        &cur,
+                        &rope,
+                        &sample_bounds,
+                        Modulation {
+                            shift: &m[0],
+                            scale: &m[1],
+                            gate: &m[2],
+                        },
+                        heads,
+                        compute,
+                        pag_placements,
+                    )
+                })?
+            else {
+                return Err(CoreError::Msg(format!(
+                    "flux3: single blocks are not resident (depth_single={}) and backend returned no streamed execution",
+                    self.cfg.depth_single
+                ))
+                .into());
+            };
+            h = streamed_h;
+        } else {
+            for (idx, block) in self.single_blocks.iter().enumerate() {
+                let pag_placements = pag_layers.and_then(|layers| {
+                    layers
+                        .binary_search(&((depth + idx) as u32))
+                        .ok()
+                        .map(|_| placement.as_slice())
+                });
+                h = block.forward(
+                    b,
+                    &h,
+                    &rope,
+                    &sample_bounds,
+                    Modulation {
+                        shift: &m[0],
+                        scale: &m[1],
+                        gate: &m[2],
+                    },
+                    heads,
+                    compute,
+                    pag_placements,
+                )?;
+            }
         }
 
         // --- leading image tokens through LastLayer --------------------------------------------

@@ -264,6 +264,16 @@ impl UNetMidBlock2DCrossAttn {
         Ok(())
     }
 
+    pub(crate) fn visit_spatial_transformers_mut(
+        &mut self,
+        f: &mut dyn FnMut(&mut SpatialTransformer) -> Result<()>,
+    ) -> Result<()> {
+        for (attn, _resnet) in self.attn_resnets.iter_mut() {
+            f(attn)?;
+        }
+        Ok(())
+    }
+
     pub fn visit_attention_mut(
         &mut self,
         f: &mut dyn FnMut(&mut CrossAttention) -> Result<()>,
@@ -544,6 +554,16 @@ impl CrossAttnDownBlock2D {
     ) -> Result<()> {
         for attn in self.attentions.iter_mut() {
             attn.visit_cross_attn_mut(f)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_spatial_transformers_mut(
+        &mut self,
+        f: &mut dyn FnMut(&mut SpatialTransformer) -> Result<()>,
+    ) -> Result<()> {
+        for attn in self.attentions.iter_mut() {
+            f(attn)?;
         }
         Ok(())
     }
@@ -832,6 +852,16 @@ impl CrossAttnUpBlock2D {
     ) -> Result<()> {
         for attn in self.attentions.iter_mut() {
             attn.visit_cross_attn_mut(f)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_spatial_transformers_mut(
+        &mut self,
+        f: &mut dyn FnMut(&mut SpatialTransformer) -> Result<()>,
+    ) -> Result<()> {
+        for attn in self.attentions.iter_mut() {
+            f(attn)?;
         }
         Ok(())
     }

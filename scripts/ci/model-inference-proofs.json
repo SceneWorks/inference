@@ -24921,6 +24921,60 @@
   },
   {
     "package": "candle-gen-anima",
+    "target": "candle_gen_anima",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-anima/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_anima",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny Anima Cosmos DiT CPU fixture; crates/media/candle-gen/candle-gen-anima/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-anima/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-anima/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-anima/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-anima",
     "target": "integration",
     "target_kind": "test",
     "fqn": "adapter_residuals::install_routes_dit_and_conditioner_and_residual_shifts_forward",
@@ -28083,6 +28137,60 @@
     "package": "candle-gen-bernini",
     "target": "candle_gen_bernini",
     "target_kind": "lib",
+    "fqn": "bernini::render_plan_tests::resident_vs_optimized_streamed_wan_dit_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-bernini/src/bernini.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny Bernini Wan DiT CPU fixture; crates/media/candle-gen/candle-gen-bernini/src/bernini.rs::bernini::render_plan_tests::resident_vs_optimized_streamed_wan_dit_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-bernini/src/bernini.rs::bernini::render_plan_tests::resident_vs_optimized_streamed_wan_dit_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/bernini.rs::bernini::render_plan_tests::resident_vs_optimized_streamed_wan_dit_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/bernini.rs::bernini::render_plan_tests::resident_vs_optimized_streamed_wan_dit_and_chunked_attention_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-bernini",
+    "target": "candle_gen_bernini",
+    "target_kind": "lib",
     "fqn": "bernini::tests::denoise_wvitcfg_runs_and_keeps_shape",
     "source": "crates/media/candle-gen/candle-gen-bernini/src/bernini.rs",
     "cargo_target_metadata": {
@@ -30019,6 +30127,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-chroma/src/quant.rs::quant::tests::linear_detect_gs_threads_group_size",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-chroma",
+    "target": "candle_gen_chroma",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-chroma/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_chroma",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny Chroma DiT CPU fixture; crates/media/candle-gen/candle-gen-chroma/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-chroma/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-chroma/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-chroma/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
       "requirements": []
     }
   },
@@ -38538,6 +38700,60 @@
     "package": "candle-gen-flux3",
     "target": "candle_gen_flux3",
     "target_kind": "lib",
+    "fqn": "dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity",
+    "source": "crates/media/candle-gen/candle-gen-flux3/src/dit.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_flux3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed miniature FLUX 3 DiT + AE CPU fixture; crates/media/candle-gen/candle-gen-flux3/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux3/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux3/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux3/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-flux3",
+    "target": "candle_gen_flux3",
+    "target_kind": "lib",
     "fqn": "model::tests::actual_generator_lazy_pup_bypass_and_exclusive_ownership_are_honest",
     "source": "crates/media/candle-gen/candle-gen-flux3/src/model.rs",
     "cargo_target_metadata": {
@@ -44347,6 +44563,60 @@
     "package": "candle-gen-instantid",
     "target": "candle_gen_instantid",
     "target_kind": "lib",
+    "fqn": "model::tests::resident_vs_optimized_streamed_instantid_unet_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-instantid/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_instantid",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny InstantID SDXL UNet CPU fixture; crates/media/candle-gen/candle-gen-instantid/src/model.rs::model::tests::resident_vs_optimized_streamed_instantid_unet_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-instantid/src/model.rs::model::tests::resident_vs_optimized_streamed_instantid_unet_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-instantid/src/model.rs::model::tests::resident_vs_optimized_streamed_instantid_unet_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-instantid/src/model.rs::model::tests::resident_vs_optimized_streamed_instantid_unet_and_chunked_attention_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-instantid",
+    "target": "candle_gen_instantid",
+    "target_kind": "lib",
     "fqn": "validate::real_weight_instantid",
     "source": "crates/media/candle-gen/candle-gen-instantid/src/validate.rs",
     "cargo_target_metadata": {
@@ -44647,6 +44917,60 @@
           "scope": "case"
         }
       ]
+    }
+  },
+  {
+    "package": "candle-gen-iris",
+    "target": "candle_gen_iris",
+    "target_kind": "lib",
+    "fqn": "dit::tests::resident_vs_optimized_streamed_backbone_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-iris/src/dit.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_iris",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed miniature Iris-3B backbone CPU fixture; crates/media/candle-gen/candle-gen-iris/src/dit.rs::dit::tests::resident_vs_optimized_streamed_backbone_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-iris/src/dit.rs::dit::tests::resident_vs_optimized_streamed_backbone_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/src/dit.rs::dit::tests::resident_vs_optimized_streamed_backbone_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-iris/src/dit.rs::dit::tests::resident_vs_optimized_streamed_backbone_and_chunked_attention_parity",
+      "requirements": []
     }
   },
   {
@@ -57086,6 +57410,60 @@
     "package": "candle-gen-kolors",
     "target": "candle_gen_kolors",
     "target_kind": "lib",
+    "fqn": "pipeline::tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-kolors/src/pipeline.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_kolors",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny Kolors/SDXL UNet CPU fixture; crates/media/candle-gen/candle-gen-kolors/src/pipeline.rs::pipeline::tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-kolors/src/pipeline.rs::pipeline::tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-kolors/src/pipeline.rs::pipeline::tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-kolors/src/pipeline.rs::pipeline::tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-kolors",
+    "target": "candle_gen_kolors",
+    "target_kind": "lib",
     "fqn": "training::tests::depth_anchoring::aux_only_step_trains_the_adapter_through_depth_alone",
     "source": "crates/media/candle-gen/candle-gen-kolors/src/training.rs",
     "cargo_target_metadata": {
@@ -64129,6 +64507,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::prepared_edit_conditioning_reuses_reference_tokens_with_output_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "candle_gen_krea",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::resident_vs_optimized_krea_raw_and_control_streamed_parity",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny Krea-2 transformer CPU fixture; crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::resident_vs_optimized_krea_raw_and_control_streamed_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::resident_vs_optimized_krea_raw_and_control_streamed_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::resident_vs_optimized_krea_raw_and_control_streamed_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::resident_vs_optimized_krea_raw_and_control_streamed_parity",
       "requirements": []
     }
   },
@@ -96678,6 +97110,60 @@
     "package": "candle-gen-moss-image",
     "target": "candle_gen_moss_image",
     "target_kind": "lib",
+    "fqn": "tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed miniature MOSS-Image DiT CPU fixture; crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
     "fqn": "tests::sft_sampling_choices_execute_the_native_graph_and_turbo4_is_euler",
     "source": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs",
     "cargo_target_metadata": {
@@ -101136,6 +101622,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::install_additive_applies_shifts_and_zero_is_noop",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-qwen-image",
+    "target": "candle_gen_qwen_image",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::resident_vs_optimized_edit_streamed_transformer_parity",
+    "source": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_qwen_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny Qwen-Image edit transformer CPU fixture; crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::resident_vs_optimized_edit_streamed_transformer_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::resident_vs_optimized_edit_streamed_transformer_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::resident_vs_optimized_edit_streamed_transformer_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::resident_vs_optimized_edit_streamed_transformer_parity",
       "requirements": []
     }
   },
@@ -119947,6 +120487,60 @@
     "package": "candle-gen-sd3",
     "target": "candle_gen_sd3",
     "target_kind": "lib",
+    "fqn": "transformer::tests::resident_vs_optimized_streamed_mmdit_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sd3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny SD3.5 MMDiT CPU fixture; crates/media/candle-gen/candle-gen-sd3/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_mmdit_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_mmdit_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_mmdit_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs::transformer::tests::resident_vs_optimized_streamed_mmdit_and_chunked_attention_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-sd3",
+    "target": "candle_gen_sd3",
+    "target_kind": "lib",
     "fqn": "transformer::tests::tiny_mmdit_forward_produces_latent_shape",
     "source": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs",
     "cargo_target_metadata": {
@@ -125569,6 +126163,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/unet/unet_2d.rs::unet::unet_2d::instantid_tests::forward_instantid_folds_add_embedding_and_threads_ip",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-sdxl",
+    "target": "candle_gen_sdxl",
+    "target_kind": "lib",
+    "fqn": "unet::unet_2d::instantid_tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-sdxl/src/unet/unet_2d.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sdxl",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Synthetic tiny SDXL UNet CPU fixture; crates/media/candle-gen/candle-gen-sdxl/src/unet/unet_2d.rs::unet::unet_2d::instantid_tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sdxl/src/unet/unet_2d.rs::unet::unet_2d::instantid_tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/unet/unet_2d.rs::unet::unet_2d::instantid_tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/unet/unet_2d.rs::unet::unet_2d::instantid_tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity",
       "requirements": []
     }
   },
@@ -132587,6 +133235,60 @@
           "scope": "case"
         }
       ]
+    }
+  },
+  {
+    "package": "candle-gen-supra2",
+    "target": "candle_gen_supra2",
+    "target_kind": "lib",
+    "fqn": "dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "source": "crates/media/candle-gen/candle-gen-supra2/src/dit.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_supra2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed miniature Supra2 DiT CPU fixture; crates/media/candle-gen/candle-gen-supra2/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-supra2/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-supra2/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-supra2/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+      "requirements": []
     }
   },
   {
@@ -180971,6 +181673,36 @@
     }
   },
   {
+    "package": "mlx-gen-chroma",
+    "target": "mlx_gen_chroma",
+    "target_kind": "lib",
+    "fqn": "model::tests::resident_vs_optimized_tiled_vae_decode_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed miniature 16ch KL-2D VAE MLX fixture; crates/media/mlx-gen/mlx-gen-chroma/src/model.rs::model::tests::resident_vs_optimized_tiled_vae_decode_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_chroma",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-chroma/src/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-chroma/src/model.rs::model::tests::resident_vs_optimized_tiled_vae_decode_parity"
+    }
+  },
+  {
     "package": "mlx-gen-clip",
     "target": "integration",
     "target_kind": "test",
@@ -191328,6 +192060,36 @@
     }
   },
   {
+    "package": "mlx-gen-flux3",
+    "target": "mlx_gen_flux3",
+    "target_kind": "lib",
+    "fqn": "dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed miniature FLUX 3 DiT + AE MLX fixture; crates/media/mlx-gen/mlx-gen-flux3/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_flux3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux3/src/dit.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux3/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_chunked_attn_and_tiled_ae_parity"
+    }
+  },
+  {
     "package": "mlx-gen-ideogram",
     "target": "integration",
     "target_kind": "test",
@@ -193787,6 +194549,36 @@
           "scope": "case"
         }
       ]
+    }
+  },
+  {
+    "package": "mlx-gen-instantid",
+    "target": "mlx_gen_instantid",
+    "target_kind": "lib",
+    "fqn": "model::tests::resident_vs_optimized_streamed_unet_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Synthetic tiny InstantID SDXL UNet MLX fixture; crates/media/mlx-gen/mlx-gen-instantid/src/model.rs::model::tests::resident_vs_optimized_streamed_unet_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_instantid",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-instantid/src/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-instantid/src/model.rs::model::tests::resident_vs_optimized_streamed_unet_parity"
     }
   },
   {
@@ -201791,6 +202583,36 @@
   {
     "package": "mlx-gen-iris",
     "target": "mlx_gen_iris",
+    "target_kind": "lib",
+    "fqn": "depth::tests::resident_vs_optimized_depth_chunked_attention_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed miniature Iris-3B depth MLX fixture; crates/media/mlx-gen/mlx-gen-iris/src/depth.rs::depth::tests::resident_vs_optimized_depth_chunked_attention_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_iris",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-iris/src/depth.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-iris/src/depth.rs::depth::tests::resident_vs_optimized_depth_chunked_attention_parity"
+    }
+  },
+  {
+    "package": "mlx-gen-iris",
+    "target": "mlx_gen_iris",
     "source": "crates/media/mlx-gen/mlx-gen-iris/src/packed_tests.rs",
     "fqn": "packed_tests::a_dense_artifact_requested_at_a_packed_tier_publishes_no_identity",
     "execution_role": "cpu_child",
@@ -207308,6 +208130,36 @@
           "when": "external-present"
         }
       ]
+    }
+  },
+  {
+    "package": "mlx-gen-kolors",
+    "target": "mlx_gen_kolors",
+    "target_kind": "lib",
+    "fqn": "model::tests::resident_vs_optimized_tiled_vae_decode_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Synthetic tiny SDXL KL-2D VAE MLX fixture; crates/media/mlx-gen/mlx-gen-kolors/src/model.rs::model::tests::resident_vs_optimized_tiled_vae_decode_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_kolors",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-kolors/src/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/src/model.rs::model::tests::resident_vs_optimized_tiled_vae_decode_parity"
     }
   },
   {
@@ -235053,6 +235905,36 @@
       "preview_0.png",
       "adapter_sample.png"
     ]
+  },
+  {
+    "package": "mlx-gen-moss-image",
+    "target": "mlx_gen_moss_image",
+    "target_kind": "lib",
+    "fqn": "transformer::author_fixture_tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed miniature MOSS-Image DiT MLX fixture; crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/author_fixture_tests.rs::transformer::author_fixture_tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/author_fixture_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/author_fixture_tests.rs::transformer::author_fixture_tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity"
+    }
   },
   {
     "package": "mlx-gen-pid",
@@ -278883,6 +279765,36 @@
       "fixture_kind": "source-defined",
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-sensenova/src/runtime.rs::runtime::tests::think_on_the_engine_is_the_pre_engine_loop@8ba1ece66c7e8c033ce9f9f37748013dffc89ce27d867de77e72f39e26e86bef"
+    }
+  },
+  {
+    "package": "mlx-gen-supra2",
+    "target": "mlx_gen_supra2",
+    "target_kind": "lib",
+    "fqn": "dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed miniature Supra2 DiT MLX fixture; crates/media/mlx-gen/mlx-gen-supra2/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_supra2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-supra2/src/dit.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-supra2/src/dit.rs::dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity"
     }
   },
   {

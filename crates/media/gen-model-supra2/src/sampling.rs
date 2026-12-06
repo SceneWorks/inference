@@ -288,15 +288,39 @@ pub fn denoise<B: LayerBackend>(
     cancel: &CancelFlag,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<B::Tensor, B::Error> {
-    let backend = dit.backend().clone();
-    let exec = backend.exec(dit.device());
-    let driver = Supra2EulerDriver::new(
-        backend,
+    denoise_with_forward(
+        dit.backend().clone(),
+        dit.device(),
         meta,
+        z0,
         steps,
         guidance,
         ProductionSupra2Forward { dit, cond, uncond },
-    )?;
+        cancel,
+        progress,
+    )
+}
+
+/// Same as [`denoise`] over an arbitrary [`Supra2VelocityForward`] (used by streamed-block and
+/// attention-budgeted denoiser wrappers).
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_with_forward<B, F>(
+    backend: B,
+    device: &B::Device,
+    meta: Supra2DriverMeta,
+    z0: B::Tensor,
+    steps: u32,
+    guidance: f32,
+    forward: F,
+    cancel: &CancelFlag,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<B::Tensor, B::Error>
+where
+    B: LayerBackend,
+    F: Supra2VelocityForward<B::Tensor, Error = B::Error>,
+{
+    let exec = backend.exec(device);
+    let driver = Supra2EulerDriver::new(backend, meta, steps, guidance, forward)?;
     let total_steps = steps as usize;
     let mut state = DriverRunState::new();
     let mut on_materialize = |_info: &DriverStepInfo, latent: &B::Tensor| -> gen_core::Result<()> {

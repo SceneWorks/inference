@@ -137,6 +137,11 @@ impl MossImageGenerator {
         spec: &LoadSpec,
         device: Device,
     ) -> gen_core::Result<Self> {
+        if spec.load_shape == LoadShape::DeferredMaterialization && !spec.adapters.is_empty() {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS DeferredMaterialization does not support runtime adapters".into(),
+            ));
+        }
         let sources = Sources::new(variant, spec)?;
         Self::from_sources(variant, sources, device)
     }
@@ -438,11 +443,16 @@ impl MossImageGenerator {
         let r = MossImageResolved::resolve(self.variant(), req)?;
         let images = inputs.validate(req, &r)?;
         checked_host_elements(req, images)?;
-        memory_strategy::check_request(req)?;
+        let mem_opts = memory_strategy::resolve_request_memory_options(&self.sources.spec, req)?;
+        if mem_opts.stream_window_size.is_some() && edit.is_some() {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS edit requests do not support block-streamed transformer execution".into(),
+            ));
+        }
         transformer::check_cancel(&req.cancel)?;
         let sources = self.selected_sources(state, r.acceleration, &req.cancel)?;
         let assets = sources.assets(r.acceleration)?;
-        let staged = self.staged(req);
+        let staged = mem_opts.stage_residency;
         let edit_assets = edit
             .map(|_| edit::EditAssets::prepare(&self.sources.spec))
             .transpose()?;
@@ -554,10 +564,23 @@ impl MossImageGenerator {
         let edit_references = edit
             .map(|e| edit::encode_references(&sources, e, &self.device, &req.cancel))
             .transpose()?;
-        if state
+        if let Some(window) = mem_opts.stream_window_size {
+            if staged {
+                on_progress(Progress::Loading(LoadPhase::Renderer));
+            }
+            transformer::check_cancel(&req.cancel)?;
+            release_then_sync(state.renderer.take(), || self.sync_device())?;
+            release_then_sync(state.backbone.take(), || self.sync_device())?;
+            state.renderer = Some(pipeline::Renderer::load_streamed(
+                &sources,
+                r.acceleration,
+                &self.device,
+                window,
+            )?);
+        } else if state
             .renderer
             .as_ref()
-            .is_none_or(|p| p.mode != r.acceleration)
+            .is_none_or(|p| p.mode != r.acceleration || p.transformer.is_streamed())
         {
             if staged {
                 on_progress(Progress::Loading(LoadPhase::Renderer));
@@ -585,28 +608,29 @@ impl MossImageGenerator {
         // Every block synchronizes for cancellation; keep its working set mapped between them.
         #[cfg(feature = "cuda")]
         let retained = candle_gen::cuda_mempool::retain(&self.device);
-        let sampled = if let (Some(edit), Some((references, _))) = (edit, edit_references.as_ref())
-        {
-            pipeline::sample_edit(
-                state.renderer.as_ref().expect("renderer loaded"),
-                req,
-                &r,
-                edit,
-                (&positive, negative.as_ref()),
-                references,
-                on_progress,
-            )?
-        } else {
-            pipeline::sample(
-                state.renderer.as_ref().expect("renderer loaded"),
-                req,
-                &r,
-                inputs,
-                &positive,
-                negative.as_ref(),
-                on_progress,
-            )?
-        };
+        let sampled = transformer::with_attention_budget(mem_opts.attn_scores_budget, || {
+            if let (Some(edit), Some((references, _))) = (edit, edit_references.as_ref()) {
+                pipeline::sample_edit(
+                    state.renderer.as_ref().expect("renderer loaded"),
+                    req,
+                    &r,
+                    edit,
+                    (&positive, negative.as_ref()),
+                    references,
+                    on_progress,
+                )
+            } else {
+                pipeline::sample(
+                    state.renderer.as_ref().expect("renderer loaded"),
+                    req,
+                    &r,
+                    inputs,
+                    &positive,
+                    negative.as_ref(),
+                    on_progress,
+                )
+            }
+        })?;
         #[cfg(feature = "cuda")]
         drop(retained);
         let mut apply_reports = state
@@ -653,6 +677,7 @@ impl MossImageGenerator {
                     state.vae.as_ref().expect("VAE loaded"),
                     &sampled.latents,
                     req,
+                    mem_opts.decode_tiling,
                     on_progress,
                 )?)
             }
@@ -969,7 +994,12 @@ impl Generator for MossImageGenerator {
         {
             return Err(gen_core::Error::Unsupported(reason));
         }
-        Ok(None)
+        memory_strategy::prepare_execution_with_device(
+            &self.sources.spec,
+            self.device.clone(),
+            &self.contract,
+            context,
+        )
     }
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         let edit_req = req
@@ -993,7 +1023,12 @@ impl Generator for MossImageGenerator {
         let r = MossImageResolved::resolve(self.variant(), req)?;
         let images = advanced.validate(req, &r)?;
         checked_host_elements(req, images)?;
-        memory_strategy::check_request(req)?;
+        let mem_opts = memory_strategy::resolve_request_memory_options(&self.sources.spec, req)?;
+        if mem_opts.stream_window_size.is_some() && edit_req.is_some() {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS edit requests do not support block-streamed transformer execution".into(),
+            ));
+        }
         let mut state = candle_gen::lock_recover(&self.state);
         self.selected_sources(&mut state, r.acceleration, &req.cancel)?
             .assets(r.acceleration)?;
@@ -1078,12 +1113,18 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
             .with_footprint(footprint_base)
             .with_snapshot_architecture(snapshot_architecture_base)
             .with_memory_runtime_facts(runtime_facts_base)
-            .with_memory(contract_base, memory_strategy::safety_check),
+            .with_memory(contract_base, memory_strategy::safety_check)
+            .with_memory_execution_registration(memory_strategy::memory_execution(
+                MossImageVariant::Base,
+            )),
         MossImageVariant::Sft => gen_core::RouteBindings::generator(descriptor_sft, load_sft)
             .with_footprint(footprint_sft)
             .with_snapshot_architecture(snapshot_architecture_sft)
             .with_memory_runtime_facts(runtime_facts_sft)
-            .with_memory(contract_sft, memory_strategy::safety_check),
+            .with_memory(contract_sft, memory_strategy::safety_check)
+            .with_memory_execution_registration(memory_strategy::memory_execution(
+                MossImageVariant::Sft,
+            )),
     };
     gen_core::RouteRecord {
         route_id: v.provider_id(),
@@ -1170,7 +1211,7 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
                 ..Default::default()
             },
             supported_family_extensions: vec![gen_core::FamilyExtensionKind::MossImage],
-            memory_contract: Some(memory_strategy::memory_contract_spec()),
+            memory_contract: Some(memory_strategy::memory_contract_spec(v)),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {

@@ -959,10 +959,14 @@ fn krea_raw_and_edit_publish_exact_request_scoped_candle_surfaces() {
             }
             declared.insert(fingerprint.clone());
             for strategy in MemoryStrategy::ALL {
-                let expected = matches!(
-                    strategy,
-                    MemoryStrategy::Resident | MemoryStrategy::StagedResidency
-                );
+                let expected = if provider_id == "krea_2_raw" {
+                    true
+                } else {
+                    matches!(
+                        strategy,
+                        MemoryStrategy::Resident | MemoryStrategy::StagedResidency
+                    )
+                };
                 assert_eq!(
                     surface.contract.capability(strategy).unwrap().support
                         == MemoryStrategySupport::Implemented,

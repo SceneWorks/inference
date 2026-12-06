@@ -300,7 +300,7 @@ fn estimate(dir: &Path, image: &Image) -> Vec<f32> {
     let req = DepthRequest {
         image: image.clone(),
         resolution: DepthResolution::Native,
-        cancel: Default::default(),
+        ..Default::default()
     };
     est.estimate(&req, &mut |_| {}).unwrap().map.values
 }

@@ -118,17 +118,15 @@ fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -
 /// single pass — not bitwise equal, since narrowing the query axis changes the GEMM `M` and so may change
 /// the f32 accumulation order (SC-15943). Only the large renders trip it. This crate does the head-merge
 /// transpose/reshape here.
-fn attention(q: &Tensor, k: &Tensor, v: &Tensor, head_dim: usize) -> Result<Tensor> {
+fn attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    head_dim: usize,
+    scores_budget: usize,
+) -> Result<Tensor> {
     let scale = (head_dim as f64).powf(-0.5);
-    let o = candle_gen::sdpa_budgeted_bhsd(
-        q,
-        k,
-        v,
-        scale,
-        None,
-        softmax_last_dim,
-        candle_gen::ATTN_SCORES_BUDGET,
-    )?; // [B,H,S,head_dim]
+    let o = candle_gen::sdpa_budgeted_bhsd(q, k, v, scale, None, softmax_last_dim, scores_budget)?; // [B,H,S,head_dim]
     candle_gen::qkv::merge_heads(&o)
 }
 
@@ -334,6 +332,7 @@ impl DoubleAttn {
         hidden: &Tensor,
         encoder: &Tensor,
         rope: &RopeTable,
+        scores_budget: usize,
     ) -> Result<(Tensor, Tensor)> {
         let (h, hd) = (self.heads, self.head_dim);
         let q = to_heads(&self.to_q.forward(hidden)?, h, hd, Some(&self.norm_q))?;
@@ -356,7 +355,7 @@ impl DoubleAttn {
         let q = rope.apply(&Tensor::cat(&[&eq, &q], 2)?)?;
         let k = rope.apply(&Tensor::cat(&[&ek, &k], 2)?)?;
         let v = Tensor::cat(&[&ev, &v], 2)?;
-        let out = attention(&q, &k, &v, hd)?; // [B, St+Si, inner]
+        let out = attention(&q, &k, &v, hd, scores_budget)?; // [B, St+Si, inner]
         let st = encoder.dim(1)?;
         let txt = out.narrow(1, 0, st)?;
         let img = out.narrow(1, st, hidden.dim(1)?)?;
@@ -412,11 +411,14 @@ impl DoubleBlock {
         encoder: &Tensor,
         temb: &Tensor,
         rope: &RopeTable,
+        scores_budget: usize,
     ) -> Result<(Tensor, Tensor)> {
         let norm_hidden = ln_modulate(hidden, &row(temb, 1)?, &row(temb, 0)?)?;
         let norm_encoder = ln_modulate(encoder, &row(temb, 7)?, &row(temb, 6)?)?;
 
-        let (attn_img, attn_txt) = self.attn.forward(&norm_hidden, &norm_encoder, rope)?;
+        let (attn_img, attn_txt) =
+            self.attn
+                .forward(&norm_hidden, &norm_encoder, rope, scores_budget)?;
 
         // image stream.
         let hidden = gated(hidden, &row(temb, 2)?, &attn_img)?;
@@ -471,7 +473,7 @@ impl SingleAttn {
         })
     }
 
-    fn forward(&self, x: &Tensor, rope: &RopeTable) -> Result<Tensor> {
+    fn forward(&self, x: &Tensor, rope: &RopeTable, scores_budget: usize) -> Result<Tensor> {
         let (q, k, v) = (
             self.to_q.forward(x)?,
             self.to_k.forward(x)?,
@@ -503,7 +505,7 @@ impl SingleAttn {
             },
             &spec,
         )?;
-        attention(&heads.q, &heads.k, &heads.v, self.head_dim)
+        attention(&heads.q, &heads.k, &heads.v, self.head_dim, scores_budget)
     }
 
     fn visit_adaptable_mut(
@@ -543,10 +545,16 @@ impl SingleBlock {
 
     /// `temb` is the 3-row modulation slice `[B,3,inner]` (shift, scale, gate). `hidden` is the joint
     /// `[text|image]` stream.
-    fn forward(&self, hidden: &Tensor, temb: &Tensor, rope: &RopeTable) -> Result<Tensor> {
+    fn forward(
+        &self,
+        hidden: &Tensor,
+        temb: &Tensor,
+        rope: &RopeTable,
+        scores_budget: usize,
+    ) -> Result<Tensor> {
         let norm_hidden = ln_modulate(hidden, &row(temb, 1)?, &row(temb, 0)?)?;
         let mlp = self.proj_mlp.forward(&norm_hidden)?.gelu()?;
-        let attn = self.attn.forward(&norm_hidden, rope)?;
+        let attn = self.attn.forward(&norm_hidden, rope, scores_budget)?;
         let proj = self
             .proj_out
             .forward(&Tensor::cat(&[&attn, &mlp], D::Minus1)?)?;
@@ -567,6 +575,14 @@ impl SingleBlock {
 
 // ============================ the transformer ============================
 
+struct StreamedChromaBlocks {
+    stack: candle_gen::block_stack::CandleBlockStack,
+    files: Vec<std::path::PathBuf>,
+    device: Device,
+    gs: usize,
+    window_size: usize,
+}
+
 pub struct ChromaTransformer {
     cfg: ChromaTransformerConfig,
     x_embedder: QLinear,
@@ -575,6 +591,7 @@ pub struct ChromaTransformer {
     approximator: Approximator,
     double_blocks: Vec<DoubleBlock>,
     single_blocks: Vec<SingleBlock>,
+    streamed_blocks: Option<StreamedChromaBlocks>,
     proj_out: QLinear,
 }
 
@@ -619,6 +636,70 @@ impl ChromaTransformer {
             approximator: Approximator::load(vb.clone(), &cfg, gs)?,
             double_blocks,
             single_blocks,
+            streamed_blocks: None,
+            proj_out: QLinear::linear_detect_gs(inner, cfg.in_channels, &vb, "proj_out", true, gs)?,
+            cfg,
+        })
+    }
+
+    /// Build a block-streamed Chroma transformer backed by [`candle_gen::block_stack::CandleBlockStack`].
+    pub fn new_streamed_gs(
+        cfg: ChromaTransformerConfig,
+        files: Vec<std::path::PathBuf>,
+        device: &Device,
+        gs: usize,
+        window_size: usize,
+    ) -> candle_gen::Result<Self> {
+        let inner = cfg.inner_dim();
+        let layout = candle_gen::block_stack::BlockStackLayout::new(
+            "chroma_dit",
+            vec![
+                candle_gen::block_stack::BlockGroupLayout::new(
+                    "transformer_blocks",
+                    "transformer_blocks.",
+                    candle_gen::block_stack::BlockGroupKind::DoubleStream,
+                    cfg.num_layers,
+                )
+                .with_streamable(true),
+                candle_gen::block_stack::BlockGroupLayout::new(
+                    "single_transformer_blocks",
+                    "single_transformer_blocks.",
+                    candle_gen::block_stack::BlockGroupKind::SingleStream,
+                    cfg.num_single_layers,
+                )
+                .with_streamable(true),
+            ],
+        );
+        let stack = candle_gen::block_stack::CandleBlockStack::new(layout)?;
+        let vb = candle_gen::mmap_var_builder(&files, DType::F32, device)?;
+        Ok(Self {
+            x_embedder: QLinear::linear_detect_gs(
+                cfg.in_channels,
+                inner,
+                &vb,
+                "x_embedder",
+                true,
+                gs,
+            )?,
+            context_embedder: QLinear::linear_detect_gs(
+                cfg.joint_attention_dim,
+                inner,
+                &vb,
+                "context_embedder",
+                true,
+                gs,
+            )?,
+            time_text_embed: TimestepTextProj::new(&cfg, device)?,
+            approximator: Approximator::load(vb.clone(), &cfg, gs)?,
+            double_blocks: Vec::new(),
+            single_blocks: Vec::new(),
+            streamed_blocks: Some(StreamedChromaBlocks {
+                stack,
+                files,
+                device: device.clone(),
+                gs,
+                window_size: window_size.max(1),
+            }),
             proj_out: QLinear::linear_detect_gs(inner, cfg.in_channels, &vb, "proj_out", true, gs)?,
             cfg,
         })
@@ -628,6 +709,11 @@ impl ChromaTransformer {
         &mut self,
         visitor: &mut dyn FnMut(&str, &mut candle_gen::quant::AdaptLinear) -> Result<()>,
     ) -> Result<()> {
+        if self.streamed_blocks.is_some() {
+            candle_gen::candle_core::bail!(
+                "chroma: runtime adapters are unsupported on a block-streamed transformer"
+            );
+        }
         visitor("x_embedder", self.x_embedder.adaptable_mut())?;
         visitor("context_embedder", self.context_embedder.adaptable_mut())?;
         self.approximator.visit_adaptable_mut(visitor)?;
@@ -653,6 +739,7 @@ impl ChromaTransformer {
     /// image latent tokens, `encoder [B, St, joint_attention_dim]` T5 embeddings, `pooled` the
     /// Approximator modulation table, `rope` the table over `cat(txt_ids, img_ids)`. Returns the
     /// predicted velocity `[B, Si, in_channels]`.
+    #[allow(dead_code)]
     pub fn forward_prepared(
         &self,
         hidden: &Tensor,
@@ -660,6 +747,27 @@ impl ChromaTransformer {
         pooled: &Tensor,
         rope: &RopeTable,
     ) -> Result<Tensor> {
+        self.forward_prepared_with_memory(
+            hidden,
+            encoder,
+            pooled,
+            rope,
+            None,
+            &candle_gen::gen_core::CancelFlag::default(),
+        )
+        .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))
+    }
+
+    pub fn forward_prepared_with_memory(
+        &self,
+        hidden: &Tensor,
+        encoder: &Tensor,
+        pooled: &Tensor,
+        rope: &RopeTable,
+        attn_scores_budget: Option<usize>,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> candle_gen::Result<Tensor> {
+        let scores_budget = attn_scores_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
         let mut hidden = self.x_embedder.forward(&hidden.to_dtype(DType::F32)?)?;
         let mut encoder = self
             .context_embedder
@@ -670,20 +778,72 @@ impl ChromaTransformer {
         let img_offset = 3 * n_single;
         let txt_offset = img_offset + 6 * self.cfg.num_layers;
 
-        for (i, block) in self.double_blocks.iter().enumerate() {
-            let img = rows(pooled, img_offset + 6 * i, 6)?;
-            let txt = rows(pooled, txt_offset + 6 * i, 6)?;
-            let temb = Tensor::cat(&[&img, &txt], 1)?; // [B,12,inner]
-            let (e, h) = block.forward(&hidden, &encoder, &temb, rope)?;
-            encoder = e;
-            hidden = h;
-        }
+        let joint = if let Some(streamed) = &self.streamed_blocks {
+            let config = candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
+            let ((enc_out, hid_out), _diag) = candle_gen::block_stack::run_streamed(
+                &streamed.stack,
+                &streamed.device,
+                0,
+                &config,
+                cancel,
+                (encoder, hidden),
+                &mut candle_gen::block_stack::NoopBlockHooks,
+                || candle_gen::mmap_var_builder(&streamed.files, DType::F32, &streamed.device),
+                |vb, idx| {
+                    Ok(DoubleBlock::load(
+                        vb.pp("transformer_blocks").pp(idx),
+                        &self.cfg,
+                        streamed.gs,
+                    )?)
+                },
+                |block, (cur_enc, cur_hid), _kv, ctx| {
+                    let i = ctx.local_index;
+                    let img = rows(pooled, img_offset + 6 * i, 6)?;
+                    let txt = rows(pooled, txt_offset + 6 * i, 6)?;
+                    let temb = Tensor::cat(&[&img, &txt], 1)?;
+                    Ok(block.forward(&cur_hid, &cur_enc, &temb, rope, scores_budget)?)
+                },
+            )?;
+            let joint_in = Tensor::cat(&[&enc_out, &hid_out], 1)?;
+            let (joint_out, _diag) = candle_gen::block_stack::run_streamed(
+                &streamed.stack,
+                &streamed.device,
+                1,
+                &config,
+                cancel,
+                joint_in,
+                &mut candle_gen::block_stack::NoopBlockHooks,
+                || candle_gen::mmap_var_builder(&streamed.files, DType::F32, &streamed.device),
+                |vb, idx| {
+                    Ok(SingleBlock::load(
+                        vb.pp("single_transformer_blocks").pp(idx),
+                        &self.cfg,
+                        streamed.gs,
+                    )?)
+                },
+                |block, cur_joint, _kv, ctx| {
+                    let temb = rows(pooled, 3 * ctx.local_index, 3)?;
+                    Ok(block.forward(&cur_joint, &temb, rope, scores_budget)?)
+                },
+            )?;
+            joint_out
+        } else {
+            for (i, block) in self.double_blocks.iter().enumerate() {
+                let img = rows(pooled, img_offset + 6 * i, 6)?;
+                let txt = rows(pooled, txt_offset + 6 * i, 6)?;
+                let temb = Tensor::cat(&[&img, &txt], 1)?; // [B,12,inner]
+                let (e, h) = block.forward(&hidden, &encoder, &temb, rope, scores_budget)?;
+                encoder = e;
+                hidden = h;
+            }
 
-        let mut joint = Tensor::cat(&[&encoder, &hidden], 1)?; // [B, St+Si, inner]
-        for (i, block) in self.single_blocks.iter().enumerate() {
-            let temb = rows(pooled, 3 * i, 3)?;
-            joint = block.forward(&joint, &temb, rope)?;
-        }
+            let mut joint = Tensor::cat(&[&encoder, &hidden], 1)?; // [B, St+Si, inner]
+            for (i, block) in self.single_blocks.iter().enumerate() {
+                let temb = rows(pooled, 3 * i, 3)?;
+                joint = block.forward(&joint, &temb, rope, scores_budget)?;
+            }
+            joint
+        };
 
         // Drop the text tokens; pruned `norm_out` (shift, scale = pooled[-2:]); proj_out.
         let si = joint.dim(1)? - st;
@@ -691,7 +851,7 @@ impl ChromaTransformer {
         let n = self.cfg.mod_index_len();
         let no = rows(pooled, n - 2, 2)?;
         let hidden = ln_modulate(&hidden, &row(&no, 1)?, &row(&no, 0)?)?;
-        self.proj_out.forward(&hidden)
+        Ok(self.proj_out.forward(&hidden)?)
     }
 }
 
@@ -777,6 +937,68 @@ mod tests {
             .to_vec1::<f32>()
             .unwrap();
         assert_eq!(r2, vec![4.0, 5.0]);
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_dit_and_chunked_attention_parity() {
+        let dev = Device::Cpu;
+        let cfg = ChromaTransformerConfig {
+            in_channels: 8,
+            num_layers: 2,
+            num_single_layers: 2,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            joint_attention_dim: 12,
+            axes_dims_rope: [4, 6, 6],
+            approximator_num_channels: 8,
+            approximator_hidden_dim: 16,
+            approximator_layers: 2,
+        };
+        let vm = candle_gen::candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let resident = ChromaTransformer::new_gs(cfg, vb, 64).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chroma_tiny.safetensors");
+        vm.save(&path).unwrap();
+
+        let streamed = ChromaTransformer::new_streamed_gs(cfg, vec![path], &dev, 64, 1).unwrap();
+        let (st, h2, w2) = (4usize, 2usize, 2usize);
+        let hidden = Tensor::randn(0f32, 0.5f32, (1, h2 * w2, cfg.in_channels), &dev).unwrap();
+        let encoder = Tensor::randn(0f32, 0.5f32, (1, st, cfg.joint_attention_dim), &dev).unwrap();
+        let t = Tensor::full(0.5f32, 1, &dev).unwrap();
+        let pooled_res = resident.pooled_temb(&t).unwrap();
+        let pooled_str = streamed.pooled_temb(&t).unwrap();
+        let rope = crate::rope::build_for(&cfg, st, h2, w2, &dev).unwrap();
+
+        let want = resident
+            .forward_prepared(&hidden, &encoder, &pooled_res, &rope)
+            .unwrap();
+        let got = streamed
+            .forward_prepared_with_memory(
+                &hidden,
+                &encoder,
+                &pooled_str,
+                &rope,
+                Some(32),
+                &candle_gen::gen_core::CancelFlag::default(),
+            )
+            .unwrap();
+        let max_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "chroma resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity");
     }
 }
 

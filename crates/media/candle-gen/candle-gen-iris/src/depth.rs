@@ -79,11 +79,14 @@ pub(crate) fn refuse_unsupported_spec(spec: &LoadSpec) -> Result<()> {
 /// selects upstream's CUDA bf16 autocast (default) or its FP32 CPU path.
 pub fn load_depth(spec: &LoadSpec) -> Result<IrisDepth> {
     refuse_unsupported_spec(spec)?;
-    // Priced from the export's tensor headers before any weight is read; a spec with no contract
-    // (a deferred materialization shape) is refused here.
     let memory_strategy = crate::memory_strategy::depth_contract(spec)?;
     let export = TaskExport::from_spec(spec, IrisTask::Depth, DEPTH_MODEL_ID)?;
-    let mut depth = load_depth_export(export, compute_dtype(spec), &candle_gen::default_device()?)?;
+    let device = candle_gen::default_device()?;
+    let mut depth = if spec.load_shape == gen_core::LoadShape::DeferredMaterialization {
+        load_depth_export_streamed(export, compute_dtype(spec), &device)?
+    } else {
+        load_depth_export(export, compute_dtype(spec), &device)?
+    };
     depth.spec = spec.clone();
     depth.memory_strategy = memory_strategy;
     Ok(depth)
@@ -91,6 +94,24 @@ pub fn load_depth(spec: &LoadSpec) -> Result<IrisDepth> {
 
 /// [`load_depth`] from an already-resolved export at an explicit compute dtype and device.
 pub fn load_depth_export(export: TaskExport, compute: DType, device: &Device) -> Result<IrisDepth> {
+    load_depth_export_inner(export, compute, device, false)
+}
+
+/// [`load_depth_export`] with block-window streaming via [`CandleBlockStack`] (`SW-7439` / OPT-12).
+pub fn load_depth_export_streamed(
+    export: TaskExport,
+    compute: DType,
+    device: &Device,
+) -> Result<IrisDepth> {
+    load_depth_export_inner(export, compute, device, true)
+}
+
+fn load_depth_export_inner(
+    export: TaskExport,
+    compute: DType,
+    device: &Device,
+    streamed: bool,
+) -> Result<IrisDepth> {
     let model = &export.config.model;
     let path = export.weights_path();
     if let Some(key) = safetensors_keys(&path)?
@@ -103,16 +124,30 @@ pub fn load_depth_export(export: TaskExport, compute: DType, device: &Device) ->
             path.display()
         )));
     }
-    let backbone = Checkpoint::open_prefixed(&path, device, BACKBONE_PREFIX)
-        .map_err(|e| Error::Msg(format!("iris: loading {}: {e}", path.display())))?;
-    let dit = IrisDiT::from_checkpoint_widened(
-        &backbone,
-        model,
-        compute,
-        device,
-        model.in_channels + DEPTH_EXTRA_INPUT_CHANNELS,
-    )?;
-    drop(backbone);
+    let dit = if streamed {
+        IrisDiT::from_checkpoint_streamed(
+            &path,
+            BACKBONE_PREFIX,
+            model,
+            compute,
+            device,
+            model.in_channels + DEPTH_EXTRA_INPUT_CHANNELS,
+            None,
+            crate::memory_strategy::DEFAULT_TRANSFORMER_WINDOW,
+        )?
+    } else {
+        let backbone = Checkpoint::open_prefixed(&path, device, BACKBONE_PREFIX)
+            .map_err(|e| Error::Msg(format!("iris: loading {}: {e}", path.display())))?;
+        let dit = IrisDiT::from_checkpoint_widened(
+            &backbone,
+            model,
+            compute,
+            device,
+            model.in_channels + DEPTH_EXTRA_INPUT_CHANNELS,
+        )?;
+        drop(backbone);
+        dit
+    };
 
     let reducer = Checkpoint::open_prefixed(&path, device, REDUCER_PREFIX)?;
     let head = reducer.pointwise_linear(model.in_channels, compute)?;
@@ -132,6 +167,9 @@ pub fn load_depth_export(export: TaskExport, compute: DType, device: &Device) ->
         DType::F32 => gen_core::Precision::Fp32,
         _ => gen_core::Precision::Bf16,
     };
+    if streamed {
+        spec.load_shape = gen_core::LoadShape::DeferredMaterialization;
+    }
     let memory_strategy = crate::memory_strategy::depth_contract(&spec)?;
     let prompt: EmptyPrompt = export.empty_prompt()?;
     let embeddings = Tensor::from_vec(prompt.embeddings, prompt.shape.to_vec(), device)?;
@@ -271,6 +309,11 @@ impl IrisDepthEstimator for IrisDepth {
         req: &DepthRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<DepthOutput> {
+        let attention_budget = crate::memory_strategy::downstream_attention_budget(
+            DEPTH_MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+        )?;
         let compute = match self.compute_dtype() {
             DType::F32 => "float32",
             _ => "bfloat16",
@@ -289,8 +332,10 @@ impl IrisDepthEstimator for IrisDepth {
             },
             on_progress,
             |input, plan| {
-                self.predict(input, plan.model_width, plan.model_height)
-                    .map_err(Into::into)
+                crate::nn::with_attention_budget(attention_budget, &req.cancel, || {
+                    self.predict(input, plan.model_width, plan.model_height)
+                })
+                .map_err(Into::into)
             },
         )
     }

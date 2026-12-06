@@ -3608,10 +3608,10 @@ mod tests {
 
         let flux3 =
             ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::KL2D_FLUX3_TILING_LAW);
-        assert!(!flux3.spatial_supported);
+        assert!(flux3.spatial_supported);
         assert_eq!(flux3.spatial_scale, 16);
-        assert_eq!(flux3.quality_class, "untiled_launch_bounded");
-        assert_eq!(flux3.decode_override, "op_launch_bounded");
+        assert_eq!(flux3.quality_class, "exact_global_norm_halo");
+        assert_eq!(flux3.decode_override, "native_codec");
 
         let wan16 =
             ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::WAN_VAE16_TILING_LAW);

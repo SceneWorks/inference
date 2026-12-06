@@ -823,12 +823,25 @@ fn architecture_facts_and_structural_cost_scale_batch_context_and_guidance() {
         c.architecture_facts.latent_channels,
         Some(s.config.latent_channels as u32)
     );
-    assert!(c.calibration.is_none());
-    assert!(c
-        .strategies
-        .iter()
-        .filter(|s| s.strategy != MemoryStrategy::Resident)
-        .all(|s| s.support == MemoryStrategySupport::Missing));
+    assert!(c.calibration.is_some());
+    for strategy in [
+        MemoryStrategy::Resident,
+        MemoryStrategy::StagedResidency,
+        MemoryStrategy::BoundedDecode,
+        MemoryStrategy::BoundedAttention,
+    ] {
+        assert_eq!(
+            c.capability(strategy).unwrap().support,
+            MemoryStrategySupport::Implemented,
+            "{strategy:?}"
+        );
+    }
+    assert_eq!(
+        c.capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
 }
 /// A published-style LoRA over every projection of the fixture transformer.
 fn published_lora(model: &Transformer, down: f32) -> Weights {
@@ -2250,4 +2263,60 @@ fn unprepared_native_loads_keep_the_ordinary_adapter_reload_fallback() {
         .try_reconfigure_adapters(&incoming, budget)
         .unwrap());
     assert!(generator.state.get_mut().unwrap().renderer.is_none());
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn resident_vs_optimized_streamed_dit_and_chunked_attention_parity() {
+    let d = fixture("fixture.json");
+    let g = geometry(&d);
+    let w = weights(&d["weights"], DType::F32);
+    let resident = Transformer::load(&w, g, None).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moss_tiny.safetensors");
+    let raw_map: HashMap<String, Tensor> = d["weights"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), tensor(v, DType::F32)))
+        .collect();
+    candle_gen::candle_core::safetensors::save(&raw_map, &path).unwrap();
+    let streamed = Transformer::load_streamed(vec![path], g, &Device::Cpu, DType::F32, 1).unwrap();
+
+    let x = tensor(&d["inputs"]["hidden_states"], DType::F32)
+        .narrow(0, 0, 1)
+        .unwrap();
+    let c = tensor(&d["inputs"]["encoder_hidden_states"], DType::F32)
+        .narrow(0, 0, 1)
+        .unwrap();
+    let mask_f: Vec<f32> =
+        serde_json::from_value(d["inputs"]["encoder_attention_mask"]["values"].clone()).unwrap();
+    let mask: Vec<u8> = mask_f[..4].iter().map(|v| *v as u8).collect();
+    let times: Vec<f32> =
+        serde_json::from_value(d["inputs"]["timestep"]["values"].clone()).unwrap();
+    let cancel = CancelFlag::default();
+
+    let want = resident
+        .forward(&x, times[0], &c, &mask, &[], &cancel)
+        .unwrap();
+    let got = crate::transformer::with_attention_budget(Some(16), || {
+        streamed.forward(&x, times[0], &c, &mask, &[], &cancel)
+    })
+    .unwrap();
+    let max_diff = (&want - &got)
+        .unwrap()
+        .abs()
+        .unwrap()
+        .max_all()
+        .unwrap()
+        .to_scalar::<f32>()
+        .unwrap();
+    assert!(
+        max_diff < 1e-5,
+        "moss_image resident vs streamed+chunked max_diff={max_diff}"
+    );
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity");
 }

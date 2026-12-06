@@ -7,8 +7,9 @@ use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
     self, LoadShape, MemoryAssetFacts, MemoryComponentKind, MemoryComponentResidency,
     MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryProviderContract,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, Precision,
-    ResidentRequestMemory, RouteMemoryRuntimeFacts, WeightsSource,
+    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, OffloadPolicy, Precision,
+    ResidentRequestMemory, RouteMemoryRuntimeFacts, RoutePidDecodeSpec, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 
 pub const PROVIDER_ID: &str = "instantid";
@@ -63,6 +64,18 @@ const INSTANTID_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::OverlayBytes,
 ];
 
+pub const DECODE_TILE_EDGE: u32 = mlx_gen_sdxl::memory_strategy::DECODE_TILE_EDGE;
+pub const DECODE_OVERLAP: u32 = mlx_gen_sdxl::memory_strategy::DECODE_OVERLAP;
+pub const DECODE_TILE_EDGES: &[u32] = mlx_gen_sdxl::memory_strategy::DECODE_TILE_EDGES;
+const INSTANTID_PUBLISHED_DECODE_EDGES: &[u32] = &[2048, 896, 768, 640, 512, 448, 384, 320, 256];
+const INSTANTID_PUBLISHED_DECODE_OVERLAPS: &[u32] = &[256, 64];
+const INSTANTID_PID_TILE_EDGES: &[u32] = &[2048];
+pub const TRANSFORMER_WINDOW_SIZES: &[u32] =
+    mlx_gen_sdxl::memory_strategy::TRANSFORMER_WINDOW_SIZES;
+pub const TRANSFORMER_WINDOW_SIZE: u32 = mlx_gen_sdxl::memory_strategy::TRANSFORMER_WINDOW_SIZE;
+const INSTANTID_TRANSFORMER_WINDOW_COMPONENTS: &[TransformerComponent] =
+    &[TransformerComponent::Dit];
+
 /// Declarative [`gen_core::RouteMemoryContractSpec`] for MLX InstantID.
 pub(crate) fn memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
     let arch = mlx_gen_sdxl::config::architecture_facts(
@@ -81,10 +94,32 @@ pub(crate) fn memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
         },
         staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
-        codec: gen_core::RouteCodecMemorySpec::Missing,
-        pid_decode: None,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: INSTANTID_PUBLISHED_DECODE_EDGES,
+            overlaps: INSTANTID_PUBLISHED_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: Some(RoutePidDecodeSpec {
+            native_tile_edges: DECODE_TILE_EDGES,
+            native_overlap: DECODE_OVERLAP,
+            pid_tile_edges: INSTANTID_PID_TILE_EDGES,
+            pid_overlap: mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32,
+        }),
         attention: gen_core::RouteAttentionMemorySpec::Missing,
-        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: INSTANTID_TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         default_engagement_exclusions: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -92,8 +127,8 @@ pub(crate) fn memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
             mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: INSTANTID_FORMULA_VARIABLES,
             include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
-            include_decode_tile_when_implemented: false,
+            include_transformer_window_when_implemented: true,
+            include_decode_tile_when_implemented: true,
             include_overlay_when_resident_overlay_present: true,
             formula_phases_override: None,
             static_resident_components: &[],
@@ -134,7 +169,7 @@ pub(crate) fn memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
             allow_external_text_encoder: true,
             allow_named_components: true,
         },
-        pinned_load_shape: Some(LoadShape::EagerMaterialization),
+        pinned_load_shape: None,
         lifecycle_phases_override: Some(&[
             gen_core::MemoryPhase::Conditioning,
             gen_core::MemoryPhase::Denoise,
@@ -160,6 +195,20 @@ pub const FACE_IP_COMPONENT_ID: &str = "instantid.face_ip_adapter.resampler_and_
 pub fn provider_contract_for_paths(
     paths: &crate::InstantIdPaths,
     tier: MemoryNumericTier,
+) -> MemoryProviderContract {
+    provider_contract_for_paths_with_load_shape(
+        paths,
+        tier,
+        OffloadPolicy::Resident,
+        LoadShape::EagerMaterialization,
+    )
+}
+
+pub fn provider_contract_for_paths_with_load_shape(
+    paths: &crate::InstantIdPaths,
+    tier: MemoryNumericTier,
+    offload_policy: OffloadPolicy,
+    load_shape: LoadShape,
 ) -> MemoryProviderContract {
     use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 
@@ -219,7 +268,12 @@ pub fn provider_contract_for_paths(
         decoder_bytes: base.vae,
         overlay_bytes,
     };
-    let spec = gen_core::LoadSpec::new(WeightsSource::Dir(paths.sdxl_base.clone()));
+    let mut spec = gen_core::LoadSpec::new(WeightsSource::Dir(paths.sdxl_base.clone()));
+    spec.precision = tier.precision;
+    spec.quantize = tier.quant;
+    spec.offload_policy = offload_policy;
+    spec.load_shape = load_shape;
+    spec.adapters = paths.adapters.clone();
     crate::registry::route_instantid()
         .derive_memory_contract_with_overrides(
             &spec,
@@ -437,7 +491,9 @@ mod tests {
                 capability.support,
                 if matches!(
                     capability.strategy,
-                    MemoryStrategy::Resident | MemoryStrategy::StagedResidency
+                    MemoryStrategy::Resident
+                        | MemoryStrategy::StagedResidency
+                        | MemoryStrategy::BoundedDecode
                 ) {
                     MemoryStrategySupport::Implemented
                 } else {
@@ -445,7 +501,7 @@ mod tests {
                 }
             );
         }
-        assert!(!contract.lifecycle.decode_tiling);
+        assert!(contract.lifecycle.decode_tiling);
         assert!(!contract.lifecycle.attention_chunking);
         assert!(!contract.lifecycle.transformer_window_materialization);
     }

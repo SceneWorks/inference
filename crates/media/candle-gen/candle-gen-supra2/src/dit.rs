@@ -11,7 +11,83 @@ use candle_gen::candle_core::{DType as CandleDType, Device, Tensor};
 use candle_gen::candle_layers::adapt::AdaptLinear;
 use candle_gen::{CandleError as Error, Result};
 use gen_core_checkpoint::supra2::Supra2Config;
-use gen_model_supra2::SupraDit as GenericSupraDit;
+use gen_model_supra2::{
+    run_block_parts_with_sdpa, SupraBlockParts, SupraDit as GenericSupraDit, SupraDitParts,
+};
+
+thread_local! {
+    static REQUEST_ATTN_SCORES_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope an explicit attention score-element budget for Candle Supra2 DiT self- and cross-attention.
+pub fn with_attention_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<usize>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REQUEST_ATTN_SCORES_BUDGET.set(self.0);
+        }
+    }
+    let clamped = budget.map(|b| b.min(candle_gen::ATTN_SCORES_BUDGET));
+    let previous = REQUEST_ATTN_SCORES_BUDGET.replace(clamped);
+    let _guard = Guard(previous);
+    f()
+}
+
+fn budgeted_or_default_sdpa(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+) -> Result<Tensor> {
+    let d = q.dim(3)?;
+    let scale = (d as f64).powf(-0.5);
+    let budget = REQUEST_ATTN_SCORES_BUDGET
+        .get()
+        .unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
+    Ok(candle_gen::sdpa_budgeted_bhsd(
+        q,
+        k,
+        v,
+        scale,
+        mask,
+        candle_gen::candle_nn::ops::softmax_last_dim,
+        budget,
+    )?)
+}
+
+fn load_block_from_vb(
+    vb: &candle_gen::candle_nn::VarBuilder<'static>,
+    i: usize,
+    config: &Supra2Config,
+) -> Result<SupraBlockParts<AdaptLinear>> {
+    let d = config.d_model;
+    let load_lin = |name: &str, shape: [usize; 2]| -> Result<AdaptLinear> {
+        let w = vb.get((shape[0], shape[1]), &format!("{name}.weight"))?;
+        let b = vb.get(shape[0], &format!("{name}.bias"))?;
+        let layer = candle_gen::candle_nn::Linear::new(w, Some(b));
+        Ok(AdaptLinear::from_dense(layer, shape[1], shape[0]))
+    };
+    let p = |s: &str| format!("blocks.{i}.{s}");
+    Ok(SupraBlockParts {
+        qkv: load_lin(&p("self_attn.qkv"), [3 * d, d])?,
+        self_proj: load_lin(&p("self_attn.proj"), [d, d])?,
+        q: load_lin(&p("cross_attn.q"), [d, d])?,
+        kv: load_lin(&p("cross_attn.kv"), [2 * d, d])?,
+        cross_proj: load_lin(&p("cross_attn.proj"), [d, d])?,
+        mlp0: load_lin(&p("mlp.0"), [config.mlp_hidden, d])?,
+        mlp2: load_lin(&p("mlp.2"), [d, config.mlp_hidden])?,
+        adaln: load_lin(&p("adaln.1"), [6 * d, d])?,
+    })
+}
+
+struct StreamedSupraBlocks {
+    stack: candle_gen::block_stack::CandleBlockStack,
+    path: std::path::PathBuf,
+    config: Supra2Config,
+    device: Device,
+    window_size: usize,
+}
 
 fn lin(w: &candle_gen::Weights, prefix: &str, shape: [usize; 2]) -> Result<AdaptLinear> {
     let layer = w.linear(prefix, true)?;
@@ -25,7 +101,10 @@ fn lin(w: &candle_gen::Weights, prefix: &str, shape: [usize; 2]) -> Result<Adapt
 }
 
 /// The Supra2 denoiser backed by [`CandleLayerBackend`].
-pub struct SupraDit(GenericSupraDit<CandleLayerBackend>);
+pub struct SupraDit {
+    inner: GenericSupraDit<CandleLayerBackend>,
+    streamed: Option<StreamedSupraBlocks>,
+}
 
 impl SupraDit {
     /// Build from upstream-keyed f32 tensors (already on the target device); every key and shape of
@@ -55,14 +134,17 @@ impl SupraDit {
         }
         let pos_embed = w.require("pos_embed")?;
         let device = pos_embed.device().clone();
-        GenericSupraDit::from_linear_loader(
+        let inner = GenericSupraDit::from_linear_loader(
             CandleLayerBackend,
             *config,
             device,
             pos_embed,
             |prefix, shape| lin(w, prefix, shape),
-        )
-        .map(Self)
+        )?;
+        Ok(Self {
+            inner,
+            streamed: None,
+        })
     }
 
     /// Load the converted bundle's `denoiser.safetensors` onto `device`, verifying the inventory.
@@ -100,17 +182,109 @@ impl SupraDit {
         Self::from_weights(&w, config)
     }
 
+    /// Streamed counterpart of [`Self::load`]: loads only the stem and final head resident on
+    /// `device` and streams all `blocks.{i}.*` transformer blocks through `CandleBlockStack`.
+    pub fn load_streamed(
+        path: &std::path::Path,
+        config: &Supra2Config,
+        device: &Device,
+        window_size: usize,
+    ) -> Result<Self> {
+        let headers = candle_gen::gen_core::safetensors_path_tensor_headers(path)?;
+        let expected = config.expected_tensors();
+        let mut unexpected: Vec<String> = headers
+            .iter()
+            .filter(|h| !expected.iter().any(|(n, _)| n == &h.name))
+            .map(|h| h.name.clone())
+            .collect();
+        if !unexpected.is_empty() {
+            unexpected.sort_unstable();
+            return Err(Error::Msg(format!(
+                "supra2: unexpected denoiser tensors {unexpected:?}"
+            )));
+        }
+        for h in &headers {
+            if h.dtype != candle_gen::gen_core::weightsmeta::Dtype::F32 {
+                return Err(Error::Msg(format!(
+                    "supra2: denoiser tensor `{}` is {:?}, expected F32",
+                    h.name, h.dtype
+                )));
+            }
+        }
+        let source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+        let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::denoiser_load_plan(),
+            "denoiser",
+            &source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| {
+                candle_gen::mmap_var_builder(&[path.to_path_buf()], CandleDType::F32, device)
+            },
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
+        let d = config.d_model;
+        let load_lin = |name: &str, shape: [usize; 2]| -> Result<AdaptLinear> {
+            let w = vb.get((shape[0], shape[1]), &format!("{name}.weight"))?;
+            let b = vb.get(shape[0], &format!("{name}.bias"))?;
+            let layer = candle_gen::candle_nn::Linear::new(w, Some(b));
+            Ok(AdaptLinear::from_dense(layer, shape[1], shape[0]))
+        };
+        let pos_embed = vb.get((1, config.num_tokens(), d), "pos_embed")?;
+        let parts = SupraDitParts {
+            config: *config,
+            device: device.clone(),
+            x_embed: load_lin("x_embed", [d, config.patch_dim()])?,
+            pos_embed,
+            t_mlp0: load_lin("t_embed.mlp.0", [d, config.freq_dim])?,
+            t_mlp2: load_lin("t_embed.mlp.2", [d, d])?,
+            ctx_proj: load_lin("ctx_proj", [d, config.ctx_dim])?,
+            blocks: Vec::new(),
+            final_linear: load_lin("final.linear", [config.patch_dim(), d])?,
+            final_adaln: load_lin("final.adaln.1", [2 * d, d])?,
+        };
+        let inner = GenericSupraDit::from_parts_streamed(CandleLayerBackend, parts)?;
+        let layout = candle_gen::block_stack::BlockStackLayout::single_group(
+            "supra2_dit",
+            candle_gen::block_stack::BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                candle_gen::block_stack::BlockGroupKind::SingleStream,
+                config.depth,
+            )
+            .with_streamable(true),
+        );
+        let stack = candle_gen::block_stack::CandleBlockStack::new(layout)?;
+        Ok(Self {
+            inner,
+            streamed: Some(StreamedSupraBlocks {
+                stack,
+                path: path.to_path_buf(),
+                config: *config,
+                device: device.clone(),
+                window_size: window_size.max(1),
+            }),
+        })
+    }
+
     pub fn config(&self) -> &Supra2Config {
-        self.0.config()
+        self.inner.config()
     }
 
     pub fn device(&self) -> &Device {
-        self.0.device()
+        self.inner.device()
     }
 
     /// Host sinusoidal features for a batch of timesteps → `[B, freq_dim]` on the model's device.
     pub fn timestep_features(&self, t: &[f32]) -> Result<Tensor> {
-        self.0.timestep_features(t)
+        self.inner.timestep_features(t)
     }
 
     /// Additive cross-attention mask `[B, 1, 1, M]` from a `0/1` text mask (`1` = attend, as
@@ -133,11 +307,64 @@ impl SupraDit {
         ctx: &Tensor,
         mask: &Tensor,
     ) -> Result<Tensor> {
-        self.0.forward(z, t_features, ctx, mask)
+        if let Some(streamed) = &self.streamed {
+            let cancel = candle_gen::gen_core::CancelFlag::new();
+            let config = candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
+            return __model_proof_output!(self.inner.forward_with_blocks(
+                z,
+                t_features,
+                ctx,
+                mask,
+                |x, cond, ctx, mask| {
+                    let (out, _diag) = candle_gen::block_stack::run_streamed(
+                        &streamed.stack,
+                        &streamed.device,
+                        0,
+                        &config,
+                        &cancel,
+                        x,
+                        &mut candle_gen::block_stack::NoopBlockHooks,
+                        || {
+                            candle_gen::mmap_var_builder(
+                                std::slice::from_ref(&streamed.path),
+                                CandleDType::F32,
+                                &streamed.device,
+                            )
+                        },
+                        |vb, idx| load_block_from_vb(vb, idx, &streamed.config),
+                        |block, cur_x, _kv, _ctx| {
+                            run_block_parts_with_sdpa(
+                                &CandleLayerBackend,
+                                block,
+                                streamed.config.num_heads,
+                                &cur_x,
+                                cond,
+                                ctx,
+                                mask,
+                                &mut budgeted_or_default_sdpa,
+                            )
+                        },
+                    )?;
+                    Ok(out)
+                }
+            ));
+        }
+        if REQUEST_ATTN_SCORES_BUDGET.get().is_some() {
+            __model_proof_output!(self.inner.forward_with_sdpa(
+                z,
+                t_features,
+                ctx,
+                mask,
+                budgeted_or_default_sdpa
+            ))
+        } else {
+            __model_proof_output!(self.inner.forward(z, t_features, ctx, mask))
+        }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn inner(&self) -> &GenericSupraDit<CandleLayerBackend> {
-        &self.0
+        &self.inner
     }
 }
 
@@ -255,5 +482,74 @@ mod supra_adaln_route_tests {
             f.len()
         );
         assert_eq!(mismatches, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_dit_and_chunked_attention_parity() {
+        let dev = Device::Cpu;
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-supra2/tests/fixtures/tiny_dit_parity.safetensors");
+        let all = candle_gen::candle_core::safetensors::load(&fixture, &dev).unwrap();
+        let mut weights = std::collections::HashMap::new();
+        for (k, v) in &all {
+            if let Some(name) = k.strip_prefix("w.") {
+                weights.insert(name.to_string(), v.clone());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("supra2_tiny_dit.safetensors");
+        candle_gen::candle_core::safetensors::save(&weights, &path).unwrap();
+
+        let cfg = Supra2Config {
+            latent_channels: 4,
+            latent_size: 16,
+            patch: 2,
+            d_model: 32,
+            depth: 2,
+            num_heads: 2,
+            mlp_hidden: 128,
+            ctx_dim: 24,
+            ctx_len: 8,
+            freq_dim: 256,
+        };
+        let resident = SupraDit::load(&path, &cfg, &dev).unwrap();
+        let streamed = SupraDit::load_streamed(&path, &cfg, &dev, 1).unwrap();
+
+        let z = &all["in.z"];
+        let t = &all["in.t"];
+        let ctx = &all["in.ctx"];
+        let mask01 = all["in.mask"]
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let mask = SupraDit::additive_mask(&mask01, 2, cfg.ctx_len, &dev).unwrap();
+        let t_vals = t.to_vec1::<f32>().unwrap();
+        let t_feat = resident.timestep_features(&t_vals).unwrap();
+
+        let want = resident.forward(z, &t_feat, ctx, &mask).unwrap();
+        let got =
+            with_attention_budget(Some(32), || streamed.forward(z, &t_feat, ctx, &mask)).unwrap();
+        let max_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "supra2 resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity");
     }
 }

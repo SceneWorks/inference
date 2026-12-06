@@ -512,6 +512,11 @@ impl CrossAttention {
         Ok(())
     }
 
+    pub(crate) fn apply_precomputed_ip(&mut self, ip_kv: Option<(Tensor, Tensor)>, ip_scale: f64) {
+        self.ip_kv = ip_kv;
+        self.ip_scale = ip_scale;
+    }
+
     /// Test-only: whether the four attention projections loaded packed (a pre-quantized MLX tier) —
     /// used to assert sc-9416 packed-detect fired on the SDXL `to_q/k/v/out.0` key layout.
     #[cfg(test)]
@@ -659,12 +664,109 @@ enum Proj {
     Linear(LoraLinear),
 }
 
+/// File-backed streaming source for [`SpatialTransformer`] blocks (`CandleBlockStack`).
+#[derive(Debug, Clone)]
+pub struct SpatialTransformerStreamSource {
+    pub files: Vec<std::path::PathBuf>,
+    pub dtype: DType,
+    pub device: candle_core::Device,
+    pub group_size: usize,
+    pub window_size: usize,
+}
+
+thread_local! {
+    static ACTIVE_SPATIAL_STREAM_SOURCE: std::cell::RefCell<
+        Option<std::sync::Arc<SpatialTransformerStreamSource>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Scope a [`SpatialTransformerStreamSource`] while constructing an SDXL-family UNet so every
+/// [`SpatialTransformer`] sub-stack defers its `BasicTransformerBlock`s to `CandleBlockStack`.
+pub fn with_spatial_transformer_stream_source<T>(
+    source: Option<std::sync::Arc<SpatialTransformerStreamSource>>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Guard(Option<std::sync::Arc<SpatialTransformerStreamSource>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE_SPATIAL_STREAM_SOURCE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = ACTIVE_SPATIAL_STREAM_SOURCE
+        .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), source));
+    let _guard = Guard(previous);
+    f()
+}
+
+#[derive(Debug, Clone)]
+struct StreamedCrossAttnIp {
+    heads: usize,
+    to_k_ip: Option<nn::Linear>,
+    to_v_ip: Option<nn::Linear>,
+    ip_scale: f64,
+    ip_kv: Option<(Tensor, Tensor)>,
+}
+
+impl StreamedCrossAttnIp {
+    fn new(heads: usize) -> Self {
+        Self {
+            heads,
+            to_k_ip: None,
+            to_v_ip: None,
+            ip_scale: 0.0,
+            ip_kv: None,
+        }
+    }
+
+    fn install_ip(&mut self, k_ip: nn::Linear, v_ip: nn::Linear) {
+        self.to_k_ip = Some(k_ip);
+        self.to_v_ip = Some(v_ip);
+        self.ip_kv = None;
+    }
+
+    fn set_ip(&mut self, tokens: Option<&Tensor>, scale: f64) -> Result<()> {
+        self.ip_scale = scale;
+        self.ip_kv = match (&self.to_k_ip, &self.to_v_ip, tokens) {
+            (Some(to_k_ip), Some(to_v_ip), Some(ip_tokens)) => {
+                let reshape = |t: Tensor| -> Result<Tensor> {
+                    let (b, seq, dim) = t.dims3()?;
+                    t.reshape((b, seq, self.heads, dim / self.heads))?
+                        .transpose(1, 2)?
+                        .reshape((b * self.heads, seq, dim / self.heads))
+                };
+                let key_ip = reshape(to_k_ip.forward(ip_tokens)?)?;
+                let value_ip = reshape(to_v_ip.forward(ip_tokens)?)?;
+                Some((key_ip, value_ip))
+            }
+            _ => None,
+        };
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct StreamedSpatialBlocks {
+    stack: candle_gen::block_stack::CandleBlockStack,
+    source: std::sync::Arc<SpatialTransformerStreamSource>,
+    prefix: String,
+    inner_dim: usize,
+    n_heads: usize,
+    d_head: usize,
+    context_dim: Option<usize>,
+    use_flash_attn: bool,
+    group_size: usize,
+    ip_states: Vec<StreamedCrossAttnIp>,
+}
+
 // Aka Transformer2DModel
 #[derive(Debug)]
 pub struct SpatialTransformer {
     norm: DenseGroupNorm,
     proj_in: Proj,
     transformer_blocks: Vec<BasicTransformerBlock>,
+    streamed_blocks: Option<StreamedSpatialBlocks>,
     proj_out: Proj,
     span: tracing::Span,
     pub config: SpatialTransformerConfig,
@@ -722,20 +824,54 @@ impl SpatialTransformer {
                 vs.pp("proj_in"),
             )?)
         };
-        let mut transformer_blocks = vec![];
+        let stream_source = ACTIVE_SPATIAL_STREAM_SOURCE.with(|cell| cell.borrow().clone());
         let vs_tb = vs.pp("transformer_blocks");
-        for index in 0..config.depth {
-            let tb = BasicTransformerBlock::new(
-                vs_tb.pp(index.to_string()),
-                inner_dim,
-                n_heads,
-                d_head,
-                config.context_dim,
-                use_flash_attn,
-                group_size,
-            )?;
-            transformer_blocks.push(tb)
-        }
+        let (transformer_blocks, streamed_blocks) = if let Some(source) = stream_source {
+            let layout = candle_gen::block_stack::BlockStackLayout::single_group(
+                "sdxl_spatial_transformer",
+                candle_gen::block_stack::BlockGroupLayout::new(
+                    "transformer_blocks",
+                    "transformer_blocks.",
+                    candle_gen::block_stack::BlockGroupKind::SingleStream,
+                    config.depth,
+                )
+                .with_streamable(true),
+            );
+            let stack = candle_gen::block_stack::CandleBlockStack::new(layout)
+                .map_err(|err| candle_core::Error::Msg(err.to_string()))?;
+            (
+                Vec::new(),
+                Some(StreamedSpatialBlocks {
+                    stack,
+                    group_size: source.group_size,
+                    source,
+                    prefix: vs_tb.prefix(),
+                    inner_dim,
+                    n_heads,
+                    d_head,
+                    context_dim: config.context_dim,
+                    use_flash_attn,
+                    ip_states: (0..config.depth)
+                        .map(|_| StreamedCrossAttnIp::new(n_heads))
+                        .collect(),
+                }),
+            )
+        } else {
+            let mut transformer_blocks = Vec::with_capacity(config.depth);
+            for index in 0..config.depth {
+                let tb = BasicTransformerBlock::new(
+                    vs_tb.pp(index.to_string()),
+                    inner_dim,
+                    n_heads,
+                    d_head,
+                    config.context_dim,
+                    use_flash_attn,
+                    group_size,
+                )?;
+                transformer_blocks.push(tb);
+            }
+            (transformer_blocks, None)
+        };
         let proj_out = if config.use_linear_projection {
             Proj::Linear(lora_linear_detect(
                 in_channels,
@@ -758,6 +894,7 @@ impl SpatialTransformer {
             norm,
             proj_in,
             transformer_blocks,
+            streamed_blocks,
             proj_out,
             span,
             config,
@@ -788,10 +925,58 @@ impl SpatialTransformer {
                 (inner_dim, p.forward(&xs)?)
             }
         };
-        let mut xs = xs;
-        for block in self.transformer_blocks.iter() {
-            xs = block.forward(&xs, context)?
-        }
+        let xs = if let Some(streamed) = &self.streamed_blocks {
+            let config =
+                candle_gen::block_stack::BlockStackConfig::windowed(streamed.source.window_size);
+            let cancel = candle_gen::gen_core::CancelFlag::default();
+            let (out, _diag) = candle_gen::block_stack::run_streamed(
+                &streamed.stack,
+                &streamed.source.device,
+                0,
+                &config,
+                &cancel,
+                xs,
+                &mut candle_gen::block_stack::NoopBlockHooks,
+                || {
+                    candle_gen::mmap_var_builder(
+                        &streamed.source.files,
+                        streamed.source.dtype,
+                        &streamed.source.device,
+                    )
+                },
+                |vb, idx| {
+                    let block_vb = if streamed.prefix.is_empty() {
+                        vb.pp(idx.to_string())
+                    } else {
+                        vb.pp(&streamed.prefix).pp(idx.to_string())
+                    };
+                    let mut block = BasicTransformerBlock::new(
+                        block_vb,
+                        streamed.inner_dim,
+                        streamed.n_heads,
+                        streamed.d_head,
+                        streamed.context_dim,
+                        streamed.use_flash_attn,
+                        streamed.group_size,
+                    )?;
+                    if let Some(ip) = streamed.ip_states.get(idx) {
+                        block
+                            .attn2
+                            .apply_precomputed_ip(ip.ip_kv.clone(), ip.ip_scale);
+                    }
+                    Ok(block)
+                },
+                |block, cur_xs, _kv, _ctx| Ok(block.forward(&cur_xs, context)?),
+            )
+            .map_err(|err| candle_core::Error::Msg(err.to_string()))?;
+            out
+        } else {
+            let mut xs = xs;
+            for block in self.transformer_blocks.iter() {
+                xs = block.forward(&xs, context)?;
+            }
+            xs
+        };
         let xs = match &self.proj_out {
             Proj::Conv2d(p) => p.forward(
                 &xs.reshape((batch, height, weight, inner_dim))?
@@ -805,6 +990,45 @@ impl SpatialTransformer {
                 .transpose(1, 2)?,
         };
         xs + residual
+    }
+
+    pub(crate) fn install_ip_from_iter<P: Into<nn::Linear>>(
+        &mut self,
+        pairs: &mut impl Iterator<Item = (P, P)>,
+    ) -> Result<()> {
+        if let Some(streamed) = &mut self.streamed_blocks {
+            for slot in &mut streamed.ip_states {
+                match pairs.next() {
+                    Some((k, v)) => slot.install_ip(k.into(), v.into()),
+                    None => {
+                        candle_core::bail!("ip_adapter: fewer K/V pairs than UNet cross-attentions")
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for block in &mut self.transformer_blocks {
+            match pairs.next() {
+                Some((k, v)) => block.attn2.install_ip(k, v),
+                None => {
+                    candle_core::bail!("ip_adapter: fewer K/V pairs than UNet cross-attentions")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_ip_all(&mut self, tokens: Option<&Tensor>, scale: f64) -> Result<()> {
+        if let Some(streamed) = &mut self.streamed_blocks {
+            for slot in &mut streamed.ip_states {
+                slot.set_ip(tokens, scale)?;
+            }
+            return Ok(());
+        }
+        for block in &mut self.transformer_blocks {
+            block.attn2.set_ip(tokens, scale)?;
+        }
+        Ok(())
     }
 
     /// Visit every adaptable projection in this transformer (sc-5165): the linear `proj_in`/`proj_out`

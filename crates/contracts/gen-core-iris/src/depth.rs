@@ -72,6 +72,9 @@ impl DepthResolution {
 pub struct DepthRequest {
     pub image: Image,
     pub resolution: DepthResolution,
+    /// Optional request-scoped memory strategy controls (e.g. bounded attention on Iris-3B depth,
+    /// `SW-7439` / OPT-12). `None` keeps the provider's default execution path.
+    pub memory: Option<gen_core::GenerationMemory>,
     pub cancel: CancelFlag,
 }
 

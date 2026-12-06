@@ -16,16 +16,15 @@ use candle_gen::gen_core::weightsmeta::{Dtype, SafetensorsTensorHeader};
 use candle_gen::gen_core::{
     self, Conditioning, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
-    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryProviderContract, MemoryResidentComponent, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
+    MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
     ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, WeightsSource,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 use candle_gen::gen_core::{MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryMode};
 use candle_gen::{CandleError, Result as CandleResult};
@@ -37,6 +36,10 @@ use sha2::{Digest, Sha256};
 pub const DECODE_OVERLAP: u32 = 64;
 // Keep the provider's bounded-decode domain in lockstep with the merged Wan z16 implementation.
 pub const DECODE_TILE_EDGES: &[u32] = &[512, 448, 384, 320, 256, 192];
+pub const ATTENTION_CHUNK_SIZE: u32 = 67_108_864;
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+const BERNINI_TRANSFORMER_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const BERNINI_TRANSFORMER_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
 const PACK_GROUP_SIZE: usize = 64;
 const STATIC_CALIBRATION: &str = "bernini-candle-registry-rv2v-v2";
 pub const ADVERTISED_GEOMETRIES: &[(u32, u32)] =
@@ -1248,38 +1251,6 @@ fn adapter_identity(
     Ok((total, format!("adapters:[{}]", identities.join(","))))
 }
 
-const BERNINI_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-];
 const BERNINI_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
 const BERNINI_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::AssetBytes,
@@ -1294,13 +1265,8 @@ const BERNINI_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
 pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: RouteMemorySurfaceUniverse::Custom(BERNINI_SURFACE_SELECTORS),
-        backend: RouteMemoryBackendSpec::CandleCuda {
-            device_residency: true,
-            host_backed_weights: RouteCudaCapabilityMode::Disabled,
-            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
-            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
-        },
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
         staged_residency: RouteStagedResidencyMode::Unsupported,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
         codec: RouteCodecMemorySpec::TilingSupported {
@@ -1313,15 +1279,28 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             absent_when_component: None,
         },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: BERNINI_TRANSFORMER_WINDOW_SIZES,
+            components: BERNINI_TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: BERNINI_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: true,
             static_resident_components: &[],
             include_decode_tile_when_implemented: false,
@@ -1936,27 +1915,97 @@ fn validate_still_request(request: &GenerationRequest) -> gen_core::Result<()> {
                     .to_owned(),
             ));
         }
-        if let Some(memory) = request.memory {
-            if memory.stage_residency || memory.chunk_attention || memory.stream_transformer_blocks
-            {
-                return Err(gen_core::Error::Unsupported(
-                    "Bernini Candle still request carries an unsupported memory mechanism"
-                        .to_owned(),
-                ));
-            }
-            if memory.tile_vae_decode {
-                validate_decode(memory.decode_tile_edge, memory.decode_overlap)?;
-            } else if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
-                return Err(gen_core::Error::Unsupported(
-                    "Bernini Candle decode parameters require bounded decode".to_owned(),
-                ));
-            }
+        if request.memory.is_some() {
+            resolve_request_memory_options("bernini", request, false)?;
         }
         return Ok(());
     }
     Err(gen_core::Error::Unsupported(
         "Bernini Candle still memory scope requires video_mode=t2i or i2i".to_owned(),
     ))
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct BerniniMemoryOptions {
+    pub(crate) decode_cap: Option<u32>,
+    pub(crate) attn_scores_budget: Option<usize>,
+    pub(crate) stream_window_size: Option<usize>,
+}
+
+pub(crate) fn resolve_request_memory_options(
+    provider_id: &str,
+    request: &GenerationRequest,
+    has_adapters: bool,
+) -> gen_core::Result<BerniniMemoryOptions> {
+    let Some(memory) = request.memory else {
+        return Ok(BerniniMemoryOptions::default());
+    };
+    if memory.stage_residency {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: staged_residency is unsupported on Bernini Candle"
+        )));
+    }
+    let decode_cap = if memory.tile_vae_decode {
+        validate_decode(memory.decode_tile_edge, memory.decode_overlap)?;
+        memory.decode_tile_edge
+    } else if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: decode parameters require tile_vae_decode=true"
+        )));
+    } else {
+        None
+    };
+    let attn_scores_budget = if memory.chunk_attention {
+        let chunk = memory.attention_chunk_size.unwrap_or(ATTENTION_CHUNK_SIZE);
+        if chunk != ATTENTION_CHUNK_SIZE {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: unsupported attention_chunk_size={chunk}; expected {ATTENTION_CHUNK_SIZE}"
+            )));
+        }
+        Some(chunk as usize)
+    } else if memory.attention_chunk_size.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: attention_chunk_size requires chunk_attention=true"
+        )));
+    } else {
+        None
+    };
+    let stream_window_size = if memory.stream_transformer_blocks {
+        if has_adapters {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: transformer block streaming does not support runtime adapters"
+            )));
+        }
+        let window = memory
+            .transformer_window_size
+            .unwrap_or(TRANSFORMER_WINDOW_SIZE);
+        if window != TRANSFORMER_WINDOW_SIZE {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: unsupported transformer_window_size={window}; expected {TRANSFORMER_WINDOW_SIZE}"
+            )));
+        }
+        if let Some(component) = memory.transformer_window_component {
+            if component != TransformerComponent::Dit {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{provider_id}: unsupported transformer_window_component={component:?}; expected Dit"
+                )));
+            }
+        }
+        Some(window as usize)
+    } else if memory.transformer_window_size.is_some()
+        || memory.transformer_window_component.is_some()
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: transformer window parameters require stream_transformer_blocks=true"
+        )));
+    } else {
+        None
+    };
+    Ok(BerniniMemoryOptions {
+        decode_cap,
+        attn_scores_budget,
+        stream_window_size,
+    })
 }
 
 fn validate_memory_request(
@@ -2032,6 +2081,9 @@ fn validate_memory_request(
         BerniniMemoryRoute::Ads2v => Some(ads2v_source_receipt(provider_id, request)?),
     };
     validate_geometry(request.width, request.height)?;
+    if request.memory.is_some() {
+        resolve_request_memory_options(provider_id, request, false)?;
+    }
     Ok(receipt)
 }
 
@@ -2698,7 +2750,7 @@ mod tests {
     }
 
     #[test]
-    fn candle_bernini_declares_missing_attention_and_transformer_rungs() {
+    fn candle_bernini_declares_attention_and_deferred_transformer_rungs() {
         let spec = LoadSpec::new(gen_core::WeightsSource::Dir("/missing".into()));
         let contract = weights_free_contract_for(crate::pipeline::MODEL_ID, &spec).unwrap();
         assert_eq!(
@@ -2713,7 +2765,7 @@ mod tests {
                 .capability(MemoryStrategy::BoundedAttention)
                 .unwrap()
                 .support,
-            MemoryStrategySupport::Missing
+            MemoryStrategySupport::Implemented
         );
         assert_eq!(
             contract
@@ -2721,6 +2773,16 @@ mod tests {
                 .unwrap()
                 .support,
             MemoryStrategySupport::Missing
+        );
+        let deferred = spec.with_load_shape(LoadShape::DeferredMaterialization);
+        let deferred_contract =
+            weights_free_contract_for(crate::pipeline::MODEL_ID, &deferred).unwrap();
+        assert_eq!(
+            deferred_contract
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Implemented
         );
     }
 

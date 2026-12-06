@@ -1358,8 +1358,39 @@ pub(crate) struct TurboReference<'a> {
 /// Three-stage renderer for snapshot and imported-file sources. All phases remain identical; only the
 /// DiT opener is selected from the optional registry primary `WeightsSource::File` instead of
 /// `root/transformer`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn render_three_stage_with_native(
+    root: &Path,
+    text_encoder_source: &gen_core::ValidatedEncoderSource,
+    native_dit: Option<&gen_core::PinnedWeightsFile>,
+    device: &Device,
+    adapters: &[AdapterSpec],
+    quantization: NativeFileQuantization,
+    req: &GenerationRequest,
+    run: &gen_core::RenderRun<'_, '_>,
+    on_progress: &mut dyn FnMut(Progress),
+    facts: &gen_core::CheckpointFactsSink,
+) -> Result<Vec<Image>> {
+    render_three_stage_with_native_route(
+        crate::KREA_2_TURBO_ID,
+        false,
+        root,
+        text_encoder_source,
+        native_dit,
+        device,
+        adapters,
+        quantization,
+        req,
+        run,
+        on_progress,
+        facts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_three_stage_with_native_route(
+    provider_id: &str,
+    raw: bool,
     root: &Path,
     text_encoder_source: &gen_core::ValidatedEncoderSource,
     native_dit: Option<&gen_core::PinnedWeightsFile>,
@@ -1398,7 +1429,19 @@ pub(crate) fn render_three_stage_with_native(
         load_text_cancelable(root, text_encoder_source, device, Some(&req.cancel))?
     };
     let context = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
-        encode_turbo_context(&text, req)
+        if raw {
+            match encode_residency(&text, true, req)? {
+                ResidencyContext::Raw {
+                    context, negative, ..
+                } => Ok(TurboContext {
+                    positive: context,
+                    negative,
+                }),
+                ResidencyContext::Turbo(ctx) => Ok(ctx),
+            }
+        } else {
+            encode_turbo_context(&text, req)
+        }
     })?;
     candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
         &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
@@ -1467,7 +1510,7 @@ pub(crate) fn render_three_stage_with_native(
         "krea/pipeline/transformer_window",
         format!("{transformer_window:?}").into(),
     );
-    let pag = resolve_pag_for_id(crate::KREA_2_TURBO_ID, req)?;
+    let pag = resolve_pag_for_id(provider_id, req)?;
     let nag_prepared = active_nag(req)
         .map(|config| -> Result<_> {
             let positive = dit.prepare_conditioning(&context.positive, req.width, req.height)?;

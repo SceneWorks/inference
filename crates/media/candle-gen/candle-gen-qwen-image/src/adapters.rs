@@ -626,53 +626,169 @@ pub fn install_additive(
     let mut matched: HashSet<String> = HashSet::new();
     let mut applied = 0usize;
     let mut skipped_keys = 0usize;
-    dit.visit_adaptable_mut(&mut |path, lin| {
-        let (out_f, in_f) = lin.base_shape();
-        if let Some(list) = pending_lora.get(path) {
-            matched.insert(path.to_string());
-            for p in list {
-                if p.a.dims()[0] != in_f || p.b.dims()[1] != out_f {
-                    skipped_keys += 1;
-                    continue;
-                }
-                lin.push_lora(p.a.to_device(&device)?, p.b.to_device(&device)?, p.scale)
-                    .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
-                applied += 1;
-                report.applied_by_spec[p.spec_index] += 1;
-            }
-        }
-        if let Some(list) = pending_lokr.get(path) {
-            matched.insert(path.to_string());
-            for p in list {
-                match LokrFactors::build(
-                    p.scale,
-                    (out_f, in_f),
-                    p.w1.as_ref(),
-                    p.w1_a.as_ref(),
-                    p.w1_b.as_ref(),
-                    p.w2.as_ref(),
-                    None, // no tucker/CP `lokr_t2` on the peft LoKr surface
-                    p.w2_a.as_ref(),
-                    p.w2_b.as_ref(),
-                )? {
-                    Some(factors) => {
-                        lin.push_lokr_structured(factors.to_device(&device)?)
+    if let Some((cfg, block_count)) = dit.streamed_block_specs() {
+        dit.visit_non_block_adaptable_mut(&mut |path, lin| {
+            let (out_f, in_f) = lin.base_shape();
+            if let Some(list) = pending_lora.get(path) {
+                matched.insert(path.to_string());
+                for p in list {
+                    if p.a.dims()[0] != in_f || p.b.dims()[1] != out_f {
+                        skipped_keys += 1;
+                        continue;
+                    }
+                    lin.push_lora(p.a.to_device(&device)?, p.b.to_device(&device)?, p.scale)
                         .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+                    applied += 1;
+                    report.applied_by_spec[p.spec_index] += 1;
+                }
+            }
+            if let Some(list) = pending_lokr.get(path) {
+                matched.insert(path.to_string());
+                for p in list {
+                    match LokrFactors::build(
+                        p.scale,
+                        (out_f, in_f),
+                        p.w1.as_ref(),
+                        p.w1_a.as_ref(),
+                        p.w1_b.as_ref(),
+                        p.w2.as_ref(),
+                        None,
+                        p.w2_a.as_ref(),
+                        p.w2_b.as_ref(),
+                    )? {
+                        Some(factors) => {
+                            lin.push_lokr_structured(factors.to_device(&device)?)
+                                .map_err(|error| {
+                                    candle_gen::candle_core::Error::Msg(error.to_string())
+                                })?;
+                            applied += 1;
+                            report.applied_by_spec[p.spec_index] += 1;
+                        }
+                        None => {
+                            return Err(CandleError::Msg(format!(
+                                "qwen edit: LoKr target `{path}` is not deferrable on a packed tier (a \
+                                 tucker/CP `lokr_t2`, or a base that does not factor as a·b × c·d) — no \
+                                 allocation-free structured form. Use the dense (bf16) tier. sc-10050."
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        let shapes = QwenTransformer::block_adaptable_shapes(&cfg);
+        let mut streamed_adapters = crate::transformer::StreamedBlockAdapters::default();
+        for block_idx in 0..block_count {
+            for (subpath, (out_f, in_f)) in shapes {
+                let path = format!("transformer_blocks.{block_idx}.{subpath}");
+                if let Some(list) = pending_lora.get(&path) {
+                    matched.insert(path.clone());
+                    for p in list {
+                        if p.a.dims()[0] != in_f || p.b.dims()[1] != out_f {
+                            skipped_keys += 1;
+                            continue;
+                        }
+                        streamed_adapters.push(
+                            block_idx,
+                            path.clone(),
+                            crate::transformer::StreamedBlockResidual::Lora {
+                                a: p.a.clone(),
+                                b: p.b.clone(),
+                                scale: p.scale,
+                            },
+                        );
                         applied += 1;
                         report.applied_by_spec[p.spec_index] += 1;
                     }
-                    None => {
-                        return Err(CandleError::Msg(format!(
-                            "qwen edit: LoKr target `{path}` is not deferrable on a packed tier (a \
-                             tucker/CP `lokr_t2`, or a base that does not factor as a·b × c·d) — no \
-                             allocation-free structured form. Use the dense (bf16) tier. sc-10050."
-                        )));
+                }
+                if let Some(list) = pending_lokr.get(&path) {
+                    matched.insert(path.clone());
+                    for p in list {
+                        match LokrFactors::build(
+                            p.scale,
+                            (out_f, in_f),
+                            p.w1.as_ref(),
+                            p.w1_a.as_ref(),
+                            p.w1_b.as_ref(),
+                            p.w2.as_ref(),
+                            None,
+                            p.w2_a.as_ref(),
+                            p.w2_b.as_ref(),
+                        )? {
+                            Some(factors) => {
+                                streamed_adapters.push(
+                                    block_idx,
+                                    path.clone(),
+                                    crate::transformer::StreamedBlockResidual::Lokr(factors),
+                                );
+                                applied += 1;
+                                report.applied_by_spec[p.spec_index] += 1;
+                            }
+                            None => {
+                                return Err(CandleError::Msg(format!(
+                                    "qwen edit: LoKr target `{path}` is not deferrable on a packed tier (a \
+                                     tucker/CP `lokr_t2`, or a base that does not factor as a·b × c·d) — no \
+                                     allocation-free structured form. Use the dense (bf16) tier. sc-10050."
+                                )));
+                            }
+                        }
                     }
                 }
             }
         }
-        Ok(())
-    })?;
+        dit.set_streamed_block_adapters(std::sync::Arc::new(streamed_adapters))?;
+    } else {
+        dit.visit_adaptable_mut(&mut |path, lin| {
+            let (out_f, in_f) = lin.base_shape();
+            if let Some(list) = pending_lora.get(path) {
+                matched.insert(path.to_string());
+                for p in list {
+                    if p.a.dims()[0] != in_f || p.b.dims()[1] != out_f {
+                        skipped_keys += 1;
+                        continue;
+                    }
+                    lin.push_lora(p.a.to_device(&device)?, p.b.to_device(&device)?, p.scale)
+                        .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+                    applied += 1;
+                    report.applied_by_spec[p.spec_index] += 1;
+                }
+            }
+            if let Some(list) = pending_lokr.get(path) {
+                matched.insert(path.to_string());
+                for p in list {
+                    match LokrFactors::build(
+                        p.scale,
+                        (out_f, in_f),
+                        p.w1.as_ref(),
+                        p.w1_a.as_ref(),
+                        p.w1_b.as_ref(),
+                        p.w2.as_ref(),
+                        None, // no tucker/CP `lokr_t2` on the peft LoKr surface
+                        p.w2_a.as_ref(),
+                        p.w2_b.as_ref(),
+                    )? {
+                        Some(factors) => {
+                            lin.push_lokr_structured(factors.to_device(&device)?)
+                                .map_err(|error| {
+                                    candle_gen::candle_core::Error::Msg(error.to_string())
+                                })?;
+                            applied += 1;
+                            report.applied_by_spec[p.spec_index] += 1;
+                        }
+                        None => {
+                            return Err(CandleError::Msg(format!(
+                                "qwen edit: LoKr target `{path}` is not deferrable on a packed tier (a \
+                                 tucker/CP `lokr_t2`, or a base that does not factor as a·b × c·d) — no \
+                                 allocation-free structured form. Use the dense (bf16) tier. sc-10050."
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
     report.applied = applied;
     report.skipped_keys += skipped_keys;
 

@@ -25,6 +25,15 @@
 //! committed compact real-weight golden derived from the same torch CPU reference dump
 //! (`tests/fixtures/supra2_real_golden.safetensors`, see `tests/real_weights.rs`).
 
+// Private opt-in model-proof plumbing; feature-OFF observers expand to the original expression.
+#[macro_use]
+#[path = "../../../../llm/test-support/model_proof.rs"]
+mod model_proof;
+const _: fn() = || {
+    let _: std::result::Result<candle_gen::candle_core::Tensor, ()> =
+        __model_proof_output!(std::result::Result::<candle_gen::candle_core::Tensor, ()>::Err(()));
+};
+
 pub mod dit;
 pub mod memory_strategy;
 pub mod model;
@@ -68,7 +77,7 @@ mod tests {
         assert!(registry
             .route_record("supra2_img")
             .and_then(|r| r.structure.memory_contract.as_ref())
-            .is_some_and(|spec| spec.resident_only));
-        assert!(registry.memory_contract_surfaces().unwrap().is_empty());
+            .is_some_and(|spec| !spec.resident_only));
+        assert_eq!(registry.memory_contract_surfaces().unwrap().len(), 4);
     }
 }

@@ -308,12 +308,11 @@ impl ChromaGenerator {
             .or(req.memory)
             .unwrap_or_default();
         candle_gen::execution::policy("chroma/lib/memory", format!("{memory:?}").into());
-        if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode, attention, and transformer residency are Missing",
-                self.descriptor.id
-            )));
-        }
+        let resolved_memory = memory_strategy::resolve_request_memory_options(
+            self.descriptor.id,
+            &memory,
+            !self.adapters.is_empty(),
+        )?;
         let pipe = Pipeline::load(
             self.variant,
             &self.root,
@@ -344,10 +343,24 @@ impl ChromaGenerator {
                 )
                 .map_err(gen_core::Error::from)?;
             }
-            pipe.render_staged_planned(req, &run, on_progress)?
+            pipe.render_staged_planned(
+                req,
+                &run,
+                resolved_memory.decode_tiling.as_ref(),
+                resolved_memory.attn_scores_budget,
+                resolved_memory.stream_window_size,
+                on_progress,
+            )?
         } else {
             let components = self.components(&pipe)?;
-            pipe.render_planned(req, &run, &components, on_progress)?
+            pipe.render_planned(
+                req,
+                &run,
+                &components,
+                resolved_memory.decode_tiling.as_ref(),
+                resolved_memory.attn_scores_budget,
+                on_progress,
+            )?
         };
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
         report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
@@ -386,11 +399,7 @@ fn validate_request_for_variant(
         )));
     }
     let memory = req.memory.unwrap_or_default();
-    if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{id}: bounded decode, attention, and transformer residency are Missing"
-        )));
-    }
+    memory_strategy::resolve_request_memory_options(id, &memory, false)?;
     if let Some(low_res) = &req.features.low_res_start {
         let sigmas = pipeline::resolved_sigmas(variant, req)?;
         low_res.resolve_for_descriptor(

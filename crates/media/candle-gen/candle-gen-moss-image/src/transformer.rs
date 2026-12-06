@@ -44,6 +44,31 @@ pub(crate) fn check_cancel(cancel: &CancelFlag) -> Result<()> {
     }
 }
 
+thread_local! {
+    static REQUEST_ATTN_SCORES_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope an explicit attention score-element budget for Candle MOSS-Image DiT attention.
+pub(crate) fn with_attention_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<usize>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REQUEST_ATTN_SCORES_BUDGET.set(self.0);
+        }
+    }
+    let clamped = budget.map(|b| b.min(candle_gen::ATTN_SCORES_BUDGET));
+    let previous = REQUEST_ATTN_SCORES_BUDGET.replace(clamped);
+    let _guard = Guard(previous);
+    f()
+}
+
+fn active_attn_scores_budget() -> usize {
+    REQUEST_ATTN_SCORES_BUDGET
+        .get()
+        .unwrap_or(candle_gen::ATTN_SCORES_BUDGET)
+}
+
 pub(super) fn ordinary_time_silu(x: &Tensor) -> Result<Tensor> {
     // Reuse the edit graph's author nn.SiLU boundary only for BF16.
     // Other dtype arithmetic remains unchanged.
@@ -108,6 +133,38 @@ struct Linear {
     edit_fused_bias: bool,
 }
 impl Linear {
+    fn load_vb(
+        vb: &candle_nn::VarBuilder<'_>,
+        name: &str,
+        input: usize,
+        output: usize,
+        bias: bool,
+    ) -> Result<Self> {
+        let weight = vb.get((output, input), &format!("{name}.weight"))?;
+        let bias = if bias {
+            Some(vb.get(output, &format!("{name}.bias"))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            base: candle_nn::Linear::new(weight, bias),
+            low_rank: None,
+            residuals: Vec::new(),
+            residuals_frozen: false,
+            low_rank_in_base_dtype: false,
+            edit_fused_bias: false,
+        })
+    }
+    fn from_weight_tensor(weight: Tensor) -> Self {
+        Self {
+            base: candle_nn::Linear::new(weight, None),
+            low_rank: None,
+            residuals: Vec::new(),
+            residuals_frozen: false,
+            low_rank_in_base_dtype: false,
+            edit_fused_bias: false,
+        }
+    }
     fn load(
         w: &Weights,
         name: &str,
@@ -307,6 +364,9 @@ impl Linear {
 #[derive(Clone)]
 struct Norm(Tensor);
 impl Norm {
+    fn load_vb(vb: &candle_nn::VarBuilder<'_>, name: &str, dim: usize) -> Result<Self> {
+        Ok(Self(vb.get(dim, &format!("{name}.weight"))?))
+    }
     fn load(w: &Weights, name: &str, dim: usize, keys: &mut BTreeSet<String>) -> Result<Self> {
         let key = format!("{name}.weight");
         let t = w.require(&key)?;
@@ -558,7 +618,7 @@ fn fused_inference_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Optio
         1.0 / (q.dim(3)? as f64).sqrt(),
         None,
         candle_nn::ops::softmax_last_dim,
-        candle_gen::ATTN_SCORES_BUDGET,
+        active_attn_scores_budget(),
     )?;
     Ok(Some(out.to_dtype(v.dtype())?))
 }
@@ -617,7 +677,7 @@ pub(crate) fn attention_with_pag(
                         candle_nn::ops::softmax_last_dim(scores)
                     }
                 },
-                candle_gen::ATTN_SCORES_BUDGET,
+                active_attn_scores_budget(),
             )?
             .to_dtype(output_dtype)?
             .transpose(1, 2)?
@@ -652,7 +712,7 @@ pub(crate) fn attention_with_pag(
             scale,
             None,
             candle_gen::attention::AttentionPlan::budgeted(
-                candle_gen::attention::attention_budget_from_usize(candle_gen::ATTN_SCORES_BUDGET),
+                candle_gen::attention::attention_budget_from_usize(active_attn_scores_budget()),
             ),
         )?;
         return Ok(out
@@ -686,7 +746,7 @@ pub(crate) fn attention_with_pag(
                 candle_nn::ops::softmax_last_dim(scores)
             }
         },
-        candle_gen::ATTN_SCORES_BUDGET,
+        active_attn_scores_budget(),
     )?;
     Ok(out
         .to_dtype(output_dtype)?
@@ -707,6 +767,20 @@ struct TextBlock {
     heads: usize,
 }
 impl TextBlock {
+    fn load_vb(vb: &candle_nn::VarBuilder<'_>, p: &str, g: Geometry) -> Result<Self> {
+        Ok(Self {
+            n1: Norm::load_vb(vb, &format!("{p}.norm1"), g.dim)?,
+            n2: Norm::load_vb(vb, &format!("{p}.norm2"), g.dim)?,
+            qn: Norm::load_vb(vb, &format!("{p}.q_norm"), g.dim / g.heads)?,
+            kn: Norm::load_vb(vb, &format!("{p}.k_norm"), g.dim / g.heads)?,
+            qkv: Linear::load_vb(vb, &format!("{p}.qkv"), g.dim, 3 * g.dim, true)?,
+            o: Linear::load_vb(vb, &format!("{p}.proj"), g.dim, g.dim, true)?,
+            gate: Linear::load_vb(vb, &format!("{p}.ffn_gate"), g.dim, g.ffn, true)?,
+            up: Linear::load_vb(vb, &format!("{p}.ffn_up"), g.dim, g.ffn, true)?,
+            down: Linear::load_vb(vb, &format!("{p}.ffn_down"), g.ffn, g.dim, true)?,
+            heads: g.heads,
+        })
+    }
     fn load(w: &Weights, p: &str, g: Geometry, keys: &mut BTreeSet<String>) -> Result<Self> {
         Ok(Self {
             n1: Norm::load(w, &format!("{p}.norm1"), g.dim, keys)?,
@@ -778,6 +852,43 @@ struct Block {
     heads: usize,
 }
 impl Block {
+    fn load_vb(vb: &candle_nn::VarBuilder<'_>, p: &str, g: Geometry) -> Result<Self> {
+        let qkv_key = format!("{p}.proj.qkv.weight");
+        let (q, k, v) = if vb.contains_tensor(&qkv_key) {
+            let fused = vb.get((3 * g.dim, g.dim), &qkv_key)?;
+            (
+                Linear::from_weight_tensor(fused.narrow(0, 0, g.dim)?.contiguous()?),
+                Linear::from_weight_tensor(fused.narrow(0, g.dim, g.dim)?.contiguous()?),
+                Linear::from_weight_tensor(fused.narrow(0, 2 * g.dim, g.dim)?.contiguous()?),
+            )
+        } else {
+            (
+                Linear::load_vb(vb, &format!("{p}.proj.q"), g.dim, g.dim, false)?,
+                Linear::load_vb(vb, &format!("{p}.proj.k"), g.dim, g.dim, false)?,
+                Linear::load_vb(vb, &format!("{p}.proj.v"), g.dim, g.dim, false)?,
+            )
+        };
+        Ok(Self {
+            projection_pack: None,
+            n1: Norm::load_vb(vb, &format!("{p}.norm1"), g.dim)?,
+            n2: Norm::load_vb(vb, &format!("{p}.norm2"), g.dim)?,
+            qn: Norm::load_vb(vb, &format!("{p}.q_norm"), g.dim / g.heads)?,
+            kn: Norm::load_vb(vb, &format!("{p}.k_norm"), g.dim / g.heads)?,
+            q,
+            k,
+            v,
+            o: Linear::load_vb(vb, &format!("{p}.proj.o"), g.dim, g.dim, false)?,
+            up_gate: Linear::load_vb(
+                vb,
+                &format!("{p}.proj.ffn_up_gate"),
+                g.dim,
+                2 * g.ffn,
+                false,
+            )?,
+            down: Linear::load_vb(vb, &format!("{p}.proj.ffn_down"), g.ffn, g.dim, false)?,
+            heads: g.heads,
+        })
+    }
     fn load(
         w: &Weights,
         p: &str,
@@ -881,6 +992,16 @@ impl Block {
 type RopeKey = (usize, usize, usize, DType);
 
 #[derive(Clone)]
+struct StreamedMossBlocks {
+    stack: Arc<candle_gen::block_stack::CandleBlockStack>,
+    paths: Vec<std::path::PathBuf>,
+    device: Device,
+    dtype: DType,
+    g: Geometry,
+    window_size: usize,
+}
+
+#[derive(Clone)]
 pub(crate) struct Transformer {
     resident_bytes: u64,
     training_context: HashMap<candle_gen::candle_core::TensorId, Tensor>,
@@ -897,6 +1018,7 @@ pub(crate) struct Transformer {
     shared: Linear,
     head: Linear,
     layers: Vec<Block>,
+    streamed: Option<StreamedMossBlocks>,
     norm: Norm,
     final_linear: Linear,
 }
@@ -1152,6 +1274,7 @@ impl Transformer {
             layers: (0..g.layers)
                 .map(|i| Block::load(w, &format!("layers.{i}"), g, adapter, &mut keys))
                 .collect::<Result<_>>()?,
+            streamed: None,
             norm: Norm::load(w, "final_norm_video", g.dim, &mut keys)?,
             final_linear: Linear::load(
                 w,
@@ -1178,6 +1301,60 @@ impl Transformer {
             )));
         }
         Ok(result)
+    }
+
+    /// Load stem/head resident and stream `layers.0..g.layers` through `CandleBlockStack`
+    /// (R4 bounded transformer residency, clean base only).
+    pub(crate) fn load_streamed(
+        paths: Vec<std::path::PathBuf>,
+        g: Geometry,
+        device: &Device,
+        dtype: DType,
+        window_size: usize,
+    ) -> Result<Self> {
+        let vb = candle_gen::mmap_var_builder(&paths, dtype, device)?;
+        let layout = candle_gen::block_stack::BlockStackLayout::single_group(
+            "moss_image_dit",
+            candle_gen::block_stack::BlockGroupLayout::new(
+                "layers",
+                "layers.",
+                candle_gen::block_stack::BlockGroupKind::SingleStream,
+                g.layers,
+            )
+            .with_streamable(true),
+        );
+        let stack = Arc::new(candle_gen::block_stack::CandleBlockStack::new(layout)?);
+        Ok(Self {
+            resident_bytes: 0,
+            training_context: HashMap::new(),
+            training_rope: Vec::new(),
+            inference_rope: Arc::default(),
+            g,
+            video: Linear::load_vb(&vb, "video_embedder", g.channels, g.dim, true)?,
+            text: Linear::load_vb(&vb, "text_embedder.proj", g.text, g.dim, true)?,
+            text_blocks: (0..2)
+                .map(|i| TextBlock::load_vb(&vb, &format!("text_embedder.blocks.{i}"), g))
+                .collect::<Result<_>>()?,
+            time1: Linear::load_vb(&vb, "time_embedding.0", g.freq, g.dim, true)?,
+            time2: Linear::load_vb(&vb, "time_embedding.2", g.dim, g.dim, true)?,
+            shared: Linear::load_vb(&vb, "shared_block_modulation", g.dim, 6 * g.dim, true)?,
+            head: Linear::load_vb(&vb, "video_head_modulation", g.dim, 2 * g.dim, true)?,
+            layers: Vec::new(),
+            streamed: Some(StreamedMossBlocks {
+                stack,
+                paths,
+                device: device.clone(),
+                dtype,
+                g,
+                window_size: window_size.max(1),
+            }),
+            norm: Norm::load_vb(&vb, "final_norm_video", g.dim)?,
+            final_linear: Linear::load_vb(&vb, "final_linear_video", g.dim, g.channels, false)?,
+        })
+    }
+
+    pub(crate) fn is_streamed(&self) -> bool {
+        self.streamed.is_some()
     }
     #[cfg(test)]
     pub(crate) fn block_stream_dtype(&self) -> Result<DType> {
@@ -1692,15 +1869,65 @@ impl Transformer {
                 check_cancel(cancel)?;
             }
             let mut y = Tensor::cat(&[video, text], 1)?;
-            for (i, block) in self.layers.iter().enumerate() {
-                check_cancel(cancel)?;
-                if !skip.contains(&(i as u32)) {
-                    let perturbed = pag_layers.contains(&(i as u32)).then_some(video_len);
-                    y = block.forward_with_pag(&y, &r, &m, perturbed)?;
-                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                        &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
-                    )?;
+            if let Some(streamed) = &self.streamed {
+                let stack_cfg =
+                    candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
+                let (out, _diag) = candle_gen::block_stack::run_streamed(
+                    &streamed.stack,
+                    &streamed.device,
+                    0,
+                    &stack_cfg,
+                    cancel,
+                    y,
+                    &mut candle_gen::block_stack::NoopBlockHooks,
+                    || {
+                        candle_gen::mmap_var_builder(
+                            &streamed.paths,
+                            streamed.dtype,
+                            &streamed.device,
+                        )
+                    },
+                    |vb, i| {
+                        if skip.contains(&(i as u32)) {
+                            Ok(None)
+                        } else {
+                            Ok(Some(Block::load_vb(
+                                vb,
+                                &format!("layers.{i}"),
+                                streamed.g,
+                            )?))
+                        }
+                    },
+                    |block, cur_y, _kv, ctx| {
+                        check_cancel(cancel)?;
+                        let next_y = if let Some(block) = block {
+                            let perturbed = pag_layers
+                                .contains(&(ctx.local_index as u32))
+                                .then_some(video_len);
+                            let out = block.forward_with_pag(&cur_y, &r, &m, perturbed)?;
+                            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                                &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
+                            )?;
+                            out
+                        } else {
+                            cur_y
+                        };
+                        check_cancel(cancel)?;
+                        Ok(next_y)
+                    },
+                )?;
+                y = out;
+            } else {
+                for (i, block) in self.layers.iter().enumerate() {
                     check_cancel(cancel)?;
+                    if !skip.contains(&(i as u32)) {
+                        let perturbed = pag_layers.contains(&(i as u32)).then_some(video_len);
+                        y = block.forward_with_pag(&y, &r, &m, perturbed)?;
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
+                        )?;
+                        check_cancel(cancel)?;
+                    }
                 }
             }
             let y = y.narrow(1, 0, video_len)?.to_dtype(self.norm.0.dtype())?;

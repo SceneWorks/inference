@@ -1214,6 +1214,85 @@ impl Krea2Transformer {
 
     /// The resident single-stream stack, exposed for control-branch injection and checkpointed
     /// training. Refuses streamed trunks with a typed error.
+    /// Execute the main single-stream block stack through [`CandleBlockStack`] (supporting both
+    /// resident and windowed-streamed `Krea2Transformer` instances) with a per-block pre-hook for
+    /// control-branch residual injection (`SW-7439` / OPT-12).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_main_blocks_with_hook<F>(
+        &self,
+        combined: Tensor,
+        tvec: &Tensor,
+        rcos: &Tensor,
+        rsin: &Tensor,
+        transformer_window: usize,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        mut pre_block: F,
+    ) -> candle_gen::Result<Tensor>
+    where
+        F: FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
+    {
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let stack_config = BlockStackConfig::resident_default();
+        let (out, _diag) = match &self.blocks {
+            TransformerBlocks::Resident(blocks) => stack.run_resident(
+                0,
+                blocks,
+                &stack_config,
+                cancel,
+                combined,
+                &mut NoopBlockHooks,
+                |blk, state, _kv, ctx| {
+                    let state = pre_block(ctx.local_index, state)?;
+                    blk.forward(&state, tvec, rcos, rsin)
+                        .map_err(candle_gen::CandleError::from)
+                },
+            )?,
+            TransformerBlocks::Streamed(weights) => {
+                let cfg = &self.cfg;
+                let dit_plan = DitPlan::baseline().with_num_layers(cfg.num_layers);
+                let streamed_cfg = stack_config
+                    .with_window(Some(transformer_window))
+                    .with_cancel_per_block(true);
+                candle_gen::block_stack::run_streamed_windows(
+                    &stack,
+                    &self.device,
+                    0,
+                    &streamed_cfg,
+                    cancel,
+                    combined,
+                    &mut NoopBlockHooks,
+                    || {
+                        weights.ensure_source_unchanged()?;
+                        Ok(std::sync::Arc::clone(weights))
+                    },
+                    |view, range| {
+                        let blocks = view.read_source_unchanged(|| {
+                            let blocks = materialize_window(view, cfg, &dit_plan, range)?;
+                            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                                &candle_gen::exec_policy::CandleExecPolicy::new(
+                                    view.device().clone(),
+                                ),
+                            )
+                            .map_err(|err| match err {
+                                candle_gen::CandleError::Candle(ce) => ce,
+                                other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                            })?;
+                            Ok(blocks)
+                        })?;
+                        Ok(blocks)
+                    },
+                    |block, state, _kv, ctx| {
+                        let state = pre_block(ctx.local_index, state)?;
+                        block
+                            .forward(&state, tvec, rcos, rsin)
+                            .map_err(candle_gen::CandleError::from)
+                    },
+                )?
+            }
+        };
+        Ok(out)
+    }
+
     pub(crate) fn blocks(&self) -> candle_gen::Result<&[SingleStreamBlock]> {
         match &self.blocks {
             TransformerBlocks::Resident(blocks) => Ok(blocks),
@@ -2128,6 +2207,43 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::streamed_trunk_is_bit_identical_to_the_resident_trunk_at_every_window");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_krea_raw_and_control_streamed_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (resident, streamed, latent, timestep, context) = streamed_pair(&tmp);
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+
+        let want = resident
+            .forward_with_memory(
+                &latent,
+                &timestep,
+                &context,
+                candle_gen::ATTN_SCORES_BUDGET,
+                DEFAULT_TRANSFORMER_WINDOW,
+                &cancel,
+            )
+            .unwrap();
+        let got = streamed
+            .forward_with_memory(&latent, &timestep, &context, 32, 1, &cancel)
+            .unwrap();
+        let max_diff = (&got - &want)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_vec0::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "krea resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_krea_raw_and_control_streamed_parity");
     }
 
     /// The parity assertion above is only worth its green if it can go red. A window that silently

@@ -746,15 +746,7 @@ impl UNet2DConditionModel {
         pairs: Vec<(P, P)>,
     ) -> Result<()> {
         let mut pairs = pairs.into_iter();
-        self.visit_cross_attn_mut(&mut |xa| match pairs.next() {
-            Some((k, v)) => {
-                xa.install_ip(k, v);
-                Ok(())
-            }
-            None => Err(candle_core::Error::Msg(
-                "ip_adapter: fewer K/V pairs than UNet cross-attentions".into(),
-            )),
-        })?;
+        self.visit_spatial_transformers_mut(&mut |st| st.install_ip_from_iter(&mut pairs))?;
         if pairs.next().is_some() {
             return Err(candle_core::Error::Msg(
                 "ip_adapter: more K/V pairs than UNet cross-attentions".into(),
@@ -767,32 +759,24 @@ impl UNet2DConditionModel {
     /// denoise, so call once per generation before the loop; `forward_instantid` then runs the decoupled
     /// branch. `None` reverts to plain SDXL.
     pub fn set_ip_context(&mut self, tokens: Option<&Tensor>, scale: f64) -> Result<()> {
-        self.visit_cross_attn_mut(&mut |xa| xa.set_ip(tokens, scale))
+        self.visit_spatial_transformers_mut(&mut |st| st.set_ip_all(tokens, scale))
     }
 
-    /// Walk every cross-attention (`attn2`) in diffusers `attn_processors` order — **down blocks, then
-    /// up blocks, then mid last** — applying `f`. This is NOT the forward order (down → mid → up): the
-    /// diffusers `attn_processors` dict follows `named_children` *registration* order, and the UNet
-    /// assigns `down_blocks`, `up_blocks`, then `mid_block`, so the mid-block cross-attns come last. The
-    /// saved `ip_adapter.{n}` indices number the pairs in exactly this order, so
-    /// [`install_ip_adapter`](Self::install_ip_adapter) (ordered pair consume) MUST match it or a
-    /// wrong-dim K/V pair lands on a block (a 640-dim pair on a 1280-dim block → matmul shape mismatch).
-    /// [`set_ip_context`](Self::set_ip_context) sets the same tokens everywhere, so it is order-agnostic.
-    fn visit_cross_attn_mut(
+    fn visit_spatial_transformers_mut(
         &mut self,
-        f: &mut dyn FnMut(&mut CrossAttention) -> Result<()>,
+        f: &mut dyn FnMut(&mut super::attention::SpatialTransformer) -> Result<()>,
     ) -> Result<()> {
         for db in self.down_blocks.iter_mut() {
             if let UNetDownBlock::CrossAttn(b) = db {
-                b.visit_cross_attn_mut(f)?;
+                b.visit_spatial_transformers_mut(f)?;
             }
         }
         for ub in self.up_blocks.iter_mut() {
             if let UNetUpBlock::CrossAttn(b) = ub {
-                b.visit_cross_attn_mut(f)?;
+                b.visit_spatial_transformers_mut(f)?;
             }
         }
-        self.mid_block.visit_cross_attn_mut(f)?;
+        self.mid_block.visit_spatial_transformers_mut(f)?;
         Ok(())
     }
 
@@ -1038,5 +1022,55 @@ mod instantid_tests {
             "no time-surface target may be reported skipped: {:?}",
             report.skipped_targets
         );
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_unet_and_chunked_attention_parity() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let resident = UNet2DConditionModel::new(vb, 4, 4, false, cfg.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sdxl_unet_tiny.safetensors");
+        vm.save(&path).unwrap();
+
+        let source = std::sync::Arc::new(super::super::attention::SpatialTransformerStreamSource {
+            files: vec![path.clone()],
+            dtype: DType::F32,
+            device: dev.clone(),
+            group_size: 64,
+            window_size: 1,
+        });
+        let streamed =
+            super::super::attention::with_spatial_transformer_stream_source(Some(source), || {
+                // SAFETY: freshly written temp safetensors owned by this test.
+                let vb_s = unsafe {
+                    VarBuilder::from_mmaped_safetensors(&[path.as_path()], DType::F32, &dev)
+                }
+                .unwrap();
+                UNet2DConditionModel::new(vb_s, 4, 4, false, cfg.clone())
+            })
+            .unwrap();
+
+        let x = Tensor::randn(0f32, 0.5f32, (1, 4, 16, 16), &dev).unwrap();
+        let ehs = Tensor::randn(0f32, 0.5f32, (1, 5, 16), &dev).unwrap();
+        let want = resident.forward(&x, 500.0, &ehs).unwrap();
+        let mem = candle_gen::gen_core::GenerationMemory {
+            chunk_attention: true,
+            attention_chunk_size: Some(64),
+            ..Default::default()
+        };
+        let got =
+            crate::with_attention_memory(Some(mem), || streamed.forward(&x, 500.0, &ehs)).unwrap();
+        let diff = maxdiff(&want, &got);
+        assert!(
+            diff < 1e-5,
+            "sdxl resident vs streamed+chunked max_diff={diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED unet::unet_2d::instantid_tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity");
     }
 }
