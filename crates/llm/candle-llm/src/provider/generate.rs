@@ -3089,7 +3089,16 @@ impl LlamaProvider {
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         match &self.model {
             Decoder::Causal(model) => self.generate_causal_batch(model, reqs, indices, on_event),
-            Decoder::Qwen35(model) => self.generate_qwen35_batch(model, reqs, indices, on_event),
+            Decoder::Qwen35(model) => {
+                // Qwen4 promises the same token stream alone and under continuous admission.
+                // CUDA throughput mode changes the reduction order with the active row count.
+                let exactness = if model.config().qwen4.is_some() && model.device().is_cuda() {
+                    crate::decode::BatchExactness::Exact
+                } else {
+                    crate::decode::BatchExactness::Throughput
+                };
+                self.generate_qwen35_batch(model, reqs, indices, on_event, exactness)
+            }
         }
     }
 
@@ -3506,12 +3515,29 @@ impl LlamaProvider {
         Some((batch_geom, prepared, results))
     }
 
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn proof_qwen4_throughput(&self, reqs: &[TextLlmRequest]) {
+        let idx: Vec<_> = (0..reqs.len()).collect();
+        let results = self.generate_qwen35_batch(
+            self.qwen35_model().unwrap(),
+            reqs,
+            &idx,
+            &mut |_, _| {},
+            crate::decode::BatchExactness::Throughput,
+        );
+        assert_eq!(results.len(), reqs.len());
+        for (_, result) in results {
+            assert_eq!(result.unwrap().0.decode.unwrap().path, "continuous");
+        }
+    }
+
     fn generate_qwen35_batch(
         &self,
         model: &Qwen35Model,
         reqs: &[TextLlmRequest],
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
+        exactness: crate::decode::BatchExactness,
     ) -> Qwen35BatchResults {
         let Some((batch_geom, prepared, mut results)) =
             self.prepare_qwen35_batch(model, reqs, indices)
@@ -3662,7 +3688,7 @@ impl LlamaProvider {
         let config = crate::decode::ContinuousConfig {
             max_batch,
             block_size: BATCH_BLOCK_SIZE,
-            exactness: crate::decode::BatchExactness::Throughput,
+            exactness,
         };
         let _progress = core_llm::install_generation_batch_progress(
             prepared.iter().map(|p| reqs[p.orig_index].progress.clone()),

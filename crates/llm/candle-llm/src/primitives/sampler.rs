@@ -332,7 +332,10 @@ pub fn sample(
     match path {
         SamplerPath::Device if params.is_plain_greedy() && allowed.is_none() => {
             note_sampler_path(path);
-            argmax_device(logits)
+            let chosen = argmax_device(logits)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            proof_rows::observe(logits, history, chosen)?;
+            Ok(chosen)
         }
         SamplerPath::Device
             if allowed.is_none()
@@ -2879,3 +2882,7 @@ mod tests {
         assert_eq!(adjusted, vec![1.5, -4.5]);
     }
 }
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+#[path = "sampler_proof_rows.rs"]
+pub(crate) mod proof_rows;

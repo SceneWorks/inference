@@ -164,28 +164,93 @@ fn run(provider: &LlamaProvider, request: &TextLlmRequest) -> (Vec<u32>, core_ll
     (ids, output.output.decode.unwrap())
 }
 
-fn runtime(provider: &LlamaProvider) -> Vec<Vec<u32>> {
+fn compare_draws(
+    label: &str,
+    cold: &[crate::primitives::sampler::proof_rows::Draw],
+    batched: &[crate::primitives::sampler::proof_rows::Draw],
+) {
+    assert!(!cold.is_empty() && !batched.is_empty());
+    let top = |logits: &[f32]| {
+        let mut ids = (0..logits.len()).collect::<Vec<_>>();
+        ids.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        (
+            ids[0],
+            logits[ids[0]],
+            ids[1],
+            logits[ids[1]],
+            logits[ids[0]] - logits[ids[1]],
+        )
+    };
+    let mut compared = 0;
+    let mut max_gap = 0f32;
+    for (step, alone) in cold.iter().enumerate() {
+        let Some(other) = batched.iter().find(|b| b.history == alone.history) else {
+            continue;
+        };
+        let gap = alone
+            .logits
+            .iter()
+            .zip(&other.logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        compared += 1;
+        max_gap = max_gap.max(gap);
+        if alone.chosen != other.chosen || step == 16 {
+            eprintln!("{label} generated position {}: same history {:?}, cold chose {} top-two (id,score,id,score,margin) {:?}; batched chose {} top-two {:?}; max logit difference {gap}", step + 1, alone.history, alone.chosen, top(&alone.logits), other.chosen, top(&other.logits));
+        }
+        if alone.chosen != other.chosen {
+            break;
+        }
+    }
+    assert!(compared > 0, "{label} had no common greedy draw histories");
+    eprintln!("{label}: {compared} matched histories, max logit difference {max_gap}");
+}
+
+fn runtime(
+    provider: &LlamaProvider,
+    tier: &str,
+    identity: Option<&str>,
+    throughput_control: bool,
+) -> Vec<Vec<u32>> {
+    use crate::primitives::sampler::proof_rows::capture;
     let requests = [
         request("one two three four five six seven eight nine"),
         request("four five three"),
     ];
-    let cold = requests
+    let (cold, cold_draws): (Vec<_>, Vec<_>) = requests
         .iter()
         .map(|req| {
             provider.clear_prefix_cache();
-            run(provider, req).0
+            capture(|| run(provider, req).0)
         })
-        .collect::<Vec<_>>();
+        .unzip();
     let before = provider.prefix_cache_stats();
     assert_eq!(run(provider, &requests[1]).0, cold[1]);
     assert!(provider.prefix_cache_stats().reused_prefix_tokens > before.reused_prefix_tokens);
     provider.clear_prefix_cache();
     let mut batched = [Vec::new(), Vec::new()];
-    let outputs = provider.generate_batch_with_execution_report(&requests, &mut |i, event| {
-        if let StreamEvent::Token { id, .. } = event {
-            batched[i].push(id);
-        }
+    let (outputs, batch_draws) = capture(|| {
+        provider.generate_batch_with_execution_report(&requests, &mut |i, event| {
+            if let StreamEvent::Token { id, .. } = event {
+                batched[i].push(id);
+            }
+        })
     });
+    let label = format!("{tier} {}", identity.unwrap_or("base"));
+    for (i, draws) in cold_draws.iter().enumerate() {
+        compare_draws(&format!("{label} exact lane {i}"), draws, &batch_draws);
+    }
+    if throughput_control {
+        provider.clear_prefix_cache();
+        let (_, rows) = capture(|| provider.proof_qwen4_throughput(&requests));
+        for (i, draws) in cold_draws.iter().enumerate() {
+            compare_draws(
+                &format!("{label} throughput control lane {i}"),
+                draws,
+                &rows,
+            );
+        }
+    }
     for (i, out) in outputs.into_iter().enumerate() {
         let out = out.unwrap();
         assert_eq!(out.output.decode.unwrap().path, "continuous");
@@ -195,7 +260,7 @@ fn runtime(provider: &LlamaProvider) -> Vec<Vec<u32>> {
                 .adapter_identity()
                 .map(|a| a.adapter_digest.as_str())
         );
-        assert_eq!(batched[i], cold[i]);
+        assert_eq!(batched[i], cold[i], "{label} continuous lane {i}");
     }
     let mut accepted = 0;
     for (i, mut req) in requests.into_iter().enumerate() {
@@ -559,7 +624,12 @@ fn qwen4_lora_peft_and_runtime_candle_cuda() {
                 _ => unreachable!(),
             }
             let current = ["short", "long"].map(|case| logits(model, &ref_data, case));
-            let tokens = runtime(&provider);
+            let tokens = runtime(
+                &provider,
+                name,
+                identity,
+                quant.is_none() && original.is_none(),
+            );
             if identity.is_some() {
                 assert!(
                     identities.insert(provider.adapter_identity().unwrap().adapter_digest.clone())
