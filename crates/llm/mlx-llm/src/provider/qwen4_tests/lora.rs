@@ -169,12 +169,29 @@ fn check_factors(model: &Qwen35Model, adapter: &ValidatedLlmAdapter, expected_co
     println!("{} actual projections: peak residual {largest_delta}, maximum factor-oracle error {worst_error}", adapter.projections.len());
 }
 
-fn digest(out: &TextLlmOutput) -> Option<&str> {
+fn digest(out: &core_llm::CompletedTextLlm) -> Option<&str> {
     out.execution
         .resolved()
         .expect("sealed provider output")
         .adapter_digest
         .as_deref()
+}
+
+fn run_identified(
+    provider: &LlamaProvider,
+    req: &TextLlmRequest,
+    identity: Option<&str>,
+) -> (TextLlmOutput, Vec<u32>) {
+    let mut ids = Vec::new();
+    let done = provider
+        .generate_with_execution_report(req, &mut |event| {
+            if let CoreEvent::Token { id, .. } = event {
+                ids.push(id);
+            }
+        })
+        .unwrap();
+    assert_eq!(digest(&done), identity);
+    (done.output, ids)
 }
 
 fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u32> {
@@ -197,8 +214,7 @@ fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u3
         .iter()
         .map(|request| {
             provider.clear_prefix_cache();
-            let (out, ids) = run(provider, request);
-            assert_eq!(digest(&out), identity);
+            let (out, ids) = run_identified(provider, request, identity);
             assert_eq!(out.decode.unwrap().prefix_hit_tokens, 0);
             assert!(!ids.is_empty());
             ids
@@ -206,7 +222,7 @@ fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u3
         .collect();
     provider.clear_prefix_cache();
     let mut tokens = [Vec::new(), Vec::new()];
-    let outputs = provider.generate_batch(&requests, &mut |index, event| {
+    let outputs = provider.generate_batch_with_execution_report(&requests, &mut |index, event| {
         if let CoreEvent::Token { id, .. } = event {
             tokens[index].push(id);
         }
@@ -214,7 +230,7 @@ fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u3
     for (slot, out) in outputs.into_iter().enumerate() {
         let out = out.unwrap();
         assert_eq!(digest(&out), identity);
-        assert_eq!(out.decode.unwrap().path, "continuous");
+        assert_eq!(out.output.decode.unwrap().path, "continuous");
         assert_eq!(tokens[slot], serial[slot]);
     }
 
@@ -224,9 +240,8 @@ fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u3
     ] {
         let first = asking(&plain, strategy);
         provider.clear_prefix_cache();
-        let (out, ids) = run(provider, &first);
+        let (out, ids) = run_identified(provider, &first, identity);
         assert_eq!(ids, serial[0]);
-        assert_eq!(digest(&out), identity);
         if strategy != Speculative::Off {
             let decode = out.decode.as_ref().unwrap();
             assert_eq!(decode.proposer, ProposerKind::Mtp);
@@ -235,10 +250,10 @@ fn isolated_requests(provider: &LlamaProvider, identity: Option<&str>) -> Vec<u3
         let mut next = first.clone();
         next.messages
             .extend([Message::assistant(&out.text), Message::user("Then what?")]);
-        let (warm, warm_ids) = run(provider, &next);
+        let (warm, warm_ids) = run_identified(provider, &next, identity);
         assert!(warm.decode.unwrap().prefix_hit_tokens > 0);
         provider.clear_prefix_cache();
-        let (cold, cold_ids) = run(provider, &asking(&next, Speculative::Off));
+        let (cold, cold_ids) = run_identified(provider, &asking(&next, Speculative::Off), identity);
         assert_eq!(cold.decode.unwrap().prefix_hit_tokens, 0);
         assert_eq!(warm_ids, cold_ids);
     }
@@ -352,6 +367,9 @@ fn qwen4_peft_tiny_parity_and_isolation() {
                 let Decoder::Qwen35(model) = &mut provider.model else {
                     unreachable!()
                 };
+                let factors = validated.as_ref().unwrap();
+                assert!(model.apply_validated_qwen_lora(factors).is_err());
+                assert_eq!(fixture.logits(model, "short"), logits[0]);
                 model.clear_qwen_lora_adapter().unwrap();
                 for (i, case) in CASES.iter().enumerate() {
                     assert_eq!(

@@ -1934,10 +1934,6 @@ impl DecoderLayer {
                     _ => unreachable!(),
                 }
             }
-            _ => Err(Error::Config(format!(
-                "unsupported adapter projection `{}`",
-                proj.peft_suffix()
-            ))),
         }
     }
 
@@ -2012,10 +2008,6 @@ impl DecoderLayer {
                     _ => unreachable!(),
                 }
             }
-            _ => Err(Error::Config(format!(
-                "unsupported adapter projection `{}`",
-                proj.peft_suffix()
-            ))),
         }
     }
 
@@ -2091,10 +2083,6 @@ impl DecoderLayer {
                     _ => unreachable!(),
                 }
             }
-            _ => Err(Error::Config(format!(
-                "unsupported adapter projection `{}`",
-                proj.peft_suffix()
-            ))),
         }
     }
 
@@ -3186,9 +3174,17 @@ impl Qwen35Model {
         weights: &Weights,
     ) -> Result<Vec<Vec<Array>>> {
         let qwen4 = self.cfg.qwen4.is_some();
-        if (qwen4 && !self.supports_qwen4_lora())
-            || (!qwen4 && (self.is_quantized() || self.resident_quant.is_some()))
-        {
+        if qwen4 && self.adapter_workspace_per_token != 0 {
+            return Err(Error::Config(
+                "clear the installed Qwen4 adapter before applying another".into(),
+            ));
+        }
+        if qwen4 && !self.supports_qwen4_lora() {
+            return Err(Error::Unsupported(
+                "Qwen4 adapters require a bf16, q4 or q8 base".into(),
+            ));
+        }
+        if !qwen4 && (self.is_quantized() || self.resident_quant.is_some()) {
             return Err(Error::Unsupported(
                 "LoRA adapter requires a dense unquantized Qwen3.5/Qwen3.8 decoder".into(),
             ));
