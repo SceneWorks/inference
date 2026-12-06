@@ -39,12 +39,15 @@ resumed from a saved prefix use the same arithmetic. This can increase time to
 first token on long, uncached prompts. Base Qwen 4 uses grouped prompt processing.
 
 The matrix carries the measured resident or mandatory-staged endpoint and the
-measured lower-memory endpoint for each build. Both cover the same chat geometry
-and distinguish the base from the adapted load. Each optimized observation records
-the capacity the guard actually tested, and the selected MTP and prefix-cache
-state. The smallest capacity observed in this campaign is a working observation
-for the stated scope. Use the runtime's live admission for other prompts, image
-sizes, simultaneous requests and machine conditions.
+measured lower-memory endpoint for each build. Both replay the same pinned chat
+fixture, ordered turns and tool rounds, and requested new-token budgets for the
+base and adapted loads. The `observed_requests` field records actual prompt and
+generated token counts for each request. These counts can vary across endpoints.
+Each optimized observation records the capacity the guard tested and the
+selected MTP and prefix-cache state. The smallest capacity observed in this
+campaign is a working observation for the stated scope. Use the runtime's live
+admission for other prompts, image sizes, simultaneous requests and machine
+conditions.
 
 ## Reproduce the terminal evidence
 
@@ -128,8 +131,11 @@ the associated tests and the two reviewed CUDA conversation proof blobs may
 differ. The verifier checks that the producer's pins, scenario and numerical
 contract are unchanged. The runtime, workflows and model fixtures are identical
 to the frozen source. The matrix records the source and verification outcome of each
-native run. When replaying the frozen campaign, only successful CUDA optimized
-runs with a pressure receipt from each load may come from the exact publication
-candidate. The reference, registered proofs and other native observations use
-the frozen commit. A new campaign can collect all evidence against one exact
-source tree and needs pressure receipts for each CUDA optimized run.
+native run. When replaying the frozen campaign, successful CUDA optimized runs
+with a pressure receipt from each load may come from the exact publication
+candidate or the pinned CUDA pressure observation revision. The release must
+descend from that revision with identical reviewed pressure proof blobs and
+changes limited to this guide, the verifier and its tests. The reference,
+registered proofs and other native observations use the frozen commit. A new
+campaign can collect all evidence against one exact source tree and needs
+pressure receipts for each CUDA optimized run.

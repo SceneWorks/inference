@@ -265,17 +265,22 @@ def scenario() -> dict:
 
 def check_chat(record: dict) -> dict:
     cases = [row for row in record["conversations"] if row["id"] == "adapted-chat"]
-    demand(len(cases) == 1 and cases[0]["error"] is None, "adapted chat did not finish")
+    demand(len(record["conversations"]) == len(cases) == 1 and cases[0]["error"] is None,
+           "adapted chat did not finish the exact conversation fixture")
     replies = cases[0]["replies"]
     rounds = [(reply["turn"], reply["round"]) for reply in replies]
     demand(rounds == [(0, 0), (0, 1), (1, 0), (2, 0)]
            and all(type(turn) is int and type(round_) is int for turn, round_ in rounds),
            "chat did not complete the expected turns and rounds in order")
     call, continuation, image, structured_reply = replies
+    budget = scenario()["conversations"][0]["max_new_tokens"]
     # Native sampling counts tool-call markup even when the parser omits it from the visible stream.
     for reply in replies:
         count, tokens = reply["sample"].get("generated_tokens"), reply["token_ids"]
         demand(type(count) is int and count > 0, "chat did not generate every turn")
+        demand(count <= budget, "chat exceeded its requested new-token budget")
+        prompt = reply["prompt_tokens"]
+        demand(type(prompt) is int and prompt > 0, "chat has no observed prompt-token count")
         demand(isinstance(tokens, list) and len(tokens) <= count
                and all(type(token) is int and 0 <= token < VOCAB_SIZE for token in tokens),
                "chat reported invalid streamed token IDs")
@@ -470,6 +475,7 @@ def observed_memory(record: dict, run: dict) -> dict:
     placement = {name: record[name] for name in CUDA_PLACEMENT_FIELDS} if record["backend"] == "candle" else {}
     if "vision_admission_probes" in record:
         placement["vision_admission_probes"] = record["vision_admission_probes"]
+    budget = scenario()["conversations"][0]["max_new_tokens"]
     return {
         "before_load_bytes": before,
         "after_load_bytes": value("device_bytes_after_load"),
@@ -483,6 +489,10 @@ def observed_memory(record: dict, run: dict) -> dict:
         "prefix_cache_budget_bytes": record["load"]["prefix_cache_bytes"],
         "cuda_graphs": record["load"].get("cuda_graphs"),
         "requests": [
+            {"turn": reply["turn"], "round": reply["round"], "max_new_tokens": budget}
+            for reply in replies
+        ],
+        "observed_requests": [
             {"turn": reply["turn"], "round": reply["round"],
              "prompt_tokens": reply["prompt_tokens"], "generated_tokens": reply["sample"]["generated_tokens"]}
             for reply in replies
@@ -731,6 +741,10 @@ VERIFIER_REPLAY_PATHS = {
 }
 VERIFIER_REPLAY_SCOPE = "qwen4-verifier-only"
 CUDA_PRESSURE_SCOPE = "qwen4-verifier-and-cuda-anchor"
+CUDA_PRESSURE_OBSERVATION_SOURCE = "b721608f1b1a5ddad45abdb3ef01f4feda0623d9"
+CUDA_PRESSURE_REPLAY_PATHS = {
+    "docs/guide/qwen4-lora-serving.md", "scripts/release/qwen4_lora.py", "scripts/tests/test_qwen4_lora.py",
+}
 CUDA_PRESSURE_PROOF_BLOBS = {
     "crates/contracts/core-llm/core-llm-testkit/src/conversations.rs": "5c93fececda5991ada3804fe3fb19ec7886f191f",
     "crates/llm/candle-llm/examples/run_conversations.rs": "1ca65a7c1fd30a9fbad8e9f0c2a6a4916eea6cd6",
@@ -781,12 +795,14 @@ def producer_contract(source_code: str) -> list[str]:
         "check_cuda_placements", "git", "source_closure", "matrix_decisions", "producer_contract", "actions_jobs",
         "actions_job_errors", "failed_verifier_job", "legacy_chat_error", "matches_legacy_receipt",
         "verify_cuda_vision_pressure", "native_source",
+        "changed_paths", "pressure_source_closure",
     }
     verifier_constants = {
         "CUDA_PLACEMENT_FIELDS", "VERIFIER_REPLAY_SOURCE", "VERIFIER_REPLAY_PATHS", "VERIFIER_REPLAY_SCOPE",
         "QWEN4_PROFILES", "QWEN4_JOBS", "QWEN4_BUILD_STEP", "QWEN4_UPLOAD_STEP", "VISIBLE_TOKEN_ERROR",
         "FIRST_TURN_THINKING_ERROR", "CUDA_PLACEMENT_ERROR", "VERIFIER_REPLAY_ERRORS",
         "CUDA_PRESSURE_SCOPE", "CUDA_PRESSURE_PROOF_BLOBS",
+        "CUDA_PRESSURE_OBSERVATION_SOURCE", "CUDA_PRESSURE_REPLAY_PATHS",
     }
     nodes = []
     seen = set()
@@ -809,24 +825,42 @@ def producer_contract(source_code: str) -> list[str]:
     return [ast.dump(node) for node in nodes]
 
 
+def changed_paths(observed: str, candidate: str) -> list[str]:
+    return sorted(filter(None, git("diff", "--name-only", "--no-renames", "-z", observed, candidate, "--").split("\0")))
+
+
+def pressure_source_closure(candidate: str) -> dict:
+    observed = CUDA_PRESSURE_OBSERVATION_SOURCE
+    demand(git("merge-base", observed, candidate) == observed,
+           "candidate does not descend from the pinned CUDA pressure observation source")
+    changed = changed_paths(observed, candidate)
+    demand(set(changed) <= CUDA_PRESSURE_REPLAY_PATHS,
+           f"candidate changed files outside the approved CUDA pressure replay paths: {changed}")
+    proof_paths = CUDA_PRESSURE_PROOF_BLOBS.keys()
+    expected_blobs = list(CUDA_PRESSURE_PROOF_BLOBS.values())
+    for source_sha in (observed, candidate):
+        actual_blobs = git("rev-parse", *(f"{source_sha}:{path}" for path in proof_paths)).splitlines()
+        demand(actual_blobs == expected_blobs, "CUDA pressure proof files differ from the reviewed Git blobs")
+    return {"source_sha": observed, "source_tree": git("rev-parse", f"{observed}^{{tree}}"), "changed_paths": changed}
+
+
 def source_closure(observed: str, candidate: str) -> dict:
     demand(SHA.fullmatch(observed) and SHA.fullmatch(candidate), "invalid qualification or candidate source")
     observed_tree, publication_tree = git("rev-parse", f"{observed}^{{tree}}", f"{candidate}^{{tree}}").splitlines()
     changed = []
     scope = "exact-tree"
+    pressure_observation = None
     if observed_tree != publication_tree:
         demand(observed == VERIFIER_REPLAY_SOURCE and git("merge-base", observed, candidate) == observed,
                "candidate source differs from what was measured outside the reviewed verifier replay ancestry")
-        changed = sorted(filter(None, git("diff", "--name-only", "--no-renames", "-z", observed, candidate, "--").split("\0")))
+        changed = changed_paths(observed, candidate)
         proof_paths = CUDA_PRESSURE_PROOF_BLOBS.keys()
         demand(changed and set(changed) <= VERIFIER_REPLAY_PATHS | proof_paths,
                f"candidate source differs from what was measured outside the approved verifier paths: {changed}")
         pressure_paths = set(changed) & proof_paths
         if pressure_paths:
             demand(pressure_paths == proof_paths, "candidate CUDA pressure source must contain both reviewed proof paths")
-            candidate_blobs = git("rev-parse", *(f"{candidate}:{path}" for path in proof_paths)).splitlines()
-            demand(candidate_blobs == list(CUDA_PRESSURE_PROOF_BLOBS.values()),
-                   "candidate CUDA pressure proof files differ from the reviewed Git blobs")
+            pressure_observation = pressure_source_closure(candidate)
         verifier = "scripts/release/qwen4_lora.py"
         if verifier in changed:
             demand(producer_contract(git("show", f"{observed}:{verifier}"))
@@ -834,7 +868,8 @@ def source_closure(observed: str, candidate: str) -> dict:
                    "candidate source changed the frozen Qwen 4 producer or numerical contract")
         scope = CUDA_PRESSURE_SCOPE if pressure_paths else VERIFIER_REPLAY_SCOPE
     return {"scope": scope, "observed_source_sha": observed, "observed_tree": observed_tree,
-            "candidate_source_sha": candidate, "publication_tree": publication_tree, "changed_paths": changed}
+            "candidate_source_sha": candidate, "publication_tree": publication_tree, "changed_paths": changed,
+            **({"pressure_observation": pressure_observation} if pressure_observation else {})}
 
 
 def actions_jobs(run_id: int, attempt: int) -> list[dict]:
@@ -950,19 +985,28 @@ def legacy_chat_error(record: dict) -> str | None:
 
 
 def matches_legacy_receipt(expected: dict, actual: dict, directory: Path) -> bool:
+    observed = actual["source_sha"]
+    if observed not in (VERIFIER_REPLAY_SOURCE, CUDA_PRESSURE_OBSERVATION_SOURCE):
+        return False
     for case, filename in (("base", "lora-base-record.json"), ("adapted", "record.json")):
         raw = load(directory / filename)
-        visible_counts = [len(reply["token_ids"]) for conversation in raw["conversations"]
-                          for reply in conversation["replies"]]
-        archived, current = expected["memory"][case]["requests"], actual["memory"][case]["requests"]
-        demand(len(visible_counts) == len(archived) == len(current), "legacy request geometry has missing rows")
-        if archived != [request | {"generated_tokens": count} for request, count in zip(current, visible_counts)]:
+        archived = expected["memory"][case]
+        current = actual["memory"][case]
+        original = current["observed_requests"]
+        if observed == VERIFIER_REPLAY_SOURCE:
+            visible_counts = [len(reply["token_ids"]) for conversation in raw["conversations"]
+                              for reply in conversation["replies"]]
+            original = [request | {"generated_tokens": count}
+                        for request, count in zip(original, visible_counts, strict=True)]
+        if ("observed_requests" in archived or archived["requests"] != original
+                or any(type(value) is not int for request in archived["requests"] for value in request.values())):
             return False
-        expected["memory"][case]["requests"] = current
-        if actual["backend"] == "candle":
+        archived["requests"] = current["requests"]
+        archived["observed_requests"] = current["observed_requests"]
+        if actual["backend"] == "candle" and observed == VERIFIER_REPLAY_SOURCE:
             for name in CUDA_PLACEMENT_FIELDS:
-                if name not in expected["memory"][case]:
-                    expected["memory"][case][name] = raw[name]
+                if name not in archived:
+                    archived[name] = raw[name]
     return expected == actual
 
 
@@ -985,9 +1029,12 @@ def require_bound_native(directory: Path, identity: dict, source_sha: str, dispo
     if disposition["github_conclusion"] == "success":
         expected = load(path)
         if expected != actual:
-            demand(verifier_replay and matches_legacy_receipt(expected, actual, directory),
+            pressure_replay = pressure_required and source_sha == CUDA_PRESSURE_OBSERVATION_SOURCE
+            frozen_replay = verifier_replay and source_sha == VERIFIER_REPLAY_SOURCE
+            demand((pressure_replay or frozen_replay) and matches_legacy_receipt(expected, actual, directory),
                    "native receipt does not reproduce")
-            disposition = disposition | {"verification": "replayed_archived_observations"}
+            verification = "replayed_native_cuda_pressure" if pressure_replay else "replayed_archived_observations"
+            disposition = disposition | {"verification": verification}
     else:
         demand(verifier_replay and disposition["verification"] == "replayed_legacy_verifier_failure" and not path.exists(),
                "an unknown failed native workflow cannot supply qualification evidence")
@@ -1030,8 +1077,10 @@ def native_source(directory: Path, source_sha: str, closure: dict) -> tuple[str,
     plan = load(directory / "plan.json")["lora"]
     route = plan["route"]
     cuda_optimized = route == "candle" and plan["optimized_anchor"] is True
+    pressure_observation = closure.get("pressure_observation", {})
     demand(observed == source_sha or (cuda_optimized and closure["scope"] == CUDA_PRESSURE_SCOPE
-           and observed == closure["candidate_source_sha"]),
+           and (observed == closure["candidate_source_sha"]
+                or observed == pressure_observation.get("source_sha") == CUDA_PRESSURE_OBSERVATION_SOURCE)),
            "only the exact publication candidate can supply a fresh CUDA optimized observation")
     return route, observed, cuda_optimized and observed != VERIFIER_REPLAY_SOURCE
 
@@ -1161,7 +1210,8 @@ def check_published_source(matrix_path: Path) -> None:
     recorded = matrix_document["source_closure"]
     candidate = source_closure(measured, recorded["candidate_source_sha"])
     publication = source_closure(measured, target["sha"])
-    demand(candidate == recorded and candidate["publication_tree"] == publication["publication_tree"],
+    demand(candidate == recorded and candidate["publication_tree"] == publication["publication_tree"]
+           and candidate.get("pressure_observation") == publication.get("pressure_observation"),
            "published runtime tree differs from the verified matrix candidate")
     print(f"{tag} at {target['sha']} binds the verified tree to observations at {measured} "
           f"under {publication['scope']}.")
