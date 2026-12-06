@@ -31,7 +31,10 @@ pub mod step;
 pub mod step_profile;
 pub mod stream;
 
-pub use batch::{generate_batch, BatchRequest};
+pub use batch::{
+    generate_batch, generate_embeds_batch, generate_embeds_batch_with_cancels, BatchRequest,
+    BatchedEmbedsOutcome, EmbedsBatchRequest,
+};
 pub use block_draft::{BlockDraftProposer, TappedQwen35};
 pub use cancel::CancelFlag;
 pub use continuous::{
