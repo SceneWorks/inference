@@ -13,8 +13,9 @@
 //!   ([`check_generation_budget`]); a longer request is an error, never an implicit truncation,
 //!   window or re-prefill. The KV cache is sized to exactly `prefix + max_tokens` positions and
 //!   positions are the cache slots `0, 1, 2, …`.
-//! * With guidance (`scale != 1`) the negative prefix gets its own cache; every step runs both
-//!   branches and samples from `uncond + scale · (cond − uncond)` in the model dtype.
+//! * With guidance (`scale != 1`) the negative prefix gets its own cache; every decode step runs
+//!   both branches in a single batched `[2, 1, hidden]` AR forward reusing both existing caches
+//!   and samples from `uncond + scale · (cond − uncond)` in the model dtype.
 //! * A step shapes the row with [`distribution`], draws (or takes the argmax), reports
 //!   the token (end id included) to the observer, and stops on the phase's end id. Otherwise the
 //!   token is fed back — except after the last budgeted step, which runs no forward.
@@ -165,13 +166,38 @@ fn host_row(logits: &candle_audio::candle_core::Tensor) -> gen_core::Result<Vec<
         .to_dtype(DType::F32)
         .and_then(|t| t.to_vec1::<f32>())
         .map_err(backend("logits"))?;
+    check_finite_row(&row)?;
+    Ok(row)
+}
+
+fn check_finite_row(row: &[f32]) -> gen_core::Result<()> {
     if let Some(i) = row.iter().position(|x| !x.is_finite()) {
         return Err(gen_core::Error::Msg(format!(
             "YuE2 produced a non-finite logit ({}) at id {i}",
             row[i]
         )));
     }
-    Ok(row)
+    Ok(())
+}
+
+/// Transfer `[2, vocab]` batched CFG logits to the host in a single sync and split into
+/// `(conditional, unconditional)`, checking finiteness of every entry.
+fn host_rows(logits: &candle_audio::candle_core::Tensor) -> gen_core::Result<(Vec<f32>, Vec<f32>)> {
+    let (batch, vocab) = logits.dims2().map_err(backend("logits"))?;
+    if batch != 2 {
+        return Err(gen_core::Error::Msg(format!(
+            "YuE2 expected [2, vocab] CFG logits, got [{batch}, {vocab}]"
+        )));
+    }
+    let mut conditional = logits
+        .to_dtype(DType::F32)
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(backend("logits"))?;
+    let unconditional = conditional.split_off(vocab);
+    check_finite_row(&conditional)?;
+    check_finite_row(&unconditional)?;
+    Ok((conditional, unconditional))
 }
 
 /// Run one autoregressive decode (see the module docs). `rng` supplies one uniform per stochastic
@@ -276,9 +302,13 @@ pub fn decode_tokens(
         }
         history.push(token);
         if step + 1 < budget {
-            conditional = host_row(&lm.decode(token, &mut positive)?)?;
             if let Some((unconditional, cache)) = negative.as_mut() {
-                *unconditional = host_row(&lm.decode(token, cache)?)?;
+                let (cond_row, uncond_row) =
+                    host_rows(&lm.decode_cfg(token, &mut positive, cache)?)?;
+                conditional = cond_row;
+                *unconditional = uncond_row;
+            } else {
+                conditional = host_row(&lm.decode(token, &mut positive)?)?;
             }
         }
     }
@@ -1130,5 +1160,157 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED generate::tests::symbolic_plan_drives_both_stages_end_to_end");
+    }
+
+    #[test]
+    fn host_rows_splits_batched_logits_and_checks_finiteness() {
+        use candle_audio::candle_core::{Device, Tensor};
+
+        let paired = Tensor::from_vec(
+            vec![1.0f32, -2.5, 3.25, 0.0, -4.0, 5.5, 0.5, 9.0],
+            (2, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let (cond, uncond) = host_rows(&paired).unwrap();
+        assert_eq!(cond, vec![1.0, -2.5, 3.25, 0.0]);
+        assert_eq!(uncond, vec![-4.0, 5.5, 0.5, 9.0]);
+        assert_eq!(
+            cond,
+            host_row(&paired.narrow(0, 0, 1).unwrap().flatten_all().unwrap()).unwrap()
+        );
+        assert_eq!(
+            uncond,
+            host_row(&paired.narrow(0, 1, 1).unwrap().flatten_all().unwrap()).unwrap()
+        );
+
+        let wrong_batch = Tensor::zeros((1, 4), DType::F32, &Device::Cpu).unwrap();
+        assert!(host_rows(&wrong_batch).is_err());
+
+        let nan_pos = Tensor::from_vec(
+            vec![1.0f32, f32::NAN, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            (2, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let err = host_rows(&nan_pos).unwrap_err().to_string();
+        assert!(err.contains("at id 1"), "{err}");
+
+        let inf_neg = Tensor::from_vec(
+            vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, f32::INFINITY, 8.0],
+            (2, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let err = host_rows(&inf_neg).unwrap_err().to_string();
+        assert!(err.contains("at id 2"), "{err}");
+    }
+
+    /// `decode_tokens` under CFG runs batched `[2, 1, H]` decode steps reusing the two existing
+    /// `positive` / `negative` caches and matches an explicit sequential `2×B=1` decode loop in
+    /// tokens and logits while halving AR projection calls per decode step. Non-CFG (`None` or
+    /// `scale == 1.0`) keeps single-branch `B=1` execution unchanged.
+    #[test]
+    #[ignore = "model inference; explicit model workflow only"]
+    fn cfg_decode_tokens_matches_sequential_two_branch_reference() {
+        let lm = synthetic::model(MotPaths::Ar);
+        let projs_per_forward = 7 * lm.config().num_hidden_layers + 1;
+        let budget = 5usize;
+        let sampling = greedy(budget as i64);
+        let negative = [EOD, 77, 78, MUSIC_START];
+        let scale = 2.5f64;
+
+        // Batched production path via `decode_tokens`.
+        let req = DecodeRequest {
+            phase: Phase::Semantic,
+            prefix: &PREFIX,
+            sampling: &sampling,
+            guidance: Some(Guidance {
+                negative: &negative,
+                scale,
+            }),
+            legacy_off: false,
+        };
+        let proj_before = crate::model::ar_proj_call_count();
+        let (decoded, rec) = run(&lm, &req, &mut stage_rng(1), &never);
+        let batched_projs = crate::model::ar_proj_call_count() - proj_before;
+        let decoded = decoded.unwrap();
+        assert_eq!(decoded.cfg_branches, 2);
+        assert_eq!(decoded.tokens.len(), budget);
+        // 2 prefills (pos + neg) + (budget - 1) single batched CFG decode steps.
+        assert_eq!(
+            batched_projs,
+            (2 + (budget - 1)) * projs_per_forward,
+            "CFG decode_tokens must run one batched AR forward per decode step"
+        );
+
+        // Explicit sequential 2xB=1 reference loop.
+        let mut pos_cache = lm.new_cache(PREFIX.len() + budget).unwrap();
+        let mut neg_cache = lm.new_cache(negative.len() + budget).unwrap();
+        let mut cond = host_row(&lm.prefill(&PREFIX, &mut pos_cache, || Ok(())).unwrap()).unwrap();
+        let mut uncond =
+            host_row(&lm.prefill(&negative, &mut neg_cache, || Ok(())).unwrap()).unwrap();
+        let mut ref_history = Vec::new();
+        let mut ref_logits = Vec::new();
+        let mut rng = stage_rng(1);
+        let end = Phase::Semantic.end_token();
+        for step in 0..budget {
+            let mixed = cfg_mix(&cond, &uncond, scale, Arith::F32);
+            ref_logits.push(mixed.clone());
+            let scores = distribution(
+                &mixed,
+                &sampling,
+                &ref_history,
+                step,
+                Phase::Semantic,
+                Arith::F32,
+                false,
+            );
+            let tok = next_token(&scores, &sampling, Arith::F32, &mut rng).unwrap();
+            if tok == end {
+                break;
+            }
+            ref_history.push(tok);
+            if step + 1 < budget {
+                cond = host_row(&lm.decode(tok, &mut pos_cache).unwrap()).unwrap();
+                uncond = host_row(&lm.decode(tok, &mut neg_cache).unwrap()).unwrap();
+            }
+        }
+
+        assert_eq!(decoded.tokens, ref_history);
+        assert_eq!(rec.logits.len(), ref_logits.len());
+        for (step, (got, want)) in rec.logits.iter().zip(&ref_logits).enumerate() {
+            let max_diff = got
+                .iter()
+                .zip(want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "step {step} CFG-mixed logits diverged: max |Δ| = {max_diff}"
+            );
+        }
+
+        // Non-CFG (guidance = None and scale = 1.0) stays single-branch B=1.
+        for guidance in [
+            None,
+            Some(Guidance {
+                negative: &negative,
+                scale: 1.0,
+            }),
+        ] {
+            let plain = DecodeRequest { guidance, ..req };
+            let before = crate::model::ar_proj_call_count();
+            let (out, _) = run(&lm, &plain, &mut stage_rng(1), &never);
+            let used = crate::model::ar_proj_call_count() - before;
+            let out = out.unwrap();
+            assert_eq!(out.cfg_branches, 1);
+            assert_eq!(used, (1 + (budget - 1)) * projs_per_forward);
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED generate::tests::cfg_decode_tokens_matches_sequential_two_branch_reference"
+        );
     }
 }

@@ -71,6 +71,49 @@ pub(crate) fn backend<E: std::error::Error + Send + Sync + 'static>(
     move |e| gen_core::Error::Msg(format!("candle-audio-yue2 {what}: {e}"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static AR_PROJ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn note_ar_proj_call() {
+    AR_PROJ_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline]
+fn note_ar_proj_call() {}
+
+/// Number of linear projection forward calls executed on the current thread (test-only counter
+/// used to prove batched CFG decode reads each AR weight matrix once per step instead of twice).
+#[cfg(test)]
+pub(crate) fn ar_proj_call_count() -> usize {
+    AR_PROJ_CALLS.with(std::cell::Cell::get)
+}
+
+/// Build `[2, 1, head_dim]` RoPE `(cos, sin)` tables for one batched CFG decode step where row `0`
+/// sits at `pos_offset` and row `1` sits at `neg_offset`.
+fn cfg_rope_tables_from(
+    rope: &Rope,
+    pos_offset: usize,
+    neg_offset: usize,
+    head_dim: usize,
+    dtype: DType,
+    device: &Device,
+) -> gen_core::Result<(Tensor, Tensor)> {
+    let (cos, sin) = rope
+        .cos_sin_at(&[pos_offset as i32, neg_offset as i32], dtype, device)
+        .map_err(backend("rope"))?;
+    let shape = (2, 1, head_dim);
+    let err = backend("rope");
+    Ok((
+        cos.reshape(shape).map_err(&err)?,
+        sin.reshape(shape).map_err(&err)?,
+    ))
+}
+
 /// The YuE2 model configuration — upstream `YuE2Config`'s inference fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Yue2Config {
@@ -392,9 +435,10 @@ impl Attention {
     }
 
     /// Upstream `Attention.project_qkv`: project, per-head normalize and rotate. `x` is
-    /// `[batch, seq, hidden]` (already layer-normed); `cos`/`sin` are `[1, seq, head_dim]`.
-    /// Returns Q `[batch, heads, seq, head_dim]` and K/V `[batch, kv_heads, seq, head_dim]`,
-    /// contiguous and head-major (the KV cache's layout; K is RoPE'd, V raw).
+    /// `[batch, seq, hidden]` (already layer-normed); `cos`/`sin` are
+    /// `[1 | batch, seq, head_dim]`. Returns Q `[batch, heads, seq, head_dim]` and K/V
+    /// `[batch, kv_heads, seq, head_dim]`, contiguous and head-major (the KV cache's layout; K is
+    /// RoPE'd, V raw).
     pub fn project_qkv(
         &self,
         x: &Tensor,
@@ -403,8 +447,11 @@ impl Attention {
     ) -> gen_core::Result<(Tensor, Tensor, Tensor)> {
         let err = backend("attention");
         let (b, t, _) = x.dims3().map_err(&err)?;
+        note_ar_proj_call();
         let q = self.q_proj.forward(x, None).map_err(backend("q_proj"))?;
+        note_ar_proj_call();
         let k = self.k_proj.forward(x, None).map_err(backend("k_proj"))?;
+        note_ar_proj_call();
         let v = self.v_proj.forward(x, None).map_err(backend("v_proj"))?;
         let q = q
             .reshape((b, t, self.num_heads, self.head_dim))
@@ -435,6 +482,7 @@ impl Attention {
             .transpose(1, 2)
             .and_then(|x| x.reshape((b, t, self.num_heads * self.head_dim)))
             .map_err(&err)?;
+        note_ar_proj_call();
         self.o_proj
             .forward(&merged, None)
             .map_err(backend("o_proj"))
@@ -496,12 +544,15 @@ impl Mlp {
 
     /// `down(silu(gate(x)) * up(x))`.
     pub fn forward(&self, x: &Tensor) -> gen_core::Result<Tensor> {
+        note_ar_proj_call();
         let gate = self
             .gate_proj
             .forward(x, None)
             .map_err(backend("gate_proj"))?;
+        note_ar_proj_call();
         let up = self.up_proj.forward(x, None).map_err(backend("up_proj"))?;
         let act = swiglu(&gate, &up).map_err(backend("swiglu"))?;
+        note_ar_proj_call();
         self.down_proj
             .forward(&act, None)
             .map_err(backend("down_proj"))
@@ -863,6 +914,87 @@ impl Yue2Lm {
             .map_err(backend("rope"))
     }
 
+    /// RoPE `(cos, sin)` tables `[2, 1, head_dim]` for one batched CFG decode step where row `0`
+    /// sits at `pos_offset` and row `1` sits at `neg_offset`.
+    pub(crate) fn cfg_rope_tables(
+        &self,
+        pos_offset: usize,
+        neg_offset: usize,
+    ) -> gen_core::Result<(Tensor, Tensor)> {
+        cfg_rope_tables_from(
+            &self.rope,
+            pos_offset,
+            neg_offset,
+            self.config.head_dim,
+            self.dtype,
+            &self.device,
+        )
+    }
+
+    /// Check that a single-sequence `StaticKvCache` matches this model's geometry and has room for
+    /// `step` additional positions before any layer writes to it.
+    fn check_cache_step(
+        &self,
+        branch: &str,
+        cache: &StaticKvCache,
+        step: usize,
+    ) -> gen_core::Result<()> {
+        let layers = self.layers.len();
+        if cache.num_layers() != layers {
+            return Err(gen_core::Error::Msg(format!(
+                "YuE2 forward: {branch} KV cache has {} layers, expected {layers}",
+                cache.num_layers()
+            )));
+        }
+        let (k0, v0) = cache.views(0).map_err(backend("kv cache"))?;
+        let (b, kv_heads, _, k_dim) = k0.dims4().map_err(backend("kv cache"))?;
+        let v_dim = v0.dim(3).map_err(backend("kv cache"))?;
+        if b != 1
+            || kv_heads != self.config.num_key_value_heads
+            || k_dim != self.config.head_dim
+            || v_dim != self.config.head_dim
+        {
+            return Err(gen_core::Error::Msg(format!(
+                "YuE2 forward: {branch} KV cache shape [{b}, {kv_heads}, _, {k_dim}/{v_dim}] \
+                 does not match single-sequence geometry [1, {}, _, {}]",
+                self.config.num_key_value_heads, self.config.head_dim
+            )));
+        }
+        if k0.dtype() != self.dtype || v0.dtype() != self.dtype {
+            return Err(gen_core::Error::Msg(format!(
+                "YuE2 forward: {branch} KV cache dtype {:?}/{:?} does not match model dtype {:?}",
+                k0.dtype(),
+                v0.dtype(),
+                self.dtype
+            )));
+        }
+        if !k0.device().same_device(&self.device) || !v0.device().same_device(&self.device) {
+            return Err(gen_core::Error::Msg(format!(
+                "YuE2 forward: {branch} KV cache device does not match model device {:?}",
+                self.device
+            )));
+        }
+        let cap = cache.capacity();
+        let expected_offset = cache.layer_offset(0);
+        for i in 0..layers {
+            let offset = cache.layer_offset(i);
+            if offset != expected_offset {
+                return Err(gen_core::Error::Msg(format!(
+                    "YuE2 forward: {branch} KV cache layer {i} offset {offset} does not match \
+                     layer 0 offset {expected_offset}"
+                )));
+            }
+            let end = offset + step;
+            if end > cap {
+                return Err(gen_core::Error::Msg(format!(
+                    "candle-audio-yue2 kv cache: {branch} layer {i} needs {end} positions, \
+                     capacity is {cap}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// A fresh single-sequence KV cache for `capacity` positions in the model dtype — upstream's
     /// `StaticKVCache(batch_size=1, max_seq_len=capacity)`.
     pub fn new_cache(&self, capacity: usize) -> gen_core::Result<StaticKvCache> {
@@ -919,6 +1051,7 @@ impl Yue2Lm {
         }
         let last = x.narrow(1, t - 1, 1).map_err(&err)?;
         let last = rms_norm(&last, &self.norm, self.config.rms_norm_eps).map_err(&err)?;
+        note_ar_proj_call();
         let logits = self
             .lm_head
             .forward(&last, None)
@@ -951,6 +1084,156 @@ impl Yue2Lm {
     /// Append one token to `cache` and return the next position's logits `[vocab]`.
     pub fn decode(&self, token: u32, cache: &mut StaticKvCache) -> gen_core::Result<Tensor> {
         self.forward_last(&[token], cache)
+    }
+
+    /// Whether batched `[2, 1, hidden]` CFG decode is scale-independent for the current AR weight
+    /// mode. Active CUDA FP8 AR weights quantize activations with a single dynamic per-tensor
+    /// `amax`, which would couple the positive and negative CFG branches across dim 0; all other
+    /// AR weight modes (dense BF16/F32, GGML Q8/Q4, checkpoint) are independent across batch rows.
+    fn cfg_decode_is_batched(fp8_active: bool) -> bool {
+        !fp8_active
+    }
+
+    /// Whether [`Yue2Lm::decode_cfg`] uses the batched `[2, 1, hidden]` path for this model's
+    /// current AR weight mode.
+    pub(crate) fn uses_batched_cfg_decode(&self) -> bool {
+        Self::cfg_decode_is_batched(self.fp8.is_some())
+    }
+
+    /// Run `body` against `(positive, negative)` and roll both caches back to their pre-call
+    /// offsets if `body` fails mid-forward, preventing partially advanced or desynchronized layers.
+    fn with_cfg_cache_rollback<T>(
+        positive: &mut StaticKvCache,
+        negative: &mut StaticKvCache,
+        body: impl FnOnce(&mut StaticKvCache, &mut StaticKvCache, usize, usize) -> gen_core::Result<T>,
+    ) -> gen_core::Result<T> {
+        let pos_start = positive.offset() as usize;
+        let neg_start = negative.offset() as usize;
+        let result = body(positive, negative, pos_start, neg_start);
+        if result.is_err() {
+            let _ = positive.truncate(pos_start as i32);
+            let _ = negative.truncate(neg_start as i32);
+        }
+        result
+    }
+
+    /// Append one token to both `positive` and `negative` CFG caches in a single batched
+    /// `[2, 1, hidden]` AR forward and return both branches' next-position logits `[2, vocab]`
+    /// (row `0` = positive/conditional, row `1` = negative/unconditional) in the model dtype.
+    ///
+    /// Reuses the two existing single-sequence [`StaticKvCache`]s in place (zero additional KV
+    /// allocation and zero KV padding even when `positive.offset() != negative.offset()`), while
+    /// batching `[2, 1, hidden]` across the AR Q/K/V, O, MLP and `lm_head` projections so every AR
+    /// weight matrix is read once per decode step instead of twice.
+    ///
+    /// While the experimental CUDA FP8 AR mode is active (`self.fp8.is_some()`), falls back to two
+    /// independent `B=1` forwards stacked along dim 0 so per-tensor dynamic E4M3 activation scaling
+    /// never couples the positive and negative branches. On any mid-forward error, both caches are
+    /// rolled back to their pre-call offsets.
+    pub fn decode_cfg(
+        &self,
+        token: u32,
+        positive: &mut StaticKvCache,
+        negative: &mut StaticKvCache,
+    ) -> gen_core::Result<Tensor> {
+        if self.ar_offloaded {
+            return Err(gen_core::Error::Msg(
+                "YuE2 forward: the AR path is offloaded (restore it with `Yue2Lm::restore_ar`)"
+                    .into(),
+            ));
+        }
+        if token as usize >= self.config.vocab_size {
+            return Err(gen_core::Error::Msg(format!(
+                "YuE2 forward: token id {token} is outside the {}-token vocabulary",
+                self.config.vocab_size
+            )));
+        }
+        self.check_cache_step("positive", positive, 1)?;
+        self.check_cache_step("negative", negative, 1)?;
+
+        Self::with_cfg_cache_rollback(
+            positive,
+            negative,
+            |positive, negative, pos_start, neg_start| {
+                if self.uses_batched_cfg_decode() {
+                    self.decode_cfg_batched(token, positive, negative, pos_start, neg_start)
+                } else {
+                    self.decode_cfg_sequential(token, positive, negative)
+                }
+            },
+        )
+    }
+
+    fn decode_cfg_sequential(
+        &self,
+        token: u32,
+        positive: &mut StaticKvCache,
+        negative: &mut StaticKvCache,
+    ) -> gen_core::Result<Tensor> {
+        let pos_logits = self.forward_last(&[token], positive)?;
+        let neg_logits = self.forward_last(&[token], negative)?;
+        Tensor::stack(&[&pos_logits, &neg_logits], 0).map_err(backend("forward"))
+    }
+
+    fn decode_cfg_batched(
+        &self,
+        token: u32,
+        positive: &mut StaticKvCache,
+        negative: &mut StaticKvCache,
+        pos_start: usize,
+        neg_start: usize,
+    ) -> gen_core::Result<Tensor> {
+        let err = backend("forward");
+        let input = Tensor::from_slice(&[token, token], (2, 1), &self.device).map_err(&err)?;
+        let mut x = embed(&self.embed_tokens, &input).map_err(backend("embed"))?;
+        let (cos, sin) = self.cfg_rope_tables(pos_start, neg_start)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let p = &layer.ar;
+            let normed = rms_norm(&x, &p.attn_norm, self.config.rms_norm_eps).map_err(&err)?;
+            let (q, k, v) = p.attn.project_qkv(&normed, &cos, &sin)?;
+
+            let q_pos = q.narrow(0, 0, 1).map_err(&err)?;
+            let k_pos = k.narrow(0, 0, 1).map_err(&err)?;
+            let v_pos = v.narrow(0, 0, 1).map_err(&err)?;
+            let (pos_keys, pos_values) = positive
+                .update(i, &k_pos, &v_pos)
+                .map_err(backend("kv cache"))?;
+            let attn_pos = sdpa_gqa(
+                &q_pos,
+                &pos_keys,
+                &pos_values,
+                p.attn.scale(),
+                AttnMask::Causal,
+            )
+            .map_err(backend("attention"))?;
+
+            let q_neg = q.narrow(0, 1, 1).map_err(&err)?;
+            let k_neg = k.narrow(0, 1, 1).map_err(&err)?;
+            let v_neg = v.narrow(0, 1, 1).map_err(&err)?;
+            let (neg_keys, neg_values) = negative
+                .update(i, &k_neg, &v_neg)
+                .map_err(backend("kv cache"))?;
+            let attn_neg = sdpa_gqa(
+                &q_neg,
+                &neg_keys,
+                &neg_values,
+                p.attn.scale(),
+                AttnMask::Causal,
+            )
+            .map_err(backend("attention"))?;
+
+            let attn = Tensor::cat(&[&attn_pos, &attn_neg], 0).map_err(&err)?;
+            x = (x + p.attn.project_out(&attn)?).map_err(&err)?;
+            let normed = rms_norm(&x, &p.mlp_norm, self.config.rms_norm_eps).map_err(&err)?;
+            x = (&x + p.mlp.forward(&normed)?).map_err(&err)?;
+        }
+        let last = rms_norm(&x, &self.norm, self.config.rms_norm_eps).map_err(&err)?;
+        note_ar_proj_call();
+        let logits = self
+            .lm_head
+            .forward(&last, None)
+            .map_err(backend("lm_head"))?;
+        logits.squeeze(1).map_err(err)
     }
 }
 
@@ -1318,5 +1601,392 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::cache_capacity_is_a_hard_bound");
+    }
+
+    #[test]
+    fn cfg_rope_tables_match_independent_positions() {
+        let head_dim = 16;
+        let rope = Rope::standard(head_dim as i32, 1_000_000.0);
+        for dtype in [DType::F32, DType::BF16] {
+            for (pos, neg) in [(17usize, 5usize), (0, 29), (12, 12)] {
+                let (cos_b, sin_b) =
+                    cfg_rope_tables_from(&rope, pos, neg, head_dim, dtype, &Device::Cpu).unwrap();
+                assert_eq!(cos_b.dims(), &[2, 1, head_dim]);
+                assert_eq!(sin_b.dims(), &[2, 1, head_dim]);
+                let (cos_p, sin_p) = rope.cos_sin(1, pos as i32, dtype, &Device::Cpu).unwrap();
+                let (cos_n, sin_n) = rope.cos_sin(1, neg as i32, dtype, &Device::Cpu).unwrap();
+                let flat = |t: &Tensor| to_vec(&t.flatten_all().unwrap());
+                assert_eq!(
+                    flat(&cos_b.narrow(0, 0, 1).unwrap()),
+                    flat(&cos_p),
+                    "{dtype:?} pos={pos} cos"
+                );
+                assert_eq!(
+                    flat(&sin_b.narrow(0, 0, 1).unwrap()),
+                    flat(&sin_p),
+                    "{dtype:?} pos={pos} sin"
+                );
+                assert_eq!(
+                    flat(&cos_b.narrow(0, 1, 1).unwrap()),
+                    flat(&cos_n),
+                    "{dtype:?} neg={neg} cos"
+                );
+                assert_eq!(
+                    flat(&sin_b.narrow(0, 1, 1).unwrap()),
+                    flat(&sin_n),
+                    "{dtype:?} neg={neg} sin"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_kv_cache_layout_has_zero_extra_allocation_or_padding() {
+        let cfg = synthetic::config();
+        let dtype = DType::F32;
+        let pos_prefix = 120usize;
+        let neg_prefix = 37usize;
+        let budget = 16usize;
+        let pos_cap = pos_prefix + budget;
+        let neg_cap = neg_prefix + budget;
+        let pos = StaticKvCache::new(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            pos_cap,
+            dtype,
+            &Device::Cpu,
+        )
+        .unwrap();
+        let neg = StaticKvCache::new(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            neg_cap,
+            dtype,
+            &Device::Cpu,
+        )
+        .unwrap();
+        let want_pos = StaticKvCache::buffer_bytes(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            pos_cap,
+            dtype,
+        );
+        let want_neg = StaticKvCache::buffer_bytes(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            neg_cap,
+            dtype,
+        );
+        assert_eq!(pos.bytes(), want_pos);
+        assert_eq!(neg.bytes(), want_neg);
+        // Keeping the two existing B=1 caches allocates zero additional bytes vs sequential
+        // 2xB=1 and avoids padding the shorter negative branch up to `pos_cap`.
+        let padded_b2 = StaticKvCache::buffer_bytes(
+            cfg.num_hidden_layers,
+            2,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            pos_cap,
+            dtype,
+        );
+        let saved_padding = StaticKvCache::buffer_bytes(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            pos_prefix - neg_prefix,
+            dtype,
+        );
+        assert_eq!(pos.bytes() + neg.bytes(), want_pos + want_neg);
+        assert_eq!(padded_b2 - (pos.bytes() + neg.bytes()), saved_padding);
+    }
+
+    #[test]
+    fn decode_cfg_refuses_invalid_inputs_and_caches_without_mutation() {
+        let mut lm = synthetic::model(MotPaths::Ar);
+        let mut pos = lm.new_cache(4).unwrap();
+        let mut neg = lm.new_cache(2).unwrap();
+        pos.advance(1).unwrap();
+        neg.advance(2).unwrap();
+
+        // Negative cache at capacity fails before touching positive.
+        assert!(lm.decode_cfg(42, &mut pos, &mut neg).is_err());
+        assert_eq!(pos.offset(), 1, "positive cache was not mutated");
+        assert_eq!(neg.offset(), 2, "negative cache was not mutated");
+
+        // Out-of-vocab token fails before touching either cache.
+        let mut neg_ok = lm.new_cache(4).unwrap();
+        neg_ok.advance(1).unwrap();
+        assert!(lm.decode_cfg(u32::MAX, &mut pos, &mut neg_ok).is_err());
+        assert_eq!(pos.offset(), 1);
+        assert_eq!(neg_ok.offset(), 1);
+
+        // Wrong batch size (B=2 cache instead of B=1) fails before touching either cache.
+        let mut bad_batch = StaticKvCache::new(
+            lm.config().num_hidden_layers,
+            2,
+            lm.config().num_key_value_heads,
+            lm.config().head_dim,
+            4,
+            lm.dtype(),
+            lm.device(),
+        )
+        .unwrap();
+        assert!(lm.decode_cfg(42, &mut pos, &mut bad_batch).is_err());
+        assert_eq!(pos.offset(), 1);
+        assert_eq!(bad_batch.offset(), 0);
+
+        // Wrong layer count fails before touching either cache.
+        let mut bad_layers = StaticKvCache::new(
+            lm.config().num_hidden_layers + 1,
+            1,
+            lm.config().num_key_value_heads,
+            lm.config().head_dim,
+            4,
+            lm.dtype(),
+            lm.device(),
+        )
+        .unwrap();
+        assert!(lm.decode_cfg(42, &mut pos, &mut bad_layers).is_err());
+        assert_eq!(pos.offset(), 1);
+
+        // Desynchronized per-layer offsets fail before touching either cache.
+        let mut skewed = lm.new_cache(4).unwrap();
+        let kv = Tensor::zeros(
+            (1, lm.config().num_key_value_heads, 1, lm.config().head_dim),
+            lm.dtype(),
+            lm.device(),
+        )
+        .unwrap();
+        skewed.update(0, &kv, &kv).unwrap();
+        assert_eq!(skewed.layer_offset(0), 1);
+        assert_eq!(skewed.layer_offset(1), 0);
+        let err = lm.decode_cfg(42, &mut pos, &mut skewed).unwrap_err();
+        assert!(
+            err.to_string().contains("offset"),
+            "unexpected error for skewed negative cache: {err}"
+        );
+        assert_eq!(pos.offset(), 1);
+        assert_eq!(skewed.layer_offset(0), 1);
+        assert_eq!(skewed.layer_offset(1), 0);
+        let err = lm.decode_cfg(42, &mut skewed, &mut neg_ok).unwrap_err();
+        assert!(
+            err.to_string().contains("offset"),
+            "unexpected error for skewed positive cache: {err}"
+        );
+        assert_eq!(neg_ok.offset(), 1);
+        assert_eq!(skewed.layer_offset(0), 1);
+        assert_eq!(skewed.layer_offset(1), 0);
+
+        // Offloaded AR path fails before touching either cache.
+        lm.offload_ar().unwrap();
+        assert!(lm.decode_cfg(42, &mut pos, &mut neg_ok).is_err());
+        assert_eq!(pos.offset(), 1);
+        assert_eq!(neg_ok.offset(), 1);
+    }
+
+    #[test]
+    fn cfg_decode_fp8_guard_selects_independent_b1_only_when_fp8_active() {
+        assert!(Yue2Lm::cfg_decode_is_batched(false));
+        assert!(!Yue2Lm::cfg_decode_is_batched(true));
+        let lm = synthetic::model(MotPaths::Ar);
+        assert!(lm.uses_batched_cfg_decode());
+    }
+
+    #[test]
+    fn cfg_cache_rollback_restores_uniform_offsets_on_mid_forward_error() {
+        let cfg = synthetic::config();
+        let mut pos = StaticKvCache::new(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            6,
+            DType::F32,
+            &Device::Cpu,
+        )
+        .unwrap();
+        let mut neg = StaticKvCache::new(
+            cfg.num_hidden_layers,
+            1,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            6,
+            DType::F32,
+            &Device::Cpu,
+        )
+        .unwrap();
+        pos.advance(2).unwrap();
+        neg.advance(1).unwrap();
+        let pos_addrs: Vec<_> = (0..cfg.num_hidden_layers)
+            .map(|i| pos.storage_addresses(i).unwrap())
+            .collect();
+        let neg_addrs: Vec<_> = (0..cfg.num_hidden_layers)
+            .map(|i| neg.storage_addresses(i).unwrap())
+            .collect();
+        let kv = Tensor::zeros(
+            (1, cfg.num_key_value_heads, 1, cfg.head_dim),
+            DType::F32,
+            &Device::Cpu,
+        )
+        .unwrap();
+
+        // Mid-layer batched failure: layer 0 advanced on both caches, layer 1 did not.
+        let res: gen_core::Result<()> = Yue2Lm::with_cfg_cache_rollback(
+            &mut pos,
+            &mut neg,
+            |pos, neg, pos_start, neg_start| {
+                assert_eq!((pos_start, neg_start), (2, 1));
+                pos.update(0, &kv, &kv).unwrap();
+                neg.update(0, &kv, &kv).unwrap();
+                Err(gen_core::Error::Msg("simulated mid-layer failure".into()))
+            },
+        );
+        assert!(res.is_err());
+        for i in 0..cfg.num_hidden_layers {
+            assert_eq!(pos.layer_offset(i), 2);
+            assert_eq!(neg.layer_offset(i), 1);
+            assert_eq!(pos.storage_addresses(i).unwrap(), pos_addrs[i]);
+            assert_eq!(neg.storage_addresses(i).unwrap(), neg_addrs[i]);
+        }
+
+        // Sequential-fallback failure: positive completed all layers, negative failed after layer 0.
+        let res: gen_core::Result<()> =
+            Yue2Lm::with_cfg_cache_rollback(&mut pos, &mut neg, |pos, neg, _, _| {
+                pos.advance(1).unwrap();
+                neg.update(0, &kv, &kv).unwrap();
+                Err(gen_core::Error::Msg(
+                    "simulated second-branch failure".into(),
+                ))
+            });
+        assert!(res.is_err());
+        for i in 0..cfg.num_hidden_layers {
+            assert_eq!(pos.layer_offset(i), 2);
+            assert_eq!(neg.layer_offset(i), 1);
+        }
+
+        // Successful step preserves both caches' advances.
+        Yue2Lm::with_cfg_cache_rollback(&mut pos, &mut neg, |pos, neg, _, _| {
+            pos.advance(1).unwrap();
+            neg.advance(1).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for i in 0..cfg.num_hidden_layers {
+            assert_eq!(pos.layer_offset(i), 3);
+            assert_eq!(neg.layer_offset(i), 2);
+        }
+    }
+
+    /// Batched `[2, 1, H]` CFG decode reusing the two existing `positive` / `negative`
+    /// `StaticKvCache`s matches sequential `2×B=1` decode on every step (both unequal and equal
+    /// prefix lengths), keeps exact cache storage addresses and byte footprint with zero KV
+    /// materializations, and reads every AR projection weight once per step instead of twice.
+    #[test]
+    #[ignore = "model inference; explicit model workflow only"]
+    fn batched_cfg_decode_matches_sequential_with_zero_extra_kv() {
+        let lm = synthetic::model(MotPaths::Ar);
+        let projs_per_forward = 7 * lm.config().num_hidden_layers + 1;
+        let steps = [160_001u32, 160_123, 160_555, 161_024];
+
+        for (pos_prefix, neg_prefix) in [
+            (
+                &[151_643u32, 40, 1234, 99, 151_847, 151_848, 151_851][..],
+                &[151_643u32, 77, 78, 151_851][..],
+            ),
+            (
+                &[151_643u32, 40, 1234, 151_851][..],
+                &[151_643u32, 77, 78, 151_851][..],
+            ),
+        ] {
+            let pos_cap = pos_prefix.len() + steps.len();
+            let neg_cap = neg_prefix.len() + steps.len();
+
+            let mut pos_batched = lm.new_cache(pos_cap).unwrap();
+            let mut neg_batched = lm.new_cache(neg_cap).unwrap();
+            let mut pos_seq = lm.new_cache(pos_cap).unwrap();
+            let mut neg_seq = lm.new_cache(neg_cap).unwrap();
+
+            lm.prefill(pos_prefix, &mut pos_batched, || Ok(())).unwrap();
+            lm.prefill(neg_prefix, &mut neg_batched, || Ok(())).unwrap();
+            lm.prefill(pos_prefix, &mut pos_seq, || Ok(())).unwrap();
+            lm.prefill(neg_prefix, &mut neg_seq, || Ok(())).unwrap();
+
+            let pos_bytes_before = pos_batched.bytes();
+            let neg_bytes_before = neg_batched.bytes();
+            assert_eq!(pos_bytes_before, pos_seq.bytes());
+            assert_eq!(neg_bytes_before, neg_seq.bytes());
+            let pos_addrs_before: Vec<_> = (0..lm.config().num_hidden_layers)
+                .map(|i| pos_batched.storage_addresses(i).unwrap())
+                .collect();
+            let neg_addrs_before: Vec<_> = (0..lm.config().num_hidden_layers)
+                .map(|i| neg_batched.storage_addresses(i).unwrap())
+                .collect();
+
+            for &tok in &steps {
+                let mat_before = candle_llm::primitives::kv_cache::kv_materialize_count();
+                let proj_before = ar_proj_call_count();
+                let batched = lm
+                    .decode_cfg(tok, &mut pos_batched, &mut neg_batched)
+                    .unwrap();
+                let batched_projs = ar_proj_call_count() - proj_before;
+                let mat_delta =
+                    candle_llm::primitives::kv_cache::kv_materialize_count() - mat_before;
+                assert_eq!(
+                    batched_projs, projs_per_forward,
+                    "batched CFG step must read each AR projection weight once"
+                );
+                assert_eq!(
+                    mat_delta, 0,
+                    "no KV materialization or copy during decode_cfg"
+                );
+                assert_eq!(batched.dims(), &[2, lm.config().vocab_size]);
+
+                let seq_before = ar_proj_call_count();
+                let seq_pos = lm.decode(tok, &mut pos_seq).unwrap();
+                let seq_neg = lm.decode(tok, &mut neg_seq).unwrap();
+                let seq_projs = ar_proj_call_count() - seq_before;
+                assert_eq!(seq_projs, 2 * projs_per_forward);
+
+                let got_pos = to_vec(&batched.narrow(0, 0, 1).unwrap().flatten_all().unwrap());
+                let got_neg = to_vec(&batched.narrow(0, 1, 1).unwrap().flatten_all().unwrap());
+                let want_pos = to_vec(&seq_pos);
+                let want_neg = to_vec(&seq_neg);
+                let d_pos = max_abs(&got_pos, &want_pos);
+                let d_neg = max_abs(&got_neg, &want_neg);
+                assert!(
+                    d_pos < 1e-4 && d_neg < 1e-4,
+                    "batched vs sequential CFG logits diverged: pos={d_pos}, neg={d_neg}"
+                );
+                assert_eq!(pos_batched.offset(), pos_seq.offset());
+                assert_eq!(neg_batched.offset(), neg_seq.offset());
+            }
+
+            assert_eq!(pos_batched.bytes(), pos_bytes_before);
+            assert_eq!(neg_batched.bytes(), neg_bytes_before);
+            for i in 0..lm.config().num_hidden_layers {
+                assert_eq!(
+                    pos_batched.storage_addresses(i).unwrap(),
+                    pos_addrs_before[i]
+                );
+                assert_eq!(
+                    neg_batched.storage_addresses(i).unwrap(),
+                    neg_addrs_before[i]
+                );
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED model::tests::batched_cfg_decode_matches_sequential_with_zero_extra_kv"
+        );
     }
 }
