@@ -92,32 +92,43 @@ impl Tokenizer {
     /// Load a `tokenizer.json` whose chat format marks structure with control tokens only, never with
     /// text that spells them. `markers` are the ones a reply is split on: decoding keeps them even
     /// when it skips special tokens.
-    pub(crate) fn from_file_with_markers(path: &Path, markers: &[&str]) -> Result<Self> {
-        let load = || -> std::result::Result<Self, String> {
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            let mut document: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            let mut found = 0;
-            for token in document["added_tokens"]
-                .as_array_mut()
-                .into_iter()
-                .flatten()
+    pub fn from_json_with_markers(json: &str, markers: &[&str]) -> Result<Self> {
+        let mut document: Value =
+            serde_json::from_str(json).map_err(|e| Error::Load(format!("tokenizer json: {e}")))?;
+        let mut found = std::collections::HashSet::with_capacity(markers.len());
+        for token in document["added_tokens"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(pos) = markers
+                .iter()
+                .position(|marker| token["content"] == *marker)
             {
-                if markers.iter().any(|marker| token["content"] == *marker) {
-                    token["special"] = Value::Bool(false);
-                    found += 1;
-                }
+                token["special"] = Value::Bool(false);
+                found.insert(pos);
             }
-            if found != markers.len() {
-                return Err(format!("not all of {markers:?} are added tokens"));
-            }
-            let mut tokenizer =
-                Self::from_json(&document.to_string()).map_err(|e| e.to_string())?;
-            let added = tokenizer.inner.get_added_tokens_decoder();
-            tokenizer.structural = Some(added.into_keys().collect());
-            Ok(tokenizer)
+        }
+        if found.len() != markers.len() {
+            return Err(Error::Load(format!(
+                "tokenizer json: not all of {markers:?} are added tokens"
+            )));
+        }
+        let mut tokenizer = Self::from_json(&document.to_string())?;
+        let added = tokenizer.inner.get_added_tokens_decoder();
+        tokenizer.structural = Some(added.into_keys().collect());
+        Ok(tokenizer)
+    }
+
+    /// Load a `tokenizer.json` file with [`from_json_with_markers`](Self::from_json_with_markers).
+    pub(crate) fn from_file_with_markers(path: &Path, markers: &[&str]) -> Result<Self> {
+        let load = || -> Result<Self> {
+            let text = std::fs::read_to_string(path)?;
+            Self::from_json_with_markers(&text, markers)
+                .map_err(|e| Error::Load(format!("tokenizer {}: {e}", path.display())))
         };
         crate::__model_input_result!(
-            load().map_err(|e| Error::Load(format!("tokenizer {}: {e}", path.display()))),
+            load(),
             "core-llm::tokenizer::Tokenizer::from_file",
             Tokenizer,
             &[path]

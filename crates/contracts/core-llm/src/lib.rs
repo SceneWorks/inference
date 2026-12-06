@@ -287,12 +287,14 @@ pub use tap::{
     TapMaskMode, TapPolicy, TapPolicyError, TapSlot,
 };
 pub use template::{
-    ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, PromptSegment, RenderOptions,
+    prompt_opens_thinking_segments, prompt_opens_thinking_str, ChatMlTemplate, ChatTemplate,
+    JinjaChatTemplate, Llama3Template, PromptSegment, RenderOptions, ResolvedChatTemplate,
+    DEFAULT_THINKING_MARKERS, GEMMA4_THINKING_MARKERS,
 };
 pub use text_llm::{CompletedTextLlm, TextLlm};
 pub use thinking::{ThinkingSegmenter, ThinkingSpan};
 pub use tokenizer::{Tokenizer, TokenizerDecodeStream};
-pub use tool::{ToolCall, ToolCallSegmenter, ToolSpec};
+pub use tool::{ToolCall, ToolCallFormat, ToolCallSegmenter, ToolSpec};
 
 /// The crate version, surfaced in conformance / diagnostic messages.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

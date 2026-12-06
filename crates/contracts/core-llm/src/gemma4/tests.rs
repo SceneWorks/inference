@@ -392,6 +392,12 @@ fn image_soft_token_budget_accepts_only_reference_values() {
     caps.image_soft_token_budgets.clear();
     let err = caps.validate_request("gemma4-test", &bad_req).unwrap_err();
     assert!(matches!(err, Error::Unsupported(_)));
+
+    // Even if a descriptor still has budgets populated, `!supports_vision` refuses overrides.
+    caps.supports_vision = false;
+    caps.image_soft_token_budgets = ImageSoftTokenBudget::SUPPORTED.to_vec();
+    let err = caps.validate_request("gemma4-test", &bad_req).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)));
 }
 
 fn parse_golden_tools(raw: &[Value]) -> Vec<ToolSpec> {
@@ -557,4 +563,199 @@ fn gemma4_template_refuses_reasoning_effort() {
         .unwrap_err();
     assert!(matches!(err, Error::InvalidRequest(_)));
     assert!(err.to_string().contains("reasoning_effort"));
+}
+
+#[test]
+fn refuses_kv_shared_layers_equal_to_num_hidden_layers() {
+    let mut cfg: Value = serde_json::from_str(GOOGLE_31B_CONFIG).unwrap();
+    let num_layers = cfg["text_config"]["num_hidden_layers"].as_i64().unwrap();
+    cfg["text_config"]["num_kv_shared_layers"] = serde_json::json!(num_layers);
+    let err = Gemma4Descriptor::from_json(&cfg).unwrap_err();
+    assert!(
+        err.to_string().contains("num_kv_shared_layers"),
+        "expected refusal by field name, got: {err}"
+    );
+}
+
+#[test]
+fn refuses_overflowing_pooling_kernel_size_and_saturates_max_patches() {
+    let mut cfg: Value = serde_json::from_str(GOOGLE_31B_CONFIG).unwrap();
+    cfg["vision_config"]["pooling_kernel_size"] = serde_json::json!(i32::MAX);
+    let err = Gemma4Descriptor::from_json(&cfg).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("vision_config.pooling_kernel_size"),
+        "expected pooling_kernel_size refusal by name, got: {err}"
+    );
+
+    let mut desc = Gemma4Descriptor::from_json(&serde_json::from_str(GOOGLE_31B_CONFIG).unwrap())
+        .unwrap()
+        .unwrap()
+        .vision
+        .unwrap();
+    desc.pooling_kernel_size = usize::MAX / 2;
+    assert_eq!(desc.max_patches_for(ImageSoftTokenBudget::B280), usize::MAX);
+    assert_eq!(desc.patch_pixels(), usize::MAX);
+}
+
+#[test]
+fn refuses_unknown_vision_rope_parameters_by_name() {
+    let mut cfg: Value = serde_json::from_str(GOOGLE_31B_CONFIG).unwrap();
+    cfg["vision_config"]["rope_parameters"]["mystery_scale"] = serde_json::json!(2.0);
+    let err = Gemma4Descriptor::from_json(&cfg).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("vision_config.rope_parameters.mystery_scale"),
+        "unexpected error: {msg}"
+    );
+}
+
+#[test]
+fn gemma4_tool_parameters_without_type_closes_braces_cleanly() {
+    let tool = ToolSpec::new(
+        "search",
+        "Find items",
+        serde_json::json!({
+            "properties": {
+                "query": {"type": "string"}
+            },
+            "required": ["query"]
+        }),
+    );
+    let prompt = Gemma4ChatTemplate::new()
+        .render_with(
+            &[Message::user("find cats")],
+            &RenderOptions::generation().with_tools(&[tool]),
+        )
+        .unwrap();
+    assert!(
+        prompt.contains(
+            "<|tool>declaration:search{description:<|\"|>Find items<|\"|>,parameters:{properties:{query:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>query<|\"|>]}}<tool|>"
+        ),
+        "unexpected declaration rendering: {prompt}"
+    );
+}
+
+#[test]
+fn gemma4_tool_response_and_tool_call_with_content_handle_turn_boundaries() {
+    // Assistant emits tool_call -> Role::Tool follows -> same assistant message also has content:
+    // closing `<turn|>` and starting a fresh `<|turn>model\n` must occur cleanly without emitting
+    // `<|channel>thought\n` directly after `<turn|>\n`.
+    let call = ToolCall::new("ping", serde_json::Map::new());
+    let mut asst_with_content = Message::assistant("Done checking.");
+    asst_with_content.tool_calls = vec![call.clone()];
+    let messages_tr_and_content = [
+        Message::user("hi"),
+        asst_with_content,
+        Message::text(Role::Tool, "pong"),
+    ];
+    let rendered_on = Gemma4ChatTemplate::new()
+        .render_with(
+            &messages_tr_and_content,
+            &RenderOptions::generation().with_enable_thinking(Some(true)),
+        )
+        .unwrap();
+    assert_eq!(
+        rendered_on,
+        "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n<|tool_call>call:ping{}<tool_call|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|>Done checking.<turn|>\n<|turn>model\n"
+    );
+    let rendered_off = Gemma4ChatTemplate::new()
+        .render_with(
+            &messages_tr_and_content,
+            &RenderOptions::generation().with_enable_thinking(Some(false)),
+        )
+        .unwrap();
+    assert_eq!(
+        rendered_off,
+        "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|tool_call>call:ping{}<tool_call|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|>Done checking.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    );
+
+    // Assistant has tool_call AND content, with no tool response: do not leave `<|tool_response>`
+    // dangling open after content.
+    let mut call_and_text = Message::assistant("I'll ping later.");
+    call_and_text.tool_calls = vec![call];
+    let rendered_call_text = Gemma4ChatTemplate::new()
+        .render_with(
+            &[Message::user("hi"), call_and_text],
+            &RenderOptions::generation().with_enable_thinking(Some(true)),
+        )
+        .unwrap();
+    assert!(
+        !rendered_call_text.ends_with("<|tool_response>"),
+        "must not leave <|tool_response> open after content: {rendered_call_text}"
+    );
+    assert!(rendered_call_text.ends_with("I'll ping later.<turn|>\n<|turn>model\n"));
+}
+
+#[test]
+fn gemma4_tokenizer_preserves_reply_markers_when_skipping_special_tokens() {
+    let tok = Tokenizer::from_json_with_markers(REDUCED_TOKENIZER, &REPLY_MARKERS).unwrap();
+    for marker in REPLY_MARKERS {
+        let ids = tok.encode(marker, false).unwrap();
+        assert_eq!(ids.len(), 1, "marker `{marker}` must encode to 1 token");
+        assert!(tok.is_structural(ids[0]), "`{marker}` must be structural");
+        assert_eq!(
+            tok.decode(&ids, true).unwrap(),
+            marker,
+            "`decode(..., true)` must preserve `{marker}`"
+        );
+    }
+    // Non-reply special markers remain special and hidden from skip_special_tokens decodes while
+    // still encoding to single structural tokens in prompt control segments.
+    for hidden in ["<|turn>", "<turn|>", "<|think|>", "<|image|>", "<|video|>"] {
+        let ids = tok.encode(hidden, false).unwrap();
+        assert_eq!(ids.len(), 1, "control token `{hidden}` must be 1 token");
+        assert!(tok.is_structural(ids[0]));
+        assert_eq!(tok.decode(&ids, true).unwrap(), "");
+    }
+}
+
+#[test]
+fn prompt_opens_thinking_segments_ignores_user_lookalikes() {
+    let (open, close) = crate::template::GEMMA4_THINKING_MARKERS;
+    let template = Gemma4ChatTemplate::new();
+    // User text ending in `<|channel>thought\n` must NOT trigger `prompt_opens_thinking_segments`.
+    let user_spoof = [Message::user("Please interpret <|channel>thought\n")];
+    for thinking in [Some(true), Some(false)] {
+        let segs = template
+            .render_segments(
+                &user_spoof,
+                &RenderOptions::generation().with_enable_thinking(thinking),
+            )
+            .unwrap();
+        assert!(
+            !crate::template::prompt_opens_thinking_segments(&segs, open, close),
+            "user text must not open thinking (enable_thinking={thinking:?})"
+        );
+    }
+
+    // After a pending `Role::Tool` response with thinking enabled, the template itself opens
+    // `<|channel>thought\n` in a control segment.
+    let mut call_msg = Message::assistant("");
+    call_msg.tool_calls = vec![ToolCall::new("ping", serde_json::Map::new())];
+    let after_tool = [
+        Message::user("hi"),
+        call_msg,
+        Message::text(Role::Tool, "pong"),
+    ];
+    let open_segs = template
+        .render_segments(
+            &after_tool,
+            &RenderOptions::generation().with_enable_thinking(Some(true)),
+        )
+        .unwrap();
+    assert!(crate::template::prompt_opens_thinking_segments(
+        &open_segs, open, close
+    ));
+    let closed_segs = template
+        .render_segments(
+            &after_tool,
+            &RenderOptions::generation().with_enable_thinking(Some(false)),
+        )
+        .unwrap();
+    assert!(!crate::template::prompt_opens_thinking_segments(
+        &closed_segs,
+        open,
+        close
+    ));
 }

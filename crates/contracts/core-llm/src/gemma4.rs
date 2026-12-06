@@ -14,6 +14,7 @@
 //!   encode as ordinary text.
 
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -24,12 +25,34 @@ use crate::model_config::{
     parse_gemma4_rope_layer, BidirectionalAttention, Gemma4Config, LayerAttention,
     LayerAttentionType, ModelConfigError, RopeType,
 };
+use crate::tokenizer::Tokenizer;
 
 pub mod chat;
 #[cfg(test)]
 mod tests;
 
 pub use chat::Gemma4ChatTemplate;
+
+/// Control tokens a Gemma 4 reply is split on: thinking channel delimiters (`<|channel>`,
+/// `<channel|>`), tool-call delimiters (`<|tool_call>`, `<tool_call|>`), and the tool-call
+/// string delimiter (`<|"|>`).
+///
+/// Published `tokenizer.json` files flag all of these as `special: true`, which would cause
+/// `decode(..., true)` to strip them and lose channel / tool structure.
+pub const REPLY_MARKERS: [&str; 5] = [
+    "<|channel>",
+    "<channel|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|\"|>",
+];
+
+/// Load a Gemma 4 snapshot's `tokenizer.json`, preserving [`REPLY_MARKERS`] when skipping special
+/// tokens and marking every `added_tokens` entry as structural so ordinary BPE text that spells a
+/// marker cannot close thinking or hijack tool-call segmentation.
+pub fn load_tokenizer(dir: &Path) -> Result<Tokenizer> {
+    Tokenizer::from_file_with_markers(&dir.join("tokenizer.json"), &REPLY_MARKERS)
+}
 
 /// Soft-token budgets supported per image by the reference Gemma 4 image processor
 /// (`transformers.models.gemma4.image_processing_gemma4._SUPPORTED_SOFT_TOKENS`).
@@ -190,12 +213,15 @@ pub struct Gemma4VisionConfig {
 impl Gemma4VisionConfig {
     /// Pixel span of one pooled vision output token (`patch_size * pooling_kernel_size`).
     pub const fn patch_pixels(&self) -> usize {
-        self.patch_size * self.pooling_kernel_size
+        self.patch_size.saturating_mul(self.pooling_kernel_size)
     }
 
     /// Maximum raw input patches required for `budget` pooled output soft tokens.
     pub const fn max_patches_for(&self, budget: ImageSoftTokenBudget) -> usize {
-        budget.as_usize() * self.pooling_kernel_size * self.pooling_kernel_size
+        budget.as_usize().saturating_mul(
+            self.pooling_kernel_size
+                .saturating_mul(self.pooling_kernel_size),
+        )
     }
 
     /// Whether the positional embedding table (`position_embedding_size`) accommodates `budget`.
@@ -652,11 +678,13 @@ fn parse_descriptor(top: &Value) -> std::result::Result<Gemma4Descriptor, ModelC
         None => 0,
         Some(n) => {
             let n = n as usize;
-            if n > num_layers {
+            if n >= num_layers {
                 return Err(unsupported(
                     &qualified_name(text_prefix, "num_kv_shared_layers"),
                     &text["num_kv_shared_layers"],
-                    &format!("exceeds num_hidden_layers ({num_layers})"),
+                    &format!(
+                        "must be less than num_hidden_layers ({num_layers}) so donor layers exist"
+                    ),
                 ));
             }
             if n > 0 && n < num_layers {
@@ -973,8 +1001,17 @@ fn parse_vision(top: &Value) -> std::result::Result<Option<Gemma4VisionConfig>, 
     let default_output_length = from_vision
         .or(from_top)
         .unwrap_or(ImageSoftTokenBudget::DEFAULT_IMAGE);
-    let required_patches =
-        default_output_length.as_usize() * pooling_kernel_size * pooling_kernel_size;
+    let pooled_patches = pooling_kernel_size
+        .checked_mul(pooling_kernel_size)
+        .and_then(|kk| default_output_length.as_usize().checked_mul(kk));
+    let patch_span = patch_size.checked_mul(pooling_kernel_size);
+    let (Some(required_patches), Some(_)) = (pooled_patches, patch_span) else {
+        return Err(unsupported(
+            "vision_config.pooling_kernel_size",
+            &vc["pooling_kernel_size"],
+            "overflows vision patch geometry calculations",
+        ));
+    };
     if required_patches > position_embedding_size {
         return Err(unsupported(
             "vision_config.position_embedding_size",
@@ -1015,12 +1052,24 @@ fn parse_vision_rope(
     let Some(rp) = vc.get("rope_parameters").filter(|v| !v.is_null()) else {
         return Ok((Gemma4VisionRopeType::Default, 100.0));
     };
-    if !rp.is_object() {
+    let Some(obj) = rp.as_object() else {
         return Err(unsupported(
             "vision_config.rope_parameters",
             rp,
             "expected a JSON object",
         ));
+    };
+    for (key, val) in obj {
+        if !matches!(
+            key.as_str(),
+            "rope_type" | "rope_theta" | "factor" | "partial_rotary_factor"
+        ) {
+            return Err(unsupported(
+                &format!("vision_config.rope_parameters.{key}"),
+                val,
+                "unsupported vision RoPE parameter",
+            ));
+        }
     }
     let rope_type = match rp.get("rope_type").filter(|v| !v.is_null()) {
         None => Gemma4VisionRopeType::Default,

@@ -13,22 +13,22 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use candle_core::{DType, Device, Tensor};
-use core_llm::gemma4::Gemma4ChatTemplate;
 use core_llm::merged_frame_timestamps;
-use core_llm::qwen4::{Qwen4ChatTemplate, Qwen4Moe};
+use core_llm::qwen4::Qwen4Moe;
 use core_llm::DraftReport;
 use core_llm::{
-    AudioRef, BoundaryCandidates, Channel, ChatTemplate, CheckpointTelemetry, Constraint,
-    ConstraintDecodeTable, ConstraintKind, Content, Error as CoreError, FinishReason as CoreFinish,
-    GenerationTimings, ImageRef, IncrementalDetok, JinjaChatTemplate, JsonConstraint,
-    Llama3Template, LlmMemoryGeometry, LoadSpec, Message, ModelSamplingDefaults, MtpStats,
-    NearTailConfig, PlannedAdmission, PlannedBoundary, PrefixCheckpointMode,
-    PrefixCheckpointPolicy, PrefixKind, PrefixPlannedContext, PrefixReuse, ProposerCapabilities,
-    ProposerKind, Quantize, ReasoningEffort, RenderOptions, Result as CoreResult, Sampling,
-    SpeculativePlan, SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, TextLlm,
-    TextLlmCapabilities, TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter,
-    Tokenizer, ToolCallSegmenter, Usage, VideoRef, PREFIX_DOCUMENT_UNALIGNED,
-    PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
+    prompt_opens_thinking_segments, AudioRef, BoundaryCandidates, Channel, ChatTemplate,
+    CheckpointTelemetry, Constraint, ConstraintDecodeTable, ConstraintKind, Content,
+    Error as CoreError, FinishReason as CoreFinish, GenerationTimings, ImageRef, IncrementalDetok,
+    JinjaChatTemplate, JsonConstraint, Llama3Template, LlmMemoryGeometry, LoadSpec, Message,
+    ModelSamplingDefaults, MtpStats, NearTailConfig, PlannedAdmission, PlannedBoundary,
+    PrefixCheckpointMode, PrefixCheckpointPolicy, PrefixKind, PrefixPlannedContext, PrefixReuse,
+    ProposerCapabilities, ProposerKind, Quantize, ReasoningEffort, RenderOptions,
+    ResolvedChatTemplate, Result as CoreResult, Sampling, SpeculativePlan, SpeculativeProposer,
+    StopMatcher, StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities, TextLlmDescriptor,
+    TextLlmOutput, TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCallFormat, ToolCallSegmenter,
+    Usage, VideoRef, DEFAULT_THINKING_MARKERS, PREFIX_DOCUMENT_UNALIGNED, PREFIX_MULTIMODAL_BYPASS,
+    PREFIX_PROPOSER_INCOMPATIBLE,
 };
 use serde_json::Value;
 
@@ -1049,6 +1049,20 @@ fn substitute_gemma4_placeholders(messages: &[Message]) -> CoreResult<Vec<Messag
         .collect()
 }
 
+/// Load a checkpoint's `tokenizer.json`, preserving reply markers for `Qwen4` and canonical
+/// `Architecture::Gemma4`.
+fn load_provider_tokenizer(
+    dir: &Path,
+    arch: Architecture,
+    qwen4: Option<&Qwen4Moe>,
+) -> CoreResult<Tokenizer> {
+    match (qwen4, arch == Architecture::Gemma4) {
+        (Some(_), _) => core_llm::qwen4::load_tokenizer(dir),
+        (None, true) => core_llm::gemma4::load_tokenizer(dir),
+        (None, false) => Tokenizer::from_file(dir.join("tokenizer.json")),
+    }
+}
+
 /// The compute dtype of the loaded decoder.
 fn model_dtype(model: &Decoder) -> DType {
     match model {
@@ -1159,12 +1173,15 @@ fn expand_vision_placeholders(
 /// A generic Llama provider implementing [`core_llm::TextLlm`].
 pub struct LlamaProvider {
     descriptor: TextLlmDescriptor,
+    architecture: Architecture,
     model: Decoder,
     /// Complete checkpoint-native Qwen3.8 MTP predictor. Its absence never affects ordinary
     /// autoregressive inference and is reflected by an absent MTP capability.
     mtp: Option<Qwen35Mtp>,
     tokenizer: Tokenizer,
     template: Box<dyn ChatTemplate>,
+    tool_call_format: Option<ToolCallFormat>,
+    thinking_markers: (&'static str, &'static str),
     stop_tokens: Vec<i32>,
     /// Cached per-vocab decode table for constrained decoding — built once (it decodes the whole
     /// vocabulary) on the first JSON-constrained request, then reused.
@@ -2690,12 +2707,12 @@ impl LlamaProvider {
         }
     }
 
-    /// The JSON constraint's per-token text, built on first use. Qwen4 marks structure with control
-    /// tokens only, so none of them may appear inside an answer.
+    /// The JSON constraint's per-token text, built on first use. Qwen4 and Gemma 4 mark structure
+    /// with control tokens only, so none of them may appear inside an answer.
     fn constraint_table(&self) -> &ConstraintDecodeTable {
         self.constraint_table.get_or_init(|| {
             let mut table = self.tokenizer.constraint_decode_table();
-            if self.model.qwen4().is_some() {
+            if self.model.qwen4().is_some() || self.architecture == Architecture::Gemma4 {
                 for (id, piece) in table.pieces.iter_mut().enumerate() {
                     if self.tokenizer.is_structural(id as u32) {
                         piece.clear();
@@ -2710,12 +2727,17 @@ impl LlamaProvider {
     /// The mask that holds a reply to `constraint`, from the end of its reasoning on when the
     /// prompt left a reasoning block open.
     fn json_mask(&self, constraint: &Constraint, reasoning: bool) -> JsonMask<'_> {
-        // The token that ends a Qwen4 reasoning block. The same characters written as ordinary
-        // tokens are part of the reasoning.
-        let close = self
-            .model
-            .qwen4()
-            .and_then(|_| self.tokenizer.encode("</think>", false).ok())
+        // The token that ends a Qwen4 or Gemma 4 reasoning block. The same characters written as
+        // ordinary tokens are part of the reasoning.
+        let close_marker = if self.model.qwen4().is_some() {
+            Some("</think>")
+        } else if self.architecture == Architecture::Gemma4 {
+            Some("<channel|>")
+        } else {
+            None
+        };
+        let close = close_marker
+            .and_then(|marker| self.tokenizer.encode(marker, false).ok())
             .and_then(|ids| ids.first().copied());
         JsonMask::for_constraint(
             constraint,
@@ -2726,13 +2748,33 @@ impl LlamaProvider {
         .closed_by(close)
     }
 
+    /// Build the reasoning segmenter for this model's markers, priming it if the prompt opened a
+    /// thinking block in a control segment.
+    fn thinking_segmenter(&self, opens_thinking: bool) -> Option<ThinkingSegmenter> {
+        let mut seg =
+            self.descriptor.capabilities.supports_thinking.then(|| {
+                ThinkingSegmenter::new(self.thinking_markers.0, self.thinking_markers.1)
+            })?;
+        if opens_thinking {
+            let _ = seg.push(self.thinking_markers.0);
+            debug_assert!(seg.in_thinking());
+        }
+        Some(seg)
+    }
+
     /// The splitter that lifts tool calls out of a reply to `req`, when it offers tools.
     fn tool_segmenter(&self, req: &TextLlmRequest) -> Option<ToolCallSegmenter> {
         let active = self.descriptor.capabilities.supports_tools && !req.tools.is_empty();
-        active.then(|| match self.model.qwen4() {
-            Some(_) => ToolCallSegmenter::qwen4(&req.tools),
-            None => ToolCallSegmenter::new(&req.tools),
-        })
+        if !active {
+            return None;
+        }
+        match self.tool_call_format {
+            Some(fmt) => fmt.segmenter(&req.tools),
+            None => match self.model.qwen4() {
+                Some(_) => Some(ToolCallSegmenter::qwen4(&req.tools)),
+                None => Some(ToolCallSegmenter::new(&req.tools)),
+            },
+        }
     }
 
     /// The memory a [`load`](Self::load) of `spec` admits against before it reads a single
@@ -3316,6 +3358,9 @@ impl LlamaProvider {
             descriptor.capabilities.supports_vision =
                 mm.vision.is_some() && gemma4_vision_is_validated();
             descriptor.capabilities.supports_audio = mm.audio.is_some();
+            if let Decoder::Causal(m) = &model {
+                descriptor::sync_gemma4_vision_budgets(&mut descriptor, m.config());
+            }
             mm.audio.is_some().then(|| Gemma4Runtime {
                 mm,
                 dtype,
@@ -3326,10 +3371,7 @@ impl LlamaProvider {
         };
 
         let qwen4 = model.qwen4();
-        let tokenizer = match qwen4 {
-            Some(_) => core_llm::qwen4::load_tokenizer(dir)?,
-            None => Tokenizer::from_file(dir.join("tokenizer.json"))?,
-        };
+        let tokenizer = load_provider_tokenizer(dir, arch, qwen4)?;
         let mut vision = vision;
         if let Some(ref mut vis) = vision {
             if vis.vision_start_token_id.is_none() {
@@ -3337,32 +3379,11 @@ impl LlamaProvider {
             }
         }
         let stop_tokens = eos_token_ids(dir);
-        let (
-            template,
-            supports_thinking,
-            supports_reasoning_effort,
-            supports_preserve_thinking,
-            supports_tools,
-        ) = match (qwen4, arch == Architecture::Gemma4) {
-            // The format is the model's own; its repository has no chat template file.
-            (Some(qwen4), _) => {
-                let template = Qwen4ChatTemplate::new(qwen4.temporal_patch_size);
-                let template: Box<dyn ChatTemplate> = Box::new(template);
-                (template, true, true, true, true)
-            }
-            // Canonical Gemma 4 segment renderer keeps control tokens out of caller text.
-            (None, true) => (
-                Box::new(Gemma4ChatTemplate::new()) as Box<dyn ChatTemplate>,
-                true,
-                false,
-                true,
-                true,
-            ),
-            (None, false) => load_chat_template(dir),
-        };
-        descriptor.capabilities.supports_thinking = supports_thinking;
-        descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;
-        if supports_reasoning_effort && arch == Architecture::Qwen35 {
+        let resolved_template = resolve_chat_template(dir, arch, qwen4);
+        descriptor.capabilities.supports_thinking = resolved_template.supports_thinking;
+        descriptor.capabilities.supports_reasoning_effort =
+            resolved_template.supports_reasoning_effort;
+        if resolved_template.supports_reasoning_effort && arch == Architecture::Qwen35 {
             descriptor.capabilities.reasoning_efforts = if is_prism {
                 vec![ReasoningEffort::XHigh, ReasoningEffort::Medium]
             } else {
@@ -3376,8 +3397,9 @@ impl LlamaProvider {
                 ]
             };
         }
-        descriptor.capabilities.supports_preserve_thinking = supports_preserve_thinking;
-        descriptor.capabilities.supports_tools = supports_tools;
+        descriptor.capabilities.supports_preserve_thinking =
+            resolved_template.supports_preserve_thinking;
+        descriptor.capabilities.supports_tools = resolved_template.supports_tools;
         // sc-24140: the llama family reports its census too (bits/param by projection kind). The
         // target's own census is recorded first, so its resident tier is the target's (SW-7200).
         let mut load_record = LoadRecord::of_target(Some(match &model {
@@ -3397,10 +3419,13 @@ impl LlamaProvider {
         descriptor.capabilities.tree_verify = model.tree_verify_capabilities();
         Ok(Self {
             descriptor,
+            architecture: arch,
             model,
             mtp,
             tokenizer,
-            template,
+            template: resolved_template.template,
+            tool_call_format: resolved_template.tool_call_format,
+            thinking_markers: resolved_template.thinking_markers,
             stop_tokens,
             constraint_table: OnceCell::new(),
             last_decode: Mutex::new(None),
@@ -3460,52 +3485,29 @@ impl LlamaProvider {
             } else {
                 ck.tokenizer().map_err(to_core)?
             };
-            let (template, thinking, effort, preserve, tools): (
-                Box<dyn ChatTemplate>,
-                bool,
-                bool,
-                bool,
-                bool,
-            ) = if let Ok(t) =
+            let resolved_template = if let Ok(t) =
                 JinjaChatTemplate::from_tokenizer_config_file(dir.join("tokenizer_config.json"))
             {
-                let src = t.source();
-                let flags = (
-                    src.contains("enable_thinking"),
-                    src.contains("reasoning_effort"),
-                    src.contains("preserve_thinking"),
-                    src.contains("tool_call"),
-                );
-                (Box::new(t), flags.0, flags.1, flags.2, flags.3)
+                ResolvedChatTemplate::from_jinja(t)
             } else if let Some(src) = ck.chat_template.as_ref() {
-                let flags = (
-                    src.contains("enable_thinking"),
-                    src.contains("reasoning_effort"),
-                    src.contains("preserve_thinking"),
-                    src.contains("tool_call"),
-                );
-                (
-                    Box::new(JinjaChatTemplate::with_tokens(
-                        src.clone(),
-                        ck.bos_token.clone().unwrap_or_default(),
-                        ck.eos_token.clone().unwrap_or_default(),
-                    )),
-                    flags.0,
-                    flags.1,
-                    flags.2,
-                    flags.3,
-                )
+                ResolvedChatTemplate::from_jinja(JinjaChatTemplate::with_tokens(
+                    src.clone(),
+                    ck.bos_token.clone().unwrap_or_default(),
+                    ck.eos_token.clone().unwrap_or_default(),
+                ))
             } else {
-                (Box::new(Llama3Template), false, false, false, false)
+                ResolvedChatTemplate::llama3_default()
             };
-            descriptor.capabilities.supports_thinking = thinking;
-            descriptor.capabilities.supports_reasoning_effort = effort;
-            if effort {
+            descriptor.capabilities.supports_thinking = resolved_template.supports_thinking;
+            descriptor.capabilities.supports_reasoning_effort =
+                resolved_template.supports_reasoning_effort;
+            if resolved_template.supports_reasoning_effort {
                 descriptor.capabilities.reasoning_efforts =
                     vec![ReasoningEffort::XHigh, ReasoningEffort::Medium];
             }
-            descriptor.capabilities.supports_preserve_thinking = preserve;
-            descriptor.capabilities.supports_tools = tools;
+            descriptor.capabilities.supports_preserve_thinking =
+                resolved_template.supports_preserve_thinking;
+            descriptor.capabilities.supports_tools = resolved_template.supports_tools;
             let vision = if let Some(projector_path) = projector_path {
                 let loaded = crate::prism_vision_gguf::PrismVisionGguf::open(
                     projector_path,
@@ -3544,10 +3546,13 @@ impl LlamaProvider {
             descriptor.capabilities.tree_verify = Some(TREE_VERIFY_CAPABILITIES);
             return Ok(Self {
                 descriptor,
+                architecture: Architecture::Qwen35,
                 model: Decoder::Qwen35(model),
                 mtp: None,
                 tokenizer,
-                template,
+                template: resolved_template.template,
+                tool_call_format: resolved_template.tool_call_format,
+                thinking_markers: resolved_template.thinking_markers,
                 stop_tokens: ck.stop_tokens,
                 last_decode: Mutex::new(None),
                 decode_path: DecodePath::StepModel,
@@ -3601,24 +3606,24 @@ impl LlamaProvider {
             ck.stop_tokens.clone()
         };
 
-        let (
-            template,
-            supports_thinking,
-            supports_reasoning_effort,
-            supports_preserve_thinking,
-            supports_tools,
-        ) = gguf_chat_template(dir, &ck);
-        descriptor.capabilities.supports_thinking = supports_thinking;
-        descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;
-        descriptor.capabilities.supports_preserve_thinking = supports_preserve_thinking;
-        descriptor.capabilities.supports_tools = supports_tools;
+        let gguf_arch = ck.config.architecture;
+        let resolved_template = gguf_chat_template(dir, &ck);
+        descriptor.capabilities.supports_thinking = resolved_template.supports_thinking;
+        descriptor.capabilities.supports_reasoning_effort =
+            resolved_template.supports_reasoning_effort;
+        descriptor.capabilities.supports_preserve_thinking =
+            resolved_template.supports_preserve_thinking;
+        descriptor.capabilities.supports_tools = resolved_template.supports_tools;
         descriptor.capabilities.tree_verify = model.tree_verify_capabilities();
         Ok(Self {
             descriptor,
+            architecture: gguf_arch,
             model,
             mtp: None,
             tokenizer,
-            template,
+            template: resolved_template.template,
+            tool_call_format: resolved_template.tool_call_format,
+            thinking_markers: resolved_template.thinking_markers,
             stop_tokens,
             last_decode: Mutex::new(None),
             decode_path: DecodePath::StepModel,
@@ -3762,6 +3767,7 @@ impl LlamaProvider {
     /// and converters that don't have a `tokenizer_config.json`).
     pub fn from_parts(model: CausalLm, tokenizer: Tokenizer, stop_tokens: Vec<i32>) -> Self {
         let backend = crate::device::decode_backend(model.device());
+        let architecture = model.config().architecture;
         let model = Decoder::Causal(model);
         let mut descriptor = provider_descriptor_on(backend);
         descriptor.capabilities.tree_verify = model.tree_verify_capabilities();
@@ -3771,10 +3777,13 @@ impl LlamaProvider {
             kv_family: None,
             adapter_identity: None,
             descriptor,
+            architecture,
             model,
             mtp: None,
             tokenizer,
             template: Box::new(Llama3Template),
+            tool_call_format: None,
+            thinking_markers: DEFAULT_THINKING_MARKERS,
             stop_tokens,
             last_decode: Mutex::new(None),
             decode_path: DecodePath::StepModel,

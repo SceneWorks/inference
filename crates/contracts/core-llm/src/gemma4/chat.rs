@@ -149,6 +149,12 @@ impl ChatTemplate for Gemma4ChatTemplate {
             }
 
             let has_content = prompt.message_content(message)?;
+            if has_content {
+                // Content following tool calls or tool responses completes that phase so
+                // end-of-turn framing closes cleanly instead of leaving `<|tool_response>` open or
+                // omitting `<|turn>model\n` before `<|channel>thought\n`.
+                prev_message_type = None;
+            }
             let next_nt_role = loop_messages[idx + 1..]
                 .iter()
                 .find(|m| m.role != Role::Tool)
@@ -340,6 +346,7 @@ impl Prompt {
                 ))
             })?;
             self.data(",parameters:{");
+            let mut needs_comma = false;
             if let Some(props) = params.get("properties").filter(|v| is_truthy(v)) {
                 let props_map = props.as_object().ok_or_else(|| {
                     Error::InvalidRequest(format!(
@@ -349,18 +356,25 @@ impl Prompt {
                 })?;
                 self.data("properties:{");
                 self.format_parameters(props_map, false)?;
-                self.data("},");
+                self.data("}");
+                needs_comma = true;
             }
             if let Some(required) = params.get("required").filter(|v| is_truthy(v)) {
+                if needs_comma {
+                    self.data(",");
+                }
                 self.format_required_list(required)?;
-                self.data(",");
+                needs_comma = true;
             }
             if let Some(ty) = params.get("type").filter(|v| is_truthy(v)) {
+                if needs_comma {
+                    self.data(",");
+                }
                 let ty = value_as_upper_string(ty)?;
                 self.data("type:");
                 self.escaped_str(&ty);
-                self.data("}");
             }
+            self.data("}");
         }
         self.data("}");
         Ok(())

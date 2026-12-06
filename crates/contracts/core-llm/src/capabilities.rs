@@ -264,7 +264,7 @@ impl TextLlmCapabilities {
         }
 
         if let Some(budget) = req.image_soft_token_budget {
-            if self.image_soft_token_budgets.is_empty() {
+            if !self.supports_vision || self.image_soft_token_budgets.is_empty() {
                 return Err(Error::Unsupported(format!(
                     "[{id}] provider does not support configurable image_soft_token_budget"
                 )));
@@ -716,5 +716,19 @@ mod tests {
             caps.validate_request("test", &empty_message_req),
             Err(Error::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn non_vision_provider_refuses_image_soft_token_budget_even_if_list_nonempty() {
+        let caps = TextLlmCapabilities {
+            supports_vision: false,
+            image_soft_token_budgets: crate::gemma4::ImageSoftTokenBudget::SUPPORTED.to_vec(),
+            ..Default::default()
+        };
+        let mut req = request();
+        req.image_soft_token_budget = Some(crate::gemma4::ImageSoftTokenBudget::B280);
+        let err = caps.validate_request("test", &req).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("image_soft_token_budget"));
     }
 }
