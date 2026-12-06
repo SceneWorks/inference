@@ -2892,6 +2892,7 @@ dependencies = [
  "mlx-gen-perceptual",
  "mlx-llm",
  "pmetal-mlx-rs",
+ "safetensors 0.4.5",
  "sceneworks-gen-core-ltx",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-train",
