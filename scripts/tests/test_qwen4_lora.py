@@ -276,10 +276,10 @@ class Qwen4LoRATest(unittest.TestCase):
                         counter += 1
             for category, cases in (("tiny", lora.TINY_CASES), ("qwen38", lora.QWEN38_CASES)):
                 for name, case in cases.items():
-                    device = "mlx-metal" if name.startswith("mlx") else "candle-cuda"
+                    devices = list(lora.REGISTERED_DEVICES[case])
                     model_proof = {"accepted": True, "source": {"revision": SOURCE, "tree": SOURCE},
                                    "selected_bindings": [case], "completed": 1,
-                                   "cases": [{"accepted": True, "actual_devices": [device]}]}
+                                   "cases": [{"accepted": True, "actual_devices": devices}]}
                     index[category][name] = sealed_archive(root, name, {"receipt.json": model_proof}, str(counter))
                     index[category][name]["proof_request"] = {"selection": case}
                     counter += 1
@@ -289,6 +289,8 @@ class Qwen4LoRATest(unittest.TestCase):
             self.assertEqual(len(result["combinations"]), 6)
             self.assertEqual(len(result["qwen4_full_target_and_isolation_proofs"]), 2)
             self.assertEqual(len(result["qwen38_regression"]), 4)
+            self.assertEqual(result["qwen4_full_target_and_isolation_proofs"][0]["actual_devices"],
+                             ["mlx-cpu", "mlx-metal"])
             self.assertEqual(result["combinations"][0]["quantized_difference_from_bf16"]["base"]["rmse"], .25)
             rebuilt = deepcopy(index)
             rebuilt["native"].pop()
@@ -307,6 +309,31 @@ class Qwen4LoRATest(unittest.TestCase):
             index["reference"]["artifact"]["artifact_sha256"] = hashlib.sha256(b"wrong").hexdigest()
             with self.assertRaisesRegex(ValueError, "does not match"):
                 lora.matrix(index, root, root / "mutation", verifier)
+
+    def test_registered_proof_requires_the_exact_witnesses_for_its_binding(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            artifact = {"run_id": "1"}
+            for binding, valid, invalid in (
+                (lora.TINY_CASES["mlx-tiny"], ["mlx-metal", "mlx-cpu"],
+                 (["mlx-cpu"], ["mlx-metal"], ["mlx-metal", "mlx-metal"], ["mlx-cpu", "mlx-metal", "candle-cuda"])),
+                (lora.QWEN38_CASES["mlx-real"], ["mlx-metal"],
+                 (["mlx-cpu"], ["mlx-cpu", "mlx-metal"])),
+                (lora.QWEN38_CASES["candle-micro"], ["candle-cuda"],
+                 (["candle-cpu"], ["candle-cpu", "candle-cuda"])),
+            ):
+                receipt = {"accepted": True, "source": {"revision": SOURCE, "tree": SOURCE},
+                           "selected_bindings": [binding], "completed": 1,
+                           "cases": [{"accepted": True, "actual_devices": valid}]}
+                lora.dump(directory / "receipt.json", receipt)
+                result = lora.registered_proof(directory, artifact, binding, SOURCE)
+                self.assertEqual(result["actual_devices"], sorted(valid))
+                for devices in invalid:
+                    with self.subTest(binding=binding, devices=devices):
+                        receipt["cases"][0]["actual_devices"] = devices
+                        lora.dump(directory / "receipt.json", receipt)
+                        with self.assertRaisesRegex(ValueError, "expected device witnesses"):
+                            lora.registered_proof(directory, artifact, binding, SOURCE)
 
     def test_live_metadata_rejects_wrong_and_stale_run(self):
         with TemporaryDirectory() as folder:

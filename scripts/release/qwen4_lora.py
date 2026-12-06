@@ -46,6 +46,16 @@ QWEN38_CASES = {
     "candle-real": "candle-llm/qwen38_lora/qwen38_27b_pi_lora_qualification_candle_cuda",
 }
 
+# The MLX tiny case uses CPU for its independent F32 comparison and Metal for serving.
+REGISTERED_DEVICES = {
+    TINY_CASES["mlx-tiny"]: ("mlx-cpu", "mlx-metal"),
+    TINY_CASES["candle-tiny"]: ("candle-cuda",),
+    QWEN38_CASES["mlx-micro"]: ("mlx-metal",),
+    QWEN38_CASES["mlx-real"]: ("mlx-metal",),
+    QWEN38_CASES["candle-micro"]: ("candle-cuda",),
+    QWEN38_CASES["candle-real"]: ("candle-cuda",),
+}
+
 
 def load(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
@@ -720,10 +730,14 @@ def registered_proof(directory: Path, artifact: dict, name: str, source_sha: str
     demand(proof["accepted"] is True and proof["source"]["revision"] == source_sha
            and proof["completed"] == 1 and bindings == [name],
            f"registered proof did not run exactly {name} on qualification source")
-    device = "mlx-metal" if name.startswith("mlx-llm/") else "candle-cuda"
-    demand(len(proof["cases"]) == 1 and proof["cases"][0]["actual_devices"] == [device]
-           and proof["cases"][0]["accepted"] is True, f"registered proof did not witness {device}")
-    return {"case": name, "device": device, "artifact": artifact,
+    expected_devices = REGISTERED_DEVICES[name]
+    cases = proof["cases"]
+    actual_devices = cases[0].get("actual_devices") if len(cases) == 1 else None
+    demand(isinstance(actual_devices, list) and all(isinstance(device, str) for device in actual_devices)
+           and sorted(actual_devices) == list(expected_devices) and cases[0]["accepted"] is True,
+           f"registered proof {name} expected device witnesses {', '.join(expected_devices)}")
+    device = "mlx-metal" if "mlx-metal" in expected_devices else "candle-cuda"
+    return {"case": name, "device": device, "actual_devices": sorted(actual_devices), "artifact": artifact,
             "source_sha": proof["source"]["revision"], "source_tree": proof["source"]["tree"],
             "receipt_sha256": sha256(directory / "receipt.json")}
 
