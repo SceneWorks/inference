@@ -4809,7 +4809,11 @@ impl LlamaProvider {
         let config = crate::decode::ContinuousConfig {
             max_batch,
             block_size: 16,
-            exactness: crate::decode::BatchExactness::Throughput,
+            exactness: if model.supports_qwen4_lora() {
+                crate::decode::BatchExactness::Exact
+            } else {
+                crate::decode::BatchExactness::Throughput
+            },
         };
         let _progress = core_llm::install_generation_batch_progress(
             prepared.iter().map(|p| reqs[p.orig_index].progress.clone()),

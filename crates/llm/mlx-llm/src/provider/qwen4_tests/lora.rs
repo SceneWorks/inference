@@ -234,12 +234,64 @@ fn distinguishing_request(providers: &[LlamaProvider; 3]) -> (TextLlmRequest, [V
     panic!("no serial request distinguished the base and both adapters");
 }
 
+/// Keep zero, one, or both speculative drafts. Each kept prefix must have the plain
+/// recurrence/conv state and score the next token identically after rollback.
+fn verify_kept_rows(model: &Qwen35Model, prompt: &[i32]) {
+    use crate::decode::engine::{seq_rows, SpeculativeTarget};
+    use crate::models::qwen35::Qwen35Cache;
+
+    let mut prefix = model.new_cache();
+    model
+        .decode_logits(&input_ids(prompt), &mut prefix, 0)
+        .unwrap();
+    let start = prefix.offset();
+    let ids = [65, 153, 181];
+    let mut verified = prefix.clone();
+    verified.arm_checkpoints(ids.len() as i32);
+    let (rows, passes) = model
+        .forward_linear_verify(&mut verified, &input_ids(&ids), start, true)
+        .unwrap();
+    assert_eq!(passes, ids.len());
+    let hidden = rows.hidden.unwrap();
+    assert_eq!(hidden.shape()[1], ids.len() as i32);
+    assert_eq!(rows.logits.shape()[1], ids.len() as i32);
+    for (i, &token) in ids.iter().enumerate() {
+        let i = i as i32;
+        let (h, logits) = model
+            .prefill_hidden_and_last_logits(&input_ids(&[token]), &mut prefix, start + i)
+            .unwrap();
+        assert!(
+            host(&h) == host(&seq_rows(&hidden, i, 1).unwrap()),
+            "MTP hidden row {i}"
+        );
+        assert!(
+            host(&logits) == host(&seq_rows(&rows.logits, i, 1).unwrap()),
+            "verification logits row {i}"
+        );
+        let mut kept = verified.clone();
+        kept.truncate(start + i + 1).unwrap();
+        assert!(
+            kept.delta_states() == prefix.delta_states(),
+            "recurrent or conv state after accepting {i} drafts"
+        );
+        let next = input_ids(&[12]);
+        let after = |cache: &mut Qwen35Cache| {
+            host(&model.decode_logits(&next, cache, start + i + 1).unwrap())
+        };
+        assert!(
+            after(&mut kept) == after(&mut prefix.clone()),
+            "continuation after accepting {i} drafts"
+        );
+    }
+}
+
 fn isolated_requests(
     provider: &LlamaProvider,
     identity: Option<&str>,
     plain: &TextLlmRequest,
     expected: &[u32],
-) {
+) -> u64 {
+    let mut accepted = 0;
     let other = asking(
         &TextLlmRequest {
             max_new_tokens: 6,
@@ -273,6 +325,19 @@ fn isolated_requests(
         assert_eq!(tokens[slot], serial[slot]);
     }
 
+    let report_mtp = |decode: &core_llm::DecodeReport| {
+        assert_eq!(decode.proposer, ProposerKind::Mtp);
+        assert!(decode.proposed_tokens > 0);
+        assert!(decode.verify_steps >= decode.proposed_tokens);
+        println!(
+            "MTP prefix_hit={} proposed={} accepted={} verification_passes={}",
+            decode.prefix_hit_tokens,
+            decode.proposed_tokens,
+            decode.accepted_tokens,
+            decode.verify_steps
+        );
+        decode.accepted_tokens
+    };
     for strategy in [
         Speculative::Off,
         Speculative::proposer(SpeculativeProposer::Mtp, 2),
@@ -280,37 +345,23 @@ fn isolated_requests(
         let first = asking(plain, strategy);
         provider.clear_prefix_cache();
         let (out, ids) = run_identified(provider, &first, identity);
-        if ids != serial[0] {
-            let report = out.decode.as_ref().unwrap();
-            println!("Cold divergence identity={identity:?} strategy={strategy:?} proposer={:?} proposed={} accepted={} prefix_hit={}", report.proposer, report.proposed_tokens, report.accepted_tokens, report.prefix_hit_tokens);
-            for mode in [Speculative::Off, strategy] {
-                println!("Replaying {mode:?} from an empty prefix cache");
-                provider.clear_prefix_cache();
-                let (_, replay) = crate::decode::engine::qwen4_verify_trace::record(|| {
-                    run_identified(provider, &asking(plain, mode), identity)
-                });
-                println!("Replay output {replay:?}");
-            }
-        }
         assert_eq!(ids, serial[0], "cold {strategy:?} identity={identity:?}");
         if strategy != Speculative::Off {
-            let decode = out.decode.as_ref().unwrap();
-            assert_eq!(decode.proposer, ProposerKind::Mtp);
-            assert!(decode.proposed_tokens > 0);
+            accepted += report_mtp(out.decode.as_ref().unwrap());
         }
         // Replay this exact discriminating request with its own prompt cached.
         let (warm, warm_ids) = run_identified(provider, &first, identity);
         let decode = warm.decode.unwrap();
         assert!(decode.prefix_hit_tokens > 0);
         if strategy != Speculative::Off {
-            assert_eq!(decode.proposer, ProposerKind::Mtp);
-            assert!(decode.proposed_tokens > 0);
+            accepted += report_mtp(&decode);
         }
         assert_eq!(
             warm_ids, expected,
             "warm {strategy:?} identity={identity:?}"
         );
     }
+    accepted
 }
 
 #[test]
@@ -355,6 +406,7 @@ fn qwen4_peft_tiny_parity_and_isolation() {
         let providers =
             IDENTITIES.map(|identity| LlamaProvider::load(&fixture.spec(&path, identity)).unwrap());
         let (request, expected_ids) = distinguishing_request(&providers);
+        let mut accepted = 0;
         let mut previous_digest = None;
         let mut previous_logits = Vec::new();
         let mut shared_prefix: Option<PrefixCache> = None;
@@ -403,11 +455,12 @@ fn qwen4_peft_tiny_parity_and_isolation() {
                 assert!(adapted_price.working_room_bytes >= base_price.working_room_bytes);
                 check_factors(model, adapter, fixture.targets);
             }
+            verify_kept_rows(model, &fixture.ids("long"));
             let logits: Vec<_> = CASES
                 .iter()
                 .map(|case| fixture.logits(model, case))
                 .collect();
-            isolated_requests(&provider, digest.as_deref(), &request, &expected_ids[i]);
+            accepted += isolated_requests(&provider, digest.as_deref(), &request, &expected_ids[i]);
             if identity == "base" {
                 plain_logits = logits.clone();
             } else {
@@ -435,6 +488,7 @@ fn qwen4_peft_tiny_parity_and_isolation() {
             previous_digest = digest;
             previous_logits = logits;
         }
+        assert!(accepted > 0, "{tier:?} must accept actual MTP drafts");
         let fresh = LlamaProvider::load(&fixture.spec(&path, "base")).unwrap();
         isolated_requests(&fresh, None, &request, &expected_ids[0]);
     }
