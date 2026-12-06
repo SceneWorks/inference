@@ -1590,6 +1590,31 @@ impl ConvTrace {
         }
         slice_seq(&self.cat, ti + 1, ti + 1 + self.tail)
     }
+
+    /// Extract a single batch row `[1, K - 1 + S, C]` from a batched conv trace `[B, K - 1 + S, C]`.
+    pub fn slice_batch(&self, row: i32) -> Result<Self> {
+        let b = self.cat.shape()[0];
+        if row < 0 || row >= b {
+            return Err(Error::Msg(format!(
+                "ConvTrace::slice_batch: row {row} outside batch {b}"
+            )));
+        }
+        let cat = if b == 1 {
+            self.cat.clone()
+        } else {
+            slice_axis(&self.cat, 0, row, row + 1)?
+        };
+        Ok(Self {
+            cat,
+            tokens: self.tokens,
+            tail: self.tail,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw(cat: Array, tokens: i32, tail: i32) -> Self {
+        Self { cat, tokens, tail }
+    }
 }
 
 /// [`causal_depthwise_conv`] returning the [`ConvTrace`] (the conv input) instead of only the final
@@ -2217,6 +2242,61 @@ impl DeltaNetCache {
         if let Some(w) = self.window.as_mut() {
             w.open = false;
         }
+    }
+
+    /// Whether this cache currently has an open checkpoint window recording per-token states.
+    pub fn is_recording(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.open)
+    }
+
+    /// Push every recorded `(conv.cat, ssm)` array in an open checkpoint window so sequential layer
+    /// streaming evaluates and detaches them at the layer boundary without pinning streamed weights.
+    pub fn push_checkpoint_arrays(&self, out: &mut Vec<Array>) {
+        if let Some(w) = self.window.as_ref().filter(|w| w.open) {
+            for chunk in &w.chunks {
+                out.push(chunk.conv.cat.clone());
+                out.push(chunk.ssm.clone());
+            }
+        }
+    }
+
+    /// Validate that an open checkpoint window can record `t` additional tokens before running a
+    /// batched recurrence step.
+    pub fn check_recording_capacity(&self, t: i32) -> Result<()> {
+        if let Some(w) = self.window.as_ref().filter(|w| w.open) {
+            let recorded = self.checkpointed_tokens();
+            if recorded + t > w.max_tokens {
+                return Err(Error::CheckpointWindowFull {
+                    recorded,
+                    requested: t,
+                    max_tokens: w.max_tokens,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Store one batched step's per-token checkpoints (`ssm_states`: `[1, T, Hv, Dv, Dk]`, `conv`:
+    /// `[1, K-1+T, C]`) together with its final `(next_conv, next_ssm)` and advance `offset` by
+    /// `step`. When the window is not open, this behaves like [`update`](Self::update).
+    pub fn record_batched_step(
+        &mut self,
+        conv: ConvTrace,
+        ssm_states: Array,
+        next_conv: Array,
+        next_ssm: Array,
+        step: i32,
+    ) -> Result<()> {
+        if !self.is_recording() {
+            self.update(next_conv, next_ssm, step);
+            return Ok(());
+        }
+        self.check_recording_capacity(step)?;
+        self.record(conv, ssm_states);
+        self.conv_state = Some(next_conv);
+        self.ssm_state = Some(next_ssm);
+        self.offset += step;
+        Ok(())
     }
 
     /// Run the recurrence over the `T` tokens of one forward from the live state and advance the

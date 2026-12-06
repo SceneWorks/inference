@@ -46,9 +46,9 @@ use crate::primitives::decode_kernels;
 use crate::primitives::gated_delta::compute_g;
 use crate::primitives::gated_delta::{
     causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum,
-    causal_depthwise_conv_traced_fused, gated_delta_recurrence, prepare_gdn_recurrence_inputs,
-    rms_norm_gated, tree_conv_windows, tree_depthwise_conv_for_plan, ConvTrace, DeltaNetCache,
-    TreePlan,
+    causal_depthwise_conv_traced_fused, gated_delta_recurrence,
+    gated_delta_recurrence_checkpointed, prepare_gdn_recurrence_inputs, rms_norm_gated,
+    tree_conv_windows, tree_depthwise_conv_for_plan, ConvTrace, DeltaNetCache, TreePlan,
 };
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
@@ -1643,13 +1643,37 @@ impl GatedDeltaNet {
             concatenate_axis(&refs, 0)?
         };
 
+        let any_recording = caches.iter().any(|c| c.is_recording());
+        if any_recording {
+            for c in caches.iter() {
+                c.check_recording_capacity(s)?;
+            }
+        }
         let (conv_out, trace) = self
             .precision
             .convolve(&mixed, &self.conv_weight, &conv_state)?;
         let (q32, k32, v32, g32, beta32) =
             self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s)?;
-        let (y, next_ssm) =
-            gated_delta_recurrence(&q32, &k32, &v32, &g32, &beta32, Some(&ssm_state))?;
+        let (y, next_ssm, states_opt) = if any_recording && s > 1 {
+            let (y, next_ssm, states) = gated_delta_recurrence_checkpointed(
+                &q32,
+                &k32,
+                &v32,
+                &g32,
+                &beta32,
+                Some(&ssm_state),
+            )?;
+            (y, next_ssm, Some(states))
+        } else {
+            let (y, next_ssm) =
+                gated_delta_recurrence(&q32, &k32, &v32, &g32, &beta32, Some(&ssm_state))?;
+            let states = if any_recording {
+                Some(next_ssm.expand_dims(1)?)
+            } else {
+                None
+            };
+            (y, next_ssm, states)
+        };
         let next_conv = trace.tail_after(s - 1)?;
 
         let (next_convs, next_ssms) = if b == 1 {
@@ -1657,8 +1681,33 @@ impl GatedDeltaNet {
         } else {
             (split(&next_conv, b, 0)?, split(&next_ssm, b, 0)?)
         };
-        for (c, (tail, state)) in caches.iter_mut().zip(next_convs.into_iter().zip(next_ssms)) {
-            c.update(tail, state, s);
+        if let Some(states) = states_opt {
+            let per_seq_states = if b == 1 {
+                vec![states]
+            } else {
+                split(&states, b, 0)?
+            };
+            for (bi, (c, ((tail, state), step_states))) in caches
+                .iter_mut()
+                .zip(next_convs.into_iter().zip(next_ssms).zip(per_seq_states))
+                .enumerate()
+            {
+                if c.is_recording() {
+                    c.record_batched_step(
+                        trace.slice_batch(bi as i32)?,
+                        step_states,
+                        tail,
+                        state,
+                        s,
+                    )?;
+                } else {
+                    c.update(tail, state, s);
+                }
+            }
+        } else {
+            for (c, (tail, state)) in caches.iter_mut().zip(next_convs.into_iter().zip(next_ssms)) {
+                c.update(tail, state, s);
+            }
         }
         self.finish_output(&y, &z, b, s)
     }
@@ -2284,6 +2333,18 @@ impl DecoderLayer {
         caches: &mut [&mut Qwen35Cache],
         layer_idx: usize,
     ) -> Result<Array> {
+        self.forward_per_seq_tapped(x, cos, sin, caches, layer_idx, &mut None)
+    }
+
+    fn forward_per_seq_tapped(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        caches: &mut [&mut Qwen35Cache],
+        layer_idx: usize,
+        read: &mut Option<Array>,
+    ) -> Result<Array> {
         if matches!(
             self.residual,
             Residual::Normed {
@@ -2295,30 +2356,37 @@ impl DecoderLayer {
                 "continuous batching does not support routed residual layers".into(),
             ));
         }
-        self.around(x, |x| match &self.mixer {
-            Mixer::Delta(d) => {
-                let mut slots: Vec<&mut DeltaNetCache> = Vec::with_capacity(caches.len());
-                for c in caches.iter_mut() {
-                    match &mut c.layers[layer_idx] {
-                        Qwen35LayerCache::Delta(slot) => slots.push(slot),
-                        Qwen35LayerCache::Attn(_) => {
-                            return Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into()));
+        self.around(x, |x| {
+            *read = Some(x.clone());
+            match &self.mixer {
+                Mixer::Delta(d) => {
+                    let mut slots: Vec<&mut DeltaNetCache> = Vec::with_capacity(caches.len());
+                    for c in caches.iter_mut() {
+                        match &mut c.layers[layer_idx] {
+                            Qwen35LayerCache::Delta(slot) => slots.push(slot),
+                            Qwen35LayerCache::Attn(_) => {
+                                return Err(Error::Msg(
+                                    "qwen3_5: cache/mixer type mismatch".into(),
+                                ));
+                            }
                         }
                     }
+                    d.forward_per_seq(x, &mut slots)
                 }
-                d.forward_per_seq(x, &mut slots)
-            }
-            Mixer::Attn(a) => {
-                let mut slots: Vec<&mut AttnKv> = Vec::with_capacity(caches.len());
-                for c in caches.iter_mut() {
-                    match &mut c.layers[layer_idx] {
-                        Qwen35LayerCache::Attn(slot) => slots.push(slot),
-                        Qwen35LayerCache::Delta(_) => {
-                            return Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into()));
+                Mixer::Attn(a) => {
+                    let mut slots: Vec<&mut AttnKv> = Vec::with_capacity(caches.len());
+                    for c in caches.iter_mut() {
+                        match &mut c.layers[layer_idx] {
+                            Qwen35LayerCache::Attn(slot) => slots.push(slot),
+                            Qwen35LayerCache::Delta(_) => {
+                                return Err(Error::Msg(
+                                    "qwen3_5: cache/mixer type mismatch".into(),
+                                ));
+                            }
                         }
                     }
+                    a.forward_per_seq(x, cos, sin, &mut slots)
                 }
-                a.forward_per_seq(x, cos, sin, &mut slots)
             }
         })
     }
@@ -3033,6 +3101,7 @@ impl Qwen35Cache {
                         out.push(conv.clone());
                         out.push(ssm.clone());
                     }
+                    c.push_checkpoint_arrays(out);
                 }
                 Qwen35LayerCache::Attn(a) => {
                     let mut refs = Vec::new();
@@ -3168,6 +3237,14 @@ impl Qwen35Stack {
 }
 
 /// A loaded Qwen3.6 (`qwen3_5`) hybrid decoder.
+/// Output of [`Qwen35Model::verify_per_seq`]: all-position batched logits `[B, S, vocab]` plus
+/// optional MTP hidden rows and/or concatenated block-draft layer taps.
+pub(crate) struct PerSeqVerifyOutput {
+    pub logits: Array,
+    pub mtp_hidden: Option<Array>,
+    pub tapped_hidden: Option<Array>,
+}
+
 #[derive(Debug)]
 pub struct Qwen35Model {
     precision: PrecisionProfile,
@@ -3673,6 +3750,21 @@ impl Qwen35Model {
             layers: (0..mtp.layers.len()).map(|_| self.new_attn_kv()).collect(),
             steps: 0,
         })
+    }
+
+    /// Bytes of MTP attention KV cache per token per sequence slot (`None` without a loaded MTP
+    /// head or on arithmetic overflow).
+    pub(crate) fn mtp_kv_per_token_bytes(&self) -> Option<u64> {
+        let mtp = self.mtp.as_ref()?;
+        let layers = u64::try_from(mtp.layers.len()).ok()?;
+        let kv_heads = u64::try_from(self.cfg.num_kv_heads).ok()?;
+        let head_dim = u64::try_from(self.cfg.head_dim).ok()?;
+        let elem = crate::primitives::nn::dtype_bytes(self.compute_dtype());
+        layers
+            .checked_mul(2)?
+            .checked_mul(kv_heads)?
+            .checked_mul(head_dim)?
+            .checked_mul(elem)
     }
 
     /// The bytes a speculative run of `width` drafts per step adds to the recurrent footprint
@@ -4737,6 +4829,128 @@ impl Qwen35Model {
             MlxExecPolicy::new().async_eval(caches.iter().flat_map(|c| c.stream_arrays()))?;
         }
         self.project_last(&h)
+    }
+
+    /// Batched speculative verification forward over `[B, S]` token ids with independent
+    /// per-sequence [`Qwen35Cache`]s and explicit RoPE positions `[B * S]` (SW-7432).
+    ///
+    /// Unlike [`Self::decode_logits_per_seq`], open checkpoint windows on `caches` are preserved
+    /// so every slot can roll back rejected draft tokens via [`Qwen35Cache::truncate`], and logits
+    /// are returned for **all** `S` positions (`[B, S, vocab]`). Optionally returns MTP hidden rows
+    /// (`[B, S, hidden]` or Qwen4 residual streams) and/or concatenated layer taps (`[B, S,
+    /// layers.len() * hidden]`) for block-draft proposers in the same batched pass.
+    pub(crate) fn verify_per_seq(
+        &self,
+        input_ids: &Array,
+        caches: &mut [&mut Qwen35Cache],
+        positions: &[i32],
+        want_mtp_hidden: bool,
+        tap_layers: Option<&[usize]>,
+    ) -> Result<PerSeqVerifyOutput> {
+        if !self.is_continuous_capable() {
+            return Err(Error::Unsupported(
+                "verify_per_seq is unavailable for headless or SenseNova Loop models".into(),
+            ));
+        }
+        let sh = input_ids.shape();
+        if sh.len() != 2 || sh[0] <= 0 || sh[1] <= 0 {
+            return Err(Error::Msg(format!(
+                "verify_per_seq: expected non-empty [b, s], got {sh:?}"
+            )));
+        }
+        let (b, s) = (sh[0], sh[1]);
+        if caches.len() != b as usize {
+            return Err(Error::Msg(format!(
+                "verify_per_seq: {} caches for a batch of {b}",
+                caches.len()
+            )));
+        }
+        if positions.len() != (b * s) as usize {
+            return Err(Error::Msg(format!(
+                "verify_per_seq: {} positions for a {b}x{s} step",
+                positions.len()
+            )));
+        }
+        for c in caches.iter_mut() {
+            c.check_plan(&self.cfg)?;
+            if c.tree_bytes() > 0 {
+                return Err(Error::Unsupported(
+                    "verify_per_seq does not run on caches with an active tree verify".into(),
+                ));
+            }
+        }
+        if self.streams.is_some() {
+            let ids = host_ids(input_ids)?;
+            for (cache, ids) in caches.iter_mut().zip(ids.chunks(s as usize)) {
+                cache.push_tokens(ids)?;
+            }
+        }
+        let dtype = compute();
+        let mut h = self.embed_tokens.forward(input_ids)?.as_dtype(dtype)?;
+        let (cos, sin) = self.rope.cos_sin_at(positions, dtype)?;
+        let rd = self.rope.dim();
+        let cos = cos.reshape(&[b, s, rd])?;
+        let sin = sin.reshape(&[b, s, rd])?;
+        let mut taps: Vec<Option<Array>> =
+            tap_layers.map_or_else(Vec::new, |l| vec![None; l.len()]);
+        self.stack.run_visits(&self.cfg, |i, layer| {
+            if let Some(streams) = &self.streams {
+                let mut states: Vec<_> = caches
+                    .iter_mut()
+                    .filter_map(|c| c.streams.as_mut())
+                    .collect();
+                h = streams.enter_layer(i, &h, &mut states, self.eps)?;
+            }
+            let mut read = None;
+            h = layer.forward_per_seq_tapped(&h, &cos, &sin, caches, i, &mut read)?;
+            let mut boundary = vec![h.clone()];
+            for cache in caches.iter() {
+                cache.push_layer_boundary_arrays(i, &mut boundary);
+            }
+            if let Some(layers) = tap_layers {
+                let (tapped_layer, x) = match self.streams {
+                    Some(_) => (i.checked_sub(1), read.as_ref().unwrap_or(&h)),
+                    None => (Some(i), &h),
+                };
+                for (tap, _) in taps
+                    .iter_mut()
+                    .zip(layers)
+                    .filter(|(_, &l)| Some(l) == tapped_layer)
+                {
+                    let t = x.clone();
+                    boundary.push(t.clone());
+                    *tap = Some(t);
+                }
+            }
+            Ok(boundary)
+        })?;
+        if self.streams.is_some() {
+            MlxExecPolicy::new().async_eval(caches.iter().flat_map(|c| c.stream_arrays()))?;
+        }
+        let tapped_hidden = if let Some(layers) = tap_layers {
+            let collected: Vec<Array> =
+                taps.into_iter().collect::<Option<_>>().ok_or_else(|| {
+                    Error::Config(format!(
+                        "qwen3_5: tapped layers {layers:?} outside the {}-layer decoder",
+                        self.cfg.num_layers
+                    ))
+                })?;
+            let refs: Vec<&Array> = collected.iter().collect();
+            Some(concatenate_axis(&refs, 2)?)
+        } else {
+            None
+        };
+        let (mtp_hidden, logits) = if want_mtp_hidden {
+            let (rows, logits) = self.mtp_rows_and_logits(h)?;
+            (Some(rows), logits)
+        } else {
+            (None, self.project(&h)?)
+        };
+        Ok(PerSeqVerifyOutput {
+            logits,
+            mtp_hidden,
+            tapped_hidden,
+        })
     }
 
     /// Embed token ids `[B, S]` → `[B, S, hidden]` in the compute dtype — the splice point where the

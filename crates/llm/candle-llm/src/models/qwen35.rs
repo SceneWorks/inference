@@ -44,9 +44,9 @@ use crate::primitives::decode_cache::{tensor_bytes, CacheMemory, DecodeCache};
 use crate::primitives::device_positions::{DevicePositions, DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::fused;
 use crate::primitives::gated_delta::{
-    causal_depthwise_conv_traced, compute_g, gated_delta_step_batched, rms_norm_gated,
-    tree_conv_windows, tree_depthwise_conv_for_plan, tree_verify_serves_layer, DeltaNetCache,
-    DeltaTreeWorkspace, RingSpec, TreePlan,
+    causal_depthwise_conv_traced, compute_g, gated_delta_recurrence_with_sink,
+    gated_delta_step_batched, rms_norm_gated, tree_conv_windows, tree_depthwise_conv_for_plan,
+    tree_verify_serves_layer, DeltaNetCache, DeltaTreeWorkspace, RingSpec, TreePlan,
 };
 mod mhc;
 pub(crate) mod qwen4;
@@ -1464,24 +1464,106 @@ impl GatedDeltaNet {
         let (conv_out, trace) = causal(&mixed, &self.conv_weight, &conv_state)?;
         let (q, k, v, g, beta) =
             self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s, dt)?;
-        let (y, next_ssm) = gated_delta_step_batched(&q, &k, &v, &g, &beta, ssm_state.as_ref())?;
-        let next_conv = trace.tail_after(s - 1)?;
+        let any_ring = caches.iter().any(|c| c.has_ring());
         let step = i32::try_from(s).map_err(|_| {
             Error::Msg("GatedDeltaNet::forward_per_seq: step length overflow".into())
         })?;
-        for (bi, c) in caches.iter_mut().enumerate() {
-            let tail_i = if b == 1 {
-                next_conv.force_contiguous()?
-            } else {
-                next_conv.narrow(0, bi, 1)?.force_contiguous()?
+        let y = if any_ring {
+            let mut ring_info: Vec<Option<(usize, i32, bool)>> = Vec::with_capacity(b);
+            let mut min_first_write = s;
+            for c in caches.iter_mut() {
+                let info = c.prepare_batched_ring(s)?;
+                if let Some((fw, _, _)) = info {
+                    min_first_write = min_first_write.min(fw);
+                }
+                ring_info.push(info);
+            }
+            let run = {
+                let mut sink = |ti: usize, state_b: &Tensor| -> Result<()> {
+                    let conv_b = trace.tail_after(ti)?;
+                    for (bi, (c, info)) in caches.iter_mut().zip(&ring_info).enumerate() {
+                        if let Some((first_write, offset, _)) = *info {
+                            if ti >= first_write {
+                                let conv_i = if b == 1 {
+                                    conv_b.clone()
+                                } else {
+                                    conv_b.narrow(0, bi, 1)?.force_contiguous()?
+                                };
+                                let ssm_i = if b == 1 {
+                                    state_b.clone()
+                                } else {
+                                    state_b.narrow(0, bi, 1)?.force_contiguous()?
+                                };
+                                c.write_batched_ring_token(
+                                    offset + ti as i32 + 1,
+                                    &conv_i,
+                                    &ssm_i,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                gated_delta_recurrence_with_sink(
+                    &q,
+                    &k,
+                    &v,
+                    &g,
+                    &beta,
+                    ssm_state.as_ref(),
+                    min_first_write,
+                    &mut sink,
+                )
             };
-            let ssm_i = if b == 1 {
-                next_ssm.force_contiguous()?
-            } else {
-                next_ssm.narrow(0, bi, 1)?.force_contiguous()?
+            let (y, next_ssm) = match run {
+                Ok(out) => out,
+                Err(err) => {
+                    for (c, info) in caches.iter_mut().zip(&ring_info) {
+                        if let Some((_, _, clobbers)) = *info {
+                            c.abort_batched_ring(clobbers);
+                        }
+                    }
+                    return Err(err);
+                }
             };
-            c.update(tail_i, ssm_i, step)?;
-        }
+            let next_conv = trace.tail_after(s - 1)?;
+            for (bi, (c, info)) in caches.iter_mut().zip(&ring_info).enumerate() {
+                if info.is_some() {
+                    c.finish_batched_ring(s)?;
+                } else {
+                    let tail_i = if b == 1 {
+                        next_conv.force_contiguous()?
+                    } else {
+                        next_conv.narrow(0, bi, 1)?.force_contiguous()?
+                    };
+                    let ssm_i = if b == 1 {
+                        next_ssm.force_contiguous()?
+                    } else {
+                        next_ssm.narrow(0, bi, 1)?.force_contiguous()?
+                    };
+                    c.update(tail_i, ssm_i, step)?;
+                }
+            }
+            y
+        } else {
+            let (y, next_ssm) =
+                gated_delta_step_batched(&q, &k, &v, &g, &beta, ssm_state.as_ref())?;
+            let next_conv = trace.tail_after(s - 1)?;
+            for (bi, c) in caches.iter_mut().enumerate() {
+                let tail_i = if b == 1 {
+                    next_conv.force_contiguous()?
+                } else {
+                    next_conv.narrow(0, bi, 1)?.force_contiguous()?
+                };
+                let ssm_i = if b == 1 {
+                    next_ssm.force_contiguous()?
+                } else {
+                    next_ssm.narrow(0, bi, 1)?.force_contiguous()?
+                };
+                c.update(tail_i, ssm_i, step)?;
+            }
+            y
+        };
         self.finish_output(&y, &z, b, s, dt)
     }
 
@@ -2306,12 +2388,16 @@ impl DecoderLayer {
         sin: &Tensor,
         caches: &mut [&mut DeltaNetCache],
         step: Option<&mut qwen4::Step<'_>>,
+        tap: &mut dyn FnMut(&Tensor) -> Result<()>,
     ) -> Result<Tensor> {
         let Mixer::Delta(d) = &self.mixer else {
             return Err(Error::Msg("qwen3_5: expected GatedDeltaNet mixer".into()));
         };
         if let Some(step) = step {
-            return self.forward_streams(x, cos, sin, step, |x, _| d.forward_per_seq(x, caches));
+            return self.forward_streams(x, cos, sin, step, |x, _| {
+                tap(x)?;
+                d.forward_per_seq(x, caches)
+            });
         }
         let norms = self.norms()?;
         if norms.routers.is_some() {
@@ -2335,12 +2421,14 @@ impl DecoderLayer {
         gather: &ThroughputGather,
         attn_idx: usize,
         step: Option<&mut qwen4::Step<'_>>,
+        tap: &mut dyn FnMut(&Tensor) -> Result<()>,
     ) -> Result<Tensor> {
         let Mixer::Attn(a) = &self.mixer else {
             return Err(Error::Msg("qwen3_5: expected Qwen35Attention mixer".into()));
         };
         if let Some(step) = step {
             return self.forward_streams(x, cos, sin, step, |x, selected| {
+                tap(x)?;
                 a.forward_per_seq(x, cos, sin, caches, gather, attn_idx, selected)
             });
         }
@@ -3071,12 +3159,6 @@ impl Qwen35Cache {
             self.reset();
             return Ok(());
         }
-        if self.paged_kv.is_some() {
-            return Err(Error::RollbackUnavailable {
-                n,
-                have: Vec::new(),
-            });
-        }
         // Every linear layer advances in lockstep, so one refusal means all refuse: check before
         // touching anything.
         for l in &self.layers {
@@ -3103,6 +3185,10 @@ impl Qwen35Cache {
                 Qwen35LayerCache::Attn(a) => a.truncate(n)?,
                 Qwen35LayerCache::StaticAttn(s) => s.truncate(n)?,
             }
+        }
+        if let Some(paged) = &mut self.paged_kv {
+            use crate::primitives::kv_cache::KvCache as _;
+            paged.truncate(n)?;
         }
         if let Some(qwen4) = &mut self.qwen4 {
             qwen4.rollback_to(n as usize)?;
@@ -3451,7 +3537,7 @@ impl DecodeCache for Qwen35Cache {
 
     fn can_take_back(&self, n: usize) -> bool {
         let recurrent = |l: &Qwen35LayerCache| matches!(l, Qwen35LayerCache::Delta(_));
-        self.paged_kv.is_none() && (n <= self.max_checkpoints || !self.layers.iter().any(recurrent))
+        n <= self.max_checkpoints || !self.layers.iter().any(recurrent)
     }
 
     fn reset(&mut self) {
@@ -3803,6 +3889,14 @@ impl Qwen35Stack {
     }
 }
 
+/// Output of [`Qwen35Model::verify_per_seq`]: all-position batched logits `[B, S, vocab]` plus
+/// optional MTP hidden rows and/or concatenated block-draft layer taps.
+pub(crate) struct PerSeqVerifyOutput {
+    pub logits: Tensor,
+    pub mtp_hidden: Option<Tensor>,
+    pub tapped_hidden: Option<Tensor>,
+}
+
 /// A loaded Qwen3.6 (`qwen3_5`) hybrid decoder.
 pub struct Qwen35Model {
     /// Physical layer index for each independent cache slot.
@@ -4137,6 +4231,19 @@ impl Qwen35MtpCache {
 }
 
 impl Qwen35Mtp {
+    /// Bytes of MTP full-attention KV cache per token per sequence slot (`None` on overflow).
+    pub(crate) fn kv_per_token_bytes(&self, cfg: &Qwen35Config) -> Option<u64> {
+        let layers = u64::try_from(self.layers.len()).ok()?;
+        let kv_heads = u64::try_from(cfg.num_kv_heads.max(0)).ok()?;
+        let head_dim = u64::try_from(cfg.head_dim.max(0)).ok()?;
+        let elem = self.dtype.size_in_bytes() as u64;
+        layers
+            .checked_mul(2)?
+            .checked_mul(kv_heads)?
+            .checked_mul(head_dim)?
+            .checked_mul(elem)
+    }
+
     /// All tensors the configured MTP head requires: the frozen Qwen3.8 layout (or Qwen4's), whose predictor
     /// layer FFN is the body's — the dense MLP, or for a sparse-MoE config (35B-A3B) the router,
     /// shared expert and routed experts in the snapshot's layout (fused `gate_up_proj` /
@@ -5567,6 +5674,17 @@ impl Qwen35Model {
     /// A fresh cache for continuous batching whose linear layers keep no checkpoint ring and
     /// whose full-attention layers draw pooled KV blocks from `pool`.
     pub fn new_paged_cache(&self, pool: Rc<RefCell<BlockPool>>) -> Qwen35Cache {
+        self.new_paged_cache_with_checkpoints(pool, REFERENCE_MAX_CHECKPOINTS)
+    }
+
+    /// A fresh cache for continuous batched speculative decoding (SW-7432) whose linear layers
+    /// keep a checkpoint ring of `max_checkpoints` positions (`0` = no ring) and whose
+    /// full-attention layers draw pooled KV blocks from `pool`.
+    pub fn new_paged_cache_with_checkpoints(
+        &self,
+        pool: Rc<RefCell<BlockPool>>,
+        max_checkpoints: usize,
+    ) -> Qwen35Cache {
         let shape = self.recurrent_shape();
         let full_layers = self.full_attention_layers();
         let layers = self
@@ -5575,7 +5693,7 @@ impl Qwen35Model {
             .copied()
             .map(|i| {
                 if self.cfg.is_linear(i) {
-                    Qwen35LayerCache::Delta(Box::new(DeltaNetCache::new()))
+                    Qwen35LayerCache::Delta(Box::new(Self::delta_slot(&shape, max_checkpoints)))
                 } else {
                     Qwen35LayerCache::Attn(AttnKv::default())
                 }
@@ -5584,7 +5702,7 @@ impl Qwen35Model {
         Qwen35Cache {
             owner: self.visits.clone(),
             layers,
-            max_checkpoints: REFERENCE_MAX_CHECKPOINTS,
+            max_checkpoints,
             recurrent_shape: shape,
             rope_delta: 0,
             positions: None,
@@ -6692,7 +6810,14 @@ impl Qwen35Model {
                             _ => Err(Error::Msg("qwen3_5: expected DeltaNetCache slot".into())),
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    h = layer.forward_per_seq_delta(&h, &cos, &sin, &mut deltas, step.as_mut())?;
+                    h = layer.forward_per_seq_delta(
+                        &h,
+                        &cos,
+                        &sin,
+                        &mut deltas,
+                        step.as_mut(),
+                        &mut |_| Ok(()),
+                    )?;
                 } else {
                     let idx = attn_idx;
                     attn_idx += 1;
@@ -6707,6 +6832,7 @@ impl Qwen35Model {
                         gather,
                         idx,
                         step.as_mut(),
+                        &mut |_| Ok(()),
                     )?;
                 }
                 Ok(())
@@ -6715,6 +6841,178 @@ impl Qwen35Model {
             h = qwen4.mixer.mix(&h.narrow(1, s - 1, 1)?)?;
         }
         self.project_last(&h)
+    }
+
+    /// Batched speculative verification forward over `[B, S]` token ids with independent
+    /// per-sequence paged [`Qwen35Cache`]s and explicit RoPE positions `[B * S]` (SW-7432).
+    ///
+    /// Returns all-position logits `[B, S, vocab]` plus optional MTP hidden rows (`[B, S, hidden]`
+    /// or Qwen4 residual streams) and/or concatenated layer taps (`[B, S, layers.len() * hidden]`).
+    pub(crate) fn verify_per_seq(
+        &self,
+        input_ids: &Tensor,
+        caches: &mut [&mut Qwen35Cache],
+        positions: &[i32],
+        want_mtp_hidden: bool,
+        tap_layers: Option<&[usize]>,
+    ) -> Result<PerSeqVerifyOutput> {
+        if !self.is_continuous_capable() {
+            return Err(Error::Unsupported(
+                "Qwen35Model::verify_per_seq requires a continuous-capable decoder".into(),
+            ));
+        }
+        let (b, s) = input_ids.dims2()?;
+        if b == 0 || s == 0 {
+            return Err(Error::Msg(format!(
+                "verify_per_seq: expected non-empty [b, s], got [{b}, {s}]"
+            )));
+        }
+        if caches.len() != b {
+            return Err(Error::Msg(format!(
+                "verify_per_seq: {} caches for a batch of {b}",
+                caches.len()
+            )));
+        }
+        if positions.len() != b * s {
+            return Err(Error::Msg(format!(
+                "verify_per_seq: {} positions for a {b}x{s} step",
+                positions.len()
+            )));
+        }
+        for c in caches.iter() {
+            self.validate_cache(c)?;
+            if self.full_attention_layers() > 0 && c.paged_kv.is_none() {
+                return Err(Error::Config(
+                    "Qwen35Model::verify_per_seq requires paged caches built with \
+                     new_paged_cache_with_checkpoints"
+                        .into(),
+                ));
+            }
+        }
+        let plan = {
+            let mut paged: Vec<&mut PagedKvCache> = caches
+                .iter_mut()
+                .filter_map(|c| c.paged_kv.as_mut())
+                .collect();
+            if !paged.is_empty() {
+                if !paged
+                    .windows(2)
+                    .all(|w| Rc::ptr_eq(w[0].pool(), w[1].pool()))
+                {
+                    return Err(Error::Config(
+                        "Qwen35Model::verify_per_seq requires all paged caches to share \
+                         one BlockPool"
+                            .into(),
+                    ));
+                }
+                let nkv = self.cfg.num_kv_heads.max(0) as usize;
+                let hd = self.cfg.head_dim.max(0) as usize;
+                paged[0].ensure_pool_store(nkv, hd, self.dtype, &self.device)?;
+                for p in paged.iter_mut() {
+                    p.reserve_step(s)?;
+                }
+                Some(ThroughputGather::build(&paged, nkv, hd, &self.device)?)
+            } else {
+                None
+            }
+        };
+
+        let (cos, sin) = self.rope.cos_sin_at(positions, self.dtype, &self.device)?;
+        let rd = self.rope.dim();
+        let cos = cos.reshape((b, s, rd))?;
+        let sin = sin.reshape((b, s, rd))?;
+        let keep = caches.iter().map(|c| c.max_checkpoints).max().unwrap_or(0);
+        let (mut slots, mut paged, mut states) = (Vec::new(), Vec::new(), Vec::new());
+        for cache in caches.iter_mut() {
+            slots.push(&mut cache.layers);
+            paged.extend(&mut cache.paged_kv);
+            states.extend(&mut cache.qwen4);
+        }
+        let (mut h, mut step) = match &self.qwen4 {
+            Some(qwen4) => {
+                let staged = states.iter_mut().map(|state| state.take_staged_ids(s));
+                let staged: Vec<_> = staged.collect();
+                let ids = match staged.into_iter().collect::<Option<Vec<_>>>() {
+                    Some(ids) => ids.concat(),
+                    None => host_ids(input_ids)?,
+                };
+                let h = qwen4::widen(&self.embed_host_ids(&ids, b)?, qwen4.streams)?;
+                let ids = ids.chunks(s).collect::<Vec<_>>();
+                let step = qwen4.step(states, &ids, keep, self.dtype, &self.device)?;
+                (h, Some(step))
+            }
+            None => (self.embed_input_ids(input_ids)?, None),
+        };
+        let mut taps = tap_layers.map(|layers| Taps::new(layers, None));
+        let is_qwen4 = self.qwen4.is_some();
+        let mut attn_idx = 0usize;
+        self.stack
+            .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
+                let mut stream_tap = |x: &Tensor| {
+                    if is_qwen4 {
+                        take_input(&mut taps, i, x)?;
+                    }
+                    Ok(())
+                };
+                if self.cfg.is_linear(physical) {
+                    let mut deltas: Vec<&mut DeltaNetCache> = slots
+                        .iter_mut()
+                        .map(|layers| match &mut layers[i] {
+                            Qwen35LayerCache::Delta(dc) => Ok(&mut **dc),
+                            _ => Err(Error::Msg("qwen3_5: expected DeltaNetCache slot".into())),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    h = layer.forward_per_seq_delta(
+                        &h,
+                        &cos,
+                        &sin,
+                        &mut deltas,
+                        step.as_mut(),
+                        &mut stream_tap,
+                    )?;
+                } else {
+                    let idx = attn_idx;
+                    attn_idx += 1;
+                    let gather = plan
+                        .as_ref()
+                        .ok_or_else(|| Error::Msg("qwen3_5: missing ThroughputGather".into()))?;
+                    h = layer.forward_per_seq_attn(
+                        &h,
+                        &cos,
+                        &sin,
+                        &paged,
+                        gather,
+                        idx,
+                        step.as_mut(),
+                        &mut stream_tap,
+                    )?;
+                }
+                if !is_qwen4 {
+                    if let Some(t) = taps.as_mut() {
+                        t.take(i, &h)?;
+                    }
+                }
+                Ok(())
+            })?;
+        let tapped_hidden = taps.map(|t| t.finish(self.cfg.num_layers)).transpose()?;
+        let (logits, mtp_hidden) = match &self.qwen4 {
+            Some(qwen4) => {
+                let mixed = qwen4.mixer.mix(&h)?;
+                let normed = self.normalize(&mixed)?;
+                let logits = self.project_normalized(&normed)?;
+                (logits, want_mtp_hidden.then_some(h))
+            }
+            None => {
+                let normed = self.normalize(&h)?;
+                let logits = self.project_normalized(&normed)?;
+                (logits, want_mtp_hidden.then_some(normed))
+            }
+        };
+        Ok(PerSeqVerifyOutput {
+            logits,
+            mtp_hidden,
+            tapped_hidden,
+        })
     }
 
     /// A block draft's target forward (SW-F360): the logits of `scope` and the rows of decoder

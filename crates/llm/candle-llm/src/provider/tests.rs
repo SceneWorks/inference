@@ -7532,8 +7532,36 @@ fn qwen35_batchable_supports_text_json_stop_and_auto_while_preserving_causal_lim
         speculative: Some(Speculative::Auto),
         ..base.clone()
     }));
+    // SW-7432: linear MTP, BlockDraft, and PromptLookup are batchable on Qwen35;
+    // DraftModel and Tree verify remain single-sequence.
+    assert!(hybrid.batchable(&TextLlmRequest {
+        speculative: Some(Speculative::proposer(core_llm::SpeculativeProposer::Mtp, 3)),
+        ..base.clone()
+    }));
+    assert!(hybrid.batchable(&TextLlmRequest {
+        speculative: Some(Speculative::proposer(
+            core_llm::SpeculativeProposer::BlockDraft,
+            3,
+        )),
+        ..base.clone()
+    }));
+    assert!(hybrid.batchable(&TextLlmRequest {
+        speculative: Some(Speculative::proposer(
+            core_llm::SpeculativeProposer::PromptLookup,
+            3,
+        )),
+        ..base.clone()
+    }));
     assert!(!hybrid.batchable(&TextLlmRequest {
-        speculative: Some(Speculative::proposer(core_llm::SpeculativeProposer::Mtp, 3,)),
+        speculative: Some(Speculative::proposer(
+            core_llm::SpeculativeProposer::DraftModel,
+            3,
+        )),
+        ..base.clone()
+    }));
+    assert!(!hybrid.batchable(&TextLlmRequest {
+        speculative: Some(Speculative::Auto),
+        speculative_verify: core_llm::SpeculativeVerify::Tree { max_rows: 8 },
         ..base.clone()
     }));
     // Text-only `qwen35_provider` (vision=None) rejects image requests; VL provider accepts them.
@@ -8453,4 +8481,712 @@ fn weights_source_only_load_spec_routes_through_can_load_estimate_and_load_entry
         load_err.contains("model.norm.weight"),
         "LlamaProvider::load should resolve weights_source dir and open its safetensors shard: {load_err}"
     );
+}
+
+#[test]
+fn qwen35_batch_speculative_pricing_scales_monotonically_and_drops_cleanly() {
+    use super::generate::{
+        qwen35_batch_peak_bytes, qwen35_batch_speculative_peak_bytes,
+        select_qwen35_batch_speculative_plan, Qwen35BatchGeometry, Qwen35BatchSlotGeom,
+        Qwen35BatchSpeculativeConfig,
+    };
+
+    // Qwen3.8-27B hybrid geometry (48 GDN linear + 16 full-attn layers, weightless pricing).
+    let geom = Qwen35BatchGeometry {
+        recurrent_bytes_per_slot: 48 * (16 * 128 * 128 * 4 + 3 * 10_240 * 2),
+        gdn_scratch_per_slot: 16 << 20,
+        index_bytes_per_slot: 0,
+        index_bytes_per_token: 0,
+        full_attn_layers: 16,
+        kv_heads: 4,
+        head_dim: 256,
+        kv_element_bytes: 2,
+        hidden_size: 5120,
+        intermediate_size: 17_408,
+        vocab_size: 248_320,
+        block_size: 16,
+        encoder_bytes: 0,
+    };
+    let slot = Qwen35BatchSlotGeom {
+        admitted_prompt: 512,
+        max_new_tokens: 128,
+        single_prefill_workspace: 64 << 20,
+    };
+    let slots = [slot; 4];
+
+    // 1. Plain peak scales strictly monotonically with concurrency k = 1..=4.
+    let plain_spec = Qwen35BatchSpeculativeConfig {
+        verify_width: 1,
+        mtp_kv_per_token_bytes: 0,
+        block_draft_bytes_per_slot: 0,
+    };
+    let plain_peaks: Vec<u64> = (1..=4)
+        .map(|k| qwen35_batch_speculative_peak_bytes(geom, &slots, k, plain_spec).unwrap())
+        .collect();
+    for k in 1..4 {
+        assert_eq!(
+            plain_peaks[k - 1],
+            qwen35_batch_peak_bytes(geom, &slots, k).unwrap()
+        );
+        assert!(
+            plain_peaks[k] > plain_peaks[k - 1],
+            "plain peak must increase strictly with B: k={} ({}) vs k={} ({})",
+            k + 1,
+            plain_peaks[k],
+            k,
+            plain_peaks[k - 1]
+        );
+    }
+
+    // 2. Speculative peak scales strictly monotonically with verify_width (1..=5) and k (1..=4),
+    //    and strictly increases when MTP KV / BlockDraft state is priced.
+    let mut prev_w = plain_peaks[1];
+    for width in 2..=5 {
+        let spec = Qwen35BatchSpeculativeConfig {
+            verify_width: width,
+            mtp_kv_per_token_bytes: 0,
+            block_draft_bytes_per_slot: 0,
+        };
+        let peak_b2 = qwen35_batch_speculative_peak_bytes(geom, &slots, 2, spec).unwrap();
+        assert!(
+            peak_b2 > prev_w,
+            "B=2 peak must strictly increase with verify_width={width}: {peak_b2} <= {prev_w}"
+        );
+        prev_w = peak_b2;
+    }
+    let mtp_spec = Qwen35BatchSpeculativeConfig {
+        verify_width: 4,
+        mtp_kv_per_token_bytes: 2 * 4 * 256 * 2,
+        block_draft_bytes_per_slot: 0,
+    };
+    let bd_spec = Qwen35BatchSpeculativeConfig {
+        verify_width: 4,
+        mtp_kv_per_token_bytes: 0,
+        block_draft_bytes_per_slot: 32 << 20,
+    };
+    let lookup_w4 = qwen35_batch_speculative_peak_bytes(
+        geom,
+        &slots,
+        2,
+        Qwen35BatchSpeculativeConfig {
+            verify_width: 4,
+            mtp_kv_per_token_bytes: 0,
+            block_draft_bytes_per_slot: 0,
+        },
+    )
+    .unwrap();
+    let mtp_b2 = qwen35_batch_speculative_peak_bytes(geom, &slots, 2, mtp_spec).unwrap();
+    let bd_b2 = qwen35_batch_speculative_peak_bytes(geom, &slots, 2, bd_spec).unwrap();
+    assert!(mtp_b2 > lookup_w4);
+    assert!(bd_b2 > lookup_w4);
+
+    let mtp_b1 = qwen35_batch_speculative_peak_bytes(geom, &slots, 1, mtp_spec).unwrap();
+    let mtp_b4 = qwen35_batch_speculative_peak_bytes(geom, &slots, 4, mtp_spec).unwrap();
+    assert!(mtp_b4 > mtp_b2 && mtp_b2 > plain_peaks[1] && plain_peaks[1] > plain_peaks[0]);
+    assert!(mtp_b2 > mtp_b1);
+
+    // 3. Droppable speed rungs (equiv-speed-droppable):
+    assert_eq!(
+        select_qwen35_batch_speculative_plan(geom, &slots, mtp_b4, mtp_spec, true),
+        (4, true)
+    );
+    let between_plain_and_spec = plain_peaks[1] + (mtp_b2 - plain_peaks[1]) / 2;
+    let (auto_k, auto_spec) =
+        select_qwen35_batch_speculative_plan(geom, &slots, between_plain_and_spec, mtp_spec, true);
+    assert!(auto_k >= 2 && !auto_spec);
+    assert_eq!(
+        select_qwen35_batch_speculative_plan(geom, &slots, between_plain_and_spec, mtp_spec, false),
+        (1, false)
+    );
+    assert_eq!(
+        select_qwen35_batch_speculative_plan(geom, &slots, plain_peaks[1] - 1, mtp_spec, true),
+        (1, false)
+    );
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn qwen35_continuous_batch_speculative_matches_single_greedy_and_reports_stats() {
+    use super::generate::{
+        qwen35_batch_peak_bytes, qwen35_batch_pool_bytes, qwen35_batch_speculative_peak_bytes,
+        Qwen35BatchSlotGeom, Qwen35BatchSpeculativeConfig,
+    };
+    use crate::decode::continuous::{
+        generate_continuous_qwen35_speculative, BatchExactness, ContinuousSpeculative,
+    };
+    use crate::decode::{BatchRequest, CancelFlag, ContinuousConfig};
+    use crate::models::Qwen35Config;
+    use crate::primitives::input_ids;
+    use crate::primitives::sampler::SamplingParams;
+    use candle_core::DType;
+    use core_llm::{
+        Constraint, FinishReason as CoreFinish, JsonState, LoadSpec, Message, ProposerKind, Role,
+        Sampling, Speculative, SpeculativeProposer, StreamEvent, TextLlm, TextLlmRequest,
+        Tokenizer, BATCH_SPECULATIVE_NOT_ADMITTED,
+    };
+
+    let make_tokenizer = |vocab: usize| -> Tokenizer {
+        let json_pieces = [
+            (20usize, "{"),
+            (21, "}"),
+            (22, "\"k\":"),
+            (23, "1"),
+            (24, ","),
+            (25, "true"),
+        ];
+        let entries: Vec<String> = (0..vocab)
+            .map(|i| {
+                let piece = json_pieces
+                    .iter()
+                    .find(|&&(id, _)| id == i)
+                    .map_or_else(|| format!("t{i}"), |&(_, s)| s.to_string());
+                format!("{}: {i}", serde_json::to_string(&piece).unwrap())
+            })
+            .collect();
+        Tokenizer::from_json(&format!(
+            r#"{{"version": "1.0", "added_tokens": [], "normalizer": null,
+                "pre_tokenizer": {{ "type": "Whitespace" }}, "post_processor": null,
+                "decoder": {{ "type": "Fuse" }},
+                "model": {{ "type": "WordLevel", "vocab": {{ {} }}, "unk_token": "t0" }} }}"#,
+            entries.join(", ")
+        ))
+        .unwrap()
+    };
+
+    // 1. Model-level batched speculative decoding (`max_batch = 2` over 4 mixed-length staggered
+    //    prompts): Exact and Throughput modes match B=1 greedy token-for-token for Off and MTP.
+    let (_cfg, mtp_model, mtp_head) = crate::models::qwen35::tests::text_model_with_mtp();
+    let raw_prompts = [
+        vec![1i32, 7, 3],
+        vec![5, 9, 11, 2, 4],
+        vec![13, 6],
+        vec![8, 10, 12, 14],
+    ];
+    let raw_max_new = [6usize, 4, 7, 5];
+    let decode_single = |prompt: &[i32], steps: usize| -> Vec<i32> {
+        let mut cache = mtp_model.new_cache();
+        let mut rng = crate::primitives::sampler::SplitMix64::new(7);
+        let params = SamplingParams::default();
+        let mut history = prompt.to_vec();
+        let mut logits = mtp_model
+            .decode_logits(
+                &input_ids(prompt, mtp_model.device()).unwrap(),
+                &mut cache,
+                0,
+            )
+            .unwrap();
+        let mut out = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            let tok =
+                crate::primitives::sampler::sample(&logits, &history, &params, &mut rng, None)
+                    .unwrap();
+            out.push(tok);
+            history.push(tok);
+            if out.len() == steps {
+                break;
+            }
+            let offset = cache.offset();
+            logits = mtp_model
+                .decode_logits(
+                    &input_ids(&[tok], mtp_model.device()).unwrap(),
+                    &mut cache,
+                    offset,
+                )
+                .unwrap();
+        }
+        out
+    };
+    let single_tokens: Vec<Vec<i32>> = raw_prompts
+        .iter()
+        .zip(raw_max_new)
+        .map(|(p, n)| decode_single(p, n))
+        .collect();
+    let batch_reqs: Vec<BatchRequest> = raw_prompts
+        .iter()
+        .zip(raw_max_new)
+        .map(|(p, n)| BatchRequest {
+            prompt_ids: p.clone(),
+            sampling: SamplingParams::default(),
+            seed: Some(7),
+            max_new_tokens: n,
+            stop_tokens: Vec::new(),
+        })
+        .collect();
+
+    for exactness in [BatchExactness::Exact, BatchExactness::Throughput] {
+        let cfg = ContinuousConfig {
+            max_batch: 2,
+            block_size: 4,
+            exactness,
+        };
+        let off_out = generate_continuous_qwen35_speculative(
+            &mtp_model,
+            &batch_reqs,
+            &cfg,
+            ContinuousSpeculative::Off,
+            &CancelFlag::new(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        for (i, got) in off_out.iter().enumerate() {
+            assert_eq!(got.output.tokens, single_tokens[i]);
+            assert_eq!(got.proposer, ProposerKind::None);
+            assert_eq!(got.proposed_tokens, 0);
+            assert_eq!(got.accepted_tokens, 0);
+        }
+
+        let mtp_out = generate_continuous_qwen35_speculative(
+            &mtp_model,
+            &batch_reqs,
+            &cfg,
+            ContinuousSpeculative::Mtp {
+                mtp: &mtp_head,
+                depth: 2,
+            },
+            &CancelFlag::new(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        for (i, got) in mtp_out.iter().enumerate() {
+            assert_eq!(
+                got.output.tokens, single_tokens[i],
+                "MTP {exactness:?} slot {i} diverged from B=1 greedy"
+            );
+            assert_eq!(got.proposer, ProposerKind::Mtp);
+            assert_eq!(got.draft_depth, Some(2));
+            assert!(got.proposed_tokens > 0);
+            assert!(got.verify_steps > 0);
+        }
+    }
+
+    // 2. Provider-level batched speculative decoding on a tiny synthetic Qwen3.5 + MTP snapshot.
+    let mut qcfg_json = crate::models::qwen35::tests::cfg_json();
+    qcfg_json["text_config"]["max_position_embeddings"] = 512.into();
+    qcfg_json["text_config"]["mtp_num_hidden_layers"] = 1.into();
+    let qcfg = Qwen35Config::from_json(&qcfg_json).unwrap();
+    let vocab = qcfg.vocab_size as usize;
+    let weights = crate::models::qwen35::tests::synthetic_weights(&qcfg);
+    let tensors: HashMap<String, Tensor> = weights
+        .keys()
+        .map(|k| (k.to_string(), weights.get(k).unwrap().clone()))
+        .collect();
+    let mtp_dir = tempfile::tempdir().unwrap();
+    let config = serde_json::json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "text_config": qcfg_json["text_config"].clone(),
+    });
+    std::fs::write(mtp_dir.path().join("config.json"), config.to_string()).unwrap();
+    std::fs::write(
+        mtp_dir.path().join("tokenizer.json"),
+        synthetic_tokenizer_json(vocab),
+    )
+    .unwrap();
+    candle_core::safetensors::save(&tensors, mtp_dir.path().join("model.safetensors")).unwrap();
+    let mut mtp_spec_load = LoadSpec::dense(mtp_dir.path().display().to_string());
+    mtp_spec_load.prefix_cache_bytes = Some(0);
+    let mut provider = super::LlamaProvider::load(&mtp_spec_load).unwrap();
+    assert!(provider.mtp.is_some(), "tiny snapshot must load MTP head");
+    provider.tokenizer = make_tokenizer(vocab);
+    provider.constraint_table = std::cell::OnceCell::new();
+
+    let run_single =
+        |p: &super::LlamaProvider, req: &TextLlmRequest| -> (core_llm::TextLlmOutput, Vec<u32>) {
+            let mut ids = Vec::new();
+            let out = p
+                .generate(req, &mut |ev| {
+                    if let StreamEvent::Token { id, .. } = ev {
+                        ids.push(id);
+                    }
+                })
+                .unwrap();
+            (out, ids)
+        };
+    let make_req = |prompt: &str, max_new: u32, spec: Speculative| TextLlmRequest {
+        messages: vec![Message::text(Role::User, prompt)],
+        sampling: Sampling::greedy(),
+        max_new_tokens: max_new,
+        seed: Some(7),
+        speculative: Some(spec),
+        ..Default::default()
+    };
+
+    let base_prompts = ["t3 t7 t11", "t5 t9 t1 t10 t12", "t2 t4", "t6 t8 t13 t14"];
+    let base_max_new = [6u32, 4, 7, 5];
+    let single_off: Vec<_> = base_prompts
+        .iter()
+        .zip(base_max_new)
+        .map(|(p, n)| run_single(&provider, &make_req(p, n, Speculative::Off)))
+        .collect();
+    let json_req_off = TextLlmRequest {
+        constraint: Some(Constraint::Json),
+        ..make_req("t5 t9 t1", 6, Speculative::Off)
+    };
+    let single_json = run_single(&provider, &json_req_off);
+    let stop_tok_id = single_off[0].1[2];
+    let stop_piece = provider.tokenizer.decode(&[stop_tok_id], true).unwrap();
+
+    // 2a. Speculative::Off -> zero stats, exact B=1 match.
+    let off_reqs: Vec<TextLlmRequest> = base_prompts
+        .iter()
+        .zip(base_max_new)
+        .map(|(p, n)| make_req(p, n, Speculative::Off))
+        .collect();
+    let mut off_ids = vec![Vec::new(); off_reqs.len()];
+    let off_batch = provider.generate_batch(&off_reqs, &mut |slot, ev| {
+        if let StreamEvent::Token { id, .. } = ev {
+            off_ids[slot].push(id);
+        }
+    });
+    for (i, res) in off_batch.iter().enumerate() {
+        let out = res.as_ref().unwrap();
+        let rep = out.decode.as_ref().unwrap();
+        assert_eq!(rep.path, "continuous");
+        assert_eq!(rep.proposer, ProposerKind::None);
+        assert_eq!(rep.proposed_tokens, 0);
+        assert_eq!(rep.accepted_tokens, 0);
+        assert!(out.mtp.is_none());
+        assert_eq!(off_ids[i], single_off[i].1);
+        assert_eq!(out.text, single_off[i].0.text);
+    }
+
+    // 2b. Batched MTP + JSON constraint + stop string + SW-7355 invalid-slot isolation.
+    let mtp_spec = Speculative::Proposer {
+        proposer: SpeculativeProposer::Mtp,
+        depth: 2,
+    };
+    let mtp_reqs = vec![
+        make_req(base_prompts[0], base_max_new[0], mtp_spec),
+        make_req(base_prompts[1], base_max_new[1], mtp_spec),
+        TextLlmRequest {
+            constraint: Some(Constraint::Json),
+            ..make_req("t5 t9 t1", 6, mtp_spec)
+        },
+        TextLlmRequest {
+            stop: vec![stop_piece],
+            ..make_req(base_prompts[0], 6, mtp_spec)
+        },
+        make_req(base_prompts[2], 600, mtp_spec),
+    ];
+    let mut mtp_ids = vec![Vec::new(); mtp_reqs.len()];
+    let mtp_batch = provider.generate_batch(&mtp_reqs, &mut |slot, ev| {
+        if let StreamEvent::Token { id, .. } = ev {
+            mtp_ids[slot].push(id);
+        }
+    });
+    assert_eq!(mtp_batch.len(), 5);
+    assert!(
+        mtp_batch[4].is_err(),
+        "oversized slot must fail cleanly in isolation"
+    );
+    for i in 0..2 {
+        let out = mtp_batch[i].as_ref().unwrap();
+        let rep = out.decode.as_ref().unwrap();
+        assert_eq!(rep.path, "continuous");
+        assert_eq!(rep.proposer, ProposerKind::Mtp);
+        assert_eq!(rep.draft_tokens, Some(2));
+        assert!(rep.proposed_tokens > 0);
+        assert!(rep.verify_steps > 0);
+        let mtp_stats = out.mtp.expect("MTP batch slot must report MtpStats");
+        assert_eq!(mtp_stats.proposed_tokens, rep.proposed_tokens as u32);
+        assert_eq!(mtp_stats.accepted_tokens, rep.accepted_tokens as u32);
+        assert_eq!(mtp_ids[i], single_off[i].1);
+        assert_eq!(out.text, single_off[i].0.text);
+    }
+    let json_out = mtp_batch[2].as_ref().unwrap();
+    let json_rep = json_out.decode.as_ref().unwrap();
+    assert_eq!(json_rep.path, "continuous");
+    assert_eq!(json_rep.proposer, ProposerKind::Mtp);
+    assert!(json_rep.proposed_tokens > 0);
+    assert_eq!(mtp_ids[2], single_json.1);
+    assert_eq!(json_out.text, single_json.0.text);
+    assert!(JsonState::start().advance(json_out.text.trim()).is_some());
+
+    let stop_out = mtp_batch[3].as_ref().unwrap();
+    assert_eq!(stop_out.finish_reason, Some(CoreFinish::Stop));
+    assert!(stop_out.usage.generated_tokens < 6);
+    assert_eq!(
+        stop_out.decode.as_ref().unwrap().proposer,
+        ProposerKind::Mtp
+    );
+
+    // 2c. Batched PromptLookup with deterministic `accepted_tokens > 0`.
+    let pl_spec = Speculative::Proposer {
+        proposer: SpeculativeProposer::PromptLookup,
+        depth: 2,
+    };
+    let json_repeat_prompt = format!("t1 t2 {}", single_json.0.text.trim());
+    let pl_req_a = TextLlmRequest {
+        constraint: Some(Constraint::Json),
+        ..make_req(&json_repeat_prompt, 8, pl_spec)
+    };
+    let pl_req_b = TextLlmRequest {
+        constraint: Some(Constraint::Json),
+        ..make_req(&json_repeat_prompt, 8, Speculative::Off)
+    };
+    let single_pl_ref = run_single(&provider, &pl_req_b);
+    let mut pl_ids = vec![Vec::new(); 2];
+    let pl_batch = provider.generate_batch(&[pl_req_a.clone(), pl_req_a], &mut |slot, ev| {
+        if let StreamEvent::Token { id, .. } = ev {
+            pl_ids[slot].push(id);
+        }
+    });
+    for (slot, res) in pl_batch.iter().enumerate() {
+        let out = res.as_ref().unwrap();
+        let rep = out.decode.as_ref().unwrap();
+        assert_eq!(rep.path, "continuous");
+        assert_eq!(rep.proposer, ProposerKind::PromptLookup);
+        assert!(rep.proposed_tokens > 0);
+        assert!(
+            rep.accepted_tokens > 0,
+            "repeating JSON PromptLookup slot {slot} should accept drafted tokens"
+        );
+        assert!(out.mtp.is_none());
+        assert_eq!(pl_ids[slot], single_pl_ref.1);
+        assert_eq!(out.text, single_pl_ref.0.text);
+    }
+
+    // 2d. Speculative::Auto memory drop rung (equiv-speed-droppable):
+    //     - Ample memory: runs batched MTP (`proposer == Mtp`).
+    //     - Tight memory strictly between plain B=2 peak and speculative B=2 peak:
+    //       drops speculation cleanly to plain continuous batching (`path == "continuous"`,
+    //       `proposer == None`, `fallbacks` contains `BATCH_SPECULATIVE_NOT_ADMITTED`),
+    //       matching B=1 greedy token-for-token!
+    let auto_pair = vec![
+        make_req(base_prompts[0], base_max_new[0], Speculative::Auto),
+        make_req(base_prompts[1], base_max_new[1], Speculative::Auto),
+    ];
+    let auto_ample = provider.generate_batch(&auto_pair, &mut |_, _| {});
+    for (i, res) in auto_ample.iter().enumerate() {
+        let out = res.as_ref().unwrap();
+        let rep = out.decode.as_ref().unwrap();
+        assert_eq!(rep.path, "continuous");
+        assert_eq!(rep.proposer, ProposerKind::Mtp);
+        assert!(rep.proposed_tokens > 0);
+        assert_eq!(out.text, single_off[i].0.text);
+    }
+
+    let Decoder::Qwen35(q_model) = &provider.model else {
+        unreachable!()
+    };
+    let batch_geom = provider.qwen35_batch_geometry(q_model).unwrap();
+    let graphs = crate::decode::cuda_graphs_scope(Some(provider.request_cuda_graphs()));
+    let slot_geoms: Vec<Qwen35BatchSlotGeom> = auto_pair
+        .iter()
+        .map(|r| {
+            let prompt_len = provider.render_request(r, &r.messages).unwrap().1.len();
+            let ref_single = provider
+                .request_bytes(
+                    super::DecodeRoute::Reference,
+                    prompt_len,
+                    r.max_new_tokens,
+                    0,
+                )
+                .unwrap();
+            let base = Qwen35BatchSlotGeom {
+                admitted_prompt: prompt_len,
+                max_new_tokens: r.max_new_tokens,
+                single_prefill_workspace: 0,
+            };
+            let single_pool = qwen35_batch_pool_bytes(batch_geom, &[base], 1).unwrap();
+            let prefill_ws = ref_single
+                .saturating_sub(batch_geom.recurrent_bytes_per_slot)
+                .saturating_sub(single_pool);
+            Qwen35BatchSlotGeom {
+                single_prefill_workspace: prefill_ws,
+                ..base
+            }
+        })
+        .collect();
+    drop(graphs);
+    let plain_b2 = qwen35_batch_peak_bytes(batch_geom, &slot_geoms, 2).unwrap();
+    let auto_depth = core_llm::resolve_speculative_with(
+        Speculative::Auto,
+        &provider.descriptor.capabilities,
+        provider.auto_prefers_block_draft(),
+    )
+    .plan
+    .depth()
+    .unwrap();
+    let spec_b2 = qwen35_batch_speculative_peak_bytes(
+        batch_geom,
+        &slot_geoms,
+        2,
+        Qwen35BatchSpeculativeConfig {
+            verify_width: 1 + auto_depth as usize,
+            mtp_kv_per_token_bytes: provider
+                .mtp
+                .as_ref()
+                .and_then(|m| m.kv_per_token_bytes(q_model.config()))
+                .unwrap_or(0),
+            block_draft_bytes_per_slot: 0,
+        },
+    )
+    .unwrap();
+    assert!(spec_b2 > plain_b2);
+    {
+        let _mid = prefix_cache::MemoryOverride::set(plain_b2 + (spec_b2 - plain_b2) / 2);
+        let dropped = provider.generate_batch(&auto_pair, &mut |_, _| {});
+        for (i, res) in dropped.iter().enumerate() {
+            let out = res.as_ref().unwrap();
+            let rep = out.decode.as_ref().unwrap();
+            assert_eq!(rep.path, "continuous");
+            assert_eq!(rep.proposer, ProposerKind::None);
+            assert_eq!(rep.proposed_tokens, 0);
+            assert!(
+                rep.fallbacks
+                    .iter()
+                    .any(|f| f == BATCH_SPECULATIVE_NOT_ADMITTED),
+                "expected BATCH_SPECULATIVE_NOT_ADMITTED in {:?}",
+                rep.fallbacks
+            );
+            assert_eq!(out.text, single_off[i].0.text);
+        }
+    }
+
+    // 2e. Mixed `[Mtp, Off]` batch: exercises heterogeneous causal right-padding and rollback of
+    //     an `Off` lane alongside an `Mtp` lane while preserving token-for-token B=1 greedy parity.
+    let mixed_reqs = vec![
+        make_req(base_prompts[0], base_max_new[0], mtp_spec),
+        make_req(base_prompts[2], base_max_new[2], Speculative::Off),
+    ];
+    let mut mixed_ids = vec![Vec::new(); mixed_reqs.len()];
+    let mixed_batch = provider.generate_batch(&mixed_reqs, &mut |slot, ev| {
+        if let StreamEvent::Token { id, .. } = ev {
+            mixed_ids[slot].push(id);
+        }
+    });
+    assert_eq!(mixed_batch.len(), 2);
+    {
+        let mtp_out = mixed_batch[0].as_ref().unwrap();
+        let mtp_rep = mtp_out.decode.as_ref().unwrap();
+        assert_eq!(mtp_rep.path, "continuous");
+        assert_eq!(mtp_rep.proposer, ProposerKind::Mtp);
+        assert_eq!(mtp_rep.draft_tokens, Some(2));
+        assert!(mtp_rep.proposed_tokens > 0);
+        assert!(mtp_rep.verify_steps > 0);
+        let mtp_stats = mtp_out
+            .mtp
+            .expect("mixed-batch MTP slot must report MtpStats");
+        assert_eq!(mtp_stats.proposed_tokens, mtp_rep.proposed_tokens as u32);
+        assert_eq!(mtp_stats.accepted_tokens, mtp_rep.accepted_tokens as u32);
+        assert_eq!(mixed_ids[0], single_off[0].1);
+        assert_eq!(mtp_out.text, single_off[0].0.text);
+
+        let off_out = mixed_batch[1].as_ref().unwrap();
+        let off_rep = off_out.decode.as_ref().unwrap();
+        assert_eq!(off_rep.path, "continuous");
+        assert_eq!(off_rep.proposer, ProposerKind::None);
+        assert_eq!(off_rep.proposed_tokens, 0);
+        assert_eq!(off_rep.accepted_tokens, 0);
+        assert!(off_out.mtp.is_none());
+        assert_eq!(mixed_ids[1], single_off[2].1);
+        assert_eq!(off_out.text, single_off[2].0.text);
+    }
+
+    // 3. BlockDraft (DFlash2) batched speculative decoding on Qwen35 provider.
+    let mut bd_qcfg_json = crate::models::qwen35::tests::cfg_json();
+    bd_qcfg_json["text_config"]["hidden_size"] = 64.into();
+    bd_qcfg_json["text_config"]["intermediate_size"] = 128.into();
+    bd_qcfg_json["text_config"]["max_position_embeddings"] = 512.into();
+    bd_qcfg_json["text_config"]["mtp_num_hidden_layers"] = 0.into();
+    let bd_qcfg = Qwen35Config::from_json(&bd_qcfg_json).unwrap();
+    let bd_vocab = bd_qcfg.vocab_size as usize;
+    let bd_weights = crate::models::qwen35::tests::synthetic_weights(&bd_qcfg);
+    let bd_tensors: HashMap<String, Tensor> = bd_weights
+        .keys()
+        .map(|k| (k.to_string(), bd_weights.get(k).unwrap().clone()))
+        .collect();
+    let bd_model_dir = tempfile::tempdir().unwrap();
+    let bd_config = serde_json::json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "text_config": bd_qcfg_json["text_config"].clone(),
+    });
+    std::fs::write(
+        bd_model_dir.path().join("config.json"),
+        bd_config.to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        bd_model_dir.path().join("tokenizer.json"),
+        synthetic_tokenizer_json(bd_vocab),
+    )
+    .unwrap();
+    candle_core::safetensors::save(&bd_tensors, bd_model_dir.path().join("model.safetensors"))
+        .unwrap();
+
+    let dcfg_json = crate::models::block_draft::tests::dflash2_config_json();
+    let dcfg = core_llm::BlockDraftConfig::from_json(&dcfg_json).unwrap();
+    let draft_dir = tempfile::tempdir().unwrap();
+    std::fs::write(draft_dir.path().join("config.json"), dcfg_json.to_string()).unwrap();
+    let dtensors: HashMap<String, Tensor> = crate::models::block_draft::tests::tiny_tensors(&dcfg)
+        .into_iter()
+        .map(|(k, t)| match t.dtype() {
+            DType::F32 => (k, t.to_dtype(DType::BF16).unwrap()),
+            _ => (k, t),
+        })
+        .collect();
+    candle_core::safetensors::save(&dtensors, draft_dir.path().join("model.safetensors")).unwrap();
+
+    let mut bd_load = LoadSpec::dense(bd_model_dir.path().display().to_string())
+        .with_draft(draft_dir.path().display().to_string());
+    bd_load.prefix_cache_bytes = Some(0);
+    let mut bd_provider = super::LlamaProvider::load(&bd_load).unwrap();
+    bd_provider.tokenizer = make_tokenizer(bd_vocab);
+    bd_provider.constraint_table = std::cell::OnceCell::new();
+
+    let bd_spec = Speculative::Proposer {
+        proposer: SpeculativeProposer::BlockDraft,
+        depth: 2,
+    };
+    let bd_reqs = vec![
+        make_req("t3 t7 t11", 6, bd_spec),
+        make_req("t5 t9 t1 t10", 5, bd_spec),
+        TextLlmRequest {
+            constraint: Some(Constraint::Json),
+            ..make_req("t2 t4 t6", 6, bd_spec)
+        },
+    ];
+    let bd_single: Vec<_> = bd_reqs
+        .iter()
+        .map(|r| {
+            run_single(
+                &bd_provider,
+                &TextLlmRequest {
+                    speculative: Some(Speculative::Off),
+                    ..r.clone()
+                },
+            )
+        })
+        .collect();
+    let mut bd_ids = vec![Vec::new(); bd_reqs.len()];
+    let bd_batch = bd_provider.generate_batch(&bd_reqs, &mut |slot, ev| {
+        if let StreamEvent::Token { id, .. } = ev {
+            bd_ids[slot].push(id);
+        }
+    });
+    for (i, res) in bd_batch.iter().enumerate() {
+        let out = res.as_ref().unwrap();
+        let rep = out.decode.as_ref().unwrap();
+        assert_eq!(rep.path, "continuous");
+        assert_eq!(rep.proposer, ProposerKind::BlockDraft);
+        assert_eq!(rep.draft_tokens, Some(2));
+        assert!(rep.draft.is_some());
+        if i < 2 {
+            assert!(
+                rep.proposed_tokens > 0,
+                "unconstrained BlockDraft slot {i} must propose tokens"
+            );
+        } else {
+            assert!(JsonState::start().advance(out.text.trim()).is_some());
+        }
+        assert!(rep.verify_steps > 0);
+        assert!(out.mtp.is_none());
+        assert_eq!(bd_ids[i], bd_single[i].1);
+        assert_eq!(out.text, bd_single[i].0.text);
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen35_continuous_batch_speculative_matches_single_greedy_and_reports_stats");
 }
