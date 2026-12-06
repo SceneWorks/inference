@@ -408,10 +408,10 @@ class MlxTests(unittest.TestCase):
                     acceptance.write_json(output / acceptance.TABLE_FAILURE_RECORD, {
                         "passed": verdict, "failures": [] if verdict else ["truncate: the reply succeeded"],
                         "before_cut": {"decode_tok_s": 50.0},
-                        "breaks": [{"break": "remove", "streamed_tokens": 8, "reply": {
+                        "breaks": [{"break": "remove", "streamed_tokens": 11, "tokens_after_break": 3, "reply": {
                             "error": "model file unreadable: cannot read /t/ngram-table-00001.safetensors: "
                                      "the file was removed or replaced after the model loaded"}},
-                                   {"break": "truncate", "streamed_tokens": 8, "reply": {
+                                   {"break": "truncate", "streamed_tokens": 8, "tokens_after_break": 0, "reply": {
                                        "error": "model file unreadable: cannot read /t/ngram-table-00002.safetensors"}}],
                         "after_put_back": {"text": "Blue."},
                         "second_model": "/models/small", "second_reply": {"text": "Blue."}})
@@ -424,8 +424,8 @@ class MlxTests(unittest.TestCase):
                 self.assertEqual(commands[0][6:9], ["binary", "table-failure", folder])
                 self.assertEqual(commands[0][9:], ["/models/small", str(output / acceptance.TABLE_FAILURE_RECORD)])
                 summary = (output / "summary.md").read_text(encoding="utf-8")
-                self.assertIn("remove after 8 tokens: model file unreadable: cannot read /t/ngram-table-00001", summary)
-                self.assertIn("truncate after 8 tokens: model file unreadable: cannot read /t/ngram-table-00002",
+                self.assertIn("remove after 11 tokens (3 past the break): model file unreadable: cannot read /t/ngram-table-00001", summary)
+                self.assertIn("truncate after 8 tokens (0 past the break): model file unreadable: cannot read /t/ngram-table-00002",
                               summary)
                 self.assertIn("put back: 'Blue.'", summary)
 
@@ -442,12 +442,17 @@ class MlxTests(unittest.TestCase):
                          [("as served", "warm", 50.0, 40.0, -20.0), ("new text", "cold", 25.0, 20.0, -20.0)])
         self.assertEqual([(r["rows"], r["change_percent"]) for r in comparison["table_reads"]],
                          [("cold", -25.0), ("warm", 0.0)])
-        self.assertIn("| Off | as served | warm | 50.00 | 40.00 | -20.00 |",
+        self.assertIn("| Off | as served | warm | 50.00 | 40.00 | -20.00 | - | - |",
                       acceptance.comparison_markdown(comparison))
         # A candle profile has no table reads; a pass only one side ran is left out.
         candle = acceptance.compare_profiles({"passes": profile(2.0, 1)["passes"]},
                                              {"passes": profile(2.0, 1)["passes"][:1]})
         self.assertEqual([p["change_percent"] for p in candle["passes"]], [0.0])
+        timed = acceptance.compare_profiles(
+            {"passes": [{**profile(2.0, 1)["passes"][0], "table_read_ms": 40.0}]},
+            {"passes": [{**profile(2.0, 1)["passes"][0], "table_read_ms": 30.0}]})["passes"][0]
+        self.assertEqual((timed["base_table_read_ms"], timed["task_table_read_ms"],
+                          timed["table_read_change_percent"]), (40.0, 30.0, -25.0))
         self.assertEqual(candle["table_reads"], [])
 
     def test_a_downloaded_reference_is_passed_to_the_binary(self):

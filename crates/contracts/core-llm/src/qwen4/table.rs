@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use half::f16;
 use serde_json::Value;
@@ -294,6 +295,16 @@ impl NgramTable {
         self
     }
 
+    /// Check that each file's path still names it at most once per `every`, not once per
+    /// [`file_io::CHECK_EVERY`], so that tests need not wait.
+    #[cfg(test)]
+    pub(crate) fn checked_every(mut self, every: std::time::Duration) -> Self {
+        for file in &mut self.files {
+            file.check_every = every;
+        }
+        self
+    }
+
     /// Values in one row.
     pub fn row_width(&self) -> usize {
         self.row_width
@@ -313,6 +324,15 @@ impl NgramTable {
     /// opened (it was removed or replaced) is [`Error::FileUnreadable`] naming it. That last check
     /// costs one metadata query per file the call reads.
     pub fn read(&self, rows: &[u64]) -> Result<Vec<f32>> {
+        let started = std::time::Instant::now();
+        let read = self.read_rows(rows);
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        READ_NANOS.fetch_add(nanos, Ordering::Relaxed);
+        READS.fetch_add(1, Ordering::Relaxed);
+        read
+    }
+
+    fn read_rows(&self, rows: &[u64]) -> Result<Vec<f32>> {
         if let Some(row) = rows.iter().find(|&&row| row >= self.rows) {
             return Err(Error::Msg(format!(
                 "n-gram row {row} is outside the {}-row table",
@@ -437,6 +457,18 @@ impl NgramTable {
         }
         Ok(())
     }
+}
+
+static READ_NANOS: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
+
+/// The time this process has spent in [`NgramTable::read`], and the number of reads, so far: a
+/// profile takes the difference over a request to time the table's part of it (SW-7389).
+pub fn table_read_totals() -> (std::time::Duration, u64) {
+    (
+        std::time::Duration::from_nanos(READ_NANOS.load(Ordering::Relaxed)),
+        READS.load(Ordering::Relaxed),
+    )
 }
 
 /// Whether a checkpoint tensor belongs to a lookup table (its rows or the hash constants beside
