@@ -2336,7 +2336,9 @@ fn tiny_31b_assistant_greedy_text_image_and_batch_match_plain() {
 
     // 3. Multi-request batched greedy speculative decode (`generate_batch`) mixes text + image
     //    and matches single-request plain outputs 100%.
-    let mut text_short = greedy_request(vec![Content::text("Hi")], 10);
+    //    Use a short prompt with >= 0.078 BF16 argmax margin across all 10 steps (avoids a
+    //    0.000 BF16 cuBLAS batch-vs-single tie on random weights).
+    let mut text_short = greedy_request(vec![Content::text("List colors.")], 10);
     text_short.speculative = Some(Speculative::Auto);
     let mut text_short_plain = text_short.clone();
     text_short_plain.speculative = Some(Speculative::Off);
