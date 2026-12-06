@@ -95,8 +95,8 @@ impl Ltx25ClipEncoder {
         let rgb = Array::from_slice(clip.rgb24, &shape);
         let video = to_dtype(&rgb.transpose_axes(&[0, 4, 1, 2, 3])?, Dtype::Float32)?;
         let video = subtract(
-            &multiply(&video, &Array::from_f32(1.0 / 127.5))?,
-            &Array::from_f32(1.0),
+            &multiply(&video, Array::from_f32(1.0 / 127.5))?,
+            Array::from_f32(1.0),
         )?;
         let encoded = self.video_encoder.encode(&video)?;
         host_values(encoded, &expected, "video")

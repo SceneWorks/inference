@@ -64,8 +64,8 @@ impl Ltx25ClipGeometry {
     pub fn validate(self) -> Result<()> {
         if self.width == 0
             || self.height == 0
-            || self.width % LTX_SPATIAL_SCALE != 0
-            || self.height % LTX_SPATIAL_SCALE != 0
+            || !self.width.is_multiple_of(LTX_SPATIAL_SCALE)
+            || !self.height.is_multiple_of(LTX_SPATIAL_SCALE)
         {
             return Err(invalid(format!(
                 "clip size {}x{} must be positive multiples of {LTX_SPATIAL_SCALE}",
@@ -74,7 +74,7 @@ impl Ltx25ClipGeometry {
         }
         if self.frames <= LTX_TEMPORAL_SCALE
             || self.frames > LTX_MAX_FRAMES
-            || (self.frames - 1) % LTX_TEMPORAL_SCALE != 0
+            || !(self.frames - 1).is_multiple_of(LTX_TEMPORAL_SCALE)
         {
             return Err(invalid(format!(
                 "clip needs 1 + {LTX_TEMPORAL_SCALE} * n frames (n >= 1, at most {LTX_MAX_FRAMES}), got {}",
