@@ -78,7 +78,9 @@ use serde_json::{json, Value};
 
 use crate::generate::stage_rng;
 use crate::latent::{AcousticLatents, LatentSource, LATENT_CHANNELS};
-use crate::model::{backend, rms_norm, MotPaths, Yue2Config, Yue2Lm};
+use crate::model::{
+    backend, rms_norm, LayerResidency, MotPaths, Yue2Config, Yue2Lm, Yue2WeightResidency,
+};
 use crate::precision::{Residency, Tier};
 use crate::protocol::{self, CODEC_OFFSET, CODEC_SIZE, MUSIC_END, ODE_METHOD, PROTOCOL_VERSION};
 use crate::snapshot::SnapshotDirs;
@@ -270,17 +272,45 @@ impl Yue2Nar {
         dtype: DType,
         device: &Device,
     ) -> gen_core::Result<Self> {
-        let opened = crate::model::open_verified(dirs, dtype, device, tier)?;
-        Self::from_opened(opened)
+        Self::load_tier_with_residency(dirs, tier, dtype, device, LayerResidency::Resident)
     }
 
+    /// [`Yue2Nar::load_tier`] under an explicit [`LayerResidency`] policy (`OPT-20`).
+    ///
+    /// Under [`LayerResidency::HostStreamed`], the NAR heads and MoT trunk live on `device` while
+    /// all 28 MoT layers load straight onto `Device::Cpu` and stream `window` layers at a time.
+    pub fn load_tier_with_residency(
+        dirs: &SnapshotDirs,
+        tier: Option<Tier>,
+        dtype: DType,
+        device: &Device,
+        residency: LayerResidency,
+    ) -> gen_core::Result<Self> {
+        if let LayerResidency::HostStreamed { window: 0 } = residency {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer window must be >= 1".into(),
+            ));
+        }
+        let opened = crate::model::open_verified(dirs, dtype, device, tier)?;
+        Self::from_opened_with_residency(opened, residency)
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_opened(opened: crate::model::VerifiedLmFiles) -> gen_core::Result<Self> {
-        Self::from_loader(
+        Self::from_opened_with_residency(opened, LayerResidency::Resident)
+    }
+
+    pub(crate) fn from_opened_with_residency(
+        opened: crate::model::VerifiedLmFiles,
+        residency: LayerResidency,
+    ) -> gen_core::Result<Self> {
+        Self::from_loader_with_residency(
             Yue2Config::from_json(&opened.config_json)?,
             NarConfig::from_json(&opened.config_json)?,
             &opened.loader,
             opened.weights_sha256,
             opened.tier,
+            residency,
         )
     }
 
@@ -293,26 +323,46 @@ impl Yue2Nar {
         vb: VarBuilder<'static>,
         weights_sha256: String,
     ) -> gen_core::Result<Self> {
-        Self::from_loader(
+        Self::from_var_builder_with_residency(
+            config,
+            nar,
+            vb,
+            weights_sha256,
+            LayerResidency::Resident,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_var_builder_with_residency(
+        config: Yue2Config,
+        nar: NarConfig,
+        vb: VarBuilder<'static>,
+        weights_sha256: String,
+        residency: LayerResidency,
+    ) -> gen_core::Result<Self> {
+        Self::from_loader_with_residency(
             config,
             nar,
             &Loader::new(vb, None),
             weights_sha256,
             Tier::Bf16,
+            residency,
         )
     }
 
-    /// Build from a tier-aware [`Loader`].
-    pub(crate) fn from_loader(
+    /// Build from a tier-aware [`Loader`] under an explicit [`LayerResidency`] policy.
+    pub(crate) fn from_loader_with_residency(
         config: Yue2Config,
         nar: NarConfig,
         w: &Loader,
         weights_sha256: String,
         tier: Tier,
+        residency: LayerResidency,
     ) -> gen_core::Result<Self> {
         let hidden = config.hidden_size;
         let heads = NarHeads::from_loader(nar, hidden, w)?;
-        let lm = Yue2Lm::from_loader(config, w, MotPaths::ArAndNar, tier)?;
+        let lm =
+            Yue2Lm::from_loader_with_residency(config, w, MotPaths::ArAndNar, tier, residency)?;
         Ok(Self {
             lm,
             heads,
@@ -325,12 +375,23 @@ impl Yue2Nar {
         &mut self.lm
     }
 
+    /// Detailed weight residency breakdown including the NAR heads (`OPT-20`).
+    pub fn detailed_weight_residency(&self) -> Yue2WeightResidency {
+        let mut d = self.lm.detailed_weight_residency();
+        let heads = self.heads.resident_bytes();
+        d.trunk_device_bytes += heads;
+        d.peak_device_bytes += heads;
+        d
+    }
+
     /// Measured resident weight bytes of everything loaded: the MoT
     /// ([`Yue2Lm::weight_residency`]) and the NAR heads.
     pub fn weight_residency(&self) -> Residency {
-        let mut r = self.lm.weight_residency();
-        r.device_bytes += self.heads.resident_bytes();
-        r
+        let d = self.detailed_weight_residency();
+        Residency {
+            device_bytes: d.peak_device_bytes,
+            host_bytes: d.host_bytes,
+        }
     }
 
     /// The MoT backbone (for the ABC and semantic stages).
@@ -843,22 +904,18 @@ impl ChunkSolver {
             "yue2-attention",
             serde_json::json!({"query_rows":rows,"keys":keys_total}),
         );
-        for (i, layer) in lm.layers().iter().enumerate() {
-            let p = layer.nar.as_ref().ok_or_else(|| {
-                gen_core::Error::Msg(
-                    "YuE2 acoustic: the model was loaded without the NAR path".into(),
-                )
-            })?;
+        lm.for_each_nar_path(|i, p| {
             let normed = rms_norm(&x, &p.attn_norm, cfg.rms_norm_eps).map_err(&err)?;
             let (q, k, v) = p.attn.project_qkv(&normed, &self.cos, &self.sin)?;
             let (keys, values) = self.cache.update(i, &k, &v).map_err(backend("kv cache"))?;
             debug_assert_eq!(keys.dim(2).ok(), Some(keys_total));
             let h =
                 attend(&q, &keys, &values, p.attn.scale(), rows).map_err(backend("attention"))?;
-            x = (x + p.attn.project_out(&h)?).map_err(&err)?;
+            x = (&x + p.attn.project_out(&h)?).map_err(&err)?;
             let normed = rms_norm(&x, &p.mlp_norm, cfg.rms_norm_eps).map_err(&err)?;
             x = (&x + p.mlp.forward(&normed)?).map_err(&err)?;
-        }
+            Ok(())
+        })?;
         let x = rms_norm(&x, lm.final_norm(), cfg.rms_norm_eps).map_err(&err)?;
         heads
             .llm2vae
@@ -1215,12 +1272,22 @@ pub(crate) mod synthetic {
 
     /// The synthetic MoT with NAR heads on `device` computing in `dtype`.
     pub(crate) fn model_on_dtype(timestep_shift: f64, device: &Device, dtype: DType) -> Yue2Nar {
+        model_on_dtype_with_residency(timestep_shift, device, dtype, LayerResidency::Resident)
+    }
+
+    pub(crate) fn model_on_dtype_with_residency(
+        timestep_shift: f64,
+        device: &Device,
+        dtype: DType,
+        residency: LayerResidency,
+    ) -> Yue2Nar {
         let vb = VarBuilder::from_tensors(all_tensors(), dtype, device);
-        Yue2Nar::from_var_builder(
+        Yue2Nar::from_var_builder_with_residency(
             mot::config(),
             nar_config(timestep_shift),
             vb,
             "synthetic".into(),
+            residency,
         )
         .expect("synthetic YuE2 with NAR heads loads")
     }

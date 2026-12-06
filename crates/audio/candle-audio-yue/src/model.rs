@@ -3,17 +3,19 @@
 //! model-weight licence rows.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use candle_audio::gen_core::{
-    self, AudioStem, AudioTrack, Conditioning, ConditioningKind, GenerationOutput,
-    GenerationRequest, Generator, LoadPhase, LoadSpec, Modality, ModelDescriptor, Progress, Quant,
-    WeightsSource,
+    self, AudioStem, AudioTrack, Conditioning, ConditioningKind, GenerationMemory,
+    GenerationOutput, GenerationRequest, Generator, LoadPhase, LoadShape, LoadSpec, MemoryStrategy,
+    Modality, ModelDescriptor, Progress, Quant, TransformerComponent, WeightsSource,
 };
 
 use crate::config::{
     requested_tier, Assets, Guidance, IclReference, IclTracks, Language, Mode, Variant, YueRequest,
 };
 use crate::engine::{Stage, YueEngine, YueEvent};
+use crate::stage1::LayerResidency;
 use crate::stages::StageSet;
 use crate::vocoder::Track;
 
@@ -23,6 +25,11 @@ pub const FAMILY: &str = "yue";
 pub const SAMPLE_RATE: u32 = crate::vocoder::SAMPLE_RATE;
 /// Output channel count (mono mix and stems).
 pub const CHANNELS: u16 = 1;
+/// Number of decoder layers in the YuE 7B stage-1 Llama backbone.
+pub const STAGE1_LAYERS: usize = 32;
+/// Per-request memory rungs YuE honours (`OPT-20` Rung 4 host-streamed stage-1 decoder layers).
+pub const REQUEST_MEMORY_STRATEGIES: &[MemoryStrategy] =
+    &[MemoryStrategy::BoundedTransformerResidency];
 
 /// The [`LoadSpec::components`] id of the stage-2 snapshot (`m-a-p/YuE-s2-1B-general`).
 pub const STAGE2_COMPONENT_ID: &str = "stage2";
@@ -129,6 +136,7 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
             adapters: gen_core::AdapterSurface::unsupported(),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: phases,
+                request_memory_strategies: REQUEST_MEMORY_STRATEGIES,
                 ..Default::default()
             },
             weight_plan: gen_core::WeightPlanDeclaration {
@@ -320,6 +328,112 @@ fn icl_reference(
     })
 }
 
+/// Map a [`LoadSpec`]'s load shape onto the default stage-1 [`LayerResidency`] (`OPT-20`).
+pub fn default_stage1_residency(spec: &LoadSpec) -> LayerResidency {
+    match spec.load_shape {
+        LoadShape::EagerMaterialization => LayerResidency::Resident,
+        LoadShape::DeferredMaterialization => LayerResidency::SINGLE_LAYER,
+    }
+}
+
+/// Resolve per-request `GenerationRequest::memory` controls onto a stage-1 [`LayerResidency`]
+/// (`OPT-20`). Unrecognized or unsupported controls are refused explicitly.
+pub fn stage1_residency_for_memory(
+    id: &str,
+    base: LayerResidency,
+    memory: Option<&GenerationMemory>,
+) -> gen_core::Result<LayerResidency> {
+    let Some(memory) = memory else {
+        return Ok(base);
+    };
+    // Destructured without `..`: a new `GenerationMemory` field fails to compile until classified.
+    let GenerationMemory {
+        stage_residency,
+        tile_vae_decode,
+        chunk_attention,
+        stream_transformer_blocks,
+        decode_tile_edge,
+        decode_overlap,
+        attention_chunk_size,
+        transformer_window_size,
+        transformer_window_component,
+        graph_eval_cadence,
+        ffn_chunk,
+        cfg_batching,
+        prefix_kv_cache,
+        calibration_error_phase,
+        calibration_fault_harness_authorized,
+    } = *memory;
+    for (field, set) in [
+        ("memory.stage_residency", stage_residency),
+        ("memory.tile_vae_decode", tile_vae_decode),
+        ("memory.chunk_attention", chunk_attention),
+        ("memory.decode_tile_edge", decode_tile_edge.is_some()),
+        ("memory.decode_overlap", decode_overlap.is_some()),
+        (
+            "memory.attention_chunk_size",
+            attention_chunk_size.is_some(),
+        ),
+        ("memory.graph_eval_cadence", graph_eval_cadence.is_some()),
+        ("memory.ffn_chunk", ffn_chunk.is_some()),
+        ("memory.cfg_batching", cfg_batching.is_some()),
+        ("memory.prefix_kv_cache", prefix_kv_cache.is_some()),
+        (
+            "memory.calibration_error_phase",
+            calibration_error_phase.is_some() || calibration_fault_harness_authorized,
+        ),
+    ] {
+        if set {
+            return Err(refuse(
+                id,
+                field,
+                "YuE honours stream_transformer_blocks / transformer_window_size for stage-1 \
+                 layer streaming only",
+            ));
+        }
+    }
+    if !stream_transformer_blocks {
+        if transformer_window_size.is_some() {
+            return Err(gen_core::Error::Msg(format!(
+                "{id}: memory.transformer_window_size is read only with \
+                 memory.stream_transformer_blocks"
+            )));
+        }
+        if transformer_window_component.is_some() {
+            return Err(gen_core::Error::Msg(format!(
+                "{id}: memory.transformer_window_component is read only with \
+                 memory.stream_transformer_blocks"
+            )));
+        }
+        return Ok(base);
+    }
+    if let Some(component) = transformer_window_component {
+        if component != TransformerComponent::Dit {
+            return Err(refuse(
+                id,
+                "memory.transformer_window_component",
+                "YuE layer streaming targets the stage-1 decoder stack (TransformerComponent::Dit)",
+            ));
+        }
+    }
+    let window = match transformer_window_size {
+        None => base.window().unwrap_or(1),
+        Some(0) => {
+            return Err(gen_core::Error::Msg(format!(
+                "{id}: memory.transformer_window_size must be at least 1"
+            )))
+        }
+        Some(w) if (w as usize) > STAGE1_LAYERS => {
+            return Err(gen_core::Error::Msg(format!(
+                "{id}: memory.transformer_window_size {w} exceeds the {STAGE1_LAYERS}-layer \
+                 stage-1 stack"
+            )))
+        }
+        Some(w) => w as usize,
+    };
+    LayerResidency::host_streamed(window)
+}
+
 /// A loaded (lazy) YuE generator for one variant.
 #[derive(Debug)]
 pub struct YueGenerator {
@@ -361,6 +475,8 @@ impl Generator for YueGenerator {
         self.descriptor
             .capabilities
             .validate_request_audio(id, req)?;
+        let _ =
+            stage1_residency_for_memory(id, self.engine.stage1_residency(), req.memory.as_ref())?;
         map_request(self.engine.variant(), req)?.validate(self.engine.variant())
     }
 
@@ -376,6 +492,11 @@ impl Generator for YueGenerator {
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
+        let stage1_residency = stage1_residency_for_memory(
+            self.descriptor.id,
+            self.engine.stage1_residency(),
+            req.memory.as_ref(),
+        )?;
         let yue = map_request(self.engine.variant(), req)?;
         let mut done = 0u32;
         let mut total = 0u32;
@@ -400,7 +521,12 @@ impl Generator for YueGenerator {
             YueEvent::Decoding => on_progress(Progress::Decoding),
             YueEvent::StageLoaded(_) | YueEvent::StageReleased(_) => {}
         };
-        let out = self.engine.render(&yue, &req.cancel, &mut on_event)?;
+        let out = self.engine.render_with_stage1_residency(
+            &yue,
+            stage1_residency,
+            &req.cancel,
+            &mut on_event,
+        )?;
         Ok(GenerationOutput::Audio(AudioTrack {
             samples: out.mix,
             sample_rate: out.sample_rate,
@@ -473,19 +599,24 @@ pub fn load_with_stages(
     stages: StageSet,
 ) -> gen_core::Result<YueGenerator> {
     let (assets, tier) = resolve(variant, spec)?;
+    let residency = default_stage1_residency(spec);
     Ok(YueGenerator {
         descriptor: descriptor_for(variant),
-        engine: YueEngine::new(variant, assets, tier, stages),
+        engine: YueEngine::new(variant, assets, tier, stages).with_stage1_residency(residency),
     })
 }
 
 /// Construct the production generator for `variant`.
 pub fn load_variant(variant: Variant, spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
-    Ok(Box::new(load_with_stages(
-        variant,
-        spec,
-        StageSet::production(),
-    )?))
+    let (assets, tier) = resolve(variant, spec)?;
+    let residency = default_stage1_residency(spec);
+    let stages = StageSet::production_with_stage1_residency(residency);
+    Ok(Box::new(YueGenerator {
+        descriptor: descriptor_for(variant),
+        engine: YueEngine::new(variant, assets, tier, stages)
+            .with_stage1_residency(residency)
+            .with_stage1_residency_loader(Arc::new(crate::stage1::load_with_residency)),
+    }))
 }
 
 macro_rules! variant_entry_points {
@@ -874,5 +1005,113 @@ mod tests {
         for (p, v) in PROVIDER_COMPONENTS.iter().zip(Variant::ALL) {
             assert_eq!(p.provider_id, v.id());
         }
+    }
+
+    #[test]
+    fn deferred_load_shape_and_memory_controls_configure_stage1_layer_streaming() {
+        let root = tempfile::tempdir().unwrap();
+        let mut spec = LoadSpec::new(WeightsSource::Dir(root.path().join("s1")))
+            .with_component(
+                STAGE2_COMPONENT_ID,
+                WeightsSource::Dir(root.path().join("s2")),
+            )
+            .with_component(
+                XCODEC_COMPONENT_ID,
+                WeightsSource::Dir(root.path().join("xc")),
+            );
+        let eager = load_with_stages(cot(), &spec, StageSet::stubs()).unwrap();
+        assert_eq!(eager.engine().stage1_residency(), LayerResidency::Resident);
+
+        spec.load_shape = LoadShape::DeferredMaterialization;
+        let deferred = load_with_stages(cot(), &spec, StageSet::stubs()).unwrap();
+        assert_eq!(
+            deferred.engine().stage1_residency(),
+            LayerResidency::SINGLE_LAYER
+        );
+
+        let id = cot().id();
+        assert_eq!(
+            stage1_residency_for_memory(id, LayerResidency::Resident, None).unwrap(),
+            LayerResidency::Resident
+        );
+        assert_eq!(
+            stage1_residency_for_memory(
+                id,
+                LayerResidency::Resident,
+                Some(&GenerationMemory {
+                    stream_transformer_blocks: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap(),
+            LayerResidency::SINGLE_LAYER
+        );
+        assert_eq!(
+            stage1_residency_for_memory(
+                id,
+                LayerResidency::SINGLE_LAYER,
+                Some(&GenerationMemory {
+                    stream_transformer_blocks: true,
+                    transformer_window_size: Some(2),
+                    transformer_window_component: Some(TransformerComponent::Dit),
+                    ..Default::default()
+                }),
+            )
+            .unwrap(),
+            LayerResidency::HostStreamed { window: 2 }
+        );
+        // Invalid window bounds and missing toggle are refused.
+        assert!(stage1_residency_for_memory(
+            id,
+            LayerResidency::SINGLE_LAYER,
+            Some(&GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(0),
+                ..Default::default()
+            }),
+        )
+        .is_err());
+        assert!(stage1_residency_for_memory(
+            id,
+            LayerResidency::SINGLE_LAYER,
+            Some(&GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some((STAGE1_LAYERS + 1) as u32),
+                ..Default::default()
+            }),
+        )
+        .is_err());
+        assert!(stage1_residency_for_memory(
+            id,
+            LayerResidency::SINGLE_LAYER,
+            Some(&GenerationMemory {
+                transformer_window_size: Some(2),
+                ..Default::default()
+            }),
+        )
+        .is_err());
+        assert!(matches!(
+            stage1_residency_for_memory(
+                id,
+                LayerResidency::SINGLE_LAYER,
+                Some(&GenerationMemory {
+                    stream_transformer_blocks: true,
+                    transformer_window_component: Some(TransformerComponent::TextEncoder),
+                    ..Default::default()
+                }),
+            ),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            stage1_residency_for_memory(
+                id,
+                LayerResidency::SINGLE_LAYER,
+                Some(&GenerationMemory {
+                    stage_residency: true,
+                    ..Default::default()
+                }),
+            ),
+            Err(gen_core::Error::Unsupported(_))
+        ));
     }
 }

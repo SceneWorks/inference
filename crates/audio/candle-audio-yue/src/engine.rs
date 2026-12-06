@@ -27,8 +27,8 @@ use candle_audio::gen_core::{self, CancelFlag};
 
 use crate::config::{Assets, Tier, Variant, YueRequest};
 use crate::splice::{SplicedMix, TrackPair};
-use crate::stage1::{SegmentStart, Stage1Step};
-use crate::stages::StageSet;
+use crate::stage1::{LayerResidency, SegmentStart, Stage1Step};
+use crate::stages::{Stage1ResidencyLoader, StageSet};
 use crate::tokenizer::PromptInput;
 use crate::tokens::{split_raw_output, TrackCodes, CODEBOOK_SIZE, EOA};
 use crate::vocoder::Track;
@@ -99,12 +99,26 @@ pub struct YueOutput {
 }
 
 /// One loaded (lazy) YuE engine: a variant, its staged assets, the asserted tier, and its stages.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct YueEngine {
     variant: Variant,
     assets: Assets,
     tier: Option<Tier>,
     stages: StageSet,
+    stage1_residency: LayerResidency,
+    stage1_residency_loader: Option<Stage1ResidencyLoader>,
+}
+
+impl std::fmt::Debug for YueEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YueEngine")
+            .field("variant", &self.variant)
+            .field("assets", &self.assets)
+            .field("tier", &self.tier)
+            .field("stages", &self.stages)
+            .field("stage1_residency", &self.stage1_residency)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Emit `StageReleased` when a stage handle goes out of scope, after the stage itself drops.
@@ -129,7 +143,27 @@ impl YueEngine {
             assets,
             tier,
             stages,
+            stage1_residency: LayerResidency::Resident,
+            stage1_residency_loader: None,
         }
+    }
+
+    /// Configure the default stage-1 [`LayerResidency`] used by [`Self::render`] (`OPT-20`).
+    pub fn with_stage1_residency(mut self, residency: LayerResidency) -> Self {
+        self.stage1_residency = residency;
+        self
+    }
+
+    /// Install a residency-aware stage-1 loader used when per-request or engine-level
+    /// [`LayerResidency`] selects layer streaming (`OPT-20`).
+    pub fn with_stage1_residency_loader(mut self, loader: Stage1ResidencyLoader) -> Self {
+        self.stage1_residency_loader = Some(loader);
+        self
+    }
+
+    /// The engine's default stage-1 layer residency policy.
+    pub fn stage1_residency(&self) -> LayerResidency {
+        self.stage1_residency
     }
 
     /// The stage-1 variant.
@@ -151,6 +185,17 @@ impl YueEngine {
     pub fn render(
         &self,
         req: &YueRequest,
+        cancel: &CancelFlag,
+        on_event: &mut dyn FnMut(YueEvent),
+    ) -> gen_core::Result<YueOutput> {
+        self.render_with_stage1_residency(req, self.stage1_residency, cancel, on_event)
+    }
+
+    /// Render one song with an explicit per-request stage-1 [`LayerResidency`] override (`OPT-20`).
+    pub fn render_with_stage1_residency(
+        &self,
+        req: &YueRequest,
+        stage1_residency: LayerResidency,
         cancel: &CancelFlag,
         on_event: &mut dyn FnMut(YueEvent),
     ) -> gen_core::Result<YueOutput> {
@@ -195,7 +240,10 @@ impl YueEngine {
         check_cancel(cancel)?;
         let mut stage1 = {
             let _load_cancel = candle_llm::core_llm::install_load_cancel(Some(cancel.clone()));
-            (s.stage1)(&self.assets, self.tier)?
+            match &self.stage1_residency_loader {
+                Some(loader) => (loader)(&self.assets, self.tier, stage1_residency)?,
+                None => (s.stage1)(&self.assets, self.tier)?,
+            }
         };
         on_event(YueEvent::StageLoaded(Stage::Stage1));
         let segments = self.run_stage1(stage1.as_mut(), req, &prompt, total, cancel, on_event);

@@ -226,6 +226,24 @@ impl Proj {
         }
     }
 
+    /// Bytes this projection occupies when materialized on `backend` in compute dtype `compute`
+    /// (used for host-streamed peak-device-window accounting when the projection itself sits on
+    /// `Device::Cpu`).
+    pub(crate) fn resident_bytes_on(&self, backend: Backend, compute: DType) -> u64 {
+        match self {
+            Proj::Checkpoint(_) => self.resident_bytes(),
+            Proj::Dense(t) => (t.elem_count() * compute.size_in_bytes()) as u64,
+            Proj::Ggml(q) => crate::precision::loaded_bytes(
+                Storage::Ggml(q.dtype()),
+                q.shape().dims(),
+                backend,
+                compute,
+            ),
+            #[cfg(feature = "cuda")]
+            Proj::Fp8(w) => w.resident_bytes(),
+        }
+    }
+
     /// The dense tensor, when the weight is dense.
     pub fn dense(&self) -> Option<&Tensor> {
         match self {
@@ -264,6 +282,15 @@ impl Loader {
     /// The model device.
     pub(crate) fn device(&self) -> &Device {
         self.vb.device()
+    }
+
+    /// A clone of this loader targeting `device` (e.g. `Device::Cpu` for host-streamed MoT
+    /// layers, avoiding any device allocation for the layer stack at load).
+    pub(crate) fn on_device(&self, device: &Device) -> Self {
+        Self {
+            vb: self.vb.clone().set_device(device.clone()),
+            storage: self.storage.clone(),
+        }
     }
 
     fn planned(&self, name: &str) -> CResult<Storage> {

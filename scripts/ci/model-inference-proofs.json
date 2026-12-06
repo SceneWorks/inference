@@ -13263,6 +13263,40 @@
     "package": "candle-audio-yue",
     "target": "candle_audio_yue",
     "target_kind": "lib",
+    "fqn": "stage1::parity::streamed_stage1_decode_matches_resident_and_bounds_device_weight_peak",
+    "source": "crates/audio/candle-audio-yue/src/stage1/parity.rs",
+    "cargo_target_metadata": {
+      "name": "candle_audio_yue",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/audio/candle-audio-yue/src/stage1/parity.rs::stage1::parity::streamed_stage1_decode_matches_resident_and_bounds_device_weight_peak; source setup helpers=fixture,tiny_model,write_tiny_snapshot; source-bound asset/control facts below",
+    "configuration_source": "crates/audio/candle-audio-yue/src/stage1/parity.rs::stage1::parity::streamed_stage1_decode_matches_resident_and_bounds_device_weight_peak",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/audio/candle-audio-yue/src/stage1/parity.rs::stage1::parity::streamed_stage1_decode_matches_resident_and_bounds_device_weight_peak",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-audio-yue",
+    "target": "candle_audio_yue",
+    "target_kind": "lib",
     "fqn": "stage1::parity::unguided_render_matches_the_reference_token_for_token",
     "source": "crates/audio/candle-audio-yue/src/stage1/parity.rs",
     "cargo_target_metadata": {
@@ -15180,6 +15214,40 @@
     "package": "candle-audio-yue2",
     "target": "candle_audio_yue2",
     "target_kind": "lib",
+    "fqn": "model::tests::streamed_mot_decode_and_batched_cfg_match_resident_with_one_layer_peak",
+    "source": "crates/audio/candle-audio-yue2/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_audio_yue2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/audio/candle-audio-yue2/src/model.rs::model::tests::streamed_mot_decode_and_batched_cfg_match_resident_with_one_layer_peak; source setup helpers=model; source-bound asset/control facts below",
+    "configuration_source": "crates/audio/candle-audio-yue2/src/model.rs::model::tests::streamed_mot_decode_and_batched_cfg_match_resident_with_one_layer_peak",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/audio/candle-audio-yue2/src/model.rs::model::tests::streamed_mot_decode_and_batched_cfg_match_resident_with_one_layer_peak",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-audio-yue2",
+    "target": "candle_audio_yue2",
+    "target_kind": "lib",
     "fqn": "nar::tests::a_panic_mid_solve_still_restores_the_ar_path",
     "source": "crates/audio/candle-audio-yue2/src/nar/tests.rs",
     "cargo_target_metadata": {
@@ -15512,6 +15580,40 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/audio/candle-audio-yue2/src/nar/tests.rs::nar::tests::song_noise_is_drawn_once_and_sliced_per_chunk",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-audio-yue2",
+    "target": "candle_audio_yue2",
+    "target_kind": "lib",
+    "fqn": "nar::tests::streamed_nar_synthesis_matches_resident_and_composes_with_ar_offload",
+    "source": "crates/audio/candle-audio-yue2/src/nar/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_audio_yue2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/audio/candle-audio-yue2/src/nar/tests.rs::nar::tests::streamed_nar_synthesis_matches_resident_and_composes_with_ar_offload; source setup helpers=ar_offloaded,model; source-bound asset/control facts below",
+    "configuration_source": "crates/audio/candle-audio-yue2/src/nar/tests.rs::nar::tests::streamed_nar_synthesis_matches_resident_and_composes_with_ar_offload",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/audio/candle-audio-yue2/src/nar/tests.rs::nar::tests::streamed_nar_synthesis_matches_resident_and_composes_with_ar_offload",
       "requirements": []
     }
   },

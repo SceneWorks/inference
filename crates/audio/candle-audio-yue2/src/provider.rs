@@ -19,7 +19,7 @@
 //! | `quantize` | `None` loads the staged tier (the original is `bf16`); `Q8` / `Q4` assert that tier — the `weights` directory must be that derived tier snapshot, anything else is refused. Exactly [`SUPPORTED_QUANTS`] (advertised as `supported_quants`, the audio lane's convention: the unquantized `bf16` load is `None`) is accepted; `Nvfp4` is refused ([`crate::precision`]) |
 //! | `yue2_ar_mode` | `Native` (default) runs the loaded tier; `ExperimentalFp8` uses E4M3 for the AR projections of the original BF16 tier on CUDA sm_89+, retaining exact BF16 originals for the acoustic stage. This is separate from `quantize`. |
 //! | `offload_policy` | `Sequential` ⇒ the AR-only weights move to host memory while the acoustic stage runs (upstream `offload_ar`) for every request that does not choose otherwise; `Resident` ⇒ they stay |
-//! | `load_shape` | only the eager materialization YuE2 loads with; `DeferredMaterialization` is refused |
+//! | `load_shape` | `EagerMaterialization` (default) loads all 28 MoT layers resident; `DeferredMaterialization` keeps all 28 MoT layers host-resident and streams 1 layer at a time (`OPT-20`) |
 //!
 //! The experimental FP8 AR mode ([`crate::fp8`]) is an explicit, provider-scoped load option,
 //! not a whole-model quantization tier. Unsupported tier, dtype, build and device requests fail
@@ -67,7 +67,10 @@
 //! | `tile_vae_decode` | the halo/crop tiled decode (the production path) |
 //! | `decode_tile_edge` | with `tile_vae_decode` only: the tile core in **latent frames**, `1..=1024` (one frame is 1920 samples, 40 ms). [`DecodeOptions::for_memory_budget_gib`]`(b)`[`.core_frames()`](DecodeOptions::core_frames) is the core for a decode memory budget of `b` GiB |
 //! | `decode_overlap` | with `tile_vae_decode` only: must equal [`crate::vae::DEFAULT_HALO_FRAMES`] (`16`); any other overlap value is refused as `Unsupported` |
-//! | anything else | `stream_transformer_blocks`, the transformer window and calibration fault injection are refused as `Unsupported`; the execution domains are refused by the shared floor |
+//! | `stream_transformer_blocks` | host-streamed MoT layer residency (`OPT-20`): keeps all 28 MoT layers on host RAM and streams `transformer_window_size` layers (default 1) at a time onto the compute device |
+//! | `transformer_window_size` | with `stream_transformer_blocks` only: `1..=28` layers simultaneously staged on the compute device |
+//! | `transformer_window_component` | with `stream_transformer_blocks` only: `None` or `TransformerComponent::Dit` (the MoT backbone); other components are refused as `Unsupported` |
+//! | anything else | graph eval cadence, FFN chunking, CFG batching overrides, prefix KV cache and calibration fault injection are refused as `Unsupported`; the execution domains are refused by the shared floor |
 //!
 //! # Results and progress
 //!
@@ -103,6 +106,7 @@ use crate::engine::{
 };
 use crate::fp8::{self, ArPrecision};
 use crate::inventory::{ComponentId, VaeVariant};
+use crate::model::LayerResidency;
 use crate::nar::{NarOptions, QueryTile};
 use crate::plan::SymbolicPlan;
 use crate::precision::Tier;
@@ -132,12 +136,15 @@ pub const DECODER_COMPONENTS: &[&str] = &[VAE_COMPONENT_ID, VAE_LEGACY_COMPONENT
 pub const KNOWN_COMPONENTS: &[&str] = &[VAE_COMPONENT_ID, VAE_LEGACY_COMPONENT_ID];
 /// Output channels (stereo).
 pub const CHANNELS: u16 = 2;
+/// Number of transformer layers in the released YuE2-3B MoT backbone.
+pub const MOT_LAYERS: usize = 28;
 /// The per-request memory rungs YuE2 honours ([`gen_core::Capabilities::request_memory_strategies`]; see
 /// the [module docs](self#memory-controls-generationrequestmemory-sc-22988)).
 pub const REQUEST_MEMORY_STRATEGIES: &[MemoryStrategy] = &[
     MemoryStrategy::StagedResidency,
     MemoryStrategy::BoundedDecode,
     MemoryStrategy::BoundedAttention,
+    MemoryStrategy::BoundedTransformerResidency,
 ];
 /// The quantized tiers a `LoadSpec` may assert ([`gen_core::Capabilities::supported_quants`]; the `bf16`
 /// original is the unquantized load, `quantize: None`, as for YuE1). Exactly these are accepted.
@@ -605,18 +612,6 @@ pub fn memory_options(
         calibration_fault_harness_authorized,
     } = *memory;
     for (field, set) in [
-        (
-            "memory.stream_transformer_blocks",
-            stream_transformer_blocks,
-        ),
-        (
-            "memory.transformer_window_size",
-            transformer_window_size.is_some(),
-        ),
-        (
-            "memory.transformer_window_component",
-            transformer_window_component.is_some(),
-        ),
         ("memory.graph_eval_cadence", graph_eval_cadence.is_some()),
         ("memory.ffn_chunk", ffn_chunk.is_some()),
         ("memory.cfg_batching", cfg_batching.is_some()),
@@ -629,8 +624,9 @@ pub fn memory_options(
         if set {
             return Err(refuse(
                 field,
-                "YuE2 honours stage_residency, chunk_attention / attention_chunk_size and \
-                 tile_vae_decode / decode_tile_edge (fixed 16-frame halo overlap) only",
+                "YuE2 honours stage_residency, chunk_attention / attention_chunk_size, \
+                 tile_vae_decode / decode_tile_edge (fixed 16-frame halo overlap), and \
+                 stream_transformer_blocks / transformer_window_size only",
             ));
         }
     }
@@ -658,6 +654,42 @@ pub fn memory_options(
             ));
         }
     }
+    let layer_residency = if stream_transformer_blocks {
+        if let Some(component) = transformer_window_component {
+            if component != gen_core::TransformerComponent::Dit {
+                return Err(refuse(
+                    "memory.transformer_window_component",
+                    "YuE2 layer streaming targets the MoT backbone (TransformerComponent::Dit)",
+                ));
+            }
+        }
+        let window = match transformer_window_size {
+            None => base.layer_residency.window().unwrap_or(1),
+            Some(0) => {
+                return Err(invalid("memory.transformer_window_size must be at least 1"));
+            }
+            Some(w) if (w as usize) > MOT_LAYERS => {
+                return Err(invalid(format!(
+                    "memory.transformer_window_size {w} exceeds the {MOT_LAYERS}-layer MoT stack"
+                )));
+            }
+            Some(w) => w as usize,
+        };
+        LayerResidency::host_streamed(window)?
+    } else {
+        if transformer_window_size.is_some() {
+            return Err(invalid(
+                "memory.transformer_window_size is read only with memory.stream_transformer_blocks",
+            ));
+        }
+        if transformer_window_component.is_some() {
+            return Err(invalid(
+                "memory.transformer_window_component is read only with \
+                 memory.stream_transformer_blocks",
+            ));
+        }
+        base.layer_residency
+    };
     let query_tile = match (chunk_attention, attention_chunk_size) {
         (false, _) => base.nar.query_tile,
         (true, None) => QueryTile::Upstream,
@@ -683,19 +715,25 @@ pub fn memory_options(
     Ok(Some(EngineOptions {
         nar: NarOptions::from_component_lifetimes(&lifetimes, query_tile),
         decode,
+        layer_residency,
     }))
 }
 
 /// The engine's own memory controls for `spec`: the offload policy's AR offload derived via
-/// shared [`candle_audio::residency::ComponentLifetimes`], the historical query tiles and the
-/// production decode tiling.
+/// shared [`candle_audio::residency::ComponentLifetimes`], the historical query tiles, the
+/// production decode tiling, and the load shape's layer residency (`OPT-20`).
 pub fn engine_options(spec: &LoadSpec) -> EngineOptions {
     let lifetimes = crate::weight_plan::yue2_component_lifetimes(
         spec.offload_policy == OffloadPolicy::Sequential,
     );
+    let layer_residency = match spec.load_shape {
+        LoadShape::EagerMaterialization => LayerResidency::Resident,
+        LoadShape::DeferredMaterialization => LayerResidency::SINGLE_LAYER,
+    };
     EngineOptions {
         nar: NarOptions::from_component_lifetimes(&lifetimes, QueryTile::Upstream),
         decode: DecodeOptions::production(),
+        layer_residency,
     }
 }
 
@@ -728,7 +766,24 @@ impl Yue2Generator {
             self.engine.options(),
             self.engine.attention_bounds(),
         )?;
+        self.check_layer_residency(&mapped.settings)?;
         Ok(mapped)
+    }
+
+    fn check_layer_residency(&self, settings: &SongSettings) -> gen_core::Result<()> {
+        if self.engine.ar_precision() == ArPrecision::Fp8
+            && self
+                .engine
+                .options_for(settings)
+                .layer_residency
+                .is_host_streamed()
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{PROVIDER_ID}: host-streamed layer residency (memory.stream_transformer_blocks) \
+                 cannot be combined with experimental FP8 AR mode"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -864,6 +919,7 @@ impl Generator for Yue2Generator {
             .capabilities
             .validate_request_audio(PROVIDER_ID, req)?;
         let mapped = self.map(req)?;
+        self.check_layer_residency(&mapped.settings)?;
         if mapped.plan_only {
             return Ok(());
         }
@@ -951,6 +1007,8 @@ impl Generator for Yue2Generator {
                     .output
                     .as_ref()
                     .ok_or_else(|| invalid("audio.song.plan_only requires audio.artifacts"))?;
+                let _residency = engine
+                    .enter_layer_residency(engine.options_for(&mapped.settings).layer_residency)?;
                 let (plan, _, dir) =
                     engine.plan_to(&request, &mapped.settings.generation, output, &mut hooks)?;
                 warnings.extend(truncation_warnings(plan.truncated(), false));
@@ -1068,12 +1126,6 @@ fn resolve_spec(
             "{id} does not support control/IP-adapter overlays"
         )));
     }
-    if spec.load_shape != LoadShape::EagerMaterialization {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{id} loads eagerly; load_shape {:?} is not supported",
-            spec.load_shape
-        )));
-    }
     gen_core::reject_unknown_components(spec, KNOWN_COMPONENTS, id)?;
     if is_saved_closure(&weights) {
         if !spec.components.is_empty() {
@@ -1181,6 +1233,11 @@ pub fn load_generator(spec: &LoadSpec) -> gen_core::Result<Yue2Generator> {
     let ar = match spec.yue2_ar_mode {
         Yue2ArMode::Native => ArPrecision::Native,
         Yue2ArMode::ExperimentalFp8 => {
+            if spec.load_shape == LoadShape::DeferredMaterialization {
+                return Err(gen_core::Error::Unsupported(
+                    "yue2: experimental FP8 AR mode cannot be combined with DeferredMaterialization / host-streamed layer residency".into(),
+                ));
+            }
             if !matches!(
                 spec.yue2_compute_policy,
                 Yue2ComputePolicy::Auto | Yue2ComputePolicy::Legacy

@@ -938,3 +938,105 @@ fn engine_refuses_a_beyond_codebook0_code_before_stage2() {
         "stage 2 must not load"
     );
 }
+
+/// OPT-20 (SW-7447) AC1: host-streamed YuE stage-1 decode (1-layer and 2-layer windows, both CFG
+/// batch-of-2 and unguided batch-of-1, and via snapshot load) matches resident logits and token
+/// streams while dropping peak device weight residency to 1 layer plus trunk.
+#[test]
+#[ignore = "model inference; explicit model workflow only"]
+fn streamed_stage1_decode_matches_resident_and_bounds_device_weight_peak() {
+    use super::LayerResidency;
+
+    let fx = fixture();
+    let prompts = prompts(&fx);
+    let seed = seed(&fx);
+    let guided = decode_config(&fx["runs"]["budgetOnly"]["decode"], true);
+    let unguided = decode_config(&fx["runs"]["budgetOnly"]["decode"], false);
+
+    let mut resident = Stage1Lm::from_model(tiny_model(&fx)).unwrap();
+    let resident_wr = resident.weight_residency();
+    assert_eq!(resident.residency(), LayerResidency::Resident);
+    assert_eq!(resident_wr.stream_window, None);
+    assert_eq!(resident_wr.host_bytes, 0);
+
+    let ref_guided = render(&mut resident, &prompts, &guided, seed);
+    let ref_unguided = render(&mut resident, &prompts, &unguided, seed);
+
+    for window in [1usize, 2] {
+        let mut streamed = Stage1Lm::from_model(tiny_model(&fx))
+            .unwrap()
+            .with_host_streaming(window)
+            .unwrap();
+        let wr = streamed.weight_residency();
+        assert_eq!(
+            streamed.residency(),
+            LayerResidency::HostStreamed { window }
+        );
+        assert_eq!(wr.stream_window, Some(window));
+        assert_eq!(wr.all_layers_bytes, resident_wr.all_layers_bytes);
+        assert_eq!(
+            wr.peak_device_bytes,
+            wr.trunk_device_bytes + wr.peak_window_layer_bytes
+        );
+        assert_eq!(wr.host_bytes, wr.trunk_host_bytes + wr.all_layers_bytes);
+        if window < wr.num_layers {
+            assert!(
+                wr.peak_device_bytes < resident_wr.peak_device_bytes,
+                "window={window}: streamed peak {} must be below resident {}",
+                wr.peak_device_bytes,
+                resident_wr.peak_device_bytes
+            );
+        }
+
+        for (label, cfg, expected) in [
+            ("guided", &guided, &ref_guided),
+            ("unguided", &unguided, &ref_unguided),
+        ] {
+            let got = render(&mut streamed, &prompts, cfg, seed);
+            assert_eq!(
+                got.segments, expected.segments,
+                "window={window} {label}: streamed token stream diverged"
+            );
+            assert_eq!(
+                got.sequence, expected.sequence,
+                "window={window} {label}: streamed full sequence diverged"
+            );
+            assert_eq!(got.first_scores.len(), expected.first_scores.len());
+            let max_diff = got
+                .first_scores
+                .iter()
+                .zip(&expected.first_scores)
+                .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= SCORE_TOLERANCE,
+                "window={window} {label}: streamed logits max |Δ| = {max_diff:e}"
+            );
+        }
+    }
+
+    // Exercise the snapshot load path (`Stage1Lm::load_with_residency_on_device`) at window=1.
+    let root = tempfile::tempdir().unwrap();
+    write_tiny_snapshot(&fx, root.path());
+    let mut from_disk = Stage1Lm::load_with_residency_on_device(
+        root.path(),
+        None,
+        LayerResidency::SINGLE_LAYER,
+        &Device::Cpu,
+        None,
+    )
+    .unwrap();
+    let disk_wr = from_disk.weight_residency();
+    assert_eq!(disk_wr.stream_window, Some(1));
+    assert_eq!(
+        disk_wr.peak_window_layer_bytes * (disk_wr.num_layers as u64),
+        disk_wr.all_layers_bytes
+    );
+    assert!(disk_wr.peak_device_bytes < resident_wr.peak_device_bytes);
+    let got_disk = render(&mut from_disk, &prompts, &guided, seed);
+    assert_eq!(got_disk.segments, ref_guided.segments);
+    assert_eq!(got_disk.sequence, ref_guided.sequence);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED stage1::parity::streamed_stage1_decode_matches_resident_and_bounds_device_weight_peak");
+}
