@@ -95,7 +95,7 @@ impl Ltx25ClipEncoder {
         &mut self,
         clip: &Ltx25ClipInput<'_>,
         expected: [usize; 5],
-    ) -> Result<Vec<f32>> {
+    ) -> candle_gen::Result<Vec<f32>> {
         if self.video_encoder.is_none() {
             let path = self.assets.video_path();
             let vb = if self.converted {
