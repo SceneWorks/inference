@@ -5,8 +5,8 @@
 //! |---|---|---|
 //! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — `Residency::from_policy` loads the Qwen3 tower, encodes, drops it, then loads the DiT + VAE |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | **implemented** — [`crate::pipeline::decode_tiling`] → `QwenImage21Vae::decode_rgba_tiled` (head once, up-sampling tail tiled and trapezoidally blended) |
-//! | 3 | [`MemoryStrategy::BoundedAttention`] | not applicable — the DiT's joint attention is block-causal per segment; the shared chunked-score kernel has no block-causal variant |
-//! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | not applicable — no block-streaming loader on this route |
+//! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — block-causal chunked attention via [`candle_gen::attention::AttentionOp`] (`sdpa_planned_bhsd`), bounding score tensors across causal text segments, bidirectional image segments, target rows, and cached decode |
+//! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented** — windowed DiT block streaming via [`candle_gen::block_stack::CandleBlockStack`] (`LoadShape::DeferredMaterialization`, clean base) |
 //!
 //! One lever is selectable **beside** the ladder, as a typed execution domain
 //! (`gen_core::execution_domains`), not as a rung:
@@ -84,7 +84,7 @@
 use std::path::Path;
 
 use candle_gen::gen_core::{
-    self, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture, MemoryFixtureOverlay,
+    self, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture, MemoryFixtureOverlay,
     MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
     MemoryPhase, MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract,
     MemoryRunContext, MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode,
@@ -94,7 +94,8 @@ use candle_gen::gen_core::{
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
     RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
     RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{MemoryFormulaKind, MemoryStrategySupport};
@@ -781,7 +782,89 @@ pub(crate) fn snapshot_architecture_facts(
     gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
 }
 
+/// Constrained score-element budget for block-causal chunked attention (rung 3).
+pub const ATTENTION_CHUNK_SIZE: u32 =
+    gen_core::attention_budget::CONSTRAINED_ATTN_SCORES_BUDGET as u32;
+/// Default bounded transformer window (rung 4): 1 block materialized on device at a time.
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+/// Published bounded transformer window ladder (divisors of `DIT_BLOCKS = 32` strictly below 32).
+pub const TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8, 16];
+
+/// Whether `spec` can stream the 32-block DiT trunk window by window.
+pub(crate) fn is_streamable_spec(spec: &LoadSpec) -> bool {
+    matches!(spec.load_shape, LoadShape::DeferredMaterialization)
+        && matches!(spec.weights, WeightsSource::Dir(_))
+        && spec.adapters.is_empty()
+}
+
+/// Resolve the block-causal attention score budget for `req`.
+pub(crate) fn attention_budget_for(
+    req: &gen_core::GenerationRequest,
+) -> gen_core::attention_budget::AttentionBudget {
+    let memory = req.memory.unwrap_or_default();
+    if memory.chunk_attention {
+        let budget = memory
+            .attention_chunk_size
+            .map(u64::from)
+            .unwrap_or(gen_core::attention_budget::CONSTRAINED_ATTN_SCORES_BUDGET);
+        gen_core::attention_budget::AttentionBudget::from_score_elements(budget, false)
+    } else {
+        gen_core::attention_budget::AttentionBudget::from_score_elements(
+            candle_gen::ATTN_SCORES_BUDGET as u64,
+            false,
+        )
+    }
+}
+
+/// Resolve the DiT block window for `req` against the loaded contract.
+///
+/// * `Ok(None)` — resident DiT (`EagerMaterialization` or adapted load).
+/// * `Ok(Some(window))` — streamed DiT (`DeferredMaterialization`, clean base): the admitted
+///   bounded window when `stream_transformer_blocks` is set, or an all-covering `num_blocks`
+///   window when the request does not select rung 4.
+pub(crate) fn resolve_window_size(
+    req: &gen_core::GenerationRequest,
+    contract: &MemoryProviderContract,
+    num_blocks: usize,
+) -> gen_core::Result<Option<usize>> {
+    let requested = req
+        .memory
+        .is_some_and(|memory| memory.stream_transformer_blocks);
+    if requested && !contract.lifecycle.transformer_window_materialization {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: bounded transformer residency requires DeferredMaterialization, directory weights, \
+             and no runtime adapters",
+            contract.provider_id
+        )));
+    }
+    if !contract.lifecycle.transformer_window_materialization {
+        return Ok(None);
+    }
+    if requested {
+        let memory = req.memory.expect("requested checked");
+        if memory.transformer_window_component.unwrap_or_default() != TransformerComponent::Dit {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: only the DiT transformer window is implemented",
+                contract.provider_id
+            )));
+        }
+        let window = memory
+            .transformer_window_size
+            .unwrap_or(TRANSFORMER_WINDOW_SIZE);
+        if !TRANSFORMER_WINDOW_SIZES.contains(&window) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: transformer_window_size={window} is outside published candidates {TRANSFORMER_WINDOW_SIZES:?}",
+                contract.provider_id
+            )));
+        }
+        return Ok(Some(window as usize));
+    }
+    Ok(Some(num_blocks))
+}
+
 const QWEN21_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const QWEN21_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const QWEN21_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
 const QWEN21_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::AssetBytes,
     MemoryFormulaVariable::PixelCount,
@@ -816,21 +899,28 @@ pub(crate) fn memory_contract_spec(variant: Variant) -> RouteMemoryContractSpec 
             absent_when_component: None,
         },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::StructurallyNotApplicable(
-            "qwen_image_2_1's joint attention is block-causal over per-segment spans; \
-             the shared chunked-score kernel has no block-causal variant on this route",
-        ),
-        block_stack: RouteBlockStackMemorySpec::StructurallyNotApplicable(
-            "qwen_image_2_1 has no block-streaming loader; every DiT block is \
-             materialized by `loader::load_transformer`",
-        ),
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: QWEN21_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: QWEN21_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: QWEN21_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: true,
             static_resident_components: &[],
             include_decode_tile_when_implemented: false,
@@ -1089,34 +1179,47 @@ mod tests {
     }
 
     #[test]
-    fn the_contract_declares_the_three_implemented_rungs_and_classifies_the_rest() {
-        let contract = weights_free_memory_strategy_contract(MODEL_ID, &spec()).unwrap();
+    fn the_contract_declares_all_five_rungs_with_deferred_block_streaming() {
+        let eager = weights_free_memory_strategy_contract(MODEL_ID, &spec()).unwrap();
         for strategy in [
             MemoryStrategy::Resident,
             MemoryStrategy::StagedResidency,
             MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
         ] {
             assert_eq!(
-                contract.capability(strategy).unwrap().support,
+                eager.capability(strategy).unwrap().support,
                 MemoryStrategySupport::Implemented,
-                "{strategy:?}"
+                "{strategy:?} on eager load"
             );
         }
-        for strategy in [
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ] {
-            assert!(
-                matches!(
-                    contract.capability(strategy).unwrap().support,
-                    MemoryStrategySupport::StructurallyNotApplicable { .. }
-                ),
-                "{strategy:?} must be classified, not implied by the ladder order"
-            );
-        }
-        assert_eq!(contract.asset_facts, MemoryAssetFacts::default());
+        assert_eq!(
+            eager
+                .capability(MemoryStrategy::BoundedAttention)
+                .unwrap()
+                .parameters
+                .attention_chunk_sizes,
+            vec![ATTENTION_CHUNK_SIZE]
+        );
+        assert!(eager.lifecycle.attention_chunking);
+        assert!(eager
+            .formula
+            .uses(MemoryFormulaVariable::AttentionChunkSize));
+        assert_eq!(
+            eager
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Missing,
+            "eager load cannot stream transformer blocks without DeferredMaterialization"
+        );
+        assert!(!eager.lifecycle.transformer_window_materialization);
+        assert!(!eager
+            .formula
+            .uses(MemoryFormulaVariable::TransformerWindowSize));
+        assert_eq!(eager.asset_facts, MemoryAssetFacts::default());
         assert_ne!(
-            contract.calibration.as_ref().unwrap().fingerprint,
+            eager.calibration.as_ref().unwrap().fingerprint,
             "qwen-image-2-1-mlx-derived-2026-09-22-v1",
             "the two backends must never share calibration evidence"
         );
@@ -1124,8 +1227,136 @@ mod tests {
         // disk, so it correctly publishes no architecture axis at all and the facts check would
         // (rightly) refuse it. `architecture_facts_are_read_from_the_snapshot_and_absent_without_one`
         // runs that check over the real miniature snapshot.
-        assert!(contract.architecture_facts.is_empty());
+        assert!(eager.architecture_facts.is_empty());
         assert!(weights_free_memory_strategy_contract("qwen_image", &spec()).is_err());
+
+        for id in [MODEL_ID, TURBO_MODEL_ID] {
+            let deferred_spec = spec().with_load_shape(LoadShape::DeferredMaterialization);
+            let deferred = weights_free_memory_strategy_contract(id, &deferred_spec).unwrap();
+            for strategy in MemoryStrategy::ALL {
+                assert_eq!(
+                    deferred.capability(strategy).unwrap().support,
+                    MemoryStrategySupport::Implemented,
+                    "{id} {strategy:?} on deferred load"
+                );
+            }
+            assert_eq!(
+                deferred
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .parameters
+                    .transformer_window_sizes,
+                TRANSFORMER_WINDOW_SIZES.to_vec()
+            );
+            assert_eq!(
+                deferred
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .parameters
+                    .transformer_window_components,
+                vec![TransformerComponent::Dit]
+            );
+            assert!(deferred.lifecycle.transformer_window_materialization);
+            assert!(deferred
+                .formula
+                .uses(MemoryFormulaVariable::TransformerWindowSize));
+            assert!(matches!(
+                deferred.backend,
+                candle_gen::gen_core::MemoryBackendRealization::CandleCuda {
+                    host_to_device_block_materialization: true,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn bounded_attention_and_transformer_residency_safety_and_execution_handles_conform() {
+        use candle_gen::gen_core::Precision;
+
+        for id in [MODEL_ID, TURBO_MODEL_ID] {
+            let deferred_spec = spec().with_load_shape(LoadShape::DeferredMaterialization);
+            let contract = weights_free_memory_strategy_contract(id, &deferred_spec).unwrap();
+            for strategy in [
+                MemoryStrategy::BoundedAttention,
+                MemoryStrategy::BoundedTransformerResidency,
+            ] {
+                let mut context = gen_core::standard_memory_behavior_context(
+                    &contract,
+                    strategy,
+                    MemoryNumericTier {
+                        precision: Precision::Bf16,
+                        quant: None,
+                        component_precision_floors: &[],
+                    },
+                    gen_core::MemoryBehaviorRoute {
+                        mode: MemoryMode::TextToImage,
+                        reference_count: 0,
+                        use_pid: false,
+                        has_phases: false,
+                        overlay: None,
+                    },
+                )
+                .unwrap();
+                context.selection.parameters.decode_tile_edge = Some(crate::DECODE_TILE_EDGE);
+                context.selection.parameters.decode_overlap = Some(DECODE_OVERLAP);
+                context.selection.parameters.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
+                if strategy == MemoryStrategy::BoundedTransformerResidency {
+                    context.selection.parameters.transformer_window_size =
+                        Some(TRANSFORMER_WINDOW_SIZE);
+                    context.selection.parameters.transformer_window_component =
+                        Some(TransformerComponent::Dit);
+                }
+                assert_eq!(
+                    safety_check(&deferred_spec, &contract, &context),
+                    MemorySafetyDecision::Accept,
+                    "{id} {strategy:?} must accept published parameters"
+                );
+                let mut handle = prepare_execution_for(id, &deferred_spec, &contract, &context)
+                    .unwrap()
+                    .expect("opens execution handle");
+                let mut request = gen_core::GenerationRequest {
+                    width: context.geometry.width,
+                    height: context.geometry.height,
+                    count: context.geometry.batch,
+                    ..Default::default()
+                };
+                handle.apply_to_request(&mut request).unwrap();
+                let mem = request.memory.expect("memory attached");
+                assert!(mem.chunk_attention);
+                assert_eq!(mem.attention_chunk_size, Some(ATTENTION_CHUNK_SIZE));
+                assert_eq!(
+                    mem.stream_transformer_blocks,
+                    strategy == MemoryStrategy::BoundedTransformerResidency
+                );
+                if strategy == MemoryStrategy::BoundedTransformerResidency {
+                    assert_eq!(mem.transformer_window_size, Some(TRANSFORMER_WINDOW_SIZE));
+                    assert_eq!(
+                        resolve_window_size(&request, &contract, DIT_BLOCKS as usize).unwrap(),
+                        Some(TRANSFORMER_WINDOW_SIZE as usize)
+                    );
+                }
+                handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+
+                // Out-of-domain chunk size must be rejected.
+                let mut bad_chunk = context.clone();
+                bad_chunk.selection.parameters.attention_chunk_size =
+                    Some(ATTENTION_CHUNK_SIZE / 2);
+                assert!(matches!(
+                    safety_check(&deferred_spec, &contract, &bad_chunk),
+                    MemorySafetyDecision::Reject { .. }
+                ));
+
+                if strategy == MemoryStrategy::BoundedTransformerResidency {
+                    let mut bad_window = context;
+                    bad_window.selection.parameters.transformer_window_size = Some(3);
+                    assert!(matches!(
+                        safety_check(&deferred_spec, &contract, &bad_window),
+                        MemorySafetyDecision::Reject { .. }
+                    ));
+                }
+            }
+        }
     }
 
     /// The axes come from the snapshot's own component configs, and a weights-free surface — the
@@ -2014,6 +2245,7 @@ mod tests {
                         MemoryFormulaVariable::BatchCount,
                         MemoryFormulaVariable::ConditioningTokenCount,
                         MemoryFormulaVariable::DecodeTileArea,
+                        MemoryFormulaVariable::AttentionChunkSize,
                     ],
                 },
                 "{id}"
