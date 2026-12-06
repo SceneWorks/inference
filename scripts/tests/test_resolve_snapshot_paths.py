@@ -410,6 +410,20 @@ def weight_set_label_errors(workflow: dict) -> list[str]:
             ):
                 errors.append(f"{name} changed its bounded weight-set dispatch route")
             continue
+        if name in ("mlx-gemma4-tiers", "mlx-gemma4-verify-tiers"):
+            # SW-7414: `rw-llm` by default; the dispatched request can pick `cv-validation`.
+            expected = ["self-hosted", "macOS", "ARM64",
+                        "${{ fromJSON(inputs.gemma4_request || '{}').mac_runner == 'cv-validation' "
+                        "&& 'cv-validation' || 'rw-llm' }}"]
+            profile = {
+                "mlx-gemma4-tiers": "gemma4-tiers-mlx",
+                "mlx-gemma4-verify-tiers": "gemma4-verify-tiers-mlx",
+            }[name]
+            if runs_on != expected or job.get("if") != (
+                f"github.event_name == 'workflow_dispatch' && inputs.profile == '{profile}'"
+            ):
+                errors.append(f"{name} changed its bounded weight-set dispatch route")
+            continue
         if name == "mlx-decode-speedups-bench":
             # SW-7200: the dispatched matrix picks nax-macos-2 (`cv-validation`) or either Mac
             # (`rw-llm`); every other value runs on `rw-starvector`, the owner's dev Mac on a loan.
