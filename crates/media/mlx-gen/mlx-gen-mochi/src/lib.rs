@@ -14,6 +14,7 @@
 
 pub mod config;
 pub mod convert;
+pub mod memory_strategy;
 pub mod model;
 pub mod pipeline;
 pub mod positions;

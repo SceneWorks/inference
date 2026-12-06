@@ -585,3 +585,73 @@ fn a_desynchronized_block_depth_is_refused() {
         "got: {error}"
     );
 }
+
+/// Tiny synthetic LTX-2.3 resident-vs-optimized S+D+A+T parity proof (`SW-7441` AC2): compares
+/// resident unbounded LTX-2.3 (`use_keyframes_abs_pos_embedding = false`) AvDiT against windowed
+/// block streaming (`window = 1`) + chunked attention (`AttentionBudget::from_score_elements(16, true)`).
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn ltx_2_3_resident_vs_optimized_s_d_a_t_parity() {
+    let f = fixture();
+    assert!(!f.cfg.use_keyframes_abs_pos_embedding, "LTX-2.3 fixture");
+    let i = inputs(&f.cfg);
+
+    let res_dit = resident(&f);
+    let (res_v, res_a) = run(&res_dit, &i);
+
+    let budget = mlx_gen::attention::AttentionBudget::from_score_elements(16, true);
+    let mut res_budgeted_dit = resident(&f);
+    res_budgeted_dit.set_attention_budget(budget);
+    let (res_b_v, res_b_a) = run(&res_budgeted_dit, &i);
+
+    let mut opt_dit = streamed(&f, 1);
+    opt_dit.set_attention_budget(budget);
+    reset_block_stream_diagnostics();
+    let (opt_v, opt_a) = run(&opt_dit, &i);
+    let diag = block_stream_diagnostics();
+    assert_eq!(diag.window_reopens, f.cfg.num_layers as u64);
+    assert_eq!(diag.block_materializations, f.cfg.num_layers as u64);
+
+    // Block streaming + chunked attention composition must be bit-identical to resident + same
+    // attention budget.
+    assert!(
+        array_eq(&res_b_v, &opt_v, None).unwrap().item::<bool>(),
+        "LTX-2.3 streamed(window=1)+budget video velocity must be bit-identical to resident+budget"
+    );
+    assert!(
+        array_eq(&res_b_a, &opt_a, None).unwrap().item::<bool>(),
+        "LTX-2.3 streamed(window=1)+budget audio velocity must be bit-identical to resident+budget"
+    );
+
+    // Against unbounded resident, query-row chunking selects a different Metal SDPA specialization
+    // (mlx_gen::attention::PRODUCTION_TOLERANCE = 2e-3 per attention; compounded over 4 AV blocks).
+    let v_diff = mlx_rs::ops::max(
+        mlx_rs::ops::abs(mlx_rs::ops::subtract(&res_v, &opt_v).unwrap()).unwrap(),
+        None,
+    )
+    .unwrap()
+    .item::<f32>();
+    let v_peak = mlx_rs::ops::max(mlx_rs::ops::abs(&res_v).unwrap(), None)
+        .unwrap()
+        .item::<f32>()
+        .max(1e-6);
+    let a_diff = mlx_rs::ops::max(
+        mlx_rs::ops::abs(mlx_rs::ops::subtract(&res_a, &opt_a).unwrap()).unwrap(),
+        None,
+    )
+    .unwrap()
+    .item::<f32>();
+    let a_peak = mlx_rs::ops::max(mlx_rs::ops::abs(&res_a).unwrap(), None)
+        .unwrap()
+        .item::<f32>()
+        .max(1e-6);
+    let v_rel = v_diff / v_peak;
+    let a_rel = a_diff / a_peak;
+    assert!(
+        v_rel < 5e-3 && a_rel < 5e-3,
+        "LTX-2.3 resident vs S+D+A+T rel diff: video={v_rel:.3e} (abs={v_diff:.3e}, peak={v_peak:.3e}), audio={a_rel:.3e} (abs={a_diff:.3e}, peak={a_peak:.3e})"
+    );
+
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED transformer::rung4_block_window_tests::ltx_2_3_resident_vs_optimized_s_d_a_t_parity");
+}

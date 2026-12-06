@@ -1053,7 +1053,11 @@ mod tests {
         // SW-7013 Slice D completes the migration across all 61 MLX memory routes (58 non-resident-only +
         // 3 `resident_only` routes), eliminating all legacy fixtures while preserving all 592
         // surfaces identically.
-        assert_eq!(registry.memory_strategy_registrations().len(), 61);
+        // SW-7441 (OPT-14) adds `mlx-gen-mochi` (+1 registration, +12 surfaces), promotes
+        // `mlx-gen-ltx` `ltx_2_3` to the full 12-surface deferred matrix (+6 surfaces), and
+        // promotes `mlx-gen-svd` from `resident_only: true` to S+D (`resident_only: false`,
+        // +4 surfaces) — 61 -> 62 registrations, 3 -> 2 resident-only routes, 592 -> 614 surfaces.
+        assert_eq!(registry.memory_strategy_registrations().len(), 62);
         let route_derived: Vec<_> = registry
             .memory_strategy_registrations()
             .filter(|registration| {
@@ -1077,11 +1081,9 @@ mod tests {
                     .is_some_and(|spec| spec.resident_only)
             })
             .count();
-        // SW-7440 (OPT-13) graduates `scail2_14b` and `krea_realtime_14b` from `resident_only`
-        // (leaving only `svd` resident-only: 3 -> 1) and promotes `wan2_2_ti2v_5b`,
-        // `wan2_2_t2v_14b`, `wan2_2_i2v_14b`, `scail2_14b`, and `krea_realtime_14b` into the full
-        // 12-surface S+D+A+T MLX universe (45 -> 50 full-surface routes, 592 -> 643 surfaces).
-        assert_eq!(resident_only_count, 1);
+        // SW-7440 (OPT-13) graduated `scail2_14b` and `krea_realtime_14b` from `resident_only`
+        // (3 -> 1), and SW-7441 (OPT-14) graduated `svd_xt` (1 -> 0).
+        assert_eq!(resident_only_count, 0);
         let surfaces = registry.memory_contract_surfaces().unwrap();
         // 51 providers witness the complete 3-tier x 2-policy x 2-shape MLX surface (MiniMax-H3
         // joined them in the sc-17137 sync, FLUX.2 Dev Control has its exact fixture, LTX-2.5
@@ -1128,7 +1130,13 @@ mod tests {
         // and `krea_realtime_14b` join the full 12-surface S+D+A+T MLX universe (45 -> 50,
         // replacing the former 3 + 2 * 3 narrowed Wan entries and adding 2 * 12 for SCAIL-2 and
         // Krea Realtime).
-        assert_eq!(surfaces.len(), 50 * 12 + 6 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2);
+        // SW-7441 (OPT-14): `ltx_2_3` adds its deferred half (+6, replacing the former +6 term,
+        // 50 -> 51), `mochi_1` joins the 12-surface group (+12, 51 -> 52), and `svd_xt` leaves
+        // `resident_only` to publish dense bf16 x 2 policies x 2 load shapes (+4) — 665 total.
+        assert_eq!(
+            surfaces.len(),
+            52 * 12 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2 + 4
+        );
         // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
         // and Iris restoration (a transform): real routes with no gen-core generator registration.
         let composed: std::collections::BTreeSet<_> = surfaces

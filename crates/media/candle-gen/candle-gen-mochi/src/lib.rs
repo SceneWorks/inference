@@ -32,6 +32,7 @@ const _: fn() = || {
 
 pub mod config;
 pub mod conv3d;
+pub mod memory_strategy;
 pub mod nn;
 pub mod pipeline;
 pub mod rope;
@@ -134,6 +135,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::unsupported(),
             residency: gen_core::ResidencySurface {
+                supports_sequential_offload: true,
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::PromptEncode,
@@ -143,7 +145,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Denoise,
                         ["mochi_asymm_dit"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Decode,
@@ -171,6 +173,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -195,12 +198,16 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             dimensions: Some((848, 480)),
             ..Default::default()
         },
-        bindings: gen_core::RouteBindings::generator(descriptor, load).with_video_plan(
-            gen_core::VideoPlanRegistration {
+        bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_video_plan(gen_core::VideoPlanRegistration {
                 provider_id: MODEL_ID,
                 compile: compile_video_plan,
-            },
-        ),
+            })
+            .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
+            .with_memory_execution_registration(memory_strategy::memory_execution())
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(memory_strategy::runtime_facts)
+            .with_memory_load_validation(memory_strategy::validate_load),
     }
 }
 
@@ -213,16 +220,19 @@ pub fn descriptor() -> ModelDescriptor {
 /// dir (`tokenizer/` vendored, `text_encoder/`, `transformer/`, `vae/`).
 pub struct MochiGenerator {
     load_binding: RenderLoadBinding,
+    load_spec: LoadSpec,
     descriptor: ModelDescriptor,
+    device: candle_gen::candle_core::Device,
     pipe: Pipeline,
-    components: Mutex<Option<Components>>,
+    memory_strategy: Option<gen_core::MemoryProviderContract>,
+    components: Mutex<Option<(memory_strategy::MochiExecution, Components)>>,
 }
 
 impl MochiGenerator {
     /// Only a successful load owns a layout. Cold preflight must reread the resolved
     /// snapshot so a failed acquisition can be retried after its files are repaired.
     fn component_layout(&self) -> candle_gen::Result<Arc<pipeline::ComponentLayout>> {
-        if let Some(resident) = candle_gen::lock_recover(&self.components).as_ref() {
+        if let Some((_, resident)) = candle_gen::lock_recover(&self.components).as_ref() {
             return Ok(Arc::clone(&resident.layout));
         }
         self.pipe.component_layout()
@@ -238,28 +248,58 @@ impl MochiGenerator {
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
-        let layout = self.component_layout()?;
-        let (frames, fps) = self.pipe.render_with_observer(
+        let execution = memory_strategy::execution_for_request(
             req,
-            &layout.vae_cfg,
-            || {
-                let comps = candle_gen::cached(&self.components, || {
-                    self.pipe.load_components_from(Arc::clone(&layout))
-                })?;
-                // Another first request can win the cold cache. Its actual codec must
-                // agree with the geometry already entered by this request.
-                if comps.layout.vae_cfg.temporal_expansions != layout.vae_cfg.temporal_expansions
-                    || comps.layout.vae_cfg.spatial_expansions != layout.vae_cfg.spatial_expansions
-                {
-                    return Err(candle_gen::CandleError::Unsupported(
-                        "Mochi codec geometry changed during component acquisition".into(),
-                    ));
-                }
-                Ok(comps)
-            },
-            observer,
-            on_progress,
+            self.load_spec.offload_policy,
+            self.memory_strategy.as_ref(),
         )?;
+        let layout = self.component_layout()?;
+        let (frames, fps) = if execution.stage_residency {
+            // Release any cached resident components before staged 3-phase execution.
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                self.pipe.sync_device()?;
+            }
+            self.pipe
+                .render_staged_with_observer(req, &layout, execution, observer, on_progress)?
+        } else {
+            let cache_key = memory_strategy::MochiExecution {
+                stage_residency: false,
+                decode_cap: None,
+                ..execution
+            };
+            self.pipe.render_with_observer_and_decode_cap(
+                req,
+                &layout.vae_cfg,
+                execution.decode_cap,
+                || {
+                    let mut slot = candle_gen::lock_recover(&self.components);
+                    if slot.as_ref().is_none_or(|(key, _)| *key != cache_key) {
+                        if slot.take().is_some() {
+                            self.pipe.sync_device()?;
+                        }
+                        let loaded = self
+                            .pipe
+                            .load_components_with_execution(Arc::clone(&layout), cache_key)?;
+                        *slot = Some((cache_key, loaded));
+                    }
+                    let comps = slot.as_ref().expect("component cache populated").1.clone();
+                    // Another first request can win the cold cache. Its actual codec must
+                    // agree with the geometry already entered by this request.
+                    if comps.layout.vae_cfg.temporal_expansions
+                        != layout.vae_cfg.temporal_expansions
+                        || comps.layout.vae_cfg.spatial_expansions
+                            != layout.vae_cfg.spatial_expansions
+                    {
+                        return Err(candle_gen::CandleError::Unsupported(
+                            "Mochi codec geometry changed during component acquisition".into(),
+                        ));
+                    }
+                    Ok(comps)
+                },
+                observer,
+                on_progress,
+            )?
+        };
         Ok(GenerationOutput::Video {
             frames,
             fps,
@@ -291,7 +331,13 @@ impl Generator for MochiGenerator {
     /// Reject a request Mochi cannot serve: the shared capability floor plus the model-specific
     /// constraints — non-empty prompt, 16-divisible width/height, and `num_frames = 1 + 6·k`.
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        gen_core_family::mochi::validate_request(&self.descriptor.capabilities, req)
+        gen_core_family::mochi::validate_request(&self.descriptor.capabilities, req)?;
+        memory_strategy::execution_for_request(
+            req,
+            self.load_spec.offload_policy,
+            self.memory_strategy.as_ref(),
+        )?;
+        Ok(())
     }
 
     fn generate_with_execution_report(
@@ -328,6 +374,45 @@ impl Generator for MochiGenerator {
     ) -> gen_core::Result<GenerationOutput> {
         self.generate_with_observer(req, None, on_progress)
     }
+
+    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
+        self.memory_strategy.as_ref()
+    }
+
+    fn memory_strategy_safety_check(
+        &self,
+        context: &gen_core::MemoryRunContext,
+    ) -> gen_core::MemorySafetyDecision {
+        let Some(contract) = self.memory_strategy.as_ref() else {
+            return gen_core::MemorySafetyDecision::Reject {
+                reason: format!("{MODEL_ID}: loaded route has no memory strategy contract"),
+            };
+        };
+        memory_strategy::safety_check(&self.load_spec, contract, context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let Some(contract) = self.memory_strategy.as_ref() else {
+            return Ok(None);
+        };
+        let decision = memory_strategy::safety_check(&self.load_spec, contract, context);
+        if !matches!(decision, gen_core::MemorySafetyDecision::Accept) {
+            return candle_gen::request_scope::prepare_candle_execution(
+                decision,
+                MODEL_ID,
+                self.device.clone(),
+                contract,
+                context,
+                Ok,
+            );
+        }
+        memory_strategy::prepare_admitted_execution(self.device.clone(), contract, context)
+    }
 }
 
 /// Construct a lazy candle Mochi 1 generator. `spec.weights` is a `genmo/mochi-1-preview` snapshot dir
@@ -336,10 +421,14 @@ impl Generator for MochiGenerator {
 pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     let root = load_root(spec)?;
     let device = candle_gen::default_device()?;
+    let memory_strategy = Some(memory_strategy::contract_for_loaded(spec)?);
     Ok(Box::new(MochiGenerator {
         load_binding: RenderLoadBinding::from_video_spec(spec),
+        load_spec: spec.clone(),
         descriptor: descriptor(),
+        device: device.clone(),
         pipe: Pipeline::new(&root, &device),
+        memory_strategy,
         components: Mutex::new(None),
     }))
 }
@@ -563,8 +652,11 @@ mod explicit_registry_tests {
             .unwrap();
         let generator = MochiGenerator {
             load_binding: RenderLoadBinding::from_video_spec(&spec),
+            load_spec: spec.clone(),
             descriptor: descriptor(),
+            device: candle_gen::candle_core::Device::Cpu,
             pipe: Pipeline::new(root.path(), &candle_gen::candle_core::Device::Cpu),
+            memory_strategy: Some(memory_strategy::contract_for_loaded(&spec).unwrap()),
             components: Mutex::new(None),
         };
         generator.validate_video_plan(&original, &req).unwrap();

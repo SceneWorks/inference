@@ -25,7 +25,7 @@
 //! explicit casts around the joint SDPA + patch conv). Because every such cast keys off the *local weight
 //! dtype*, the f32 path is a no-op cast at every site and stays bit-identical to the goldens.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{
@@ -33,7 +33,13 @@ use mlx_rs::ops::{
 };
 use mlx_rs::{Array, Dtype};
 
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::{
+    AttentionBudget, AttentionChunkAxis, AttentionOp, AttentionPlan, AttnMask, AttnPolicy,
+};
+use mlx_gen::block_stack::{
+    AtomicBlockStackDiagnostics, BlockGroupKind, BlockGroupLayout, BlockStackConfig,
+    BlockStackDiagnostics, BlockStackLayout, MlxBlockStack, NoopBlockHooks,
+};
 
 use mlx_gen::gen_core::safetensors_shards::{
     resolve_directory_safetensors_shards, resolve_indexed_safetensors_shards, snapshot_shard_roots,
@@ -44,16 +50,24 @@ use mlx_gen::qkv::{
     RopeTables, StreamOrder,
 };
 use mlx_gen::weights::{join, Weights};
-use mlx_gen::{Error, Result};
+use mlx_gen::{CancelFlag, Error, Result};
 
 use crate::rope::MochiRope;
 
-/// Load the AsymmDiT transformer weights from `<root>/transformer/` — the **bf16** variant shards
-/// referenced by `diffusion_pytorch_model.safetensors.index.bf16.json` (the f32 set on the hub is
-/// incomplete; the reference loads `variant="bf16"`). Weights are returned **as-is** (bf16); each
-/// module casts the tensors it reads to its working dtype at construction, so only the tensors a given
-/// block/model actually touches are upcast (block_parity builds one block → casts one block's weights).
-pub fn load_transformer_weights(root: &Path) -> Result<Weights> {
+static BLOCK_STACK_DIAGNOSTICS: AtomicBlockStackDiagnostics = AtomicBlockStackDiagnostics::new();
+
+/// Reset the process-wide block-stack diagnostics for MLX Mochi AsymmDiT (`SW-7441`).
+pub fn reset_block_stack_diagnostics() {
+    BLOCK_STACK_DIAGNOSTICS.reset();
+}
+
+/// Snapshot unified [`BlockStackDiagnostics`] since the last reset (`SW-7441`).
+pub fn block_stack_diagnostics() -> BlockStackDiagnostics {
+    BLOCK_STACK_DIAGNOSTICS.snapshot()
+}
+
+/// Resolve and preflight the confined AsymmDiT safetensors shards under `<root>/transformer/`.
+pub fn resolve_transformer_shard_paths(root: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
     let dir = root.join("transformer");
     let roots = snapshot_shard_roots(&dir).map_err(|e| Error::Msg(e.to_string()))?;
     let paths = match resolve_indexed_safetensors_shards(
@@ -74,6 +88,16 @@ pub fn load_transformer_weights(root: &Path) -> Result<Weights> {
         &paths,
         &dir,
     )?;
+    Ok((dir, paths))
+}
+
+/// Load the AsymmDiT transformer weights from `<root>/transformer/` — the **bf16** variant shards
+/// referenced by `diffusion_pytorch_model.safetensors.index.bf16.json` (the f32 set on the hub is
+/// incomplete; the reference loads `variant="bf16"`). Weights are returned **as-is** (bf16); each
+/// module casts the tensors it reads to its working dtype at construction, so only the tensors a given
+/// block/model actually touches are upcast (block_parity builds one block → casts one block's weights).
+pub fn load_transformer_weights(root: &Path) -> Result<Weights> {
+    let (dir, paths) = resolve_transformer_shard_paths(root)?;
     Weights::from_paths(&paths, &dir)
 }
 
@@ -348,6 +372,7 @@ pub struct MochiAttention {
     to_add_out: Option<MochiLinear>,
     num_heads: usize,
     head_dim: usize,
+    attn_budget: AttentionBudget,
 }
 
 impl MochiAttention {
@@ -384,7 +409,12 @@ impl MochiAttention {
             to_add_out,
             num_heads: cfg.num_heads,
             head_dim: cfg.head_dim,
+            attn_budget: AttentionBudget::UNBOUNDED,
         })
+    }
+
+    pub fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.attn_budget = budget;
     }
 
     // The `[B, S, inner]` → `[B, S, heads, head_dim]` split that used to live here is now
@@ -464,13 +494,16 @@ impl MochiAttention {
         let joint = StreamOrder::ImageFirst.join(&cast(vis_heads)?, &cast(txt_heads)?)?;
 
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let policy = AttnPolicy::dense()
+            .with_plan(AttentionPlan::budgeted(self.attn_budget))
+            .with_chunk_axis(AttentionChunkAxis::QueryRows);
         let out = AttentionOp::attend_bhsd(
             &joint.q,
             &joint.k,
             &joint.v,
             scale,
             AttnMask::Additive(joint_mask),
-            AttnPolicy::dense(),
+            policy,
         )?;
 
         // → [B, Sv+St, inner]; split back to visual / text.
@@ -598,6 +631,10 @@ impl MochiTransformerBlock {
             ff_context,
             eps: cfg.eps,
         })
+    }
+
+    pub fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.attn.set_attention_budget(budget);
     }
 
     /// Forward the block. `hidden [B, Sv, inner]`, `enc [B, St, pooled]`, `temb [B, inner]`,
@@ -847,6 +884,75 @@ impl TimeEmbed {
 
 // ---------------------------------------------------------------------- full model
 
+/// Re-openable shard descriptor for rung-4 [`MlxBlockStack`] streaming over Mochi's
+/// `transformer_blocks.{i}` without holding all blocks materialized at once (`SW-7441`).
+#[derive(Clone)]
+pub struct MochiBlockStream {
+    dir: PathBuf,
+    shard_paths: Vec<PathBuf>,
+    cfg: MochiDitConfig,
+    dtype: Dtype,
+}
+
+impl MochiBlockStream {
+    pub fn new(dir: PathBuf, shard_paths: Vec<PathBuf>, cfg: MochiDitConfig, dtype: Dtype) -> Self {
+        Self {
+            dir,
+            shard_paths,
+            cfg,
+            dtype,
+        }
+    }
+
+    pub fn from_root(root: &Path, cfg: MochiDitConfig, dtype: Dtype) -> Result<Self> {
+        let (dir, shard_paths) = resolve_transformer_shard_paths(root)?;
+        Ok(Self::new(dir, shard_paths, cfg, dtype))
+    }
+
+    fn open(&self) -> Result<Weights> {
+        Weights::from_paths(&self.shard_paths, &self.dir)
+    }
+
+    fn materialize(
+        &self,
+        view: &mut Weights,
+        index: usize,
+        attn_budget: AttentionBudget,
+    ) -> Result<MochiTransformerBlock> {
+        if index >= self.cfg.num_layers {
+            return Err(Error::Msg(format!(
+                "mochi block stream: block {index} out of range for {} layers",
+                self.cfg.num_layers
+            )));
+        }
+        let mut block = MochiTransformerBlock::from_weights(
+            view,
+            &format!("transformer_blocks.{index}"),
+            &self.cfg,
+            index == self.cfg.num_layers - 1,
+            self.dtype,
+        )?;
+        view.materialize_accessed()?;
+        view.remove_accessed();
+        block.set_attention_budget(attn_budget);
+        Ok(block)
+    }
+}
+
+enum MochiBlocks {
+    Resident(Vec<MochiTransformerBlock>),
+    Streamed {
+        stream: MochiBlockStream,
+        window_size: Option<usize>,
+    },
+}
+
+impl MochiBlocks {
+    fn is_streamed(&self) -> bool {
+        matches!(self, Self::Streamed { .. })
+    }
+}
+
 /// The full Mochi 1 AsymmDiT — `MochiTransformer3DModel`. One `forward` = one CFG-branch velocity
 /// prediction (call with the `[neg, pos]` batch for a full CFG step; combine downstream via
 /// [`crate::scheduler::cfg_combine`]).
@@ -855,7 +961,8 @@ pub struct MochiTransformer3DModel {
     patch_b: Array,
     pos_frequencies: Array, // [3, heads, head_dim/2]
     time_embed: TimeEmbed,
-    blocks: Vec<MochiTransformerBlock>,
+    blocks: MochiBlocks,
+    attn_budget: AttentionBudget,
     norm_out_w: Array, // [2·inner, inner]
     norm_out_b: Array,
     proj_out_w: Array, // [patch²·out_ch, inner]
@@ -887,13 +994,124 @@ impl MochiTransformer3DModel {
             patch_b: w.require("patch_embed.proj.bias")?.as_dtype(dtype)?,
             pos_frequencies: w.require("pos_frequencies")?.as_dtype(dtype)?,
             time_embed: TimeEmbed::from_weights(w, "time_embed", cfg, dtype)?,
-            blocks,
+            blocks: MochiBlocks::Resident(blocks),
+            attn_budget: AttentionBudget::UNBOUNDED,
             norm_out_w: w.require("norm_out.linear.weight")?.as_dtype(dtype)?,
             norm_out_b: w.require("norm_out.linear.bias")?.as_dtype(dtype)?,
             proj_out_w: w.require("proj_out.weight")?.as_dtype(dtype)?,
             proj_out_b: w.require("proj_out.bias")?.as_dtype(dtype)?,
             cfg: *cfg,
         })
+    }
+
+    /// Build a deferred block-streamed `MochiTransformer3DModel`: materializes ONLY the global
+    /// input/output surfaces now and streams `transformer_blocks.{i}` per window via
+    /// [`MlxBlockStack`] (`SW-7441` rung 4).
+    pub fn from_weights_streamed(
+        w: &Weights,
+        stream: MochiBlockStream,
+        cfg: &MochiDitConfig,
+        dtype: Dtype,
+    ) -> Result<Self> {
+        let patch_w = w
+            .require("patch_embed.proj.weight")?
+            .transpose_axes(&[0, 2, 3, 1])?
+            .as_dtype(dtype)?;
+        let model = Self {
+            patch_w,
+            patch_b: w.require("patch_embed.proj.bias")?.as_dtype(dtype)?,
+            pos_frequencies: w.require("pos_frequencies")?.as_dtype(dtype)?,
+            time_embed: TimeEmbed::from_weights(w, "time_embed", cfg, dtype)?,
+            blocks: MochiBlocks::Streamed {
+                stream,
+                window_size: None,
+            },
+            attn_budget: AttentionBudget::UNBOUNDED,
+            norm_out_w: w.require("norm_out.linear.weight")?.as_dtype(dtype)?,
+            norm_out_b: w.require("norm_out.linear.bias")?.as_dtype(dtype)?,
+            proj_out_w: w.require("proj_out.weight")?.as_dtype(dtype)?,
+            proj_out_b: w.require("proj_out.bias")?.as_dtype(dtype)?,
+            cfg: *cfg,
+        };
+        w.materialize_accessed()?;
+        Ok(model)
+    }
+
+    /// Whether transformer blocks stream per window instead of staying resident.
+    pub fn is_block_streamed(&self) -> bool {
+        self.blocks.is_streamed()
+    }
+
+    /// Whether this model executes quantized weights (checking streamed block config as well as
+    /// resident block config).
+    pub fn is_quantized(&self) -> bool {
+        match &self.blocks {
+            MochiBlocks::Streamed { stream, .. } => {
+                self.cfg.quantization.is_some() || stream.cfg.quantization.is_some()
+            }
+            MochiBlocks::Resident(_) => self.cfg.quantization.is_some(),
+        }
+    }
+
+    /// Current attention score-element budget (rung 3).
+    pub fn attention_budget(&self) -> AttentionBudget {
+        self.attn_budget
+    }
+
+    /// Set the attention score-element budget across resident blocks and future streamed blocks.
+    pub fn set_attention_budget(&mut self, budget: AttentionBudget) {
+        self.attn_budget = budget;
+        if let MochiBlocks::Resident(blocks) = &mut self.blocks {
+            for block in blocks {
+                block.set_attention_budget(budget);
+            }
+        }
+    }
+
+    /// Set the bounded transformer-residency window size (rung 4).
+    pub fn set_transformer_window(&mut self, window: usize) -> Result<()> {
+        if window == 0 {
+            return Err(Error::Msg(
+                "mochi: transformer window size must be at least 1".into(),
+            ));
+        }
+        match &mut self.blocks {
+            MochiBlocks::Streamed { window_size, .. } => {
+                *window_size = Some(window);
+                Ok(())
+            }
+            MochiBlocks::Resident(_) => Err(Error::Unsupported(
+                "mochi: transformer_window requires a block-streamed MochiTransformer3DModel"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Configured transformer block window size, if streamed.
+    pub fn transformer_window(&self) -> Option<usize> {
+        match &self.blocks {
+            MochiBlocks::Streamed { window_size, .. } => *window_size,
+            MochiBlocks::Resident(_) => None,
+        }
+    }
+
+    /// Declarative [`BlockStackLayout`] for Mochi AsymmDiT.
+    pub fn block_stack_layout_for(num_blocks: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "mochi_1",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::DoubleStream,
+                num_blocks,
+            )
+            .with_streamable(streamable),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] for this model instance.
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(self.cfg.num_layers, self.is_block_streamed())
     }
 
     /// Forward. `hidden [B, in_ch, F, H, W]` (latent), `enc [B, L, text_embed]` (raw T5), `timestep
@@ -905,6 +1123,18 @@ impl MochiTransformer3DModel {
         timestep: &Array,
         enc_mask: &Array,
     ) -> Result<Array> {
+        self.forward_cancellable(hidden, enc, timestep, enc_mask, &CancelFlag::new())
+    }
+
+    /// Cancellable forward driving both resident and streamed blocks through [`MlxBlockStack`].
+    pub fn forward_cancellable(
+        &self,
+        hidden: &Array,
+        enc: &Array,
+        timestep: &Array,
+        enc_mask: &Array,
+        cancel: &CancelFlag,
+    ) -> Result<Array> {
         let sh = hidden.shape();
         let (b, c, f, h, wd) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
         let p = self.cfg.patch_size as i32;
@@ -913,7 +1143,7 @@ impl MochiTransformer3DModel {
         let inner = self.cfg.inner_dim() as i32;
 
         // Time / caption embedding (raw T5 → temb + 1536-dim text stream).
-        let (temb, mut enc_stream) = self.time_embed.forward(timestep, enc, enc_mask)?;
+        let (temb, enc_stream) = self.time_embed.forward(timestep, enc, enc_mask)?;
 
         // Patchify: [B, C, F, H, W] → [B·F, H, W, C] (NHWC) → Conv2d(patch) → [B, F·ph·pw, inner]. The
         // patch conv runs at the compute dtype (bf16 in production; f32 in parity — the weight dtype).
@@ -924,7 +1154,7 @@ impl MochiTransformer3DModel {
             .reshape(&[b * f, c, h, wd])?
             .transpose_axes(&[0, 2, 3, 1])?; // NHWC
         let x = conv2d(&x, &self.patch_w, Some(&self.patch_b), p, 0)?; // [B·F, ph, pw, inner]
-        let mut hs = x
+        let hs = x
             .reshape(&[b * f, ph * pw, inner])?
             .reshape(&[b, f * ph * pw, inner])?;
 
@@ -934,11 +1164,53 @@ impl MochiTransformer3DModel {
         // key-padding mask once per transformer forward.
         let joint_mask = build_joint_mask(enc_mask, hs.shape()[1], cd)?;
 
-        for block in &self.blocks {
-            let (h_new, e_new) = block.forward(&hs, &enc_stream, &temb, &rope, &joint_mask)?;
-            hs = h_new;
-            enc_stream = e_new;
-        }
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let stack_config = BlockStackConfig::resident_default();
+        let (hs, _enc_stream) = match &self.blocks {
+            MochiBlocks::Resident(blocks) => {
+                let (out, diag) = stack.run_resident(
+                    0,
+                    blocks,
+                    &stack_config,
+                    cancel,
+                    (hs, enc_stream),
+                    &mut NoopBlockHooks,
+                    |block, (h_in, e_in), _kv, _ctx| {
+                        block.forward(&h_in, &e_in, &temb, &rope, &joint_mask)
+                    },
+                )?;
+                BLOCK_STACK_DIAGNOSTICS.record(&diag);
+                out
+            }
+            MochiBlocks::Streamed {
+                stream,
+                window_size,
+            } => {
+                // Deferred block-streamed models ALWAYS execute via `stream` even when
+                // `window_size` is None (defaulting to a full-stack streaming window rather than
+                // eager resident blocks).
+                let window = window_size.unwrap_or(self.cfg.num_layers).max(1);
+                let streamed_cfg = stack_config
+                    .with_window(Some(window))
+                    .with_cancel_per_block(true);
+                let attn_budget = self.attn_budget;
+                let (out, diag) = stack.run_streamed(
+                    0,
+                    &streamed_cfg,
+                    cancel,
+                    (hs, enc_stream),
+                    &mut NoopBlockHooks,
+                    || stream.open(),
+                    |view, index| stream.materialize(view, index, attn_budget),
+                    |(h_state, e_state)| mlx_gen::exec_policy::materialize_all([h_state, e_state]),
+                    |block, (h_in, e_in), _kv, _ctx| {
+                        block.forward(&h_in, &e_in, &temb, &rope, &joint_mask)
+                    },
+                )?;
+                BLOCK_STACK_DIAGNOSTICS.record(&diag);
+                out
+            }
+        };
 
         // AdaLayerNormContinuous (layer_norm, no affine) → proj_out. The two projections run at the
         // compute dtype; the f32 residual `hs` and modulation are cast in at each matmul boundary.
@@ -1474,5 +1746,130 @@ mod tests {
         assert_eq!(same, 0.0);
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED transformer::tests::context_pre_only_block_returns_enc_unchanged");
+    }
+
+    /// Tiny synthetic resident-vs-optimized parity proof (`SW-7441` AC2): compares resident
+    /// unbounded AsymmDiT against deferred `MlxBlockStack` block streaming (window=1 AND
+    /// default `window=None` deferred streaming) + chunked attention (`AttentionOp`), and
+    /// verifies `is_quantized()` on deferred block streams.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_s_d_a_t_parity() {
+        let cfg = tiny_full_cfg();
+        let w = tiny_full_weights(&cfg);
+
+        // Write synthetic weights to a real safetensors shard so `MochiBlockStream` re-opens a
+        // real file through the production loader path.
+        let dir = tempfile::tempdir().unwrap();
+        let transformer_dir = dir.path().join("transformer");
+        std::fs::create_dir_all(&transformer_dir).unwrap();
+        let shard_path = transformer_dir.join("model.safetensors");
+        let map: std::collections::HashMap<String, Array> = w
+            .keys()
+            .map(|k| (k.to_owned(), w.require(k).unwrap().clone()))
+            .collect();
+        Array::save_safetensors(map, None, &shard_path).unwrap();
+
+        let resident = MochiTransformer3DModel::from_weights(&w, &cfg, Dtype::Float32).unwrap();
+        assert!(!resident.is_block_streamed());
+
+        let stream = MochiBlockStream::from_root(dir.path(), cfg, Dtype::Float32).unwrap();
+        let w_stream = load_transformer_weights(dir.path()).unwrap();
+        let mut optimized = MochiTransformer3DModel::from_weights_streamed(
+            &w_stream,
+            stream.clone(),
+            &cfg,
+            Dtype::Float32,
+        )
+        .unwrap();
+        assert!(optimized.is_block_streamed());
+        assert!(!optimized.is_quantized());
+
+        let hidden = rnd(&[2, 4, 1, 4, 4], 300);
+        let enc = rnd(&[2, 3, 16], 301);
+        let timestep = Array::from_slice(&[0.0f32, 25.0], &[2]);
+        let enc_mask = Array::from_slice(&[1.0f32, 1.0, 0.0, 1.0, 0.0, 0.0], &[2, 3]);
+
+        let out_res = resident
+            .forward(&hidden, &enc, &timestep, &enc_mask)
+            .unwrap();
+
+        // 1. Default `transformer_window = None` on a deferred block-streamed model MUST still
+        //    stream through `MlxBlockStack` (never fall back to uninitialized/eager resident blocks).
+        reset_block_stack_diagnostics();
+        let out_default_stream = optimized
+            .forward(&hidden, &enc, &timestep, &enc_mask)
+            .unwrap();
+        let default_diag = block_stack_diagnostics();
+        assert_eq!(default_diag.windows_opened, 1);
+        assert_eq!(default_diag.blocks_materialized, cfg.num_layers as u64);
+        let default_diff = mx_max(
+            abs(subtract(&out_res, &out_default_stream).unwrap()).unwrap(),
+            None,
+        )
+        .unwrap()
+        .item::<f32>();
+        assert!(
+            default_diff < 1e-5,
+            "deferred default-window Mochi parity diff={default_diff:.3e}"
+        );
+
+        // 2. Explicit window=1 + chunked attention parity.
+        let budget = AttentionBudget::from_score_elements(16, true);
+        let mut resident_budgeted =
+            MochiTransformer3DModel::from_weights(&w, &cfg, Dtype::Float32).unwrap();
+        resident_budgeted.set_attention_budget(budget);
+        let out_res_budgeted = resident_budgeted
+            .forward(&hidden, &enc, &timestep, &enc_mask)
+            .unwrap();
+
+        optimized.set_transformer_window(1).unwrap();
+        optimized.set_attention_budget(budget);
+        reset_block_stack_diagnostics();
+        let out_opt = optimized
+            .forward(&hidden, &enc, &timestep, &enc_mask)
+            .unwrap();
+        let diag = block_stack_diagnostics();
+        assert_eq!(diag.windows_opened, cfg.num_layers as u64);
+        assert_eq!(diag.blocks_materialized, cfg.num_layers as u64);
+
+        // Streamed(window=1) + budget must match resident + same budget to machine precision.
+        let comp_diff = mx_max(
+            abs(subtract(&out_res_budgeted, &out_opt).unwrap()).unwrap(),
+            None,
+        )
+        .unwrap()
+        .item::<f32>();
+        assert!(
+            comp_diff < 1e-5,
+            "streamed+budget vs resident+budget MLX Mochi DiT diff={comp_diff:.3e}"
+        );
+
+        // Against unbounded resident, query-row chunking selects a different Metal SDPA
+        // specialization (see `mlx_gen::attention::PRODUCTION_TOLERANCE = 2e-3`).
+        let max_diff = mx_max(abs(subtract(&out_res, &out_opt).unwrap()).unwrap(), None)
+            .unwrap()
+            .item::<f32>();
+        assert!(
+            max_diff < 5e-4,
+            "resident vs S+D+A+T optimized MLX Mochi DiT max_diff={max_diff:.3e}"
+        );
+
+        // 3. `is_quantized()` reflects quantized stream metadata even on a deferred stream.
+        let mut q_cfg = cfg;
+        q_cfg.quantization = Some(MochiQuant { bits: 4, group: 64 });
+        let q_stream =
+            MochiBlockStream::new(transformer_dir, vec![shard_path], q_cfg, Dtype::Float32);
+        let q_model = MochiTransformer3DModel::from_weights_streamed(
+            &w_stream,
+            q_stream,
+            &cfg,
+            Dtype::Float32,
+        )
+        .unwrap();
+        assert!(q_model.is_quantized());
+
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_s_d_a_t_parity");
     }
 }

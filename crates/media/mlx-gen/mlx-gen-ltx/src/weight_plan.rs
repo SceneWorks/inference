@@ -305,7 +305,7 @@ pub fn ltx_2_3_weight_plan() -> WeightPlan {
     WeightPlan::new(
         "ltx_2_3_mlx",
         vec![
-            ltx_transformer_component_plan(false),
+            ltx_transformer_component_plan(true),
             ltx_text_encoder_component_plan(false),
             ltx_video_vae_component_plan(),
             ltx_audio_vae_component_plan(),

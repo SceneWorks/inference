@@ -490,12 +490,9 @@ impl Generator for Ltx {
             req,
         )
         .map_err(mlx_gen::gen_core::Error::from)?;
-        if self.descriptor.id == MODEL_25_ID {
-            if let (Some(contract), Some(memory)) =
-                (self.memory_strategy.as_ref(), req.memory.as_ref())
-            {
-                crate::memory_strategy_2_5::validate_request_memory(contract, memory)?;
-            }
+        if let (Some(contract), Some(memory)) = (self.memory_strategy.as_ref(), req.memory.as_ref())
+        {
+            crate::memory_strategy_2_5::validate_request_memory(contract, memory)?;
         }
         Ok(())
     }

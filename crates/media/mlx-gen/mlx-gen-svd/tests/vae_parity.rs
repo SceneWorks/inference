@@ -117,3 +117,228 @@ fn svd_vae_matches_diffusers() {
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED vae_parity::svd_vae_matches_diffusers");
 }
+
+/// Tiny synthetic SVD resident-vs-optimized parity proof (`SW-7441` AC2):
+/// compares resident untiled SVD encode+decode against staged (encode → materialize → drop +
+/// `clear_cache` → reload decoder) and spatially tiled decode (`LatentCodec::decode_tiled`).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn resident_vs_optimized_staged_and_tiled_decode_parity() {
+    use mlx_gen::codecs::LatentCodec;
+    use mlx_gen::gen_core::tiling::TilingConfig;
+    use mlx_gen::CancelFlag;
+    use mlx_rs::ops::concatenate_axis;
+
+    let cfg = VaeConfig {
+        block_out_channels: vec![32, 32, 32, 32],
+        layers_per_block: 1,
+        scaling_factor: 0.18215,
+    };
+    let in_channels = 3i32;
+    let out_channels = 3i32;
+    let latent_channels = 4i32;
+    let rnd = |shape: &[i32], seed: u64, scale: f32| -> Array {
+        let n: usize = shape.iter().map(|&d| d as usize).product();
+        let data: Vec<f32> = (0..n)
+            .map(|i| {
+                (((i as u64).wrapping_mul(2_654_435_761).wrapping_add(seed)) as f32 * 1e-6).sin()
+                    * scale
+            })
+            .collect();
+        Array::from_slice(&data, shape)
+    };
+    let ones = |c: i32| Array::from_slice(&vec![1.0f32; c as usize], &[c]);
+    let zeros = |c: i32| Array::from_slice(&vec![0.0f32; c as usize], &[c]);
+    let mut w = Weights::empty();
+    let put_gn = |w: &mut Weights, pfx: &str, c: i32| {
+        w.insert(format!("{pfx}.weight"), ones(c));
+        w.insert(format!("{pfx}.bias"), zeros(c));
+    };
+    let put_conv2 = |w: &mut Weights, pfx: &str, out_c: i32, in_c: i32, k: i32, seed: u64| {
+        w.insert(
+            format!("{pfx}.weight"),
+            rnd(&[out_c, in_c, k, k], seed, 0.02),
+        );
+        w.insert(format!("{pfx}.bias"), zeros(out_c));
+    };
+    let put_tconv = |w: &mut Weights, pfx: &str, out_c: i32, in_c: i32, kd: i32, seed: u64| {
+        w.insert(
+            format!("{pfx}.weight"),
+            rnd(&[out_c, in_c, kd, 1, 1], seed, 0.02),
+        );
+        w.insert(format!("{pfx}.bias"), zeros(out_c));
+    };
+    let put_lin = |w: &mut Weights, pfx: &str, c: i32, seed: u64| {
+        w.insert(format!("{pfx}.weight"), rnd(&[c, c], seed, 0.02));
+        w.insert(format!("{pfx}.bias"), zeros(c));
+    };
+    let put_spatial_res = |w: &mut Weights, pfx: &str, c: i32, seed: u64| {
+        put_gn(w, &format!("{pfx}.norm1"), c);
+        put_conv2(w, &format!("{pfx}.conv1"), c, c, 3, seed);
+        put_gn(w, &format!("{pfx}.norm2"), c);
+        put_conv2(w, &format!("{pfx}.conv2"), c, c, 3, seed + 1);
+    };
+    let put_st_res = |w: &mut Weights, pfx: &str, c: i32, seed: u64| {
+        put_spatial_res(w, &format!("{pfx}.spatial_res_block"), c, seed);
+        put_gn(w, &format!("{pfx}.temporal_res_block.norm1"), c);
+        put_tconv(
+            w,
+            &format!("{pfx}.temporal_res_block.conv1"),
+            c,
+            c,
+            3,
+            seed + 2,
+        );
+        put_gn(w, &format!("{pfx}.temporal_res_block.norm2"), c);
+        put_tconv(
+            w,
+            &format!("{pfx}.temporal_res_block.conv2"),
+            c,
+            c,
+            3,
+            seed + 3,
+        );
+        w.insert(
+            format!("{pfx}.time_mixer.mix_factor"),
+            Array::from_slice(&[0.0f32], &[1]),
+        );
+    };
+    let put_attn = |w: &mut Weights, pfx: &str, c: i32, seed: u64| {
+        put_gn(w, &format!("{pfx}.group_norm"), c);
+        put_lin(w, &format!("{pfx}.to_q"), c, seed);
+        put_lin(w, &format!("{pfx}.to_k"), c, seed + 1);
+        put_lin(w, &format!("{pfx}.to_v"), c, seed + 2);
+        put_lin(w, &format!("{pfx}.to_out.0"), c, seed + 3);
+    };
+
+    let c = 32i32;
+    let moments = 2 * latent_channels;
+    put_conv2(&mut w, "quant_conv", moments, moments, 1, 1);
+
+    // Encoder
+    put_conv2(&mut w, "encoder.conv_in", c, in_channels, 3, 10);
+    for i in 0..4 {
+        for j in 0..cfg.layers_per_block {
+            put_spatial_res(
+                &mut w,
+                &format!("encoder.down_blocks.{i}.resnets.{j}"),
+                c,
+                100 + (i * 10 + j) as u64,
+            );
+        }
+        if i < 3 {
+            put_conv2(
+                &mut w,
+                &format!("encoder.down_blocks.{i}.downsamplers.0.conv"),
+                c,
+                c,
+                3,
+                200 + i as u64,
+            );
+        }
+    }
+    put_spatial_res(&mut w, "encoder.mid_block.resnets.0", c, 300);
+    put_attn(&mut w, "encoder.mid_block.attentions.0", c, 310);
+    put_spatial_res(&mut w, "encoder.mid_block.resnets.1", c, 320);
+    put_gn(&mut w, "encoder.conv_norm_out", c);
+    put_conv2(&mut w, "encoder.conv_out", moments, c, 3, 330);
+
+    // TemporalDecoder
+    put_conv2(&mut w, "decoder.conv_in", c, latent_channels, 3, 400);
+    put_st_res(&mut w, "decoder.mid_block.resnets.0", c, 410);
+    put_attn(&mut w, "decoder.mid_block.attentions.0", c, 420);
+    put_st_res(&mut w, "decoder.mid_block.resnets.1", c, 430);
+    for i in 0..4 {
+        for j in 0..(cfg.layers_per_block + 1) {
+            put_st_res(
+                &mut w,
+                &format!("decoder.up_blocks.{i}.resnets.{j}"),
+                c,
+                500 + (i * 20 + j * 5) as u64,
+            );
+        }
+        if i < 3 {
+            put_conv2(
+                &mut w,
+                &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
+                c,
+                c,
+                3,
+                700 + i as u64,
+            );
+        }
+    }
+    put_gn(&mut w, "decoder.conv_norm_out", c);
+    put_conv2(&mut w, "decoder.conv_out", out_channels, c, 3, 750);
+    put_tconv(
+        &mut w,
+        "decoder.time_conv_out",
+        out_channels,
+        out_channels,
+        3,
+        760,
+    );
+
+    // NHWC [1, 48, 48, 3]
+    let image = rnd(&[1, 48, 48, 3], 900, 0.5);
+    let cancel = CancelFlag::new();
+
+    // Resident path
+    let resident_vae = SvdVae::from_weights(&w, &cfg).unwrap();
+    let lat_res = resident_vae.encode_mode(&image).unwrap();
+    let lat_2f = concatenate_axis(&[&lat_res, &lat_res], 0).unwrap();
+    let out_res = resident_vae.decode(&lat_2f, 2).unwrap();
+
+    // Staged path: Phase 1 encode -> materialize -> drop + clear_cache
+    let lat_staged = {
+        let phase1_vae = SvdVae::from_weights(&w, &cfg).unwrap();
+        let lat = phase1_vae.encode_mode(&image).unwrap();
+        let lat_2f = concatenate_axis(&[&lat, &lat], 0).unwrap();
+        mlx_gen::exec_policy::materialize(&lat_2f).unwrap();
+        drop(phase1_vae);
+        mlx_rs::memory::clear_cache();
+        lat_2f
+    };
+    // Phase 2: reload decoder and verify both staged untiled (exact) and spatially tiled decode.
+    let phase2_vae = SvdVae::from_weights(&w, &cfg).unwrap();
+    let out_staged = phase2_vae.decode(&lat_staged, 2).unwrap();
+    let (staged_abs, _, _) = errors(&out_res, &out_staged);
+    assert_eq!(
+        staged_abs, 0.0,
+        "staged untiled decode must be bit-identical"
+    );
+
+    // `LatentCodec::decode_tiled` takes 5D BCFHW `[1, C, F, H, W]` BEFORE `scaling_factor`
+    // division and returns `[1, 3, F, H, W]`.
+    let lat_bcfhw = mlx_rs::ops::multiply(
+        lat_staged
+            .reshape(&[1, 2, 6, 6, 4])
+            .unwrap()
+            .transpose_axes(&[0, 4, 1, 2, 3])
+            .unwrap(),
+        Array::from_f32(cfg.scaling_factor),
+    )
+    .unwrap();
+    let out_tiled_bcfhw = LatentCodec::decode_tiled(
+        &phase2_vae,
+        &lat_bcfhw,
+        &TilingConfig::spatial_only(32, 16),
+        Some(&cancel),
+    )
+    .unwrap();
+    let out_tiled = out_tiled_bcfhw
+        .transpose_axes(&[0, 2, 3, 4, 1])
+        .unwrap()
+        .reshape(&[2, 48, 48, 3])
+        .unwrap();
+    assert_eq!(out_tiled.shape(), out_res.shape());
+    assert!(out_tiled.as_slice::<f32>().iter().all(|x| x.is_finite()));
+    let (tiled_abs, _, _) = errors(&out_res, &out_tiled);
+    assert!(
+        tiled_abs < 5e-2,
+        "MLX SVD resident vs staged+tiled decode max_diff={tiled_abs:.3e}"
+    );
+
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED vae_parity::resident_vs_optimized_staged_and_tiled_decode_parity");
+}

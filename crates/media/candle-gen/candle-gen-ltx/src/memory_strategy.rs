@@ -17,7 +17,8 @@ use candle_gen::gen_core::{
     RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
     RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
     RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 
 use crate::config::{DEFAULT_FRAMES, MODEL_ID};
@@ -249,9 +250,9 @@ fn tier_paths(spec: &LoadSpec) -> gen_core::Result<crate::tier::TierPaths> {
             "{MODEL_ID}: calibrated q4 memory admission requires the split q4 directory"
         )));
     };
-    if spec.load_shape != LoadShape::EagerMaterialization || spec.precision != Precision::Bf16 {
+    if spec.precision != Precision::Bf16 {
         return Err(gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: calibrated q4 memory admission requires eager bf16 component loading"
+            "{MODEL_ID}: calibrated q4/q8 memory admission requires bf16 component loading"
         )));
     }
     // sc-22737: q4 AND q8 (see `SHIPPED_PACKED_BITS`). `None` is not admitted — this route has no
@@ -345,8 +346,20 @@ const LTX_2_3_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
         offload_policy: OffloadPolicy::Sequential,
         load_shape: LoadShape::EagerMaterialization,
     },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::DeferredMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::DeferredMaterialization,
+    },
 ];
 const LTX_2_3_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const LTX_2_3_WINDOW_COMPONENTS: &[TransformerComponent] =
+    &[crate::memory_strategy_2_5::TRANSFORMER_WINDOW_COMPONENT];
 const LTX_2_3_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::AssetBytes,
     MemoryFormulaVariable::PixelCount,
@@ -356,7 +369,7 @@ const LTX_2_3_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::DecodeTileArea,
 ];
 
-/// Route-level memory-contract specification for `ltx_2_3_distilled`.
+/// Route-level S+D+A+T memory-contract specification for `ltx_2_3_distilled`.
 pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
         resident_only: false,
@@ -367,7 +380,7 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
             window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
-        staged_residency: RouteStagedResidencyMode::Unsupported,
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
         codec: RouteCodecMemorySpec::TilingSupported {
             tile_edges: DECODE_TILE_EDGES,
@@ -379,8 +392,21 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             absent_when_component: None,
         },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: crate::memory_strategy_2_5::ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: crate::memory_strategy_2_5::TRANSFORMER_WINDOW_SIZES,
+            components: LTX_2_3_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
@@ -536,14 +562,12 @@ fn weights_free_behavior_spec(spec: &LoadSpec) -> LoadSpec {
     exact.resolved_route = Some(MODEL_ID.to_owned());
     exact.precision = Precision::Bf16;
     exact.quantize = Some(Quant::Q4);
-    exact.load_shape = LoadShape::EagerMaterialization;
     exact
 }
 
 fn validate_weights_free_behavior_spec(spec: &LoadSpec) -> gen_core::Result<()> {
     if spec.resolved_route.as_deref() != Some(MODEL_ID)
         || spec.quantize != Some(Quant::Q4)
-        || spec.load_shape != LoadShape::EagerMaterialization
         || spec.precision != Precision::Bf16
         || !matches!(spec.weights, WeightsSource::Dir(_))
         || spec.control.is_some()
@@ -555,7 +579,7 @@ fn validate_weights_free_behavior_spec(spec: &LoadSpec) -> gen_core::Result<()> 
         || !spec.components.is_empty()
     {
         return Err(gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: registry fixture requires the exact plain q4/eager/bf16 route"
+            "{MODEL_ID}: registry fixture requires the exact plain q4/bf16 route"
         )));
     }
     Ok(())
@@ -828,16 +852,33 @@ pub(crate) fn prepare_execution(
     {
         return Err(gen_core::Error::Unsupported(reason));
     }
+    let lifetimes = candle_gen::residency::ComponentLifetimes::from_residency_surface(
+        &crate::route_ltx_2_3().structure.residency,
+    );
     let admitted_mode = context.mode.as_key().to_owned();
     let admitted_overlay = context.overlay.clone();
-    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         MODEL_ID, device, contract, context,
     )?
+    .with_component_lifetimes(Some(lifetimes))
     .with_default_frames(DEFAULT_FRAMES)
     .with_transformer_blocks(48)?
     .with_request_validator(move |request| {
         validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
     });
+    if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
+        plan.execution = plan
+            .execution
+            .with_attention_chunk_size(context.selection.parameters.attention_chunk_size);
+    }
+    if contract.engages_selection(
+        &context.selection,
+        MemoryStrategy::BoundedTransformerResidency,
+    ) {
+        plan.execution = plan
+            .execution
+            .with_transformer_window(context.selection.parameters.transformer_window_size);
+    }
     Ok(Some(plan.into_handle()))
 }
 
@@ -1374,6 +1415,7 @@ mod tests {
                 gemma_override: None,
                 upsampler_override: None,
                 adapters: vec![],
+                offload_policy: gen_core::OffloadPolicy::Resident,
                 memory_strategy: Some(contract),
                 memory_tier: Some(tier),
                 components: std::sync::Mutex::new(None),
@@ -1507,34 +1549,51 @@ mod tests {
     }
 
     #[test]
-    fn q4_i2v_contract_publishes_only_executable_rungs() {
-        let contract = weights_free_contract(&fixture_spec()).unwrap();
-        assert_eq!(
-            contract
-                .capability(MemoryStrategy::Resident)
-                .unwrap()
-                .support,
-            MemoryStrategySupport::Implemented
-        );
-        assert_eq!(
-            contract
-                .capability(MemoryStrategy::BoundedDecode)
-                .unwrap()
-                .support,
-            MemoryStrategySupport::Implemented
-        );
+    fn q4_i2v_contract_publishes_all_executable_rungs() {
+        let eager_contract = weights_free_contract(&fixture_spec()).unwrap();
+        gen_core_testkit::check_memory_strategy_contract(&eager_contract).unwrap();
+        for rung in [
+            MemoryStrategy::Resident,
+            MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
+        ] {
+            assert_eq!(
+                eager_contract.capability(rung).unwrap().support,
+                MemoryStrategySupport::Implemented,
+                "eager resident rung {rung:?}"
+            );
+        }
         for rung in [
             MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedTransformerResidency,
+        ] {
+            assert_eq!(
+                eager_contract.capability(rung).unwrap().support,
+                MemoryStrategySupport::Missing,
+                "eager resident rung {rung:?}"
+            );
+        }
+
+        let deferred_seq = fixture_spec()
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let full_contract = weights_free_contract(&deferred_seq).unwrap();
+        gen_core_testkit::check_memory_strategy_contract(&full_contract).unwrap();
+        for rung in [
+            MemoryStrategy::Resident,
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedDecode,
             MemoryStrategy::BoundedAttention,
             MemoryStrategy::BoundedTransformerResidency,
         ] {
             assert_eq!(
-                contract.capability(rung).unwrap().support,
-                MemoryStrategySupport::Missing
+                full_contract.capability(rung).unwrap().support,
+                MemoryStrategySupport::Implemented,
+                "deferred sequential rung {rung:?}"
             );
         }
         assert_eq!(
-            contract
+            full_contract
                 .capability(MemoryStrategy::BoundedDecode)
                 .unwrap()
                 .parameters

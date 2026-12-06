@@ -214,53 +214,24 @@ impl SvdPipeline {
         )?;
         let active =
             mlx_gen::video_execution::enter_video_phase_with_observer(&phase, cancel, observer)?;
-        let guide = serde_json::json!({
-            "min_guidance_bits": min_g.to_bits(),
-            "max_guidance_bits": max_g.to_bits(),
-        });
-        if let Some(name) = phase.solver {
-            mlx_gen::video_execution::curated_sampling(
-                "svd_curated",
-                name,
-                "edm_v_prediction",
-                guide,
-            );
-            mlx_gen::video_execution::schedule("svd_curated", &phase.sigmas);
-        } else {
-            mlx_gen::video_execution::sampling(
-                "svd_native",
-                "edm_euler",
-                "edm_v_prediction",
-                guide,
-            );
-            mlx_gen::video_execution::schedule("svd_native", &phase.sigmas);
-        }
-
-        // Both solvers use one batch-2 prediction, with the unconditional row first.
-        let embeds2 = concatenate_axis(&[&zeros_like(image_embeds)?, image_embeds], 0)?;
-        let img_lat2 = concatenate_axis(&[&zeros_like(image_latents)?, image_latents], 0)?;
-        let atid2 = concatenate_axis(&[added_time_ids, added_time_ids], 0)?;
-        let guidance = Self::guidance_schedule(num_frames, min_g, max_g);
-        let output = sample_edm(
+        denoise_unet_body(
+            &self.unet,
             &phase,
             &schedule.timesteps,
             latents,
+            image_embeds,
+            image_latents,
+            added_time_ids,
+            num_frames,
+            min_g,
+            max_g,
             cancel,
             on_progress,
-            |x_in, t| {
-                let lat2 = concatenate_axis(&[x_in, x_in], 0)?;
-                let inp = concatenate_axis(&[&lat2, &img_lat2], -1)?;
-                let pred = self.unet.forward(&inp, t, &embeds2, &atid2, num_frames)?;
-                let uncond = pred.take_axis(Array::from_int(0), 0)?.expand_dims(0)?;
-                let cond = pred.take_axis(Array::from_int(1), 0)?.expand_dims(0)?;
-                Ok(add(
-                    &uncond,
-                    &multiply(&guidance, &subtract(&cond, &uncond)?)?,
-                )?)
-            },
-        )?;
-        active.finish()?;
-        Ok(output)
+        )
+        .and_then(|output| {
+            active.finish()?;
+            Ok(output)
+        })
     }
 
     /// Chunked temporal VAE decode (diffusers `decode_latents`): divide by `scaling_factor`, decode in
@@ -274,45 +245,188 @@ impl SvdPipeline {
         cancel: &CancelFlag,
         on_chunk: &mut dyn FnMut(),
     ) -> Result<Array> {
-        let sh = latents.shape();
-        // The reshape below collapses `[B, F, h, w, 4] → [num_frames, h, w, 4]`, which only preserves
-        // frame identity when `B == 1`; a `B > 1` caller would silently interleave `B·F` frames as
-        // `F`. The generator caps `max_count = 1`, but `decode` is public — reject `B > 1` (F-029).
-        if sh[0] != 1 {
-            return Err(Error::Msg(format!(
-                "svd decode: batch size must be 1 (got {})",
-                sh[0]
-            )));
-        }
-        let (h, w_) = (sh[2], sh[3]);
-        let flat = latents.reshape(&[num_frames, h, w_, sh[4]])?; // [F,h,w,4]
-        let z = multiply(&flat, scalar(1.0 / self.vae.scaling_factor()))?;
-        let chunk = chunk.max(1);
-
-        let mut start = 0;
-        let mut chunks: Vec<Array> = Vec::new();
-        while start < num_frames {
-            // Honor the cancellation contract during the (silent, multi-second) chunked temporal
-            // decode too (F-001 / L-H): a cancel arriving after denoise must still stop the job.
-            if cancel.is_cancelled() {
-                return Err(Error::Canceled);
-            }
-            let n = chunk.min(num_frames - start);
-            let idx = Array::from_slice(&(start..start + n).collect::<Vec<i32>>(), &[n]);
-            let zc = z.take_axis(&idx, 0)?; // [n,h,w,4]
-            let frames_chunk = self.vae.decode(&zc, n)?; // [n,H,W,3]
-                                                         // Bound peak memory and surface liveness: materialize each decoded chunk and emit a
-                                                         // per-chunk progress heartbeat (the decode no longer runs silently after one `Decoding`).
-            MlxExecPolicy::new().materialize(&frames_chunk)?;
-            chunks.push(frames_chunk);
-            start += n;
-            on_chunk();
-        }
-        let refs: Vec<&Array> = chunks.iter().collect();
-        let frames = concatenate_axis(&refs, 0)?; // [F,H,W,3]
-        let fs = frames.shape();
-        Ok(frames.reshape(&[1, num_frames, fs[1], fs[2], fs[3]])?)
+        decode_frames_with_tiling(
+            &self.vae, latents, num_frames, chunk, None, cancel, on_chunk,
+        )
     }
+
+    /// Like [`Self::decode`], additionally applying an explicit Rung-2 spatial tile cap
+    /// `(tile_edge_px, overlap_px)` via [`mlx_gen::codecs::LatentCodec::decode_tiled`].
+    pub fn decode_with_tiling(
+        &self,
+        latents: &Array,
+        num_frames: i32,
+        chunk: i32,
+        spatial_cap: Option<(u32, u32)>,
+        cancel: &CancelFlag,
+        on_chunk: &mut dyn FnMut(),
+    ) -> Result<Array> {
+        decode_frames_with_tiling(
+            &self.vae,
+            latents,
+            num_frames,
+            chunk,
+            spatial_cap,
+            cancel,
+            on_chunk,
+        )
+    }
+}
+
+/// Standalone UNet denoise body used by both resident [`SvdPipeline::denoise_observed`] and staged
+/// sequential execution (where only the UNet is resident during denoise).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denoise_unet_observed(
+    unet: &SvdUnet,
+    schedule: EdmSchedule,
+    sampler: Option<&str>,
+    seed: u64,
+    latents: &Array,
+    image_embeds: &Array,
+    image_latents: &Array,
+    added_time_ids: &Array,
+    num_frames: i32,
+    min_g: f32,
+    max_g: f32,
+    cancel: &CancelFlag,
+    observer: Option<&mut dyn PhaseObserver>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Array> {
+    let &[batch, frames, height, width, _] = latents.shape() else {
+        return Err(Error::Msg("svd expects B,F,H,W,C latents".into()));
+    };
+    let phase = gen_core_family::svd::phase(
+        [batch as u32, frames as u32, height as u32, width as u32],
+        sampler,
+        schedule.sigmas,
+        seed,
+    )?;
+    let active =
+        mlx_gen::video_execution::enter_video_phase_with_observer(&phase, cancel, observer)?;
+    let output = denoise_unet_body(
+        unet,
+        &phase,
+        &schedule.timesteps,
+        latents,
+        image_embeds,
+        image_latents,
+        added_time_ids,
+        num_frames,
+        min_g,
+        max_g,
+        cancel,
+        on_progress,
+    )?;
+    active.finish()?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn denoise_unet_body(
+    unet: &SvdUnet,
+    phase: &VideoDenoisePhase<(), Option<&str>>,
+    timesteps: &[f32],
+    latents: &Array,
+    image_embeds: &Array,
+    image_latents: &Array,
+    added_time_ids: &Array,
+    num_frames: i32,
+    min_g: f32,
+    max_g: f32,
+    cancel: &CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Array> {
+    let guide = serde_json::json!({
+        "min_guidance_bits": min_g.to_bits(),
+        "max_guidance_bits": max_g.to_bits(),
+    });
+    if let Some(name) = phase.solver {
+        mlx_gen::video_execution::curated_sampling("svd_curated", name, "edm_v_prediction", guide);
+        mlx_gen::video_execution::schedule("svd_curated", &phase.sigmas);
+    } else {
+        mlx_gen::video_execution::sampling("svd_native", "edm_euler", "edm_v_prediction", guide);
+        mlx_gen::video_execution::schedule("svd_native", &phase.sigmas);
+    }
+
+    // Both solvers use one batch-2 prediction, with the unconditional row first.
+    let embeds2 = concatenate_axis(&[&zeros_like(image_embeds)?, image_embeds], 0)?;
+    let img_lat2 = concatenate_axis(&[&zeros_like(image_latents)?, image_latents], 0)?;
+    let atid2 = concatenate_axis(&[added_time_ids, added_time_ids], 0)?;
+    let guidance = SvdPipeline::guidance_schedule(num_frames, min_g, max_g);
+    sample_edm(phase, timesteps, latents, cancel, on_progress, |x_in, t| {
+        let lat2 = concatenate_axis(&[x_in, x_in], 0)?;
+        let inp = concatenate_axis(&[&lat2, &img_lat2], -1)?;
+        let pred = unet.forward(&inp, t, &embeds2, &atid2, num_frames)?;
+        let uncond = pred.take_axis(Array::from_int(0), 0)?.expand_dims(0)?;
+        let cond = pred.take_axis(Array::from_int(1), 0)?.expand_dims(0)?;
+        Ok(add(
+            &uncond,
+            &multiply(&guidance, &subtract(&cond, &uncond)?)?,
+        )?)
+    })
+}
+
+/// Standalone chunked + optionally spatially-tiled temporal VAE decode, shared by resident and
+/// staged sequential SVD execution.
+pub(crate) fn decode_frames_with_tiling(
+    vae: &SvdVae,
+    latents: &Array,
+    num_frames: i32,
+    chunk: i32,
+    spatial_cap: Option<(u32, u32)>,
+    cancel: &CancelFlag,
+    on_chunk: &mut dyn FnMut(),
+) -> Result<Array> {
+    use mlx_gen::codecs::LatentCodec as _;
+    use mlx_gen::gen_core::tiling::TilingConfig;
+
+    let sh = latents.shape();
+    if sh[0] != 1 {
+        return Err(Error::Msg(format!(
+            "svd decode: batch size must be 1 (got {})",
+            sh[0]
+        )));
+    }
+    let (h, w_, c) = (sh[2], sh[3], sh[4]);
+    let flat = latents.reshape(&[num_frames, h, w_, c])?; // [F,h,w,4]
+    let z = multiply(&flat, scalar(1.0 / vae.scaling_factor()))?;
+    let chunk = chunk.max(1);
+    let tiling =
+        spatial_cap.map(|(edge, overlap)| TilingConfig::spatial_only(edge as i32, overlap as i32));
+
+    let mut start = 0;
+    let mut chunks: Vec<Array> = Vec::new();
+    while start < num_frames {
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let n = chunk.min(num_frames - start);
+        let idx = Array::from_slice(&(start..start + n).collect::<Vec<i32>>(), &[n]);
+        let frames_chunk = if let Some(ref tiling) = tiling {
+            // `LatentCodec::decode_tiled` expects NCHW `[1, C, n, h, w]` BEFORE scaling_factor
+            // division and returns `[1, 3, n, H, W]`.
+            let zc_raw = flat
+                .take_axis(&idx, 0)?
+                .reshape(&[1, n, h, w_, c])?
+                .transpose_axes(&[0, 4, 1, 2, 3])?;
+            let decoded_ncthw = vae.decode_tiled(&zc_raw, tiling, Some(cancel))?;
+            let dsh = decoded_ncthw.shape();
+            decoded_ncthw
+                .transpose_axes(&[0, 2, 3, 4, 1])?
+                .reshape(&[n, dsh[3], dsh[4], dsh[1]])?
+        } else {
+            let zc = z.take_axis(&idx, 0)?; // [n,h,w,4]
+            vae.decode(&zc, n)? // [n,H,W,3]
+        };
+        MlxExecPolicy::new().materialize(&frames_chunk)?;
+        chunks.push(frames_chunk);
+        start += n;
+        on_chunk();
+    }
+    let refs: Vec<&Array> = chunks.iter().collect();
+    let frames = concatenate_axis(&refs, 0)?; // [F,H,W,3]
+    let fs = frames.shape();
+    Ok(frames.reshape(&[1, num_frames, fs[1], fs[2], fs[3]])?)
 }
 
 /// An omitted sampler keeps the native f64-derived coefficients and timetable. Every explicit
