@@ -511,3 +511,69 @@ fn activation_checkpointing_leaves_the_run_unchanged() {
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED depth_train_lifecycle::activation_checkpointing_leaves_the_run_unchanged");
 }
+
+/// SW-7435 (OPT-8) AC2: CPU-offloaded FP32 AdamW + EMA on Candle `iris_3b_depth` matches
+/// resident FP32 weights, EMA, optimizer state, and exported weights within 1e-6.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6() {
+    let (data, out_res, out_cpu) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let items = dataset(data.path());
+    let run = |offload: &str, out: &Path| {
+        let mut cfg = config();
+        cfg.steps = 2;
+        cfg.save_every = 2;
+        cfg.sample_every = 2;
+        options(
+            &mut cfg,
+            json!({
+                "ema_enabled": true,
+                "ema_decay": 0.9,
+                "export_weights": "ema",
+                "preview_weights": "ema",
+                "preview_items": 1,
+                "optimizer_offload": offload,
+            }),
+        );
+        let res = trainer()
+            .train(
+                &request(&items, cfg, out, "depth_offload.safetensors"),
+                &mut |_| {},
+            )
+            .unwrap();
+        let ckpt = latest_checkpoint(&checkpoint_root(out, "depth_offload.safetensors")).unwrap();
+        (res.adapter_path, ckpt)
+    };
+    let (exp_res, ckpt_res) = run("none", out_res.path());
+    let (exp_cpu, ckpt_cpu) = run("cpu", out_cpu.path());
+
+    let assert_same = |pa: &Path, pb: &Path, label: &str| {
+        let ta = tensors_of(pa);
+        let tb = tensors_of(pb);
+        assert_eq!(ta.len(), tb.len(), "{label}: count");
+        for ((ka, va), (kb, vb)) in ta.iter().zip(&tb) {
+            assert_eq!(ka, kb, "{label}: key");
+            let worst = va
+                .iter()
+                .zip(vb)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            assert!(worst <= 1e-6, "{label} {ka}: max |Δ| = {worst:.3e}");
+        }
+    };
+    for f in [
+        "trainable.safetensors",
+        "ema.safetensors",
+        "optimizer.safetensors",
+    ] {
+        assert_same(&ckpt_res.join(f), &ckpt_cpu.join(f), f);
+    }
+    assert_same(&exp_res, &exp_cpu, "depth export");
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED depth_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6");
+}

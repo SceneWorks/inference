@@ -71,10 +71,22 @@ impl Topology {
         Ok(full.narrow(0, r.start, r.end - r.start)?.contiguous()?)
     }
 
-    /// Every rank's shard of `key` gathered back into the full tensor (within the shard group).
+    /// Every rank's shard of `key` gathered back into the full tensor (within the shard group),
+    /// placed on `self.device`.
     pub fn gather_full(&mut self, key: &str, shard: &Tensor) -> Result<Tensor> {
+        let device = self.device.clone();
+        self.gather_full_on(key, shard, &device)
+    }
+
+    /// Every rank's shard of `key` gathered back into the full tensor (within the shard group),
+    /// placed on `device` (e.g. `Device::Cpu` for CPU-offloaded optimizer/EMA states).
+    pub fn gather_full_on(&mut self, key: &str, shard: &Tensor, device: &Device) -> Result<Tensor> {
         if !self.plan.sharded() {
-            return Ok(shard.clone());
+            return if shard.device().same_device(device) {
+                Ok(shard.clone())
+            } else {
+                Ok(shard.to_device(device)?)
+            };
         }
         let full = self
             .shapes
@@ -85,14 +97,20 @@ impl Topology {
             .coll
             .all_gather(&to_host(shard)?, &self.plan.shard_groups())?;
         let flat: Vec<f32> = parts.into_iter().flatten().collect();
-        Ok(Tensor::from_vec(flat, full, &self.device)?)
+        Ok(Tensor::from_vec(flat, full, device)?)
     }
 
-    /// Gather every tensor of a sharded map back to full tensors.
+    /// Gather every tensor of a sharded map back to full tensors on `self.device`.
     pub fn gather_map(&mut self, shards: &Tensors) -> Result<Tensors> {
+        let device = self.device.clone();
+        self.gather_map_on(shards, &device)
+    }
+
+    /// Gather every tensor of a sharded map back to full tensors on `device`.
+    pub fn gather_map_on(&mut self, shards: &Tensors, device: &Device) -> Result<Tensors> {
         let mut out = Tensors::new();
         for (k, v) in shards {
-            let full = self.gather_full(k, v)?;
+            let full = self.gather_full_on(k, v, device)?;
             out.insert(k.clone(), full);
         }
         Ok(out)

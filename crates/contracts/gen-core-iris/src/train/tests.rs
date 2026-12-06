@@ -1002,3 +1002,84 @@ fn a_legacy_checkpoint_resumes_exactly_and_a_dropped_projector_needs_core() {
     assert!(sharded.dist.sharded());
     check_resume(&with_projector, &sharded, "ds", "base").unwrap();
 }
+
+#[test]
+fn opt8_repa_conditioning_and_optimizer_offload_preserve_defaults_and_resume_identity() {
+    let cfg = tiny_config();
+    let default_plan =
+        IrisTrainPlan::resolve(&request(base_cfg()), &cfg, &defaults(), &linears()).unwrap();
+    assert_eq!(
+        default_plan.text_conditioning,
+        TextConditioningMode::OnTheFly
+    );
+    assert_eq!(
+        default_plan.repa_conditioning,
+        RepaConditioningMode::OnTheFly
+    );
+    assert_eq!(default_plan.optimizer_offload, OptimizerOffload::None);
+
+    let mut optimized_cfg = base_cfg();
+    optimized_cfg.model_options.insert(
+        OPTIONS_KEY.into(),
+        json!({
+            "text_conditioning": "cached",
+            "repa_conditioning": "cached",
+            "optimizer_offload": "cpu",
+        }),
+    );
+    let optimized_plan =
+        IrisTrainPlan::resolve(&request(optimized_cfg), &cfg, &defaults(), &linears()).unwrap();
+    assert_eq!(
+        optimized_plan.text_conditioning,
+        TextConditioningMode::Cached
+    );
+    assert_eq!(
+        optimized_plan.repa_conditioning,
+        RepaConditioningMode::Cached
+    );
+    assert_eq!(optimized_plan.optimizer_offload, OptimizerOffload::Cpu);
+
+    // Numerically equivalent memory optimizations must keep pre-SW-7435 resume identities
+    // byte-identical so existing checkpoints resume seamlessly with or without them.
+    assert_eq!(
+        optimized_plan.state_identity(),
+        default_plan.state_identity()
+    );
+    assert_eq!(optimized_plan.data_identity(), default_plan.data_identity());
+
+    let saved = CheckpointState {
+        step: 3,
+        epoch: 1,
+        batches_consumed: 3,
+        scheduler_step: 3,
+        lr: 1e-4,
+        nan_count: 0,
+        last_loss: 0.2,
+        artifact: "lora".into(),
+        optimizer: "adamw".into(),
+        ema_decay: Some(0.9999),
+        seed: 0,
+        backend: "candle".into(),
+        state_identity: default_plan.state_identity(),
+        data_identity: default_plan.data_identity(),
+        dataset_fingerprint: "ds".into(),
+        base_identity: "base".into(),
+        task: IrisTask::Generation,
+        stage: None,
+        parent_stage: None,
+        data_position: None,
+        dist: None,
+        repa_projector: None,
+        grad_scaler: None,
+    };
+    check_resume(&saved, &optimized_plan, "ds", "base").unwrap();
+
+    // Invalid option spellings are refused cleanly.
+    for (key, bad) in [("repa_conditioning", "disk"), ("optimizer_offload", "nvme")] {
+        let mut c = base_cfg();
+        c.model_options
+            .insert(OPTIONS_KEY.into(), json!({ key: bad }));
+        let err = IrisTrainPlan::resolve(&request(c), &cfg, &defaults(), &linears()).unwrap_err();
+        assert!(err.to_string().contains(key), "{key}: {err}");
+    }
+}
