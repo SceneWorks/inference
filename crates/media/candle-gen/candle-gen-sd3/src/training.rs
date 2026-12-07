@@ -683,12 +683,7 @@ impl Sd3Trainer {
             transformer.offload_blocks_to_host()?;
         }
         let accum = cfg.gradient_accumulation.max(1);
-        let mut opt = TrainOptimizer::from_config(
-            &cfg.optimizer,
-            set.vars.clone(),
-            cfg.learning_rate,
-            flow_match::effective_weight_decay(cfg),
-        )?;
+        let mut opt = flow_match::optimizer_from_config(cfg, set.vars.clone())?;
         let (total_updates, warmup_updates) =
             schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);
         let mut accumulated = None;

@@ -469,16 +469,7 @@ impl ZImageTurboTrainer {
     /// was already cast cannot honor a later f32 request — reload instead of silently training at
     /// the wrong precision. Returns `(use_bf16, compute_dtype)`.
     fn check_train_dtype(&self, cfg: &TrainingConfig) -> Result<(bool, Dtype)> {
-        let use_bf16 = train_dtype_is_bf16(&cfg.train_dtype);
-        let compute_dtype = resolve_compute_dtype(&cfg.train_dtype);
-        if !use_bf16 && self.transformer.compute_dtype() == Some(Dtype::Bfloat16) {
-            return Err(
-                "z_image_turbo trainer: this trainer instance was already cast to bf16 by a \
-                 previous run; reload the trainer for f32 training"
-                    .into(),
-            );
-        }
-        Ok((use_bf16, compute_dtype))
+        check_train_dtype_for(&self.transformer, cfg)
     }
 
     /// The run's gradient-checkpointing layout: per MAIN block, the LOCAL target paths a
@@ -801,6 +792,29 @@ impl TrainLoopFamily for ZImageLoop<'_> {
     fn save_final(&mut self, params: &LoraParams) -> Result<PathBuf> {
         self.saver.save_final(self.req, params)
     }
+}
+
+/// Resolve `(use_bf16, compute_dtype)` and refuse an f32 request on a *dense* trainer instance
+/// that was already destructively cast to bf16 by a prior run (`sc-4887`). Pre-quantized QLoRA
+/// snapshots ship BF16 scales/embedders natively and stay eligible for `train_dtype = "f32"`
+/// (`SW-7436`).
+fn check_train_dtype_for(
+    transformer: &ZImageTransformer,
+    cfg: &TrainingConfig,
+) -> Result<(bool, Dtype)> {
+    let use_bf16 = train_dtype_is_bf16(&cfg.train_dtype);
+    let compute_dtype = resolve_compute_dtype(&cfg.train_dtype);
+    if !use_bf16
+        && !transformer.is_quantized()
+        && transformer.compute_dtype() == Some(Dtype::Bfloat16)
+    {
+        return Err(
+            "z_image_turbo trainer: this trainer instance was already cast to bf16 by a \
+             previous run; reload the trainer for f32 training"
+                .into(),
+        );
+    }
+    Ok((use_bf16, compute_dtype))
 }
 
 /// The frozen base a run trains on (sc-25213): the training adapter merged in at its loaded
@@ -4287,5 +4301,183 @@ mod block_swap_tests {
                 "allow_quantized_base=true must admit {q:?}"
             );
         }
+    }
+
+    #[test]
+    fn opt9_mlx_z_image_check_train_dtype_allows_f32_on_prequantized_bf16_base_and_refuses_dense_bf16(
+    ) {
+        let cfg_dit = crate::transformer::ZImageTransformerConfig {
+            patch_size: 2,
+            f_patch_size: 1,
+            in_channels: 16,
+            dim: 64,
+            n_layers: 1,
+            n_refiner_layers: 0,
+            n_heads: 2,
+            norm_eps: 1e-5,
+            cap_feat_dim: 64,
+            rope_theta: 256.0,
+            t_scale: 1000.0,
+            axes_dims: vec![16, 8, 8],
+            axes_lens: vec![64, 64, 64],
+            frequency_embedding_size: 64,
+        };
+        let build = |prequant_layer: bool| -> ZImageTransformer {
+            let dim = cfg_dit.dim;
+            let patch_in = cfg_dit.in_channels * cfg_dit.patch_size * cfg_dit.patch_size;
+            let embed_key = format!("{}-{}", cfg_dit.patch_size, cfg_dit.f_patch_size);
+            let mut w = mlx_gen::weights::Weights::empty();
+            fn put(
+                w: &mut mlx_gen::weights::Weights,
+                prefix: &str,
+                out: i32,
+                inp: i32,
+                bias: bool,
+                dt: Dtype,
+                quant: bool,
+            ) {
+                let mat = Array::zeros::<f32>(&[out, inp])
+                    .unwrap()
+                    .as_dtype(dt)
+                    .unwrap();
+                if quant {
+                    let (wq, scales, biases) =
+                        mlx_rs::ops::quantize(&mat, Some(64), Some(4)).unwrap();
+                    w.insert(format!("{prefix}.weight"), wq);
+                    w.insert(format!("{prefix}.scales"), scales);
+                    w.insert(format!("{prefix}.biases"), biases);
+                } else {
+                    w.insert(format!("{prefix}.weight"), mat);
+                }
+                if bias {
+                    w.insert(
+                        format!("{prefix}.bias"),
+                        Array::zeros::<f32>(&[out]).unwrap().as_dtype(dt).unwrap(),
+                    );
+                }
+            }
+            put(
+                &mut w,
+                &format!("all_x_embedder.{embed_key}"),
+                dim,
+                patch_in,
+                true,
+                Dtype::Bfloat16,
+                false,
+            );
+            w.insert(
+                "cap_embedder.0.weight",
+                Array::ones::<f32>(&[cfg_dit.cap_feat_dim]).unwrap(),
+            );
+            put(
+                &mut w,
+                "cap_embedder.1",
+                dim,
+                cfg_dit.cap_feat_dim,
+                true,
+                Dtype::Float32,
+                false,
+            );
+            put(
+                &mut w,
+                "t_embedder.linear1",
+                dim,
+                cfg_dit.frequency_embedding_size,
+                true,
+                Dtype::Bfloat16,
+                false,
+            );
+            put(
+                &mut w,
+                "t_embedder.linear2",
+                dim,
+                dim,
+                true,
+                Dtype::Bfloat16,
+                false,
+            );
+            put(
+                &mut w,
+                &format!("all_final_layer.{embed_key}.linear"),
+                patch_in,
+                dim,
+                true,
+                Dtype::Bfloat16,
+                false,
+            );
+            put(
+                &mut w,
+                &format!("all_final_layer.{embed_key}.adaLN_modulation.0"),
+                dim,
+                dim,
+                true,
+                Dtype::Bfloat16,
+                false,
+            );
+            w.insert(
+                "x_pad_token",
+                Array::zeros::<f32>(&[dim])
+                    .unwrap()
+                    .as_dtype(Dtype::Bfloat16)
+                    .unwrap(),
+            );
+            w.insert("cap_pad_token", Array::zeros::<f32>(&[dim]).unwrap());
+            for (leaf, out, inp) in [
+                ("attention.to_q", dim, dim),
+                ("attention.to_k", dim, dim),
+                ("attention.to_v", dim, dim),
+                ("attention.to_out.0", dim, dim),
+                ("feed_forward.w1", dim, dim),
+                ("feed_forward.w2", dim, dim),
+                ("feed_forward.w3", dim, dim),
+                ("adaLN_modulation.0", 4 * dim, dim),
+            ] {
+                put(
+                    &mut w,
+                    &format!("layers.0.{leaf}"),
+                    out,
+                    inp,
+                    false,
+                    Dtype::Bfloat16,
+                    prequant_layer,
+                );
+            }
+            for (leaf, len) in [
+                ("attention.norm_q.weight", dim / cfg_dit.n_heads),
+                ("attention.norm_k.weight", dim / cfg_dit.n_heads),
+                ("attention_norm1.weight", dim),
+                ("attention_norm2.weight", dim),
+                ("ffn_norm1.weight", dim),
+                ("ffn_norm2.weight", dim),
+            ] {
+                w.insert(
+                    format!("layers.0.{leaf}"),
+                    Array::ones::<f32>(&[len])
+                        .unwrap()
+                        .as_dtype(Dtype::Bfloat16)
+                        .unwrap(),
+                );
+            }
+            ZImageTransformer::from_weights(&w, "", cfg_dit.clone()).unwrap()
+        };
+
+        let f32_cfg = TrainingConfig {
+            train_dtype: "f32".into(),
+            ..Default::default()
+        };
+        let dense_bf16 = build(false);
+        assert!(!dense_bf16.is_quantized());
+        assert_eq!(dense_bf16.compute_dtype(), Some(Dtype::Bfloat16));
+        assert!(
+            check_train_dtype_for(&dense_bf16, &f32_cfg).is_err(),
+            "dense BF16-cast Z-Image must still refuse f32"
+        );
+
+        let quant_bf16 = build(true);
+        assert!(quant_bf16.is_quantized());
+        assert_eq!(quant_bf16.compute_dtype(), Some(Dtype::Bfloat16));
+        let (use_bf16, compute_dt) = check_train_dtype_for(&quant_bf16, &f32_cfg).unwrap();
+        assert!(!use_bf16);
+        assert_eq!(compute_dt, Dtype::Float32);
     }
 }

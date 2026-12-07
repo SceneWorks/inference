@@ -531,11 +531,14 @@ fn execute(
                 residency_plan.resident_estimated_device_bytes / (1024 * 1024),
             );
         }
-        let optimizer = TrainOptimizer::from_config(
+        let optimizer_precision = gen_core_train::optimizer_precision_from_config(&req.config)
+            .map_err(|e| Error::Unsupported(e.to_string()))?;
+        let optimizer = TrainOptimizer::from_config_with_precision(
             "adamw",
             graph.vars(),
             req.config.learning_rate,
             req.config.weight_decay,
+            optimizer_precision,
         )?;
         let mut session = CandleSession::new(
             graph,

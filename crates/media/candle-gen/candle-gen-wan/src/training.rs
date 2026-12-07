@@ -1347,7 +1347,6 @@ impl WanMoeTrainer {
         // --- build the two experts (transformer/ = high-noise, transformer_2/ = low-noise) ---
         let suffixes = flow_match::resolve_target_suffixes(cfg, &WAN_ATTN_TARGETS);
         let accum = cfg.gradient_accumulation.max(1);
-        let weight_decay = flow_match::effective_weight_decay(cfg);
         let mae = flow_match::is_mae(cfg);
         let boundary = variant.boundary();
         let plans = if dual {
@@ -1385,12 +1384,7 @@ impl WanMoeTrainer {
                 .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9));
             let set = flow_match::install_adapt_adapters(&mut dit, cfg, &suffixes, seed, device)?;
             dit.prepare_training()?;
-            let opt = TrainOptimizer::from_config(
-                &cfg.optimizer,
-                set.vars.clone(),
-                cfg.learning_rate,
-                weight_decay,
-            )?;
+            let opt = flow_match::optimizer_from_config(cfg, set.vars.clone())?;
             let (total_updates, warmup_updates) =
                 schedule_updates(expert_schedule_micro, accum, expert_warmup);
             experts.push(ExpertState {

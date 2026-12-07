@@ -28,9 +28,8 @@ use candle_gen::gen_core::{
 use candle_gen::train::checkpoint::{checkpoint_filename, file_stem};
 use candle_gen::train::dataset::{bucket_edges, canvas_image_tensor, decode_rgb, image_canvas};
 use candle_gen::train::flow_match::{
-    self, combine_terms, effective_weight_decay, noise_seed, prepared_subject_mask_weight,
-    sample_noise, step_sample, step_terms, weighted_velocity_loss, AuxDriver, AuxStep, StepLosses,
-    StepSample,
+    self, combine_terms, noise_seed, prepared_subject_mask_weight, sample_noise, step_sample,
+    step_terms, weighted_velocity_loss, AuxDriver, AuxStep, StepLosses, StepSample,
 };
 use candle_gen::train::lora::{
     adapter_optimizer_step, build_lokr_targets, build_lora_targets, save_lokr, save_lora_peft,
@@ -717,12 +716,7 @@ impl KolorsTrainer {
         drop(contexts);
         let schedule = AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END);
         let accum = cfg.gradient_accumulation.max(1);
-        let mut optimizer = TrainOptimizer::from_config(
-            &cfg.optimizer,
-            set.vars.clone(),
-            cfg.learning_rate,
-            effective_weight_decay(cfg),
-        )?;
+        let mut optimizer = flow_match::optimizer_from_config(cfg, set.vars.clone())?;
         let (updates, warmup) = schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);
         let mut accumulated = None;
         let mut update = 0;

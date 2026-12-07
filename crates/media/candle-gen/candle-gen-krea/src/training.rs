@@ -791,7 +791,7 @@ impl FlowMatchTrainer for KreaTrainer {
         let compute_dtype = flow_match::parse_compute_dtype(&req.config.train_dtype);
         let dit_cfg = Krea2Config::from_snapshot(&self.root)?;
         let dit_w = Weights::from_dir(&self.root.join("transformer"), device, compute_dtype)?;
-        let base_is_packed = dit_w.packed().is_some();
+        let base_is_packed = dit_w.packed().is_some() || dit_w.has_stored_ggml();
         let qlora = gen_core_train::validate_qlora_request(LABEL, base_is_packed, &req.config)
             .map_err(|e| CandleError::Msg(e.to_string()))?;
         if base_is_packed && !self.allow_quantized_base {

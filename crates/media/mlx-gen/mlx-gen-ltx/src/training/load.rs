@@ -51,10 +51,18 @@ pub(super) fn load_weights_23(spec: &LoadSpec) -> Result<LtxTrainer> {
 pub fn load_trainer_25(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
     gen_core_train::validate_qlora_load_quant(MODEL_25_ID, spec)
         .map_err(|e| mlx_gen::Error::Msg(e.to_string()))?;
-    snapshot_root_25(spec)?;
+    let root = snapshot_root_25(spec)?;
+    let is_q8 = SplitModel::from_model_dir(root)
+        .ok()
+        .is_some_and(|split| split.quantized && split.bits == 8);
+    let floors: mlx_gen::train::lazy::ValidateFloors = if is_q8 {
+        validate_floors_25_q8
+    } else {
+        validate_floors
+    };
     Ok(Box::new(mlx_gen::train::lazy::LazyTrainer::new(
         trainer_descriptor_25(),
-        validate_floors,
+        floors,
         {
             let spec = spec.clone();
             move || load_weights_25(&spec)
@@ -140,6 +148,7 @@ pub(super) fn load_weights_25(spec: &LoadSpec) -> Result<LtxTrainer> {
             transformer_path,
         )),
         cfg,
+        is_ltx25_q8: split.bits == 8,
     })
 }
 
@@ -213,5 +222,6 @@ pub(super) fn load_trainer_from_dir(
             transformer_path,
         )),
         cfg,
+        is_ltx25_q8: false,
     })
 }

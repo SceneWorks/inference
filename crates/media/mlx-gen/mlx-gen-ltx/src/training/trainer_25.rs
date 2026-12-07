@@ -144,13 +144,7 @@ impl LtxTrainer {
         // still bounds all six attention score graphs while preserving the full AV forward.
         transformer.set_sdpa_checkpoint(true);
 
-        let weight_decay = if cfg.optimizer.eq_ignore_ascii_case("adam") {
-            0.0
-        } else {
-            cfg.weight_decay
-        };
-        let mut optimizer =
-            TrainOptimizer::from_config(&cfg.optimizer, cfg.learning_rate, weight_decay)?;
+        let mut optimizer = mlx_gen::train::trainer_loop::adapter_optimizer(cfg)?;
         let accumulation = cfg.gradient_accumulation.max(1);
         let (total_updates, warmup_updates) =
             schedule_updates(cfg.steps, accumulation, cfg.lr_warmup_steps);

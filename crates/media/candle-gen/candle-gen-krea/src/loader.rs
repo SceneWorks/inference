@@ -1274,6 +1274,19 @@ impl Weights {
         self.packed
     }
 
+    /// Whether any un-overlaid tensor in this weight set is a Candle-native stored GGML block
+    /// (`SW-7285` / `SW-7436`). Header-only scan (zero tensor reads).
+    pub(crate) fn has_stored_ggml(&self) -> bool {
+        self.st.tensors().iter().any(|(name, view)| {
+            !self.overlay.contains_key(name.as_str())
+                && self.planned(name.as_str()).is_none()
+                && DType::try_from(view.dtype())
+                    .ok()
+                    .and_then(|dt| stored_block_geometry(dt, view.shape()))
+                    .is_some()
+        })
+    }
+
     /// The stored-GGML geometry of tensor `key` (SW-7285 Candle-native tier: `U8 [rows, cols / 32,
     /// block_bytes]`), read from the safetensors **header** only. `None` for an overlaid (merged,
     /// dense) key, a codec-planned key (its stored dtype is the codec's, never a GGML block), and

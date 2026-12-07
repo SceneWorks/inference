@@ -97,13 +97,13 @@ use candle_gen::train::checkpoint::{
 };
 use candle_gen::train::dataset::bucket_edges;
 use candle_gen::train::flow_match::{
-    self, apply_update, create_output_dir, effective_weight_decay, item_major_schedule,
-    request_fingerprint, sample_seed, save_adapter, validate_flow_match_request,
+    self, apply_update, create_output_dir, item_major_schedule, request_fingerprint, sample_seed,
+    save_adapter, validate_flow_match_request,
 };
 use candle_gen::train::lora::{
     build_adapt_lokr_targets_peft, build_adapt_lora_targets, factorization, AdaptLoraHost, LoraSet,
 };
-use candle_gen::train::optim::{accumulate_grads, TrainOptimizer};
+use candle_gen::train::optim::accumulate_grads;
 use candle_gen::train::schedule::schedule_updates;
 use candle_gen::{CandleError as Error, Result};
 
@@ -973,12 +973,7 @@ impl MiniMaxH3ImageTrainer {
             };
         }
 
-        let mut opt = TrainOptimizer::from_config(
-            &cfg.optimizer,
-            set.vars.clone(),
-            cfg.learning_rate,
-            effective_weight_decay(cfg),
-        )?;
+        let mut opt = candle_gen::train::flow_match::optimizer_from_config(cfg, set.vars.clone())?;
         let accum = cfg.gradient_accumulation.max(1);
         let (total_updates, warmup_updates) =
             schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);

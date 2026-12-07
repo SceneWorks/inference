@@ -2177,6 +2177,19 @@ impl AdaptLinear {
         })
     }
 
+    /// Tensor IDs `(down_id, up_id)` of every attached trainable LoRA residual (`SW-7436`).
+    /// Used by host-swap / QLoRA verification to assert `Var::id()` identity without running a
+    /// forward or backward pass.
+    pub fn trainable_lora_ids(&self) -> Vec<(candle_core::TensorId, candle_core::TensorId)> {
+        self.adapters
+            .iter()
+            .filter_map(|a| match a {
+                Adapter::TrainableLora { down, up, .. } => Some((down.id(), up.id())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether all attached trainable adapters are currently frozen (detached for graph-free preview).
     pub fn is_trainable_frozen(&self) -> bool {
         let mut found = false;

@@ -109,16 +109,18 @@ use candle_gen::train::checkpoint::{
 };
 use candle_gen::train::dataset::{bucket_edges, canvas_image_tensor, image_canvas};
 use candle_gen::train::flow_match::{
-    self, apply_update, combine_terms, create_output_dir, effective_weight_decay,
-    prepared_subject_mask_weight, request_fingerprint, sample_seed, save_adapter, step_sample,
-    step_terms, validate_flow_match_request, weighted_velocity_loss, AuxDriver, AuxStep,
-    StepLosses, StepSample,
+    self, apply_update, combine_terms, create_output_dir, prepared_subject_mask_weight,
+    request_fingerprint, sample_seed, save_adapter, step_sample, step_terms,
+    validate_flow_match_request, weighted_velocity_loss, AuxDriver, AuxStep, StepLosses,
+    StepSample,
 };
 use candle_gen::train::gradient_checkpoint::{checkpointed_backward_with_input_grad, Segment};
 use candle_gen::train::lora::{
     build_adapt_lokr_targets_peft, build_adapt_lora_targets, factorization, AdaptLoraHost, LoraSet,
 };
-use candle_gen::train::optim::{accumulate_grads, TrainOptimizer};
+use candle_gen::train::optim::accumulate_grads;
+#[cfg(test)]
+use candle_gen::train::optim::TrainOptimizer;
 use candle_gen::train::perceptual::{Parameterization, PerceptualPath};
 use candle_gen::train::schedule::schedule_updates;
 use candle_gen::train::tae::TinyDecoderSpec;
@@ -2529,12 +2531,7 @@ impl QwenImage21Trainer {
 
         // --- adapter targets (LoRA or LoKr) + optimizer ---
         let set = install_adapters(&mut dit, &target_paths, cfg, &device)?;
-        let mut opt = TrainOptimizer::from_config(
-            &cfg.optimizer,
-            set.vars.clone(),
-            cfg.learning_rate,
-            effective_weight_decay(cfg),
-        )?;
+        let mut opt = flow_match::optimizer_from_config(cfg, set.vars.clone())?;
         let accum = cfg.gradient_accumulation.max(1);
         let (total_updates, warmup_updates) =
             schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);

@@ -1866,7 +1866,8 @@ impl Trainer for LtxTrainer {
     }
 
     fn validate(&self, req: &TrainingRequest) -> gen_core::Result<()> {
-        if matches!(self.route, TrainingRoute::Ltx25 { .. }) {
+        if let TrainingRoute::Ltx25 { tier, .. } = &self.route {
+            validate_ltx25_tier_qlora(tier.manifest().quant.bits, &req.config)?;
             // The weights-free 2.5 preflight runs the specific LTX-2.5 refusals (subject mask, the
             // video-less depth workflows) and THEN the technique floor (epic 2123 E3), as the MLX
             // trainer does — the 2.5 reason wins over the generic "not supported" one.
@@ -2074,6 +2075,15 @@ fn tier(root: &std::path::Path, gemma_override: Option<&std::path::Path>) -> Res
             root.display()
         ))
     })
+}
+
+/// Enforce explicit `qlora_quantized_base = true` on LTX-2.5 Dev/q8 (`bits == 8`) while keeping
+/// the legacy Dev/q4 (`bits == 4`) route backwards-compatible by default (`SW-7436`).
+fn validate_ltx25_tier_qlora(bits: usize, cfg: &TrainingConfig) -> gen_core::Result<()> {
+    if bits == 8 {
+        gen_core_train::validate_qlora_request(MODEL_25_ID, true, cfg)?;
+    }
+    Ok(())
 }
 
 /// Validate the complete packed 2.5 tier and locate its independently packaged connector.  The
@@ -5457,6 +5467,17 @@ mod tests {
             "LTX-2.5 Q8 must stay refused without explicit allow_quantized_base"
         );
         validate_ltx25_dev_manifest(&q8, true).unwrap();
+
+        // SW-7436: LTX-2.5 Dev/q8 validate/train requires explicit qlora_quantized_base = true,
+        // while Dev/q4 stays backwards-compatible by default.
+        let default_cfg = TrainingConfig::default();
+        assert!(validate_ltx25_tier_qlora(4, &default_cfg).is_ok());
+        assert!(validate_ltx25_tier_qlora(8, &default_cfg).is_err());
+        let opt_in_cfg = TrainingConfig {
+            qlora_quantized_base: true,
+            ..Default::default()
+        };
+        assert!(validate_ltx25_tier_qlora(8, &opt_in_cfg).is_ok());
     }
 
     /// sc-24161: the LTX-2.5 weights-free preflight keeps the shared floors' typed variant — an

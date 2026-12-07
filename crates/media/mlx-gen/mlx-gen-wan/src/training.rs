@@ -720,11 +720,6 @@ impl WanMoeTrainer {
             lt == "mae" || lt == "l1"
         };
         let accum = cfg.gradient_accumulation.max(1);
-        let weight_decay = if cfg.optimizer.eq_ignore_ascii_case("adam") {
-            0.0
-        } else {
-            cfg.weight_decay
-        };
 
         // sc-4942 — gradient checkpointing (opt-in via the SceneWorks toggle). Block-checkpoint only the
         // LoRA path (LoKr reconstructs a Kronecker delta — the dense path handles it, matching the image
@@ -768,7 +763,7 @@ impl WanMoeTrainer {
             let expert_micro = (cfg.steps / n_experts as u32).max(1);
             let (total_updates, warmup_updates) =
                 schedule_updates(expert_micro, accum, cfg.lr_warmup_steps);
-            let opt = TrainOptimizer::from_config(&cfg.optimizer, cfg.learning_rate, weight_decay)?;
+            let opt = mlx_gen::train::trainer_loop::adapter_optimizer(cfg)?;
             states.push(ExpertState {
                 suffix,
                 band,

@@ -392,7 +392,10 @@ fn build_trainable_dit(
 ) -> Result<ZImageTransformer2DModel> {
     let vb = flow_match::component_vb(root, "transformer", device, dtype, LABEL)?;
     let base_is_packed = vb.contains_tensor("layers.0.attention.to_q.scales")
-        || vb.contains_tensor("all_x_embedder.2-1.scales");
+        || vb.contains_tensor("all_x_embedder.2-1.scales")
+        || candle_gen::quant::stored_ggml::stored_ggml_vb(&vb, "layers.0.attention.to_q")?
+            .is_some()
+        || candle_gen::quant::stored_ggml::stored_ggml_vb(&vb, "all_x_embedder.2-1")?.is_some();
     let qlora = gen_core_train::validate_qlora_request(LABEL, base_is_packed, &req.config)
         .map_err(|e| CandleError::Msg(e.to_string()))?;
     if base_is_packed && !allow_quantized_base {

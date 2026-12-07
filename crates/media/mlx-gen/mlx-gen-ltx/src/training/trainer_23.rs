@@ -249,13 +249,7 @@ impl LtxTrainer {
         // block recompute already covers attention; nesting would recompute it twice for no win).
         transformer.set_sdpa_checkpoint(!use_checkpoint);
 
-        // AdamW with wd=0 is identical to Adam, so the one optimizer covers both choices.
-        let weight_decay = if cfg.optimizer.eq_ignore_ascii_case("adam") {
-            0.0
-        } else {
-            cfg.weight_decay
-        };
-        let mut opt = TrainOptimizer::from_config(&cfg.optimizer, cfg.learning_rate, weight_decay)?;
+        let mut opt = mlx_gen::train::trainer_loop::adapter_optimizer(cfg)?;
 
         let accum = cfg.gradient_accumulation.max(1);
         let (total_updates, warmup_updates) =

@@ -637,6 +637,10 @@ impl Linear {
                     }
                     *device = Device::Cpu;
                 }
+                // `self.adapted` for `Base::Ggml` is `AdaptLinear::for_external_base` holding only
+                // device-resident trainable LoRA `Var`s; do NOT call `offload_frozen_base_to_host()`
+                // on it (cross-device `migrate_frozen_base` is refused on `Base::External`).
+                return Ok(());
             }
             _ => {}
         }
@@ -681,10 +685,10 @@ impl Linear {
                         q.shape().clone(),
                     )?)
                 };
-                let adapted = match &self.adapted {
-                    Some(a) => Some(a.copy_base_to_device(device)?),
-                    None => None,
-                };
+                // Clone the external-base adapter directly so trainable LoRA `Var` storage stays
+                // shared on `device` with identical `Var::id()` without calling
+                // `AdaptLinear::migrate_frozen_base`.
+                let adapted = self.adapted.clone();
                 Ok(Self {
                     base: Base::Ggml {
                         matmul: QMatMul::QTensor(q_dev),
@@ -1940,6 +1944,106 @@ mod sw6129_adaln_route_tests {
                 let b = layernorm_modulation(&x, &shared.0, &shared.1).unwrap();
                 Tensor::cat(&[&a, &b], 0).unwrap()
             },
+        );
+    }
+}
+
+/// SW-7436: QLoRA 1-block-window host offload / device restage on `Base::Ggml` +
+/// `AdaptLinear::for_external_base` must preserve `Var::id()` and never call
+/// `AdaptLinear::migrate_frozen_base` on the external adapter.
+#[cfg(test)]
+mod sw7436_qlora_ggml_swap_tests {
+    use super::*;
+    use candle_gen::candle_core::quantized::{GgmlDType, QTensor};
+    use candle_gen::candle_core::Var;
+    use gen_core_flux3::artifacts::NativeDitStorage;
+
+    #[test]
+    fn ggml_external_adapter_swap_preserves_var_ids_without_external_migration() {
+        let dev = Device::Cpu;
+        let dense = Tensor::zeros((4, 32), DType::F32, &dev).unwrap();
+        let qt = QTensor::quantize(&dense, GgmlDType::Q8_0).unwrap();
+        let mut linear =
+            Linear::from_packed_qtensor(qt, NativeDitStorage::GgmlQ8_0, DType::F32).unwrap();
+
+        let down = Var::zeros((2, 32), DType::F32, &dev).unwrap();
+        let up = Var::zeros((4, 2), DType::F32, &dev).unwrap();
+        let expected_ids = vec![(down.as_tensor().id(), up.as_tensor().id())];
+        linear
+            .push_trainable_lora_with_qlora(
+                down.as_tensor().clone(),
+                up.as_tensor().clone(),
+                1.0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            linear
+                .adapted
+                .as_ref()
+                .and_then(|a| a.external_base_compute_dtype()),
+            Some(DType::F32)
+        );
+        let bytes_before = linear.base_weight_bytes();
+        assert!(bytes_before > 0);
+
+        linear.offload_frozen_base_to_host().unwrap();
+        assert_eq!(
+            linear.adapted.as_ref().unwrap().trainable_lora_ids(),
+            expected_ids
+        );
+        let staged = linear.copy_base_to_device(&dev).unwrap();
+        assert_eq!(staged.base_weight_bytes(), bytes_before);
+        assert_eq!(
+            staged.adapted.as_ref().unwrap().trainable_lora_ids(),
+            expected_ids
+        );
+    }
+
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    #[test]
+    fn ggml_external_adapter_skips_migrate_frozen_base_across_devices() {
+        let accel = {
+            #[cfg(feature = "cuda")]
+            {
+                Device::new_cuda(0).ok()
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "metal"))]
+            {
+                Device::new_metal(0).ok()
+            }
+        };
+        let Some(accel) = accel else {
+            return;
+        };
+        let dense = Tensor::zeros((4, 32), DType::F32, &Device::Cpu).unwrap();
+        let qt = QTensor::quantize(&dense, GgmlDType::Q8_0).unwrap();
+        let mut linear =
+            Linear::from_packed_qtensor(qt, NativeDitStorage::GgmlQ8_0, DType::F32).unwrap();
+
+        let down = Var::zeros((2, 32), DType::F32, &accel).unwrap();
+        let up = Var::zeros((4, 2), DType::F32, &accel).unwrap();
+        let expected_ids = vec![(down.as_tensor().id(), up.as_tensor().id())];
+        let mut ext =
+            candle_gen::quant::AdaptLinear::for_external_base(32, 4, DType::F32, &accel).unwrap();
+        ext.push_trainable_lora(down.as_tensor().clone(), up.as_tensor().clone(), 1.0);
+        // Sanity check: calling migrate_frozen_base directly on `Base::External { device: accel }`
+        // toward CPU MUST refuse.
+        assert!(ext.offload_frozen_base_to_host().is_err());
+        assert!(ext.copy_base_to_device(&Device::Cpu).is_err());
+        linear.adapted = Some(ext);
+
+        // `Linear::offload_frozen_base_to_host` and `Linear::copy_base_to_device` must NOT call
+        // `migrate_frozen_base` on the external adapter and must preserve `Var::id()`.
+        linear.offload_frozen_base_to_host().unwrap();
+        assert_eq!(
+            linear.adapted.as_ref().unwrap().trainable_lora_ids(),
+            expected_ids
+        );
+        let staged_cpu = linear.copy_base_to_device(&Device::Cpu).unwrap();
+        assert_eq!(
+            staged_cpu.adapted.as_ref().unwrap().trainable_lora_ids(),
+            expected_ids
         );
     }
 }

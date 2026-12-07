@@ -18,7 +18,7 @@ use candle_gen::train::flow_match::{
     validate_flow_match_request, weighted_velocity_loss, AuxDriver, AuxStep, StepLosses,
 };
 use candle_gen::train::lora::{build_adapt_lokr_targets, build_adapt_lora_targets, AdaptLoraHost};
-use candle_gen::train::optim::{accumulate_grads, TrainOptimizer};
+use candle_gen::train::optim::accumulate_grads;
 use candle_gen::train::perceptual::{Parameterization, PerceptualPath};
 use candle_gen::train::schedule::schedule_updates;
 use candle_gen::train::taehv::TaehvConfig;
@@ -672,13 +672,7 @@ impl AnimaTrainer {
             dit.offload_blocks_to_host()?;
         }
         let accum = cfg.gradient_accumulation.max(1);
-        let weight_decay = flow_match::effective_weight_decay(cfg);
-        let mut opt = TrainOptimizer::from_config(
-            &cfg.optimizer,
-            set.vars.clone(),
-            cfg.learning_rate,
-            weight_decay,
-        )?;
+        let mut opt = flow_match::optimizer_from_config(cfg, set.vars.clone())?;
         let (total_updates, warmup_updates) =
             schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);
         let mut accumulated = None;

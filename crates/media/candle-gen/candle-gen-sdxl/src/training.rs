@@ -1154,18 +1154,8 @@ impl SdxlTrainer {
         // --- scheduler + optimizer + schedule ---
         let scheduler = DDIMSchedulerConfig::default().build(NUM_TRAIN_TIMESTEPS)?;
         let mae = matches!(cfg.loss_type.to_ascii_lowercase().as_str(), "mae" | "l1");
-        // AdamW with wd=0 ≡ Adam, so the one optimizer covers both choices.
-        let weight_decay = if cfg.optimizer.eq_ignore_ascii_case("adam") {
-            0.0
-        } else {
-            cfg.weight_decay
-        };
-        let mut opt = TrainOptimizer::from_config(
-            &cfg.optimizer,
-            lora_set.vars.clone(),
-            cfg.learning_rate,
-            weight_decay,
-        )?;
+        let mut opt =
+            candle_gen::train::flow_match::optimizer_from_config(cfg, lora_set.vars.clone())?;
         let accum = cfg.gradient_accumulation.max(1);
         let (total_updates, warmup_updates) =
             schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);

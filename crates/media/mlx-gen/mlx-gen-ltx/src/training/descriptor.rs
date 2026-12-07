@@ -295,3 +295,13 @@ pub(super) fn validate_floors(
     }
     Ok(())
 }
+
+/// Weights-free validate floor for LTX-2.5 Dev/q8 (`bits == 8`, `SW-7436`): enforces explicit
+/// `qlora_quantized_base = true` in `validate`/`train` while keeping Dev/q4 backwards-compatible.
+pub(super) fn validate_floors_25_q8(
+    descriptor: &TrainerDescriptor,
+    req: &TrainingRequest,
+) -> gen_core::Result<()> {
+    gen_core_train::validate_qlora_request(MODEL_25_ID, true, &req.config)?;
+    validate_floors(descriptor, req)
+}

@@ -89,14 +89,21 @@ pub fn adapter_stem(file_name: &str, fallback: &str) -> String {
 }
 
 /// The configured optimizer. AdamW with `weight_decay = 0` is Adam, so one optimizer covers both
-/// choices: an `adam` request trains with no weight decay.
+/// choices: an `adam` request trains with no weight decay. Honors `cfg.optimizer_precision`
+/// (`Fp32` default; explicit `Int8` selects 8-bit AdamW, `SW-7436`).
 pub fn adapter_optimizer(cfg: &TrainingConfig) -> Result<TrainOptimizer> {
     let weight_decay = if cfg.optimizer.eq_ignore_ascii_case("adam") {
         0.0
     } else {
         cfg.weight_decay
     };
-    TrainOptimizer::from_config(&cfg.optimizer, cfg.learning_rate, weight_decay)
+    let precision = gen_core_train::optimizer_precision_from_config(cfg)?;
+    TrainOptimizer::from_config_with_precision(
+        &cfg.optimizer,
+        cfg.learning_rate,
+        weight_decay,
+        precision,
+    )
 }
 
 /// Build the trainable adapter over `target_paths` on `host` — LoRA or LoKr per
@@ -974,5 +981,25 @@ mod tests {
         assert!(matches!(err, Error::Canceled));
         assert!(family.steps.is_empty());
         assert_eq!(family.finals, 0);
+    }
+
+    #[test]
+    fn adapter_optimizer_honors_optimizer_precision_opt_in() {
+        let fp32 = adapter_optimizer(&TrainingConfig::default()).unwrap();
+        assert!(matches!(fp32, TrainOptimizer::AdamW { .. }));
+
+        let int8_cfg = TrainingConfig {
+            optimizer_precision: gen_core::train::OptimizerPrecision::Int8,
+            ..Default::default()
+        };
+        let int8 = adapter_optimizer(&int8_cfg).unwrap();
+        assert!(matches!(int8, TrainOptimizer::AdamW8Bit(_)));
+
+        let prodigy_int8 = TrainingConfig {
+            optimizer: "prodigy".into(),
+            optimizer_precision: gen_core::train::OptimizerPrecision::Int8,
+            ..Default::default()
+        };
+        assert!(adapter_optimizer(&prodigy_int8).is_err());
     }
 }

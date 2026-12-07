@@ -669,3 +669,47 @@ fn weights_free_preflight_rejects_default_and_missing_bundle_requests() {
         .to_string();
     assert!(full_error.contains("full_finetune"), "{full_error}");
 }
+
+#[test]
+fn opt9_ltx25_q8_validate_requires_qlora_opt_in_while_q4_stays_backwards_compatible() {
+    let dir_q8 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir_q8.path().join("split_model.json"),
+        r#"{"quantized": true, "quantization_bits": 8, "quantization_group_size": 64}"#,
+    )
+    .unwrap();
+    let spec_q8 = mlx_gen::LoadSpec::new(mlx_gen::WeightsSource::Dir(dir_q8.path().to_path_buf()))
+        .with_allow_quantized_base(true);
+    let trainer_q8 = super::load_trainer_25(&spec_q8).unwrap();
+    let req_default = request(1);
+    let err = trainer_q8.validate(&req_default).unwrap_err().to_string();
+    assert!(
+        err.contains("qlora_quantized_base"),
+        "LTX-2.5 q8 validate must refuse without qlora_quantized_base=true, got: {err}"
+    );
+
+    // With qlora_quantized_base = true, the QLoRA gate passes and validation proceeds to normal
+    // LTX-2.5 workflow validation.
+    let mut req_qlora = request(1);
+    req_qlora.config.qlora_quantized_base = true;
+    let err = trainer_q8.validate(&req_qlora).unwrap_err().to_string();
+    assert!(
+        err.contains("ltxWorkflow"),
+        "LTX-2.5 q8 with qlora_quantized_base=true must pass QLoRA gate into workflow validation, got: {err}"
+    );
+
+    // Legacy LTX-2.5 q4 stays backwards-compatible without qlora_quantized_base=true.
+    let dir_q4 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir_q4.path().join("split_model.json"),
+        r#"{"quantized": true, "quantization_bits": 4, "quantization_group_size": 64}"#,
+    )
+    .unwrap();
+    let spec_q4 = mlx_gen::LoadSpec::new(mlx_gen::WeightsSource::Dir(dir_q4.path().to_path_buf()));
+    let trainer_q4 = super::load_trainer_25(&spec_q4).unwrap();
+    let err_q4 = trainer_q4.validate(&req_default).unwrap_err().to_string();
+    assert!(
+        err_q4.contains("ltxWorkflow"),
+        "LTX-2.5 q4 must remain backwards-compatible without qlora_quantized_base=true, got: {err_q4}"
+    );
+}
