@@ -272,6 +272,7 @@ impl QwenImage21TextEncoder {
                 cfg.mrope_section[2] as i32,
             ]),
             gemma4: None,
+            stored_overrides: Default::default(),
         };
         let policy = TapPolicy::new(TapLayers::Final)
             .with_final_norm(FinalNormPolicy::None)

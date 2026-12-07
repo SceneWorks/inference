@@ -1838,6 +1838,7 @@ fn text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes() {
         yarn: None,
         mrope_section: None,
         gemma4: None,
+        quantization_overrides: Default::default(),
         activation_role: ActivationRole::LlmDecode,
     };
     let pure_policy = TapPolicy::new(TapLayers::Final)

@@ -94,6 +94,7 @@ impl QwenTextEncoderConfig {
             yarn: None,
             mrope_section: Some([16, 24, 24]),
             gemma4: None,
+            quantization_overrides: Default::default(),
             activation_role: ActivationRole::LlmDecode,
         }
     }

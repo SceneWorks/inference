@@ -174,6 +174,7 @@ path,
                 self.mrope_section[2] as i32,
             ]),
             gemma4: None,
+            quantization_overrides: Default::default(),
             activation_role: ActivationRole::LlmDecode,
         }
     }

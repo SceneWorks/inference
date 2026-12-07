@@ -128,6 +128,7 @@ fn z_image_model_config(cfg: &ZTextEncoderConfig) -> ModelConfig {
         yarn: None,
         mrope_section: None,
         gemma4: None,
+        quantization_overrides: Default::default(),
         activation_role: ActivationRole::LlmDecode,
     }
 }

@@ -130,6 +130,7 @@ impl GemmaConfig {
             yarn: None,
             mrope_section: None,
             gemma4: Some(Box::new(table)),
+            quantization_overrides: Default::default(),
             activation_role: ActivationRole::LtxTextEncoder,
         }
     }
