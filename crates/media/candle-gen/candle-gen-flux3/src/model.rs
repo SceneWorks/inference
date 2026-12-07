@@ -756,18 +756,7 @@ impl Flux3Klein {
     ) -> Result<GenerationReport> {
         self.validate_impl(req)?;
         // Validate all originals/geometry before PUP, text encoding, or heavy GPU work.
-        let originals = references::request_images(req)?;
-        let prepared: Option<PreparedReferences> = if originals.is_empty() {
-            None
-        } else {
-            Some(references::prepare_borrowed(
-                &originals
-                    .iter()
-                    .map(|image| image.as_ref())
-                    .collect::<Vec<_>>(),
-                references::request_output(req),
-            )?)
-        };
+        let prepared: Option<PreparedReferences> = references::prepare_request(req)?;
         let images = if stage_residency_for(&self.spec, req) {
             self.staged_images(req, prepared.as_ref(), on_progress)?
         } else {

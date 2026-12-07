@@ -808,7 +808,7 @@ impl Capabilities {
                     "{id}: flux3_layout is supported only by FLUX 3; remove the layout controls"
                 )));
             }
-            if flux3.reference_output.is_some()
+            if (flux3.reference_output.is_some() || flux3.reference_fit.is_some())
                 && !self.supports_family_extension(FamilyExtensionKind::Flux3)
             {
                 return Err(Error::Unsupported(format!(
