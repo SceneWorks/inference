@@ -102,11 +102,24 @@ impl TrainingGraph {
     /// `initial_down` must provide every target's Gaussian-initialized A tensor; B is zero.
     /// Passing explicit initialization makes RNG state a trainer-owned/resumable input.
     pub fn new(
+        dit: Flux3Dit,
+        rank: usize,
+        alpha: f64,
+        targets: &[String],
+        initial_down: BTreeMap<String, Tensor>,
+    ) -> Result<Self> {
+        Self::new_with_qlora(dit, rank, alpha, targets, initial_down, false)
+    }
+
+    /// [`Self::new`] with explicit QLoRA opt-in (`SW-7436`) allowing frozen packed GGML Q4/Q8 base
+    /// projections alongside FP32 trainable LoRA adapter factors.
+    pub fn new_with_qlora(
         mut dit: Flux3Dit,
         rank: usize,
         alpha: f64,
         targets: &[String],
         mut initial_down: BTreeMap<String, Tensor>,
+        allow_quantized_base: bool,
     ) -> Result<Self> {
         if rank == 0 || !alpha.is_finite() || alpha <= 0.0 {
             return Err(CandleError::Unsupported(
@@ -142,11 +155,12 @@ impl TrainingGraph {
             factors.push(LoraFactors { target, down, up });
         }
         for factor in &factors {
-            dit.install_trainable_lora(
+            dit.install_trainable_lora_with_qlora(
                 &factor.target.native,
                 factor.down.as_tensor().clone(),
                 factor.up.as_tensor().clone(),
                 scale,
+                allow_quantized_base,
             )?;
         }
         if candle_gen::train::policy::projection_enabled() {
@@ -594,5 +608,252 @@ mod tests {
         let got = gradient.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert!(got.iter().any(|g| g.abs() > 1e-4));
         // Independent CPU PyTorch analytical fixture is compared in the integration oracle.
+    }
+
+    #[test]
+    fn opt9_flux3_qlora_packed_ggml_q4_and_q8_converges_swaps_and_exports_lora() {
+        use std::collections::BTreeMap;
+        use std::path::Path;
+
+        use candle_gen::candle_core::DType;
+        use candle_gen::gen_core::CancelFlag;
+        use candle_gen::train::optim::TrainOptimizer;
+        use gen_core_flux3::artifacts::NativeDitStorage;
+        use gen_core_flux3::native_convert::ConversionSource;
+        use gen_core_flux3::training::{lora_targets, ResumeIdentity};
+        use gen_core_flux3::DIT_WEIGHTS_FILE;
+
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-flux3/tests/fixtures");
+        let base_fixture = fixtures_dir.join("tiny-base-snapshot");
+        let aux_fixture = fixtures_dir.join("tiny-snapshot");
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("source");
+        std::fs::create_dir_all(src_dir.join("text_encoder")).unwrap();
+        for entry in ["config.json", "model.safetensors"] {
+            std::fs::copy(base_fixture.join(entry), src_dir.join(entry)).unwrap();
+        }
+        std::fs::copy(
+            aux_fixture.join("ae.safetensors"),
+            src_dir.join("ae.safetensors"),
+        )
+        .unwrap();
+        for entry in std::fs::read_dir(aux_fixture.join("text_encoder")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(
+                entry.path(),
+                src_dir.join("text_encoder").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        std::fs::write(src_dir.join("LICENSE.md"), b"license").unwrap();
+        std::fs::write(src_dir.join("NOTICE.md"), b"notice").unwrap();
+
+        let source = ConversionSource {
+            root: src_dir.clone(),
+            repository: gen_core_flux3::BASE_WEIGHTS_REPO.into(),
+            revision: gen_core_flux3::BASE_WEIGHTS_REVISION.into(),
+        };
+        let cfg = gen_core_flux3::resolve_checkpoint(&src_dir).unwrap();
+        let targets = lora_targets(&cfg.dit, &[]).unwrap();
+
+        let make_initial = |rank: usize| -> BTreeMap<String, Tensor> {
+            targets
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let vals: Vec<f32> = (0..rank * t.input)
+                        .map(|j| (((i * 31 + j * 17) as f32).sin()) * 0.1)
+                        .collect();
+                    (
+                        t.native.clone(),
+                        Tensor::from_vec(vals, (rank, t.input), &Device::Cpu).unwrap(),
+                    )
+                })
+                .collect()
+        };
+
+        for (tag, storage) in [
+            ("q4", NativeDitStorage::GgmlQ4_1),
+            ("q8", NativeDitStorage::GgmlQ8_0),
+        ] {
+            let packed_dir = tmp.path().join(format!("packed-{tag}"));
+            crate::convert::convert_ggml(&source, storage, &packed_dir, &CancelFlag::new())
+                .unwrap();
+
+            // Default TrainingGraph::new MUST refuse packed GGML base.
+            let dit_refused = crate::Flux3Dit::load_with_storage(
+                &packed_dir.join(DIT_WEIGHTS_FILE),
+                &cfg.dit,
+                DType::F32,
+                &Device::Cpu,
+                storage,
+            )
+            .unwrap();
+            assert!(
+                super::TrainingGraph::new(dit_refused, 4, 4.0, &[], make_initial(4)).is_err(),
+                "{tag}: default TrainingGraph::new must refuse packed GGML base"
+            );
+
+            // Explicit opt-in TrainingGraph::new_with_qlora(..., true) admits packed Q4/Q8.
+            let dit = crate::Flux3Dit::load_with_storage(
+                &packed_dir.join(DIT_WEIGHTS_FILE),
+                &cfg.dit,
+                DType::F32,
+                &Device::Cpu,
+                storage,
+            )
+            .unwrap();
+            let mut graph =
+                super::TrainingGraph::new_with_qlora(dit, 4, 4.0, &[], make_initial(4), true)
+                    .unwrap();
+            assert!(
+                graph.block_weight_bytes().iter().all(|&b| b > 0),
+                "{tag}: packed GGML blocks must report non-zero base weight bytes"
+            );
+
+            let image = Tensor::from_vec(
+                (0..4 * cfg.dit.image_in_channels)
+                    .map(|i| ((i as f32) * 0.23).sin() * 0.5)
+                    .collect::<Vec<_>>(),
+                (4, cfg.dit.image_in_channels),
+                &Device::Cpu,
+            )
+            .unwrap();
+            let text = Tensor::from_vec(
+                (0..3 * cfg.dit.text_in_channels)
+                    .map(|i| ((i as f32) * 0.19).cos() * 0.5)
+                    .collect::<Vec<_>>(),
+                (3, cfg.dit.text_in_channels),
+                &Device::Cpu,
+            )
+            .unwrap();
+            let target = Tensor::from_vec(
+                (0..4 * cfg.dit.image_in_channels)
+                    .map(|i| ((i as f32) * 0.41).sin() * 0.25)
+                    .collect::<Vec<_>>(),
+                (4, cfg.dit.image_in_channels),
+                &Device::Cpu,
+            )
+            .unwrap();
+            let image_ids: Vec<[f32; 4]> = (0..4)
+                .map(|i| [0.0, (i / 2) as f32, (i % 2) as f32, 0.0])
+                .collect();
+            let text_ids: Vec<[f32; 4]> = (0..3).map(|i| [0.0, 0.0, 0.0, i as f32]).collect();
+            let make_sample = || crate::SampleTokens {
+                image: &image,
+                image_ids: &image_ids,
+                image_cond: None,
+                text: &text,
+                text_ids: &text_ids,
+                timestep: 0.5,
+                target_timestep: None,
+            };
+
+            let mut opt = TrainOptimizer::from_config("adamw", graph.vars(), 1e-2, 0.0).unwrap();
+            let (first_loss, first_grads) = graph
+                .loss_and_grads(&[make_sample()], &target, 1.0)
+                .unwrap();
+            assert!(first_loss.is_finite(), "{tag}: first loss must be finite");
+            let nonzero_grads = graph
+                .vars()
+                .iter()
+                .filter(|v| {
+                    first_grads
+                        .get(v.as_tensor())
+                        .map(|g| {
+                            let vals = g.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                            assert!(vals.iter().all(|x| x.is_finite()));
+                            vals.iter().any(|x| x.abs() > 0.0)
+                        })
+                        .unwrap_or(false)
+                })
+                .count();
+            assert!(
+                nonzero_grads > 0,
+                "{tag}: QLoRA must produce finite non-zero adapter gradients"
+            );
+            opt.step(&first_grads).unwrap();
+
+            let mut last_loss = first_loss;
+            for _ in 0..8 {
+                let (loss, grads) = graph
+                    .loss_and_grads(&[make_sample()], &target, 1.0)
+                    .unwrap();
+                assert!(loss.is_finite());
+                opt.step(&grads).unwrap();
+                last_loss = loss;
+            }
+            assert!(
+                last_loss < first_loss,
+                "{tag}: QLoRA loss must decrease: first={first_loss} last={last_loss}"
+            );
+
+            // Verify SW-7433 block swap works over packed GGML Q4/Q8 base too.
+            let offloaded = graph.offload_blocks_for_training().unwrap();
+            assert!(offloaded > 0);
+            let (swapped_loss, _) = graph
+                .loss_and_grads_checkpointed(&[make_sample()], &target, 1.0)
+                .unwrap();
+            assert!(swapped_loss.is_finite());
+
+            // Verify portable LoRA safetensors export.
+            let mut factor_shapes = BTreeMap::new();
+            for f in &graph.factors {
+                factor_shapes.insert(
+                    format!("{}.lora_A.weight", f.target.native),
+                    f.down.dims().to_vec(),
+                );
+                factor_shapes.insert(
+                    format!("{}.lora_B.weight", f.target.native),
+                    f.up.dims().to_vec(),
+                );
+            }
+            let identity = ResumeIdentity {
+                base_repo: gen_core_flux3::BASE_WEIGHTS_REPO.into(),
+                base_revision: gen_core_flux3::BASE_WEIGHTS_REVISION.into(),
+                artifacts: BTreeMap::from([("synthetic".into(), "a".repeat(64))]),
+                dataset: "b".repeat(64),
+                preprocessing: "c".repeat(64),
+                factors: factor_shapes,
+                configuration: BTreeMap::from([
+                    ("optimizer".into(), "adamw".into()),
+                    ("learning_rate".into(), "0.01".into()),
+                    ("rank".into(), "4".into()),
+                    ("alpha".into(), "4".into()),
+                    ("scaling".into(), "alpha/rank".into()),
+                    ("precision".into(), "f32".into()),
+                    ("backend".into(), "candle".into()),
+                    ("scheduler".into(), "constant".into()),
+                    ("accumulation".into(), "1".into()),
+                    (
+                        "rng".into(),
+                        gen_core_flux3::training::rng::RNG_ALGORITHM.into(),
+                    ),
+                ]),
+            };
+            let out_dir = tmp.path().join(format!("export-{tag}"));
+            let exported = super::checkpoint::export_adapter(
+                &graph,
+                &identity,
+                &out_dir,
+                "qlora.safetensors",
+                &CancelFlag::new(),
+            )
+            .unwrap();
+            let loaded =
+                candle_gen::candle_core::safetensors::load(&exported, &Device::Cpu).unwrap();
+            assert_eq!(loaded.len(), graph.factors.len() * 2);
+            for t in loaded.values() {
+                let vals = t
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                assert!(vals.iter().all(|v| v.is_finite()));
+            }
+        }
     }
 }

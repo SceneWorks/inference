@@ -287,6 +287,7 @@ pub(super) fn validate_floors(
     // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
     gen_core_train::validate_training_techniques(descriptor, req)?;
     gen_core_train::validate_edit_request(descriptor, req)?;
+    let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
     if descriptor.id == MODEL_25_ID {
         validate_ltx25_training_request(req)?;
     } else {

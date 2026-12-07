@@ -433,6 +433,20 @@ fn dev_q4_identity_and_strict_alpha_fail_closed() {
 }
 
 #[test]
+fn opt9_mlx_ltx25_q8_tier_refused_by_default_and_admitted_with_qlora_opt_in() {
+    let q8 = super::SplitModel {
+        quantized: true,
+        bits: 8,
+        group: 64,
+    };
+    assert!(
+        super::ensure_ltx25_training_tier_with_qlora(q8, false).is_err(),
+        "MLX LTX-2.5 Q8 must stay refused without allow_quantized_base"
+    );
+    assert!(super::ensure_ltx25_training_tier_with_qlora(q8, true).is_ok());
+}
+
+#[test]
 fn request_schema_requires_exact_condition_fields_and_tensor_keys() {
     let mut mask = request(1);
     mask.config.model_options.insert(

@@ -2071,6 +2071,15 @@ impl Krea2Transformer {
         self.dtype
     }
 
+    /// Whether the DiT carries a packed Q4/Q8 quantized base (`SW-7436`).
+    pub fn is_quantized(&self) -> bool {
+        self.img_in.is_quantized()
+            || self
+                .blocks
+                .first()
+                .is_some_and(SingleStreamBlock::is_quantized)
+    }
+
     /// Number of single-stream `transformer_blocks` (`num_layers`) — the trainer's gradient-checkpoint
     /// bookkeeping indexes per block.
     pub fn num_blocks(&self) -> usize {

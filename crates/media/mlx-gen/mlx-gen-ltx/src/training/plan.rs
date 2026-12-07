@@ -13,12 +13,25 @@ pub(super) fn ensure_ltx25_training_variant(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn ensure_ltx25_training_tier(split: SplitModel) -> Result<()> {
-    if !split.quantized || split.bits != 4 || split.group != 64 {
+    ensure_ltx25_training_tier_with_qlora(split, false)
+}
+
+pub(super) fn ensure_ltx25_training_tier_with_qlora(
+    split: SplitModel,
+    allow_q8_qlora: bool,
+) -> Result<()> {
+    let bits_ok = split.bits == 4 || (allow_q8_qlora && split.bits == 8);
+    if !split.quantized || !bits_ok || split.group != 64 {
         return Err(format!(
-            "ltx_2_5 trainer requires the dev/q4 tier (quantized=true, bits=4, group=64), got \
+            "ltx_2_5 trainer requires the dev/{} tier (quantized=true, bits={}, group=64), got \
              quantized={}, bits={}, group={}",
-            split.quantized, split.bits, split.group
+            if allow_q8_qlora { "q4|q8" } else { "q4" },
+            if allow_q8_qlora { "4|8" } else { "4" },
+            split.quantized,
+            split.bits,
+            split.group
         )
         .into());
     }

@@ -775,10 +775,11 @@ impl Run {
             OptimizerOffload::None => device.clone(),
             OptimizerOffload::Cpu => Device::Cpu,
         };
-        let mut opt = IrisOptimizer::new_with_offload(
+        let mut opt = IrisOptimizer::new_with_options(
             &plan.optimizer,
             &params,
             plan.optimizer_offload,
+            plan.optimizer_precision,
             |k, nd| full_param_route(k, nd, kind, &cfg_model),
         )?;
         let mut ema = match plan.ema {

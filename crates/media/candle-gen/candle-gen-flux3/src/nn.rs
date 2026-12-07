@@ -551,14 +551,32 @@ impl Linear {
                         "flux3: packed Linear expects [.., {input}], got [.., {last}]"
                     )));
                 }
-                packed_forward(
-                    matmul,
-                    *storage,
-                    &flat,
-                    *out,
-                    *compute,
-                    gen_core_flux3::packed_gemm::PACKED_GEMM_TRANSIENT_BUDGET,
-                )?
+                if flat.track_op() {
+                    // QLoRA training backward path (`SW-7436`): `QMatMul::forward` has no Candle
+                    // autograd edge w.r.t. `x`, so when gradient tracking is active we dequantize
+                    // the frozen packed GGML weight on-the-fly for differentiable matmul while
+                    // keeping the inference path (`!flat.track_op()`) on `packed_forward`.
+                    let QMatMul::QTensor(q) = matmul else {
+                        return Err(Error::Unsupported(
+                            "flux3 QLoRA training requires a GGML QTensor base".into(),
+                        ));
+                    };
+                    let weight = to(
+                        &candle_gen::candle_core::quantized::QTensor::dequantize(q, flat.device())?,
+                        gemm,
+                    )?;
+                    let y = to(&flat, gemm)?.matmul(&weight.t()?)?;
+                    to(&y, *compute)?
+                } else {
+                    packed_forward(
+                        matmul,
+                        *storage,
+                        &flat,
+                        *out,
+                        *compute,
+                        gen_core_flux3::packed_gemm::PACKED_GEMM_TRANSIENT_BUDGET,
+                    )?
+                }
             }
             Base::Publisher(publisher) => {
                 if *last != publisher.input {
@@ -580,24 +598,47 @@ impl Linear {
         __model_proof_output!(Ok(y.reshape(shape)?))
     }
 
-    /// Frozen base weight bytes held by this dense projection (`SW-7433`).
+    /// Frozen base weight bytes held by this projection (`SW-7433` / `SW-7436`).
     pub(crate) fn base_weight_bytes(&self) -> u64 {
         match &self.base {
             Base::Dense(weight) => candle_gen::train::block_swap::tensor_bytes(weight),
+            Base::Ggml {
+                matmul: QMatMul::QTensor(q),
+                ..
+            } => q.storage_size_in_bytes() as u64,
             _ => 0,
         }
     }
 
-    /// Offload the frozen dense base weight to host CPU while keeping trainable adapter `Var`s
-    /// resident on the training device (`SW-7433`).
+    /// Offload the frozen base weight (dense or packed GGML Q4/Q8) to host CPU while keeping
+    /// trainable adapter `Var`s resident on the training device (`SW-7433` / `SW-7436`).
     pub(crate) fn offload_frozen_base_to_host(&mut self) -> Result<()> {
-        if let Base::Dense(weight) = &mut self.base {
-            let cpu_weight = weight.to_device(&Device::Cpu)?;
-            *weight = cpu_weight.clone();
-            if let Some(adapted) = &mut self.adapted {
-                *adapted = adapted.copy_with_dense_weight(cpu_weight, &Device::Cpu)?;
+        match &mut self.base {
+            Base::Dense(weight) => {
+                let cpu_weight = weight.to_device(&Device::Cpu)?;
+                *weight = cpu_weight.clone();
+                if let Some(adapted) = &mut self.adapted {
+                    *adapted = adapted.copy_with_dense_weight(cpu_weight, &Device::Cpu)?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            Base::Ggml { matmul, device, .. } => {
+                if let QMatMul::QTensor(q) = matmul {
+                    if !q.device().is_cpu() {
+                        let cpu_q = candle_gen::candle_core::quantized::QTensor::new(
+                            candle_gen::candle_core::quantized::QStorage::from_data(
+                                q.data()?,
+                                &Device::Cpu,
+                                q.dtype(),
+                            )?,
+                            q.shape().clone(),
+                        )?;
+                        *matmul = QMatMul::QTensor(std::sync::Arc::new(cpu_q));
+                    }
+                    *device = Device::Cpu;
+                }
+            }
+            _ => {}
         }
         if let Some(adapted) = &mut self.adapted {
             adapted.offload_frozen_base_to_host()?;
@@ -605,26 +646,62 @@ impl Linear {
         Ok(())
     }
 
-    /// Stage the frozen dense base weight onto `device` while sharing any device-resident
-    /// trainable adapter `Var`s (`SW-7433`). Performs a single H2D copy shared between `self.base`
-    /// and the `self.adapted` facade.
+    /// Stage the frozen base weight (dense or packed GGML Q4/Q8) onto `device` while sharing any
+    /// device-resident trainable adapter `Var`s (`SW-7433` / `SW-7436`).
     pub(crate) fn copy_base_to_device(&self, device: &Device) -> Result<Self> {
-        let weight_dev = match &self.base {
-            Base::Dense(weight) => weight.to_device(device)?,
-            _ => {
-                return Err(Error::Unsupported(
-                    "flux3 training block swap requires dense base projections".into(),
-                ));
+        match &self.base {
+            Base::Dense(weight) => {
+                let weight_dev = weight.to_device(device)?;
+                let adapted = match &self.adapted {
+                    Some(a) => Some(a.copy_with_dense_weight(weight_dev.clone(), device)?),
+                    None => None,
+                };
+                Ok(Self {
+                    base: Base::Dense(weight_dev),
+                    adapted,
+                })
             }
-        };
-        let adapted = match &self.adapted {
-            Some(a) => Some(a.copy_with_dense_weight(weight_dev.clone(), device)?),
-            None => None,
-        };
-        Ok(Self {
-            base: Base::Dense(weight_dev),
-            adapted,
-        })
+            Base::Ggml {
+                matmul: QMatMul::QTensor(q),
+                storage,
+                out,
+                input,
+                compute,
+                ..
+            } => {
+                let q_dev = if q.device().same_device(device) {
+                    q.clone()
+                } else {
+                    std::sync::Arc::new(candle_gen::candle_core::quantized::QTensor::new(
+                        candle_gen::candle_core::quantized::QStorage::from_data(
+                            q.data()?,
+                            device,
+                            q.dtype(),
+                        )?,
+                        q.shape().clone(),
+                    )?)
+                };
+                let adapted = match &self.adapted {
+                    Some(a) => Some(a.copy_base_to_device(device)?),
+                    None => None,
+                };
+                Ok(Self {
+                    base: Base::Ggml {
+                        matmul: QMatMul::QTensor(q_dev),
+                        storage: *storage,
+                        out: *out,
+                        input: *input,
+                        compute: *compute,
+                        device: device.clone(),
+                    },
+                    adapted,
+                })
+            }
+            _ => Err(Error::Unsupported(
+                "flux3 training block swap requires dense or packed GGML Q4/Q8 base projections"
+                    .into(),
+            )),
+        }
     }
 
     pub(crate) fn prepare_frozen_group(
@@ -716,10 +793,24 @@ impl Linear {
     /// Training-only storage-sharing factors. Unlike inference's prepared-factor cache,
     /// `TrainableLora` reads the Var leaves on EVERY forward and transposes inside that graph.
     pub fn push_trainable_lora(&mut self, down: Tensor, up: Tensor, scale: f64) -> Result<()> {
-        if self.is_quantized() {
+        self.push_trainable_lora_with_qlora(down, up, scale, false)
+    }
+
+    /// Training-only storage-sharing factors with explicit QLoRA opt-in (`SW-7436`).
+    /// When `allow_quantized_base` is `true`, packed GGML Q4/Q8 (`Base::Ggml`) bases are admitted
+    /// as frozen QLoRA hosts; publisher FP8/NVFP4 and dense-only defaults remain refused.
+    pub fn push_trainable_lora_with_qlora(
+        &mut self,
+        down: Tensor,
+        up: Tensor,
+        scale: f64,
+        allow_quantized_base: bool,
+    ) -> Result<()> {
+        let allowed_quant = allow_quantized_base && matches!(self.base, Base::Ggml { .. });
+        if self.is_quantized() && !allowed_quant {
             return Err(Error::Unsupported(
                 "flux3 training: a packed GGML base projection has no differentiable dense weight; \
-                 train on the original dense package"
+                 train on the original dense package or opt into qlora_quantized_base for GGML Q4/Q8"
                     .into(),
             ));
         }

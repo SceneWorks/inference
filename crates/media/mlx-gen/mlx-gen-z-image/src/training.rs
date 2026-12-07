@@ -169,6 +169,8 @@ fn trainer_descriptor() -> TrainerDescriptor {
 /// The weights load lazily (sc-2124): construction only checks the spec, so `validate` and `train`'s
 /// refusal floors never read weights; see [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer).
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant("z_image_turbo trainer", spec)
+        .map_err(|e| mlx_gen::Error::Msg(e.to_string()))?;
     snapshot_root(spec)?;
     Ok(Box::new(
         mlx_gen::train::lazy::LazyTrainer::new(trainer_descriptor(), validate_floors, {
@@ -194,12 +196,24 @@ fn snapshot_root(spec: &LoadSpec) -> Result<&PathBuf> {
 /// The weight load behind [`load_trainer`], run by [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer) on first need.
 fn load_weights(spec: &LoadSpec) -> Result<ZImageTurboTrainer> {
     let root = snapshot_root(spec)?;
+    let mut transformer = crate::loader::load_transformer(root)?;
+    if transformer.is_quantized() && !spec.allow_quantized_base {
+        return Err(mlx_gen::Error::Msg(
+            "z_image_turbo trainer: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)"
+                .into(),
+        ));
+    }
+    if let Some(q) = spec.quantize {
+        if spec.allow_quantized_base && !transformer.is_quantized() {
+            transformer.quantize(q.bits())?;
+        }
+    }
     Ok(ZImageTurboTrainer {
         descriptor: trainer_descriptor(),
         tokenizer: crate::loader::load_tokenizer(root)?,
         text_encoder: Some(crate::loader::load_text_encoder(root)?),
         vae: crate::loader::load_vae(root)?,
-        transformer: crate::loader::load_transformer(root)?,
+        transformer,
         transformer_dir: root.join("transformer"),
         training_adapter: None,
     })
@@ -225,6 +239,7 @@ fn validate_request(req: &TrainingRequest) -> Result<()> {
 /// Every weights-free [`Trainer::validate`] floor — all of it but the target-module match.
 fn validate_floors(descriptor: &TrainerDescriptor, req: &TrainingRequest) -> gen_core::Result<()> {
     mlx_gen::train::vocab::validate_shared_floors(descriptor, req)?;
+    let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
     validate_request(req)?;
     Ok(())
 }
@@ -236,6 +251,11 @@ impl Trainer for ZImageTurboTrainer {
 
     fn validate(&self, req: &TrainingRequest) -> gen_core::Result<()> {
         validate_floors(self.descriptor(), req)?;
+        gen_core_train::validate_qlora_request(
+            "z_image_turbo trainer",
+            self.transformer.is_quantized(),
+            &req.config,
+        )?;
         // Non-default `lora_target_modules` that match no adaptable module on the DiT would resolve
         // to an empty target set — a full-length run that trains zero parameters yet "succeeds"
         // (F-041). Catch it here, where the loaded DiT is available to match suffixes against.
@@ -797,6 +817,8 @@ fn prepare_training_base(
     apply_training_adapter(merged, transformer, cfg)?;
     if use_bf16 {
         transformer.cast_weights(Dtype::Bfloat16)?;
+    } else if transformer.is_quantized() {
+        transformer.cast_weights(Dtype::Float32)?;
     }
     Ok(())
 }
@@ -833,6 +855,10 @@ fn apply_training_adapter(
 ) -> Result<()> {
     match (merged.as_ref(), &cfg.training_adapter) {
         (None, None) => Ok(()),
+        (None, Some(_)) if transformer.is_quantized() => Err(mlx_gen::Error::Msg(
+            "z_image_turbo trainer: training_adapter cannot merge in-place into a packed Q4/Q8 QLoRA base"
+                .into(),
+        )),
         (None, Some(file)) => {
             *merged = Some(merge_training_adapter(transformer, file)?);
             Ok(())
@@ -4243,5 +4269,23 @@ mod block_swap_tests {
         eprintln!(
             "\nMODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads"
         );
+    }
+
+    #[test]
+    fn opt9_mlx_z_image_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [mlx_gen::gen_core::Quant::Q4, mlx_gen::gen_core::Quant::Q8] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
     }
 }

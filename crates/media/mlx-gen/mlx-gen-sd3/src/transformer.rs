@@ -1177,6 +1177,16 @@ impl Sd3Transformer {
             .unwrap_or(Dtype::Float32)
     }
 
+    /// Whether the transformer carries a packed Q4/Q8 quantized base (`SW-7436`).
+    pub fn is_quantized(&self) -> bool {
+        self.context_embedder.is_quantized()
+            || self.proj_out.is_quantized()
+            || self
+                .blocks
+                .first()
+                .is_some_and(|b| b.attn.to_out.is_quantized())
+    }
+
     /// The number of joint `transformer_blocks` — the trainer's gradient-checkpoint bookkeeping
     /// indexes per block.
     pub fn num_blocks(&self) -> usize {

@@ -52,6 +52,10 @@ pub struct LoadSpec {
         Option<crate::encoder_contract::PreparedEncoderLoadReceipt>,
     pub(super) source_inventory: Option<std::sync::Arc<crate::SourceInventory>>,
     pub quantize: Option<Quant>,
+    /// Explicit user opt-in allowing a trainer to load a packed Q4/Q8 quantized frozen base
+    /// (`SW-7436` / OPT-9). Defaults to `false` (dense base required); admission and
+    /// `optimized_composition` never auto-enable this flag.
+    pub allow_quantized_base: bool,
     pub precision: Precision,
     /// YuE2-only AR execution mode; every other provider refuses a non-native value.
     pub yue2_ar_mode: Yue2ArMode,
@@ -223,6 +227,7 @@ impl LoadSpec {
             prepared_encoder_receipt,
             source_inventory,
             quantize,
+            allow_quantized_base,
             precision,
             yue2_ar_mode,
             yue2_compute_policy,
@@ -248,6 +253,7 @@ impl LoadSpec {
             && prepared_encoder_receipt == &other.prepared_encoder_receipt
             && source_inventory == &other.source_inventory
             && *quantize == other.quantize
+            && *allow_quantized_base == other.allow_quantized_base
             && *precision == other.precision
             && *yue2_ar_mode == other.yue2_ar_mode
             && *yue2_compute_policy == other.yue2_compute_policy
@@ -312,6 +318,7 @@ impl LoadSpec {
             prepared_encoder_receipt: None,
             source_inventory: None,
             quantize: None,
+            allow_quantized_base: false,
             precision: Precision::Bf16,
             yue2_ar_mode: Yue2ArMode::Native,
             yue2_compute_policy: Yue2ComputePolicy::Legacy,
@@ -1320,6 +1327,13 @@ impl LoadSpec {
     /// Builder-style quantization override.
     pub fn with_quant(mut self, quant: Quant) -> Self {
         self.quantize = Some(quant);
+        self
+    }
+
+    /// Explicitly opt into loading a packed Q4/Q8 quantized frozen base for QLoRA training
+    /// (`SW-7436` / OPT-9). Defaults to `false`; admission never auto-enables this.
+    pub fn with_allow_quantized_base(mut self, allow: bool) -> Self {
+        self.allow_quantized_base = allow;
         self
     }
 

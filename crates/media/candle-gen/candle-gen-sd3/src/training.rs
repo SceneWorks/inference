@@ -130,6 +130,8 @@ pub struct Sd3Trainer {
     device: Device,
     dtype: DType,
     variant: Variant,
+    /// Whether `transformer/` on disk is a packed Q4/Q8 tier (requires explicit QLoRA opt-in).
+    base_is_packed: bool,
 }
 
 fn load_for(spec: &LoadSpec, variant: Variant) -> Result<Box<dyn Trainer>> {
@@ -143,12 +145,14 @@ fn load_for(spec: &LoadSpec, variant: Variant) -> Result<Box<dyn Trainer>> {
             ));
         }
     };
-    if spec.quantize.is_some() || packed_component(&root, "transformer")? {
+    let base_is_packed = packed_component(&root, "transformer")?;
+    if !spec.allow_quantized_base && (spec.quantize.is_some() || base_is_packed) {
         return Err(CandleError::Msg(
             "sd3 trainer requires a dense transformer tier; quantized training is unsupported"
                 .into(),
         ));
     }
+    gen_core_train::validate_qlora_load_quant(descriptor_for(variant).id, spec)?;
     let dtype = match spec.precision {
         Precision::Bf16 => DType::BF16,
         Precision::Fp32 => DType::F32,
@@ -159,6 +163,7 @@ fn load_for(spec: &LoadSpec, variant: Variant) -> Result<Box<dyn Trainer>> {
         device: candle_gen::default_device()?,
         dtype,
         variant,
+        base_is_packed,
     }))
 }
 
@@ -211,6 +216,11 @@ impl Trainer for Sd3Trainer {
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
+        gen_core_train::validate_qlora_request(
+            self.descriptor.id,
+            self.base_is_packed,
+            &req.config,
+        )?;
         validate_request(req)?;
         let want_bf16 = {
             let dtype = req.config.train_dtype.trim();
@@ -879,6 +889,7 @@ mod tests {
             device: Device::Cpu,
             dtype,
             variant: Variant::Large,
+            base_is_packed: false,
         }
     }
 
@@ -1835,6 +1846,27 @@ mod tests {
             #[cfg(feature = "model-inference-proof")]
             eprintln!(
                 "MODEL_INFERENCE_BODY_COMPLETED training::tests::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads"
+            );
+        }
+    }
+
+    #[test]
+    fn opt9_sd3_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_large(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_large(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
             );
         }
     }

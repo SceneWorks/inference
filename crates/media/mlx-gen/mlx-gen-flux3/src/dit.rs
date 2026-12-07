@@ -378,7 +378,10 @@ fn load_block(l: &Loader<'_>, prefix: &str, cfg: &DitConfig) -> Result<BlockPart
 }
 
 /// The loaded MLX FLUX.3 DiT delegating forward execution to [`gen_model_flux3::Flux3Dit`].
-pub struct Flux3Dit(gen_model_flux3::Flux3Dit<MlxFlux3Backend>);
+pub struct Flux3Dit(
+    gen_model_flux3::Flux3Dit<MlxFlux3Backend>,
+    Option<crate::nn::AffineTargets>,
+);
 
 impl Flux3Dit {
     /// Install one preflight-validated projection; unknown paths remain typed refusals.
@@ -394,9 +397,26 @@ impl Flux3Dit {
         up: Array,
         scale: f64,
     ) -> Result<()> {
+        self.replace_training_lora_with_qlora(target, down, up, scale, false)
+    }
+
+    /// Functional training reinjection with optional QLoRA opt-in (`SW-7436`).
+    pub fn replace_training_lora_with_qlora(
+        &mut self,
+        target: &str,
+        down: Array,
+        up: Array,
+        scale: f64,
+        allow_quantized_base: bool,
+    ) -> Result<()> {
         self.0
             .projection_mut(target)?
-            .replace_training_lora(down, up, scale)
+            .replace_training_lora_with_qlora(down, up, scale, allow_quantized_base)
+    }
+
+    /// Whether this DiT carries packed quantized base projections (`SW-7436`).
+    pub fn is_quantized(&self) -> bool {
+        self.1.is_some() || self.0.linears().iter().any(|l| l.is_quantized())
     }
 
     /// Build from the package's `model.safetensors` (upstream key names) at `compute` dtype.
@@ -487,7 +507,9 @@ impl Flux3Dit {
             final_linear,
             final_adaln,
         };
-        gen_model_flux3::Flux3Dit::from_parts(MlxFlux3Backend(MlxLayerBackend), parts).map(Self)
+        let saved_affine = affine.cloned();
+        gen_model_flux3::Flux3Dit::from_parts(MlxFlux3Backend(MlxLayerBackend), parts)
+            .map(|inner| Self(inner, saved_affine))
     }
 
     /// Streamed counterpart of [`Self::from_weights_affine`]: loads only the stem, modulations,
@@ -591,6 +613,7 @@ impl Flux3Dit {
             ],
         );
         let stack = mlx_gen::block_stack::MlxBlockStack::new(layout)?;
+        let saved_affine = affine.clone();
         let parts = Flux3DitParts {
             cfg: cfg.clone(),
             compute: from_mlx_dtype(compute)?,
@@ -620,7 +643,7 @@ impl Flux3Dit {
             final_adaln,
         };
         gen_model_flux3::Flux3Dit::from_parts_streamed(MlxFlux3Backend(MlxLayerBackend), parts)
-            .map(Self)
+            .map(|inner| Self(inner, saved_affine))
     }
 
     pub(crate) fn inner(&self) -> &gen_model_flux3::Flux3Dit<MlxFlux3Backend> {
@@ -659,7 +682,7 @@ impl Flux3Dit {
             let l = Loader {
                 weights: &view,
                 compute: self.compute_dtype(),
-                affine: None,
+                affine: self.1.as_ref(),
             };
             let parts = load_block(&l, &id.prefix(), self.config())?;
             view.materialize_accessed()?;

@@ -337,6 +337,7 @@ fn descriptor_ti2v_5b() -> TrainerDescriptor {
 /// refusal floors never read weights or `config.json`; see [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer).
 fn build_trainer(spec: &LoadSpec, descriptor: TrainerDescriptor) -> Result<Box<dyn Trainer>> {
     snapshot_root(spec, descriptor.id)?;
+    gen_core_train::validate_qlora_load_quant(descriptor.id, spec)?;
     Ok(Box::new(mlx_gen::train::lazy::LazyTrainer::new(
         descriptor,
         validate_floors,
@@ -364,6 +365,12 @@ fn build_trainer_concrete(spec: &LoadSpec, descriptor: TrainerDescriptor) -> Res
     let root = snapshot_root(spec, descriptor.id)?;
     let cfg = WanModelConfig::from_model_dir(root)?;
     check_config_matches(descriptor.id, &cfg)?;
+    if cfg.quantization.is_some() && !spec.allow_quantized_base {
+        return Err(mlx_gen::Error::Msg(format!(
+            "{} trainer: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)",
+            descriptor.id
+        )));
+    }
     let tokenizer = load_tokenizer(root.join("tokenizer.json"), cfg.text_len)?;
     let t5_w = Weights::from_file(root.join("t5_encoder.safetensors"))?;
     let text_encoder = Umt5Encoder::from_weights(&t5_w, &cfg)?;
@@ -470,6 +477,7 @@ fn validate_floors(descriptor: &TrainerDescriptor, req: &TrainingRequest) -> gen
     // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
     gen_core_train::validate_training_techniques(descriptor, req)?;
     gen_core_train::validate_edit_request(descriptor, req)?;
+    gen_core_train::validate_qlora_request(descriptor.id, false, &req.config)?;
     let id = descriptor.id;
     if req.items.is_empty() {
         return Err(format!("{id} trainer: dataset is empty").into());
@@ -494,7 +502,13 @@ impl Trainer for WanMoeTrainer {
     }
 
     fn validate(&self, req: &TrainingRequest) -> gen_core::Result<()> {
-        validate_floors(self.descriptor(), req)
+        validate_floors(self.descriptor(), req)?;
+        gen_core_train::validate_qlora_request(
+            self.descriptor.id,
+            self.cfg.quantization.is_some(),
+            &req.config,
+        )?;
+        Ok(())
     }
 
     fn train(
@@ -3475,5 +3489,23 @@ mod depth_anchoring_tests {
             .unwrap()
             .to_string();
         assert!(err.contains("Depth-Anything-V2"), "{err}");
+    }
+
+    #[test]
+    fn opt9_mlx_wan_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [mlx_gen::gen_core::Quant::Q4, mlx_gen::gen_core::Quant::Q8] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
     }
 }

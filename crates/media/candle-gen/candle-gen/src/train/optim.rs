@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 
 use candle_core::backprop::GradStore;
-use candle_core::{Tensor, Var, D};
+use candle_core::{DType, Device, Tensor, Var, D};
+use gen_core::train::OptimizerPrecision;
 
 use crate::{CandleError, Result};
 
@@ -144,6 +145,8 @@ pub enum TrainOptimizer {
     /// AdamW (also serves plain `adam` with `weight_decay = 0`). Kept locally rather than delegating
     /// to candle-nn so the moments and update counter can be snapshotted for exact mid-run resume.
     Adam(Adam),
+    /// Blockwise 8-bit quantized AdamW (`SW-7436` / OPT-9; explicit user opt-in only).
+    AdamW8Bit(AdamW8Bit),
     Rose(Rose),
     Prodigy(Prodigy),
 }
@@ -155,13 +158,44 @@ impl TrainOptimizer {
 
     /// Construct the optimizer named `name` over `vars` at learning rate `lr` and weight decay
     /// `weight_decay`. Betas/eps follow the torch/diffusers defaults (0.9, 0.999, 1e-8).
+    /// Always selects FP32 moments by default; use [`Self::from_config_with_precision`] for
+    /// explicit `OptimizerPrecision::Int8` opt-in.
     pub fn from_config(name: &str, vars: Vec<Var>, lr: f32, weight_decay: f32) -> Result<Self> {
-        let optimizer = match normalize(name).as_str() {
-            "adamw" => Ok(Self::adam(vars, lr, weight_decay, "adamw")?),
-            "adam" => Ok(Self::adam(vars, lr, 0.0, "adam")?),
-            "rose" => Ok(Self::Rose(Rose::new(vars, lr, weight_decay))),
-            "prodigy" => Ok(Self::Prodigy(Prodigy::new(vars, lr, weight_decay))),
-            other => Err(CandleError::Msg(format!(
+        Self::from_config_with_precision(name, vars, lr, weight_decay, OptimizerPrecision::Fp32)
+    }
+
+    /// Construct the optimizer with an explicit [`OptimizerPrecision`]. `OptimizerPrecision::Int8`
+    /// selects [`AdamW8Bit`] for `"adamw"` / `"adam"` and refuses non-AdamW optimizers cleanly.
+    pub fn from_config_with_precision(
+        name: &str,
+        vars: Vec<Var>,
+        lr: f32,
+        weight_decay: f32,
+        precision: OptimizerPrecision,
+    ) -> Result<Self> {
+        let canonical = normalize(name);
+        let optimizer = match (canonical.as_str(), precision) {
+            ("adamw", OptimizerPrecision::Fp32) => Ok(Self::adam(vars, lr, weight_decay, "adamw")?),
+            ("adam", OptimizerPrecision::Fp32) => Ok(Self::adam(vars, lr, 0.0, "adam")?),
+            ("adamw", OptimizerPrecision::Int8) => Ok(Self::AdamW8Bit(AdamW8Bit::new(
+                vars,
+                lr,
+                weight_decay,
+                "adamw_8bit",
+            )?)),
+            ("adam", OptimizerPrecision::Int8) => {
+                Ok(Self::AdamW8Bit(AdamW8Bit::new(vars, lr, 0.0, "adam_8bit")?))
+            }
+            ("rose", OptimizerPrecision::Fp32) => Ok(Self::Rose(Rose::new(vars, lr, weight_decay))),
+            ("prodigy", OptimizerPrecision::Fp32) => {
+                Ok(Self::Prodigy(Prodigy::new(vars, lr, weight_decay)))
+            }
+            (other, OptimizerPrecision::Int8) if SUPPORTED_OPTIMIZERS.contains(&other) => {
+                Err(CandleError::Unsupported(format!(
+                    "optimizer_precision = int8 is supported only for adamw/adam, got {other:?}"
+                )))
+            }
+            (other, _) => Err(CandleError::Msg(format!(
                 "unsupported optimizer {other:?}; supported: {}",
                 SUPPORTED_OPTIMIZERS.join(", ")
             ))),
@@ -178,6 +212,7 @@ impl TrainOptimizer {
     pub fn set_lr_scaled(&mut self, mult: f32) {
         match self {
             Self::Adam(a) => a.lr = a.base_lr * mult as f64,
+            Self::AdamW8Bit(a) => a.set_lr_scaled(mult),
             Self::Rose(r) => r.set_lr_scaled(mult),
             Self::Prodigy(p) => p.set_lr_scaled(mult),
         }
@@ -188,6 +223,7 @@ impl TrainOptimizer {
         super::profile::comparison_optimizer_step()?;
         match self {
             Self::Adam(a) => a.step(grads),
+            Self::AdamW8Bit(a) => a.step(grads),
             Self::Rose(r) => r.step(grads),
             Self::Prodigy(p) => p.step(grads),
         }
@@ -197,6 +233,7 @@ impl TrainOptimizer {
     pub fn kind_tag(&self) -> &'static str {
         match self {
             Self::Adam(a) => a.kind,
+            Self::AdamW8Bit(a) => a.kind,
             Self::Rose(_) => "rose",
             Self::Prodigy(_) => "prodigy",
         }
@@ -214,6 +251,16 @@ impl TrainOptimizer {
                 for (i, (m, v)) in a.first.iter().zip(&a.second).enumerate() {
                     tensors.insert(format!("optim.{i}.m"), m.clone());
                     tensors.insert(format!("optim.{i}.v"), v.clone());
+                }
+            }
+            Self::AdamW8Bit(a) => {
+                meta.insert("optim.step".into(), a.step.to_string());
+                meta.insert("optim.block_size".into(), a.block_size.to_string());
+                for (i, st) in a.states.iter().enumerate() {
+                    tensors.insert(format!("optim.{i}.m_q"), st.m_q().clone());
+                    tensors.insert(format!("optim.{i}.m_scale"), st.m_scale().clone());
+                    tensors.insert(format!("optim.{i}.v_q"), st.v_q().clone());
+                    tensors.insert(format!("optim.{i}.v_scale"), st.v_scale().clone());
                 }
             }
             Self::Rose(_) => {}
@@ -288,6 +335,32 @@ impl TrainOptimizer {
                     a.second[i] = tensor(&format!("optim.{i}.v"), a.vars[i].as_tensor())?;
                 }
             }
+            Self::AdamW8Bit(a) => {
+                a.step = parse("optim.step")? as usize;
+                let saved_bs = parse("optim.block_size")? as usize;
+                if saved_bs != a.block_size {
+                    return Err(CandleError::Msg(format!(
+                        "resume: 8-bit AdamW block_size differs (saved {saved_bs}, requested {})",
+                        a.block_size
+                    )));
+                }
+                for (i, st) in a.states.iter_mut().enumerate() {
+                    let prefix = format!("optim.{i}");
+                    let m_q = tensors
+                        .get(&format!("{prefix}.m_q"))
+                        .ok_or_else(|| CandleError::Msg(format!("resume: missing {prefix}.m_q")))?;
+                    let m_scale = tensors.get(&format!("{prefix}.m_scale")).ok_or_else(|| {
+                        CandleError::Msg(format!("resume: missing {prefix}.m_scale"))
+                    })?;
+                    let v_q = tensors
+                        .get(&format!("{prefix}.v_q"))
+                        .ok_or_else(|| CandleError::Msg(format!("resume: missing {prefix}.v_q")))?;
+                    let v_scale = tensors.get(&format!("{prefix}.v_scale")).ok_or_else(|| {
+                        CandleError::Msg(format!("resume: missing {prefix}.v_scale"))
+                    })?;
+                    st.load_tensors(m_q, m_scale, v_q, v_scale)?;
+                }
+            }
             Self::Rose(_) => {}
             Self::Prodigy(p) => {
                 p.d = parse("optim.d")?;
@@ -320,6 +393,10 @@ impl TrainOptimizer {
             Self::Adam(a) => format!(
                 "{};lr={};wd={};b1={};b2={};eps={}",
                 a.kind, a.base_lr, a.weight_decay, a.beta1, a.beta2, a.eps
+            ),
+            Self::AdamW8Bit(a) => format!(
+                "{};lr={};wd={};b1={};b2={};eps={};bs={}",
+                a.kind, a.base_lr, a.weight_decay, a.beta1, a.beta2, a.eps, a.block_size
             ),
             Self::Rose(r) => format!(
                 "rose;lr={};wd={};centralize={};stabilize={}",
@@ -664,6 +741,469 @@ impl Prodigy {
             }
             np = (np - (st.exp_avg.broadcast_div(&denom)? * dlr)?)?;
             v.set(&np)?;
+        }
+        Ok(())
+    }
+}
+
+/// Default block size for blockwise 8-bit AdamW moment quantization (`SW-7436` / OPT-9).
+///
+/// With 256 elements per block, storing `m` as offset-signed 8-bit (`U8`) + per-block `f32`
+/// absmax scale and `sqrt(v)` as unsigned 8-bit (`U8`) + per-block `f32` max scale uses
+/// `2.03125` bytes/element vs `8.0` bytes/element for FP32 AdamW (~3.94× lower memory, ~74.6%
+/// savings) while retaining tight per-block dynamic range.
+pub const ADAMW8BIT_DEFAULT_BLOCK_SIZE: usize = 256;
+
+fn quantize_signed_m_u8(m: &Tensor, block_size: usize) -> Result<(Tensor, Tensor)> {
+    let n = m.elem_count();
+    let device = m.device();
+    if n == 0 {
+        return Ok((
+            Tensor::zeros(0, DType::U8, device)?,
+            Tensor::zeros(0, DType::F32, device)?,
+        ));
+    }
+    let eff_bs = n.min(block_size.max(1));
+    let num_blocks = n.div_ceil(eff_bs);
+    let padded_len = num_blocks * eff_bs;
+    let flat = m.to_dtype(DType::F32)?.flatten_all()?;
+    let padded = if padded_len > n {
+        let pad = Tensor::zeros(padded_len - n, DType::F32, device)?;
+        Tensor::cat(&[&flat, &pad], 0)?
+    } else {
+        flat
+    };
+    let blocks = padded.reshape((num_blocks, eff_bs))?;
+    let scale = blocks.abs()?.max_keepdim(1)?;
+    let scale_1d = scale.squeeze(1)?;
+    let zeros = Tensor::zeros(scale.dims(), DType::F32, device)?;
+    let ones = Tensor::ones(scale.dims(), DType::F32, device)?;
+    let safe_scale = scale.gt(&zeros)?.where_cond(&scale, &ones)?;
+    let q_signed = (blocks.broadcast_div(&safe_scale)? * 127.0)?
+        .round()?
+        .clamp(-127.0f32, 127.0f32)?;
+    let q_u8 = (q_signed + 128.0)?.to_dtype(DType::U8)?.flatten_all()?;
+    let q_u8 = if padded_len > n {
+        q_u8.narrow(0, 0, n)?.contiguous()?
+    } else {
+        q_u8
+    };
+    Ok((q_u8, scale_1d))
+}
+
+fn dequantize_signed_m_u8(
+    q_u8: &Tensor,
+    scale_1d: &Tensor,
+    shape: &[usize],
+    block_size: usize,
+) -> Result<Tensor> {
+    let n = q_u8.elem_count();
+    let device = q_u8.device();
+    if n == 0 {
+        return Ok(Tensor::zeros(shape, DType::F32, device)?);
+    }
+    let eff_bs = n.min(block_size.max(1));
+    let num_blocks = n.div_ceil(eff_bs);
+    let padded_len = num_blocks * eff_bs;
+    let qf = (q_u8.to_dtype(DType::F32)? - 128.0)?;
+    let padded = if padded_len > n {
+        let pad = Tensor::zeros(padded_len - n, DType::F32, device)?;
+        Tensor::cat(&[&qf, &pad], 0)?
+    } else {
+        qf
+    };
+    let blocks = padded.reshape((num_blocks, eff_bs))?;
+    let scale_col = (scale_1d.unsqueeze(1)? * (1.0 / 127.0))?;
+    let deq = blocks.broadcast_mul(&scale_col)?.flatten_all()?;
+    let deq = if padded_len > n {
+        deq.narrow(0, 0, n)?
+    } else {
+        deq
+    };
+    Ok(deq.reshape(shape)?)
+}
+
+fn quantize_unsigned_sqrt_v_u8(v: &Tensor, block_size: usize) -> Result<(Tensor, Tensor)> {
+    let n = v.elem_count();
+    let device = v.device();
+    if n == 0 {
+        return Ok((
+            Tensor::zeros(0, DType::U8, device)?,
+            Tensor::zeros(0, DType::F32, device)?,
+        ));
+    }
+    let eff_bs = n.min(block_size.max(1));
+    let num_blocks = n.div_ceil(eff_bs);
+    let padded_len = num_blocks * eff_bs;
+    let zeros_v = Tensor::zeros(v.dims(), DType::F32, device)?;
+    let s = v.to_dtype(DType::F32)?.maximum(&zeros_v)?.sqrt()?;
+    let flat = s.flatten_all()?;
+    let padded = if padded_len > n {
+        let pad = Tensor::zeros(padded_len - n, DType::F32, device)?;
+        Tensor::cat(&[&flat, &pad], 0)?
+    } else {
+        flat
+    };
+    let blocks = padded.reshape((num_blocks, eff_bs))?;
+    let scale = blocks.max_keepdim(1)?;
+    let scale_1d = scale.squeeze(1)?;
+    let zeros = Tensor::zeros(scale.dims(), DType::F32, device)?;
+    let ones = Tensor::ones(scale.dims(), DType::F32, device)?;
+    let safe_scale = scale.gt(&zeros)?.where_cond(&scale, &ones)?;
+    let q_u8 = (blocks.broadcast_div(&safe_scale)? * 255.0)?
+        .round()?
+        .clamp(0.0f32, 255.0f32)?
+        .to_dtype(DType::U8)?
+        .flatten_all()?;
+    let q_u8 = if padded_len > n {
+        q_u8.narrow(0, 0, n)?.contiguous()?
+    } else {
+        q_u8
+    };
+    Ok((q_u8, scale_1d))
+}
+
+fn dequantize_unsigned_sqrt_v_u8(
+    q_u8: &Tensor,
+    scale_1d: &Tensor,
+    shape: &[usize],
+    block_size: usize,
+) -> Result<Tensor> {
+    let n = q_u8.elem_count();
+    let device = q_u8.device();
+    if n == 0 {
+        return Ok(Tensor::zeros(shape, DType::F32, device)?);
+    }
+    let eff_bs = n.min(block_size.max(1));
+    let num_blocks = n.div_ceil(eff_bs);
+    let padded_len = num_blocks * eff_bs;
+    let qf = q_u8.to_dtype(DType::F32)?;
+    let padded = if padded_len > n {
+        let pad = Tensor::zeros(padded_len - n, DType::F32, device)?;
+        Tensor::cat(&[&qf, &pad], 0)?
+    } else {
+        qf
+    };
+    let blocks = padded.reshape((num_blocks, eff_bs))?;
+    let scale_col = (scale_1d.unsqueeze(1)? * (1.0 / 255.0))?;
+    let s = blocks.broadcast_mul(&scale_col)?.flatten_all()?;
+    let s = if padded_len > n {
+        s.narrow(0, 0, n)?
+    } else {
+        s
+    };
+    Ok(s.reshape(shape)?.sqr()?)
+}
+
+/// Single-parameter blockwise 8-bit AdamW moment state (`SW-7436` / OPT-9).
+///
+/// Shared single-owner implementation used by both [`AdamW8Bit`] and `candle-gen-iris`'s
+/// `IrisOptimizer` (including CPU-offloaded 8-bit AdamW when `state_device == Device::Cpu`).
+///
+/// * First moment `m`: signed linear `[-127, 127]` stored as offset-binary `DType::U8` (`+128`)
+///   with per-block `f32` absmax scale (`m_scale`).
+/// * Second moment `v >= 0`: `sqrt(v)` stored as unsigned `[0, 255]` in `DType::U8` with
+///   per-block `f32` max scale (`v_scale`), giving 65,025× dynamic range in `v` with pure
+///   elementwise tensor ops on both CPU and CUDA.
+pub struct AdamW8BitState {
+    m_q: Tensor,
+    m_scale: Tensor,
+    v_q: Tensor,
+    v_scale: Tensor,
+    shape: Vec<usize>,
+    block_size: usize,
+}
+
+impl AdamW8BitState {
+    /// Allocate zero-initialized 8-bit AdamW moment state for a parameter of `shape` on
+    /// `state_device` (pass `Device::Cpu` for CPU-offloaded 8-bit AdamW).
+    pub fn zeros(shape: &[usize], state_device: &Device, block_size: usize) -> Result<Self> {
+        let n: usize = shape.iter().product();
+        let block_size = block_size.max(1);
+        let num_blocks = if n == 0 {
+            0
+        } else {
+            let eff_bs = n.min(block_size);
+            n.div_ceil(eff_bs)
+        };
+        // Offset-binary zero for signed m is 128u8; unsigned zero for sqrt(v) is 0u8.
+        let m_q = Tensor::full(128u8, (n,), state_device)?;
+        let m_scale = Tensor::zeros((num_blocks,), DType::F32, state_device)?;
+        let v_q = Tensor::zeros((n,), DType::U8, state_device)?;
+        let v_scale = Tensor::zeros((num_blocks,), DType::F32, state_device)?;
+        Ok(Self {
+            m_q,
+            m_scale,
+            v_q,
+            v_scale,
+            shape: shape.to_vec(),
+            block_size,
+        })
+    }
+
+    pub fn device(&self) -> &Device {
+        self.m_q.device()
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    pub fn m_q(&self) -> &Tensor {
+        &self.m_q
+    }
+
+    pub fn m_scale(&self) -> &Tensor {
+        &self.m_scale
+    }
+
+    pub fn v_q(&self) -> &Tensor {
+        &self.v_q
+    }
+
+    pub fn v_scale(&self) -> &Tensor {
+        &self.v_scale
+    }
+
+    /// Exact tensor bytes held by this 8-bit state (`m_q + v_q + m_scale + v_scale`).
+    pub fn state_bytes(&self) -> u64 {
+        let q_bytes = (self.m_q.elem_count() + self.v_q.elem_count()) as u64;
+        let s_bytes = (self.m_scale.elem_count() + self.v_scale.elem_count()) as u64 * 4;
+        q_bytes + s_bytes
+    }
+
+    /// Equivalent FP32 AdamW state bytes (`m: f32` + `v: f32`) for the same parameter.
+    pub fn fp32_equivalent_state_bytes(&self) -> u64 {
+        let n: usize = self.shape.iter().product();
+        (n as u64) * 8
+    }
+
+    /// Validate and restore serialized state tensors (shape, dtype, and target state device).
+    pub fn load_tensors(
+        &mut self,
+        m_q: &Tensor,
+        m_scale: &Tensor,
+        v_q: &Tensor,
+        v_scale: &Tensor,
+    ) -> Result<()> {
+        let state_dev = self.m_q.device().clone();
+        for (name, got, expected_dims, expected_dtype) in [
+            ("m_q", m_q, self.m_q.dims(), DType::U8),
+            ("m_scale", m_scale, self.m_scale.dims(), DType::F32),
+            ("v_q", v_q, self.v_q.dims(), DType::U8),
+            ("v_scale", v_scale, self.v_scale.dims(), DType::F32),
+        ] {
+            if got.dims() != expected_dims {
+                return Err(CandleError::Msg(format!(
+                    "8-bit AdamW restore: {name} shape {:?} does not match expected {:?}",
+                    got.dims(),
+                    expected_dims
+                )));
+            }
+            if got.dtype() != expected_dtype {
+                return Err(CandleError::Msg(format!(
+                    "8-bit AdamW restore: {name} dtype {:?} does not match expected {:?}",
+                    got.dtype(),
+                    expected_dtype
+                )));
+            }
+        }
+        self.m_q = m_q.to_device(&state_dev)?;
+        self.m_scale = m_scale.to_device(&state_dev)?;
+        self.v_q = v_q.to_device(&state_dev)?;
+        self.v_scale = v_scale.to_device(&state_dev)?;
+        Ok(())
+    }
+
+    /// Execute one decoupled-weight-decay AdamW update on `param` given `grad`, updating the
+    /// quantized 8-bit moments in place and returning the updated parameter on `param.device()`.
+    ///
+    /// Automatically handles CPU-offloaded state (`self.device() == Device::Cpu` while `param`
+    /// resides on CUDA).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_update(
+        &mut self,
+        param: &Tensor,
+        grad: &Tensor,
+        step: u64,
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        eps: f64,
+        weight_decay: f64,
+    ) -> Result<Tensor> {
+        if param.elem_count() == 0 {
+            return Ok(param.clone());
+        }
+        let state_dev = self.m_q.device().clone();
+        let param_dev = param.device().clone();
+        let param_dtype = param.dtype();
+
+        let g_f32 = grad.to_dtype(DType::F32)?;
+        let g_state = if g_f32.device().same_device(&state_dev) {
+            g_f32
+        } else {
+            g_f32.to_device(&state_dev)?
+        };
+        let p_f32 = param.detach().to_dtype(DType::F32)?;
+        let p_state = if p_f32.device().same_device(&state_dev) {
+            p_f32
+        } else {
+            p_f32.to_device(&state_dev)?
+        };
+
+        let target_dims = param.dims();
+        let m_prev =
+            dequantize_signed_m_u8(&self.m_q, &self.m_scale, target_dims, self.block_size)?;
+        let v_prev =
+            dequantize_unsigned_sqrt_v_u8(&self.v_q, &self.v_scale, target_dims, self.block_size)?;
+        self.shape = target_dims.to_vec();
+
+        let m = ((&m_prev * beta1)? + (&g_state * (1.0 - beta1))?)?;
+        let v = ((&v_prev * beta2)? + (g_state.sqr()? * (1.0 - beta2))?)?;
+
+        let bc1 = 1.0 - beta1.powi(step as i32);
+        let bc2 = 1.0 - beta2.powi(step as i32);
+
+        let decayed = if weight_decay != 0.0 {
+            (&p_state * (1.0 - lr * weight_decay))?
+        } else {
+            p_state
+        };
+        let denom = ((v.sqrt()? / bc2.sqrt())? + eps)?;
+        let updated = (decayed - ((&m / &denom)? * (lr / bc1))?)?;
+
+        let (m_q, m_scale) = quantize_signed_m_u8(&m, self.block_size)?;
+        let (v_q, v_scale) = quantize_unsigned_sqrt_v_u8(&v, self.block_size)?;
+        self.m_q = m_q;
+        self.m_scale = m_scale;
+        self.v_q = v_q;
+        self.v_scale = v_scale;
+
+        let updated = if updated.dtype() == param_dtype {
+            updated
+        } else {
+            updated.to_dtype(param_dtype)?
+        };
+        if updated.device().same_device(&param_dev) {
+            Ok(updated)
+        } else {
+            Ok(updated.to_device(&param_dev)?)
+        }
+    }
+}
+
+/// Shared blockwise 8-bit AdamW optimizer (`SW-7436` / OPT-9).
+///
+/// Explicit user opt-in only; stores first & second moments in 8-bit quantized blocks with
+/// per-block `f32` scales (~4× lower optimizer moment memory vs FP32 [`Adam`]).
+pub struct AdamW8Bit {
+    vars: Vec<Var>,
+    states: Vec<AdamW8BitState>,
+    step: usize,
+    base_lr: f64,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+    block_size: usize,
+    kind: &'static str,
+}
+
+impl AdamW8Bit {
+    /// Construct an 8-bit AdamW optimizer with torch/diffusers defaults (`betas = (0.9, 0.999)`,
+    /// `eps = 1e-8`, `block_size = 256`).
+    pub fn new(vars: Vec<Var>, lr: f32, weight_decay: f32, kind: &'static str) -> Result<Self> {
+        Self::with_hyperparams(
+            vars,
+            lr as f64,
+            0.9,
+            0.999,
+            1e-8,
+            weight_decay as f64,
+            ADAMW8BIT_DEFAULT_BLOCK_SIZE,
+            kind,
+            None,
+        )
+    }
+
+    /// Construct with explicit hyperparameters and optional CPU state offload device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hyperparams(
+        vars: Vec<Var>,
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        eps: f64,
+        weight_decay: f64,
+        block_size: usize,
+        kind: &'static str,
+        state_device_override: Option<&Device>,
+    ) -> Result<Self> {
+        let vars: Vec<Var> = vars.into_iter().filter(|v| v.dtype().is_float()).collect();
+        let block_size = block_size.max(1);
+        let states = vars
+            .iter()
+            .map(|v| {
+                let dev = state_device_override.unwrap_or_else(|| v.device());
+                AdamW8BitState::zeros(v.dims(), dev, block_size)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            vars,
+            states,
+            step: 0,
+            base_lr: lr,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            block_size,
+            kind,
+        })
+    }
+
+    pub fn set_lr_scaled(&mut self, mult: f32) {
+        self.lr = self.base_lr * mult as f64;
+    }
+
+    /// Total optimizer moment bytes currently stored in 8-bit quantized form.
+    pub fn state_bytes(&self) -> u64 {
+        self.states.iter().map(AdamW8BitState::state_bytes).sum()
+    }
+
+    /// Equivalent FP32 AdamW moment bytes for the same parameter set.
+    pub fn fp32_equivalent_state_bytes(&self) -> u64 {
+        self.states
+            .iter()
+            .map(AdamW8BitState::fp32_equivalent_state_bytes)
+            .sum()
+    }
+
+    /// Apply one 8-bit AdamW step from `grads`.
+    pub fn step(&mut self, grads: &GradStore) -> Result<()> {
+        self.step += 1;
+        for (var, state) in self.vars.iter().zip(self.states.iter_mut()) {
+            let Some(g) = grads.get(var.as_tensor()) else {
+                continue;
+            };
+            let updated = state.step_update(
+                var.as_tensor(),
+                g,
+                self.step as u64,
+                self.lr,
+                self.beta1,
+                self.beta2,
+                self.eps,
+                self.weight_decay,
+            )?;
+            var.set(&updated)?;
         }
         Ok(())
     }
@@ -1200,5 +1740,130 @@ mod tests {
         );
         let out = p.as_tensor().to_vec2::<f32>().unwrap();
         assert!(out[0][0].is_finite() && out[0][1].is_finite());
+    }
+
+    #[test]
+    fn adamw8bit_uses_nearly_4x_less_state_memory_than_fp32() {
+        let p =
+            Var::from_tensor(&Tensor::zeros((64, 64), DType::F32, &Device::Cpu).unwrap()).unwrap();
+        let opt = AdamW8Bit::new(vec![p], 1e-3, 0.01, "adamw_8bit").unwrap();
+        let fp32_bytes = opt.fp32_equivalent_state_bytes();
+        let int8_bytes = opt.state_bytes();
+        // 4096 elems: FP32 = 32768 B; 8-bit (bs=256) = 8192 + 128 = 8320 B (~3.94x).
+        assert_eq!(fp32_bytes, 64 * 64 * 8);
+        assert!(
+            (fp32_bytes as f64 / int8_bytes as f64) > 3.8,
+            "expected ~4x compression, got fp32={fp32_bytes} int8={int8_bytes}"
+        );
+    }
+
+    #[test]
+    fn adamw8bit_converges_and_tracks_fp32_adamw_on_synthetic_quadratic() {
+        // Minimize f(w) = 0.5 * sum((w - target)^2) across 300 elements (non-multiple of 256).
+        let n = 300usize;
+        let init: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.17).sin()) * 2.0).collect();
+        let target: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.31).cos()) * 1.5).collect();
+        let target_t = Tensor::from_vec(target.clone(), (n,), &Device::Cpu).unwrap();
+
+        let w_fp32 =
+            Var::from_tensor(&Tensor::from_vec(init.clone(), (n,), &Device::Cpu).unwrap()).unwrap();
+        let w_int8 =
+            Var::from_tensor(&Tensor::from_vec(init, (n,), &Device::Cpu).unwrap()).unwrap();
+
+        let mut opt_fp32 =
+            TrainOptimizer::from_config("adamw", vec![w_fp32.clone()], 0.08, 0.0).unwrap();
+        let mut opt_int8 = TrainOptimizer::from_config_with_precision(
+            "adamw",
+            vec![w_int8.clone()],
+            0.08,
+            0.0,
+            OptimizerPrecision::Int8,
+        )
+        .unwrap();
+
+        let loss_of = |w: &Var| -> f32 {
+            let diff = (w.as_tensor() - &target_t).unwrap();
+            (diff
+                .sqr()
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap())
+                * 0.5
+        };
+
+        let initial_loss = loss_of(&w_int8);
+        let mut prev_loss = initial_loss;
+        for _ in 0..80 {
+            let g_fp32 = (w_fp32.as_tensor() - &target_t).unwrap();
+            let mut gs_fp32 = GradStore::default();
+            gs_fp32.insert(w_fp32.as_tensor(), g_fp32);
+            opt_fp32.step(&gs_fp32).unwrap();
+
+            let g_int8 = (w_int8.as_tensor() - &target_t).unwrap();
+            let mut gs_int8 = GradStore::default();
+            gs_int8.insert(w_int8.as_tensor(), g_int8);
+            opt_int8.step(&gs_int8).unwrap();
+
+            let cur_loss = loss_of(&w_int8);
+            assert!(cur_loss.is_finite());
+            assert!(
+                cur_loss <= prev_loss + 1e-4,
+                "expected monotonic decrease: prev={prev_loss} cur={cur_loss}"
+            );
+            prev_loss = cur_loss;
+        }
+        let final_fp32 = loss_of(&w_fp32);
+        let final_int8 = loss_of(&w_int8);
+        assert!(
+            final_int8 < 1e-3 && final_int8 < initial_loss * 1e-2,
+            "8-bit AdamW failed to converge: init={initial_loss} final={final_int8}"
+        );
+        let max_param_diff = (w_fp32.as_tensor() - w_int8.as_tensor())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_param_diff < 5e-2,
+            "8-bit AdamW drifted too far from FP32 AdamW: max_diff={max_param_diff} (fp32_loss={final_fp32}, int8_loss={final_int8})"
+        );
+
+        // Snapshot + restore round-trip keeps subsequent steps identical.
+        let (tensors, meta) = opt_int8.snapshot().unwrap();
+        let w_resumed = Var::from_tensor(&w_int8.as_tensor().copy().unwrap()).unwrap();
+        let mut opt_resumed = TrainOptimizer::from_config_with_precision(
+            "adamw",
+            vec![w_resumed.clone()],
+            0.08,
+            0.0,
+            OptimizerPrecision::Int8,
+        )
+        .unwrap();
+        opt_resumed.restore(&tensors, &meta).unwrap();
+
+        let g1 = (w_int8.as_tensor() - &target_t).unwrap();
+        let mut gs1 = GradStore::default();
+        gs1.insert(w_int8.as_tensor(), g1);
+        opt_int8.step(&gs1).unwrap();
+
+        let g2 = (w_resumed.as_tensor() - &target_t).unwrap();
+        let mut gs2 = GradStore::default();
+        gs2.insert(w_resumed.as_tensor(), g2);
+        opt_resumed.step(&gs2).unwrap();
+
+        let resume_diff = (w_int8.as_tensor() - w_resumed.as_tensor())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(resume_diff < 1e-6, "resume mismatch: {resume_diff}");
     }
 }

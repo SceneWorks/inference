@@ -392,9 +392,21 @@ impl Flux3Dit {
         up: Tensor,
         scale: f64,
     ) -> Result<()> {
+        self.install_trainable_lora_with_qlora(target, down, up, scale, false)
+    }
+
+    /// Add storage-sharing Var leaves with optional QLoRA opt-in (`SW-7436`).
+    pub fn install_trainable_lora_with_qlora(
+        &mut self,
+        target: &str,
+        down: Tensor,
+        up: Tensor,
+        scale: f64,
+        allow_quantized_base: bool,
+    ) -> Result<()> {
         self.0
             .projection_mut(target)?
-            .push_trainable_lora(down, up, scale)
+            .push_trainable_lora_with_qlora(down, up, scale, allow_quantized_base)
     }
 
     /// Load from the package's `model.safetensors` onto `device`.
@@ -451,26 +463,35 @@ impl Flux3Dit {
                 )))
             }
         };
-        let dit_source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
-        let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
-            &crate::weight_plan::dit_load_plan(),
-            "transformer",
-            &dit_source,
-            None,
-            None,
-            &candle_gen::gen_core::CancelFlag::new(),
-            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
-            |_compiled| {
-                candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
-                    .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))
-            },
-            |_compiled, v| Ok(v),
-            |_compiled, v| Ok(v),
-            |_compiled, v| Ok(v),
-            |_compiled, v| Ok(v),
-            |_compiled, v| Ok(v),
-            |v, receipt| Ok((receipt, v)),
-        )?;
+        let vb = if packed.is_some() {
+            // `validate_source_checkpoint` above already verified the complete GGML Q4_1/Q8_0
+            // packed-row and dense-sibling header inventory; `PackedSource` owns the flat-U8
+            // GGML payloads while `mmap_var_builder` serves the remaining dense tensors.
+            candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
+                .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))?
+        } else {
+            let dit_source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+            let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                &crate::weight_plan::dit_load_plan(),
+                "transformer",
+                &dit_source,
+                None,
+                None,
+                &candle_gen::gen_core::CancelFlag::new(),
+                &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+                |_compiled| {
+                    candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
+                        .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))
+                },
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |v, receipt| Ok((receipt, v)),
+            )?;
+            vb
+        };
         Self::from_var_builder_packed(
             &vb,
             cfg,
@@ -525,26 +546,35 @@ impl Flux3Dit {
                 )))
             }
         };
-        let dit_source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
-        let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
-            &crate::weight_plan::dit_load_plan(),
-            "transformer",
-            &dit_source,
-            None,
-            None,
-            &candle_gen::gen_core::CancelFlag::new(),
-            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
-            |_compiled| {
-                candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
-                    .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))
-            },
-            |_compiled, v| Ok(v),
-            |_compiled, v| Ok(v),
-            |_compiled, v| Ok(v),
-            |_compiled, v| Ok(v),
-            |_compiled, v| Ok(v),
-            |v, receipt| Ok((receipt, v)),
-        )?;
+        let vb = if packed.is_some() {
+            // `validate_source_checkpoint` above already verified the complete GGML Q4_1/Q8_0
+            // packed-row and dense-sibling header inventory; `PackedSource` owns the flat-U8
+            // GGML payloads while `mmap_var_builder` serves the remaining dense tensors.
+            candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
+                .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))?
+        } else {
+            let dit_source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+            let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                &crate::weight_plan::dit_load_plan(),
+                "transformer",
+                &dit_source,
+                None,
+                None,
+                &candle_gen::gen_core::CancelFlag::new(),
+                &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+                |_compiled| {
+                    candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
+                        .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))
+                },
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |v, receipt| Ok((receipt, v)),
+            )?;
+            vb
+        };
         let expected = gen_core_flux3::quantization::expected_tensors(
             cfg,
             gen_core_flux3::quantization::DitFormat::Dense,

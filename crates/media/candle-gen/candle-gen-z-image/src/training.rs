@@ -387,14 +387,32 @@ fn build_trainable_dit(
     root: &Path,
     device: &Device,
     dtype: DType,
+    allow_quantized_base: bool,
+    req: &TrainingRequest,
 ) -> Result<ZImageTransformer2DModel> {
     let vb = flow_match::component_vb(root, "transformer", device, dtype, LABEL)?;
+    let base_is_packed = vb.contains_tensor("layers.0.attention.to_q.scales")
+        || vb.contains_tensor("all_x_embedder.2-1.scales");
+    let qlora = gen_core_train::validate_qlora_request(LABEL, base_is_packed, &req.config)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+    if base_is_packed && !allow_quantized_base {
+        return Err(CandleError::Msg(format!(
+            "{LABEL}: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)"
+        )));
+    }
     // The vendored DiT always runs the materialized math attention (the flash/SDPA paths have no
     // backward); the stock `use_accelerated_attn` knob is irrelevant to it. `z_image_turbo` config.
-    Ok(ZImageTransformer2DModel::new(
-        &DitConfig::z_image_turbo(),
-        vb,
-    )?)
+    if base_is_packed && qlora {
+        Ok(ZImageTransformer2DModel::new_qlora(
+            &DitConfig::z_image_turbo(),
+            vb,
+        )?)
+    } else {
+        Ok(ZImageTransformer2DModel::new(
+            &DitConfig::z_image_turbo(),
+            vb,
+        )?)
+    }
 }
 
 /// Z-Image's latent family for the shared aux-loss builder (epic 2123 E8): the FLUX.1 16-channel
@@ -513,11 +531,14 @@ pub struct ZImageTrainer {
     descriptor: TrainerDescriptor,
     root: PathBuf,
     device: Device,
+    allow_quantized_base: bool,
 }
 
 /// Construct the (lazy) candle Z-Image trainer from a [`LoadSpec`] whose `weights` is the Z-Image
 /// snapshot directory (`tokenizer/ text_encoder/ transformer/ vae/`).
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant(LABEL, spec)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {
@@ -532,6 +553,7 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
         descriptor: trainer_descriptor(),
         root,
         device: candle_gen::default_device()?,
+        allow_quantized_base: spec.allow_quantized_base,
     }))
 }
 
@@ -558,6 +580,7 @@ impl Trainer for ZImageTrainer {
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
+        let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
         validate_flow_match_request(req, LABEL).map_err(Into::into)
     }
 
@@ -809,7 +832,8 @@ impl FlowMatchTrainer for ZImageTrainer {
         device: &Device,
     ) -> Result<ZImageTransformer2DModel> {
         let dtype = flow_match::parse_compute_dtype(&req.config.train_dtype);
-        let mut dit = build_trainable_dit(&self.root, device, dtype)?;
+        let mut dit =
+            build_trainable_dit(&self.root, device, dtype, self.allow_quantized_base, req)?;
         // sc-25213: the training adapter rides every projection it targets as a frozen residual for
         // the training forward/backward (off for previews, see `render_sample`). None ⇒ untouched.
         if let Some(file) = &req.config.training_adapter {
@@ -1923,6 +1947,7 @@ mod tests {
                 descriptor: trainer_descriptor(),
                 root: PathBuf::from("/nonexistent"),
                 device: Device::Cpu,
+                allow_quantized_base: false,
             };
             let cfg = TrainingConfig {
                 train_dtype: "f32".into(),
@@ -2294,6 +2319,7 @@ mod training_adapter_tests {
             descriptor: trainer_descriptor(),
             root: PathBuf::new(),
             device: dev.clone(),
+            allow_quantized_base: false,
         };
         let with_adapter = render_preview(&dev, &dit, &state, 0, &tcfg, 3).unwrap();
         let bare_img = trainer.render_sample(&bare, &state, 0, &tcfg, 3).unwrap();
@@ -2452,5 +2478,223 @@ mod training_adapter_tests {
         let (file, _) = write_adapter(tmp.path(), &dit, &refs, 0.05);
         let n = install_training_adapter(&mut dit, &file, DType::F32, &Device::Cpu).unwrap();
         assert_eq!(n, OSTRIS_MODULES.len());
+    }
+
+    #[test]
+    fn opt9_z_image_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opt9_z_image_qlora_packed_q4_base_converges_and_exports_portable_lora() {
+        use candle_gen::train::lora::{build_lora_targets, save_lora_peft};
+        use candle_gen::train::optim::TrainOptimizer;
+        use std::collections::HashMap;
+
+        let dev = Device::Cpu;
+        let vm = VarMap::new();
+        let vb_dense = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let mut cfg = DitConfig::z_image_turbo();
+        cfg.dim = 128;
+        cfg.n_heads = 1;
+        cfg.n_kv_heads = 1;
+        cfg.n_layers = 1;
+        cfg.n_refiner_layers = 1;
+        cfg.cap_feat_dim = 64;
+        // Populate dense VarMap with every tensor required by the tiny Z-Image DiT.
+        let _dense_probe = ZImageTransformer2DModel::new(&cfg, vb_dense).unwrap();
+
+        // Build a synthetic MLX-packed Q4 safetensors file where every `layers.0` linear
+        // projection is stored as packed `(weight: U32, scales: F32, biases: F32)` (group 64).
+        let pack_q4 = |out_dim: usize, in_dim: usize, seed: u32| -> (Tensor, Tensor, Tensor) {
+            let words_per_row = in_dim / 8;
+            let groups = in_dim / 64;
+            let mut wq = Vec::with_capacity(out_dim * words_per_row);
+            for r in 0..out_dim {
+                for w in 0..words_per_row {
+                    let mut word = 0u32;
+                    for n in 0..8 {
+                        let nib = (r as u32 * 7 + w as u32 * 13 + n + seed) & 0xF;
+                        word |= nib << (n * 4);
+                    }
+                    wq.push(word);
+                }
+            }
+            let scales = vec![0.01f32; out_dim * groups];
+            let biases = vec![-0.075f32; out_dim * groups];
+            (
+                Tensor::from_vec(wq, (out_dim, words_per_row), &dev).unwrap(),
+                Tensor::from_vec(scales, (out_dim, groups), &dev).unwrap(),
+                Tensor::from_vec(biases, (out_dim, groups), &dev).unwrap(),
+            )
+        };
+
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        let data = vm.data().lock().unwrap();
+        for (name, var) in data.iter() {
+            let t = var.as_tensor().clone();
+            if name.starts_with("layers.0.")
+                && name.ends_with(".weight")
+                && t.rank() == 2
+                && t.dim(1).unwrap() % 64 == 0
+            {
+                let stem = name.strip_suffix(".weight").unwrap();
+                let (out_dim, in_dim) = t.dims2().unwrap();
+                let (wq, s, b) = pack_q4(out_dim, in_dim, name.len() as u32);
+                tensors.insert(name.clone(), wq);
+                tensors.insert(format!("{stem}.scales"), s);
+                tensors.insert(format!("{stem}.biases"), b);
+            } else {
+                tensors.insert(name.clone(), t);
+            }
+        }
+        drop(data);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let packed_path = tmp.path().join("packed_z_image.safetensors");
+        candle_gen::candle_core::safetensors::save(&tensors, &packed_path).unwrap();
+        // SAFETY: freshly written tempdir file, single-reader.
+        let vb_packed =
+            unsafe { VarBuilder::from_mmaped_safetensors(&[&packed_path], DType::F32, &dev) }
+                .unwrap();
+
+        let mut dit = ZImageTransformer2DModel::new_qlora(&cfg, vb_packed).unwrap();
+        assert!(
+            dit.is_packed(),
+            "new_qlora must keep packed Q4 base projections quantized"
+        );
+
+        let target_paths: Vec<String> = [
+            "layers.0.attention.to_q",
+            "layers.0.attention.to_k",
+            "layers.0.attention.to_v",
+            "layers.0.attention.to_out.0",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let lora = build_lora_targets(&mut dit, &target_paths, 4, 4.0, 7, &dev).unwrap();
+        let vars = lora.vars.clone();
+        let mut opt = TrainOptimizer::from_config("adamw", vars.clone(), 1e-2, 0.0).unwrap();
+
+        let x0 = Tensor::from_vec(
+            (0..16 * 4 * 4)
+                .map(|i| ((i as f32) * 0.17).sin() * 0.5)
+                .collect::<Vec<_>>(),
+            (1, 16, 4, 4),
+            &dev,
+        )
+        .unwrap();
+        let cap = Tensor::from_vec(
+            (0..6 * cfg.cap_feat_dim)
+                .map(|i| ((i as f32) * 0.29).cos() * 0.5)
+                .collect::<Vec<_>>(),
+            (6, cfg.cap_feat_dim),
+            &dev,
+        )
+        .unwrap();
+        let noise = Tensor::from_vec(
+            (0..16 * 4 * 4)
+                .map(|i| ((i as f32) * 0.37).cos() * 0.5)
+                .collect::<Vec<_>>(),
+            (1, 16, 4, 4),
+            &dev,
+        )
+        .unwrap();
+
+        let (first_losses, first_grads) = compute_loss_grads(
+            &dit,
+            &vars,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            DType::F32,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(first_losses.total.is_finite());
+        let nonzero = vars
+            .iter()
+            .filter(|v| {
+                first_grads
+                    .get(v.as_tensor())
+                    .map(|g| {
+                        let vals = g.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                        assert!(vals.iter().all(|x| x.is_finite()));
+                        vals.iter().any(|x| x.abs() > 0.0)
+                    })
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(
+            nonzero > 0,
+            "Z-Image QLoRA must produce finite non-zero grads"
+        );
+        opt.step(&first_grads).unwrap();
+
+        let mut last_loss = first_losses.total;
+        for _ in 0..8 {
+            let (losses, grads) = compute_loss_grads(
+                &dit,
+                &vars,
+                &x0,
+                &cap,
+                0.5,
+                &noise,
+                false,
+                None,
+                DType::F32,
+                false,
+                None,
+            )
+            .unwrap();
+            assert!(losses.total.is_finite());
+            opt.step(&grads).unwrap();
+            last_loss = losses.total;
+        }
+        assert!(
+            last_loss < first_losses.total,
+            "Z-Image QLoRA loss must decrease: first={} last={}",
+            first_losses.total,
+            last_loss
+        );
+
+        let exported = tmp.path().join("z_image_qlora.safetensors");
+        save_lora_peft(&lora, "diffusion_model", &HashMap::new(), &exported).unwrap();
+        let loaded = candle_gen::candle_core::safetensors::load(&exported, &dev).unwrap();
+        assert!(
+            loaded.len() >= target_paths.len() * 2,
+            "portable PEFT LoRA export must include A/B tensors for every target"
+        );
+        for t in loaded.values() {
+            let vals = t
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            assert!(vals.iter().all(|v| v.is_finite()));
+        }
     }
 }

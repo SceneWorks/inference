@@ -52,8 +52,8 @@ use super::degradation::{
 use super::restoration::{bicubic_scale_factor, RestorationResources};
 use super::train::ac::AcPolicy;
 use super::train::{
-    mix_seed, select_adapter_targets, HostRng, LrShape, MixedPrecision, OptimizerOffload,
-    ResumeDataPolicy, WeightsSelect,
+    mix_seed, resolve_optimizer_precision, select_adapter_targets, HostRng, LrShape,
+    MixedPrecision, OptimizerOffload, OptimizerPrecision, ResumeDataPolicy, WeightsSelect,
 };
 use super::{IrisConfig, IrisTask};
 use gen_core::runtime::{LoadSpec, WeightsSource};
@@ -622,7 +622,7 @@ pub fn recipe_training_config() -> TrainingConfig {
     cfg
 }
 
-const OPTION_KEYS: [&str; 27] = [
+const OPTION_KEYS: [&str; 28] = [
     "loss_l2",
     "loss_lpips",
     "loss_gan",
@@ -650,6 +650,7 @@ const OPTION_KEYS: [&str; 27] = [
     "preview_weights",
     "lora_init",
     "optimizer_offload",
+    "optimizer_precision",
 ];
 
 /// The `TrainingConfig::model_options["iris_restore"]` object (every key optional).
@@ -972,6 +973,7 @@ pub struct RestoreTrainPlan {
     pub critic: AdamWPlan,
     /// Where FP32 optimizer states and EMA master weights live (`none` | `cpu`).
     pub optimizer_offload: OptimizerOffload,
+    pub optimizer_precision: OptimizerPrecision,
     pub schedule: LrShape,
     /// Warmup in steps.
     pub warmup_steps: u64,
@@ -1345,6 +1347,11 @@ impl RestoreTrainPlan {
             "iris restore training",
             opts.string("optimizer_offload")?.as_deref(),
         )?;
+        let optimizer_precision = resolve_optimizer_precision(
+            "iris restore training",
+            cfg.optimizer_precision,
+            opts.string("optimizer_precision")?.as_deref(),
+        )?;
         Ok(Self {
             artifact,
             init,
@@ -1371,6 +1378,7 @@ impl RestoreTrainPlan {
             generator,
             critic,
             optimizer_offload,
+            optimizer_precision,
             schedule,
             warmup_steps: cfg.lr_warmup_steps.div_ceil(per_step) as u64,
             ema,
@@ -1404,11 +1412,18 @@ impl RestoreTrainPlan {
                 targets,
             } => format!("lokr:{rank}:{alpha}:{decompose_factor}:{}", digest(targets)),
         };
-        format!(
+        let mut id = format!(
             "task=restoration;artifact={artifact};ema={};critic=convnext_xxlarge:{}",
             self.ema.is_some(),
             CRITIC_HEAD_WIDTH
-        )
+        );
+        if self.optimizer_precision.is_int8() {
+            id.push_str(&format!(
+                ";optimizer_precision={}",
+                self.optimizer_precision.as_str()
+            ));
+        }
+        id
     }
 
     /// The data-shaping identity an `exact` resume also requires.

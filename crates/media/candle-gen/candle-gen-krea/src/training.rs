@@ -496,11 +496,14 @@ pub struct KreaTrainer {
     descriptor: TrainerDescriptor,
     root: PathBuf,
     device: Device,
+    allow_quantized_base: bool,
 }
 
 /// Construct the (lazy) candle Krea trainer from a [`LoadSpec`] whose `weights` is the Krea-2-Raw
 /// snapshot directory (`tokenizer/ text_encoder/ transformer/ vae/`).
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant(LABEL, spec)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {
@@ -515,6 +518,7 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
         descriptor: trainer_descriptor(),
         root,
         device: candle_gen::default_device()?,
+        allow_quantized_base: spec.allow_quantized_base,
     }))
 }
 
@@ -541,6 +545,7 @@ impl Trainer for KreaTrainer {
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
+        let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
         validate_flow_match_request(req, LABEL).map_err(Into::into)
     }
 
@@ -786,7 +791,19 @@ impl FlowMatchTrainer for KreaTrainer {
         let compute_dtype = flow_match::parse_compute_dtype(&req.config.train_dtype);
         let dit_cfg = Krea2Config::from_snapshot(&self.root)?;
         let dit_w = Weights::from_dir(&self.root.join("transformer"), device, compute_dtype)?;
-        Ok(Krea2Transformer::load_dense(&dit_w, &dit_cfg)?)
+        let base_is_packed = dit_w.packed().is_some();
+        let qlora = gen_core_train::validate_qlora_request(LABEL, base_is_packed, &req.config)
+            .map_err(|e| CandleError::Msg(e.to_string()))?;
+        if base_is_packed && !self.allow_quantized_base {
+            return Err(CandleError::Msg(format!(
+                "{LABEL}: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)"
+            )));
+        }
+        if base_is_packed && qlora {
+            Ok(Krea2Transformer::load_inference(&dit_w, &dit_cfg)?)
+        } else {
+            Ok(Krea2Transformer::load_dense(&dit_w, &dit_cfg)?)
+        }
     }
 
     fn prepare_training(
@@ -1844,5 +1861,26 @@ mod depth_anchoring_tests {
             .unwrap()
             .to_string();
         assert!(err.contains("TAEW2.1"), "{err}");
+    }
+
+    #[test]
+    fn opt9_krea_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
     }
 }

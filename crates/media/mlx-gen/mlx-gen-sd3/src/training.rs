@@ -288,6 +288,7 @@ fn medium_trainer_descriptor() -> TrainerDescriptor {
 /// refusal floors never read weights; see [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer).
 pub fn load_trainer_for(spec: &LoadSpec, variant: Sd3Variant) -> Result<Box<dyn Trainer>> {
     snapshot_root(spec)?;
+    gen_core_train::validate_qlora_load_quant(trainer_descriptor_for(variant).id, spec)?;
     Ok(Box::new(
         mlx_gen::train::lazy::LazyTrainer::new(trainer_descriptor_for(variant), validate_floors, {
             let spec = spec.clone();
@@ -323,7 +324,18 @@ fn load_weights(spec: &LoadSpec, variant: Sd3Variant) -> Result<Sd3LoraTrainer> 
     let mut encoders = loader::load_text_encoders(root)?;
     encoders.quantize(TRAINER_ENCODER_BITS)?;
     let mut transformer = loader::load_transformer(root, &arch)?;
-    if transformer.compute_dtype() != dtype {
+    if transformer.is_quantized() && !spec.allow_quantized_base {
+        return Err(Error::Msg(
+            "sd3 trainer: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)"
+                .into(),
+        ));
+    }
+    if let Some(q) = spec.quantize {
+        if spec.allow_quantized_base && !transformer.is_quantized() {
+            transformer.quantize(q.bits())?;
+        }
+    }
+    if transformer.is_quantized() || transformer.compute_dtype() != dtype {
         transformer.cast_weights(dtype)?;
     }
     let vae = loader::load_vae(root)?;
@@ -386,6 +398,7 @@ fn validate_request(req: &TrainingRequest) -> Result<()> {
 /// Every weights-free [`Trainer::validate`] floor — all of it but the target-module match.
 fn validate_floors(descriptor: &TrainerDescriptor, req: &TrainingRequest) -> gen_core::Result<()> {
     mlx_gen::train::vocab::validate_shared_floors(descriptor, req)?;
+    gen_core_train::validate_qlora_request(descriptor.id, false, &req.config)?;
     validate_request(req)?;
     Ok(())
 }
@@ -397,6 +410,11 @@ impl Trainer for Sd3LoraTrainer {
 
     fn validate(&self, req: &TrainingRequest) -> gen_core::Result<()> {
         validate_floors(self.descriptor(), req)?;
+        gen_core_train::validate_qlora_request(
+            self.descriptor.id,
+            self.transformer.is_quantized(),
+            &req.config,
+        )?;
         if resolve_target_paths(&self.transformer, &req.config).is_empty() {
             return Err(format!(
                 "sd3 trainer: lora_target_modules {:?} matched no adaptable module on the SD3 MMDiT \
@@ -430,6 +448,11 @@ impl Sd3LoraTrainer {
         on_progress: &mut dyn FnMut(TrainingProgress),
     ) -> Result<TrainingOutput> {
         validate_request(req)?;
+        gen_core_train::validate_qlora_request(
+            self.descriptor.id,
+            self.transformer.is_quantized(),
+            &req.config,
+        )?;
         let cfg = &req.config;
 
         let target_paths = resolve_target_paths(&self.transformer, cfg);
@@ -3470,5 +3493,189 @@ mod block_swap_tests {
         }
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads");
+    }
+
+    #[test]
+    fn opt9_mlx_sd3_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [mlx_gen::gen_core::Quant::Q4, mlx_gen::gen_core::Quant::Q8] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opt9_mlx_sd3_qlora_packed_q4_base_converges_and_exports_portable_lora() {
+        use mlx_gen::train::lora::save_lora_peft;
+        use mlx_gen::train::optim::TrainOptimizer;
+        use mlx_rs::transforms::eval;
+
+        // Every linear's in_features is a multiple of 64 (group_size = 64) so quantize(4) packs
+        // the entire synthetic SD3 transformer cleanly.
+        let arch = crate::config::Sd3Arch {
+            num_layers: 1,
+            head_dim: 32,
+            num_heads: 2,
+            patch_size: 2,
+            in_channels: 16,
+            out_channels: 16,
+            joint_attention_dim: 64,
+            pooled_projection_dim: 64,
+            caption_projection_dim: 64,
+            pos_embed_max_size: 4,
+            time_proj_dim: 64,
+            dual_attention_layers: 0,
+        };
+        let scale = Array::from_slice(&[0.05f32], &[1]);
+        let mut w = mlx_gen::weights::Weights::empty();
+        for (i, e) in crate::convert::expected_transformer_tensors(&arch)
+            .into_iter()
+            .enumerate()
+        {
+            let shape: Vec<i32> = e.shape.iter().map(|&d| d as i32).collect();
+            let key = mlx_rs::random::key(7000 + i as u64).unwrap();
+            let t = mlx_rs::ops::multiply(
+                mlx_rs::random::normal::<f32>(&shape, None, None, Some(&key)).unwrap(),
+                &scale,
+            )
+            .unwrap();
+            w.insert(e.key, t);
+        }
+        let mut dit = Sd3Transformer::from_weights(&w, &arch).unwrap();
+        assert!(!dit.is_quantized());
+        dit.quantize(4).unwrap();
+        assert!(dit.is_quantized(), "SD3 QLoRA base must stay packed Q4");
+        dit.cast_weights(Dtype::Float32).unwrap();
+
+        let cfg = TrainingConfig {
+            rank: 4,
+            alpha: 4.0,
+            seed: 7,
+            train_dtype: "f32".into(),
+            qlora_quantized_base: true,
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&dit, &cfg);
+        assert!(!target_paths.is_empty());
+        let (adapter, mut params) = build_adapter(&mut dit, &target_paths, &cfg).unwrap();
+        let mut opt = TrainOptimizer::from_config("adamw", 1e-2, 0.0).unwrap();
+
+        let x0 = mlx_rs::random::normal::<f32>(
+            &[1, 16, 4, 4],
+            None,
+            None,
+            Some(&mlx_rs::random::key(11).unwrap()),
+        )
+        .unwrap();
+        let noise = mlx_rs::random::normal::<f32>(
+            &[1, 16, 4, 4],
+            None,
+            None,
+            Some(&mlx_rs::random::key(12).unwrap()),
+        )
+        .unwrap();
+        let cond = Sd3Conditioning {
+            context: mlx_rs::random::normal::<f32>(
+                &[1, 4, 64],
+                None,
+                None,
+                Some(&mlx_rs::random::key(13).unwrap()),
+            )
+            .unwrap(),
+            pooled: mlx_rs::random::normal::<f32>(
+                &[1, 64],
+                None,
+                None,
+                Some(&mlx_rs::random::key(14).unwrap()),
+            )
+            .unwrap(),
+        };
+        eval([&x0, &noise, &cond.context, &cond.pooled]).unwrap();
+
+        let (first_loss, first_grads) = compute_loss_grads(
+            &mut dit,
+            &params,
+            &adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            &x0,
+            &cond,
+            0.5,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(first_loss.is_finite());
+        let has_nonzero_grad = first_grads.values().any(|g| {
+            eval([g]).unwrap();
+            let mx = g.abs().unwrap().max(None).unwrap();
+            eval([&mx]).unwrap();
+            let v = mx.item::<f32>();
+            assert!(v.is_finite());
+            v > 0.0
+        });
+        assert!(
+            has_nonzero_grad,
+            "MLX SD3 QLoRA must produce finite non-zero grads"
+        );
+        opt.step(&mut params, &first_grads).unwrap();
+
+        let mut last_loss = first_loss;
+        for _ in 0..8 {
+            let (loss, grads) = compute_loss_grads(
+                &mut dit,
+                &params,
+                &adapter,
+                cfg.alpha,
+                cfg.rank as f32,
+                &x0,
+                &cond,
+                0.5,
+                &noise,
+                false,
+                None,
+                Dtype::Float32,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(loss.is_finite());
+            opt.step(&mut params, &grads).unwrap();
+            last_loss = loss;
+        }
+        assert!(
+            last_loss < first_loss,
+            "MLX SD3 QLoRA loss must decrease: first={first_loss} last={last_loss}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exported = tmp.path().join("sd3_qlora.safetensors");
+        let TrainAdapter::Lora { targets } = &adapter else {
+            panic!("expected LoRA adapter");
+        };
+        save_lora_peft(
+            &params,
+            targets,
+            cfg.alpha,
+            cfg.rank,
+            "transformer",
+            &exported,
+        )
+        .unwrap();
+        let loaded = mlx_gen::weights::Weights::from_file(&exported).unwrap();
+        assert!(loaded.len() >= target_paths.len() * 2);
     }
 }

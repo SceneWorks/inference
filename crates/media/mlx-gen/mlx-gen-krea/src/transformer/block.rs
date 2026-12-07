@@ -587,6 +587,10 @@ impl NagLayout<'_> {
     }
 }
 impl SingleStreamBlock {
+    /// Whether this block's linear projections hold a packed Q4/Q8 quantized base (`SW-7436`).
+    pub(crate) fn is_quantized(&self) -> bool {
+        self.attn.q.is_quantized() || self.mlp.gate.is_quantized()
+    }
     pub fn from_weights(
         w: &Weights,
         prefix: &str,

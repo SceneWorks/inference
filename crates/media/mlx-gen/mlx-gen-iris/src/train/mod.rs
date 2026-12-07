@@ -929,7 +929,13 @@ fn build_optimizer(
             full_rows.insert(k.clone(), v.shape()[0] as usize);
         }
     }
-    let opt = IrisOptimizer::new_sharded(&plan.optimizer, &rows, &full_rows, route)?;
+    let opt = IrisOptimizer::new_sharded_with_precision(
+        &plan.optimizer,
+        &rows,
+        &full_rows,
+        plan.optimizer_precision,
+        route,
+    )?;
     let core_ema = |m: &Params| -> Params {
         m.iter()
             .filter(|(k, _)| !k.starts_with(PROJECTOR_PREFIX))

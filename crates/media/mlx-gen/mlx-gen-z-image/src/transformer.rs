@@ -418,6 +418,16 @@ impl ZImageTransformer {
         self.x_embedder.weight_dtype()
     }
 
+    /// Whether the DiT carries a packed Q4/Q8 quantized base (`SW-7436`).
+    pub fn is_quantized(&self) -> bool {
+        self.x_embedder.is_quantized()
+            || self.cap_linear.is_quantized()
+            || self
+                .layers
+                .first()
+                .is_some_and(|b| b.feed_forward.w1.is_quantized())
+    }
+
     /// Build the [`Prepared`] step-invariant inputs (patchify metadata + RoPE freqs) for a latent of
     /// shape `dims = (C, F, H, W)` and caption `cap_feats`. These depend only on the dims and caption,
     /// so a denoise loop builds this once and reuses it for every step's [`forward_with`](Self::forward_with),

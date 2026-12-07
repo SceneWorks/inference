@@ -760,10 +760,11 @@ impl Run {
             OptimizerOffload::None => device.clone(),
             OptimizerOffload::Cpu => Device::Cpu,
         };
-        let mut opt = IrisOptimizer::new_with_offload(
+        let mut opt = IrisOptimizer::new_with_options(
             &adamw_plan(g.lr, g.betas, g.weight_decay),
             &params,
             plan.optimizer_offload,
+            plan.optimizer_precision,
             |k, nd| match adapter_targets.get(k) {
                 Some(t) => adapter_param_route(t, nd, OptimizerKind::AdamW),
                 None => full_param_route(k, nd, OptimizerKind::AdamW, &cfg_model),
@@ -777,10 +778,11 @@ impl Run {
         let (frozen, mut head, mut sn) = build_frozen(res, &plan, trainer.nets.as_ref(), &device)?;
         let head_cfg = frozen.critic.head;
         let c = &plan.critic;
-        let mut critic_opt = IrisOptimizer::new_with_offload(
+        let mut critic_opt = IrisOptimizer::new_with_options(
             &adamw_plan(c.lr, c.betas, c.weight_decay),
             &head,
             plan.optimizer_offload,
+            plan.optimizer_precision,
             |_, _| ParamRoute::AdamW,
         )?;
 
