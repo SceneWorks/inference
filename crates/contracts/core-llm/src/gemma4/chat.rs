@@ -32,6 +32,10 @@ impl Gemma4ChatTemplate {
 }
 
 impl ChatTemplate for Gemma4ChatTemplate {
+    fn supports_strict_tool_completion(&self) -> bool {
+        true
+    }
+
     fn render(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String> {
         self.render_with(
             messages,
