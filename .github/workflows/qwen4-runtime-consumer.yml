@@ -30,7 +30,7 @@ permissions:
 
 jobs:
   bind-release:
-    name: Bind the dispatch and CI archive to the final tag
+    name: Bind the published runtime and its CI archive
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -48,23 +48,24 @@ jobs:
         run: |
           [[ "$RUNTIME_TAG" =~ ^runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]
           [[ "$BUNDLE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
-          test "$GITHUB_REF" = "refs/tags/$RUNTIME_TAG"
-          peeled_ref="$GITHUB_REF^{}"
+          peeled_ref="refs/tags/$RUNTIME_TAG^{}"
           remote=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$peeled_ref")
-          test "$remote" = "$GITHUB_SHA"$'\t'"$peeled_ref"
+          runtime_sha=${remote%%$'\t'*}
+          [[ "$runtime_sha" =~ ^[a-f0-9]{40}$ ]]
+          test "$remote" = "$runtime_sha"$'\t'"$peeled_ref"
           candidate=$(gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GITHUB_REPOSITORY/contents/release/VERSION?ref=$GITHUB_SHA")
+            "repos/$GITHUB_REPOSITORY/contents/release/VERSION?ref=$runtime_sha")
           [[ "$candidate" =~ ^runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)$ ]]
           test "${candidate%-rc.*}" = "$RUNTIME_TAG"
           candidate_ref="refs/tags/$candidate^{}"
           candidate_remote=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$candidate_ref")
-          test "$candidate_remote" = "$GITHUB_SHA"$'\t'"$candidate_ref"
+          test "$candidate_remote" = "$runtime_sha"$'\t'"$candidate_ref"
 
           ci_path='.github/workflows/ci.yml'
           ci_workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" \
             | jq -ecr --arg path "$ci_path" 'select(.path == $path).id')
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN_ID" \
-            | jq -ec --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg tag "$RUNTIME_TAG" \
+            | jq -ec --arg repo "$GITHUB_REPOSITORY" --arg sha "$runtime_sha" --arg tag "$RUNTIME_TAG" \
                 --arg path "$ci_path" --argjson workflow "$ci_workflow" --argjson id "$BUNDLE_RUN_ID" '
               select(.id == $id and .workflow_id == $workflow and .path == $path and
                      .repository.full_name == $repo and .head_repository.full_name == $repo and
@@ -86,7 +87,7 @@ jobs:
             '{candidate_tag: $candidate, run: $run, artifact: $artifact}')
           artifact_id=$(jq -er .id <<< "$artifact")
           {
-            echo "source_sha=$GITHUB_SHA"
+            echo "source_sha=$runtime_sha"
             echo "artifact_id=$artifact_id"
             echo "provenance=$provenance"
           } >> "$GITHUB_OUTPUT"
@@ -108,9 +109,16 @@ jobs:
       CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
       VCVARS: 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Check out the dispatched proof tooling
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check out the unchanged published runtime source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           ref: ${{ needs.bind-release.outputs.source_sha }}
+          path: tagged-runtime
           persist-credentials: false
       - name: Select Git Bash on Windows
         if: inputs.backend == 'candle'
@@ -160,7 +168,8 @@ jobs:
         shell: bash
         run: |
           uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py prepare \
-            --tag "$QWEN4_AT1_TAG" --backend "$QWEN4_AT1_BACKEND" --output "$QWEN4_AT1_OUT"
+            --runtime-source tagged-runtime --tag "$QWEN4_AT1_TAG" \
+            --backend "$QWEN4_AT1_BACKEND" --output "$QWEN4_AT1_OUT"
       - name: Build the clean consumer and require a tool chat (MLX)
         if: inputs.backend == 'mlx'
         shell: bash

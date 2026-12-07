@@ -23,6 +23,7 @@ TARGETS = {"mlx": ("runtime-macos", "aarch64-apple-darwin"),
            "candle": ("runtime-cuda", "x86_64-pc-windows-msvc")}
 TIERS = ("q4", "q8", "bf16")
 SLOT = "QWEN4_RELEASE_SNAPSHOT"
+WORKFLOW = ".github/workflows/qwen4-runtime-consumer.yml"
 sys.path.insert(0, str(ROOT))
 
 
@@ -92,11 +93,21 @@ def unpack_ci_bundle(output: Path, tag: str, commit: str) -> dict:
     return provenance
 
 
-def verify_bundle(output: Path, tag: str, commit: str, repo_manifest: bytes) -> dict:
-    if os.environ["GITHUB_SHA"] != commit or os.environ["GITHUB_REF"] != f"refs/tags/{tag}":
-        raise ValueError("dispatch on the same final runtime tag as the pinned checkout")
+def proof_workflow() -> dict:
+    proof = {key.lower().removeprefix("github_"): os.environ[key] for key in (
+        "GITHUB_SHA", "GITHUB_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_EVENT_NAME",
+        "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")}
+    workflow_ref = f"{os.environ['GITHUB_REPOSITORY']}/{WORKFLOW}@{proof['ref']}"
+    head = command("git", "rev-parse", "HEAD", cwd=ROOT).decode().strip()
+    if proof["event_name"] != "workflow_dispatch" or proof["sha"] != proof["workflow_sha"] \
+            or proof["workflow_ref"] != workflow_ref or proof["sha"] != head:
+        raise ValueError("consumer tooling did not come from the exact dispatched proof workflow")
+    return proof
+
+
+def verify_bundle(output: Path, tag: str, commit: str, candidate: str, repo_manifest: bytes) -> dict:
     provenance = unpack_ci_bundle(output, tag, commit)
-    if provenance["candidate_tag"] != (ROOT / "release/VERSION").read_text(encoding="utf-8").strip():
+    if provenance["candidate_tag"] != candidate:
         raise ValueError("hosted precheck did not bind the candidate prepared by this release source")
     bundle = output / "bundle"
     manifest_bytes = (bundle / "runtime-manifest.json").read_bytes()
@@ -138,26 +149,96 @@ def verify_resolution(metadata: dict, bundle: str, backend: str, source: str) ->
             raise ValueError("CUDA did not resolve the tagged runtime's Candle patches")
 
 
+def graph_identity(metadata: dict) -> tuple:
+    packages = {pkg["id"] for pkg in metadata["packages"]}
+    resolve = metadata["resolve"]
+    nodes = {}
+    for node in resolve["nodes"]:
+        edges = []
+        for dependency in node["deps"]:
+            kinds = sorted(json.dumps(kind, sort_keys=True) for kind in dependency["dep_kinds"])
+            edges.append((dependency["name"], dependency["pkg"], kinds))
+        nodes[node["id"]] = (sorted(node["features"]), sorted(node["dependencies"]), sorted(edges))
+    return resolve["root"], packages, nodes
+
+
+def write_consumer_manifest(project: Path, manifest: list[str], patches: dict, git_pin: str, unused: set[str]) -> None:
+    lines = list(manifest)
+    for source, packages in patches.items():
+        declarations = [f'{name} = {{ {git_pin} }}' for name in packages if name not in unused]
+        if declarations:
+            lines += ["", f"[patch.{json.dumps(source)}]", *declarations]
+    (project / "Cargo.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def unused_patches(lock: dict, declarations: set[str], source: str) -> set[str]:
+    rows = lock.get("patch", {}).get("unused", [])
+    names = {row["name"] for row in rows}
+    if len(rows) != len(names) or not names <= declarations or any(row["source"] != source for row in rows):
+        raise ValueError("Cargo reported an unknown or unpinned unused patch")
+    return names
+
+
+def resolve_consumer(project: Path, manifest: list[str], patches: dict, git_pin: str,
+                     bundle: str, backend: str, target: str, source: str) -> tuple[dict, dict]:
+    options = ("cargo", "metadata", "--format-version", "1", "--filter-platform", target)
+    initial = json.loads(command(*options, cwd=project))
+    verify_resolution(initial, bundle, backend, source)
+    graph = graph_identity(initial)
+    lock_path = project / "Cargo.lock"
+    declarations = {name for packages in patches.values() for name in packages}
+    original = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    unused = unused_patches(original, declarations, source)
+    if unused:
+        # Cargo 1.96 can permute [[patch.unused]] entries at each invocation and
+        # reject its own lock under --locked. Let Cargo update the existing lock
+        # with solely its unused declarations removed from the consumer manifest.
+        write_consumer_manifest(project, manifest, patches, git_pin, unused)
+        command(*options, cwd=project)
+        del original["patch"]["unused"]
+        if not original["patch"]:
+            del original["patch"]
+    lock = lock_path.read_bytes()
+    resolved_lock = tomllib.loads(lock.decode("utf-8"))
+    if unused_patches(resolved_lock, declarations - unused, source):
+        raise ValueError("Cargo's revised lock still contains unused patches")
+    if resolved_lock != original:
+        raise ValueError("Cargo changed its full lockfile beyond removing the resolver-confirmed unused patches")
+    final = json.loads(command(*options, "--locked", cwd=project))
+    verify_resolution(final, bundle, backend, source)
+    if graph_identity(final) != graph or lock_path.read_bytes() != lock:
+        raise ValueError("removing unused Cargo patches changed the selected graph or locked bytes")
+    return final, {"unused_patches_removed": sorted(unused), "dependency_count": len(graph[1]) - 1,
+                   "lock_sha256": sha256(lock), "manifest_sha256": sha256((project / "Cargo.toml").read_bytes())}
+
+
 def prepare(args: argparse.Namespace) -> None:
     from scripts.release.cut_release import promote_target
 
-    candidate = (ROOT / "release/VERSION").read_text(encoding="utf-8").strip()
-    if args.tag != promote_target(candidate) or not re.fullmatch(r"runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)", args.tag):
+    runtime = args.runtime_source
+    candidate = (runtime / "release/VERSION").read_text(encoding="utf-8").strip()
+    tag = args.tag or promote_target(candidate)
+    if tag != promote_target(candidate) or not re.fullmatch(r"runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)", tag):
         raise ValueError("expected the final tag promoted from the candidate declared in release/VERSION")
     bundle, target = TARGETS[args.backend]
-    repo_manifest = (ROOT / "release" / MANIFEST).read_bytes()
-    commit = command("git", "rev-parse", "HEAD").decode().strip()
-    release = None if args.preflight else verify_bundle(args.output, args.tag, commit, repo_manifest)
+    repo_manifest = (runtime / "release" / MANIFEST).read_bytes()
+    commit = command("git", "rev-parse", "HEAD", cwd=runtime).decode().strip()
+    proof, release = None, None
+    if not args.preflight:
+        proof = proof_workflow()
+        if command("git", "status", "--porcelain=v1", "--untracked-files=all", cwd=runtime):
+            raise ValueError("expected a pristine checkout of the published runtime source")
+        release = verify_bundle(args.output, tag, commit, candidate, repo_manifest)
     models = json.loads(repo_manifest)
     builds = {tier: select_build(models, args.backend, tier) for tier in TIERS}
     project = args.output / "consumer"
     (project / "src").mkdir(parents=True)
-    shutil.copyfile(Path(__file__).with_suffix("") / "main.rs", project / "src/main.rs")
-    shutil.copyfile(ROOT / "rust-toolchain.toml", project / "rust-toolchain.toml")
+    shutil.copyfile(runtime / "scripts/release/qwen4_runtime_consumer/main.rs", project / "src/main.rs")
+    shutil.copyfile(runtime / "rust-toolchain.toml", project / "rust-toolchain.toml")
     # Cargo only honors patches from the top-level consumer. Port the released workspace's
     # patches as Git dependencies on the same tag, including the CUDA graph ABI fix.
-    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-    git_pin = f'git = "{ORIGIN}", tag = "{args.tag}"'
+    workspace = tomllib.loads((runtime / "Cargo.toml").read_text(encoding="utf-8"))
+    git_pin = f'git = "{ORIGIN}", tag = "{tag}"'
     manifest = ["[package]", 'name = "qwen4-release-consumer"', 'version = "0.0.0"',
                 'edition = "2021"', "", "[dependencies]",
                 f'runtime = {{ package = "{bundle}", {git_pin}, default-features = false }}',
@@ -167,25 +248,29 @@ def prepare(args: argparse.Namespace) -> None:
         # Reuse the linked MLX dependency solely to observe the live stream in the consumer.
         fields = ", ".join(f"{key} = {json.dumps(mlx_probe[key])}" for key in ("package", "git", "rev"))
         manifest.append(f"mlx_probe = {{ {fields} }}")
-    for source, packages in workspace["patch"].items():
-        manifest += ["", f"[patch.{json.dumps(source)}]"]
+    patches = workspace["patch"]
+    names = set()
+    for packages in patches.values():
         for name, patch in packages.items():
-            if set(patch) != {"path"}:
+            if name in names or set(patch) != {"path"}:
                 raise ValueError(f"unsupported upstream patch declaration for {name}")
-            manifest.append(f'{name} = {{ {git_pin} }}')
-    (project / "Cargo.toml").write_text("\n".join(manifest) + "\n", encoding="utf-8")
-    options = ["--no-deps"] if args.preflight else ["--filter-platform", target]
-    metadata = json.loads(command("cargo", "metadata", "--format-version", "1", *options, cwd=project))
+            names.add(name)
+    write_consumer_manifest(project, manifest, patches, git_pin, set())
+    resolution = None
+    if args.preflight:
+        metadata = json.loads(command("cargo", "metadata", "--format-version", "1", "--no-deps", cwd=project))
+    else:
+        metadata, resolution = resolve_consumer(project, manifest, patches, git_pin, bundle, args.backend, target,
+                                                f"git+{ORIGIN}?tag={tag}#{commit}")
+        write_json(args.output / "cargo-metadata.json", metadata)
     [consumer] = [pkg for pkg in metadata["packages"] if pkg["name"] == "qwen4-release-consumer"]
     [dependency] = [dep for dep in consumer["dependencies"] if dep["rename"] == "runtime"]
     if (dependency["name"], dependency["uses_default_features"], dependency["features"]) != (bundle, False, []):
         raise ValueError("consumer did not request the LLM-only runtime bundle")
-    if not args.preflight:
-        verify_resolution(metadata, bundle, args.backend, f"git+{ORIGIN}?tag={args.tag}#{commit}")
-        write_json(args.output / "cargo-metadata.json", metadata)
     write_json(args.output / "plan.json", {
-        "runtime": {"commit": commit, "tag": args.tag, "bundle": bundle, "target": target,
+        "runtime": {"commit": commit, "tag": tag, "bundle": bundle, "target": target,
                     "default_features": False, "source_bundle": release},
+        "proof_workflow": proof, "cargo_resolution": resolution,
         "official_manifest_sha256": sha256(repo_manifest),
         "snapshots": {tier: {"provider": build["evidence"]["provider"],
                              **{key: build[key] for key in ("repository", "revision", "subfolder", "files", "total_bytes", "source")}}
@@ -286,7 +371,13 @@ def run(args: argparse.Namespace) -> None:
     plan = json.loads((output / "plan.json").read_bytes())
     if plan["metadata_only"]:
         raise ValueError("a metadata-only preflight cannot run acceptance")
+    if plan["proof_workflow"] != proof_workflow():
+        raise ValueError("consumer plan came from a different proof workflow run")
     project = output / "consumer"
+    resolution = plan["cargo_resolution"]
+    if any(sha256((project / name).read_bytes()) != resolution[digest] for name, digest in
+           (("Cargo.toml", "manifest_sha256"), ("Cargo.lock", "lock_sha256"))):
+        raise ValueError("consumer manifest or lock changed after the verified Cargo resolution")
     target = Path(os.environ["DEV_HOST_BUILD_SLOT"]) if args.backend == "candle" else output / "build"
     triple = TARGETS[args.backend][1]
     if plan["runtime"]["target"] != triple:
@@ -301,6 +392,7 @@ def run(args: argparse.Namespace) -> None:
     proofs = {tier: run_tier(args.backend, tier, plan["snapshots"][tier], binary, output / tier) for tier in TIERS}
     write_json(output / "acceptance.json", {"schema_version": 1, "item": "SW-7390", "passed": True,
                "runtime": plan["runtime"], "official_manifest_sha256": plan["official_manifest_sha256"],
+               "proof_workflow": plan["proof_workflow"], "cargo_resolution": resolution,
                "github_run_id": os.environ["GITHUB_RUN_ID"], "github_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
                "runner": os.environ["RUNNER_NAME"], "proofs": proofs})
 
@@ -310,7 +402,8 @@ def main() -> int:
     parser.add_argument("action", choices=("prepare", "run"))
     parser.add_argument("--backend", required=True, choices=TARGETS)
     parser.add_argument("--output", required=True, type=lambda path: Path(path).resolve())
-    parser.add_argument("--tag", default=(ROOT / "release/VERSION").read_text(encoding="utf-8").strip().split("-rc.")[0])
+    parser.add_argument("--tag")
+    parser.add_argument("--runtime-source", type=lambda path: Path(path).resolve(), default=ROOT)
     parser.add_argument("--preflight", action="store_true", help="generate and validate Cargo metadata without fetching or executing the runtime")
     args = parser.parse_args()
     try:
