@@ -53423,7 +53423,7 @@
       "SW_LTX25_CLIP_SPLIT_MANIFEST",
       "SW_LTX25_CLIP_AUDIO_ENCODER"
     ],
-    "output_contract": "Both native prepare invocations complete on the selected device; finite F32 video and audio; changing audio leaves video identical, changes audio, and both native trainer workflows admit the prepared bundle",
+    "output_contract": "Both native prepare invocations complete on the selected device with continuous active and reserved CUDA pool high-water measurements; finite F32 video and audio; changing audio leaves video identical, changes audio, and both native trainer workflows admit the prepared bundle",
     "hub_snapshots": [
       {
         "environment": "SW_LTX25_CLIP_VIDEO_ENCODER",

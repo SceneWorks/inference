@@ -413,7 +413,10 @@ fn catalog_clip_preparation_is_admitted_by_t2v_and_i2v() {
             validate_ltx25_training_request(request)
                 .expect("existing trainer admits the prepared bundle")
         },
-        || Some(get_peak_memory()),
+        || clip_proof::ClipAllocatorPeaks {
+            active_bytes: get_peak_memory() as u64,
+            reserved_bytes: None,
+        },
     );
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v");

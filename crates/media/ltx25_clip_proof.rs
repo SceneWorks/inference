@@ -34,11 +34,16 @@ pub(super) fn staged_assets() -> (tempfile::TempDir, LoadSpec, PathBuf) {
     (discovery, spec, audio_encoder)
 }
 
+pub(super) struct ClipAllocatorPeaks {
+    pub active_bytes: u64,
+    pub reserved_bytes: Option<u64>,
+}
+
 pub(super) fn prove_clip_preparation(
     cancel: &CancelFlag,
     mut prepare: impl FnMut(&Ltx25ClipInput<'_>, &Path, &CancelFlag) -> Result<Ltx25PreparedReceipt>,
     validate: impl Fn(&TrainingRequest),
-    peak_allocator_bytes: impl FnOnce() -> Option<usize>,
+    allocator_peaks: impl FnOnce() -> ClipAllocatorPeaks,
 ) {
     let scope = tempfile::tempdir().expect("proof workspace");
     let output = scope.path().join("clip.safetensors");
@@ -119,6 +124,8 @@ pub(super) fn prove_clip_preparation(
         cancel,
     )
     .expect("prepare the same example with a different right audio channel");
+    let peaks = allocator_peaks();
+    assert!(peaks.active_bytes > 0);
     assert_eq!(receipt.workflow, altered.workflow);
     assert_ne!(receipt.fingerprint, altered.fingerprint);
     let first_bytes = std::fs::read(&output).unwrap();
@@ -192,10 +199,12 @@ pub(super) fn prove_clip_preparation(
         "admittedWorkflows": admitted_workflows.map(Ltx25ClipWorkflow::trainer_id),
         "maxAudioDelta": audio_max_delta,
         "elapsedMillis": started.elapsed().as_millis(),
+        "peakAllocatorScope": "two consecutive prepares on one encoder, from first model weight load through second bundle write",
+        "peakAllocatorBytes": peaks.active_bytes,
     });
-    if let Some(peak_bytes) = peak_allocator_bytes() {
-        assert!(peak_bytes > 0);
-        evidence["peakAllocatorBytes"] = serde_json::json!(peak_bytes);
+    if let Some(reserved_bytes) = peaks.reserved_bytes {
+        assert!(reserved_bytes >= peaks.active_bytes);
+        evidence["peakAllocatorReservedBytes"] = serde_json::json!(reserved_bytes);
     }
     eprintln!("LTX-2.5 clip preparation evidence {evidence}");
     if let Some(artifacts) = std::env::var_os("MODEL_PROOF_OUTPUT_DIR") {

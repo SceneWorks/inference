@@ -36,9 +36,9 @@ use candle_gen_ltx::config::{AudioVaeConfig, VocoderConfig, LATENT_CHANNELS};
 use candle_gen_ltx::vae::LtxVideoVae;
 use candle_gen_ltx::vocoder::LtxVocoder;
 
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
 use candle_gen::gen_core;
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
 #[path = "../../../ltx25_clip_proof.rs"]
 mod clip_proof;
 
@@ -271,15 +271,40 @@ fn audio_vae_and_vocoder_produce_stereo_audio_off_the_unconverted_2_5_component_
 /// Actual production checkpoint encoders on a deterministic changing RGB fixture and stereo PCM.
 /// Each workflow must admit its bundle. Changing the right channel must leave the video latent equal.
 #[test]
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn catalog_clip_preparation_is_admitted_by_t2v_and_i2v() {
+    use candle_gen::cuda_mempool::MemPool;
     use candle_gen_ltx::training::{validate_ltx25_training_request, Ltx25ClipEncoder};
 
     let (_discovery, spec, audio_encoder) = clip_proof::staged_assets();
     let cancel = gen_core::CancelFlag::new();
     let mut encoder = Ltx25ClipEncoder::load_with_cancel(&spec, &audio_encoder, &cancel)
         .expect("construct the production clip encoder");
+    // The encoder and this probe both retain the primary context of logical device 0.
+    // The proof supervisor binds that logical device to the selected physical GPU UUID.
+    let device =
+        candle_gen::default_device().expect("open the production CUDA device for telemetry");
+    let stream = device.as_cuda_device().unwrap().cuda_stream();
+    let context = stream.context();
+    assert!(
+        context.has_async_alloc(),
+        "CUDA pool allocations are unavailable"
+    );
+    let ordinal = i32::try_from(context.ordinal()).expect("CUDA logical ordinal fits i32");
+    assert_eq!(
+        ordinal, 0,
+        "clip preparation must use the selected logical CUDA device"
+    );
+    let pool =
+        MemPool::device_current(ordinal).expect("open the device's current CUDA memory pool");
+    context
+        .synchronize()
+        .expect("quiesce CUDA before the measurement");
+    assert!(pool.trim(), "trim CUDA pool before measuring");
+    let baseline = pool.used().expect("read initial active CUDA pool bytes");
+    assert!(pool.reset_high_water(), "reset CUDA pool high-water marks");
+
     clip_proof::prove_clip_preparation(
         &cancel,
         |clip, output, cancel| encoder.prepare(clip, output, cancel),
@@ -287,7 +312,23 @@ fn catalog_clip_preparation_is_admitted_by_t2v_and_i2v() {
             validate_ltx25_training_request(request)
                 .expect("existing trainer admits the prepared bundle")
         },
-        || None,
+        || {
+            context
+                .synchronize()
+                .expect("complete both CUDA clip preparations");
+            let active_bytes = pool.used_high().expect("read active CUDA pool high water");
+            let reserved_bytes = pool
+                .reserved_high()
+                .expect("read reserved CUDA pool high water");
+            assert!(
+                active_bytes > baseline,
+                "CUDA pool must observe encoder allocations"
+            );
+            clip_proof::ClipAllocatorPeaks {
+                active_bytes,
+                reserved_bytes: Some(reserved_bytes),
+            }
+        },
     );
     println!("\nMODEL_INFERENCE_BODY_COMPLETED ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v");
 }
