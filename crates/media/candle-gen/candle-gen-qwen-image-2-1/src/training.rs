@@ -109,16 +109,18 @@ use candle_gen::train::checkpoint::{
 };
 use candle_gen::train::dataset::{bucket_edges, canvas_image_tensor, image_canvas};
 use candle_gen::train::flow_match::{
-    self, apply_update, combine_terms, create_output_dir, effective_weight_decay,
-    prepared_subject_mask_weight, request_fingerprint, sample_seed, save_adapter, step_sample,
-    step_terms, validate_flow_match_request, weighted_velocity_loss, AuxDriver, AuxStep,
-    StepLosses, StepSample,
+    self, apply_update, combine_terms, create_output_dir, prepared_subject_mask_weight,
+    request_fingerprint, sample_seed, save_adapter, step_sample, step_terms,
+    validate_flow_match_request, weighted_velocity_loss, AuxDriver, AuxStep, StepLosses,
+    StepSample,
 };
 use candle_gen::train::gradient_checkpoint::{checkpointed_backward_with_input_grad, Segment};
 use candle_gen::train::lora::{
     build_adapt_lokr_targets_peft, build_adapt_lora_targets, factorization, AdaptLoraHost, LoraSet,
 };
-use candle_gen::train::optim::{accumulate_grads, TrainOptimizer};
+use candle_gen::train::optim::accumulate_grads;
+#[cfg(test)]
+use candle_gen::train::optim::TrainOptimizer;
 use candle_gen::train::perceptual::{Parameterization, PerceptualPath};
 use candle_gen::train::schedule::schedule_updates;
 use candle_gen::train::tae::TinyDecoderSpec;
@@ -976,6 +978,8 @@ pub struct QwenImage21Trainer {
     vision: Option<VisionConfig>,
     dit_cfg: TransformerConfig,
     facts: FootprintFacts,
+    /// Whether the loaded snapshot is a packed Q4/Q8 tier (requires explicit QLoRA opt-in).
+    base_is_packed: bool,
     /// Test seam: replaces [`device_budget_bytes`] so the preflight refusal is exercisable on any
     /// machine.
     memory_budget_override: Option<u64>,
@@ -1003,9 +1007,12 @@ impl QwenImage21Trainer {
     pub fn load_on(spec: &LoadSpec, device: Device) -> Result<Self> {
         gen_core::reject_unknown_components(spec, &[], TRAINER_ID)?;
         if let Some(quant) = spec.quantize {
-            return Err(quantized_base_refusal(&format!(
-                "a {quant:?} load was requested"
-            )));
+            if !spec.allow_quantized_base {
+                return Err(quantized_base_refusal(&format!(
+                    "a {quant:?} load was requested"
+                )));
+            }
+            gen_core_train::validate_qlora_load_quant(TRAINER_ID, spec)?;
         }
         if spec.precision != Precision::Bf16 {
             return Err(Error::Unsupported(format!(
@@ -1033,7 +1040,8 @@ impl QwenImage21Trainer {
         // incidentally by the scheduler-config reader further down.
         loader::check_snapshot_variant(crate::config::Variant::Base, &root)?;
         let tier = installed_tier(&root)?;
-        if tier != Tier::Bf16 {
+        let base_is_packed = tier != Tier::Bf16;
+        if base_is_packed && !spec.allow_quantized_base {
             return Err(quantized_base_refusal(&format!(
                 "{} is the pre-quantized {} tier",
                 root.display(),
@@ -1057,6 +1065,7 @@ impl QwenImage21Trainer {
             vision,
             dit_cfg,
             facts,
+            base_is_packed,
             memory_budget_override: None,
         })
     }
@@ -2154,6 +2163,7 @@ impl Trainer for QwenImage21Trainer {
         // trainer is a typed `Unsupported`, never a silently trained plain adapter.
         gen_core_train::validate_control_request(self.descriptor(), req)?;
         gen_core_train::validate_full_finetune_request(self.descriptor(), req)?;
+        gen_core_train::validate_qlora_request(TRAINER_ID, self.base_is_packed, &req.config)?;
         // Shared training-technique floor (epic 2123 E3): a technique this trainer does not
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
@@ -2512,7 +2522,8 @@ impl QwenImage21Trainer {
             packed |= linear.is_quantized();
             Ok(())
         })?;
-        if packed {
+        let qlora = gen_core_train::validate_qlora_request(TRAINER_ID, packed, cfg)?;
+        if packed && !qlora {
             return Err(quantized_base_refusal(
                 "the loaded DiT holds packed weights",
             ));
@@ -2520,12 +2531,7 @@ impl QwenImage21Trainer {
 
         // --- adapter targets (LoRA or LoKr) + optimizer ---
         let set = install_adapters(&mut dit, &target_paths, cfg, &device)?;
-        let mut opt = TrainOptimizer::from_config(
-            &cfg.optimizer,
-            set.vars.clone(),
-            cfg.learning_rate,
-            effective_weight_decay(cfg),
-        )?;
+        let mut opt = flow_match::optimizer_from_config(cfg, set.vars.clone())?;
         let accum = cfg.gradient_accumulation.max(1);
         let (total_updates, warmup_updates) =
             schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);
@@ -6733,6 +6739,19 @@ mod tests {
                 !events.iter().any(|e| e.starts_with("Caching")),
                 "{events:?}"
             );
+        }
+
+        #[test]
+        fn opt9_qwen_load_refuses_quant_by_default_and_rejects_non_q4_q8() {
+            let dir = tempfile::tempdir().unwrap();
+            let default_spec = LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()))
+                .with_quant(candle_gen::gen_core::Quant::Q4);
+            let err = load_trainer(&default_spec).err().unwrap().to_string();
+            assert!(err.contains("dense"), "{err}");
+            let fp8_spec = LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()))
+                .with_quant(candle_gen::gen_core::Quant::Fp8Rowwise)
+                .with_allow_quantized_base(true);
+            assert!(load_trainer(&fp8_spec).is_err());
         }
     }
 }

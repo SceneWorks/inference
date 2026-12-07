@@ -1394,15 +1394,33 @@ impl AdaptableLinear {
     /// bases are left untouched (their compute dtype is fixed by the packed format). Destructive for
     /// a narrowing cast (f32→bf16 drops mantissa bits): reload the model to get the f32 weights back.
     pub fn cast_weights(&mut self, dtype: Dtype) -> Result<()> {
-        if let LinearBase::Dense(l) = &mut self.base {
-            if l.weight.value.dtype() != dtype {
-                l.weight = Param::new(l.weight.value.as_dtype(dtype)?);
-            }
-            if let Some(b) = l.bias.value.as_ref() {
-                if b.dtype() != dtype {
-                    l.bias = Param::new(Some(b.as_dtype(dtype)?));
+        match &mut self.base {
+            LinearBase::Dense(l) => {
+                if l.weight.value.dtype() != dtype {
+                    l.weight = Param::new(l.weight.value.as_dtype(dtype)?);
+                }
+                if let Some(b) = l.bias.value.as_ref() {
+                    if b.dtype() != dtype {
+                        l.bias = Param::new(Some(b.as_dtype(dtype)?));
+                    }
                 }
             }
+            LinearBase::Quantized(q) => {
+                // Keep packed u32 codes untouched while aligning affine scales/biases and dense
+                // output bias to the training compute dtype (OPT-9 / SW-7436 QLoRA).
+                if q.scales.value.dtype() != dtype {
+                    q.scales = Param::new(q.scales.value.as_dtype(dtype)?);
+                }
+                if q.biases.value.dtype() != dtype {
+                    q.biases = Param::new(q.biases.value.as_dtype(dtype)?);
+                }
+                if let Some(b) = q.inner.bias.value.as_ref() {
+                    if b.dtype() != dtype {
+                        q.inner.bias = Param::new(Some(b.as_dtype(dtype)?));
+                    }
+                }
+            }
+            LinearBase::ConvRot(_) | LinearBase::Fp8(_) | LinearBase::W4A8(_) => {}
         }
         Ok(())
     }

@@ -19,10 +19,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gen_core_iris::train::{
-    muon_split_scales, MuonAdjustLr, OptimizerKind, OptimizerPlan, ParamRoute, ADAMW_EPSILON,
-    MUON_EPSILON, NEWTON_SCHULZ_COEFFS,
+    muon_split_scales, MuonAdjustLr, OptimizerKind, OptimizerPlan, OptimizerPrecision, ParamRoute,
+    ADAMW_EPSILON, MUON_EPSILON, NEWTON_SCHULZ_COEFFS,
 };
 use mlx_gen::exec_policy::materialize_all;
+use mlx_gen::train::optim::{AdamW8BitState, ADAMW8BIT_DEFAULT_BLOCK_SIZE};
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::{concatenate_axis, matmul, sqrt, sum_axes};
 use mlx_rs::{Array, Dtype};
@@ -125,6 +126,7 @@ enum Slot {
         m: Array,
         v: Array,
     },
+    Adam8Bit(AdamW8BitState),
     Muon {
         momentum: Array,
         split: Option<usize>,
@@ -147,19 +149,36 @@ pub trait MuonShards {
 /// The run's optimizer over a keyed parameter map.
 pub struct IrisOptimizer {
     plan: OptimizerPlan,
+    precision: OptimizerPrecision,
     slots: HashMap<Rc<str>, Slot>,
     /// Optimizer steps taken (the AdamW bias-correction step `t` after the next increment).
     pub t: u64,
 }
 
 impl IrisOptimizer {
-    /// Build zero state for `params` with each key's route.
+    /// Build zero state for `params` with each key's route (FP32 precision).
     pub fn new(
         plan: &OptimizerPlan,
         params: &Params,
         route: impl Fn(&str, usize) -> ParamRoute,
     ) -> Result<Self> {
-        Self::new_sharded(plan, params, &HashMap::new(), route)
+        Self::new_sharded_with_precision(
+            plan,
+            params,
+            &HashMap::new(),
+            OptimizerPrecision::Fp32,
+            route,
+        )
+    }
+
+    /// Build zero state for `params` with explicit [`OptimizerPrecision`] (`SW-7436` / OPT-9).
+    pub fn new_with_precision(
+        plan: &OptimizerPlan,
+        params: &Params,
+        precision: OptimizerPrecision,
+        route: impl Fn(&str, usize) -> ParamRoute,
+    ) -> Result<Self> {
+        Self::new_sharded_with_precision(plan, params, &HashMap::new(), precision, route)
     }
 
     /// [`Self::new`] over a sharded run's parameter **rows**; `full_rows[k]` is the full row count
@@ -170,13 +189,30 @@ impl IrisOptimizer {
         full_rows: &HashMap<Rc<str>, usize>,
         route: impl Fn(&str, usize) -> ParamRoute,
     ) -> Result<Self> {
+        Self::new_sharded_with_precision(plan, params, full_rows, OptimizerPrecision::Fp32, route)
+    }
+
+    /// [`Self::new_sharded`] with explicit [`OptimizerPrecision`] (`SW-7436` / OPT-9).
+    pub fn new_sharded_with_precision(
+        plan: &OptimizerPlan,
+        params: &Params,
+        full_rows: &HashMap<Rc<str>, usize>,
+        precision: OptimizerPrecision,
+        route: impl Fn(&str, usize) -> ParamRoute,
+    ) -> Result<Self> {
         let mut slots = HashMap::with_capacity(params.len());
         for (k, p) in params {
             let slot = match route(k, p.ndim()) {
                 ParamRoute::Frozen => Slot::Frozen,
-                ParamRoute::AdamW => Slot::Adam {
-                    m: Array::zeros::<f32>(p.shape())?,
-                    v: Array::zeros::<f32>(p.shape())?,
+                ParamRoute::AdamW => match precision {
+                    OptimizerPrecision::Fp32 => Slot::Adam {
+                        m: Array::zeros::<f32>(p.shape())?,
+                        v: Array::zeros::<f32>(p.shape())?,
+                    },
+                    OptimizerPrecision::Int8 => Slot::Adam8Bit(AdamW8BitState::zeros(
+                        p.shape(),
+                        ADAMW8BIT_DEFAULT_BLOCK_SIZE,
+                    )?),
                 },
                 ParamRoute::Muon { split } => {
                     if p.ndim() != 2 {
@@ -200,6 +236,7 @@ impl IrisOptimizer {
         }
         Ok(Self {
             plan: plan.clone(),
+            precision,
             slots,
             t: 0,
         })
@@ -207,6 +244,23 @@ impl IrisOptimizer {
 
     pub fn kind(&self) -> OptimizerKind {
         self.plan.kind
+    }
+
+    pub fn precision(&self) -> OptimizerPrecision {
+        self.precision
+    }
+
+    /// Total optimizer moment bytes currently stored in this optimizer.
+    pub fn state_bytes(&self) -> u64 {
+        self.slots
+            .values()
+            .map(|slot| match slot {
+                Slot::Adam { m, v } => (m.size() + v.size()) as u64 * 4,
+                Slot::Adam8Bit(st) => st.state_bytes(),
+                Slot::Muon { momentum, .. } => momentum.size() as u64 * 4,
+                Slot::Frozen => 0,
+            })
+            .sum()
     }
 
     /// Whether `key` is updated (not frozen).
@@ -269,6 +323,7 @@ impl IrisOptimizer {
                     let denom = sqrt(&*v)?.divide(s(bc2.sqrt()))?.add(s(eps))?;
                     p.subtract(&m.divide(&denom)?.multiply(s(lr / bc1))?)?
                 }
+                Slot::Adam8Bit(st) => st.step_update(&p, &g, self.t, lr, b1, b2, eps, wd)?,
                 Slot::Muon {
                     momentum,
                     split,
@@ -299,7 +354,7 @@ impl IrisOptimizer {
             touched.push(k);
         }
         // Materialize parameters + state so the lazy graph never spans steps.
-        let mut refs: Vec<&Array> = Vec::with_capacity(touched.len() * 3);
+        let mut refs: Vec<&Array> = Vec::with_capacity(touched.len() * 5);
         for k in &touched {
             refs.push(&params[k]);
             match &self.slots[k] {
@@ -307,6 +362,7 @@ impl IrisOptimizer {
                     refs.push(m);
                     refs.push(v);
                 }
+                Slot::Adam8Bit(st) => refs.extend(st.arrays()),
                 Slot::Muon { momentum, .. } => refs.push(momentum),
                 Slot::Frozen => {}
             }
@@ -317,8 +373,8 @@ impl IrisOptimizer {
         Ok(())
     }
 
-    /// Every state tensor under its checkpoint key (`‹key›::m`, `‹key›::v`, `‹key›::momentum`) plus
-    /// the step counter `__t`.
+    /// Every state tensor under its checkpoint key (`‹key›::m`, `‹key›::v`, `‹key›::momentum`, or
+    /// `‹key›::{m_q,m_scale,v_q,v_scale}` for 8-bit AdamW) plus the step counter `__t`.
     pub fn state_tensors(&self) -> Vec<(String, Array)> {
         let mut out = vec![("__t".to_string(), Array::from_slice(&[self.t as f32], &[1]))];
         for (k, slot) in &self.slots {
@@ -326,6 +382,12 @@ impl IrisOptimizer {
                 Slot::Adam { m, v } => {
                     out.push((format!("{k}::m"), m.clone()));
                     out.push((format!("{k}::v"), v.clone()));
+                }
+                Slot::Adam8Bit(st) => {
+                    out.push((format!("{k}::m_q"), st.m_q().clone()));
+                    out.push((format!("{k}::m_scale"), st.m_scale().clone()));
+                    out.push((format!("{k}::v_q"), st.v_q().clone()));
+                    out.push((format!("{k}::v_scale"), st.v_scale().clone()));
                 }
                 Slot::Muon { momentum, .. } => {
                     out.push((format!("{k}::momentum"), momentum.clone()))
@@ -354,7 +416,7 @@ impl IrisOptimizer {
                     .ok_or_else(|| {
                         Error::Msg(format!(
                         "iris optimizer state: missing {k}::{suffix} (the checkpoint was written \
-                         by a differently routed optimizer)"
+                         by a differently routed or differently precisioned optimizer)"
                     ))
                     })
             };
@@ -362,6 +424,17 @@ impl IrisOptimizer {
                 Slot::Adam { m, v } => {
                     *m = need("m")?;
                     *v = need("v")?;
+                }
+                Slot::Adam8Bit(st) => {
+                    let raw = |suffix: &str| -> Result<&Array> {
+                        tensors.get(&format!("{k}::{suffix}")).ok_or_else(|| {
+                            Error::Msg(format!(
+                                "iris optimizer state: missing {k}::{suffix} (checkpoint is not \
+                                 8-bit AdamW or was written by a differently routed optimizer)"
+                            ))
+                        })
+                    };
+                    st.load_arrays(raw("m_q")?, raw("m_scale")?, raw("v_q")?, raw("v_scale")?)?;
                 }
                 Slot::Muon { momentum, .. } => *momentum = need("momentum")?,
                 Slot::Frozen => {}
@@ -420,4 +493,128 @@ pub fn ema_update(ema: &mut Params, params: &Params, decay: f64) -> Result<()> {
         materialize_all(chunk.iter().copied())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gen_core_iris::train::full_param_route;
+
+    #[test]
+    fn opt9_mlx_iris_full_finetune_int8_adamw_converges_saves_resumes_and_exports() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-snapshot/iris");
+        let cfg = gen_core_iris::IrisConfig::from_dir(&dir).unwrap().model;
+        let build_params =
+            || -> Params { super::super::model::random_init(&cfg, 7, false).unwrap() };
+        let mut p_fp32 = build_params();
+        let mut p_int8 = build_params();
+
+        let plan = OptimizerPlan {
+            kind: OptimizerKind::AdamW,
+            base_lr: 0.05,
+            lr: 0.05,
+            betas: (0.9, 0.95),
+            weight_decay: 0.01,
+            muon_momentum: 0.95,
+            muon_nesterov: true,
+            muon_adjust_lr: MuonAdjustLr::RmsNorm,
+            auto_lr: "none".into(),
+            base_batch_size: 1,
+        };
+        let route = |k: &str, nd: usize| full_param_route(k, nd, OptimizerKind::AdamW, &cfg);
+        let mut opt_fp32 = IrisOptimizer::new(&plan, &p_fp32, route).unwrap();
+        let mut opt_int8 =
+            IrisOptimizer::new_with_precision(&plan, &p_int8, OptimizerPrecision::Int8, route)
+                .unwrap();
+        assert_eq!(opt_fp32.precision(), OptimizerPrecision::Fp32);
+        assert_eq!(opt_int8.precision(), OptimizerPrecision::Int8);
+
+        let fp32_bytes = opt_fp32.state_bytes();
+        let int8_bytes = opt_int8.state_bytes();
+        assert!(
+            fp32_bytes > int8_bytes * 3,
+            "expected >3x moment compression across MLX Iris backbone, got fp32={fp32_bytes} int8={int8_bytes}"
+        );
+
+        let targets: Params = p_int8
+            .iter()
+            .map(|(k, v)| (k.clone(), v.add(Array::from_f32(0.25)).unwrap()))
+            .collect();
+        let trained_keys: std::collections::HashSet<Rc<str>> = p_int8
+            .keys()
+            .filter(|k| opt_int8.is_trained(k))
+            .cloned()
+            .collect();
+        let loss_of = |params: &Params| -> f32 {
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for (k, v) in params {
+                if !trained_keys.contains(k) {
+                    continue;
+                }
+                let d = v.subtract(&targets[k]).unwrap();
+                let sq = d.square().unwrap().sum(None).unwrap();
+                materialize_all([&sq]).unwrap();
+                sum += sq.item::<f32>() as f64;
+                count += v.size();
+            }
+            (0.5 * sum / count as f64) as f32
+        };
+
+        let init_loss = loss_of(&p_int8);
+        for _ in 0..15 {
+            let grads_of = |params: &Params| -> Params {
+                params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.subtract(&targets[k]).unwrap()))
+                    .collect()
+            };
+            let g_fp32 = grads_of(&p_fp32);
+            let g_int8 = grads_of(&p_int8);
+            opt_fp32.step(&mut p_fp32, &g_fp32, plan.lr).unwrap();
+            opt_int8.step(&mut p_int8, &g_int8, plan.lr).unwrap();
+        }
+        let final_int8_loss = loss_of(&p_int8);
+        let final_fp32_loss = loss_of(&p_fp32);
+        assert!(
+            final_int8_loss < init_loss * 0.1,
+            "MLX Iris 8-bit AdamW failed to converge: init={init_loss} final={final_int8_loss} fp32={final_fp32_loss}"
+        );
+
+        // Save/restore round-trip + explicit cross-precision mismatch refusal.
+        let tmp = tempfile::tempdir().unwrap();
+        let ckpt_int8 = tmp.path().join("optim_int8.safetensors");
+        opt_int8.save(&ckpt_int8).unwrap();
+        let (loaded_int8, _) = mlx_gen::weights::load_safetensors_on_cpu(&ckpt_int8).unwrap();
+        mlx_rs::transforms::eval_pending_loads(loaded_int8.values()).unwrap();
+
+        let saved_fp32: HashMap<String, Array> = opt_fp32.state_tensors().into_iter().collect();
+        let mut fresh_int8 =
+            IrisOptimizer::new_with_precision(&plan, &p_int8, OptimizerPrecision::Int8, route)
+                .unwrap();
+        fresh_int8.load_state(&loaded_int8).unwrap();
+        assert_eq!(fresh_int8.t, opt_int8.t);
+        assert!(fresh_int8.load_state(&saved_fp32).is_err());
+
+        let mut fresh_fp32 = IrisOptimizer::new(&plan, &p_fp32, route).unwrap();
+        assert!(fresh_fp32.load_state(&loaded_int8).is_err());
+
+        // Portable full-checkpoint safetensors export.
+        let export_path = tmp.path().join("model.safetensors");
+        Array::save_safetensors(
+            p_int8.iter().map(|(k, v)| (k.as_ref(), v)),
+            None::<&HashMap<String, String>>,
+            &export_path,
+        )
+        .unwrap();
+        let (reloaded, _) = mlx_gen::weights::load_safetensors_on_cpu(&export_path).unwrap();
+        mlx_rs::transforms::eval_pending_loads(reloaded.values()).unwrap();
+        assert_eq!(reloaded.len(), p_int8.len());
+        for (k, v) in &reloaded {
+            assert!(
+                v.is_finite().unwrap().all(None).unwrap().item::<bool>(),
+                "non-finite exported MLX weight for {k}"
+            );
+        }
+    }
 }

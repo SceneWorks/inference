@@ -37,10 +37,23 @@ pub struct TrainingGraph {
     /// which rounds, e.g. 29/7*7 = 29.000000000000004).
     pub alpha: f64,
     stream_source: Option<LazyBlockWeights>,
+    allow_quantized_base: bool,
 }
 
 impl TrainingGraph {
     pub fn new(dit: Flux3Dit, rank: usize, alpha: f64, requested: &[String]) -> Result<Self> {
+        Self::new_with_qlora(dit, rank, alpha, requested, false)
+    }
+
+    /// [`Self::new`] with explicit QLoRA opt-in (`SW-7436`) allowing frozen packed MLX affine
+    /// Q4/Q8 base projections alongside FP32 trainable LoRA adapter factors.
+    pub fn new_with_qlora(
+        dit: Flux3Dit,
+        rank: usize,
+        alpha: f64,
+        requested: &[String],
+        allow_quantized_base: bool,
+    ) -> Result<Self> {
         if rank == 0 || !alpha.is_finite() || alpha <= 0.0 {
             return Err(Error::Unsupported(
                 "flux3 training: rank and alpha must be positive and finite".into(),
@@ -55,6 +68,7 @@ impl TrainingGraph {
             scale: alpha / rank as f64,
             alpha,
             stream_source: None,
+            allow_quantized_base,
         })
     }
 
@@ -113,6 +127,7 @@ impl TrainingGraph {
             targets: &self.targets,
             params,
             scale: self.scale,
+            allow_quantized_base: self.allow_quantized_base,
         };
         model.update_params(&updates)?;
         model.dit.forward_training(samples)
@@ -164,6 +179,7 @@ impl TrainingGraph {
             targets: &self.targets,
             params,
             scale: self.scale,
+            allow_quantized_base: self.allow_quantized_base,
         };
         if gradient_checkpointing {
             flow_matching_loss_and_grads_checkpointed(&backend, &mut model, samples, target, weight)
@@ -242,6 +258,7 @@ impl TrainingGraph {
             let initial_state: Vec<Array> = prepared.initial_streams().to_vec();
             let empty_tail = BlockParamSlice::default();
             let scale = self.scale;
+            let allow_quantized_base = self.allow_quantized_base;
             let dit = &self.dit;
             let stream_source = self.stream_source.as_ref();
 
@@ -269,8 +286,13 @@ impl TrainingGraph {
                         if let (Some(a), Some(b)) =
                             (bparams.get(ak.as_str()), bparams.get(bk.as_str()))
                         {
-                            proj.replace_training_lora(a.clone(), b.clone(), scale)
-                                .map_err(mlx_exception)?;
+                            proj.replace_training_lora_with_qlora(
+                                a.clone(),
+                                b.clone(),
+                                scale,
+                                allow_quantized_base,
+                            )
+                            .map_err(mlx_exception)?;
                         }
                     }
                     match id {
@@ -332,6 +354,7 @@ struct MlxTrainModel<'a> {
     targets: &'a [LoraTarget],
     params: &'a LoraParams,
     scale: f64,
+    allow_quantized_base: bool,
 }
 
 impl ParameterSet<MlxFlux3Backend> for MlxTrainModel<'_> {
@@ -368,8 +391,13 @@ impl ParameterSet<MlxFlux3Backend> for MlxTrainModel<'_> {
                 .get(b_key.as_str())
                 .ok_or_else(|| Error::Unsupported(format!("flux3 training: missing {b_key}")))?)
             .clone();
-            self.dit
-                .replace_training_lora(&projection.native, a, b, self.scale)?;
+            self.dit.replace_training_lora_with_qlora(
+                &projection.native,
+                a,
+                b,
+                self.scale,
+                self.allow_quantized_base,
+            )?;
         }
         Ok(())
     }

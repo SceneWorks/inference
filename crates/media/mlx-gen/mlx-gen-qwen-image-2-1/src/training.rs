@@ -844,6 +844,8 @@ pub struct QwenImage21Trainer {
     /// base shapes for `validate` and the preflight; the train loop loads the real DiT itself.
     probe: QwenImage21Transformer,
     facts: FootprintFacts,
+    /// Whether the loaded snapshot is a packed Q4/Q8 tier (requires explicit QLoRA opt-in).
+    base_is_packed: bool,
     /// Test seam: replaces [`device_budget_bytes`] so the preflight refusal is exercisable on any
     /// machine.
     memory_budget_override: Option<u64>,
@@ -866,9 +868,12 @@ impl QwenImage21Trainer {
     pub fn load(spec: &LoadSpec) -> Result<Self> {
         gen_core::reject_unknown_components(spec, &[], TRAINER_ID)?;
         if let Some(quant) = spec.quantize {
-            return Err(quantized_base_refusal(&format!(
-                "a {quant:?} load was requested"
-            )));
+            if !spec.allow_quantized_base {
+                return Err(quantized_base_refusal(&format!(
+                    "a {quant:?} load was requested"
+                )));
+            }
+            gen_core_train::validate_qlora_load_quant(TRAINER_ID, spec)?;
         }
         if spec.precision != Precision::Bf16 {
             return Err(Error::Unsupported(format!(
@@ -897,7 +902,7 @@ impl QwenImage21Trainer {
         // config reader, which a Turbo-shaped tree without `scheduler/` would get past.
         loader::refuse_saved_sigma_snapshot(&root)?;
         let tier = installed_tier(&root)?;
-        if tier != Tier::Bf16 {
+        if tier != Tier::Bf16 && !spec.allow_quantized_base {
             return Err(quantized_base_refusal(&format!(
                 "{} is the pre-quantized {} tier",
                 root.display(),
@@ -905,7 +910,8 @@ impl QwenImage21Trainer {
             )));
         }
         let probe = loader::load_transformer_lazy(&root)?;
-        if probe.is_quantized() {
+        let base_is_packed = tier != Tier::Bf16 || probe.is_quantized();
+        if probe.is_quantized() && !spec.allow_quantized_base {
             return Err(quantized_base_refusal(&format!(
                 "{}/transformer holds packed weights",
                 root.display()
@@ -925,6 +931,7 @@ impl QwenImage21Trainer {
             vision,
             probe,
             facts,
+            base_is_packed,
             memory_budget_override: None,
         })
     }
@@ -2010,6 +2017,7 @@ impl Trainer for QwenImage21Trainer {
         // trainer is a typed `Unsupported`, never a silently trained plain adapter.
         gen_core_train::validate_control_request(self.descriptor(), req)?;
         gen_core_train::validate_full_finetune_request(self.descriptor(), req)?;
+        gen_core_train::validate_qlora_request(TRAINER_ID, self.base_is_packed, &req.config)?;
         // Shared training-technique floor (epic 2123 E3): a technique this trainer does not
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
@@ -2143,10 +2151,12 @@ impl QwenImage21Trainer {
 
         // --- 3. the dense DiT, at the training compute dtype ---
         let mut transformer = loader::load_transformer(&self.root)?;
-        if transformer.is_quantized() {
+        let packed = transformer.is_quantized();
+        let qlora = gen_core_train::validate_qlora_request(TRAINER_ID, packed, cfg)?;
+        if packed && !qlora {
             return Err(quantized_base_refusal("the loaded DiT is packed"));
         }
-        if transformer.compute_dtype() != plan.compute_dtype {
+        if packed || transformer.compute_dtype() != plan.compute_dtype {
             transformer.cast_weights(plan.compute_dtype)?;
         }
         training_memory_trace("dit_loaded", None, Some(pool));
@@ -6359,5 +6369,22 @@ mod depth_anchoring_tests {
             .expect("must fail")
             .to_string();
         assert!(err.contains("TAEQI2.1"), "{err}");
+    }
+
+    #[test]
+    fn opt9_mlx_qwen_load_refuses_quant_by_default_and_rejects_non_q4_q8() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_spec = LoadSpec::new(mlx_gen::gen_core::WeightsSource::Dir(
+            dir.path().to_path_buf(),
+        ))
+        .with_quant(mlx_gen::gen_core::Quant::Q4);
+        let err = load_trainer(&default_spec).err().unwrap().to_string();
+        assert!(err.contains("dense"), "{err}");
+        let fp8_spec = LoadSpec::new(mlx_gen::gen_core::WeightsSource::Dir(
+            dir.path().to_path_buf(),
+        ))
+        .with_quant(mlx_gen::gen_core::Quant::Fp8Rowwise)
+        .with_allow_quantized_base(true);
+        assert!(load_trainer(&fp8_spec).is_err());
     }
 }

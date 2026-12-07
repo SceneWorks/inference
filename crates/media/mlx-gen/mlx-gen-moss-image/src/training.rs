@@ -1134,15 +1134,7 @@ impl LoadedTrainer {
                 (TrainAdapter::Lokr { targets }, p)
             }
         };
-        let mut opt = TrainOptimizer::from_config(
-            &c.optimizer,
-            c.learning_rate,
-            if c.optimizer.eq_ignore_ascii_case("adam") {
-                0.
-            } else {
-                c.weight_decay
-            },
-        )?;
+        let mut opt = TrainOptimizer::from_training_config(c)?;
         let transformer_files: Vec<_> = self
             .sources
             .ordinary

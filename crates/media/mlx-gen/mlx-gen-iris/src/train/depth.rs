@@ -734,9 +734,12 @@ impl Run {
         let params = rc_map(tensors);
         let cfg_model = config.model.clone();
         let kind = plan.optimizer.kind;
-        let mut opt = IrisOptimizer::new(&plan.optimizer, &params, |k, nd| {
-            full_param_route(k, nd, kind, &cfg_model)
-        })?;
+        let mut opt = IrisOptimizer::new_with_precision(
+            &plan.optimizer,
+            &params,
+            plan.optimizer_precision,
+            |k, nd| full_param_route(k, nd, kind, &cfg_model),
+        )?;
         let mut ema = plan.ema.map(|_| params.clone());
 
         let walk = DataWalk::new(kept.len(), plan.batch_size)?;

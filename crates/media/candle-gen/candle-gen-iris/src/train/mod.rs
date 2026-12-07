@@ -1257,11 +1257,12 @@ impl Run {
             OptimizerOffload::None => device.clone(),
             OptimizerOffload::Cpu => Device::Cpu,
         };
-        let mut opt = IrisOptimizer::new_sharded_with_offload(
+        let mut opt = IrisOptimizer::new_sharded_with_options(
             &plan.optimizer,
             &params,
             &full_rows,
             plan.optimizer_offload,
+            plan.optimizer_precision,
             route,
         )?;
         let core_ema = |m: &Params, dev: &Device| -> Result<Tensors> {

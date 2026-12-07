@@ -920,6 +920,8 @@ pub struct WanMoeTrainer {
     variant: TrainVariant,
     root: PathBuf,
     device: Device,
+    /// Whether any expert component on disk is packed Q4/Q8 (requires explicit QLoRA opt-in).
+    base_is_packed: bool,
 }
 
 /// Construct the (lazy) candle Wan A14B trainer from a [`LoadSpec`] whose `weights` is the A14B snapshot
@@ -947,22 +949,29 @@ fn load_variant(spec: &LoadSpec, variant: TrainVariant) -> Result<Box<dyn Traine
         }
     };
     if spec.quantize.is_some() {
-        return Err(CandleError::Msg(format!(
-            "{} trainer requires dense weights; explicit quantization is unsupported",
-            variant.id()
-        )));
+        if !spec.allow_quantized_base {
+            return Err(CandleError::Msg(format!(
+                "{} trainer requires dense weights; explicit quantization is unsupported",
+                variant.id()
+            )));
+        }
+        gen_core_train::validate_qlora_load_quant(variant.id(), spec)?;
     }
     let components: &[&str] = if variant.dual() {
         &["transformer", "transformer_2"]
     } else {
         &["transformer"]
     };
+    let mut base_is_packed = false;
     for component in components {
         if packed_component(&root, component)? {
-            return Err(CandleError::Msg(format!(
-                "{} trainer requires dense weights; {component} is physically packed/quantized",
-                variant.id()
-            )));
+            if !spec.allow_quantized_base {
+                return Err(CandleError::Msg(format!(
+                    "{} trainer requires dense weights; {component} is physically packed/quantized",
+                    variant.id()
+                )));
+            }
+            base_is_packed = true;
         }
     }
     Ok(Box::new(WanMoeTrainer {
@@ -970,6 +979,7 @@ fn load_variant(spec: &LoadSpec, variant: TrainVariant) -> Result<Box<dyn Traine
         variant,
         root,
         device: candle_gen::default_device()?,
+        base_is_packed,
     }))
 }
 
@@ -1066,6 +1076,11 @@ impl Trainer for WanMoeTrainer {
                 self.variant.id()
             )));
         }
+        gen_core_train::validate_qlora_request(
+            self.variant.id(),
+            self.base_is_packed,
+            &req.config,
+        )?;
         if req
             .items
             .iter()
@@ -1332,7 +1347,6 @@ impl WanMoeTrainer {
         // --- build the two experts (transformer/ = high-noise, transformer_2/ = low-noise) ---
         let suffixes = flow_match::resolve_target_suffixes(cfg, &WAN_ATTN_TARGETS);
         let accum = cfg.gradient_accumulation.max(1);
-        let weight_decay = flow_match::effective_weight_decay(cfg);
         let mae = flow_match::is_mae(cfg);
         let boundary = variant.boundary();
         let plans = if dual {
@@ -1370,12 +1384,7 @@ impl WanMoeTrainer {
                 .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9));
             let set = flow_match::install_adapt_adapters(&mut dit, cfg, &suffixes, seed, device)?;
             dit.prepare_training()?;
-            let opt = TrainOptimizer::from_config(
-                &cfg.optimizer,
-                set.vars.clone(),
-                cfg.learning_rate,
-                weight_decay,
-            )?;
+            let opt = flow_match::optimizer_from_config(cfg, set.vars.clone())?;
             let (total_updates, warmup_updates) =
                 schedule_updates(expert_schedule_micro, accum, expert_warmup);
             experts.push(ExpertState {
@@ -3431,5 +3440,26 @@ mod subject_mask_reference_tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED training::subject_mask_reference_tests::the_video_reference_path_hands_each_entry_its_items_mask");
+    }
+
+    #[test]
+    fn opt9_wan_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
     }
 }

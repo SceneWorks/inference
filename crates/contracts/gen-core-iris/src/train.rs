@@ -1290,6 +1290,41 @@ impl OptimizerOffload {
     }
 }
 
+/// Re-export [`gen_core::train::OptimizerPrecision`] directly under `gen_core_iris::train`.
+pub use gen_core::train::OptimizerPrecision;
+
+/// Parse Iris's explicit opt-in `optimizer_precision` (`"fp32"` default | `"int8"`), honoring
+/// `TrainingConfig::optimizer_precision` and the Iris options bag while rejecting invalid spellings
+/// or explicit contradictions. Never reads `optimized_composition`.
+pub fn resolve_optimizer_precision(
+    scope: &str,
+    cfg_precision: OptimizerPrecision,
+    opt_value: Option<&str>,
+) -> Result<OptimizerPrecision> {
+    let from_opt = match opt_value {
+        None => None,
+        Some("fp32") => Some(OptimizerPrecision::Fp32),
+        Some("int8") => Some(OptimizerPrecision::Int8),
+        Some(other) => {
+            return Err(Error::Msg(format!(
+                "{scope}: optimizer_precision {other:?} (fp32 | int8)"
+            )))
+        }
+    };
+    if cfg_precision != OptimizerPrecision::Fp32 && from_opt.is_some_and(|p| p != cfg_precision) {
+        return Err(Error::Msg(format!(
+            "{scope}: optimizer_precision = {} contradicts model_options.optimizer_precision = {}",
+            cfg_precision.as_str(),
+            from_opt.unwrap().as_str()
+        )));
+    }
+    Ok(if cfg_precision != OptimizerPrecision::Fp32 {
+        cfg_precision
+    } else {
+        from_opt.unwrap_or(OptimizerPrecision::Fp32)
+    })
+}
+
 /// `train.resume_data_policy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeDataPolicy {
@@ -1422,6 +1457,8 @@ const OPTION_KEYS_S11: [&str; 28] = [
 /// Minimum-memory optimization knobs (OPT-8 / SW-7435): numerically equivalent; omitted from
 /// resume identities so pre-SW-7435 checkpoints and configs remain byte-identical.
 const OPTION_KEYS_OPT8: [&str; 2] = ["repa_conditioning", "optimizer_offload"];
+/// Explicit user opt-in optimizer precision knob (OPT-9 / SW-7436): `"fp32"` (default) or `"int8"`.
+const OPTION_KEYS_OPT9: [&str; 1] = ["optimizer_precision"];
 
 impl IrisTrainOptions {
     /// Read the options object from a request (absent = all defaults). Unknown keys are refused.
@@ -1440,14 +1477,16 @@ impl IrisTrainOptions {
                 && !OPTION_KEYS_EXTRA.contains(&key.as_str())
                 && !OPTION_KEYS_S11.contains(&key.as_str())
                 && !OPTION_KEYS_OPT8.contains(&key.as_str())
+                && !OPTION_KEYS_OPT9.contains(&key.as_str())
             {
                 return Err(Error::Unsupported(format!(
                     "iris training: model_options.{OPTIONS_KEY}.{key} is not an Iris training \
-                     option (known: {}, {}, {}, {})",
+                     option (known: {}, {}, {}, {}, {})",
                     OPTION_KEYS.join(", "),
                     OPTION_KEYS_EXTRA.join(", "),
                     OPTION_KEYS_S11.join(", "),
-                    OPTION_KEYS_OPT8.join(", ")
+                    OPTION_KEYS_OPT8.join(", "),
+                    OPTION_KEYS_OPT9.join(", ")
                 )));
             }
         }
@@ -1590,6 +1629,8 @@ pub struct IrisTrainPlan {
     pub repa_conditioning: RepaConditioningMode,
     /// Where FP32 optimizer states and EMA master weights live (`none` | `cpu`).
     pub optimizer_offload: OptimizerOffload,
+    /// Optimizer moment storage precision (`fp32` default | `int8` explicit opt-in, `SW-7436` / OPT-9).
+    pub optimizer_precision: OptimizerPrecision,
     /// Checkpoint cadence in optimizer steps (`TrainingConfig::save_every / grad_accum`); 0 = off.
     pub save_every: u32,
     pub keep_last_checkpoints: usize,
@@ -2073,6 +2114,11 @@ impl IrisTrainPlan {
             "iris training",
             opts.string("optimizer_offload")?.as_deref(),
         )?;
+        let optimizer_precision = resolve_optimizer_precision(
+            "iris training",
+            cfg.optimizer_precision,
+            opts.string("optimizer_precision")?.as_deref(),
+        )?;
         let resume_data_policy = match opts.string("resume_data_policy")?.as_deref() {
             None | Some("exact") => ResumeDataPolicy::Exact,
             Some("new_phase") => ResumeDataPolicy::NewPhase,
@@ -2226,6 +2272,7 @@ impl IrisTrainPlan {
             text_conditioning,
             repa_conditioning,
             optimizer_offload,
+            optimizer_precision,
             save_every: cfg.save_every / accum_u32,
             keep_last_checkpoints: opts.u64("keep_last_checkpoints")?.unwrap_or(0) as usize,
             milestone_steps,
@@ -2309,11 +2356,18 @@ impl IrisTrainPlan {
                 digest_strings(targets)
             ),
         };
-        format!(
+        let mut id = format!(
             "artifact={artifact};optimizer={};ema={}",
             self.optimizer.kind.as_str(),
             self.ema.is_some()
-        )
+        );
+        if self.optimizer_precision.is_int8() {
+            id.push_str(&format!(
+                ";optimizer_precision={}",
+                self.optimizer_precision.as_str()
+            ));
+        }
+        id
     }
 
     /// The data-shaping identity an `exact` resume additionally requires. The micro-batch and the

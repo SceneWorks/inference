@@ -120,6 +120,20 @@ pub fn effective_weight_decay(cfg: &TrainingConfig) -> f32 {
     }
 }
 
+/// Construct [`TrainOptimizer`] from `cfg` honoring `cfg.optimizer_precision` (`Fp32` default;
+/// explicit `Int8` selects 8-bit AdamW, `SW-7436`).
+pub fn optimizer_from_config(cfg: &TrainingConfig, vars: Vec<Var>) -> Result<TrainOptimizer> {
+    let precision = gen_core_train::optimizer_precision_from_config(cfg)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+    TrainOptimizer::from_config_with_precision(
+        &cfg.optimizer,
+        vars,
+        cfg.learning_rate,
+        effective_weight_decay(cfg),
+        precision,
+    )
+}
+
 /// Sample a **unit** flow-match timestep `t ∈ [1e-3, 1−1e-3]` — a faithful port of the MLX
 /// `sample_training_timestep` / SceneWorks sampler: `sigmoid(randn)` by default, `uniform` for
 /// `linear`/`uniform`, `(uniform + sigmoid(randn))/2` for `weighted`; bias `high` → `√t`, `low` → `t²`.
@@ -1142,12 +1156,7 @@ pub fn run_flow_match_training<T: FlowMatchTrainer>(
     )?;
 
     // --- optimizer + schedule ---
-    let mut opt = TrainOptimizer::from_config(
-        &cfg.optimizer,
-        set.vars.clone(),
-        cfg.learning_rate,
-        effective_weight_decay(cfg),
-    )?;
+    let mut opt = optimizer_from_config(cfg, set.vars.clone())?;
     let accum = cfg.gradient_accumulation.max(1);
     let (total_updates, warmup_updates) = schedule_updates(
         if bounded_profile { 6 } else { cfg.steps },
@@ -1255,12 +1264,7 @@ pub fn run_flow_match_training<T: FlowMatchTrainer>(
                 for (var, value) in set.vars.iter().zip(&initial) {
                     var.set(value)?;
                 }
-                opt = TrainOptimizer::from_config(
-                    &cfg.optimizer,
-                    set.vars.clone(),
-                    cfg.learning_rate,
-                    effective_weight_decay(cfg),
-                )?;
+                opt = optimizer_from_config(cfg, set.vars.clone())?;
                 update_idx = 0;
                 if segment == 1 || recovery_profile || paired_profile {
                     device.synchronize()?;
@@ -3466,5 +3470,28 @@ mod preparation_admission_tests {
                 .unwrap();
             assert!(!adapt_host.lin.is_trainable_frozen());
         }
+    }
+
+    #[test]
+    fn optimizer_from_config_honors_optimizer_precision_opt_in() {
+        use super::{DType, Device, TrainOptimizer, TrainingConfig, Var};
+        let v = Var::zeros((2, 2), DType::F32, &Device::Cpu).unwrap();
+        let fp32 =
+            super::optimizer_from_config(&TrainingConfig::default(), vec![v.clone()]).unwrap();
+        assert!(matches!(fp32, TrainOptimizer::Adam(_)));
+
+        let int8_cfg = TrainingConfig {
+            optimizer_precision: crate::gen_core::train::OptimizerPrecision::Int8,
+            ..Default::default()
+        };
+        let int8 = super::optimizer_from_config(&int8_cfg, vec![v.clone()]).unwrap();
+        assert!(matches!(int8, TrainOptimizer::AdamW8Bit(_)));
+
+        let prodigy_int8 = TrainingConfig {
+            optimizer: "prodigy".into(),
+            optimizer_precision: crate::gen_core::train::OptimizerPrecision::Int8,
+            ..Default::default()
+        };
+        assert!(super::optimizer_from_config(&prodigy_int8, vec![v]).is_err());
     }
 }

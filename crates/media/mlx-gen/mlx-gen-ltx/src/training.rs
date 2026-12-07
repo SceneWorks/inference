@@ -196,6 +196,9 @@ pub struct LtxTrainer {
     /// Backing safetensors source for lazy 1-block-window transformer block streaming (`SW-7433`).
     transformer_source: Option<mlx_gen::train::block_swap::LazyBlockWeights>,
     cfg: LtxConfig,
+    /// `true` when this instance loaded an LTX-2.5 Dev/q8 (`bits == 8`) tier (`SW-7436`), which
+    /// requires explicit `qlora_quantized_base = true` on `validate`/`train` (unlike legacy q4).
+    is_ltx25_q8: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -233,6 +236,9 @@ impl Trainer for LtxTrainer {
                         first train() to reclaim ~24 GB; construct a fresh trainer for each job"
             )
             .into());
+        }
+        if self.is_ltx25_q8 {
+            gen_core_train::validate_qlora_request(MODEL_25_ID, true, &req.config)?;
         }
         validate_floors(self.descriptor(), req)
     }

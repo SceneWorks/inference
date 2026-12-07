@@ -11,6 +11,8 @@ use super::*;
 /// override exists), so `validate` and `train`'s refusal floors never read weights; see
 /// [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer).
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant("ltx_2_3", spec)
+        .map_err(|e| mlx_gen::Error::Msg(e.to_string()))?;
     snapshot_root_23(spec)?;
     crate::model::resolve_gemma_dir(spec.text_encoder.as_ref())?;
     Ok(Box::new(mlx_gen::train::lazy::LazyTrainer::new(
@@ -47,10 +49,20 @@ pub(super) fn load_weights_23(spec: &LoadSpec) -> Result<LtxTrainer> {
 /// The weights load lazily (sc-2124): construction only checks the spec, so `validate` and `train`'s
 /// refusal floors never read weights; see [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer).
 pub fn load_trainer_25(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
-    snapshot_root_25(spec)?;
+    gen_core_train::validate_qlora_load_quant(MODEL_25_ID, spec)
+        .map_err(|e| mlx_gen::Error::Msg(e.to_string()))?;
+    let root = snapshot_root_25(spec)?;
+    let is_q8 = SplitModel::from_model_dir(root)
+        .ok()
+        .is_some_and(|split| split.quantized && split.bits == 8);
+    let floors: mlx_gen::train::lazy::ValidateFloors = if is_q8 {
+        validate_floors_25_q8
+    } else {
+        validate_floors
+    };
     Ok(Box::new(mlx_gen::train::lazy::LazyTrainer::new(
         trainer_descriptor_25(),
-        validate_floors,
+        floors,
         {
             let spec = spec.clone();
             move || load_weights_25(&spec)
@@ -75,7 +87,7 @@ pub(super) fn load_weights_25(spec: &LoadSpec) -> Result<LtxTrainer> {
     crate::bundle::assert_gemma_version(&bundle)?;
     ensure_ltx25_training_variant(crate::dev_sampler::from_bundle(&bundle)?)?;
     let split = SplitModel::from_model_dir(root)?;
-    ensure_ltx25_training_tier(split)?;
+    ensure_ltx25_training_tier_with_qlora(split, spec.allow_quantized_base)?;
     let cfg = LtxConfig::from_bundle(&bundle)?;
     let vae_cfg = LtxVaeConfig::from_bundle(&bundle, LtxComponent::ConvVideoVae)?;
     let transformer_path = bundle
@@ -136,6 +148,7 @@ pub(super) fn load_weights_25(spec: &LoadSpec) -> Result<LtxTrainer> {
             transformer_path,
         )),
         cfg,
+        is_ltx25_q8: split.bits == 8,
     })
 }
 
@@ -209,5 +222,6 @@ pub(super) fn load_trainer_from_dir(
             transformer_path,
         )),
         cfg,
+        is_ltx25_q8: false,
     })
 }

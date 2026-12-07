@@ -62,8 +62,7 @@ use mlx_gen::train::subject_mask::PreparedSubjectMask;
 use mlx_gen::train::tae::TinyDecoderSpec;
 use mlx_gen::train::trainer_loop::SAMPLE_PROMPT_CAP;
 use mlx_gen::{
-    Image, NetworkType, Result, TrainOptimizer, TrainingConfig, TrainingOutput, TrainingProgress,
-    TrainingRequest,
+    Image, NetworkType, Result, TrainingConfig, TrainingOutput, TrainingProgress, TrainingRequest,
 };
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
@@ -1243,13 +1242,7 @@ pub fn train_family<H: SdxlFamilyHooks>(
         let lt = cfg.loss_type.to_ascii_lowercase();
         lt == "mae" || lt == "l1"
     };
-    // AdamW with wd=0 is identical to Adam, so the one optimizer covers both choices.
-    let weight_decay = if cfg.optimizer.eq_ignore_ascii_case("adam") {
-        0.0
-    } else {
-        cfg.weight_decay
-    };
-    let mut opt = TrainOptimizer::from_config(&cfg.optimizer, cfg.learning_rate, weight_decay)?;
+    let mut opt = mlx_gen::train::trainer_loop::adapter_optimizer(cfg)?;
 
     let accum = cfg.gradient_accumulation.max(1);
     let (total_updates, warmup_updates) = schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);

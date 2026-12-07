@@ -1105,6 +1105,12 @@ pub struct Sd3Transformer {
     context_embedder: AdaptableLinear,
     blocks: Vec<JointBlock>,
     block_stream: Option<crate::residency::Sd3BlockStream>,
+    /// Whether the snapshot loaded pre-quantized Q4/Q8 weights (`SW-7436`); retained across
+    /// [`Self::release_resident_blocks`] so `is_quantized()` stays truthful during 1-block streaming.
+    prequantized: bool,
+    /// Runtime Q4/Q8 bit-width applied in-memory to a dense snapshot (`SW-7436`), replayed by
+    /// [`Self::load_train_block`] on streamed dense blocks before `cast_weights`.
+    pub(crate) runtime_quant_bits: Option<i32>,
     norm_out: AdaLnContinuous,
     proj_out: AdaptableLinear,
 }
@@ -1124,15 +1130,22 @@ impl Sd3Transformer {
                 w, i, is_last, is_dual, heads, head_dim,
             )?);
         }
+        let context_embedder = lin(w, "context_embedder")?;
+        let proj_out = lin(w, "proj_out")?;
+        let prequantized = context_embedder.is_quantized()
+            || proj_out.is_quantized()
+            || blocks.first().is_some_and(|b| b.attn.to_out.is_quantized());
         Ok(Self {
             arch: *arch,
             patch_embed: PatchEmbed::from_weights(w, arch)?,
             time_text_embed: TimeTextEmbed::from_weights(w, arch)?,
-            context_embedder: lin(w, "context_embedder")?,
+            context_embedder,
             blocks,
             block_stream: None,
+            prequantized,
+            runtime_quant_bits: None,
             norm_out: AdaLnContinuous::from_weights(w, "norm_out")?,
-            proj_out: lin(w, "proj_out")?,
+            proj_out,
         })
     }
 
@@ -1150,6 +1163,7 @@ impl Sd3Transformer {
     /// equivalent of loading an already-packed checkpoint. The four per-block qk-RMSNorms and the
     /// learned `pos_embed` table stay dense (matching [`crate::convert::quantize_sd3_transformer`]).
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
+        let was_quantized = self.is_quantized();
         self.time_text_embed.quantize(bits)?;
         self.context_embedder.quantize(bits, None)?;
         for b in &mut self.blocks {
@@ -1157,6 +1171,9 @@ impl Sd3Transformer {
         }
         self.norm_out.quantize(bits)?;
         self.proj_out.quantize(bits, None)?;
+        if !was_quantized {
+            self.runtime_quant_bits = Some(bits);
+        }
         Ok(())
     }
 
@@ -1175,6 +1192,18 @@ impl Sd3Transformer {
         self.context_embedder
             .weight_dtype()
             .unwrap_or(Dtype::Float32)
+    }
+
+    /// Whether the transformer carries a packed Q4/Q8 quantized base (`SW-7436`).
+    pub fn is_quantized(&self) -> bool {
+        self.prequantized
+            || self.runtime_quant_bits.is_some()
+            || self.context_embedder.is_quantized()
+            || self.proj_out.is_quantized()
+            || self
+                .blocks
+                .first()
+                .is_some_and(|b| b.attn.to_out.is_quantized())
     }
 
     /// The number of joint `transformer_blocks` — the trainer's gradient-checkpoint bookkeeping
@@ -1257,9 +1286,10 @@ impl Sd3Transformer {
                 self.arch.num_heads as i32,
                 self.arch.head_dim as i32,
             )?;
-            if dtype == Dtype::Bfloat16 {
-                blk.cast_weights(dtype)?;
+            if let Some(bits) = self.runtime_quant_bits {
+                blk.quantize(bits)?;
             }
+            blk.cast_weights(dtype)?;
             Ok(blk)
         } else {
             self.blocks.get(index).cloned().ok_or_else(|| {
@@ -1975,5 +2005,104 @@ mod tests {
         }
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED transformer::tests::ada_ln_zero_x_chunk_order_matches_diffusers");
+    }
+
+    fn tiny_sd3_quant_arch() -> Sd3Arch {
+        Sd3Arch {
+            num_layers: 2,
+            num_heads: 1,
+            head_dim: 64,
+            patch_size: 2,
+            in_channels: 16,
+            out_channels: 16,
+            joint_attention_dim: 64,
+            pooled_projection_dim: 64,
+            caption_projection_dim: 64,
+            pos_embed_max_size: 4,
+            time_proj_dim: 64,
+            dual_attention_layers: 0,
+        }
+    }
+
+    fn write_tiny_sd3_dir(dir: &std::path::Path, arch: &Sd3Arch, prequant_bf16: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let dt = if prequant_bf16 {
+            Dtype::Bfloat16
+        } else {
+            Dtype::Float32
+        };
+        let mut named: Vec<(String, Array)> = Vec::new();
+        for entry in crate::convert::expected_transformer_tensors(arch) {
+            let shape: Vec<i32> = entry.shape.iter().map(|&d| d as i32).collect();
+            let arr = Array::zeros::<f32>(&shape).unwrap().as_dtype(dt).unwrap();
+            let should_quant = prequant_bf16
+                && entry.key.ends_with(".weight")
+                && shape.len() == 2
+                && shape[1] % 64 == 0
+                && entry.key.starts_with("transformer_blocks.");
+            if should_quant {
+                let prefix = entry.key.trim_end_matches(".weight");
+                let (wq, scales, biases) = mlx_rs::ops::quantize(&arr, Some(64), Some(4)).unwrap();
+                named.push((format!("{prefix}.weight"), wq));
+                named.push((format!("{prefix}.scales"), scales));
+                named.push((format!("{prefix}.biases"), biases));
+            } else {
+                named.push((entry.key, arr));
+            }
+        }
+        let refs: Vec<(&str, &Array)> = named.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Array::save_safetensors(refs, None, dir.join("model.safetensors")).unwrap();
+    }
+
+    /// SW-7436: pre-quantized BF16-scale SD3 snapshot trained with `train_dtype = "f32"` under
+    /// 1-block-window streaming must cast streamed quantized blocks to F32 unconditionally.
+    #[test]
+    fn prequantized_bf16_scale_f32_streaming_casts_streamed_block_to_f32() {
+        let arch = tiny_sd3_quant_arch();
+        let tmp = tempfile::tempdir().unwrap();
+        write_tiny_sd3_dir(tmp.path(), &arch, true);
+
+        let mut dit = Sd3Transformer::from_dir(tmp.path(), &arch).unwrap();
+        assert!(dit.is_quantized());
+        assert_eq!(dit.runtime_quant_bits, None);
+
+        dit.cast_weights(Dtype::Float32).unwrap();
+        assert_eq!(dit.release_resident_blocks(), arch.num_layers);
+        assert!(
+            dit.is_quantized(),
+            "pre-quantized SD3 must remain quantized after release_resident_blocks"
+        );
+
+        let src = mlx_gen::train::block_swap::LazyBlockWeights::from_dir(tmp.path()).unwrap();
+        let blk = dit.load_train_block(Some(&src), 0, Dtype::Float32).unwrap();
+        assert!(blk.attn.to_out.is_quantized());
+        assert_eq!(blk.attn.to_out.compute_dtype(), Some(Dtype::Float32));
+    }
+
+    /// SW-7436: runtime `quantize(4)` on a dense SD3 directory records `runtime_quant_bits =
+    /// Some(4)` and quantizes streamed blocks loaded from that dense directory.
+    #[test]
+    fn runtime_quantize_dense_dir_quantizes_streamed_block() {
+        let arch = tiny_sd3_quant_arch();
+        let tmp = tempfile::tempdir().unwrap();
+        write_tiny_sd3_dir(tmp.path(), &arch, false);
+
+        let mut dit = Sd3Transformer::from_dir(tmp.path(), &arch).unwrap();
+        assert!(!dit.is_quantized());
+        dit.quantize(4).unwrap();
+        assert_eq!(dit.runtime_quant_bits, Some(4));
+        assert!(dit.is_quantized());
+
+        dit.cast_weights(Dtype::Float32).unwrap();
+        assert_eq!(dit.release_resident_blocks(), arch.num_layers);
+        assert!(dit.is_quantized());
+
+        let src = mlx_gen::train::block_swap::LazyBlockWeights::from_dir(tmp.path()).unwrap();
+        let blk = dit.load_train_block(Some(&src), 0, Dtype::Float32).unwrap();
+        assert!(
+            blk.attn.to_out.is_quantized(),
+            "streamed dense SD3 block must be quantized when runtime_quant_bits = Some(4)"
+        );
+        assert_eq!(blk.attn.to_out.compute_dtype(), Some(Dtype::Float32));
     }
 }

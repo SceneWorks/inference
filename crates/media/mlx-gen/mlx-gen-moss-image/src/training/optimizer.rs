@@ -17,8 +17,8 @@ impl MossOptimizer {
     pub(crate) fn is_supported(name: &str) -> bool {
         mlx_gen::TrainOptimizer::is_supported(name)
     }
-    pub(crate) fn from_config(name: &str, lr: f32, weight_decay: f32) -> Result<Self> {
-        let inner = mlx_gen::TrainOptimizer::from_config(name, lr, weight_decay)?;
+    pub(crate) fn from_training_config(cfg: &TrainingConfig) -> Result<Self> {
+        let inner = mlx_gen::train::trainer_loop::adapter_optimizer(cfg)?;
         let adam_updates = matches!(inner, mlx_gen::TrainOptimizer::AdamW { .. }).then_some(0);
         Ok(Self {
             inner,

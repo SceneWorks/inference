@@ -713,9 +713,10 @@ impl Run {
         };
         let g = &plan.generator;
         let cfg_model = config.model.clone();
-        let mut opt = IrisOptimizer::new(
+        let mut opt = IrisOptimizer::new_with_precision(
             &adamw_plan(g.lr, g.betas, g.weight_decay),
             &params,
+            plan.optimizer_precision,
             |k, nd| match adapter_targets.get(k) {
                 Some(t) => adapter_param_route(t, nd, OptimizerKind::AdamW),
                 None => full_param_route(k, nd, OptimizerKind::AdamW, &cfg_model),
@@ -726,9 +727,10 @@ impl Run {
         let (frozen, mut head, mut sn) = build_frozen(res, &plan, trainer.nets.as_ref())?;
         let head_cfg = frozen.critic.head;
         let c = &plan.critic;
-        let mut critic_opt = IrisOptimizer::new(
+        let mut critic_opt = IrisOptimizer::new_with_precision(
             &adamw_plan(c.lr, c.betas, c.weight_decay),
             &head,
+            plan.optimizer_precision,
             critic_routes,
         )?;
 

@@ -71,9 +71,10 @@ pub struct Flux3Trainer {
 }
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
     gen_core_train::refuse_trainer_load_overlays(BASE_MODEL_ID, spec).map_err(Error::from)?;
+    gen_core_train::validate_qlora_load_quant(BASE_MODEL_ID, spec).map_err(Error::from)?;
     if spec.load_shape != gen_core::LoadShape::EagerMaterialization
         || !matches!(spec.weights, WeightsSource::Dir(_))
-        || spec.quantize.is_some()
+        || (!spec.allow_quantized_base && spec.quantize.is_some())
         || !spec.adapters.is_empty()
         || spec.pid.is_some()
         || spec.text_encoder.is_some()
@@ -101,6 +102,7 @@ impl Trainer for Flux3Trainer {
         gen_core_train::validate_control_request(self.descriptor(), req)?;
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
+        let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
         let opts = TrainingOptions::parse(req)?;
         controller::ensure_new_output(req)?;
         if self.spec.precision == Precision::Fp32 && opts.precision != TrainingPrecision::F32 {
@@ -515,6 +517,7 @@ fn host_pixels(image: &gen_core::Image) -> Result<Array> {
 /// The pinned base a run trains against, admitted by [`admit_base`].
 struct AdmittedBase {
     cfg: gen_core_flux3::Flux3Config,
+    storage: NativeDitStorage,
     resources: GenerationResources,
     /// The pinned resources' observed digests at admission.
     artifacts: BTreeMap<String, String>,
@@ -557,12 +560,14 @@ fn execute(
         ));
     }
     let dit_path = base.resources.package_dir.join(DIT_WEIGHTS_FILE);
-    let dit = crate::model::load_dit(&dit_path, &base.cfg, dtype)?;
-    let mut graph = TrainingGraph::new(
+    let base_is_packed = base.storage != NativeDitStorage::Publisher(DitFormat::Dense);
+    let dit = crate::model::load_dit_with_storage(&dit_path, &base.cfg, dtype, base.storage)?;
+    let mut graph = TrainingGraph::new_with_qlora(
         dit,
         req.config.rank as usize,
         req.config.alpha as f64,
         &req.config.lora_target_modules,
+        base_is_packed,
     )?;
     // SW-7433: plan 1-block-window streaming across FLUX.3 early + single blocks.
     let n_blocks = 3 * base.cfg.dit.depth + base.cfg.dit.depth_single;
@@ -617,11 +622,22 @@ fn admit_base(spec: &LoadSpec, req: &TrainingRequest) -> Result<AdmittedBase> {
     let cfg = gen_core_flux3::resolve_checkpoint(root).map_err(Error::from)?;
     cfg.validate_route(BASE_MODEL_ID).map_err(Error::from)?;
     let storage = NativeDitStorage::from_package(root).map_err(Error::from)?;
-    if storage != NativeDitStorage::Publisher(DitFormat::Dense) {
-        return Err(invalid(format!(
-            "requires the dense pinned base directory, not a {} package",
-            storage.key().map_err(Error::from)?
-        )));
+    let base_is_packed = storage != NativeDitStorage::Publisher(DitFormat::Dense);
+    let qlora = gen_core_train::validate_qlora_request(BASE_MODEL_ID, base_is_packed, &req.config)
+        .map_err(Error::from)?;
+    if base_is_packed {
+        if !spec.allow_quantized_base || !qlora {
+            return Err(invalid(format!(
+                "requires the dense pinned base directory, not a {} package (opt into LoadSpec::allow_quantized_base and qlora_quantized_base for MLX affine Q4/Q8 QLoRA)",
+                storage.key().map_err(Error::from)?
+            )));
+        }
+        if !matches!(storage, NativeDitStorage::MlxAffine { bits: 4 | 8, .. }) {
+            return Err(invalid(format!(
+                "flux3 MLX QLoRA supports packed MLX affine Q4/Q8 bases only, got {}",
+                storage.key().map_err(Error::from)?
+            )));
+        }
     }
     storage
         .validate_headers(
@@ -636,6 +652,7 @@ fn admit_base(spec: &LoadSpec, req: &TrainingRequest) -> Result<AdmittedBase> {
         identity::observe_pinned_resources(&resources, &req.cancel).map_err(Error::from)?;
     Ok(AdmittedBase {
         cfg,
+        storage,
         resources,
         artifacts,
     })
@@ -1273,5 +1290,202 @@ mod tests {
                 .validate(&req)
                 .unwrap_or_else(|e| panic!("gradient_checkpointing={gradient_checkpointing}: {e}"));
         }
+    }
+
+    #[test]
+    fn opt9_mlx_flux3_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [mlx_gen::gen_core::Quant::Q4, mlx_gen::gen_core::Quant::Q8] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opt9_mlx_flux3_qlora_packed_affine_q4_converges_streams_and_exports_lora() {
+        let config =
+            gen_core_flux3::resolve_checkpoint(&fixtures().join("tiny-base-snapshot")).unwrap();
+        let dense_w =
+            Weights::from_file(fixtures().join("tiny-base-snapshot/model.safetensors")).unwrap();
+        let storage = NativeDitStorage::MlxAffine {
+            bits: 4,
+            group_size: 64,
+        };
+        let packed_targets = storage.packed_targets(&config.dit).unwrap();
+        let mut packed_map = std::collections::HashMap::<String, Array>::new();
+        for key in dense_w.keys() {
+            let arr = dense_w.require(key).unwrap();
+            if packed_targets.contains(key) {
+                let stem = key.strip_suffix(".weight").unwrap();
+                let bf = arr.as_dtype(Dtype::Bfloat16).unwrap();
+                let (wq, scales, biases) = mlx_rs::ops::quantize(&bf, 64, 4).unwrap();
+                mlx_rs::transforms::eval([&wq, &scales, &biases]).unwrap();
+                packed_map.insert(key.to_owned(), wq);
+                packed_map.insert(format!("{stem}.scales"), scales);
+                packed_map.insert(format!("{stem}.biases"), biases);
+            } else {
+                packed_map.insert(key.to_owned(), arr.clone());
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let packed_file = tmp.path().join("packed_q4.safetensors");
+        Array::save_safetensors(&packed_map, None, &packed_file).unwrap();
+
+        let affine = crate::nn::AffineTargets {
+            targets: packed_targets,
+            bits: 4,
+            group_size: 64,
+        };
+        let packed_w = Weights::from_file(&packed_file).unwrap();
+        let dit_refused = crate::Flux3Dit::from_weights_affine(
+            &packed_w,
+            &config.dit,
+            Dtype::Float32,
+            Some(&affine),
+        )
+        .unwrap();
+        assert!(dit_refused.is_quantized());
+
+        let golden =
+            Weights::from_file(fixtures().join("flux3_training_golden.safetensors")).unwrap();
+        let g = |k: &str| golden.require(k).unwrap().clone();
+
+        // Default TrainingGraph::new refuses quantized base.
+        let mut graph_default = TrainingGraph::new(dit_refused, 3, 1.5, &[]).unwrap();
+        let mut params = LoraParams::new();
+        for t in &graph_default.targets {
+            for s in ["lora_A.weight", "lora_B.weight"] {
+                let n = format!("{}.{}", t.native, s);
+                params.insert(n.clone().into(), g(&format!("initial/{n}")));
+            }
+        }
+        let image = g("clean");
+        let text = g("text");
+        let image_ids = ids(&g("image_ids"));
+        let text_ids = ids(&g("text_ids"));
+        let target = image.multiply(Array::from_f32(0.5)).unwrap();
+        let make_sample = || crate::SampleTokens {
+            image: &image,
+            image_ids: &image_ids,
+            image_cond: None,
+            text: &text,
+            text_ids: &text_ids,
+            timestep: 0.5,
+            target_timestep: None,
+        };
+        assert!(
+            graph_default
+                .loss_and_grads(&params, &[make_sample()], &target, 1.0)
+                .is_err(),
+            "default TrainingGraph must refuse packed MLX affine base"
+        );
+
+        // Opt-in QLoRA TrainingGraph::new_with_qlora(..., true) trains cleanly!
+        let packed_w2 = Weights::from_file(&packed_file).unwrap();
+        let dit = crate::Flux3Dit::from_weights_affine(
+            &packed_w2,
+            &config.dit,
+            Dtype::Float32,
+            Some(&affine),
+        )
+        .unwrap();
+        let mut graph = TrainingGraph::new_with_qlora(dit, 3, 1.5, &[], true).unwrap();
+        let mut opt = SourceAdamW::new(1e-2, 0.0).unwrap();
+        let (first_loss, first_grads) = graph
+            .loss_and_grads(&params, &[make_sample()], &target, 1.0)
+            .unwrap();
+        assert!(first_loss.is_finite());
+        let has_nonzero_grad = first_grads.values().any(|arr| {
+            mlx_rs::transforms::eval([arr]).unwrap();
+            let mx = arr.abs().unwrap().max(None).unwrap();
+            mlx_rs::transforms::eval([&mx]).unwrap();
+            let v = mx.item::<f32>();
+            assert!(v.is_finite());
+            v > 0.0
+        });
+        assert!(
+            has_nonzero_grad,
+            "MLX Flux3 QLoRA must produce non-zero finite grads"
+        );
+        opt.step(&mut params, &first_grads).unwrap();
+
+        let mut last_loss = first_loss;
+        for _ in 0..8 {
+            let (loss, grads) = graph
+                .loss_and_grads_checkpointed(&params, &[make_sample()], &target, 1.0)
+                .unwrap();
+            assert!(loss.is_finite());
+            opt.step(&mut params, &grads).unwrap();
+            last_loss = loss;
+        }
+        assert!(
+            last_loss < first_loss,
+            "MLX Flux3 QLoRA loss must decrease: first={first_loss} last={last_loss}"
+        );
+
+        // Verify SW-7433 1-block-window streaming works on packed MLX affine Q4!
+        let freed = graph.enable_streamed_1_block(
+            mlx_gen::train::block_swap::LazyBlockWeights::from_file(&packed_file),
+        );
+        assert!(freed > 0);
+        let (stream_loss, _stream_grads, diag) = graph
+            .loss_and_grads_streamed(&params, &[make_sample()], &target, 1.0)
+            .unwrap();
+        assert!(stream_loss.is_finite());
+        assert_eq!(diag.peak_live_blocks, 1);
+
+        // Export standard portable LoRA safetensors.
+        let factors = params
+            .iter()
+            .map(|(k, a)| {
+                (
+                    k.to_string(),
+                    a.shape().iter().map(|d| *d as usize).collect(),
+                )
+            })
+            .collect();
+        let identity = ResumeIdentity {
+            base_repo: gen_core_flux3::BASE_WEIGHTS_REPO.into(),
+            base_revision: gen_core_flux3::BASE_WEIGHTS_REVISION.into(),
+            artifacts: BTreeMap::from([("synthetic".into(), "a".repeat(64))]),
+            dataset: "b".repeat(64),
+            preprocessing: "c".repeat(64),
+            factors,
+            configuration: BTreeMap::from([
+                ("optimizer".into(), "adamw".into()),
+                ("learning_rate".into(), "0.01".into()),
+                ("rank".into(), "3".into()),
+                ("alpha".into(), "1.5".into()),
+                ("scaling".into(), "alpha/rank".into()),
+                ("precision".into(), "f32".into()),
+                ("backend".into(), "mlx".into()),
+                ("scheduler".into(), "constant".into()),
+                ("accumulation".into(), "1".into()),
+                (
+                    "rng".into(),
+                    gen_core_flux3::training::rng::RNG_ALGORITHM.into(),
+                ),
+            ]),
+        };
+        let exported = checkpoint::export_adapter(
+            &graph,
+            &params,
+            &identity,
+            tmp.path(),
+            "qlora_mlx.safetensors",
+            &CancelFlag::new(),
+        )
+        .unwrap();
+        let loaded = Weights::from_file(&exported).unwrap();
+        assert_eq!(loaded.len(), params.len());
     }
 }

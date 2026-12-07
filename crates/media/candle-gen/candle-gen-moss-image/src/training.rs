@@ -948,16 +948,7 @@ impl MossImageTrainer {
             .check(admission::Phase::Backward, budget)
             .map_err(admission_error)?;
         let set = transformer.training_adapter(c)?;
-        let mut opt = TrainOptimizer::from_config(
-            &c.optimizer,
-            set.vars.clone(),
-            c.learning_rate,
-            if c.optimizer.eq_ignore_ascii_case("adam") {
-                0.
-            } else {
-                c.weight_decay
-            },
-        )?;
+        let mut opt = candle_gen::train::flow_match::optimizer_from_config(c, set.vars.clone())?;
         let stem = checkpoint::file_stem(&req.file_name);
         let (mut start, mut update) = (0, 0);
         let mut window = GradientWindow::default();

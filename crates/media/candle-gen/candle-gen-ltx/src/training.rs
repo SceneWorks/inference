@@ -1477,6 +1477,8 @@ mod ltx25_restricted_normal_tests {
 }
 
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant(LABEL, spec)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
     let root = match &spec.weights {
         WeightsSource::Dir(path) => path.clone(),
         WeightsSource::File(_) => {
@@ -1509,6 +1511,8 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
 /// bundle resolver and Gemma-version assertion make a mismatched 2.3/Gemma-3 layout fail before
 /// any trainable factor is built.
 pub fn load_trainer_25(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant(MODEL_25_ID, spec)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
     let root = match &spec.weights {
         WeightsSource::Dir(root) => root,
         WeightsSource::File(_) => {
@@ -1527,7 +1531,7 @@ pub fn load_trainer_25(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
             root.display()
         )));
     }
-    let tier = resolve_ltx25_dev_q4_tier(root, &bundle)?;
+    let tier = resolve_ltx25_dev_tier(root, &bundle, spec.allow_quantized_base)?;
     Ok(Box::new(LtxTrainer {
         descriptor: trainer_descriptor_25(),
         route: TrainingRoute::Ltx25 { bundle, tier },
@@ -1546,6 +1550,13 @@ candle_gen::register_trainer! {
 /// LTX always trains f32. Bf16 was measured to decorrelate gradients through the deep distilled DiT.
 fn validate_ltx_request(req: &TrainingRequest, label: &str) -> Result<()> {
     flow_match::validate_flow_match_request(req, label)?;
+    let qlora = gen_core_train::qlora_quantized_base_from_config(&req.config)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+    if qlora && req.config.full_finetune {
+        return Err(CandleError::Msg(format!(
+            "{label}: qlora_quantized_base cannot be combined with full_finetune"
+        )));
+    }
     if req.config.network_type != NetworkType::Lora {
         return Err(CandleError::Msg(format!(
             "{label}: LoKr training is unsupported; LTX training is LoRA-only"
@@ -1855,7 +1866,8 @@ impl Trainer for LtxTrainer {
     }
 
     fn validate(&self, req: &TrainingRequest) -> gen_core::Result<()> {
-        if matches!(self.route, TrainingRoute::Ltx25 { .. }) {
+        if let TrainingRoute::Ltx25 { tier, .. } = &self.route {
+            validate_ltx25_tier_qlora(tier.manifest().quant.bits, &req.config)?;
             // The weights-free 2.5 preflight runs the specific LTX-2.5 refusals (subject mask, the
             // video-less depth workflows) and THEN the technique floor (epic 2123 E3), as the MLX
             // trainer does — the 2.5 reason wins over the generic "not supported" one.
@@ -2065,18 +2077,38 @@ fn tier(root: &std::path::Path, gemma_override: Option<&std::path::Path>) -> Res
     })
 }
 
+/// Enforce explicit `qlora_quantized_base = true` on LTX-2.5 Dev/q8 (`bits == 8`) while keeping
+/// the legacy Dev/q4 (`bits == 4`) route backwards-compatible by default (`SW-7436`).
+fn validate_ltx25_tier_qlora(bits: usize, cfg: &TrainingConfig) -> gen_core::Result<()> {
+    if bits == 8 {
+        gen_core_train::validate_qlora_request(MODEL_25_ID, true, cfg)?;
+    }
+    Ok(())
+}
+
 /// Validate the complete packed 2.5 tier and locate its independently packaged connector.  The
 /// connector cannot be recovered from the packed transformer: q4/q8 tiers intentionally split it
 /// so the Gemma projection and both AV connectors stay dense and identity-addressable.
+#[cfg(test)]
 fn validate_ltx25_dev_q4_manifest(manifest: &crate::tier::Ltx25TierManifest) -> Result<()> {
+    validate_ltx25_dev_manifest(manifest, false)
+}
+
+fn validate_ltx25_dev_manifest(
+    manifest: &crate::tier::Ltx25TierManifest,
+    allow_q8_qlora: bool,
+) -> Result<()> {
+    let tier_ok = (manifest.tier == "q4" && manifest.quant.bits == 4)
+        || (allow_q8_qlora && manifest.tier == "q8" && manifest.quant.bits == 8);
     if !manifest.model_version.starts_with("2.5")
-        || manifest.tier != "q4"
+        || !tier_ok
         || !manifest.quantized
-        || manifest.quant.bits != 4
         || manifest.quant.group != crate::quant::GROUP_SIZE
     {
         return Err(CandleError::Msg(format!(
-            "{MODEL_25_ID} trainer requires the packed LTX-2.5 dev/q4 tier (q4, 4-bit, group {}); got model_version={} tier={} quantized={} bits={} group={}",
+            "{MODEL_25_ID} trainer requires the packed LTX-2.5 dev/{} tier ({}, group {}); got model_version={} tier={} quantized={} bits={} group={}",
+            if allow_q8_qlora { "q4|q8" } else { "q4" },
+            if allow_q8_qlora { "4-bit or 8-bit" } else { "4-bit" },
             crate::quant::GROUP_SIZE,
             manifest.model_version,
             manifest.tier,
@@ -2088,10 +2120,13 @@ fn validate_ltx25_dev_q4_manifest(manifest: &crate::tier::Ltx25TierManifest) -> 
     Ok(())
 }
 
-/// The QLoRA trainer is deliberately narrower than inference: it trains only the exact split
-/// LTX-2.5 Dev/q4 release.  A dense, q8, or distilled artifact has a different memory/trajectory
-/// contract and must fail before a model/connector is materialized.
-fn resolve_ltx25_dev_q4_tier(root: &std::path::Path, bundle: &LtxBundle) -> Result<Ltx25Tier> {
+/// The QLoRA trainer trains the split LTX-2.5 Dev/q4 tier by default and also admits Dev/q8
+/// when explicit QLoRA opt-in (`LoadSpec::allow_quantized_base = true`, `SW-7436`) is set.
+fn resolve_ltx25_dev_tier(
+    root: &std::path::Path,
+    bundle: &LtxBundle,
+    allow_q8_qlora: bool,
+) -> Result<Ltx25Tier> {
     if bundle.layout() != LtxCheckpointLayout::Split {
         return Err(CandleError::Msg(format!(
             "{MODEL_25_ID} trainer requires a split LTX-2.5 bundle, got {}",
@@ -2111,7 +2146,7 @@ fn resolve_ltx25_dev_q4_tier(root: &std::path::Path, bundle: &LtxBundle) -> Resu
             root.display()
         ))
     })?;
-    validate_ltx25_dev_q4_manifest(tier.manifest())?;
+    validate_ltx25_dev_manifest(tier.manifest(), allow_q8_qlora)?;
     tier.validate()
         .map_err(|error| CandleError::Msg(error.to_string()))?;
     let selected_transformer = bundle
@@ -5413,6 +5448,36 @@ mod tests {
         manifest.quant.bits = 4;
         manifest.model_version = "2.3.0".into();
         assert!(validate_ltx25_dev_q4_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn opt9_ltx25_q8_tier_refused_by_default_and_admitted_with_qlora_opt_in() {
+        let source = PathBuf::from("synthetic-split-model-q8.json");
+        let q8 = crate::tier::Ltx25TierManifest::from_value(
+            &source,
+            &json!({
+                "tier":"q8", "model_version":"2.5.0", "quantized":true,
+                "quantization_bits":8, "quantization_group_size":64,
+                "component_detail":[]
+            }),
+        )
+        .unwrap();
+        assert!(
+            validate_ltx25_dev_manifest(&q8, false).is_err(),
+            "LTX-2.5 Q8 must stay refused without explicit allow_quantized_base"
+        );
+        validate_ltx25_dev_manifest(&q8, true).unwrap();
+
+        // SW-7436: LTX-2.5 Dev/q8 validate/train requires explicit qlora_quantized_base = true,
+        // while Dev/q4 stays backwards-compatible by default.
+        let default_cfg = TrainingConfig::default();
+        assert!(validate_ltx25_tier_qlora(4, &default_cfg).is_ok());
+        assert!(validate_ltx25_tier_qlora(8, &default_cfg).is_err());
+        let opt_in_cfg = TrainingConfig {
+            qlora_quantized_base: true,
+            ..Default::default()
+        };
+        assert!(validate_ltx25_tier_qlora(8, &opt_in_cfg).is_ok());
     }
 
     /// sc-24161: the LTX-2.5 weights-free preflight keeps the shared floors' typed variant — an

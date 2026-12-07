@@ -1083,3 +1083,68 @@ fn opt8_repa_conditioning_and_optimizer_offload_preserve_defaults_and_resume_ide
         assert!(err.to_string().contains(key), "{key}: {err}");
     }
 }
+
+#[test]
+fn opt9_optimizer_precision_defaults_fp32_opt_in_int8_and_guards_resume_identity() {
+    let cfg = tiny_config();
+    let default_plan =
+        IrisTrainPlan::resolve(&request(base_cfg()), &cfg, &defaults(), &linears()).unwrap();
+    assert_eq!(default_plan.optimizer_precision, OptimizerPrecision::Fp32);
+    assert!(!default_plan
+        .state_identity()
+        .contains("optimizer_precision"));
+
+    // optimized_composition never auto-enables Int8 optimizer precision.
+    let mut comp_cfg = base_cfg();
+    comp_cfg
+        .model_options
+        .insert("optimized_composition".into(), json!(true));
+    let comp_plan =
+        IrisTrainPlan::resolve(&request(comp_cfg), &cfg, &defaults(), &linears()).unwrap();
+    assert_eq!(comp_plan.optimizer_precision, OptimizerPrecision::Fp32);
+
+    // Explicit opt-in via model_options["iris"]["optimizer_precision"] = "int8".
+    let mut int8_opt_cfg = base_cfg();
+    int8_opt_cfg
+        .model_options
+        .insert(OPTIONS_KEY.into(), json!({"optimizer_precision": "int8"}));
+    let int8_opt_plan =
+        IrisTrainPlan::resolve(&request(int8_opt_cfg), &cfg, &defaults(), &linears()).unwrap();
+    assert_eq!(int8_opt_plan.optimizer_precision, OptimizerPrecision::Int8);
+    assert!(int8_opt_plan
+        .state_identity()
+        .contains(";optimizer_precision=int8"));
+    assert_ne!(
+        int8_opt_plan.state_identity(),
+        default_plan.state_identity()
+    );
+
+    // Explicit opt-in via TrainingConfig::optimizer_precision = OptimizerPrecision::Int8.
+    let mut int8_field_cfg = base_cfg();
+    int8_field_cfg.optimizer_precision = OptimizerPrecision::Int8;
+    let int8_field_plan =
+        IrisTrainPlan::resolve(&request(int8_field_cfg), &cfg, &defaults(), &linears()).unwrap();
+    assert_eq!(
+        int8_field_plan.optimizer_precision,
+        OptimizerPrecision::Int8
+    );
+    assert_eq!(
+        int8_field_plan.state_identity(),
+        int8_opt_plan.state_identity()
+    );
+
+    // Contradiction between field and options bag is refused.
+    let mut conflict = base_cfg();
+    conflict.optimizer_precision = OptimizerPrecision::Int8;
+    conflict
+        .model_options
+        .insert(OPTIONS_KEY.into(), json!({"optimizer_precision": "fp32"}));
+    assert!(IrisTrainPlan::resolve(&request(conflict), &cfg, &defaults(), &linears()).is_err());
+
+    // Invalid spelling is refused.
+    let mut bad = base_cfg();
+    bad.model_options
+        .insert(OPTIONS_KEY.into(), json!({"optimizer_precision": "fp16"}));
+    let err = IrisTrainPlan::resolve(&request(bad), &cfg, &defaults(), &linears()).unwrap_err();
+    assert!(err.to_string().contains("optimizer_precision"), "{err}");
+}

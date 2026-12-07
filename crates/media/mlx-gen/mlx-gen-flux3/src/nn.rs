@@ -35,6 +35,7 @@ pub struct Loader<'a> {
 }
 
 /// The packed `<stem>.weight` targets of an MLX affine package and their exact parameters.
+#[derive(Clone)]
 pub struct AffineTargets {
     pub targets: std::collections::BTreeSet<String>,
     pub bits: i32,
@@ -127,10 +128,25 @@ impl Linear {
     /// Normal inference residual arithmetic is deliberate: source mixed precision and
     /// generation reload must use the same cast/alpha/rank convention.
     pub fn replace_training_lora(&mut self, down: Array, up: Array, scale: f64) -> Result<()> {
-        if self.is_quantized() {
+        self.replace_training_lora_with_qlora(down, up, scale, false)
+    }
+
+    /// Functional training reinjection with optional QLoRA opt-in (`SW-7436`): when
+    /// `allow_quantized_base` is `true`, packed MLX affine Q4/Q8 bases are admitted as frozen
+    /// QLoRA hosts (FP8 bases remain refused).
+    pub fn replace_training_lora_with_qlora(
+        &mut self,
+        down: Array,
+        up: Array,
+        scale: f64,
+        allow_quantized_base: bool,
+    ) -> Result<()> {
+        let allowed_quant =
+            allow_quantized_base && self.inner.is_quantized() && self.inner.fp8_base().is_none();
+        if self.is_quantized() && !allowed_quant {
             return Err(Error::Unsupported(
                 "flux3 training: a packed MLX affine base has no differentiable dense weight; \
-                 train on the original dense package"
+                 train on the original dense package or opt into qlora_quantized_base for affine Q4/Q8"
                     .into(),
             ));
         }

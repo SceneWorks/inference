@@ -70,6 +70,49 @@ impl TrainerBlockResidency {
     }
 }
 
+/// Optimizer moment storage precision (`SW-7436` / OPT-9).
+///
+/// * `Fp32` (default): standard full-precision FP32 optimizer states (AdamW `m`/`v`).
+/// * `Int8`: explicit user opt-in blockwise 8-bit quantized AdamW moments (`i8` signed first
+///   moment + `u8` unsigned second moment with per-block `f32` scale), reducing optimizer moment
+///   memory by ~75% vs FP32. Admission and `optimized_composition` MUST NEVER auto-select `Int8`.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizerPrecision {
+    /// Full-precision FP32 optimizer states (default).
+    #[default]
+    Fp32,
+    /// Blockwise 8-bit quantized AdamW moments (explicit user opt-in only).
+    Int8,
+}
+
+impl OptimizerPrecision {
+    /// Parse the contract string (`fp32` / `int8`, case-insensitive); returns `None` for
+    /// unrecognized values.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fp32" | "f32" | "standard" => Some(Self::Fp32),
+            "int8" | "8bit" | "adamw8bit" | "adamw_8bit" => Some(Self::Int8),
+            _ => None,
+        }
+    }
+
+    /// Canonical snake_case representation (`"fp32"` or `"int8"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Int8 => "int8",
+        }
+    }
+
+    /// Whether 8-bit quantized optimizer moments are enabled.
+    pub const fn is_int8(self) -> bool {
+        matches!(self, Self::Int8)
+    }
+}
+
 /// Concrete training hyperparameters — the engine-side mirror of SceneWorks' `TrainingConfig`
 /// (with the typed equivalents of the fields its Python kernel reads out of the plan's `advanced`
 /// bag: LR schedule, warmup, timestep sampling, loss type, LoKr decompose factor, target modules).
@@ -364,6 +407,18 @@ pub struct TrainingConfig {
     /// optimized memory composition. Pure memory optimization (numerically equivalent to resident
     /// checkpointed training); does not alter resume identity.
     pub block_residency: TrainerBlockResidency,
+    /// Explicit user opt-in for QLoRA training over a packed Q4/Q8 frozen base (`SW-7436` / OPT-9).
+    ///
+    /// Defaults to `false` (dense BF16/FP32 base required; existing packed-tier refusals stay
+    /// intact). Admission and `optimized_composition` MUST NEVER auto-enable this flag.
+    /// Incompatible with `full_finetune = true`.
+    pub qlora_quantized_base: bool,
+    /// Optimizer state precision (`SW-7436` / OPT-9).
+    ///
+    /// Defaults to [`OptimizerPrecision::Fp32`]. [`OptimizerPrecision::Int8`] is strictly an
+    /// explicit user opt-in (blockwise 8-bit quantized AdamW moments) and is NEVER auto-enabled by
+    /// admission or `optimized_composition`.
+    pub optimizer_precision: OptimizerPrecision,
 }
 
 /// Where [`IdentityLossConfig`]'s per-image target embedding comes from.
@@ -827,6 +882,9 @@ impl Default for TrainingConfig {
             // Planner-selected block residency (SW-7433 / OPT-6): resident when budget covers it,
             // 1-block-window streaming when resident exceeds budget or in optimized composition.
             block_residency: TrainerBlockResidency::Auto,
+            // Explicit user opt-in only (SW-7436 / OPT-9): default stays dense BF16 + FP32 AdamW.
+            qlora_quantized_base: false,
+            optimizer_precision: OptimizerPrecision::Fp32,
         }
     }
 }

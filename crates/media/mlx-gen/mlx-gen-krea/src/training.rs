@@ -201,6 +201,8 @@ fn trainer_descriptor() -> TrainerDescriptor {
 /// The weights load lazily (sc-2124): construction only checks the spec, so `validate` and `train`'s
 /// refusal floors never read weights; see [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer).
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant("krea trainer", spec)
+        .map_err(|e| Error::Msg(e.to_string()))?;
     snapshot_root(spec)?;
     Ok(Box::new(
         mlx_gen::train::lazy::LazyTrainer::new(trainer_descriptor(), validate_floors, {
@@ -234,7 +236,18 @@ fn load_weights(spec: &LoadSpec) -> Result<KreaRawTrainer> {
     let mut encoder = load_text_encoder(root)?;
     encoder.quantize(TRAINER_ENCODER_BITS)?;
     let mut transformer = load_transformer(root)?;
-    if transformer.compute_dtype() != dtype {
+    if transformer.is_quantized() && !spec.allow_quantized_base {
+        return Err(Error::Msg(
+            "krea trainer: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)"
+                .into(),
+        ));
+    }
+    if let Some(q) = spec.quantize {
+        if spec.allow_quantized_base && !transformer.is_quantized() {
+            transformer.quantize(q.bits())?;
+        }
+    }
+    if transformer.compute_dtype() != dtype || transformer.is_quantized() {
         transformer.cast_weights(dtype)?;
     }
     let vae = load_vae(root)?;
@@ -267,6 +280,7 @@ fn validate_request(req: &TrainingRequest) -> Result<()> {
 /// Every weights-free [`Trainer::validate`] floor — all of it but the target-module match.
 fn validate_floors(descriptor: &TrainerDescriptor, req: &TrainingRequest) -> gen_core::Result<()> {
     mlx_gen::train::vocab::validate_shared_floors(descriptor, req)?;
+    let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
     validate_request(req)?;
     Ok(())
 }
@@ -278,6 +292,11 @@ impl Trainer for KreaRawTrainer {
 
     fn validate(&self, req: &TrainingRequest) -> gen_core::Result<()> {
         validate_floors(self.descriptor(), req)?;
+        gen_core_train::validate_qlora_request(
+            "krea trainer",
+            self.transformer.is_quantized(),
+            &req.config,
+        )?;
         // Non-default `lora_target_modules` that match no adaptable module on the DiT would train zero
         // parameters yet "succeed". Catch it here, where the loaded DiT is available to match against.
         if resolve_target_paths(&self.transformer, &req.config).is_empty() {
@@ -334,6 +353,12 @@ impl KreaRawTrainer {
         warnings: &mut Vec<gen_core::GenerationWarning>,
     ) -> Result<TrainingOutput> {
         validate_request(req)?;
+        gen_core_train::validate_qlora_request(
+            "krea trainer",
+            self.transformer.is_quantized(),
+            &req.config,
+        )
+        .map_err(|e| Error::Msg(e.to_string()))?;
         let cfg = &req.config;
 
         let target_paths = resolve_target_paths(&self.transformer, cfg);
@@ -2590,5 +2615,23 @@ mod depth_anchoring_tests {
         c.perceptual_decoder_dir = Some(dec_dir);
         let err = load_perceptual_path(&c).err().unwrap().to_string();
         assert!(err.contains("Depth-Anything-V2"), "{err}");
+    }
+
+    #[test]
+    fn opt9_mlx_krea_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [mlx_gen::gen_core::Quant::Q4, mlx_gen::gen_core::Quant::Q8] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
     }
 }
