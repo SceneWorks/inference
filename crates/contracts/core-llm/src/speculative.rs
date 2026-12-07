@@ -275,8 +275,8 @@ pub struct AutoBlockDraftDecision {
 /// (two prompts, temperature 0.4, 256 tokens, cold context only), with RadixArk's DFlash2 draft at
 /// `q8` beside the model's own MTP head. A tier is added when it is measured.
 pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
-    // Candle/CUDA — pre-SW-7353 baseline campaign run 44516873473; re-measurement with SW-7353
-    // fused CUDA kernels, DFlash2 CUDA graphs, and device greedy chain is pending.
+    // Candle/CUDA — settled by SW-F391 (run 47280977455) and SW-7430 OPT-3 CUDA campaign
+    // (run 47698988831, RTX PRO 6000, post-SW-7353 graphs + fused top-k + shadow lm_head).
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
         family: crate::BlockDraftFamily::Qwen35,
@@ -285,7 +285,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         prefer: false,
         verify: crate::SpeculativeVerify::Linear,
         draft_lm_head_quantize: None,
-        reason: "run 44516873473: DFlash2 1.49x plain vs MTP 1.70x — loses (post-SW-7353 CUDA re-measure pending)",
+        reason: "run 47698988831 (SW-7430): DFlash2 123.5 tok/s (1.76x off) vs MTP 117.2 tok/s (1.71x off) — 1.03x decode mean / 1.01x request, min 0.83x (does not beat MTP on every prompt); tree 85.5 tok/s loses to linear; baseline run 44516873473 1.49x plain vs MTP 1.70x",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
@@ -295,7 +295,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         prefer: false,
         verify: crate::SpeculativeVerify::Linear,
         draft_lm_head_quantize: None,
-        reason: "run 44516873473: DSpine 1.48x plain vs MTP 1.70x — loses (post-SW-7353 CUDA re-measure pending)",
+        reason: "run 47698988831 (SW-7430): DSpine 106.6 tok/s (1.48x off) vs MTP 117.2 tok/s (1.71x off) — 0.87x decode / 0.86x request (min 0.66x), loses to MTP; tree 74.9 tok/s loses to linear; baseline run 44516873473 1.48x plain vs MTP 1.70x",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
@@ -315,7 +315,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         prefer: false,
         verify: crate::SpeculativeVerify::Linear,
         draft_lm_head_quantize: None,
-        reason: "run 44516873473: DSpine 1.92x plain vs MTP 2.04x — loses (post-SW-7353 CUDA re-measure pending)",
+        reason: "run 47698988831 (SW-7430): DSpine 98.1 tok/s (2.00x off) vs MTP 96.9 tok/s (2.06x off) — 0.97x decode / 0.97x request (min 0.76x), loses to MTP; tree 72.8 tok/s loses to linear; baseline run 44516873473 1.92x plain vs MTP 2.04x",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
@@ -334,11 +334,12 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         tier: "bf16",
         prefer: false,
         verify: crate::SpeculativeVerify::Linear,
-        draft_lm_head_quantize: None,
-        reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live CUDA bf16 benchmark vs MTP pending",
+        draft_lm_head_quantize: Some(crate::Quantize::Q8),
+        reason: "run 47698988831 (SW-7430): DSpine (lm_head=q8) 91.8 tok/s (3.37x off) vs MTP 60.7 tok/s (2.49x off) — 1.35x decode mean / 1.30x request, min 0.86x (does not beat MTP on every prompt); tree 71.8 tok/s loses to linear",
     },
-    // MLX (M5 Max 128 GB) — campaign runs 44587316639 (every row but q4 cold) and 44605799110
-    // (the q4 cold rows); bf16 depth 8 / shadow lm_head wired in SW-7353 pending live bf16 sweep.
+    // MLX (M5 Max 128 GB) — SW-7200 runs 44587316639 / 44605799110 plus SW-7430 OPT-3 MLX
+    // campaign run 47707031105 (post-SW-7354 single-dispatch Metal GDN tree + SW-7431 fused
+    // Metal decode kernels + shadow lm_head=q8 on bf16).
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
         family: crate::BlockDraftFamily::Qwen35,
@@ -348,7 +349,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         verify: crate::SpeculativeVerify::Linear,
         draft_lm_head_quantize: None,
         reason: "runs 44605799110/44587316639: DFlash2 vs MTP cold 1.33/1.29, reused 1.84/1.81 \
-                 — beats it on every prompt",
+                 — beats it on every prompt; run 47707031105 (SW-7430): linear 62.0 tok/s (1.85x off) beats tree 35.3 tok/s (1.07x off)",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
@@ -358,7 +359,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         prefer: true,
         verify: crate::SpeculativeVerify::Linear,
         draft_lm_head_quantize: None,
-        reason: "run 44587316639: DFlash2 vs MTP cold 1.16/1.03, reused 1.20/1.19",
+        reason: "run 44587316639: DFlash2 vs MTP cold 1.16/1.03, reused 1.20/1.19; run 47707031105 (SW-7430): linear 50.1 tok/s (2.60x off) beats tree 30.8 tok/s (1.62x off)",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
@@ -385,10 +386,10 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
-        prefer: false,
+        prefer: true,
         verify: crate::SpeculativeVerify::Linear,
-        draft_lm_head_quantize: None,
-        reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live MLX bf16 benchmark vs MTP pending",
+        draft_lm_head_quantize: Some(crate::Quantize::Q8),
+        reason: "run 47707031105 (SW-7430): DFlash2 (lm_head=q8) 40.2 tok/s (3.91x off) vs MTP 25.1 tok/s (2.66x off) — 1.47x decode (min 1.02x), 1.40x request; beats MTP on every prompt; tree 27.2 tok/s loses to linear",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
@@ -397,8 +398,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         tier: "bf16",
         prefer: false,
         verify: crate::SpeculativeVerify::Linear,
-        draft_lm_head_quantize: None,
-        reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live MLX bf16 benchmark vs MTP pending",
+        draft_lm_head_quantize: Some(crate::Quantize::Q8),
+        reason: "run 47707031105 (SW-7430): DSpine (lm_head=q8) 27.5 tok/s (2.58x off) vs MTP 25.1 tok/s (2.66x off) — 0.97x decode / 0.96x request (min 0.60x), loses to MTP; tree 28.4 tok/s vs max-linear 35.6 tok/s",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
