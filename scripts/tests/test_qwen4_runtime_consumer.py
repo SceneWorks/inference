@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -45,6 +46,8 @@ class Qwen4ReleaseConsumerTest(unittest.TestCase):
             project = Path(folder)
             lock = project / "Cargo.lock"
             calls = []
+            off_target = (b'\n[[package]]\nname = "off-target"\nversion = "1.0.0"\n'
+                          b'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "shared-checksum"\n')
 
             def cargo(*args, cwd):
                 self.assertEqual(cwd, project)
@@ -53,37 +56,43 @@ class Qwen4ReleaseConsumerTest(unittest.TestCase):
                 cargo_manifest = (project / "Cargo.toml").read_text(encoding="utf-8")
                 if len(calls) == 1:
                     self.assertIn("candle-metal-kernels", cargo_manifest)
-                    lock.write_bytes(lock_with_unused("candle-metal-kernels"))
+                    lock.write_bytes(lock_with_unused("candle-metal-kernels") + off_target)
                     return json.dumps(initial).encode()
                 for required in ("candle-core", "candle-kernels", "candle-nn"):
                     self.assertIn(required, cargo_manifest)
                 self.assertNotIn("candle-metal-kernels", cargo_manifest)
                 if len(calls) == 2:
-                    lock.write_bytes(b"version = 4\n")
+                    entry = off_target.replace(b"shared-checksum", b"drifted-checksum") if drift == "checksum" else off_target
+                    lock.write_bytes(b"version = 4\n" + entry)
                 else:
                     self.assertEqual(args[-1], "--locked")
                 return json.dumps(final).encode()
 
-            for drift in (False, True):
+            for drift in (None, "graph", "checksum"):
                 with self.subTest(drift=drift), patch.object(consumer, "command", side_effect=cargo):
                     calls.clear()
                     consumer.write_consumer_manifest(project, manifest, patches, GIT_PIN, set())
-                    if drift:
+                    if drift == "graph":
                         final["resolve"]["nodes"][1]["features"].append("different")
                         with self.assertRaisesRegex(ValueError, "changed the selected graph"):
+                            consumer.resolve_consumer(project, manifest, patches, GIT_PIN, bundle, "candle", target, SOURCE)
+                        final["resolve"]["nodes"][1]["features"].clear()
+                    elif drift == "checksum":
+                        with self.assertRaisesRegex(ValueError, "changed its full lockfile"):
                             consumer.resolve_consumer(project, manifest, patches, GIT_PIN, bundle, "candle", target, SOURCE)
                     else:
                         _, proof = consumer.resolve_consumer(project, manifest, patches, GIT_PIN, bundle, "candle", target, SOURCE)
                         self.assertEqual(proof["unused_patches_removed"], ["candle-metal-kernels"])
                         self.assertEqual(proof["dependency_count"], 5)
                         self.assertEqual(proof["lock_sha256"], consumer.sha256(lock.read_bytes()))
-                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(len(calls), 2 if drift == "checksum" else 3)
 
     def test_unused_entries_must_match_tagged_patch_declarations(self):
-        self.assertEqual(consumer.unused_patches(lock_with_unused("known"), {"known"}, SOURCE), {"known"})
+        known = tomllib.loads(lock_with_unused("known").decode("utf-8"))
+        self.assertEqual(consumer.unused_patches(known, {"known"}, SOURCE), {"known"})
         for lock in (lock_with_unused("other"), lock_with_unused("known", "git+https://example.com/other")):
             with self.assertRaisesRegex(ValueError, "unknown or unpinned unused patch"):
-                consumer.unused_patches(lock, {"known"}, SOURCE)
+                consumer.unused_patches(tomllib.loads(lock.decode("utf-8")), {"known"}, SOURCE)
 
     def test_prepare_takes_inputs_from_the_separate_runtime_checkout(self):
         with TemporaryDirectory() as folder:

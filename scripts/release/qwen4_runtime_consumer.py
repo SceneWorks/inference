@@ -171,8 +171,8 @@ def write_consumer_manifest(project: Path, manifest: list[str], patches: dict, g
     (project / "Cargo.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def unused_patches(lock: bytes, declarations: set[str], source: str) -> set[str]:
-    rows = tomllib.loads(lock.decode("utf-8")).get("patch", {}).get("unused", [])
+def unused_patches(lock: dict, declarations: set[str], source: str) -> set[str]:
+    rows = lock.get("patch", {}).get("unused", [])
     names = {row["name"] for row in rows}
     if len(rows) != len(names) or not names <= declarations or any(row["source"] != source for row in rows):
         raise ValueError("Cargo reported an unknown or unpinned unused patch")
@@ -187,16 +187,23 @@ def resolve_consumer(project: Path, manifest: list[str], patches: dict, git_pin:
     graph = graph_identity(initial)
     lock_path = project / "Cargo.lock"
     declarations = {name for packages in patches.values() for name in packages}
-    unused = unused_patches(lock_path.read_bytes(), declarations, source)
+    original = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    unused = unused_patches(original, declarations, source)
     if unused:
         # Cargo 1.96 can permute [[patch.unused]] entries at each invocation and
         # reject its own lock under --locked. Let Cargo update the existing lock
         # with solely its unused declarations removed from the consumer manifest.
         write_consumer_manifest(project, manifest, patches, git_pin, unused)
         command(*options, cwd=project)
+        del original["patch"]["unused"]
+        if not original["patch"]:
+            del original["patch"]
     lock = lock_path.read_bytes()
-    if unused_patches(lock, declarations - unused, source):
+    resolved_lock = tomllib.loads(lock.decode("utf-8"))
+    if unused_patches(resolved_lock, declarations - unused, source):
         raise ValueError("Cargo's revised lock still contains unused patches")
+    if resolved_lock != original:
+        raise ValueError("Cargo changed its full lockfile beyond removing the resolver-confirmed unused patches")
     final = json.loads(command(*options, "--locked", cwd=project))
     verify_resolution(final, bundle, backend, source)
     if graph_identity(final) != graph or lock_path.read_bytes() != lock:
