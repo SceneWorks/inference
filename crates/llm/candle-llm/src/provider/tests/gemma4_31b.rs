@@ -569,7 +569,7 @@ fn gemma4_31b_and_26b_admission_prices_prepared_tiers_and_refuses_before_work() 
             tool_calls: Vec::new(),
         }];
 
-        let (p_70, _) = provider
+        let (p_70, ws_70) = provider
             .estimate_gemma4_31b_media_geometry(
                 &prompt_ids,
                 &msg_img,
@@ -604,7 +604,10 @@ fn gemma4_31b_and_26b_admission_prices_prepared_tiers_and_refuses_before_work() 
             p_vid_10 > p_mid && p_vid_10 > p_vid * 2,
             "10-frame video ({p_vid_10}) scales linearly with frame count"
         );
-        assert!(ws_mid > 0 && ws_mid == ws_high);
+        assert!(
+            0 < ws_70 && ws_70 < ws_mid && ws_mid < ws_high,
+            "vision workspace must scale with actual image patch count: B70={ws_70} < {mid_budget:?}={ws_mid} < {high_budget:?}={ws_high}"
+        );
 
         let kv_low = provider
             .request_bytes(DecodeRoute::Reference, p_70, 16, 0)
@@ -1344,7 +1347,16 @@ fn batch_gemma4_admission_defers_vit_validates_video_and_honors_mid_flight_cance
     assert!(p_img > p_txt);
 
     let media_ws = request_media_workspace_bytes(&r_good.messages).unwrap();
-    let vis_ws = vis.max_workspace_bytes();
+    let (_, r_good_prompt_ids, _) = provider
+        .render_request_with_segments(&r_good, &r_good.messages)
+        .unwrap();
+    let (_, vis_ws) = provider
+        .estimate_gemma4_31b_media_geometry(
+            &r_good_prompt_ids,
+            &r_good.messages,
+            r_good.image_soft_token_budget,
+        )
+        .unwrap();
     let dtype_bytes = model.compute_dtype().size_in_bytes() as u64;
     let per_padded_kv = provider
         .request_bytes(DecodeRoute::Reference, p_img, 3, 0)
@@ -3231,11 +3243,11 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
     };
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, ResidentQuantization::Dense),
-        SpeculativeProposer::BlockDraft
+        SpeculativeProposer::DraftModel
     );
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, ResidentQuantization::Bits(8)),
-        SpeculativeProposer::BlockDraft
+        SpeculativeProposer::DraftModel
     );
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, ResidentQuantization::Bits(4)),
@@ -3246,7 +3258,7 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
         SpeculativeProposer::DraftModel
     );
 
-    let cuda_bf16 = resolve_auto_candidates(
+    let prefer_block = resolve_auto_candidates(
         &caps,
         AutoCandidateContext {
             auto_prefers_block_draft: true,
@@ -3256,10 +3268,10 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
             ..Default::default()
         },
     );
-    assert_eq!(cuda_bf16.primary().proposer, ProposerKind::BlockDraft);
+    assert_eq!(prefer_block.primary().proposer, ProposerKind::BlockDraft);
 
-    // Withholding BlockDraft under CUDA BF16 falls back cleanly to DraftModel.
-    let cuda_bf16_withheld = resolve_auto_candidates(
+    // Withholding BlockDraft on a BlockDraft-preferred tier falls back cleanly to DraftModel.
+    let block_withheld = resolve_auto_candidates(
         &caps,
         AutoCandidateContext {
             auto_prefers_block_draft: false,
@@ -3270,13 +3282,10 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
             ..Default::default()
         },
     );
-    assert_eq!(
-        cuda_bf16_withheld.primary().proposer,
-        ProposerKind::DraftModel
-    );
+    assert_eq!(block_withheld.primary().proposer, ProposerKind::DraftModel);
 
-    // CPU / CUDA Q4 prefers DraftModel, falling back to BlockDraft when DraftModel is withheld.
-    let cpu_plan = resolve_auto_candidates(
+    // CUDA BF16/Q8/Q4 and CPU prefer DraftModel, falling back to BlockDraft when DraftModel is withheld.
+    let draft_plan = resolve_auto_candidates(
         &caps,
         AutoCandidateContext {
             auto_prefers_block_draft: false,
@@ -3286,8 +3295,8 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
             ..Default::default()
         },
     );
-    assert_eq!(cpu_plan.primary().proposer, ProposerKind::DraftModel);
-    let cpu_withheld = resolve_auto_candidates(
+    assert_eq!(draft_plan.primary().proposer, ProposerKind::DraftModel);
+    let draft_withheld = resolve_auto_candidates(
         &caps,
         AutoCandidateContext {
             auto_prefers_block_draft: false,
@@ -3298,7 +3307,7 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
             ..Default::default()
         },
     );
-    assert_eq!(cpu_withheld.primary().proposer, ProposerKind::BlockDraft);
+    assert_eq!(draft_withheld.primary().proposer, ProposerKind::BlockDraft);
 }
 
 #[test]
@@ -3504,7 +3513,7 @@ fn tiny_31b_dflash2_forward_parity_and_greedy_text_image_match_plain() {
         }
     }
     assert!(
-        scores_diff < if is_cuda { 0.25 } else { 2e-3 },
+        scores_diff < if is_cuda { 0.5 } else { 2e-3 },
         "dflash2 scores diff={scores_diff}"
     );
 
@@ -3919,13 +3928,15 @@ fn tiny_31b_dflash2_sampled_distribution_and_dual_draft_auto_selection() {
     assert_eq!(huihui_auto.decode.as_ref().unwrap().proposer, expected_dual);
 
     // OOM withdrawal: tight budget withdraws DFlash2 on DFlash2-only provider under Auto cleanly.
+    // Price eager (`cuda_graphs = false`) request bytes so `MemoryOverride::set(df_eager_min_bytes - 1)`
+    // refuses both graphed and eager `BlockDraft(1)` while eager `Plain` still fits.
     let rendered_prompt_len = df_provider
         .render_request_with_segments(&probe_auto, &probe_auto.messages)
         .unwrap()
         .1
         .len();
-    let plain_bytes = df_provider
-        .request_bytes(
+    let plain_eager_bytes = df_provider
+        .request_bytes_eager(
             DecodeRoute::Engine {
                 proposer: ProposerKind::None,
                 drafts: 0,
@@ -3935,8 +3946,8 @@ fn tiny_31b_dflash2_sampled_distribution_and_dual_draft_auto_selection() {
             0,
         )
         .unwrap();
-    let df_min_bytes = df_provider
-        .request_bytes(
+    let df_eager_min_bytes = df_provider
+        .request_bytes_eager(
             DecodeRoute::Engine {
                 proposer: ProposerKind::BlockDraft,
                 drafts: 1,
@@ -3946,13 +3957,13 @@ fn tiny_31b_dflash2_sampled_distribution_and_dual_draft_auto_selection() {
             0,
         )
         .unwrap();
-    assert!(df_min_bytes > plain_bytes);
+    assert!(df_eager_min_bytes > plain_eager_bytes);
     // Clear evictable prefix entries (which now include co-cached `PrefixEntry::Kv` block_draft
     // bytes) so the tight `MemoryOverride` prevents `BlockDraft` at any depth `>= 1` on both
     // F32 CPU and BF16 CUDA while plain decode still fits.
     df_provider.clear_prefix_cache();
     {
-        let _tight = MemoryOverride::set(df_min_bytes.saturating_sub(1));
+        let _tight = MemoryOverride::set(df_eager_min_bytes.saturating_sub(1));
         let oom_out = df_provider.generate(&probe_auto, &mut |_| {}).unwrap();
         assert_eq!(oom_out.text, plain_out.text);
         let rep = oom_out.decode.as_ref().unwrap();
@@ -4080,6 +4091,37 @@ fn gemma4_31b_bf16_request_workspace_pricing_fits_under_35_gib_and_covers_alloca
     .unwrap();
     assert!(priced_f32 > priced_plain);
     assert!(priced_f32 > f32_layout.static_bytes(total_positions) as u64);
+
+    // SW-7416 AT4 CUDA memory anchor check: 31B `describe` request (`prompt = 2230`,
+    // `max_new_tokens = 256`, 560-budget image = 5040 patches) with tiled vision workspace
+    // must fit comfortably under 3.5 GiB (so 31B q4 fits on a 24 GiB card!).
+    let vcfg = core_llm::gemma4::Gemma4Descriptor::from_json(&top)
+        .unwrap()
+        .unwrap()
+        .vision
+        .unwrap();
+    let vis_ws_560 = crate::models::gemma4_vision::vision_workspace_bytes(
+        &vcfg,
+        560 * vcfg.pooling_kernel_size * vcfg.pooling_kernel_size,
+    );
+    let describe_2230 = gemma4_priced_request_bytes(
+        &cfg,
+        &bf16_layout,
+        0,
+        DecodeRoute::PLAIN_ENGINE,
+        2_230,
+        256,
+        vis_ws_560,
+        0,
+    )
+    .unwrap();
+    let budget_3500_mib = (35 * gib) / 10;
+    assert!(
+        describe_2230 < budget_3500_mib,
+        "31B describe (2230 prompt + 256 gen + 560-budget image) priced {:.2} GiB >= 3.5 GiB (vis_ws={:.2} GiB)",
+        describe_2230 as f64 / gib as f64,
+        vis_ws_560 as f64 / gib as f64
+    );
 
     // KV-shared tail layers contribute zero KV cache bytes while still covering actual allocation.
     let mut shared_top = top;

@@ -26,7 +26,7 @@ use core_llm::vision_preprocess::resize_bicubic_u8;
 use core_llm::ImageRef;
 
 use crate::error::{Error, Result};
-use crate::primitives::attention::{repeat_kv, sdpa};
+use crate::primitives::attention::{repeat_kv, sdpa, EAGER_ATTN_QUERY_CHUNK_SIZE};
 use crate::primitives::nn::{gelu, rms_norm, rms_norm_unscaled};
 use crate::primitives::projection::Projection;
 use crate::primitives::rope::apply_rope;
@@ -468,6 +468,33 @@ pub struct Gemma4VisionModel {
     device: Device,
 }
 
+/// Estimate transient workspace bytes for encoding one image or video frame with `max_patches`
+/// patches through [`Gemma4VisionModel`].
+///
+/// Vision self-attention routes through [`crate::primitives::attention::sdpa`], which query-tiles
+/// attention at [`EAGER_ATTN_QUERY_CHUNK_SIZE`] rows, so peak score/mask/softmax workspace is
+/// `heads * min(max_patches, EAGER_ATTN_QUERY_CHUNK_SIZE) * max_patches * 3 * 4` bytes rather than
+/// untiled quadratic `O(max_patches^2)`.
+pub fn vision_workspace_bytes(cfg: &CoreVisionConfig, max_patches: usize) -> u64 {
+    if max_patches == 0 {
+        return 0;
+    }
+    let patches = max_patches as u64;
+    let hidden = cfg.hidden_size.max(0) as u64;
+    let heads = cfg.num_attention_heads.max(0) as u64;
+    let tile_q = patches.min(EAGER_ATTN_QUERY_CHUNK_SIZE as u64);
+    let activations = patches
+        .saturating_mul(hidden)
+        .saturating_mul(4)
+        .saturating_mul(4);
+    let attn_scores = heads
+        .saturating_mul(tile_q)
+        .saturating_mul(patches)
+        .saturating_mul(4)
+        .saturating_mul(3);
+    activations.saturating_add(attn_scores)
+}
+
 impl Gemma4VisionModel {
     /// Load `model.vision_tower.*` and `model.embed_vision.*` from `weights`.
     pub fn from_weights(
@@ -579,7 +606,14 @@ impl Gemma4VisionModel {
         self.dtype
     }
 
-    /// Estimate transient workspace bytes for encoding images/videos up to `max_patches`.
+    /// Estimate transient workspace bytes for encoding one image/video frame of `max_patches`
+    /// patches (images and video frames are encoded one by one).
+    pub fn workspace_bytes_for_patches(&self, max_patches: usize) -> u64 {
+        vision_workspace_bytes(&self.cfg, max_patches)
+    }
+
+    /// Estimate transient workspace bytes for encoding images/videos up to the largest supported
+    /// soft-token budget.
     pub fn max_workspace_bytes(&self) -> u64 {
         let max_patches = self
             .cfg
@@ -588,10 +622,7 @@ impl Gemma4VisionModel {
             .map_or(self.cfg.default_output_length.as_usize(), |b| b.as_usize())
             * self.cfg.pooling_kernel_size
             * self.cfg.pooling_kernel_size;
-        let hidden = self.cfg.hidden_size as usize;
-        let heads = self.cfg.num_attention_heads as usize;
-        let elems = (max_patches * hidden * 4) + (heads * max_patches * max_patches);
-        (elems as u64) * 4
+        self.workspace_bytes_for_patches(max_patches)
     }
 
     /// Run ONLY the vision tower (`patch_embedder` -> `encoder` -> `pooler` -> `standardize`) on
@@ -949,5 +980,45 @@ mod tests {
         );
         // Constant pixel 128/255 should stay near 0.50196 throughout patches.
         assert!((proc.patches[0] - (128.0 / 255.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn workspace_bytes_for_patches_scales_with_budget_and_uses_tiled_sdpa() {
+        let raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../testdata/gemma4/google_31b_config.json"
+        ))
+        .unwrap();
+        let vcfg = core_llm::gemma4::Gemma4Descriptor::from_json(&raw)
+            .unwrap()
+            .unwrap()
+            .vision
+            .unwrap();
+        let k2 = vcfg.pooling_kernel_size * vcfg.pooling_kernel_size;
+        assert_eq!(k2, 9);
+
+        assert_eq!(vision_workspace_bytes(&vcfg, 0), 0);
+
+        let b70 = vision_workspace_bytes(&vcfg, 70 * k2);
+        let b560 = vision_workspace_bytes(&vcfg, 560 * k2);
+        let b1120 = vision_workspace_bytes(&vcfg, 1120 * k2);
+        assert!(0 < b70 && b70 < b560 && b560 < b1120);
+
+        // 560-budget image (5040 patches) on 31B/26B ViT: tiled SDPA scores + F32 activations
+        // stay well under 1.0 GiB (vs 6.06 GiB untiled over 10,080 patches before SW-7416).
+        let gib = 1u64 << 30;
+        assert!(
+            b560 < gib,
+            "560-budget vision workspace ({:.2} GiB) must stay well under 1.0 GiB",
+            b560 as f64 / gib as f64
+        );
+        // Must still cover both F32 Q/K/V/MLP activations and tiled F32 SDPA score/mask/softmax.
+        let patches = 5040u64;
+        let expected_act = patches * (vcfg.hidden_size.max(0) as u64) * 4 * 4;
+        let expected_sdpa = (vcfg.num_attention_heads.max(0) as u64)
+            * patches.min(EAGER_ATTN_QUERY_CHUNK_SIZE as u64)
+            * patches
+            * 4
+            * 3;
+        assert_eq!(b560, expected_act + expected_sdpa);
     }
 }

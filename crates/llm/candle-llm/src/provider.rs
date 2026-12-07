@@ -2893,13 +2893,41 @@ impl LlamaProvider {
         max_new_tokens: u32,
         vision_workspace: u64,
     ) -> Option<u64> {
+        self.request_bytes_with_graphs(
+            route,
+            prompt,
+            max_new_tokens,
+            vision_workspace,
+            cuda_graphs_enabled(),
+        )
+    }
+
+    #[cfg(test)]
+    fn request_bytes_eager(
+        &self,
+        route: DecodeRoute,
+        prompt: usize,
+        max_new_tokens: u32,
+        vision_workspace: u64,
+    ) -> Option<u64> {
+        self.request_bytes_with_graphs(route, prompt, max_new_tokens, vision_workspace, false)
+    }
+
+    fn request_bytes_with_graphs(
+        &self,
+        route: DecodeRoute,
+        prompt: usize,
+        max_new_tokens: u32,
+        vision_workspace: u64,
+        cuda_graphs: bool,
+    ) -> Option<u64> {
         priced_request_bytes_full(
             &self.model,
             route,
             prompt,
             max_new_tokens,
             vision_workspace,
-            cuda_graphs_enabled(),
+            cuda_graphs,
             self.block_draft
                 .as_ref()
                 .map(|d| d.model.config().tap_width() as u64),
@@ -4438,6 +4466,7 @@ impl LlamaProvider {
             usize::from(tokens.boi_token_id.is_some()) + usize::from(tokens.eoi_token_id.is_some());
 
         let mut expanded_total = prompt_ids.len();
+        let mut max_patches = 0usize;
         for m in messages {
             for c in &m.content {
                 match c {
@@ -4450,8 +4479,9 @@ impl LlamaProvider {
                             vcfg.pooling_kernel_size,
                         )
                         .map_err(to_core)?;
-                        let soft = (th / vcfg.patch_size) * (tw / vcfg.patch_size)
-                            / (vcfg.pooling_kernel_size * vcfg.pooling_kernel_size);
+                        let patches = (th / vcfg.patch_size) * (tw / vcfg.patch_size);
+                        max_patches = max_patches.max(patches);
+                        let soft = patches / (vcfg.pooling_kernel_size * vcfg.pooling_kernel_size);
                         // 1 `<|image|>` token -> BOI + `soft` + EOI.
                         expanded_total = expanded_total
                             .saturating_sub(1)
@@ -4469,8 +4499,10 @@ impl LlamaProvider {
                                 vcfg.pooling_kernel_size,
                             )
                             .map_err(to_core)?;
-                            let soft = (th / vcfg.patch_size) * (tw / vcfg.patch_size)
-                                / (vcfg.pooling_kernel_size * vcfg.pooling_kernel_size);
+                            let patches = (th / vcfg.patch_size) * (tw / vcfg.patch_size);
+                            max_patches = max_patches.max(patches);
+                            let soft =
+                                patches / (vcfg.pooling_kernel_size * vcfg.pooling_kernel_size);
                             let secs = vid
                                 .timestamps
                                 .get(k)
@@ -4495,7 +4527,7 @@ impl LlamaProvider {
         }
         // Keep `img_id` referenced to validate token id presence on every vision-bearing path.
         let _ = img_id;
-        Ok((expanded_total, vis.max_workspace_bytes()))
+        Ok((expanded_total, vis.workspace_bytes_for_patches(max_patches)))
     }
 
     /// Build Gemma 4 31B / 26B-A4B multimodal prefill (`gemma4_vision` + bidirectional vision spans):

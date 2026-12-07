@@ -418,25 +418,25 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
                  52.8/51.3 — against MTP 1.23/1.19 decode (at the bf16 default depth it lost: \
                  41.6/39.3, run 47469334148)",
     },
-    // Gemma 4 31B dense (SW-7413): default backend/tier decisions between RedHat's DFlash2 and
-    // Google's assistant (`GEMMA4_31B_DRAFT_PREFERENCES`); updated from SW-7416 real-weight sweeps.
+    // Gemma 4 31B dense (SW-7413 / SW-7416): per-(backend, tier) decisions between RedHat's
+    // DFlash2 and Google's assistant (`GEMMA4_31B_DRAFT_PREFERENCES`).
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
         family: crate::BlockDraftFamily::Gemma4,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
-        prefer: true,
-        reason: "SW-7413 default: parallel DFlash2 block draft preferred on dense BF16 CUDA \
-                 (SW-7416 real-weight sweep pending)",
+        prefer: false,
+        reason: "SW-7416 AT3 CUDA (run 47725828253, RTX PRO 6000): assistant-31b 42.8 tok/s \
+                 (2.12x vs plain 20.2) beats DFlash2 39.9 tok/s (1.98x, auto 34.5)",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
         family: crate::BlockDraftFamily::Gemma4,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
-        prefer: true,
-        reason: "SW-7413 default: parallel DFlash2 block draft preferred on Q8 CUDA \
-                 (SW-7416 real-weight sweep pending)",
+        prefer: false,
+        reason: "SW-7416 AT3 CUDA (run 47724507351, RTX PRO 6000): assistant-31b 52.5 tok/s \
+                 (1.82x vs plain 28.9) beats DFlash2 18.2 cold / 47.2 auto",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
@@ -444,8 +444,9 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: false,
-        reason: "SW-7413 default: compact KV-shared assistant preferred on Q4 CUDA \
-                 (SW-7416 real-weight sweep pending)",
+        reason: "SW-7416 AT3 CUDA (run 47722813402, RTX PRO 6000): assistant-31b 55.9 tok/s \
+                 (auto 59.3, 1.14x vs plain 52.0) wins with zero cold JIT over DFlash2 26.7 cold / \
+                 62.7 warm",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
@@ -518,23 +519,24 @@ pub const GEMMA4_31B_DRAFT_PREFERENCES: &[Gemma4DraftPreference] = &[
     Gemma4DraftPreference {
         backend: crate::DecodeBackend::CandleCuda,
         tier: "bf16",
-        preferred: crate::SpeculativeProposer::BlockDraft,
-        reason: "SW-7413 default: parallel DFlash2 block draft preferred on dense BF16 CUDA \
-                 (SW-7416 real-weight sweep pending)",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7416 AT3 CUDA (run 47725828253, RTX PRO 6000): assistant-31b 42.8 tok/s \
+                 (2.12x vs plain 20.2) beats DFlash2 39.9 tok/s (1.98x, auto 34.5)",
     },
     Gemma4DraftPreference {
         backend: crate::DecodeBackend::CandleCuda,
         tier: "q8",
-        preferred: crate::SpeculativeProposer::BlockDraft,
-        reason: "SW-7413 default: parallel DFlash2 block draft preferred on Q8 CUDA \
-                 (SW-7416 real-weight sweep pending)",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7416 AT3 CUDA (run 47724507351, RTX PRO 6000): assistant-31b 52.5 tok/s \
+                 (1.82x vs plain 28.9) beats DFlash2 18.2 cold / 47.2 auto",
     },
     Gemma4DraftPreference {
         backend: crate::DecodeBackend::CandleCuda,
         tier: "q4",
         preferred: crate::SpeculativeProposer::DraftModel,
-        reason: "SW-7413 default: compact KV-shared assistant preferred on Q4 CUDA \
-                 (SW-7416 real-weight sweep pending)",
+        reason: "SW-7416 AT3 CUDA (run 47722813402, RTX PRO 6000): assistant-31b 55.9 tok/s \
+                 (auto 59.3, 1.14x vs plain 52.0) wins with zero cold JIT over DFlash2 26.7 cold / \
+                 62.7 warm",
     },
     Gemma4DraftPreference {
         backend: crate::DecodeBackend::CandleCuda,

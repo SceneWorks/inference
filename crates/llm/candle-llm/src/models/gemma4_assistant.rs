@@ -163,21 +163,21 @@ pub const AUTO_ASSISTANT_DRAFT_DECISIONS: &[AutoAssistantDraftDecision] = &[
         target: Gemma4TargetKind::Dense31B,
         tier: "bf16",
         prefer: true,
-        reason: "SW-7412 Google 31B KV-shared assistant (4 thin layers, no self KV)",
+        reason: "SW-7416 AT3 CUDA (run 47725828253): assistant-31b 42.8 tok/s (2.12x vs plain 20.2)",
     },
     AutoAssistantDraftDecision {
         backend: DecodeBackend::CandleCuda,
         target: Gemma4TargetKind::Dense31B,
         tier: "q8",
         prefer: true,
-        reason: "SW-7412 Google 31B KV-shared assistant on quantized Q8 target",
+        reason: "SW-7416 AT3 CUDA (run 47724507351): assistant-31b 52.5 tok/s (1.82x vs plain 28.9)",
     },
     AutoAssistantDraftDecision {
         backend: DecodeBackend::CandleCuda,
         target: Gemma4TargetKind::Dense31B,
         tier: "q4",
         prefer: true,
-        reason: "SW-7412 Google 31B KV-shared assistant on quantized Q4 target",
+        reason: "SW-7416 AT3 CUDA (run 47722813402): assistant-31b 55.9 tok/s (auto 59.3, 1.14x vs plain 52.0)",
     },
     AutoAssistantDraftDecision {
         backend: DecodeBackend::CandleCuda,
@@ -190,29 +190,29 @@ pub const AUTO_ASSISTANT_DRAFT_DECISIONS: &[AutoAssistantDraftDecision] = &[
         backend: DecodeBackend::CandleCuda,
         target: Gemma4TargetKind::Moe26B,
         tier: "bf16",
-        prefer: true,
-        reason: "SW-7412 Google 26B-A4B MoE KV-shared assistant",
+        prefer: false,
+        reason: "SW-7416 AT3 CUDA (run 47725836263): plain 46.1 tok/s beats speculative (auto w/ prompt_lookup 32.7, 0.71x)",
     },
     AutoAssistantDraftDecision {
         backend: DecodeBackend::CandleCuda,
         target: Gemma4TargetKind::Moe26B,
         tier: "q8",
-        prefer: true,
-        reason: "SW-7412 Google 26B-A4B MoE KV-shared assistant on Q8 target",
+        prefer: false,
+        reason: "SW-7416 AT3 CUDA (run 47724515295): plain 113.5 tok/s beats assistant 92.4 (0.81x) and prompt_lookup 96.0 (0.85x)",
     },
     AutoAssistantDraftDecision {
         backend: DecodeBackend::CandleCuda,
         target: Gemma4TargetKind::Moe26B,
         tier: "q4",
-        prefer: true,
-        reason: "SW-7412 Google 26B-A4B MoE KV-shared assistant on Q4 target",
+        prefer: false,
+        reason: "SW-7416 AT3 CUDA (run 47723324902): plain 131.0 tok/s beats assistant 81.7 (0.62x) and prompt_lookup 65.7 (0.50x)",
     },
     AutoAssistantDraftDecision {
         backend: DecodeBackend::CandleCuda,
         target: Gemma4TargetKind::Moe26B,
         tier: "nvfp4",
-        prefer: true,
-        reason: "SW-7412 Google 26B-A4B MoE KV-shared assistant on NVFP4 target",
+        prefer: false,
+        reason: "SW-7416 AT3 CUDA (runs 47723324902/47724515295/47725836263): plain decode beats speculative on CUDA 26B-A4B MoE",
     },
     AutoAssistantDraftDecision {
         backend: DecodeBackend::CandleCpu,
@@ -248,6 +248,12 @@ pub fn auto_prefers_gemma4_assistant(
         {
             return row.prefer;
         }
+    }
+    // SW-7416 AT3 CUDA (runs 47723324902/47724515295/47725836263): plain decode beats speculative
+    // on every CUDA Gemma 4 26B-A4B MoE tier, so never prefer the assistant under `auto` even if
+    // `tier` is unknown/omitted.
+    if backend == DecodeBackend::CandleCuda && target == Gemma4TargetKind::Moe26B {
+        return false;
     }
     matches!(
         backend,
@@ -1525,11 +1531,43 @@ mod tests {
         let g31 = ModelConfig::from_json(&g31_raw).unwrap();
         let g26 = ModelConfig::from_json(&g26_raw).unwrap();
 
-        for backend in [DecodeBackend::CandleCuda, DecodeBackend::CandleCpu] {
-            for tier in ["bf16", "q8", "q4", "nvfp4", "f32"] {
-                assert!(auto_prefers_gemma4_assistant(backend, &g31, Some(tier)));
-                assert!(auto_prefers_gemma4_assistant(backend, &g26, Some(tier)));
-            }
+        // SW-7416 AT3 CUDA calibration: 31B dense prefers assistant across bf16/q8/q4/nvfp4,
+        // while 26B-A4B MoE stays plain on CUDA across every tier (including None).
+        for tier in [
+            Some("bf16"),
+            Some("q8"),
+            Some("q4"),
+            Some("nvfp4"),
+            Some("f32"),
+            None,
+        ] {
+            assert!(
+                auto_prefers_gemma4_assistant(DecodeBackend::CandleCuda, &g31, tier),
+                "CUDA 31B should prefer assistant at tier {tier:?}"
+            );
+            assert!(
+                !auto_prefers_gemma4_assistant(DecodeBackend::CandleCuda, &g26, tier),
+                "CUDA 26B-A4B MoE must not prefer assistant at tier {tier:?}"
+            );
+        }
+        for tier in [
+            Some("bf16"),
+            Some("q8"),
+            Some("q4"),
+            Some("nvfp4"),
+            Some("f32"),
+            None,
+        ] {
+            assert!(auto_prefers_gemma4_assistant(
+                DecodeBackend::CandleCpu,
+                &g31,
+                tier
+            ));
+            assert!(auto_prefers_gemma4_assistant(
+                DecodeBackend::CandleCpu,
+                &g26,
+                tier
+            ));
         }
     }
 }

@@ -1180,15 +1180,29 @@ fn tiny_26b_assistant_config_and_load_admission() {
     let g26 = ModelConfig::from_json(&g26_raw).unwrap();
     let h26 = ModelConfig::from_json(&h26_raw).unwrap();
     assert_eq!(g26.hidden_size, h26.hidden_size);
+    // SW-7416 AT3 CUDA calibration: 26B-A4B MoE stays plain under `auto` on CUDA across every
+    // tier (neutral across Google vs huihui-ai configs, E9), while CPU keeps assistant enabled.
+    for tier in ["bf16", "q8", "q4", "nvfp4"] {
+        assert!(!crate::models::auto_prefers_gemma4_assistant(
+            core_llm::DecodeBackend::CandleCuda,
+            &g26,
+            Some(tier)
+        ));
+        assert!(!crate::models::auto_prefers_gemma4_assistant(
+            core_llm::DecodeBackend::CandleCuda,
+            &h26,
+            Some(tier)
+        ));
+    }
     assert!(crate::models::auto_prefers_gemma4_assistant(
-        core_llm::DecodeBackend::CandleCuda,
+        core_llm::DecodeBackend::CandleCpu,
         &g26,
-        Some("bf16")
+        Some("f32")
     ));
     assert!(crate::models::auto_prefers_gemma4_assistant(
-        core_llm::DecodeBackend::CandleCuda,
+        core_llm::DecodeBackend::CandleCpu,
         &h26,
-        Some("bf16")
+        Some("f32")
     ));
 
     let draft_spec = spec_at(&asst_dir, None);
@@ -1518,21 +1532,50 @@ fn tiny_26b_assistant_speculative_greedy_sampled_batch_and_auto() {
     assert!(run.stats.proposed > 0);
 
     // 2. End-to-end TextLlm::generate greedy parity on text + MoE image prompts, plus batch!
+    //    SW-7416 AT3 CUDA calibration: on CUDA, `Speculative::Auto` resolves directly to plain
+    //    (`ProposerKind::None`, skipping both `DraftModel` and `PromptLookup` with zero fallbacks),
+    //    while explicit `Speculative::Proposer { proposer: DraftModel, .. }` still runs the
+    //    resident assistant draft on both CUDA and CPU (and `Auto` selects `DraftModel` on CPU).
+    let is_cuda = dev.is_cuda();
+    let explicit_draft = Speculative::Proposer {
+        proposer: SpeculativeProposer::DraftModel,
+        depth: 4,
+    };
     let txt_plain_req = greedy_26b_request(vec![Content::text("Route the MoE experts.")], 10);
     let mut txt_auto_req = txt_plain_req.clone();
     txt_auto_req.speculative = Some(Speculative::Auto);
+    let mut txt_draft_req = txt_plain_req.clone();
+    txt_draft_req.speculative = Some(explicit_draft);
     let out_txt_plain = plain_provider
         .generate(&txt_plain_req, &mut |_| {})
         .unwrap();
     let out_txt_auto = asst_provider.generate(&txt_auto_req, &mut |_| {}).unwrap();
     assert_eq!(out_txt_auto.text, out_txt_plain.text);
     assert_eq!(out_txt_auto.usage, out_txt_plain.usage);
+    let txt_auto_dec = out_txt_auto.decode.as_ref().unwrap();
+    if is_cuda {
+        assert_eq!(txt_auto_dec.proposer, ProposerKind::None);
+        assert_eq!(txt_auto_dec.proposed_tokens, 0);
+        assert!(
+            txt_auto_dec.fallbacks.is_empty(),
+            "CUDA 26B Auto->plain must not emit unexpected fallbacks: {:?}",
+            txt_auto_dec.fallbacks
+        );
+    } else {
+        assert_eq!(txt_auto_dec.proposer, ProposerKind::DraftModel);
+        if out_txt_plain.usage.generated_tokens > 1 {
+            assert!(txt_auto_dec.proposed_tokens > 0);
+        }
+    }
+    let out_txt_draft = asst_provider.generate(&txt_draft_req, &mut |_| {}).unwrap();
+    assert_eq!(out_txt_draft.text, out_txt_plain.text);
+    assert_eq!(out_txt_draft.usage, out_txt_plain.usage);
     assert_eq!(
-        out_txt_auto.decode.as_ref().unwrap().proposer,
+        out_txt_draft.decode.as_ref().unwrap().proposer,
         ProposerKind::DraftModel
     );
     if out_txt_plain.usage.generated_tokens > 1 {
-        assert!(out_txt_auto.decode.as_ref().unwrap().proposed_tokens > 0);
+        assert!(out_txt_draft.decode.as_ref().unwrap().proposed_tokens > 0);
     }
 
     let img = tensor_to_image_ref(&refs_tgt["moe_image.raw_rgb"]);
@@ -1549,22 +1592,60 @@ fn tiny_26b_assistant_speculative_greedy_sampled_batch_and_auto() {
     };
     let mut img_auto_req = img_plain_req.clone();
     img_auto_req.speculative = Some(Speculative::Auto);
+    let mut img_draft_req = img_plain_req.clone();
+    img_draft_req.speculative = Some(explicit_draft);
     let out_img_plain = plain_provider
         .generate(&img_plain_req, &mut |_| {})
         .unwrap();
     let out_img_auto = asst_provider.generate(&img_auto_req, &mut |_| {}).unwrap();
     assert_eq!(out_img_auto.text, out_img_plain.text);
     assert_eq!(out_img_auto.usage, out_img_plain.usage);
+    let img_auto_dec = out_img_auto.decode.as_ref().unwrap();
+    if is_cuda {
+        assert_eq!(img_auto_dec.proposer, ProposerKind::None);
+        assert_eq!(img_auto_dec.proposed_tokens, 0);
+        assert!(
+            img_auto_dec.fallbacks.is_empty(),
+            "CUDA 26B image Auto->plain must not emit unexpected fallbacks: {:?}",
+            img_auto_dec.fallbacks
+        );
+    } else {
+        assert_eq!(img_auto_dec.proposer, ProposerKind::DraftModel);
+        if out_img_plain.usage.generated_tokens > 1 {
+            assert!(img_auto_dec.proposed_tokens > 0);
+        }
+    }
+    let out_img_draft = asst_provider.generate(&img_draft_req, &mut |_| {}).unwrap();
+    assert_eq!(out_img_draft.text, out_img_plain.text);
+    assert_eq!(out_img_draft.usage, out_img_plain.usage);
     assert_eq!(
-        out_img_auto.decode.as_ref().unwrap().proposer,
+        out_img_draft.decode.as_ref().unwrap().proposer,
         ProposerKind::DraftModel
     );
     if out_img_plain.usage.generated_tokens > 1 {
-        assert!(out_img_auto.decode.as_ref().unwrap().proposed_tokens > 0);
+        assert!(out_img_draft.decode.as_ref().unwrap().proposed_tokens > 0);
     }
 
-    let batch_res =
-        asst_provider.generate_batch(&[txt_auto_req.clone(), img_auto_req], &mut |_, _| {});
+    if is_cuda {
+        let auto_batch = asst_provider.generate_batch(
+            &[txt_auto_req.clone(), img_auto_req.clone()],
+            &mut |_, _| {},
+        );
+        assert_eq!(auto_batch.len(), 2);
+        let ab0 = auto_batch[0].as_ref().unwrap();
+        let ab1 = auto_batch[1].as_ref().unwrap();
+        assert_eq!(ab0.text, out_txt_plain.text);
+        assert_eq!(ab1.text, out_img_plain.text);
+        assert_eq!(ab0.decode.as_ref().unwrap().proposer, ProposerKind::None);
+        assert_eq!(ab1.decode.as_ref().unwrap().proposer, ProposerKind::None);
+    }
+
+    let batch_spec_pair = if is_cuda {
+        [txt_draft_req, img_draft_req]
+    } else {
+        [txt_auto_req.clone(), img_auto_req]
+    };
+    let batch_res = asst_provider.generate_batch(&batch_spec_pair, &mut |_, _| {});
     assert_eq!(batch_res.len(), 2);
     let b0 = batch_res[0].as_ref().unwrap();
     let b1 = batch_res[1].as_ref().unwrap();
@@ -1590,6 +1671,11 @@ fn tiny_26b_assistant_speculative_greedy_sampled_batch_and_auto() {
 
     // Penalized greedy (`temperature == 0` with repetition + generated-only presence penalty) +
     // short-budget cap (`max_new_tokens == 2`) + sampled in one mixed 26B batch.
+    let batch_spec_mode = if is_cuda {
+        explicit_draft
+    } else {
+        Speculative::Auto
+    };
     let pen_sampling = Sampling {
         temperature: 0.0,
         repetition_penalty: 1.35,
@@ -1603,14 +1689,14 @@ fn tiny_26b_assistant_speculative_greedy_sampled_batch_and_auto() {
         ..greedy_26b_request(vec![Content::text("dense sparse dense sparse")], 10)
     };
     let mut pen_auto_req = pen_plain_req.clone();
-    pen_auto_req.speculative = Some(Speculative::Auto);
+    pen_auto_req.speculative = Some(batch_spec_mode);
     let want_pen_plain = plain_provider
         .generate(&pen_plain_req, &mut |_| {})
         .unwrap();
 
     let short_plain_req = greedy_26b_request(vec![Content::text("Hi")], 2);
     let mut short_auto_req = short_plain_req.clone();
-    short_auto_req.speculative = Some(Speculative::Auto);
+    short_auto_req.speculative = Some(batch_spec_mode);
     let want_short_plain = plain_provider
         .generate(&short_plain_req, &mut |_| {})
         .unwrap();
@@ -1625,7 +1711,7 @@ fn tiny_26b_assistant_speculative_greedy_sampled_batch_and_auto() {
         seed: Some(11),
         ..greedy_26b_request(vec![Content::text("Sample 26B")], 8)
     };
-    samp_mixed_req.speculative = Some(Speculative::Auto);
+    samp_mixed_req.speculative = Some(batch_spec_mode);
 
     let pen_batch = asst_provider.generate_batch(
         &[pen_auto_req, short_auto_req, samp_mixed_req],

@@ -1900,13 +1900,14 @@ fn gemma4_31b_dual_draft_preference_table_and_auto_fallback() {
 
     // Backend + tier lookup table covers MLX, CandleCuda, CandleCpu and agrees with
     // AUTO_BLOCK_DRAFT_DECISIONS on every shared tier.
+    // SW-7416 AT3 CUDA calibration: assistant-31b (`DraftModel`) wins cleanly on bf16, q8, and q4.
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, R::Dense),
-        SpeculativeProposer::BlockDraft
+        SpeculativeProposer::DraftModel
     );
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, R::Bits(8)),
-        SpeculativeProposer::BlockDraft
+        SpeculativeProposer::DraftModel
     );
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, R::Bits(4)),
@@ -1916,6 +1917,14 @@ fn gemma4_31b_dual_draft_preference_table_and_auto_fallback() {
         gemma4_31b_preferred_proposer(DecodeBackend::CandleCuda, R::Nvfp4),
         SpeculativeProposer::DraftModel
     );
+    for resident in [R::Dense, R::Bits(8), R::Bits(4), R::Nvfp4] {
+        assert!(!auto_prefers_block_draft(
+            DecodeBackend::CandleCuda,
+            crate::BlockDraftFamily::Gemma4,
+            Some(crate::BlockDraftFormat::DFlash2),
+            resident,
+        ));
+    }
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::Mlx, R::Dense),
         SpeculativeProposer::BlockDraft
@@ -1957,7 +1966,7 @@ fn gemma4_31b_dual_draft_preference_table_and_auto_fallback() {
         ..Default::default()
     };
 
-    // Prefer BlockDraft (e.g. MLX bf16 / CUDA bf16): BlockDraft > DraftModel > PromptLookup > None
+    // Prefer BlockDraft (e.g. MLX bf16): BlockDraft > DraftModel > PromptLookup > None
     let prefer_block = resolve_auto_candidates(
         &dual_caps,
         AutoCandidateContext {
@@ -2000,7 +2009,7 @@ fn gemma4_31b_dual_draft_preference_table_and_auto_fallback() {
         ]
     );
 
-    // Prefer DraftModel (e.g. MLX q4/q8, CUDA q4/nvfp4, CPU): DraftModel > BlockDraft > PromptLookup > None
+    // Prefer DraftModel (e.g. CUDA bf16/q8/q4/nvfp4, MLX q4/q8, CPU): DraftModel > BlockDraft > PromptLookup > None
     let prefer_assistant = resolve_auto_candidates(
         &dual_caps,
         AutoCandidateContext {
