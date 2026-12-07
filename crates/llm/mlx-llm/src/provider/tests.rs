@@ -7533,7 +7533,11 @@ fn auto_block_draft_decision_is_keyed_on_the_resident_draft_and_target() {
             "bf16",
         )
         .expect("bf16 entry recorded cleanly in AUTO_BLOCK_DRAFT_DECISIONS");
-        assert!(!recorded.prefer, "live real-weight BF16 bench pending");
+        assert_eq!(
+            recorded.prefer,
+            format == core_llm::BlockDraftFormat::DFlash2,
+            "run 47707031105 settled MLX BF16: DFlash2 (lm_head=q8) prefers, DSpine loses to MTP"
+        );
         assert_eq!(provider.auto_prefers_block_draft(), recorded.prefer);
     }
     let without = qwen35_mtp_provider();
