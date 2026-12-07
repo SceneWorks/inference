@@ -441,7 +441,7 @@ impl Scail2Dit {
         })
     }
 
-    /// Declarative [`BlockStackLayout`] for this SCAIL-2 DiT (`SW-7440`).
+    /// Declarative [`candle_gen::block_stack::BlockStackLayout`] for this SCAIL-2 DiT (`SW-7440`).
     pub fn block_stack_layout(&self) -> candle_gen::block_stack::BlockStackLayout {
         candle_gen::block_stack::BlockStackLayout::single_group(
             "scail2_dit",

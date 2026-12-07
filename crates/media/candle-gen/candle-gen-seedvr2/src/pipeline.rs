@@ -1955,7 +1955,7 @@ enum StagedComponentSource {
     },
 }
 
-/// Staged VAE/DiT residency + 1-block [`CandleBlockStack`] DiT streaming SeedVR2 pipeline
+/// Staged VAE/DiT residency + 1-block [`candle_gen::block_stack::CandleBlockStack`] DiT streaming SeedVR2 pipeline
 /// (`SW-7450` / `OPT-23`, `equiv-memory`).
 ///
 /// Unlike [`Seedvr2Pipeline`], this pipeline never holds the 3D VAE and the 3B/7B DiT co-resident:

@@ -146,7 +146,7 @@ impl StepCacheConfig {
         self.threshold.is_finite() && self.threshold > 0.0
     }
 
-    /// Exhaustive non-finite float check for [`GenerationRequest::first_nonfinite_float`].
+    /// Exhaustive non-finite float check for [`crate::GenerationRequest::first_nonfinite_float`].
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
         let Self {
             threshold,

@@ -145,7 +145,7 @@ pub struct Krea2ControlRequest {
     pub tile_vae_decode: bool,
     /// Release the prompt encoder before loading the render bundle for this request.
     pub stage_residency: bool,
-    /// Stream main DiT blocks through [`CandleBlockStack`] with bounded window residency
+    /// Stream main DiT blocks through [`candle_gen::block_stack::CandleBlockStack`] with bounded window residency
     /// (`SW-7439` / OPT-12). Requires staged residency and clean base weights (no runtime adapters).
     pub stream_transformer_blocks: bool,
     /// Optional transformer window size (must match published candidates when

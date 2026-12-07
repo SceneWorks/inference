@@ -439,17 +439,21 @@ impl Pipeline {
     }
 
     /// Training-only staged text-encoder load. Callers cache every caption and drop this before the
-    /// dense MMDiT is loaded.
+    /// MMDiT is loaded.
     pub(crate) fn load_training_encoders(&self) -> Result<Sd3TextEncoders> {
         Sd3TextEncoders::load(&self.root, self.cfg.t5_seq_len, &self.device, self.dtype)
     }
 
-    /// Training-only dense MMDiT load with no inference adapters or quantization.
+    /// Training MMDiT load with no inference adapters; preserves any admitted QLoRA `self.quant`
+    /// (CPU-staged on-load Q4/Q8 quantization for dense snapshots or direct packed-tier load).
     pub(crate) fn load_training_transformer(&self) -> Result<Sd3Transformer> {
-        Ok(Sd3Transformer::new(
-            &self.cfg,
-            self.component_vb_on("transformer", &self.device)?,
-        )?)
+        self.load_transformer()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cfg(mut self, cfg: Sd3Config) -> Self {
+        self.cfg = cfg;
+        self
     }
 
     /// Resolve the sorted list of `.safetensors` files in the snapshot component subdir `sub`

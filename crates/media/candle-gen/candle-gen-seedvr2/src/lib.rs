@@ -965,7 +965,7 @@ mod tests {
             "tile_vae_decode-only must stay on warm resident pipeline with per-request tiling, got {path:?}"
         );
         assert!(
-            warm_cache.lock().unwrap().is_some(),
+            candle_gen::lock_recover(&warm_cache).is_some(),
             "tile_vae_decode-only must not evict warm resident cache"
         );
 
@@ -1001,7 +1001,7 @@ mod tests {
                 "expected Staged({staged_residency:?}), got {path:?}"
             );
             assert!(
-                cache.lock().unwrap().is_none(),
+                candle_gen::lock_recover(&cache).is_none(),
                 "staged/streamed request must evict warm resident cache before staged load"
             );
         }

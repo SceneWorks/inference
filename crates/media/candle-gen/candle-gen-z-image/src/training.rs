@@ -388,6 +388,7 @@ fn build_trainable_dit(
     device: &Device,
     dtype: DType,
     allow_quantized_base: bool,
+    quantize: Option<candle_gen::gen_core::Quant>,
     req: &TrainingRequest,
 ) -> Result<ZImageTransformer2DModel> {
     let vb = flow_match::component_vb(root, "transformer", device, dtype, LABEL)?;
@@ -396,12 +397,24 @@ fn build_trainable_dit(
         || candle_gen::quant::stored_ggml::stored_ggml_vb(&vb, "layers.0.attention.to_q")?
             .is_some()
         || candle_gen::quant::stored_ggml::stored_ggml_vb(&vb, "all_x_embedder.2-1")?.is_some();
-    let qlora = gen_core_train::validate_qlora_request(LABEL, base_is_packed, &req.config)
-        .map_err(|e| CandleError::Msg(e.to_string()))?;
-    if base_is_packed && !allow_quantized_base {
+    let qlora = gen_core_train::validate_qlora_request(
+        LABEL,
+        base_is_packed || quantize.is_some(),
+        &req.config,
+    )
+    .map_err(|e| CandleError::Msg(e.to_string()))?;
+    if (base_is_packed || quantize.is_some()) && !allow_quantized_base {
         return Err(CandleError::Msg(format!(
             "{LABEL}: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)"
         )));
+    }
+    if let Some(q) = quantize {
+        if !base_is_packed {
+            return Err(CandleError::Unsupported(format!(
+                "{LABEL}: on-load {q:?} quantization of a dense snapshot is unsupported; \
+                 select a prepacked Q4/Q8 tier for QLoRA"
+            )));
+        }
     }
     // The vendored DiT always runs the materialized math attention (the flash/SDPA paths have no
     // backward); the stock `use_accelerated_attn` knob is irrelevant to it. `z_image_turbo` config.
@@ -535,6 +548,7 @@ pub struct ZImageTrainer {
     root: PathBuf,
     device: Device,
     allow_quantized_base: bool,
+    quantize: Option<candle_gen::gen_core::Quant>,
 }
 
 /// Construct the (lazy) candle Z-Image trainer from a [`LoadSpec`] whose `weights` is the Z-Image
@@ -557,6 +571,7 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
         root,
         device: candle_gen::default_device()?,
         allow_quantized_base: spec.allow_quantized_base,
+        quantize: spec.quantize,
     }))
 }
 
@@ -583,7 +598,8 @@ impl Trainer for ZImageTrainer {
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
-        let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
+        let _ =
+            gen_core_train::validate_qlora_request(LABEL, self.quantize.is_some(), &req.config)?;
         validate_flow_match_request(req, LABEL).map_err(Into::into)
     }
 
@@ -835,8 +851,14 @@ impl FlowMatchTrainer for ZImageTrainer {
         device: &Device,
     ) -> Result<ZImageTransformer2DModel> {
         let dtype = flow_match::parse_compute_dtype(&req.config.train_dtype);
-        let mut dit =
-            build_trainable_dit(&self.root, device, dtype, self.allow_quantized_base, req)?;
+        let mut dit = build_trainable_dit(
+            &self.root,
+            device,
+            dtype,
+            self.allow_quantized_base,
+            self.quantize,
+            req,
+        )?;
         // sc-25213: the training adapter rides every projection it targets as a frozen residual for
         // the training forward/backward (off for previews, see `render_sample`). None ⇒ untouched.
         if let Some(file) = &req.config.training_adapter {
@@ -1951,6 +1973,7 @@ mod tests {
                 root: PathBuf::from("/nonexistent"),
                 device: Device::Cpu,
                 allow_quantized_base: false,
+                quantize: None,
             };
             let cfg = TrainingConfig {
                 train_dtype: "f32".into(),
@@ -2323,6 +2346,7 @@ mod training_adapter_tests {
             root: PathBuf::new(),
             device: dev.clone(),
             allow_quantized_base: false,
+            quantize: None,
         };
         let with_adapter = render_preview(&dev, &dit, &state, 0, &tcfg, 3).unwrap();
         let bare_img = trainer.render_sample(&bare, &state, 0, &tcfg, 3).unwrap();
@@ -2497,9 +2521,22 @@ mod training_adapter_tests {
                 "default LoadSpec must refuse {q:?}"
             );
             let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            let trainer =
+                load_trainer(&opt_in_spec).expect("allow_quantized_base=true must admit Q4/Q8");
+            let req_no_qlora = TrainingRequest {
+                items: vec![candle_gen::gen_core::train::TrainingItem::captioned(
+                    "/img.png".into(),
+                    "caption".into(),
+                )],
+                config: TrainingConfig::default(),
+                output_dir: "/out".into(),
+                file_name: "adapter.safetensors".into(),
+                trigger_words: Vec::new(),
+                cancel: candle_gen::gen_core::runtime::CancelFlag::new(),
+            };
             assert!(
-                load_trainer(&opt_in_spec).is_ok(),
-                "allow_quantized_base=true must admit {q:?}"
+                trainer.validate(&req_no_qlora).is_err(),
+                "validate must require qlora_quantized_base=true when {q:?} is requested"
             );
         }
     }

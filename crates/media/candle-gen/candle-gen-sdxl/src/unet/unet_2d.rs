@@ -724,7 +724,7 @@ impl UNet2DConditionModel {
         segs
     }
 
-    /// Public alias of [`instantid_temb`](Self::instantid_temb) for Kolors checkpointed/streamed
+    /// Public alias of `Self::instantid_temb` for Kolors checkpointed/streamed
     /// training (`SW-7433`): builds `time_embedding(time_proj(t)) + add_embedding(cat[pooled,
     /// add_time_proj(time_ids)])`.
     pub fn added_time_embed(

@@ -227,7 +227,7 @@ thread_local! {
 }
 
 /// SW-7440: run `f` with an explicit scores-element attention chunk budget on this thread,
-/// restoring the previous budget on exit and unwind. `None` defers to [`wan_self_attn_budget`].
+/// restoring the previous budget on exit and unwind. `None` defers to `wan_self_attn_budget`.
 pub fn with_dit_attn_scores_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<usize>);
     impl Drop for Restore {

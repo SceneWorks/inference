@@ -497,6 +497,7 @@ pub struct KreaTrainer {
     root: PathBuf,
     device: Device,
     allow_quantized_base: bool,
+    quantize: Option<candle_gen::gen_core::Quant>,
 }
 
 /// Construct the (lazy) candle Krea trainer from a [`LoadSpec`] whose `weights` is the Krea-2-Raw
@@ -519,6 +520,7 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
         root,
         device: candle_gen::default_device()?,
         allow_quantized_base: spec.allow_quantized_base,
+        quantize: spec.quantize,
     }))
 }
 
@@ -545,7 +547,8 @@ impl Trainer for KreaTrainer {
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
-        let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
+        let _ =
+            gen_core_train::validate_qlora_request(LABEL, self.quantize.is_some(), &req.config)?;
         validate_flow_match_request(req, LABEL).map_err(Into::into)
     }
 
@@ -790,17 +793,35 @@ impl FlowMatchTrainer for KreaTrainer {
     fn build_dit(&self, req: &TrainingRequest, device: &Device) -> Result<Krea2Transformer> {
         let compute_dtype = flow_match::parse_compute_dtype(&req.config.train_dtype);
         let dit_cfg = Krea2Config::from_snapshot(&self.root)?;
-        let dit_w = Weights::from_dir(&self.root.join("transformer"), device, compute_dtype)?;
+        let load_device = if self.quantize.is_some() {
+            &Device::Cpu
+        } else {
+            device
+        };
+        let dit_w = Weights::from_dir(&self.root.join("transformer"), load_device, compute_dtype)?;
         let base_is_packed = dit_w.packed().is_some() || dit_w.has_stored_ggml();
-        let qlora = gen_core_train::validate_qlora_request(LABEL, base_is_packed, &req.config)
-            .map_err(|e| CandleError::Msg(e.to_string()))?;
-        if base_is_packed && !self.allow_quantized_base {
+        let qlora = gen_core_train::validate_qlora_request(
+            LABEL,
+            base_is_packed || self.quantize.is_some(),
+            &req.config,
+        )
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+        if (base_is_packed || self.quantize.is_some()) && !self.allow_quantized_base {
             return Err(CandleError::Msg(format!(
                 "{LABEL}: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)"
             )));
         }
         if base_is_packed && qlora {
+            let dit_w = if load_device.same_device(device) {
+                dit_w
+            } else {
+                Weights::from_dir(&self.root.join("transformer"), device, compute_dtype)?
+            };
             Ok(Krea2Transformer::load_inference(&dit_w, &dit_cfg)?)
+        } else if let Some(quant) = self.quantize {
+            let mut dit = Krea2Transformer::load_dense(&dit_w, &dit_cfg)?;
+            dit.quantize_onto(quant, device)?;
+            Ok(dit)
         } else {
             Ok(Krea2Transformer::load_dense(&dit_w, &dit_cfg)?)
         }
@@ -1877,9 +1898,22 @@ mod depth_anchoring_tests {
                 "default LoadSpec must refuse {q:?}"
             );
             let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            let trainer =
+                load_trainer(&opt_in_spec).expect("allow_quantized_base=true must admit Q4/Q8");
+            let req_no_qlora = TrainingRequest {
+                items: vec![candle_gen::gen_core::train::TrainingItem::captioned(
+                    "/img.png".into(),
+                    "caption".into(),
+                )],
+                config: TrainingConfig::default(),
+                output_dir: "/out".into(),
+                file_name: "adapter.safetensors".into(),
+                trigger_words: Vec::new(),
+                cancel: candle_gen::gen_core::runtime::CancelFlag::new(),
+            };
             assert!(
-                load_trainer(&opt_in_spec).is_ok(),
-                "allow_quantized_base=true must admit {q:?}"
+                trainer.validate(&req_no_qlora).is_err(),
+                "validate must require qlora_quantized_base=true when {q:?} is requested"
             );
         }
     }

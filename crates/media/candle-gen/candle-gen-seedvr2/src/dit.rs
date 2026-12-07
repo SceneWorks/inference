@@ -1058,7 +1058,7 @@ impl StreamedBlockSource {
 
 enum BlockStorage {
     Resident(Vec<Block>),
-    Streamed(StreamedBlockSource),
+    Streamed(Box<StreamedBlockSource>),
 }
 
 pub struct Seedvr2Transformer {
@@ -1156,13 +1156,13 @@ impl Seedvr2Transformer {
         let mut model = Self::build_trunk(
             &trunk_w,
             cfg,
-            BlockStorage::Streamed(StreamedBlockSource::File {
+            BlockStorage::Streamed(Box::new(StreamedBlockSource::File {
                 path,
                 cfg: *cfg,
                 dtype,
                 device: device.clone(),
                 quant: None,
-            }),
+            })),
             window_size,
         )?;
         if let Some(q) = quant {
@@ -1182,11 +1182,11 @@ impl Seedvr2Transformer {
         let mut model = Self::build_trunk(
             weights.clone().as_ref(),
             cfg,
-            BlockStorage::Streamed(StreamedBlockSource::InMemory {
+            BlockStorage::Streamed(Box::new(StreamedBlockSource::InMemory {
                 weights,
                 cfg: *cfg,
                 quant: None,
-            }),
+            })),
             window_size,
         )?;
         if let Some(q) = quant {

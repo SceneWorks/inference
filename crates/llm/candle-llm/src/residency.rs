@@ -3,7 +3,7 @@
 //!
 //! Mirrors `mlx-llm`'s `residency` module using the shared [`core_llm::OffloadPolicy`] and
 //! [`core_llm::StreamObservation`] contracts. Every disk read routes through
-//! [`Weights::from_shards_without`](crate::primitives::Weights::from_shards_without) so checkpoint
+//! `crate::primitives::Weights::from_shards_without` so checkpoint
 //! authentication, cooperative cancellation, load-progress accounting, GGML stored blocks, and
 //! ModelOpt / native projections behave identically to resident loads.
 

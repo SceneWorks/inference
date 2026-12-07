@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — `Residency::from_policy` loads the Qwen3 tower, encodes, drops it, then loads the DiT + VAE |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | **implemented** — [`crate::pipeline::decode_tiling`] → `QwenImage21Vae::decode_rgba_tiled` (head once, up-sampling tail tiled and trapezoidally blended) |
-//! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — block-causal chunked attention via [`candle_gen::attention::AttentionOp`] (`sdpa_planned_bhsd`), bounding score tensors across causal text segments, bidirectional image segments, target rows, and cached decode |
+//! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — block-causal chunked attention via [`candle_gen::attention::sdpa_planned_bhsd`] (`AttentionOp`), bounding score tensors across causal text segments, bidirectional image segments, target rows, and cached decode |
 //! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented** — windowed DiT block streaming via [`candle_gen::block_stack::CandleBlockStack`] (`LoadShape::DeferredMaterialization`, clean base) |
 //!
 //! One lever is selectable **beside** the ladder, as a typed execution domain

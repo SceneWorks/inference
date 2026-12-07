@@ -920,6 +920,8 @@ pub struct WanMoeTrainer {
     variant: TrainVariant,
     root: PathBuf,
     device: Device,
+    /// Optional explicit quantization requested on [`LoadSpec`] (refused on dense snapshots).
+    quantize: Option<candle_gen::gen_core::Quant>,
     /// Whether any expert component on disk is packed Q4/Q8 (requires explicit QLoRA opt-in).
     base_is_packed: bool,
 }
@@ -979,6 +981,7 @@ fn load_variant(spec: &LoadSpec, variant: TrainVariant) -> Result<Box<dyn Traine
         variant,
         root,
         device: candle_gen::default_device()?,
+        quantize: spec.quantize,
         base_is_packed,
     }))
 }
@@ -1078,9 +1081,18 @@ impl Trainer for WanMoeTrainer {
         }
         gen_core_train::validate_qlora_request(
             self.variant.id(),
-            self.base_is_packed,
+            self.base_is_packed || self.quantize.is_some(),
             &req.config,
         )?;
+        if let Some(q) = self.quantize {
+            if !self.base_is_packed {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{} trainer: on-load {q:?} quantization of a dense snapshot is unsupported; \
+                     select a prepacked Q4/Q8 tier for QLoRA",
+                    self.variant.id()
+                )));
+            }
+        }
         if req
             .items
             .iter()
@@ -3456,9 +3468,33 @@ mod subject_mask_reference_tests {
                 "default LoadSpec must refuse {q:?}"
             );
             let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            let trainer =
+                load_trainer(&opt_in_spec).expect("allow_quantized_base=true must admit Q4/Q8");
+            // On a dense snapshot (no packed config/scales on disk), validate must explicitly
+            // refuse on-load quantization rather than silently training dense weights.
+            let mut req = TrainingRequest {
+                items: vec![candle_gen::gen_core::train::TrainingItem::captioned(
+                    "/clip.mp4".into(),
+                    "caption".into(),
+                )],
+                config: candle_gen::gen_core::train::TrainingConfig {
+                    qlora_quantized_base: true,
+                    ..Default::default()
+                },
+                output_dir: "/out".into(),
+                file_name: "adapter.safetensors".into(),
+                trigger_words: Vec::new(),
+                cancel: candle_gen::gen_core::runtime::CancelFlag::new(),
+            };
+            let err = trainer.validate(&req).unwrap_err();
             assert!(
-                load_trainer(&opt_in_spec).is_ok(),
-                "allow_quantized_base=true must admit {q:?}"
+                matches!(err, candle_gen::gen_core::Error::Unsupported(_)),
+                "dense snapshot with {q:?} must be refused as Unsupported, got {err:?}"
+            );
+            req.config.qlora_quantized_base = false;
+            assert!(
+                trainer.validate(&req).is_err(),
+                "validate must also require qlora_quantized_base=true for {q:?}"
             );
         }
     }

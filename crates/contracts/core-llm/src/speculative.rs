@@ -240,10 +240,10 @@ pub struct AutoBlockDraftDecision {
     /// Whether `auto` runs the block draft ahead of MTP and prompt lookup.
     pub prefer: bool,
     /// Measured verification layout for this cell when the block draft runs:
-    /// [`SpeculativeVerify::Linear`] or [`SpeculativeVerify::Tree`] (which under
+    /// [`crate::SpeculativeVerify::Linear`] or [`crate::SpeculativeVerify::Tree`] (which under
     /// [`Speculative::Auto`](crate::Speculative::Auto) activates adaptive tree resizing in
-    /// [`AdaptiveSpeculativeController`]). Stays conservatively [`SpeculativeVerify::Linear`]
-    /// until a paired campaign proves tree verification faster.
+    /// [`AdaptiveSpeculativeController`]). Stays conservatively
+    /// [`crate::SpeculativeVerify::Linear`] until a paired campaign proves tree verification faster.
     pub verify: crate::SpeculativeVerify,
     /// Measured load-time quantization for a draft-only shadow `lm_head` beside a dense BF16
     /// target ([`LoadSpec::draft_lm_head_quantize`](crate::LoadSpec::draft_lm_head_quantize)):

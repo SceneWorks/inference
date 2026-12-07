@@ -249,7 +249,7 @@ pub fn load_backbone_with_adapters(
 /// from the checkpoint's stored values; `None` is the dense tier. Adapters stay forward-time
 /// residuals over the packed base; an adapted load packs the same projections as a plain one
 /// ([`BackboneQuant::for_load`]).
-/// Load the Iris backbone in block-streamed mode via [`CandleBlockStack`] (`SW-7439` / OPT-12).
+/// Load the Iris backbone in block-streamed mode via [`candle_gen::block_stack::CandleBlockStack`] (`SW-7439` / OPT-12).
 pub fn load_backbone_streamed(
     dir: &Path,
     config: &IrisConfig,

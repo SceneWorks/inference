@@ -248,7 +248,7 @@ const F32_WIDTH: u64 = 4;
 /// ([`optimizer_state_per_param`]).
 const TRAINABLE_BASE_BUFFERS: u64 = 3;
 
-/// f32 optimizer-state elements [`TrainOptimizer`] keeps per trainable element: AdamW/Adam two
+/// f32 optimizer-state elements [`candle_gen::train::optim::TrainOptimizer`] keeps per trainable element: AdamW/Adam two
 /// (`m`, `v`), Rose none, Prodigy four (`exp_avg`, `exp_avg_sq`, `s`, `p0`) — read off
 /// `candle_gen::train::optim`'s own state structs. Names normalise the way the optimizer picker
 /// does ([`candle_gen::train::optim::normalize`]).
@@ -1047,6 +1047,15 @@ impl QwenImage21Trainer {
                 root.display(),
                 tier.dir_name()
             )));
+        }
+        if let Some(q) = spec.quantize {
+            if !base_is_packed {
+                return Err(Error::Unsupported(format!(
+                    "{TRAINER_ID} trainer: on-load {q:?} quantization of a dense {} snapshot is \
+                     unsupported; select a prepacked Q4/Q8 tier for QLoRA",
+                    tier.dir_name()
+                )));
+            }
         }
         let tokenizer = loader::load_tokenizer(&root)?;
         let drop_count = system_prompt_drop_count(&tokenizer)?;

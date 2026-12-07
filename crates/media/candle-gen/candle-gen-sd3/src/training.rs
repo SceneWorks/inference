@@ -130,11 +130,13 @@ pub struct Sd3Trainer {
     device: Device,
     dtype: DType,
     variant: Variant,
+    /// Optional on-load base quantization admitted under explicit QLoRA opt-in (`SW-7436`).
+    quantize: Option<candle_gen::gen_core::Quant>,
     /// Whether `transformer/` on disk is a packed Q4/Q8 tier (requires explicit QLoRA opt-in).
     base_is_packed: bool,
 }
 
-fn load_for(spec: &LoadSpec, variant: Variant) -> Result<Box<dyn Trainer>> {
+fn load_trainer_for(spec: &LoadSpec, variant: Variant) -> Result<Sd3Trainer> {
     let root = match &spec.weights {
         WeightsSource::Dir(path) => path.clone(),
         WeightsSource::File(_) => {
@@ -157,14 +159,19 @@ fn load_for(spec: &LoadSpec, variant: Variant) -> Result<Box<dyn Trainer>> {
         Precision::Bf16 => DType::BF16,
         Precision::Fp32 => DType::F32,
     };
-    Ok(Box::new(Sd3Trainer {
+    Ok(Sd3Trainer {
         descriptor: descriptor_for(variant),
         root,
         device: candle_gen::default_device()?,
         dtype,
         variant,
+        quantize: spec.quantize,
         base_is_packed,
-    }))
+    })
+}
+
+fn load_for(spec: &LoadSpec, variant: Variant) -> Result<Box<dyn Trainer>> {
+    Ok(Box::new(load_trainer_for(spec, variant)?))
 }
 
 fn packed_component(root: &Path, component: &str) -> Result<bool> {
@@ -218,7 +225,7 @@ impl Trainer for Sd3Trainer {
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
         gen_core_train::validate_qlora_request(
             self.descriptor.id,
-            self.base_is_packed,
+            self.base_is_packed || self.quantize.is_some(),
             &req.config,
         )?;
         validate_request(req)?;
@@ -532,6 +539,17 @@ fn step_loss_and_grads_checkpointed(
 }
 
 impl Sd3Trainer {
+    fn pipeline(&self) -> Pipeline {
+        Pipeline::load(
+            &self.root,
+            &self.device,
+            self.dtype,
+            self.variant,
+            self.quantize,
+            &[],
+        )
+    }
+
     fn train_impl(
         &mut self,
         req: &TrainingRequest,
@@ -578,7 +596,7 @@ impl Sd3Trainer {
         let perceptual = load_perceptual_path(cfg, device)?;
         on_progress(TrainingProgress::LoadingModel);
 
-        let pipe = Pipeline::load(&self.root, device, self.dtype, self.variant, None, &[]);
+        let pipe = self.pipeline();
         let mut encoders = pipe.load_training_encoders()?;
         let vae_encoder = pipe.load_vae_encoder()?;
         let model_cfg = self.variant.config();
@@ -884,6 +902,7 @@ mod tests {
             device: Device::Cpu,
             dtype,
             variant: Variant::Large,
+            quantize: None,
             base_is_packed: false,
         }
     }
@@ -1848,10 +1867,7 @@ mod tests {
     #[test]
     fn opt9_sd3_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
         let dir = tempfile::tempdir().unwrap();
-        for q in [
-            candle_gen::gen_core::Quant::Q4,
-            candle_gen::gen_core::Quant::Q8,
-        ] {
+        for q in [Quant::Q4, Quant::Q8] {
             let default_spec =
                 LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
             assert!(
@@ -1864,5 +1880,122 @@ mod tests {
                 "allow_quantized_base=true must admit {q:?}"
             );
         }
+    }
+
+    #[test]
+    fn opt9_sd3_dense_snapshot_retains_and_applies_admitted_quantize_on_training_load() {
+        let cfg = Sd3Config {
+            in_channels: 8,
+            patch_size: 2,
+            pos_embed_max_size: 4,
+            inner_dim: 32,
+            num_heads: 2,
+            head_dim: 16,
+            num_layers: 1,
+            mlp_ratio: 2.0,
+            qk_norm: true,
+            context_pre_only_last: true,
+            pooled_dim: 32,
+            joint_attention_dim: 32,
+            clip_l_dim: 16,
+            clip_g_dim: 16,
+            clip_concat_dim: 32,
+            clip_seq_len: 4,
+            t5_seq_len: 4,
+            t5_dim: 32,
+            timestep_channels: 32,
+            dual_attention_layers: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let transformer_dir = dir.path().join("transformer");
+        std::fs::create_dir_all(&transformer_dir).unwrap();
+        std::fs::write(transformer_dir.join("config.json"), b"{}").unwrap();
+
+        // Populate and save a dense safetensors checkpoint (no `quantization` config block).
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu);
+        let _template = Sd3Transformer::new(&cfg, vb).unwrap();
+        vm.save(transformer_dir.join("model.safetensors")).unwrap();
+
+        let total_adaptable_base_bytes = |model: &mut Sd3Transformer| -> (u64, usize, usize) {
+            let mut bytes = 0u64;
+            let mut packed_count = 0usize;
+            let mut dense_count = 0usize;
+            model
+                .visit_adaptable_mut(&mut |_path, lin| {
+                    bytes = bytes.saturating_add(lin.base_weight_bytes());
+                    if lin.is_packed() {
+                        packed_count += 1;
+                    } else {
+                        dense_count += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            (bytes, packed_count, dense_count)
+        };
+
+        let mut dense_spec = LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()));
+        dense_spec.precision = Precision::Fp32;
+        let dense_trainer = load_trainer_for(&dense_spec, Variant::Large).unwrap();
+        assert_eq!(dense_trainer.quantize, None);
+        assert!(!dense_trainer.base_is_packed);
+        let mut dense_model = dense_trainer
+            .pipeline()
+            .with_cfg(cfg.clone())
+            .load_training_transformer()
+            .unwrap();
+        assert!(!dense_model.is_packed());
+        let (dense_bytes, dense_packed_count, _) = total_adaptable_base_bytes(&mut dense_model);
+        assert_eq!(dense_packed_count, 0);
+
+        let mut bytes_by_quant = Vec::new();
+        for q in [Quant::Q4, Quant::Q8] {
+            let opt_in_spec = dense_spec
+                .clone()
+                .with_quant(q)
+                .with_allow_quantized_base(true);
+            let trainer = load_trainer_for(&opt_in_spec, Variant::Large).unwrap();
+            assert_eq!(trainer.quantize, Some(q));
+            assert!(!trainer.base_is_packed);
+
+            // Request validation must require explicit `qlora_quantized_base = true` even when the
+            // snapshot on disk is dense, because `spec.quantize` quantizes the loaded base.
+            let mut req_no_qlora = request();
+            req_no_qlora.config.train_dtype = "f32".into();
+            assert!(
+                trainer.validate(&req_no_qlora).is_err(),
+                "validate must require qlora_quantized_base=true for admitted {q:?} load"
+            );
+            let mut req_qlora = req_no_qlora;
+            req_qlora.config.qlora_quantized_base = true;
+            trainer.validate(&req_qlora).unwrap();
+
+            let mut loaded = trainer
+                .pipeline()
+                .with_cfg(cfg.clone())
+                .load_training_transformer()
+                .unwrap();
+            assert!(
+                loaded.is_packed(),
+                "training transformer loaded with {q:?} must be quantized"
+            );
+            let (q_bytes, q_packed_count, _) = total_adaptable_base_bytes(&mut loaded);
+            assert!(
+                q_packed_count > 0,
+                "expected quantized projections for {q:?}, got 0"
+            );
+            assert!(
+                q_bytes < dense_bytes,
+                "{q:?} base bytes ({q_bytes}) must be smaller than dense ({dense_bytes})"
+            );
+            bytes_by_quant.push((q, q_bytes));
+        }
+        assert!(
+            bytes_by_quant[0].1 < bytes_by_quant[1].1,
+            "Q4 base bytes ({}) must be smaller than Q8 ({})",
+            bytes_by_quant[0].1,
+            bytes_by_quant[1].1
+        );
     }
 }

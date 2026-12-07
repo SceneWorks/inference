@@ -1036,7 +1036,7 @@ impl Stage1Lm {
     /// Validates device support, prices host/device weight residency from `config.json` via
     /// [`stage1_weight_residency_for_config`], and enforces [`core_llm::admit_load_memory`]
     /// against effective host and device memory budgets before opening any safetensors weights.
-    /// Wraps weight materialization in a [`LoadFailureFence`] so partial allocations are
+    /// Wraps weight materialization in a `LoadFailureFence` so partial allocations are
     /// synchronized on failure.
     pub fn load_with_residency_on_device(
         root: &std::path::Path,

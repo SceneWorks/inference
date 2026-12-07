@@ -689,7 +689,7 @@ enum Proj {
     Linear(LoraLinear),
 }
 
-/// File-backed streaming source for [`SpatialTransformer`] blocks (`CandleBlockStack`).
+/// File-backed streaming source for `SpatialTransformer` blocks (`CandleBlockStack`).
 #[derive(Debug, Clone)]
 pub struct SpatialTransformerStreamSource {
     pub files: Vec<std::path::PathBuf>,
@@ -706,7 +706,7 @@ thread_local! {
 }
 
 /// Scope a [`SpatialTransformerStreamSource`] while constructing an SDXL-family UNet so every
-/// [`SpatialTransformer`] sub-stack defers its `BasicTransformerBlock`s to `CandleBlockStack`.
+/// `SpatialTransformer` sub-stack defers its `BasicTransformerBlock`s to `CandleBlockStack`.
 pub fn with_spatial_transformer_stream_source<T>(
     source: Option<std::sync::Arc<SpatialTransformerStreamSource>>,
     f: impl FnOnce() -> T,

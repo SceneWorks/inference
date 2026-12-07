@@ -97,7 +97,7 @@ pub fn load_depth_export(export: TaskExport, compute: DType, device: &Device) ->
     load_depth_export_inner(export, compute, device, false)
 }
 
-/// [`load_depth_export`] with block-window streaming via [`CandleBlockStack`] (`SW-7439` / OPT-12).
+/// [`load_depth_export`] with block-window streaming via [`candle_gen::block_stack::CandleBlockStack`] (`SW-7439` / OPT-12).
 pub fn load_depth_export_streamed(
     export: TaskExport,
     compute: DType,

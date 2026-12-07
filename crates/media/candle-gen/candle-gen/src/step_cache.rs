@@ -12,9 +12,9 @@
 //!   with `0.0` max diff.
 //! - **CFG branch isolation**: each forward call within a step receives an independent branch slot
 //!   (`0` for cond / batched, `1` for uncond, etc.) so CFG branches never cross-contaminate.
-//! - **R4 block-streaming compatibility**: [`StepCacheBlockHooks`] returns
-//!   [`BlockPreResult::SkipBlock`] for `blocks[1..]` on cache hits, skipping both weight loading
-//!   and block execution.
+//! - **R4 block-streaming compatibility**: [`StepCacheSingleBlockHooks`] and
+//!   [`StepCachePairFirstBlockHooks`] return [`BlockPreResult::SkipBlock`] for `blocks[1..]` on
+//!   cache hits, skipping both weight loading and block execution.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

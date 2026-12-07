@@ -19,9 +19,10 @@ pub use gen_core::block_stack::{
     AtomicBlockStackDiagnostics, AttnPerturbationSerde, BlockCheckpointPolicy, BlockGroupKind,
     BlockGroupLayout, BlockGroupSource, BlockHookContext, BlockLocation, BlockObservationPolicy,
     BlockObservationTap, BlockPerturbationAction, BlockPerturbationPolicy, BlockPostResult,
-    BlockPreResult, BlockResidencyPolicy, BlockStack, BlockStackConfig, BlockStackDiagnostics,
-    BlockStackHooks, BlockStackLayout, BlockStreamMode, BranchKind, BranchSet, CompositeBlockHooks,
-    ExtraKvPayload, NoopBlockHooks, ObserveBlockHook, PostBlockHook, PreBlockHook,
+    BlockPreResult, BlockPrefetchSchedule, BlockResidencyPolicy, BlockStack, BlockStackConfig,
+    BlockStackDiagnostics, BlockStackHooks, BlockStackLayout, BlockStreamMode, BranchKind,
+    BranchSet, CompositeBlockHooks, ExtraKvPayload, NoopBlockHooks, ObserveBlockHook,
+    PostBlockHook, PreBlockHook,
 };
 
 pub use crate::pinned_prefetch::{
@@ -456,10 +457,11 @@ impl CandleBlockStack {
         Ok((state, prefetch_diag))
     }
 
-    /// Execute a streamed block group through the double-buffered prefetch loop backed by
-    /// `driver` (`PinnedBlockPrefetcher` on CUDA or a deterministic mock driver in tests).
+    /// Execute a streamed block group through the shared [`BlockStack::run_streamed_pipelined_into`]
+    /// executor paired with a backend-specific transfer `driver` (`PinnedBlockPrefetcher` on CUDA
+    /// or a deterministic mock driver in tests).
     ///
-    /// Preserves every [`BlockStack`] contract invariant:
+    /// Preserves every [`BlockStack`] contract invariant via the single shared `gen-core` executor:
     /// - window open/evict order (never two views open at once, evicted on every exit path),
     /// - hook execution order (`pre_block` -> `perturb` -> `load_block` -> `extra_kv` ->
     ///   `checkpoint`/`run_block` -> `post_block` -> `observe`),
@@ -479,7 +481,7 @@ impl CandleBlockStack {
         hooks: &mut H,
         diag: &mut BlockStackDiagnostics,
         driver: &mut D,
-        mut open_view: impl FnMut() -> Result<V>,
+        open_view: impl FnMut() -> Result<V>,
         mut load_block: impl FnMut(&mut V, usize) -> Result<Block>,
         mut run_block: impl FnMut(
             &Block,
@@ -492,322 +494,66 @@ impl CandleBlockStack {
         H: BlockStackHooks<S>,
         D: BlockPrefetchDriver,
     {
-        struct ActiveWindow<V> {
-            range: std::ops::Range<usize>,
-            view: V,
+        struct CandlePrefetchSchedule<'a, D>(&'a mut D);
+
+        impl<D: BlockPrefetchDriver> BlockPrefetchSchedule for CandlePrefetchSchedule<'_, D> {
+            type Token = D::Token;
+
+            fn prefetch_block<Block>(
+                &mut self,
+                local_index: usize,
+                load: impl FnOnce() -> gen_core::Result<Block>,
+            ) -> gen_core::Result<(Self::Token, Block)> {
+                self.0
+                    .prefetch_block(local_index, || load().map_err(CandleError::from))
+                    .map_err(gen_core::Error::from)
+            }
+
+            fn wait_ready(
+                &mut self,
+                token: &Self::Token,
+                local_index: usize,
+            ) -> gen_core::Result<()> {
+                self.0
+                    .wait_ready(token, local_index)
+                    .map_err(gen_core::Error::from)
+            }
+
+            fn record_compute_done(&mut self, token: &Self::Token) -> gen_core::Result<()> {
+                self.0
+                    .record_compute_done(token)
+                    .map_err(gen_core::Error::from)
+            }
+
+            fn before_release_block(&mut self, token: &Self::Token) -> gen_core::Result<()> {
+                self.0
+                    .before_release_block(token)
+                    .map_err(gen_core::Error::from)
+            }
+
+            fn finish(&mut self, poisoned: bool) -> gen_core::Result<()> {
+                self.0.finish(poisoned).map_err(gen_core::Error::from)
+            }
         }
 
-        struct PreparedBlock<'a, Block, Token> {
-            ctx: BlockHookContext<'a>,
-            token: Token,
-            block: Block,
-            is_window_end: bool,
-        }
-
-        type NextPrepared<'a, S, Block, Token> =
-            Result<(S, Option<PreparedBlock<'a, Block, Token>>)>;
-
-        let group = self.layout().groups.get(group_index).ok_or_else(|| {
-            CandleError::Msg(format!(
-                "BlockStack '{}': group_index {group_index} out of range (len={})",
-                self.layout().architecture_id,
-                self.layout().groups.len()
-            ))
-        })?;
-        let group_offset = self
-            .layout()
-            .group_offset(group_index)
-            .expect("group_index checked above");
-        let total_blocks = self.layout().total_blocks();
-        let requested_window = match config.residency.mode {
-            BlockStreamMode::Windowed { window_size } => Some(window_size),
-            BlockStreamMode::Resident => Some(group.count),
-        };
-        let plan = self
-            .layout()
-            .block_plan_for_group(group_index, requested_window)
-            .map_err(CandleError::from)?;
-        let window_len = plan.window();
-        let evict_after_window = config.residency.evict_after_window;
-
-        let mut recorded = BlockStackDiagnostics::default();
-        let mut active_window: Option<ActiveWindow<V>> = None;
-
-        let evict_window = |active: &mut Option<ActiveWindow<V>>,
-                            hooks: &mut H,
-                            recorded: &mut BlockStackDiagnostics| {
-            if let Some(win) = active.take() {
-                drop(win.view);
-                if evict_after_window {
-                    recorded.evictions += 1;
-                    hooks.on_window_evict(group_index, win.range);
-                }
-            }
-        };
-
-        let mut prepare_next = |mut state: S,
-                                cursor: &mut usize,
-                                active_window: &mut Option<ActiveWindow<V>>,
-                                hooks: &mut H,
-                                recorded: &mut BlockStackDiagnostics,
-                                driver: &mut D|
-         -> NextPrepared<'_, S, Block, D::Token> {
-            while *cursor < group.count {
-                let local_index = *cursor;
-                let win_start = (local_index / window_len) * window_len;
-                let win_end = (win_start + window_len).min(group.count);
-                let win_range = win_start..win_end;
-
-                if local_index == win_start {
-                    if cancel.is_cancelled() {
-                        return Err(CandleError::Canceled);
-                    }
-                    let view = open_view()?;
-                    recorded.windows_opened += 1;
-                    *active_window = Some(ActiveWindow {
-                        range: win_range.clone(),
-                        view,
-                    });
-                    hooks
-                        .on_window_open(group_index, win_range.clone())
-                        .map_err(CandleError::from)?;
-                }
-
-                if config.residency.check_cancel_per_block && cancel.is_cancelled() {
-                    return Err(CandleError::Canceled);
-                }
-
-                let global_index = group_offset + local_index;
-                let checkpoint = config.checkpoint.should_checkpoint(global_index);
-                let policy_action = config
-                    .perturbation
-                    .action_for(global_index, config.active_branch);
-
-                let mut ctx = BlockHookContext {
-                    group_index,
-                    group_id: &group.group_id,
-                    kind: &group.kind,
-                    local_index,
-                    global_index,
-                    total_blocks,
-                    window_range: Some((win_range.start, win_range.end)),
-                    branch: config.active_branch,
-                    branches: config.branches,
-                    checkpoint,
-                    perturbation: policy_action,
-                };
-
-                // 1. pre_block (SkipBlock avoids loading weights)
-                state = match hooks.pre_block(state, &ctx).map_err(CandleError::from)? {
-                    BlockPreResult::Continue(s) => s,
-                    BlockPreResult::SkipBlock(skipped) => {
-                        if config.observation.should_observe(global_index) {
-                            hooks
-                                .observe(BlockObservationTap {
-                                    ctx,
-                                    state: &skipped,
-                                })
-                                .map_err(CandleError::from)?;
-                            recorded.observations_emitted += 1;
-                        }
-                        *cursor += 1;
-                        if local_index + 1 == win_end {
-                            evict_window(active_window, hooks, recorded);
-                        }
-                        state = skipped;
-                        continue;
-                    }
-                };
-
-                // 2. perturb (SkipBlock avoids loading weights)
-                let effective_perturbation = hooks.perturb(&ctx, policy_action);
-                ctx.perturbation = effective_perturbation;
-                if effective_perturbation.is_active() {
-                    recorded.perturbations_applied += 1;
-                }
-                if effective_perturbation == BlockPerturbationAction::SkipBlock {
-                    if config.observation.should_observe(global_index) {
-                        hooks
-                            .observe(BlockObservationTap { ctx, state: &state })
-                            .map_err(CandleError::from)?;
-                        recorded.observations_emitted += 1;
-                    }
-                    *cursor += 1;
-                    if local_index + 1 == win_end {
-                        evict_window(active_window, hooks, recorded);
-                    }
-                    continue;
-                }
-
-                // 3. Prefetch block weights onto transfer stream via pinned staging.
-                let view = &mut active_window
-                    .as_mut()
-                    .expect("active window open before block load")
-                    .view;
-                let (token, block) =
-                    driver.prefetch_block(local_index, || load_block(view, local_index))?;
-                recorded.blocks_materialized += 1;
-                *cursor += 1;
-
-                return Ok((
-                    state,
-                    Some(PreparedBlock {
-                        ctx,
-                        token,
-                        block,
-                        is_window_end: local_index + 1 == win_end,
-                    }),
-                ));
-            }
-            Ok((state, None))
-        };
-
-        let outcome: Result<S> = (|| {
-            let mut cursor = 0usize;
-            let (mut state, mut current) = prepare_next(
+        let mut backend = CandleBlockWindowBackend::new(open_view);
+        let mut schedule = CandlePrefetchSchedule(driver);
+        self.inner
+            .run_streamed_pipelined_into(
+                group_index,
+                &mut backend,
+                config,
+                cancel,
                 init,
-                &mut cursor,
-                &mut active_window,
                 hooks,
-                &mut recorded,
-                driver,
-            )?;
-
-            while let Some(cur) = current.take() {
-                // Ensure `cur.block`'s H2D transfer is visible to the compute stream.
-                driver.wait_ready(&cur.token, cur.ctx.local_index)?;
-
-                let is_poisoned_err = |err: &CandleError| {
-                    matches!(
-                        err,
-                        CandleError::ProviderPoisoned(_) | CandleError::ProcessPoisoned(_)
-                    )
-                };
-
-                // Steps 4-7 execute on the compute stream. Capture any non-poisoned error before
-                // dropping `cur` so `transfer_stream` still orders `cur`'s async free behind any
-                // compute work already enqueued on `compute_stream`.
-                let step_outcome =
-                    (|mut step_state: S| -> Result<(S, Option<ExtraKvPayload<H::ExtraKv>>)> {
-                        // 4. extra_kv
-                        let extra_kv = hooks
-                            .extra_kv(&step_state, &cur.ctx)
-                            .map_err(CandleError::from)?;
-                        if extra_kv.is_some() {
-                            recorded.extra_kv_injections += 1;
-                        }
-
-                        // 5. run_block (async compute launch on CUDA compute stream)
-                        step_state = if cur.ctx.checkpoint {
-                            if hooks.handles_checkpoint() {
-                                recorded.checkpoints_applied += 1;
-                            }
-                            hooks
-                                .checkpoint(step_state, &cur.ctx, |inner| {
-                                    run_block(&cur.block, inner, extra_kv.as_ref(), &cur.ctx)
-                                        .map_err(gen_core::Error::from)
-                                })
-                                .map_err(CandleError::from)?
-                        } else {
-                            run_block(&cur.block, step_state, extra_kv.as_ref(), &cur.ctx)?
-                        };
-                        recorded.blocks_executed += 1;
-
-                        // 6. post_block
-                        step_state = hooks
-                            .post_block(step_state, &cur.ctx)
-                            .map_err(CandleError::from)?
-                            .into_state();
-
-                        // 7. observe
-                        if config.observation.should_observe(cur.ctx.global_index) {
-                            hooks
-                                .observe(BlockObservationTap {
-                                    ctx: cur.ctx,
-                                    state: &step_state,
-                                })
-                                .map_err(CandleError::from)?;
-                            recorded.observations_emitted += 1;
-                        }
-
-                        Ok((step_state, extra_kv))
-                    })(state);
-
-                let (post_state, extra_kv) = match step_outcome {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        if !is_poisoned_err(&err) {
-                            let _ = driver.record_compute_done(&cur.token);
-                            let _ = driver.before_release_block(&cur.token);
-                        }
-                        drop(cur);
-                        return Err(err);
-                    }
-                };
-                state = post_state;
-
-                // Record compute completion on `compute_stream` immediately after step 7
-                // (`observe`) and BEFORE prefetching block `i+1` so H2D overlaps compute.
-                driver.record_compute_done(&cur.token)?;
-
-                // Evict the finished window's view BEFORE opening the next window's view while
-                // keeping `cur.block` alive across the upcoming prefetch of block `i+1`.
-                if cur.is_window_end {
-                    evict_window(&mut active_window, hooks, &mut recorded);
-                }
-
-                // Overlap H2D prefetch of the next block with GPU compute of `cur.block`.
-                let next_outcome = prepare_next(
-                    state,
-                    &mut cursor,
-                    &mut active_window,
-                    hooks,
-                    &mut recorded,
-                    driver,
-                );
-
-                match next_outcome {
-                    Ok((next_state, next)) => {
-                        state = next_state;
-                        current = next;
-
-                        // Order `transfer_stream` behind `compute_done_event` BEFORE dropping
-                        // `cur.block` so CUDA queues `cur`'s async free strictly after
-                        // `compute_stream` finishes reading `cur.block` (and after `next`'s H2D,
-                        // preserving peak = 2). Applies to the final block (`next = None`) too.
-                        let release_res = driver.before_release_block(&cur.token);
-                        drop(extra_kv);
-                        drop(cur);
-                        release_res?;
-                    }
-                    Err(err) => {
-                        if !is_poisoned_err(&err) {
-                            let _ = driver.before_release_block(&cur.token);
-                        }
-                        drop(extra_kv);
-                        drop(cur);
-                        return Err(err);
-                    }
-                }
-            }
-
-            Ok(state)
-        })();
-
-        // Ensure any still-open window view is dropped and evicted on error/cancel paths.
-        evict_window(&mut active_window, hooks, &mut recorded);
-        diag.merge(recorded);
-
-        let poisoned = matches!(
-            outcome,
-            Err(CandleError::ProviderPoisoned(_) | CandleError::ProcessPoisoned(_))
-        );
-        let finished = driver.finish(poisoned);
-        match (outcome, finished) {
-            (Ok(state), Ok(())) => Ok(state),
-            (Ok(_), Err(finish_err)) => Err(finish_err),
-            (Err(primary), _) => Err(primary),
-        }
+                diag,
+                &mut schedule,
+                |view, idx| load_block(view, idx).map_err(gen_core::Error::from),
+                |block, state, kv, ctx| {
+                    run_block(block, state, kv, ctx).map_err(gen_core::Error::from)
+                },
+            )
+            .map_err(CandleError::from)
     }
 
     /// Execute a streamed block group over Candle weights with window-level batch materialization

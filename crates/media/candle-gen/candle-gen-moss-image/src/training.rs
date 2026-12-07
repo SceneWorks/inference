@@ -484,7 +484,7 @@ fn flow_batch(x0: &Tensor, noise: &Tensor, sigma: f32) -> Result<(Tensor, Tensor
         1000. * sigma,
     ))
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn loss_grads(
     model: &Transformer,

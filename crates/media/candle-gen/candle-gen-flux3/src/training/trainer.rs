@@ -96,7 +96,11 @@ impl Trainer for Flux3Trainer {
         gen_core_train::validate_control_request(self.descriptor(), req)?;
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
-        let _ = gen_core_train::qlora_quantized_base_from_config(&req.config)?;
+        let _ = gen_core_train::validate_qlora_request(
+            BASE_MODEL_ID,
+            self.spec.quantize.is_some(),
+            &req.config,
+        )?;
         let opts = TrainingOptions::parse(req)?;
         controller::ensure_new_output(req)?;
         if opts.precision == TrainingPrecision::Bf16
@@ -179,6 +183,7 @@ fn load_training_dit(
 fn resolve_training_base(
     root: &Path,
     allow_quantized_base: bool,
+    quantize: Option<gen_core::Quant>,
     req: &TrainingRequest,
 ) -> Result<(Flux3Config, gen_core_flux3::artifacts::NativeDitStorage)> {
     use gen_core_flux3::artifacts::NativeDitStorage;
@@ -188,8 +193,12 @@ fn resolve_training_base(
     identity::validate_release_config(&cfg).map_err(Error::from)?;
     let storage = NativeDitStorage::from_package(root).map_err(Error::from)?;
     let base_is_packed = storage != NativeDitStorage::Publisher(DitFormat::Dense);
-    let qlora = gen_core_train::validate_qlora_request(BASE_MODEL_ID, base_is_packed, &req.config)
-        .map_err(Error::from)?;
+    let qlora = gen_core_train::validate_qlora_request(
+        BASE_MODEL_ID,
+        base_is_packed || quantize.is_some(),
+        &req.config,
+    )
+    .map_err(Error::from)?;
     if base_is_packed {
         if !allow_quantized_base || !qlora {
             return Err(invalid(
@@ -204,6 +213,11 @@ fn resolve_training_base(
                 "flux3 Candle QLoRA supports packed GGML Q4_1/Q8_0 bases only; select the GGML tier or dense base",
             ));
         }
+    } else if let Some(q) = quantize {
+        return Err(Error::from(gen_core::Error::Unsupported(format!(
+            "{BASE_MODEL_ID} trainer: on-load {q:?} quantization of a dense snapshot is unsupported; \
+             select a prepacked GGML Q4_1/Q8_0 tier for QLoRA"
+        ))));
     }
     let headers = gen_core_flux3::checkpoint_tensor_headers(root).map_err(Error::from)?;
     crate::dit::validate_checkpoint_headers(&cfg.dit, storage, &headers)?;
@@ -227,7 +241,8 @@ fn execute(
         WeightsSource::Dir(root) => root,
         _ => return Err(invalid("base directory required")),
     };
-    let (cfg, dit_storage) = resolve_training_base(root, spec.allow_quantized_base, req)?;
+    let (cfg, dit_storage) =
+        resolve_training_base(root, spec.allow_quantized_base, spec.quantize, req)?;
     let resources =
         GenerationResources::from_spec(spec, &cfg, BASE_MODEL_ID).map_err(Error::from)?;
     let artifacts =
