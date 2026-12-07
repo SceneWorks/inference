@@ -21,6 +21,11 @@
 //! banks the loader builds, and its vision encoder as published. Its bf16 tier is the published
 //! snapshot itself, which `dense` returns untouched.
 //!
+//! A Gemma 4 snapshot (31B dense or 26B-A4B MoE) prepares `q4` and `q8` tiers in bounded shards:
+//! `embed_tokens` (and untied `lm_head` if present) are 8-bit in both `q4` and `q8`, `vision_tower`
+//! and `embed_vision` stay BF16, `router.proj.weight`/norms/scalars stay dense BF16, and decoder
+//! linears + 3-D stacked experts (`experts.{gate_up_proj,down_proj}`) are stored at the tier's width.
+//!
 //! The decode-speedups benchmark (epic sc-24432, sc-24446) loads its large Q4 MLX rows from a
 //! snapshot prepared here rather than quantizing at load: MLX load admission prices a load-time
 //! quantization at twice the BF16 source (`mlx_llm::load_memory`), which refuses Qwen3.8-27B and

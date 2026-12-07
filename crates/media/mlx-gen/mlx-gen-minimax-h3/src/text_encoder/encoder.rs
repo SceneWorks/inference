@@ -101,6 +101,7 @@ fn h3_model_config(cfg: &MiniMaxH3TeConfig) -> ModelConfig {
         yarn: None,
         mrope_section: Some(cfg.mrope_section),
         gemma4: None,
+        quantization_overrides: Default::default(),
         activation_role: ActivationRole::LlmDecode,
     }
 }

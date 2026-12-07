@@ -585,6 +585,20 @@ pub trait Proposer {
     ) -> Result<()> {
         Ok(())
     }
+
+    /// Whether this proposer consumes Gemma 4 target shared donor KV tensors (`sliding_attention`
+    /// and `full_attention`) before each [`propose`](Self::propose).
+    fn wants_shared_kv(&self) -> bool {
+        false
+    }
+
+    /// Deliver target shared donor KV tensors right before [`propose`](Self::propose).
+    fn set_shared_kv(
+        &mut self,
+        _shared_kv: Option<crate::models::gemma4_assistant::Gemma4SharedKv>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// No proposal source: the engine degenerates to the token-at-a-time loop and the record says
@@ -1370,6 +1384,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             let draft_started = std::time::Instant::now();
             let what = if use_lookup { "lookup" } else { "draft" };
             let _timed = event(what, k);
+            if !use_lookup && proposer.wants_shared_kv() {
+                proposer.set_shared_kv(model.shared_kv(cache)?)?;
+            }
             let tree = if active_tree_rows > 0 {
                 if use_lookup {
                     // Only build a branching lookup tree when tree workspace was provisioned and

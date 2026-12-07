@@ -12,6 +12,7 @@
 //! implementation in the workspace: `sceneworks-gen-core` re-exports it (`gen_core::JsonState`)
 //! instead of keeping its historical duplicate.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -512,6 +513,349 @@ impl<'a> JsonConstraint<'a> {
     /// Whether the JSON value is currently complete (a stop token would be valid here).
     pub fn can_stop(&self) -> bool {
         self.grammar.can_stop()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReasoningPhase {
+    /// Generation may either emit `open_token` (e.g. Gemma 4 `<|channel>`) to open a reasoning
+    /// block or emit the first token of the constrained JSON answer directly.
+    OptionalOpen,
+    /// `open_token` was accepted; enforce the literal `open_suffix` (e.g. `"thought\n"`) so the
+    /// reasoning segmenter enters the thinking channel before unmasked reasoning begins.
+    OpeningPrefix { matched: usize },
+    /// Inside an open reasoning block; JSON masking activates once the block closes.
+    Reasoning,
+    /// Answer phase: strict JSON / JSON-Schema constraint enforcement.
+    Answer,
+}
+
+/// Shared reasoning-aware JSON/JSON-Schema decode mask driving both `candle-llm` and `mlx-llm`.
+///
+/// Wraps [`JsonConstraint`] with a rewindable phase machine supporting:
+/// - Prompt-opened reasoning (`reasoning == true`, e.g. Qwen `<think>\n` or Gemma 4 post-tool
+///   `<|channel>thought\n`): leaves reasoning unmasked (forbidding stop tokens) until `close_token`
+///   or `</think>` closes it, then enforces the JSON constraint.
+/// - Model-opened reasoning (`.with_optional_open(open, suffix)` + `.closed_by(close)`, e.g.
+///   Gemma 4 with thinking enabled on a normal user turn ending at `<|turn>model\n`): admits either
+///   `open` followed by `suffix` (`"thought\n"`) into reasoning OR starting JSON directly, and
+///   enforces the JSON constraint after `close`.
+pub struct ReasoningJsonMask<'a> {
+    inner: JsonConstraint<'a>,
+    table: &'a ConstraintDecodeTable,
+    stop_ids: Vec<u32>,
+    accepted: Vec<i32>,
+    initial_reasoning: bool,
+    phase: ReasoningPhase,
+    reasoning_tail: String,
+    open_token: Option<u32>,
+    open_suffix: &'static str,
+    close_token: Option<u32>,
+    allow: Vec<bool>,
+    allow_packed: Vec<u32>,
+}
+
+impl<'a> ReasoningJsonMask<'a> {
+    /// Enforce `constraint` once the reasoning block, if open, closes.
+    pub fn for_constraint(
+        constraint: &Constraint,
+        table: &'a ConstraintDecodeTable,
+        stop_ids: impl IntoIterator<Item = u32>,
+        reasoning: bool,
+    ) -> Self {
+        let stop_ids = stop_ids.into_iter().collect::<Vec<_>>();
+        let phase = if reasoning {
+            ReasoningPhase::Reasoning
+        } else {
+            ReasoningPhase::Answer
+        };
+        Self {
+            inner: JsonConstraint::for_constraint(constraint, table, stop_ids.iter().copied()),
+            table,
+            stop_ids,
+            accepted: Vec::new(),
+            initial_reasoning: reasoning,
+            phase,
+            reasoning_tail: String::new(),
+            open_token: None,
+            open_suffix: "",
+            close_token: None,
+            allow: vec![false; table.pieces.len()],
+            allow_packed: vec![0u32; table.pieces.len().div_ceil(32)],
+        }
+    }
+
+    /// End the reasoning block only at token `close`, when one is given, rather than text that
+    /// spells `</think>`.
+    pub fn closed_by(mut self, close: Option<u32>) -> Self {
+        self.close_token = close;
+        self.refresh_initial_phase();
+        self
+    }
+
+    /// Permit opening a reasoning block at token 0 via `open` + literal `suffix` (e.g. Gemma 4
+    /// `<|channel>` + `"thought\n"`) when the prompt did not already open reasoning and a matching
+    /// `close` token is configured.
+    pub fn with_optional_open(mut self, open: Option<u32>, suffix: &'static str) -> Self {
+        self.open_token = open;
+        self.open_suffix = suffix;
+        self.refresh_initial_phase();
+        self
+    }
+
+    fn initial_phase(&self) -> ReasoningPhase {
+        if self.initial_reasoning {
+            ReasoningPhase::Reasoning
+        } else if self.open_token.is_some() && self.close_token.is_some() {
+            ReasoningPhase::OptionalOpen
+        } else {
+            ReasoningPhase::Answer
+        }
+    }
+
+    fn refresh_initial_phase(&mut self) {
+        if self.accepted.is_empty() {
+            self.phase = self.initial_phase();
+        }
+    }
+
+    fn accept_reasoning_piece(&mut self, piece: &str) {
+        self.reasoning_tail.push_str(piece);
+        if let Some(end) = self.reasoning_tail.find("</think>") {
+            let answer = self.reasoning_tail[end + "</think>".len()..].to_string();
+            self.phase = ReasoningPhase::Answer;
+            self.reasoning_tail.clear();
+            let accepted = self.inner.accept_text(&answer);
+            debug_assert!(accepted);
+            return;
+        }
+        let keep = (1.."</think>".len())
+            .rev()
+            .find(|&n| self.reasoning_tail.ends_with(&"</think>"[..n]))
+            .unwrap_or(0);
+        if self.reasoning_tail.len() > keep {
+            self.reasoning_tail
+                .drain(..self.reasoning_tail.len() - keep);
+        }
+    }
+
+    fn fill_opening_prefix_allow(&mut self, matched: usize) {
+        let rem = &self.open_suffix[matched..];
+        for (id, slot) in self.allow.iter_mut().enumerate() {
+            let id_u32 = id as u32;
+            if self.stop_ids.contains(&id_u32) || self.table.special.contains(&id_u32) {
+                *slot = false;
+                continue;
+            }
+            let piece = self.table.pieces[id].as_str();
+            *slot = !piece.is_empty() && (rem.starts_with(piece) || piece.starts_with(rem));
+        }
+    }
+
+    fn fill_reasoning_allow(&mut self) {
+        if self.close_token.is_some() {
+            for (id, slot) in self.allow.iter_mut().enumerate() {
+                *slot = !self.stop_ids.contains(&(id as u32));
+            }
+            return;
+        }
+        for (id, slot) in self.allow.iter_mut().enumerate() {
+            if self.stop_ids.contains(&(id as u32)) {
+                *slot = false;
+                continue;
+            }
+            let mut candidate = self.reasoning_tail.clone();
+            candidate.push_str(&self.table.pieces[id]);
+            *slot = candidate
+                .find("</think>")
+                .is_none_or(|end| self.inner.allows_text(&candidate[end + "</think>".len()..]));
+        }
+    }
+
+    /// Per-token boolean allow mask for the current phase.
+    pub fn allowed(&mut self) -> &[bool] {
+        match self.phase {
+            ReasoningPhase::Answer => self.inner.allowed(),
+            ReasoningPhase::OptionalOpen => {
+                let inner_allowed = self.inner.allowed();
+                self.allow.clear();
+                self.allow.extend_from_slice(inner_allowed);
+                if let Some(open) = self.open_token {
+                    if let Some(slot) = self.allow.get_mut(open as usize) {
+                        *slot = true;
+                    }
+                }
+                &self.allow
+            }
+            ReasoningPhase::OpeningPrefix { matched } => {
+                self.fill_opening_prefix_allow(matched);
+                &self.allow
+            }
+            ReasoningPhase::Reasoning => {
+                self.fill_reasoning_allow();
+                &self.allow
+            }
+        }
+    }
+
+    /// Packed LSB-first `u32` allow bitset for `vocab`, paired with its cacheable `mask_id`
+    /// (`Some` only in the pure JSON answer phase) and whether any token is allowed.
+    pub fn allowed_packed_cached(&mut self, vocab: usize) -> (Cow<'_, [u32]>, Option<u64>, bool) {
+        let need_words = vocab.div_ceil(32);
+        match self.phase {
+            ReasoningPhase::Answer => {
+                let table_vocab = self.table.pieces.len();
+                let (packed, mask_id, inner_any) = self.inner.allowed_packed_with_id();
+                if vocab == table_vocab {
+                    return (Cow::Borrowed(packed), Some(mask_id), inner_any);
+                }
+                self.allow_packed.clear();
+                let copy_words = packed.len().min(need_words);
+                self.allow_packed.extend_from_slice(&packed[..copy_words]);
+                if self.allow_packed.len() < need_words {
+                    self.allow_packed.resize(need_words, 0);
+                }
+                let rem = vocab % 32;
+                if rem > 0 {
+                    if let Some(last) = self.allow_packed.last_mut() {
+                        *last &= (1u32 << rem) - 1;
+                    }
+                }
+                let any = mask_has_any_allowed(&self.allow_packed, vocab);
+                (Cow::Borrowed(&self.allow_packed), Some(mask_id), any)
+            }
+            ReasoningPhase::OptionalOpen => {
+                let (packed, _, _) = self.inner.allowed_packed_with_id();
+                self.allow_packed.clear();
+                let copy_words = packed.len().min(need_words);
+                self.allow_packed.extend_from_slice(&packed[..copy_words]);
+                if self.allow_packed.len() < need_words {
+                    self.allow_packed.resize(need_words, 0);
+                }
+                let rem = vocab % 32;
+                if rem > 0 {
+                    if let Some(last) = self.allow_packed.last_mut() {
+                        *last &= (1u32 << rem) - 1;
+                    }
+                }
+                if let Some(open) = self.open_token {
+                    let idx = open as usize;
+                    if idx < vocab {
+                        self.allow_packed[idx / 32] |= 1u32 << (idx % 32);
+                    }
+                }
+                let any = mask_has_any_allowed(&self.allow_packed, vocab);
+                (Cow::Borrowed(&self.allow_packed), None, any)
+            }
+            ReasoningPhase::OpeningPrefix { matched } => {
+                self.fill_opening_prefix_allow(matched);
+                let len = vocab.min(self.allow.len());
+                pack_allow_mask_into(&self.allow[..len], &mut self.allow_packed);
+                if self.allow_packed.len() < need_words {
+                    self.allow_packed.resize(need_words, 0);
+                }
+                let any = mask_has_any_allowed(&self.allow_packed, vocab);
+                (Cow::Borrowed(&self.allow_packed), None, any)
+            }
+            ReasoningPhase::Reasoning => {
+                self.fill_reasoning_allow();
+                let len = vocab.min(self.allow.len());
+                pack_allow_mask_into(&self.allow[..len], &mut self.allow_packed);
+                if self.allow_packed.len() < need_words {
+                    self.allow_packed.resize(need_words, 0);
+                }
+                let any = mask_has_any_allowed(&self.allow_packed, vocab);
+                (Cow::Borrowed(&self.allow_packed), None, any)
+            }
+        }
+    }
+
+    /// Advance the phase machine and inner grammar by one committed token.
+    pub fn accept(&mut self, token: i32) {
+        match self.phase {
+            ReasoningPhase::OptionalOpen => {
+                if self.open_token == Some(token as u32) {
+                    self.phase = if self.open_suffix.is_empty() {
+                        ReasoningPhase::Reasoning
+                    } else {
+                        ReasoningPhase::OpeningPrefix { matched: 0 }
+                    };
+                } else {
+                    self.phase = ReasoningPhase::Answer;
+                    self.inner.accept(token as u32);
+                }
+            }
+            ReasoningPhase::OpeningPrefix { matched } => {
+                let rem = &self.open_suffix[matched..];
+                let piece = self
+                    .table
+                    .pieces
+                    .get(token as usize)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if piece.starts_with(rem) {
+                    self.phase = ReasoningPhase::Reasoning;
+                } else if rem.starts_with(piece) {
+                    let next = matched + piece.len();
+                    self.phase = if next >= self.open_suffix.len() {
+                        ReasoningPhase::Reasoning
+                    } else {
+                        ReasoningPhase::OpeningPrefix { matched: next }
+                    };
+                } else {
+                    self.phase = ReasoningPhase::Reasoning;
+                }
+            }
+            ReasoningPhase::Reasoning => {
+                if self.close_token.is_some() {
+                    if self.close_token == Some(token as u32) {
+                        self.phase = ReasoningPhase::Answer;
+                    }
+                } else {
+                    let piece = self
+                        .table
+                        .pieces
+                        .get(token as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.accept_reasoning_piece(&piece);
+                }
+            }
+            ReasoningPhase::Answer => {
+                self.inner.accept(token as u32);
+            }
+        }
+        self.accepted.push(token);
+    }
+
+    /// Current committed-token checkpoint for speculative rollback.
+    pub fn checkpoint(&self) -> usize {
+        self.accepted.len()
+    }
+
+    /// Rewind both the reasoning phase and inner JSON grammar back to `checkpoint`.
+    pub fn rewind(&mut self, checkpoint: usize) {
+        if checkpoint == self.accepted.len() {
+            return;
+        }
+        self.accepted.truncate(checkpoint);
+        self.inner.restart();
+        self.reasoning_tail.clear();
+        self.phase = self.initial_phase();
+        let accepted = self.accepted.clone();
+        for token in accepted {
+            self.accept(token);
+        }
+        self.accepted.truncate(checkpoint);
+    }
+
+    /// Deterministic jump-forward tokens, active only once the answer phase has started.
+    pub fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
+        if self.phase == ReasoningPhase::Answer {
+            self.inner.forced_tokens(max_len)
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -1890,5 +2234,141 @@ mod tests {
         assert_eq!(c2.forced_tokens(4), Vec::<i32>::new());
         c2.accept(0); // "{" -> only "\"k\":" (id 1) is valid, then {"true","false"} branches!
         assert_eq!(c2.forced_tokens(4), vec![1]);
+    }
+
+    #[test]
+    fn reasoning_json_mask_optional_open_admits_gemma4_thought_channel_and_direct_json() {
+        let schema = crate::JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        // ids:
+        // 0: "" (<|channel>, special)
+        // 1: "" (<channel|>, special)
+        // 2: "thought"
+        // 3: "\n"
+        // 4: "other"
+        // 5: "plan"
+        // 6: "{\"ok\":"
+        // 7: "true"
+        // 8: "}"
+        // 9: "" (stop, special)
+        let pieces = vec![
+            String::new(),
+            String::new(),
+            "thought".to_string(),
+            "\n".to_string(),
+            "other".to_string(),
+            "plan".to_string(),
+            "{\"ok\":".to_string(),
+            "true".to_string(),
+            "}".to_string(),
+            String::new(),
+        ];
+        let table = ConstraintDecodeTable::new(pieces, HashSet::from([0u32, 1u32, 9u32]));
+        let constraint = Constraint::JsonSchema(schema);
+
+        // Path A: open reasoning via `<|channel>` + `"thought"` + `"\n"`, think, close with
+        // `<channel|>`, then enforce JSON schema strictly, with rewind across every boundary.
+        let mut mask = ReasoningJsonMask::for_constraint(&constraint, &table, [9u32], false)
+            .closed_by(Some(1))
+            .with_optional_open(Some(0), "thought\n");
+
+        // At token 0 (`OptionalOpen`): both `<|channel>` (0) and JSON start (6) are allowed;
+        // non-JSON text (4, 5), `<channel|>` (1), and stop (9) are forbidden; forced_tokens empty.
+        assert_eq!(mask.forced_tokens(8), Vec::<i32>::new());
+        let a0 = mask.allowed().to_vec();
+        assert!(a0[0], "<|channel> must be allowed at token 0");
+        assert!(a0[6], "JSON start must be allowed at token 0");
+        assert!(!a0[1] && !a0[4] && !a0[5] && !a0[9]);
+        let (p0, id0, any0) = mask.allowed_packed_cached(table.pieces.len());
+        assert!(id0.is_none());
+        assert!(any0);
+        assert_ne!(p0[0] & (1 << 0), 0);
+        assert_ne!(p0[0] & (1 << 6), 0);
+
+        let cp0 = mask.checkpoint();
+        mask.accept(0); // <|channel> -> OpeningPrefix { matched: 0 }
+        let cp_after_open = mask.checkpoint();
+        let a1 = mask.allowed().to_vec();
+        assert!(a1[2], "\"thought\" must be allowed after <|channel>");
+        assert!(
+            !a1[0] && !a1[1] && !a1[3] && !a1[4] && !a1[6] && !a1[9],
+            "only matching prefix of \"thought\\n\" allowed: {a1:?}"
+        );
+        assert_eq!(mask.forced_tokens(8), Vec::<i32>::new());
+
+        mask.accept(2); // "thought" -> OpeningPrefix { matched: 7 }
+        let a2 = mask.allowed().to_vec();
+        assert!(a2[3], "\"\\n\" must be allowed after \"thought\"");
+        assert!(!a2[2] && !a2[4] && !a2[6] && !a2[9]);
+
+        mask.accept(3); // "\n" -> Reasoning
+        let cp_in_reasoning = mask.checkpoint();
+        let a3 = mask.allowed().to_vec();
+        assert!(
+            a3[1] && a3[4] && a3[5] && a3[6],
+            "free reasoning + close allowed"
+        );
+        assert!(!a3[9], "stop forbidden while reasoning");
+
+        mask.accept(5); // "plan" (still reasoning)
+        mask.accept(1); // <channel|> -> Answer
+        let (pj, idj, anyj) = mask.allowed_packed_cached(table.pieces.len());
+        assert!(idj.is_some());
+        assert!(anyj);
+        assert_eq!(pj[0] & (1 << 0), 0, "<|channel> forbidden in Answer phase");
+        assert_ne!(pj[0] & (1 << 6), 0);
+
+        // Rewind across every boundary: Answer -> Reasoning -> OpeningPrefix -> OptionalOpen.
+        mask.rewind(cp_in_reasoning);
+        assert_eq!(mask.forced_tokens(8), Vec::<i32>::new());
+        assert!(mask.allowed()[5]);
+        assert!(!mask.allowed()[9]);
+
+        mask.rewind(cp_after_open);
+        assert!(mask.allowed()[2]);
+        assert!(!mask.allowed()[4]);
+
+        mask.rewind(cp0);
+        assert!(mask.allowed()[0] && mask.allowed()[6]);
+
+        // Path B: start JSON directly from `OptionalOpen` without emitting `<|channel>`.
+        mask.accept(6); // "{\"ok\":" -> Answer immediately
+        let a_direct = mask.allowed().to_vec();
+        assert!(a_direct[7], "\"true\" allowed after {{\"ok\":");
+        assert!(!a_direct[0], "<|channel> forbidden once JSON started");
+        mask.accept(7);
+        mask.accept(8);
+        assert!(mask.allowed()[9], "stop allowed once JSON complete");
+
+        // Path C: without standalone whitespace, `forced_tokens` stays empty in `OptionalOpen`,
+        // `OpeningPrefix`, and `Reasoning`, then jumps `[3, 4, 5]` once `<channel|>` closes.
+        let compact_table = ConstraintDecodeTable::new(
+            vec![
+                String::new(),           // 0: <|channel>
+                String::new(),           // 1: <channel|>
+                "thought\n".to_string(), // 2
+                "{\"ok\":".to_string(),  // 3
+                "true".to_string(),      // 4
+                "}".to_string(),         // 5
+                String::new(),           // 6: stop
+            ],
+            HashSet::from([0u32, 1u32, 6u32]),
+        );
+        let mut compact =
+            ReasoningJsonMask::for_constraint(&constraint, &compact_table, [6u32], false)
+                .closed_by(Some(1))
+                .with_optional_open(Some(0), "thought\n");
+        assert_eq!(compact.forced_tokens(8), Vec::<i32>::new());
+        compact.accept(0);
+        assert_eq!(compact.forced_tokens(8), Vec::<i32>::new());
+        compact.accept(2);
+        assert_eq!(compact.forced_tokens(8), Vec::<i32>::new());
+        compact.accept(1);
+        assert_eq!(compact.forced_tokens(8), vec![3, 4, 5]);
     }
 }

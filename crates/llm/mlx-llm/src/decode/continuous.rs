@@ -1032,6 +1032,156 @@ impl<'a> ContinuousDriver<'a> for CausalDriver<'a, '_> {
     }
 }
 
+pub(crate) struct PrefilledCausalSlot {
+    pub cache: PagedKvCache,
+    pub logits: Array,
+    pub history: Vec<i32>,
+}
+
+pub(crate) enum CausalPrefillError {
+    Core(core_llm::Error),
+    Backend(Error),
+}
+
+pub(crate) type CausalPrefillFn<'a> = Box<
+    dyn FnOnce(
+            &CausalLm,
+            Rc<RefCell<BlockPool>>,
+        ) -> std::result::Result<PrefilledCausalSlot, CausalPrefillError>
+        + 'a,
+>;
+
+/// A lazy prefill slot for [`generate_continuous_causal_slots`]: allows mixed multimodal and
+/// text-only [`CausalLm`] requests (e.g. Gemma 4 image/video + text) to prefill independently into
+/// [`PagedKvCache`]s and share batched per-step decoding.
+pub(crate) struct CausalContinuousSlot<'a> {
+    pub request: BatchRequest,
+    pub prompt_len: usize,
+    pub cancel: CancelFlag,
+    pub prefill: CausalPrefillFn<'a>,
+}
+
+pub(crate) struct CausalContinuousOutput {
+    pub output: GenerationOutput,
+    pub prompt_len: usize,
+}
+
+struct CausalSlotDriver<'m, 'a> {
+    model: &'m CausalLm,
+    pool: Rc<RefCell<BlockPool>>,
+    slots: Vec<Option<CausalContinuousSlot<'a>>>,
+    cancels: Vec<CancelFlag>,
+    prompt_lens: Vec<usize>,
+    slot_errors: Vec<Option<CausalPrefillError>>,
+    exactness: BatchExactness,
+}
+
+impl<'a> ContinuousDriver<'a> for CausalSlotDriver<'_, 'a> {
+    type Cache = PagedKvCache;
+    type Logits = Array;
+
+    fn cancelled(&self, ri: usize) -> bool {
+        self.cancels.get(ri).is_some_and(CancelFlag::is_cancelled)
+    }
+
+    fn prepare_lane(
+        &mut self,
+        ri: usize,
+        seq: SeqId,
+        _sched: &mut Scheduler,
+    ) -> PreparedLane<'a, PagedKvCache, Array> {
+        let slot = self.slots[ri].take().expect("slot admitted once");
+        core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Prefilling));
+        let _cancel = watch_prefill(&slot.cancel);
+        let prefilled = match (slot.prefill)(self.model, self.pool.clone()) {
+            Ok(prefilled) => prefilled,
+            Err(err) => {
+                core_llm::report_generation_phase_for(ri, None);
+                self.slot_errors[ri] = Some(err);
+                return Ok(None);
+            }
+        };
+        if let Err(err) = MlxExecPolicy::new().materialize(&prefilled.logits) {
+            core_llm::report_generation_phase_for(ri, None);
+            self.slot_errors[ri] = Some(CausalPrefillError::Backend(err.into()));
+            return Ok(None);
+        }
+        let prompt_len = prefilled.history.len();
+        self.prompt_lens[ri] = prompt_len;
+        Ok(Some((
+            Lane {
+                seq,
+                req_index: ri,
+                cache: prefilled.cache,
+                rng: SplitMix64::new(slot.request.seed.unwrap_or_else(default_seed)),
+                params: slot.request.sampling.for_prompt(prompt_len),
+                history: prefilled.history,
+                next_token: 0,
+                position_delta: 0,
+                constraint: None,
+                should_stop: None,
+            },
+            prefilled.logits,
+        )))
+    }
+
+    fn step_logits(&mut self, lanes: &mut [Lane<'a, PagedKvCache>]) -> Result<Vec<Array>> {
+        step_logits_causal_dyn(self.model, lanes, |c| c as &mut dyn KvCache, self.exactness)
+    }
+
+    fn sample_logits(
+        &self,
+        logits: Array,
+        history: &[i32],
+        params: &SamplingParams,
+        rng: &mut SplitMix64,
+        mask: Option<&[bool]>,
+    ) -> Result<i32> {
+        draw_token(&logits, history, params, rng, mask)
+    }
+}
+
+/// Provider continuous entry point for mixed multimodal/text [`CausalLm`] batches.
+pub(crate) fn generate_continuous_causal_slots<'a>(
+    model: &CausalLm,
+    slots: Vec<CausalContinuousSlot<'a>>,
+    config: &ContinuousConfig,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<std::result::Result<CausalContinuousOutput, CausalPrefillError>>> {
+    let requests: Vec<BatchRequest> = slots.iter().map(|s| s.request.clone()).collect();
+    validate_continuous_args(&requests, config, cancel)?;
+
+    let prompt_lens = slots.iter().map(|s| s.prompt_len).collect();
+    let cancels = slots.iter().map(|s| s.cancel.clone()).collect();
+    let n = slots.len();
+    let mut driver = CausalSlotDriver {
+        model,
+        pool: BlockPool::new(config.block_size),
+        slots: slots.into_iter().map(Some).collect(),
+        cancels,
+        prompt_lens,
+        slot_errors: (0..n).map(|_| None).collect(),
+        exactness: config.exactness,
+    };
+    let (sched, seq_ids) =
+        run_continuous(&requests, config.max_batch, cancel, &mut driver, on_event)?;
+
+    Ok(seq_ids
+        .iter()
+        .enumerate()
+        .map(|(ri, &seq)| {
+            if let Some(err) = driver.slot_errors[ri].take() {
+                return Err(err);
+            }
+            Ok(CausalContinuousOutput {
+                output: generation_output(&sched, seq),
+                prompt_len: driver.prompt_lens[ri],
+            })
+        })
+        .collect())
+}
+
 /// Generate for many requests with **iteration-level continuous batching**: up to
 /// `config.max_batch` sequences decode at once over per-sequence paged caches, and a retiring
 /// sequence's slot is immediately refilled from the waiting requests. Returns a
@@ -2097,16 +2247,22 @@ fn step_logits_causal(
     lanes: &mut [CausalLane<'_>],
     exactness: BatchExactness,
 ) -> Result<Vec<Array>> {
+    step_logits_causal_dyn(model, lanes, |c| c.cache_mut(), exactness)
+}
+
+fn step_logits_causal_dyn<'a, C>(
+    model: &CausalLm,
+    lanes: &mut [Lane<'a, C>],
+    mut cache_of: impl FnMut(&mut C) -> &mut dyn KvCache,
+    exactness: BatchExactness,
+) -> Result<Vec<Array>> {
     match exactness {
         BatchExactness::Exact => {
             let mut logits = Vec::with_capacity(lanes.len());
             for lane in lanes.iter_mut() {
-                let off = lane.kv_cache().offset();
-                logits.push(model.decode_logits(
-                    &input_ids(&[lane.next_token]),
-                    lane.kv_cache(),
-                    off,
-                )?);
+                let cache = cache_of(&mut lane.cache);
+                let off = cache.offset();
+                logits.push(model.decode_logits(&input_ids(&[lane.next_token]), cache, off)?);
             }
             MlxExecPolicy::new().materialize_all(logits.iter())?; // force the whole step in one go
             Ok(logits)
@@ -2115,12 +2271,11 @@ fn step_logits_causal(
             let b = lanes.len();
             let feed: Vec<i32> = lanes.iter().map(|l| l.next_token).collect();
             let ids = Array::from_slice(&feed, &[b as i32, 1]);
-            let positions: Vec<i32> = lanes
+            let mut caches: Vec<&mut dyn KvCache> = lanes
                 .iter_mut()
-                .map(|lane| lane.kv_cache().offset())
+                .map(|lane| cache_of(&mut lane.cache))
                 .collect();
-            let mut caches: Vec<&mut dyn KvCache> =
-                lanes.iter_mut().map(|lane| lane.kv_cache()).collect();
+            let positions: Vec<i32> = caches.iter_mut().map(|c| c.offset()).collect();
             let logits = model.decode_logits_per_seq_dyn(&ids, &mut caches, &positions)?; // [b, vocab]
             (0..b as i32)
                 .map(|i| {

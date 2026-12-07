@@ -68,6 +68,7 @@ pub mod defaults;
 pub mod detok;
 pub mod error;
 pub mod execution_identity;
+pub mod gemma4;
 pub mod json_schema;
 pub mod kv_compression;
 /// Shared request-local I/O progress contract (`sceneworks-load-progress`, XL-2 axis 3).
@@ -136,7 +137,7 @@ pub use capabilities::{
 };
 pub use constraint::{
     mask_has_any_allowed, pack_allow_mask, pack_allow_mask_into, Constraint, ConstraintDecodeTable,
-    ConstraintKind, JsonConstraint, JsonState,
+    ConstraintKind, JsonConstraint, JsonState, ReasoningJsonMask,
 };
 pub use defaults::{speculative_default, DecodeBackend, DecodeDefaults, RecommendedDepths};
 pub use detok::IncrementalDetok;
@@ -145,6 +146,10 @@ pub use execution_identity::{
     ExecutionDraw, ExecutionFact, ExecutionIdentity, ExecutionRandomness, ExecutionReplaySupport,
     ExecutionUnavailable, NumericScheduleDigest, ResolvedExecutionIdentity,
     EXECUTION_IDENTITY_VERSION,
+};
+pub use gemma4::{
+    Gemma4ChatTemplate, Gemma4DecoderConfig, Gemma4Descriptor, Gemma4MoeConfig,
+    Gemma4SpecialTokens, Gemma4VisionConfig, Gemma4VisionRopeType, ImageSoftTokenBudget,
 };
 pub use json_schema::{JsonSchema, SchemaState};
 pub use kv_compression::{
@@ -246,13 +251,15 @@ pub use speculative::{
     auto_block_draft_verify, auto_depth_not_admitted, auto_prefers_block_draft, decode_clock,
     demotion_threshold, draft_compatibility, draft_load_refusal, draft_model_capabilities,
     draft_refusal, draft_tokenizer_refusal, draft_unpriced_refusal, fit_draft_context,
-    greedy_commit, ngram_peek_match_len, ngram_propose, no_proposer_fallback,
-    prompt_lookup_capabilities, recommended_block_draft_verify, recommended_draft_lm_head_quantize,
-    resolve_auto_candidates, resolve_speculative, resolve_speculative_with, settle_draft,
-    verify_depth_bound, with_decode_clock, withdraws_auto_block_draft, withdraws_auto_draft_model,
-    withdraws_mtp, Acceptance, AcceptanceMonitor, AdaptiveAction, AdaptiveSpeculativeController,
-    AdaptiveStepInput, AdaptiveStepPlan, AutoBlockDraftDecision, AutoCandidate,
-    AutoCandidateContext, AutoSpeculativePlan, DecodeClock, DemotionBasis, MonitorDecision,
+    gemma4_31b_draft_preference, gemma4_31b_preferred_proposer,
+    gemma4_speculative_batch_physical_gen_cap, greedy_commit, ngram_peek_match_len, ngram_propose,
+    no_proposer_fallback, prompt_lookup_capabilities, recommended_block_draft_verify,
+    recommended_draft_lm_head_quantize, resolve_auto_candidates, resolve_speculative,
+    resolve_speculative_with, settle_draft, verify_depth_bound, with_decode_clock,
+    withdraws_auto_block_draft, withdraws_auto_draft_model, withdraws_mtp, Acceptance,
+    AcceptanceMonitor, AdaptiveAction, AdaptiveSpeculativeController, AdaptiveStepInput,
+    AdaptiveStepPlan, AutoBlockDraftDecision, AutoCandidate, AutoCandidateContext,
+    AutoSpeculativePlan, DecodeClock, DemotionBasis, Gemma4DraftPreference, MonitorDecision,
     PlainDecode, ProposerKind, ResidentQuantization, SpeculativePlan, SpeculativeResolution,
     StepCost, StepObservation, WallClock, ACCEPTANCE_PROBE_VERIFIES, ADAPTIVE_COOLDOWN_VERIFIES,
     ADAPTIVE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_LOOKUP_DRY_STEPS, ADAPTIVE_LOOKUP_TRIGGER_MATCHES,
@@ -265,8 +272,8 @@ pub use speculative::{
     CANDLE_MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT, CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_AT_ONE_DRAFT,
     CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_PER_EXTRA_DRAFT, CAPTIONER_NO_PREFIX_CACHE,
     CAPTIONER_NO_PROPOSER, CLEAR_LOSS_CONFIDENCE_Z, CLEAR_LOSS_GAIN, CLEAR_LOSS_MIN_TIMED_STEPS,
-    DRAFT_MODEL_NOT_LOADED, DRAFT_MODEL_RECOMMENDED_DEPTH, MAX_DRAFT_CATCHUP_TOKENS,
-    MAX_MTP_CATCHUP_TOKENS, MEASURED_GAIN_MARGIN, MIN_TIMED_WINDOW_STEPS,
+    DRAFT_MODEL_NOT_LOADED, DRAFT_MODEL_RECOMMENDED_DEPTH, GEMMA4_31B_DRAFT_PREFERENCES,
+    MAX_DRAFT_CATCHUP_TOKENS, MAX_MTP_CATCHUP_TOKENS, MEASURED_GAIN_MARGIN, MIN_TIMED_WINDOW_STEPS,
     MTP_DEMOTE_BELOW_AT_ONE_DRAFT, MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT, MTP_NOT_ADMITTED,
     MTP_RECOMMENDED_DEPTH, NGRAM_PEEK_WINDOW_TOKENS, PLAIN_PROBE_MAX_STEPS, PLAIN_PROBE_STEPS,
     PROMPT_LOOKUP_DEMOTE_BELOW, PROMPT_LOOKUP_MAX_NGRAM, PROMPT_LOOKUP_NOT_ADMITTED,
@@ -286,12 +293,14 @@ pub use tap::{
     TapMaskMode, TapPolicy, TapPolicyError, TapSlot,
 };
 pub use template::{
-    ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, PromptSegment, RenderOptions,
+    prompt_opens_thinking_segments, prompt_opens_thinking_str, ChatMlTemplate, ChatTemplate,
+    JinjaChatTemplate, Llama3Template, PromptSegment, RenderOptions, ResolvedChatTemplate,
+    DEFAULT_THINKING_MARKERS, GEMMA4_THINKING_MARKERS,
 };
 pub use text_llm::{CompletedTextLlm, TextLlm};
 pub use thinking::{ThinkingSegmenter, ThinkingSpan};
 pub use tokenizer::{Tokenizer, TokenizerDecodeStream};
-pub use tool::{ToolCall, ToolCallSegmenter, ToolSpec};
+pub use tool::{ToolCall, ToolCallFormat, ToolCallSegmenter, ToolSpec};
 
 /// The crate version, surfaced in conformance / diagnostic messages.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

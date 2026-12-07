@@ -479,6 +479,42 @@ impl BlockDraftPrefixSnapshot {
         self.next
     }
 
+    /// Return a snapshot aligned to `len` (`next == len`), slicing `[0..len]` when this snapshot
+    /// retains all rows from position `0` (`rows == next >= len`), or `None` when older rows
+    /// inside the draft's window were already evicted before `len`.
+    pub(crate) fn slice_to(&self, len: usize) -> Result<Option<Self>> {
+        let next = self.next.max(0) as usize;
+        if len == next {
+            return Ok(Some(self.clone()));
+        }
+        if len == 0 || len > next {
+            return Ok(None);
+        }
+        let rows = self.rows();
+        if rows != next {
+            // Sliding-window eviction already dropped rows before `next - rows`; cannot reconstruct
+            // an exact full-window snapshot at an earlier prefix length.
+            return Ok(None);
+        }
+        use mlx_layers::exec_policy::MlxExecPolicy;
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        use mlx_rs::ops::indexing::TryIndexOp;
+        let end = len as i32;
+        let mut keys = Vec::with_capacity(self.keys.len());
+        let mut values = Vec::with_capacity(self.values.len());
+        for (k, v) in self.keys.iter().zip(&self.values) {
+            keys.push(k.try_index((.., .., 0..end, ..))?);
+            values.push(v.try_index((.., .., 0..end, ..))?);
+        }
+        MlxExecPolicy::new().materialize_all(keys.iter().chain(&values))?;
+        Ok(Some(Self {
+            identity: self.identity.clone(),
+            keys,
+            values,
+            next: end,
+        }))
+    }
+
     /// Synthetic snapshot for non-inference prefix-cache accounting & isolation unit tests.
     #[cfg(test)]
     pub(crate) fn dummy_for_test(
@@ -886,4 +922,91 @@ pub(crate) fn greedy_chain_ops(cand: &Array, table: &Array, n: i32) -> Result<Ar
     }
     let refs: Vec<&Array> = picked.iter().collect();
     Ok(concatenate_axis(&refs, 0)?.reshape(&[1, n])?)
+}
+
+/// Build a quantized draft-only shadow `lm_head` over a dense BF16 target head projection
+/// (respecting `tie_word_embeddings`), returning `Ok(None)` if `head` is not dense/unadapted.
+/// Shared by both [`crate::models::Qwen35Model`] and [`crate::models::CausalLm`] so target
+/// verification remains unmodified dense BF16 (SW-7353 AC2 / SW-7413).
+pub(crate) fn build_draft_shadow_lm_head(
+    head: &Projection,
+    precision: core_llm::BlockDraftPrecision,
+) -> Result<Option<Projection>> {
+    use mlx_layers::exec_policy::MlxExecPolicy;
+    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    let dense = match head {
+        Projection::Dense { weight, bias } => Some((weight.clone(), bias.clone())),
+        Projection::Adapted(a) if !a.is_quantized() && a.adapters().is_empty() => {
+            match Projection::from_adaptable_linear(a)? {
+                Projection::Dense { weight, bias } => Some((weight, bias)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((weight, bias)) = dense else {
+        return Ok(None);
+    };
+    let shape = weight.shape();
+    if shape.len() != 2 {
+        return Err(Error::Config(format!(
+            "draft shadow lm_head requires a rank-2 weight, got {shape:?}"
+        )));
+    }
+    let (vocab, hidden) = (shape[0] as usize, shape[1] as usize);
+    let group_size = core_llm::BLOCK_DRAFT_GROUP_SIZE as i32;
+    if !hidden.is_multiple_of(group_size as usize) {
+        return Err(Error::Config(format!(
+            "draft shadow lm_head hidden width {hidden} is not divisible by group size {group_size}"
+        )));
+    }
+    let bits = precision.bits() as i32;
+    let chunk_rows = core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS.max(1);
+    let exec = MlxExecPolicy::new();
+    let proj = if vocab <= chunk_rows {
+        let p = Projection::load_with_bias(
+            weight,
+            bias,
+            Some(QuantSpec {
+                group_size,
+                bits,
+                grid: crate::primitives::projection::QuantGrid::Computed,
+            }),
+        )?;
+        let mut arrs = Vec::new();
+        p.push_arrays(&mut arrs);
+        exec.materialize_all(arrs.iter())?;
+        p
+    } else {
+        let mut w_chunks = Vec::new();
+        let mut s_chunks = Vec::new();
+        let mut b_chunks = Vec::new();
+        for start in (0..vocab).step_by(chunk_rows) {
+            let end = (start + chunk_rows).min(vocab);
+            let slice = weight.try_index((start as i32..end as i32, ..))?;
+            let q = crate::primitives::QuantizedLinear::quantize(&slice, group_size, bits, None)?;
+            exec.materialize_all([&q.weight, &q.scales, &q.biases])?;
+            w_chunks.push(q.weight);
+            s_chunks.push(q.scales);
+            b_chunks.push(q.biases);
+        }
+        let w_refs: Vec<&Array> = w_chunks.iter().collect();
+        let s_refs: Vec<&Array> = s_chunks.iter().collect();
+        let b_refs: Vec<&Array> = b_chunks.iter().collect();
+        let w_all = concatenate_axis(&w_refs, 0)?;
+        let s_all = concatenate_axis(&s_refs, 0)?;
+        let b_all = concatenate_axis(&b_refs, 0)?;
+        let spec = QuantSpec {
+            group_size,
+            bits,
+            grid: crate::primitives::projection::QuantGrid::Computed,
+        };
+        let compute = s_all.dtype();
+        let p = Projection::from_quantized_with_bias(w_all, s_all, b_all, bias, spec, compute)?;
+        let mut arrs = Vec::new();
+        p.push_arrays(&mut arrs);
+        exec.materialize_all(arrs.iter())?;
+        p
+    };
+    Ok(Some(proj))
 }

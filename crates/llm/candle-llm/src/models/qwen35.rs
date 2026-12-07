@@ -4048,34 +4048,33 @@ fn build_ffn(
         let ne = moe.num_experts as usize;
         let mi = moe.moe_intermediate_size as usize;
         let hidden = cfg.hidden_size as usize;
+        let gate_up_key = lp("mlp.experts.gate_up_proj");
+        let down_key = lp("mlp.experts.down_proj");
+        debug_assert_priced(&gate_up_key, format);
+        debug_assert_priced(&down_key, format);
         let gate_up = stacked_expert_projections(
             w,
-            &lp("mlp.experts.gate_up_proj"),
+            &gate_up_key,
             dtype,
             device,
             format,
+            crate::primitives::projection::QuantizedMode::Matmul,
             [ne, 2 * mi, hidden],
             2,
         )?;
         let down = stacked_expert_projections(
             w,
-            &lp("mlp.experts.down_proj"),
+            &down_key,
             dtype,
             device,
             format,
+            crate::primitives::projection::QuantizedMode::Matmul,
             [ne, hidden, mi],
             1,
         )?;
-        consume(lp("mlp.experts.gate_up_proj"));
-        consume(lp("mlp.experts.down_proj"));
-        let mut gate_up = gate_up.into_iter();
-        for down in down {
-            experts.push(SwiGlu {
-                gate: gate_up.next().expect("two projections per expert"),
-                up: gate_up.next().expect("two projections per expert"),
-                down,
-            });
-        }
+        consume(gate_up_key);
+        consume(down_key);
+        experts.extend(assemble_stacked_experts(gate_up, down));
     }
     let moe = SparseMoe::from_projections(
         w.linear(&lp("mlp.gate.weight"), dtype, None)?,
@@ -4097,19 +4096,25 @@ fn build_ffn(
     Ok(Ffn::Moe(moe))
 }
 
-/// Slice each expert's contiguous [out,in] rows before materializing its matrix. A scalar FP8
-/// stack carries the same publisher scales for every expert. Stored GGML blocks stay one matrix,
-/// whose rows the experts are.
-fn stacked_expert_projections(
+/// Slice each expert's contiguous `[out, in]` rows before materializing its projections.
+///
+/// Handles checkpoint-encoded native slices, stored GGML block stacks (without dequantizing),
+/// MLX-affine rank-3 triples (`weight` + `.scales` + `.biases`), and dense `[experts, full_rows,
+/// cols]` stacks quantized under `format`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stacked_expert_projections(
     w: &Weights,
     key: &str,
     dtype: DType,
     device: &Device,
     format: Option<&ProjectionFormat>,
+    quant_mode: crate::primitives::projection::QuantizedMode,
     shape: [usize; 3],
     parts: usize,
 ) -> Result<Vec<Projection>> {
-    debug_assert_priced(key, format);
+    use crate::primitives::projection::QuantizedMode;
+    use crate::primitives::quant::is_ggml_block_tensor;
+
     let [experts, full_rows, cols] = shape;
     let rows = full_rows / parts;
     let mut projections = Vec::with_capacity(experts * parts);
@@ -4134,6 +4139,59 @@ fn stacked_expert_projections(
             return Ok(projections);
         }
     }
+    let stem = key.strip_suffix(".weight").unwrap_or(key);
+    let scales_key = format!("{stem}.scales");
+    if w.contains(&scales_key) {
+        if matches!(format, Some(ProjectionFormat::Nvfp4(_))) {
+            return Err(Error::Unsupported(format!(
+                "nvfp4: packed expert stack `{stem}` is an MLX affine triple; NVFP4 projections \
+                 are quantized from a dense snapshot"
+            )));
+        }
+        let weight_key = format!("{stem}.weight");
+        let raw = if w.contains(&weight_key) {
+            w.require(&weight_key)?
+        } else {
+            w.require(key)?
+        };
+        let scales = w.require(&scales_key)?;
+        let biases = w.require(&format!("{stem}.biases"))?;
+        for expert in 0..experts {
+            let w_e = raw.get(expert)?;
+            let s_e = scales.get(expert)?;
+            let b_e = biases.get(expert)?;
+            for part in 0..parts {
+                let w_p = w_e.narrow(0, part * rows, rows)?.contiguous()?;
+                let s_p = s_e.narrow(0, part * rows, rows)?.contiguous()?;
+                let b_p = b_e.narrow(0, part * rows, rows)?.contiguous()?;
+                let proj = if quant_mode == QuantizedMode::Dequant {
+                    Projection::load_mlx_packed(
+                        &w_p,
+                        &s_p,
+                        &b_p,
+                        None,
+                        format.and_then(ProjectionFormat::ggml),
+                        Some(cols),
+                        device,
+                    )?
+                } else {
+                    let quant = match format {
+                        Some(ProjectionFormat::Ggml(q)) => *q,
+                        Some(ProjectionFormat::Nvfp4(_)) => unreachable!("checked above"),
+                        None => {
+                            return Err(Error::Config(format!(
+                                "packed expert stack `{stem}` has affine sidecars but the model \
+                                 config has no quantization block"
+                            )));
+                        }
+                    };
+                    Projection::load_mlx_affine_q8(&w_p, &s_p, &b_p, None, quant, device)?
+                };
+                projections.push(proj);
+            }
+        }
+        return Ok(projections);
+    }
     let raw = if let Some(t) = w.encoded_dense(key, dtype, Some(device))? {
         t
     } else {
@@ -4142,21 +4200,64 @@ fn stacked_expert_projections(
     if is_ggml_block_tensor(&raw) {
         let (blocks, bytes) = (raw.dim(2)?, raw.dim(3)?);
         let matrix = raw.reshape((experts * full_rows, blocks, bytes))?;
-        return Projection::load_stored_block_parts(key, &matrix, experts * parts, format, device);
+        let mode_fmt = (quant_mode == QuantizedMode::Dequant)
+            .then(|| format.and_then(ProjectionFormat::ggml))
+            .flatten()
+            .map(|q| ProjectionFormat::Ggml(q.with_dequantized_forward()));
+        return Projection::load_stored_block_parts(
+            key,
+            &matrix,
+            experts * parts,
+            mode_fmt.as_ref().or(format),
+            device,
+        );
     }
-    let stack = raw.to_dtype(dtype)?;
+    let stack = raw.to_device(device)?.to_dtype(dtype)?;
+    if stack.dims() != [experts, full_rows, cols] {
+        return Err(Error::Config(format!(
+            "expert stack `{key}` has shape {:?}, expected [{experts}, {full_rows}, {cols}]",
+            stack.dims()
+        )));
+    }
+    let deq_fmt = (quant_mode == QuantizedMode::Dequant && !encoded)
+        .then(|| format.and_then(ProjectionFormat::ggml))
+        .flatten()
+        .map(|q| ProjectionFormat::Ggml(q.with_dequantized_forward()));
+    let eff_format = if encoded {
+        None
+    } else {
+        deq_fmt.as_ref().or(format)
+    };
     for expert in 0..experts {
         let block = stack.narrow(0, expert, 1)?.squeeze(0)?;
         for part in 0..parts {
             let slice = block.narrow(0, part * rows, rows)?;
-            projections.push(Projection::load_as(
+            projections.push(Projection::load_eligible(
                 slice.contiguous()?,
                 None,
-                if encoded { None } else { format },
+                eff_format,
             )?);
         }
     }
     Ok(projections)
+}
+
+/// Assemble paired `gate_up` (`2 * experts` interleaved `[gate_0, up_0, ...]`) and `down`
+/// (`experts`) projections into [`SwiGlu`](crate::primitives::moe::SwiGlu) blocks.
+pub(crate) fn assemble_stacked_experts(
+    gate_up: Vec<Projection>,
+    down: Vec<Projection>,
+) -> Vec<SwiGlu> {
+    let mut gate_up = gate_up.into_iter();
+    let mut experts = Vec::with_capacity(down.len());
+    for down in down {
+        experts.push(SwiGlu {
+            gate: gate_up.next().expect("two projections per expert"),
+            up: gate_up.next().expect("two projections per expert"),
+            down,
+        });
+    }
+    experts
 }
 
 /// The checkpoint-native Qwen3.8 multi-token predictor.
@@ -9270,18 +9371,34 @@ pub(crate) mod tests {
         )
         .unwrap();
         let weights = Weights::from_dir(dir.path(), &device).unwrap();
-        let ops =
-            stacked_expert_projections(&weights, key, DType::F32, &device, None, [2, 4, 4], 2)
-                .unwrap();
+        let mode = crate::primitives::projection::QuantizedMode::Matmul;
+        let ops = super::stacked_expert_projections(
+            &weights,
+            key,
+            DType::F32,
+            &device,
+            None,
+            mode,
+            [2, 4, 4],
+            2,
+        )
+        .unwrap();
         assert_eq!(ops.len(), 4);
         for op in ops {
             assert_eq!(op.dims(), (2, 4));
             assert_eq!(op.resident_bytes(), Some(8 * 4));
         }
-        assert!(
-            stacked_expert_projections(&weights, key, DType::F32, &device, None, [4, 2, 4], 2)
-                .is_err()
-        );
+        assert!(super::stacked_expert_projections(
+            &weights,
+            key,
+            DType::F32,
+            &device,
+            None,
+            mode,
+            [4, 2, 4],
+            2
+        )
+        .is_err());
     }
 
     /// The fused GDN input preparation (conv + SiLU, q/k L2 norms, gates) is bit-identical to the

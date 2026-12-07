@@ -131,6 +131,10 @@ pub struct TextLlmCapabilities {
     /// Whether this provider supports loading an external validated PEFT LoRA adapter alongside a
     /// dense base checkpoint (`LoadSpec::adapter`, SW-F382).
     pub supports_lora_adapter: bool,
+    /// Soft-token budgets supported per image by this model (SW-F397 E2, e.g. Gemma 4's
+    /// `[70, 140, 280, 560, 1120]`). Empty ⇒ custom `image_soft_token_budget` overrides are
+    /// unsupported.
+    pub image_soft_token_budgets: Vec<crate::gemma4::ImageSoftTokenBudget>,
 }
 
 impl TextLlmCapabilities {
@@ -257,6 +261,19 @@ impl TextLlmCapabilities {
             return Err(Error::Unsupported(format!(
                 "[{id}] provider does not support the preserve_thinking template control"
             )));
+        }
+
+        if let Some(budget) = req.image_soft_token_budget {
+            if !self.supports_vision || self.image_soft_token_budgets.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "[{id}] provider does not support configurable image_soft_token_budget"
+                )));
+            }
+            if !self.image_soft_token_budgets.contains(&budget) {
+                return reject(format!(
+                    "image_soft_token_budget `{budget}` is not supported by this model"
+                ));
+            }
         }
 
         if req.thinking == crate::request::ThinkingMode::Disabled && req.reasoning_effort.is_some()
@@ -699,5 +716,19 @@ mod tests {
             caps.validate_request("test", &empty_message_req),
             Err(Error::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn non_vision_provider_refuses_image_soft_token_budget_even_if_list_nonempty() {
+        let caps = TextLlmCapabilities {
+            supports_vision: false,
+            image_soft_token_budgets: crate::gemma4::ImageSoftTokenBudget::SUPPORTED.to_vec(),
+            ..Default::default()
+        };
+        let mut req = request();
+        req.image_soft_token_budget = Some(crate::gemma4::ImageSoftTokenBudget::B280);
+        let err = caps.validate_request("test", &req).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("image_soft_token_budget"));
     }
 }

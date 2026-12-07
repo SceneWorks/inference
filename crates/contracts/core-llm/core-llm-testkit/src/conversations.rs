@@ -21,6 +21,7 @@
 //! | `tool_results` | tool name → the result text returned for every call to it |
 //! | `schema` | optional JSON Schema every reply is constrained to |
 //! | `constraint` | optional `"json"`: every reply is any JSON value (not with `schema`) |
+//! | `image_soft_token_budget` | optional Gemma 4 soft-token budget (`70`, `140`, `280`, `560`, `1120`) on a conversation or turn |
 //!
 //! When a reply calls tools, their results are appended and the model replies again, at most
 //! [`MAX_TOOL_ROUNDS`] times per user turn.
@@ -28,9 +29,9 @@
 use crate::speculative::{bench_sample, load_report_json, observe_with, Observed};
 use crate::{parse_bench_sampling, BenchMemory, BenchOption, BenchThinking};
 use core_llm::{
-    AdaptiveSpeculativeReport, Constraint, ConstraintKind, Content, ImageRef, JsonSchema, Message,
-    ReasoningEffort, Role, Sampling, SpeculativeProposer, TextLlm, TextLlmCapabilities,
-    TextLlmRequest, ToolSpec,
+    AdaptiveSpeculativeReport, Constraint, ConstraintKind, Content, ImageRef, ImageSoftTokenBudget,
+    JsonSchema, Message, ReasoningEffort, Role, Sampling, SpeculativeProposer, TextLlm,
+    TextLlmCapabilities, TextLlmRequest, ToolSpec,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -217,6 +218,11 @@ pub fn run_reference_sequence(
         .and_then(|all| all.iter().find(|c| c["id"] == *id))
         .ok_or_else(|| format!("the scenario has no conversation {id}"))?;
     let mut request = request(spec)?;
+    if let Some(turn_budget) =
+        parse_image_soft_token_budget(spec["turns"][0].get("image_soft_token_budget"))?
+    {
+        request.image_soft_token_budget = Some(turn_budget);
+    }
     request.messages.push(user_message(&spec["turns"][0])?);
     let greedy = token_ids(&reference["greedy"])?;
     let top: Vec<Vec<u32>> = reference["top_ids"]
@@ -280,6 +286,7 @@ fn run_conversation(
         request.speculative = Some(speculative);
         request.speculative_verify = verify;
     }
+    let default_budget = request.image_soft_token_budget;
     let turns = spec["turns"]
         .as_array()
         .ok_or("a conversation needs a `turns` array")?;
@@ -287,6 +294,11 @@ fn run_conversation(
     let constraint = request.constraint.clone();
     let tools = request.tools.clone();
     for (turn, user) in turns.iter().enumerate() {
+        request.image_soft_token_budget =
+            match parse_image_soft_token_budget(user.get("image_soft_token_budget"))? {
+                Some(budget) => Some(budget),
+                None => default_budget,
+            };
         (request.thinking, request.reasoning_effort) = (thinking, effort);
         if let Some(mode) = user.get("thinking") {
             BenchThinking::parse(mode.as_str().ok_or("turn thinking must be a string")?)?
@@ -363,7 +375,28 @@ pub(crate) fn request(spec: &Value) -> Result<TextLlmRequest, String> {
     if let Some(system) = spec["system"].as_str() {
         request.messages.push(Message::system(system));
     }
+    request.image_soft_token_budget =
+        parse_image_soft_token_budget(spec.get("image_soft_token_budget"))?;
     Ok(request)
+}
+
+fn parse_image_soft_token_budget(
+    value: Option<&Value>,
+) -> Result<Option<ImageSoftTokenBudget>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    "`image_soft_token_budget` must be an unsigned integer".to_string()
+                })?;
+            ImageSoftTokenBudget::try_new(raw)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn parse_constraint(spec: &Value) -> Result<Option<Constraint>, String> {
@@ -698,8 +731,115 @@ mod tests {
             json!({"max_new_tokens": 8, "constraint": "regex"}),
             json!({"max_new_tokens": 8, "constraint": "json", "schema": schema}),
             json!({"max_new_tokens": 8, "seed": -1}),
+            json!({"max_new_tokens": 8, "image_soft_token_budget": 100}),
+            json!({"max_new_tokens": 8, "image_soft_token_budget": -1}),
+            json!({"max_new_tokens": 8, "image_soft_token_budget": "560"}),
         ] {
             assert!(request(&wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn image_soft_token_budget_and_gemma4_speculative_modes_flow_through_conversations() {
+        use core_llm::ProposerCapabilities;
+
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("scenario.json");
+        let spec = json!({"conversations": [
+            {
+                "id": "budget-and-draft",
+                "max_new_tokens": 8,
+                "image_soft_token_budget": 560,
+                "speculative": {"proposer": "draft_model", "depth": "recommended"},
+                "tool_results": {"lookup": "ok"},
+                "turns": [
+                    {"text": "default budget"},
+                    {"text": "turn override", "image_soft_token_budget": 1120},
+                    {"text": "restored budget"}
+                ]
+            },
+            {
+                "id": "block-draft",
+                "max_new_tokens": 8,
+                "image_soft_token_budget": 280,
+                "speculative": {"proposer": "block_draft", "depth": "recommended"},
+                "turns": [{"text": "dflash2"}]
+            },
+            {
+                "id": "plain-off",
+                "max_new_tokens": 8,
+                "speculative": "off",
+                "turns": [{"text": "off"}]
+            },
+            {
+                "id": "auto-dual",
+                "max_new_tokens": 8,
+                "speculative": "auto",
+                "turns": [{"text": "auto"}]
+            },
+        ]});
+        std::fs::write(&scenario, spec.to_string()).unwrap();
+
+        let provider = Scripted {
+            descriptor: TextLlmDescriptor {
+                id: "gemma4-stub".into(),
+                family: "gemma4".into(),
+                backend: "test".into(),
+                capabilities: TextLlmCapabilities {
+                    speculative: vec![
+                        ProposerCapabilities {
+                            proposer: SpeculativeProposer::DraftModel,
+                            max_depth: 5,
+                            recommended_depth: 4,
+                        },
+                        ProposerCapabilities {
+                            proposer: SpeculativeProposer::BlockDraft,
+                            max_depth: 15,
+                            recommended_depth: 15,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            },
+            seen: RefCell::new(Vec::new()),
+        };
+
+        let output = dir.path().join("record.json");
+        let record = run_conversations(&provider, &scenario, &output, Map::new(), None).unwrap();
+        assert_eq!(record["proposers"], json!(["draft_model", "block_draft"]));
+        for conv in record["conversations"].as_array().unwrap() {
+            assert_eq!(conv["error"], Value::Null, "{conv}");
+        }
+
+        // `Scripted` emits one `lookup` tool call on the first request (turn 0 round 0), so
+        // turn 0 executes two rounds before turn 1 overrides the budget to 1120 and turn 2
+        // restores the conversation default (560).
+        let seen = provider.seen.borrow();
+        let budgets: Vec<_> = seen.iter().map(|r| r.image_soft_token_budget).collect();
+        assert_eq!(
+            budgets,
+            vec![
+                Some(ImageSoftTokenBudget::B560),
+                Some(ImageSoftTokenBudget::B560),
+                Some(ImageSoftTokenBudget::B1120),
+                Some(ImageSoftTokenBudget::B560),
+                Some(ImageSoftTokenBudget::B280),
+                None,
+                None,
+            ]
+        );
+        let specs: Vec<_> = seen.iter().map(|r| r.speculative).collect();
+        assert_eq!(
+            specs,
+            vec![
+                Some(Speculative::proposer(SpeculativeProposer::DraftModel, 4)),
+                Some(Speculative::proposer(SpeculativeProposer::DraftModel, 4)),
+                Some(Speculative::proposer(SpeculativeProposer::DraftModel, 4)),
+                Some(Speculative::proposer(SpeculativeProposer::DraftModel, 4)),
+                Some(Speculative::proposer(SpeculativeProposer::BlockDraft, 15)),
+                Some(Speculative::Off),
+                Some(Speculative::Auto),
+            ]
+        );
     }
 }

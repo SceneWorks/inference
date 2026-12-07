@@ -28,11 +28,29 @@ use mlx_rs::{ops::indexing::IndexOp, Array, Dtype};
 
 use crate::decode::step_profile;
 use crate::error::{Error, Result};
+use crate::primitives::activation::{gelu_tanh, ActivationRole};
 use crate::primitives::decode_kernels;
 #[cfg(test)]
 use crate::primitives::nn::linear;
-use crate::primitives::nn::{sigmoid_fp32, silu, silu_fp32};
-use crate::primitives::projection::{Projection, QuantSpec};
+use crate::primitives::nn::{rms_norm_unscaled, sigmoid_fp32, silu, silu_fp32};
+use crate::primitives::projection::{infer_mlx_affine_geometry, Projection, QuantGrid, QuantSpec};
+use crate::primitives::quant::{in_compute_dtype, quantize_on_stored_grid};
+
+/// Whether `key` names a stacked 3-D expert projection bank (`experts.gate_up_proj` or
+/// `experts.down_proj`, covering both `.mlp.experts.*` and Gemma 4's `.experts.*`).
+pub(crate) fn is_stacked_expert_key(key: &str) -> bool {
+    key.ends_with(".experts.gate_up_proj") || key.ends_with(".experts.down_proj")
+}
+
+/// Gating activation applied inside [`GateUp`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GateUpActivation {
+    /// SwiGLU (`silu(gate) * up`), used by Qwen2-MoE / DeepSeek-V2 / Qwen3.5-MoE / Qwen4.
+    #[default]
+    Silu,
+    /// GeGLU (`gelu_pytorch_tanh(gate) * up`) under [`ActivationRole`], used by Gemma 4 MoE.
+    GeluApprox(ActivationRole),
+}
 
 /// Routed (token, slot) pairs at or above this count are sorted by expert before the gathered
 /// matmuls — mlx-lm's `SwitchGLU` threshold. Below it (every single-sequence decode step) the
@@ -76,7 +94,10 @@ impl SwitchLinear {
         match quant {
             None => Ok(Self::Dense { weight }),
             Some(q) => {
-                let (weight, scales, biases) = quantize(&weight, q.group_size, q.bits)?;
+                let (weight, scales, biases) = match q.grid {
+                    QuantGrid::Computed => quantize(&weight, q.group_size, q.bits)?,
+                    QuantGrid::Stored => quantize_on_stored_grid(&weight, q.group_size, q.bits)?,
+                };
                 Ok(Self::Quantized {
                     weight,
                     scales,
@@ -90,7 +111,7 @@ impl SwitchLinear {
 
     /// Retain the slices of a publisher's [experts, output, input] FP8 bank.
     pub(crate) fn from_checkpoint(
-        w: &super::weights::Weights,
+        w: &(impl mlx_layers::MlxWeightSource + ?Sized),
         key: &str,
         shape: [i32; 3],
         dense: impl FnOnce() -> Result<Array>,
@@ -111,19 +132,31 @@ impl SwitchLinear {
 
     /// A bank of `shape` stored quantized: `{key}.weight`, `{key}.scales` and `{key}.biases`.
     pub(crate) fn from_stored(
-        w: &super::weights::Weights,
+        w: &(impl mlx_layers::MlxWeightSource + ?Sized),
         key: &str,
         [experts, out, input]: [i32; 3],
         spec: QuantSpec,
         compute: Dtype,
     ) -> Result<Self> {
+        if spec.group_size <= 0
+            || !matches!(spec.bits, 4 | 8)
+            || input <= 0
+            || input % spec.group_size != 0
+        {
+            return Err(Error::Config(format!(
+                "{key}: invalid affine quantization Q{} group {} for input width {input}",
+                spec.bits, spec.group_size
+            )));
+        }
         let part = |name: &str, width: i32| -> Result<Array> {
-            let key = format!("{key}.{name}");
-            let part = w.require(&key)?;
+            let full_key = format!("{key}.{name}");
+            let part = w
+                .get(&full_key)
+                .ok_or_else(|| Error::MissingTensor(full_key.clone()))?;
             let expected = [experts, out, width];
             if part.shape() != expected {
                 return Err(Error::Config(format!(
-                    "{key}: expected {expected:?} for Q{} in groups of {}, got {:?}",
+                    "{full_key}: expected {expected:?} for Q{} in groups of {}, got {:?}",
                     spec.bits,
                     spec.group_size,
                     part.shape()
@@ -132,19 +165,83 @@ impl SwitchLinear {
             Ok(part.clone())
         };
         let groups = input / spec.group_size;
+        let per_word = 32 / spec.bits;
         Ok(Self::Quantized {
-            weight: part("weight", input * spec.bits / 32)?,
-            scales: part("scales", groups)?.as_dtype(compute)?,
-            biases: part("biases", groups)?.as_dtype(compute)?,
+            weight: part("weight", input / per_word)?,
+            scales: in_compute_dtype(part("scales", groups)?, compute)?,
+            biases: in_compute_dtype(part("biases", groups)?, compute)?,
             group_size: spec.group_size,
             bits: spec.bits,
         })
     }
 
+    /// Load a stacked `[experts, out, input]` expert bank from a checkpoint, keeping pre-quantized
+    /// MLX banks (`{key}.{weight,scales,biases}`) and native FP8 banks quantized in memory, and
+    /// quantizing dense banks on load when `quant` is `Some`.
+    pub(crate) fn from_bank(
+        w: &(impl mlx_layers::MlxWeightSource + ?Sized),
+        key: &str,
+        [experts, out, input]: [i32; 3],
+        weight_dtype: Dtype,
+        quant: Option<QuantSpec>,
+        stored_quant: Option<QuantSpec>,
+    ) -> Result<Self> {
+        let scales_key = format!("{key}.scales");
+        if w.peek(&scales_key).is_some() {
+            let w_key = format!("{key}.weight");
+            let b_key = format!("{key}.biases");
+            let weight = w
+                .get(&w_key)
+                .ok_or_else(|| Error::MissingTensor(w_key.clone()))?;
+            let scales = w
+                .get(&scales_key)
+                .ok_or_else(|| Error::MissingTensor(scales_key.clone()))?;
+            let biases = w
+                .get(&b_key)
+                .ok_or_else(|| Error::MissingTensor(b_key.clone()))?;
+            let ws = weight.shape();
+            let ss = scales.shape();
+            let bs = biases.shape();
+            let spec = (ws.len() == 3
+                && ss.len() == 3
+                && bs == ss
+                && ws[0] == experts
+                && ss[0] == experts
+                && ws[1] == out
+                && ss[1] == out)
+                .then(|| infer_mlx_affine_geometry(&ws[1..], &ss[1..], &bs[1..], Some(input), stored_quant))
+                .flatten()
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "cannot infer MLX affine quantization geometry for expert bank `{key}`: \
+                         weight={ws:?}, scales={ss:?}, biases={bs:?}, expected=[{experts}, {out}, {input}], hint={stored_quant:?}"
+                    ))
+                })?;
+            return Self::from_stored(w, key, [experts, out, input], spec, weight_dtype);
+        }
+        Self::from_checkpoint(
+            w,
+            key,
+            [experts, out, input],
+            || {
+                let raw = w
+                    .get(key)
+                    .or_else(|| w.get(&format!("{key}.weight")))
+                    .ok_or_else(|| Error::MissingTensor(key.to_owned()))?;
+                if raw.dtype() == weight_dtype {
+                    Ok(raw.clone())
+                } else {
+                    Ok(raw.as_dtype(weight_dtype)?)
+                }
+            },
+            quant,
+        )
+    }
+
     /// Bind source scalar FP8 bank axes in declared architecture order. Some publishers
     /// store each expert in input-major order and keep a separate per-expert bias.
     pub fn from_scalar_source(
-        w: &impl mlx_layers::MlxWeightSource,
+        w: &(impl mlx_layers::MlxWeightSource + ?Sized),
         key: &str,
         shape: [i32; 3],
         input_major: bool,
@@ -299,6 +396,19 @@ impl SwitchLinear {
         sorted: bool,
         offsets: Option<&[i32]>,
     ) -> Result<Array> {
+        self.forward_with_upcast(x, idx, sorted, offsets, false)
+    }
+
+    /// [`Self::forward`] with optional transient upcasting of compact weights / affine scales to
+    /// `x.dtype()` when compute precision is wider than resident weight storage.
+    fn forward_with_upcast(
+        &self,
+        x: &Array,
+        idx: &Array,
+        sorted: bool,
+        offsets: Option<&[i32]>,
+        upcast: bool,
+    ) -> Result<Array> {
         Ok(match self {
             Self::Source { parts, .. } => {
                 let offsets = offsets.ok_or_else(|| {
@@ -307,30 +417,55 @@ impl SwitchLinear {
                 let mut outputs = Vec::new();
                 for (p, span) in parts.iter().zip(offsets.windows(2)) {
                     if span[0] < span[1] {
-                        outputs.push(p.forward(&x.index(span[0]..span[1]))?);
+                        let slice = x.index(span[0]..span[1]);
+                        outputs.push(if upcast {
+                            p.forward_upcast(&slice)?
+                        } else {
+                            p.forward(&slice)?
+                        });
                     }
                 }
                 mlx_rs::ops::concatenate_axis(&outputs.iter().collect::<Vec<_>>(), 0)?
             }
-            Self::Dense { weight } => gather_mm(x, weight.swap_axes(-1, -2)?, None, idx, sorted)?,
+            Self::Dense { weight } => {
+                let w = if upcast && weight.dtype() != x.dtype() {
+                    weight.as_dtype(x.dtype())?
+                } else {
+                    weight.clone()
+                };
+                gather_mm(x, w.swap_axes(-1, -2)?, None, idx, sorted)?
+            }
             Self::Quantized {
                 weight,
                 scales,
                 biases,
                 group_size,
                 bits,
-            } => gather_qmm(
-                x,
-                weight,
-                scales,
-                biases,
-                None,
-                idx,
-                true,
-                *group_size,
-                *bits,
-                sorted,
-            )?,
+            } => {
+                let dt = x.dtype();
+                let s = if upcast && scales.dtype() != dt {
+                    scales.as_dtype(dt)?
+                } else {
+                    scales.clone()
+                };
+                let b = if upcast && biases.dtype() != dt {
+                    biases.as_dtype(dt)?
+                } else {
+                    biases.clone()
+                };
+                gather_qmm(
+                    x,
+                    weight,
+                    &s,
+                    &b,
+                    None,
+                    idx,
+                    true,
+                    *group_size,
+                    *bits,
+                    sorted,
+                )?
+            }
         })
     }
 
@@ -340,9 +475,10 @@ impl SwitchLinear {
         idx: &Array,
         sorted: bool,
         offsets: Option<&[i32]>,
+        upcast: bool,
         lora: Option<&ExpertLora>,
     ) -> Result<Array> {
-        let out = self.forward(x, idx, sorted, offsets)?;
+        let out = self.forward_with_upcast(x, idx, sorted, offsets, upcast)?;
         match lora {
             Some(lora) if lora.scale != 0.0 => {
                 Ok(add(&out, lora.residual(x, idx, sorted, out.dtype())?)?)
@@ -364,6 +500,20 @@ impl SwitchLinear {
     /// Whether the bank is quantized.
     pub fn is_quantized(&self) -> bool {
         matches!(self, Self::Quantized { .. } | Self::Source { .. })
+    }
+
+    /// Affine quantization parameters when stored/loaded as [`SwitchLinear::Quantized`].
+    pub fn quant_spec(&self) -> Option<QuantSpec> {
+        match self {
+            Self::Quantized {
+                group_size, bits, ..
+            } => Some(QuantSpec {
+                group_size: *group_size,
+                bits: *bits,
+                grid: QuantGrid::Computed,
+            }),
+            Self::Dense { .. } | Self::Source { .. } => None,
+        }
     }
 
     /// Output rows per expert (`out` of `[experts, out, in]`).
@@ -432,8 +582,8 @@ impl ExpertLora {
 #[derive(Debug)]
 pub enum GateUp {
     /// One bank over gate‖up rows (`[experts, 2·inter, in]`, gate rows first) — the layout
-    /// Qwen3.6 ships as `experts.gate_up_proj`. One gathered matmul yields `[.., 2·inter]`, split
-    /// into gate and up per token.
+    /// Qwen3.6 and Gemma 4 26B-A4B ship as `experts.gate_up_proj`. One gathered matmul yields
+    /// `[.., 2·inter]`, split into gate and up per token.
     Fused(SwitchLinear),
     /// Separate gate and up banks (per-expert checkpoints, stacked at load).
     Split {
@@ -445,42 +595,54 @@ pub enum GateUp {
 }
 
 impl GateUp {
-    /// `silu(gate) * up` for `x` routed through `idx`.
-    fn swiglu(
+    /// `act(gate) * up` for `x` routed through `idx`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_gated(
         &self,
         x: &Array,
         idx: &Array,
         sorted: bool,
         offsets: Option<&[i32]>,
         qwen4: bool,
+        activation: GateUpActivation,
+        upcast: bool,
         lora: Option<&ExpertLora>,
     ) -> Result<Array> {
+        let apply = |gate: &Array, up: &Array| -> Result<Array> {
+            match activation {
+                GateUpActivation::Silu => silu_times(gate, up, qwen4),
+                GateUpActivation::GeluApprox(role) => Ok(multiply(&gelu_tanh(gate, role)?, up)?),
+            }
+        };
         match self {
             Self::Fused(bank) => {
-                let gu = bank.forward_with_lora(x, idx, sorted, offsets, lora)?;
-                if qwen4 {
+                let gu = bank.forward_with_lora(x, idx, sorted, offsets, upcast, lora)?;
+                if qwen4 && activation == GateUpActivation::Silu {
                     if let Some(out) = decode_kernels::silu_times(&gu, None)? {
                         return Ok(out);
                     }
                 }
                 let halves = split_sections(&gu, &[bank.out_features() / 2], -1)?;
-                silu_times(&halves[0], &halves[1], qwen4)
+                apply(&halves[0], &halves[1])
             }
             Self::Split { gate, up } => {
-                let mut g = gate.forward(x, idx, sorted, offsets)?;
-                let mut u = up.forward(x, idx, sorted, offsets)?;
+                let mut g = gate.forward_with_upcast(x, idx, sorted, offsets, upcast)?;
+                let mut u = up.forward_with_upcast(x, idx, sorted, offsets, upcast)?;
                 if let Some(lora) = lora {
-                    let delta = lora.residual(x, idx, sorted, g.dtype())?;
-                    let halves = split_sections(&delta, &[gate.out_features()], -1)?;
-                    g = add(&g, &halves[0])?;
-                    u = add(&u, &halves[1])?;
+                    if lora.scale != 0.0 {
+                        let delta = lora.residual(x, idx, sorted, g.dtype())?;
+                        let halves = split_sections(&delta, &[gate.out_features()], -1)?;
+                        g = add(&g, &halves[0])?;
+                        u = add(&u, &halves[1])?;
+                    }
                 }
-                silu_times(&g, &u, qwen4)
+                apply(&g, &u)
             }
         }
     }
 
-    fn banks(&self) -> Vec<(&'static str, &SwitchLinear)> {
+    /// Underlying [`SwitchLinear`] bank(s) in deterministic order.
+    pub fn banks(&self) -> Vec<(&'static str, &SwitchLinear)> {
         match self {
             Self::Fused(bank) => vec![("gate_up", bank)],
             Self::Split { gate, up } => vec![("gate", gate), ("up", up)],
@@ -730,7 +892,7 @@ impl SparseMoe {
         );
         Ok((
             bank.forward(x, ids, false, None)?,
-            bank.forward_with_lora(x, ids, false, None, lora)?,
+            bank.forward_with_lora(x, ids, false, None, false, lora)?,
         ))
     }
 
@@ -798,47 +960,18 @@ impl SparseMoe {
     /// The routed experts' SwiGLU outputs `[t, k, hidden]` for `xf` `[t, hidden]` and `inds`
     /// `[t, k]`.
     fn experts(&self, xf: &Array, inds: &Array) -> Result<Array> {
-        let sh = inds.shape();
-        let (t, k) = (sh[0], sh[1]);
-        let h = xf.shape()[1];
-        let has_source = self
-            .gate_up
-            .banks()
-            .iter()
-            .any(|(_, bank)| matches!(bank, SwitchLinear::Source { .. }))
-            || matches!(self.down, SwitchLinear::Source { .. });
-        let swiglu =
-            |x: &Array, idx: &Array, sorted: bool, offsets: Option<&[i32]>| -> Result<Array> {
-                let gated = self.gate_up.swiglu(
-                    x,
-                    idx,
-                    sorted,
-                    offsets,
-                    self.qwen4,
-                    self.gate_up_lora.as_ref(),
-                )?;
-                self.down
-                    .forward_with_lora(&gated, idx, sorted, offsets, self.down_lora.as_ref())
-            };
-        if has_source || t * k >= SORT_THRESHOLD {
-            // Sort the (token, slot) pairs by expert so each expert's rows are contiguous, run
-            // the gathered matmuls on the sorted pairs, and put the rows back in (token, slot)
-            // order.
-            let flat = inds.flatten(None, None)?; // [t*k]
-            let order = argsort_axis(&flat, 0)?;
-            let inverse = argsort_axis(&order, 0)?;
-            let rows = floor_divide(&order, Array::from_int(k).as_dtype(order.dtype())?)?;
-            let xs = xf.reshape(&[t, 1, h])?.take_axis(&rows, 0)?; // [t*k, 1, h]
-            let idx = flat.take_axis(&order, 0)?;
-            let boundaries = has_source
-                .then(|| routed_offsets(&idx, self.num_experts))
-                .transpose()?;
-            let y = swiglu(&xs, &idx, true, boundaries.as_deref())?; // [t*k, 1, h]
-            Ok(y.take_axis(&inverse, 0)?.reshape(&[t, k, h])?)
-        } else {
-            let x = xf.reshape(&[t, 1, 1, h])?;
-            Ok(swiglu(&x, inds, false, None)?.reshape(&[t, k, h])?) // [t, k, 1, h] → [t, k, h]
-        }
+        dispatch_experts(
+            xf,
+            inds,
+            &self.gate_up,
+            &self.down,
+            self.num_experts,
+            self.qwen4,
+            GateUpActivation::Silu,
+            false,
+            self.gate_up_lora.as_ref(),
+            self.down_lora.as_ref(),
+        )
     }
 
     /// The block's output for `x` `[batch, seq, hidden]`.
@@ -882,6 +1015,344 @@ impl SparseMoe {
         .reshape(&[b, s, h])?;
         step_profile::end(part, &[&out])?;
         Ok(out)
+    }
+}
+
+/// Shared routed-expert gathered-matmul dispatch for both [`SparseMoe`] (SwiGLU) and
+/// [`Gemma4Moe`] (GeGLU): sorts `(token, slot)` pairs by expert when `t * k >= SORT_THRESHOLD`
+/// (or when backed by [`SwitchLinear::Source`]), and runs direct unsorted `gather_mm` /
+/// `gather_qmm` for small decode steps.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_experts(
+    xf: &Array,
+    inds: &Array,
+    gate_up: &GateUp,
+    down: &SwitchLinear,
+    num_experts: usize,
+    qwen4: bool,
+    activation: GateUpActivation,
+    upcast: bool,
+    gate_up_lora: Option<&ExpertLora>,
+    down_lora: Option<&ExpertLora>,
+) -> Result<Array> {
+    let sh = inds.shape();
+    let (t, k) = (sh[0], sh[1]);
+    let h = xf.shape()[1];
+    let has_source = gate_up
+        .banks()
+        .iter()
+        .any(|(_, bank)| matches!(bank, SwitchLinear::Source { .. }))
+        || matches!(down, SwitchLinear::Source { .. });
+    let run = |x: &Array, idx: &Array, sorted: bool, offsets: Option<&[i32]>| -> Result<Array> {
+        let gated = gate_up.forward_gated(
+            x,
+            idx,
+            sorted,
+            offsets,
+            qwen4,
+            activation,
+            upcast,
+            gate_up_lora,
+        )?;
+        down.forward_with_lora(&gated, idx, sorted, offsets, upcast, down_lora)
+    };
+    if has_source || t * k >= SORT_THRESHOLD {
+        let flat = inds.flatten(None, None)?; // [t*k]
+        let order = argsort_axis(&flat, 0)?;
+        let inverse = argsort_axis(&order, 0)?;
+        let rows = floor_divide(&order, Array::from_int(k).as_dtype(order.dtype())?)?;
+        let xs = xf.reshape(&[t, 1, h])?.take_axis(&rows, 0)?; // [t*k, 1, h]
+        let idx = flat.take_axis(&order, 0)?;
+        let boundaries = has_source
+            .then(|| routed_offsets(&idx, num_experts))
+            .transpose()?;
+        let y = run(&xs, &idx, true, boundaries.as_deref())?; // [t*k, 1, h]
+        Ok(y.take_axis(&inverse, 0)?.reshape(&[t, k, h])?)
+    } else {
+        let x = xf.reshape(&[t, 1, 1, h])?;
+        Ok(run(&x, inds, false, None)?.reshape(&[t, k, h])?) // [t, k, 1, h] → [t, k, h]
+    }
+}
+
+/// Captured intermediates from [`Gemma4Moe::forward_with_trace`] for routing parity verification.
+#[derive(Debug, Clone)]
+pub struct Gemma4RouterTrace {
+    /// Raw linear scores `[t, E]` after unscaled norm + `router.scale * H^-0.5`.
+    pub router_logits: Array,
+    /// Softmax probabilities `[t, E]` in `Float32`.
+    pub router_probs: Array,
+    /// Descending top-k expert indices `[t, k]`.
+    pub topk_indices: Array,
+    /// Normalized top-k weights scaled by `per_expert_scale` `[t, k]` in `Float32`.
+    pub topk_weights: Array,
+}
+
+/// Gemma 4 Mixture-of-Experts router and GeGLU routed experts (`enable_moe_block: true`, 26B-A4B).
+///
+/// Unlike [`SparseMoe`], Gemma 4's router consumes the *un-normed* post-attention residual `r`
+/// (applying its own scale-free RMSNorm, learned `router.scale`, and `hidden_size^-0.5`), while
+/// its routed experts consume `pre_feedforward_layernorm_2(r)` and apply `gelu_pytorch_tanh(gate)
+/// * up` (`GeGLU`) before `post_feedforward_layernorm_2` combines alongside the parallel dense MLP.
+#[derive(Debug)]
+pub struct Gemma4Moe {
+    router_proj: Projection,
+    router_scale: Array,
+    per_expert_scale: Array,
+    gate_up: GateUp,
+    down: SwitchLinear,
+    hidden_size: i32,
+    num_experts: usize,
+    top_k: usize,
+    activation: GateUpActivation,
+    upcast: bool,
+}
+
+impl Gemma4Moe {
+    /// Assemble a Gemma 4 MoE router + expert bank and validate matching geometry across all parts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        router_proj: Projection,
+        router_scale: Array,
+        per_expert_scale: Array,
+        gate_up: GateUp,
+        down: SwitchLinear,
+        hidden_size: i32,
+        top_k: usize,
+        activation: GateUpActivation,
+        upcast: bool,
+    ) -> Result<Self> {
+        let proj_shape = router_proj.expert_shape()?;
+        let num_experts = proj_shape[0] as usize;
+        if hidden_size <= 0 || proj_shape[1] != hidden_size {
+            return Err(Error::Config(format!(
+                "gemma4 router.proj shape {proj_shape:?} does not match hidden_size {hidden_size}"
+            )));
+        }
+        if num_experts == 0 || top_k == 0 || top_k > num_experts {
+            return Err(Error::Config(format!(
+                "gemma4 moe invalid num_experts={num_experts} top_k={top_k}"
+            )));
+        }
+        if router_scale.shape() != [hidden_size] {
+            return Err(Error::Config(format!(
+                "gemma4 router.scale expected [{hidden_size}], got {:?}",
+                router_scale.shape()
+            )));
+        }
+        if per_expert_scale.shape() != [num_experts as i32] {
+            return Err(Error::Config(format!(
+                "gemma4 router.per_expert_scale expected [{num_experts}], got {:?}",
+                per_expert_scale.shape()
+            )));
+        }
+        if matches!(&gate_up, GateUp::Fused(bank) if bank.out_features() == 0 || bank.out_features() % 2 != 0)
+        {
+            return Err(Error::Config(
+                "gemma4 fused experts.gate_up_proj requires an even non-zero row count".into(),
+            ));
+        }
+        let mut banks = gate_up.banks();
+        banks.push(("down", &down));
+        for (name, bank) in banks {
+            if bank.num_experts() != num_experts {
+                return Err(Error::Config(format!(
+                    "gemma4 moe router over {num_experts} experts needs as many {name} experts, got {}",
+                    bank.num_experts()
+                )));
+            }
+        }
+        Ok(Self {
+            router_proj,
+            router_scale,
+            per_expert_scale,
+            gate_up,
+            down,
+            hidden_size,
+            num_experts,
+            top_k,
+            activation,
+            upcast,
+        })
+    }
+
+    /// The routed-expert count (`num_experts`).
+    pub fn num_experts(&self) -> usize {
+        self.num_experts
+    }
+
+    /// Experts activated per token (`top_k_experts`).
+    pub fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    /// Gate/up routed expert bank (`Fused` or `Split`).
+    pub fn gate_up(&self) -> &GateUp {
+        &self.gate_up
+    }
+
+    /// Down projection routed expert bank.
+    pub fn down(&self) -> &SwitchLinear {
+        &self.down
+    }
+
+    /// Router projection (`router.proj`).
+    pub fn router_proj(&self) -> &Projection {
+        &self.router_proj
+    }
+
+    /// Whether every routed expert bank (`gate_up` and `down`) stays quantized in memory.
+    pub fn is_quantized(&self) -> bool {
+        self.down.is_quantized()
+            && self
+                .gate_up
+                .banks()
+                .iter()
+                .all(|(_, bank)| bank.is_quantized())
+    }
+
+    /// Every array the block holds, for load-time materialization (sc-24446).
+    pub(crate) fn push_arrays(&self, out: &mut Vec<Array>) {
+        self.router_proj.push_arrays(out);
+        out.push(self.router_scale.clone());
+        out.push(self.per_expert_scale.clone());
+        for (_, bank) in self.gate_up.banks() {
+            bank.push_arrays(out);
+        }
+        self.down.push_arrays(out);
+    }
+
+    /// Route flattened post-attention residuals `r_flat` `[t, hidden]` through Gemma 4's
+    /// scale-free RMSNorm + scaled router projection, returning `(inds, weights)` in descending
+    /// probability order (`[t, k]`, `[t, k]` f32) plus optional trace tensors.
+    fn route_inner(
+        &self,
+        r_flat: &Array,
+        eps: f32,
+        capture: bool,
+    ) -> Result<(Array, Array, Option<Gemma4RouterTrace>)> {
+        let t = r_flat.shape()[0];
+        let normed = rms_norm_unscaled(r_flat, eps)?;
+        let dt = normed.dtype();
+        let root = Array::from_f32((self.hidden_size as f32).powf(-0.5)).as_dtype(dt)?;
+        let scale = if self.router_scale.dtype() == dt {
+            self.router_scale.clone()
+        } else {
+            self.router_scale.as_dtype(dt)?
+        };
+        let scaled = multiply(&multiply(&normed, &scale)?, &root)?;
+        let logits = if self.upcast {
+            self.router_proj.forward_upcast(&scaled)?
+        } else {
+            self.router_proj.forward(&scaled)?
+        };
+        let probs = softmax_axis(logits.as_dtype(Dtype::Float32)?, -1, true)?;
+
+        let k = self.top_k.clamp(1, self.num_experts) as i32;
+        let part = argpartition_axis(negative(&probs)?, k - 1, -1)?;
+        let unsort_inds = if k as usize == self.num_experts {
+            part
+        } else {
+            split_sections(&part, &[k], -1)?.swap_remove(0)
+        };
+        let unsort_top = take_along_axis(&probs, &unsort_inds, -1)?;
+        // Sort the selected k slots descending by probability to match `torch.topk(..., sorted=True)`.
+        let order = argsort_axis(negative(&unsort_top)?, -1)?;
+        let inds = take_along_axis(&unsort_inds, &order, -1)?;
+        let top = take_along_axis(&unsort_top, &order, -1)?;
+
+        let denom = sum_axis(&top, -1, true)?;
+        let denom = maximum(&denom, Array::from_f32(f32::MIN_POSITIVE))?;
+        let norm_top = divide(&top, &denom)?;
+        let expert_scales = self
+            .per_expert_scale
+            .take_axis(&inds.flatten(None, None)?, 0)?
+            .reshape(&[t, k])?
+            .as_dtype(Dtype::Float32)?;
+        let weights = multiply(&norm_top, &expert_scales)?;
+
+        let trace = capture.then(|| Gemma4RouterTrace {
+            router_logits: logits,
+            router_probs: probs,
+            topk_indices: inds.clone(),
+            topk_weights: weights.clone(),
+        });
+        Ok((inds, weights, trace))
+    }
+
+    /// Route `r_flat` `[t, hidden]` to `(topk_indices, topk_weights)`.
+    pub fn route(&self, r_flat: &Array, eps: f32) -> Result<(Array, Array)> {
+        let (inds, weights, _) = self.route_inner(r_flat, eps, false)?;
+        Ok((inds, weights))
+    }
+
+    /// Run router on `r` `[batch, seq, hidden]` and routed experts on `x_experts` `[batch, seq,
+    /// hidden]` (already passed through `pre_feedforward_layernorm_2`), returning the un-normed
+    /// MoE output `[batch, seq, hidden]`.
+    pub fn forward(&self, r: &Array, x_experts: &Array, eps: f32) -> Result<Array> {
+        let (out, _) = self.forward_inner(r, x_experts, eps, false)?;
+        Ok(out)
+    }
+
+    /// Identical math to [`Self::forward`], additionally returning [`Gemma4RouterTrace`].
+    pub fn forward_with_trace(
+        &self,
+        r: &Array,
+        x_experts: &Array,
+        eps: f32,
+    ) -> Result<(Array, Gemma4RouterTrace)> {
+        let (out, trace) = self.forward_inner(r, x_experts, eps, true)?;
+        Ok((out, trace.expect("trace requested")))
+    }
+
+    fn forward_inner(
+        &self,
+        r: &Array,
+        x_experts: &Array,
+        eps: f32,
+        capture: bool,
+    ) -> Result<(Array, Option<Gemma4RouterTrace>)> {
+        let sh = r.shape();
+        if sh.len() != 3 || x_experts.shape() != sh || sh[2] != self.hidden_size {
+            return Err(Error::Config(format!(
+                "gemma4 moe shape mismatch: r={sh:?}, x_experts={:?}, hidden_size={}",
+                x_experts.shape(),
+                self.hidden_size
+            )));
+        }
+        let (b, s, h) = (sh[0], sh[1], sh[2]);
+        let dtype = x_experts.dtype();
+        let r_flat = r.reshape(&[b * s, h])?;
+        let x_flat = x_experts.reshape(&[b * s, h])?;
+
+        let part = step_profile::part("gemma4 experts: routing");
+        let (inds, weights, trace) = self.route_inner(&r_flat, eps, capture)?;
+        step_profile::end(part, &[&inds, &weights])?;
+
+        let part = step_profile::part("gemma4 experts: the chosen ones");
+        let y = dispatch_experts(
+            &x_flat,
+            &inds,
+            &self.gate_up,
+            &self.down,
+            self.num_experts,
+            false,
+            self.activation,
+            self.upcast,
+            None,
+            None,
+        )?; // [t, k, h]
+        step_profile::end(part, &[&y])?;
+
+        let part = step_profile::part("gemma4 experts: weighted sum");
+        let w = weights.expand_dims(-1)?; // [t, k, 1] Float32
+        let weighted = if dtype == Dtype::Float32 {
+            multiply(&y, &w)?
+        } else {
+            multiply(&y.as_dtype(Dtype::Float32)?, &w)?.as_dtype(dtype)?
+        };
+        let out = sum_axis(&weighted, 1, false)?.reshape(&[b, s, h])?;
+        step_profile::end(part, &[&out])?;
+        Ok((out, trace))
     }
 }
 
@@ -1348,5 +1819,121 @@ mod tests {
             );
             assert!(whole.is_ok(), "{quant:?}: a matching router is refused");
         }
+    }
+
+    #[test]
+    fn stacked_expert_key_matches_qwen35_and_gemma4() {
+        assert!(is_stacked_expert_key(
+            "model.language_model.layers.0.experts.gate_up_proj"
+        ));
+        assert!(is_stacked_expert_key(
+            "model.language_model.layers.29.experts.down_proj"
+        ));
+        assert!(is_stacked_expert_key(
+            "model.language_model.layers.0.mlp.experts.gate_up_proj"
+        ));
+        assert!(is_stacked_expert_key(
+            "model.language_model.layers.0.mlp.experts.down_proj"
+        ));
+        assert!(!is_stacked_expert_key(
+            "model.layers.0.mlp.experts.0.gate_proj.weight"
+        ));
+    }
+
+    #[test]
+    fn gemma4_moe_refuses_mismatched_router_and_bank_shapes() {
+        let mut rng = SplitMix64::new(0x7408);
+        let (e, h, mi) = (8, 64, 32);
+        let mk_ok = |rng: &mut SplitMix64| {
+            (
+                Projection::load(randn(&[e, h], rng), None).unwrap(),
+                randn(&[h], rng),
+                randn(&[e], rng),
+                GateUp::Fused(SwitchLinear::load(randn(&[e, 2 * mi, h], rng), None).unwrap()),
+                SwitchLinear::load(randn(&[e, h, mi], rng), None).unwrap(),
+            )
+        };
+        let (rp, rs, pes, gu, dn) = mk_ok(&mut rng);
+        assert!(Gemma4Moe::new(
+            rp,
+            rs,
+            pes,
+            gu,
+            dn,
+            h,
+            4,
+            GateUpActivation::GeluApprox(ActivationRole::LlmDecode),
+            false,
+        )
+        .is_ok());
+
+        // Bad router_scale width
+        let (rp, _, pes, gu, dn) = mk_ok(&mut rng);
+        assert!(matches!(
+            Gemma4Moe::new(
+                rp,
+                randn(&[h - 1], &mut rng),
+                pes,
+                gu,
+                dn,
+                h,
+                4,
+                GateUpActivation::GeluApprox(ActivationRole::LlmDecode),
+                false,
+            ),
+            Err(Error::Config(_))
+        ));
+
+        // Bad per_expert_scale length
+        let (rp, rs, _, gu, dn) = mk_ok(&mut rng);
+        assert!(matches!(
+            Gemma4Moe::new(
+                rp,
+                rs,
+                randn(&[e - 1], &mut rng),
+                gu,
+                dn,
+                h,
+                4,
+                GateUpActivation::GeluApprox(ActivationRole::LlmDecode),
+                false,
+            ),
+            Err(Error::Config(_))
+        ));
+
+        // top_k > num_experts
+        let (rp, rs, pes, gu, dn) = mk_ok(&mut rng);
+        assert!(matches!(
+            Gemma4Moe::new(
+                rp,
+                rs,
+                pes,
+                gu,
+                dn,
+                h,
+                (e + 1) as usize,
+                GateUpActivation::GeluApprox(ActivationRole::LlmDecode),
+                false,
+            ),
+            Err(Error::Config(_))
+        ));
+
+        // Mismatched down expert count
+        let (rp, rs, pes, gu, _) = mk_ok(&mut rng);
+        let bad_dn = SwitchLinear::load(randn(&[e - 1, h, mi], &mut rng), None).unwrap();
+        assert!(matches!(
+            Gemma4Moe::new(
+                rp,
+                rs,
+                pes,
+                gu,
+                bad_dn,
+                h,
+                4,
+                GateUpActivation::GeluApprox(ActivationRole::LlmDecode),
+                false,
+            ),
+            Err(Error::Config(_))
+        ));
     }
 }

@@ -4,8 +4,9 @@
 //! internal decoders and external consumers remain 100% compatible.
 
 pub use candle_layers::llm_projection::{
-    from_ggml_block_tensor, ggml_block_storage, is_ggml_block_tensor, mlx_affine_in_dim,
-    mlx_affine_q8_in_dim, to_ggml_block_tensor, Q8RowEmbedding, QuantizedLinear, QuantizedWeight,
+    from_ggml_block_tensor, ggml_block_storage, infer_mlx_affine_geometry, is_ggml_block_tensor,
+    mlx_affine_in_dim, mlx_affine_q8_in_dim, to_ggml_block_tensor, Q8RowEmbedding, QuantizedLinear,
+    QuantizedWeight,
 };
 
 #[cfg(test)]

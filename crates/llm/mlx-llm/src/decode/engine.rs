@@ -1666,12 +1666,7 @@ impl<'a, 'c> DraftSampler<'a, 'c> {
         sampler: &'a mut dyn TokenSampler,
         constraint: Option<&'a mut (dyn RewindableConstraintMask + 'c)>,
     ) -> Self {
-        Self {
-            config,
-            sampler,
-            constraint,
-            advanced: false,
-        }
+        Self::new(config, sampler, constraint)
     }
 }
 
@@ -3709,10 +3704,10 @@ fn report<T: SpeculativeTarget + ?Sized>(
 /// A verify decision: the committed run, the accepted draft count and, when the run's last token
 /// came from [`TokenSampler::sample`], that draw as drawn (possibly device-resident) so the next
 /// forward can consume it without a read-back.
-struct Decision {
-    committed: Vec<i32>,
-    accepted: usize,
-    last: Option<SampledToken>,
+pub(crate) struct Decision {
+    pub(crate) committed: Vec<i32>,
+    pub(crate) accepted: usize,
+    pub(crate) last: Option<SampledToken>,
 }
 
 /// The verify decision. Returns the committed run (accepted drafts + the bonus / correction token)
@@ -3724,7 +3719,7 @@ struct Decision {
 /// row on the host with the running history; a stochastic run applies the distribution-preserving
 /// [`accept_token`] test per draft and draws the bonus from the row past the last accepted draft.
 #[allow(clippy::too_many_arguments)]
-fn decide_with_drafts(
+pub(crate) fn decide_with_drafts(
     logits: &Array,
     drafts: &Drafts,
     dists: &[Vec<(i32, f32)>],

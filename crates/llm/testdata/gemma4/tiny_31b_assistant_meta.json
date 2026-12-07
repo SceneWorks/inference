@@ -1,0 +1,114 @@
+{
+  "pinned_source": {
+    "repo": "google/gemma-4-31B-it-assistant",
+    "revision": "627c5ec1458b9086b841a91e0512fd31fd2fbbf1"
+  },
+  "target_checkpoint": "tiny_31b",
+  "assistant_checkpoint": "tiny_31b_assistant",
+  "reference_file": "tiny_31b_assistant_reference.safetensors",
+  "seed": 742076,
+  "shared_kv_target_layers": {
+    "sliding_attention": 4,
+    "full_attention": 5
+  },
+  "cases": {
+    "vision_draft": {
+      "target_case": "vision_non_square",
+      "seq_len": 111,
+      "anchor_token_id": 175,
+      "draft_ids": [
+        167,
+        119,
+        192,
+        240
+      ],
+      "min_top2_margin": 0.059694766998291016,
+      "shared_kv_ablation_max_diff": 2.6845381259918213,
+      "verified_text_seq": [
+        2,
+        105,
+        97,
+        95,
+        81,
+        94,
+        107,
+        45,
+        85,
+        6,
+        106,
+        107,
+        105,
+        89,
+        91,
+        80,
+        81,
+        88,
+        107,
+        100,
+        96,
+        84,
+        91,
+        97,
+        83,
+        84,
+        96,
+        107,
+        101,
+        42,
+        65,
+        65,
+        27,
+        152,
+        129,
+        85,
+        41
+      ]
+    },
+    "long_context_draft": {
+      "target_case": "long_context",
+      "seq_len": 1040,
+      "sliding_window": 1024,
+      "anchor_token_id": 184,
+      "draft_ids": [
+        151,
+        138,
+        139,
+        24
+      ],
+      "min_top2_margin": 0.10998654365539551
+    },
+    "batch_pair_draft": {
+      "target_case": "batch_pair",
+      "req0_seq_len": 93,
+      "req1_seq_len": 29,
+      "req0_draft_ids": [
+        83,
+        218,
+        230,
+        16
+      ],
+      "req1_draft_ids": [
+        179,
+        149,
+        185,
+        62
+      ],
+      "batched_vs_single_max_diff": 3.4868717193603516e-05
+    },
+    "ordered_head": {
+      "num_centroids": 16,
+      "centroid_intermediate_top_k": 4,
+      "vocab_size_per_centroid": 16,
+      "active_vocab_count": 64,
+      "topk_centroids": [
+        [
+          1,
+          10,
+          11,
+          5
+        ]
+      ],
+      "top_token_id": 64
+    }
+  }
+}

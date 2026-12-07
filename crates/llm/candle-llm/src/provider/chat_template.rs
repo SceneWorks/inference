@@ -5,44 +5,27 @@
 
 use super::*;
 
-/// Use the model's own Jinja `chat_template` (from `tokenizer_config.json`) when present; otherwise
-/// fall back to the typed Llama-3 template. Also reports two template-gated capabilities, detected
-/// from the source (not the family, matching the transformers convention):
-/// - **thinking** — the template gates an `enable_thinking` kwarg (the Qwen3, … convention; story
-///   7707). The Llama-3 fallback never reasons.
-/// - **tools** — the template renders tool calls (its source mentions `tool_call`), so it has a
-///   `tools` section and the model emits parseable `<tool_call>` blocks (story 7636). Covers the
-///   Qwen3.6 XML and the Qwen2.5/Hermes JSON tool templates alike.
-pub(super) fn load_chat_template(dir: &Path) -> (Box<dyn ChatTemplate>, bool, bool, bool, bool) {
+/// Resolve the chat template and its advertised request controls + reply markers for a snapshot:
+/// built-in typed formats (`Qwen4`, canonical `Gemma4`) first, else the sidecar `chat_template.jinja`
+/// / embedded `tokenizer_config.json` / Llama-3 fallback via [`load_chat_template`].
+pub(super) fn resolve_chat_template(
+    dir: &Path,
+    arch: Architecture,
+    qwen4: Option<&Qwen4Moe>,
+) -> ResolvedChatTemplate {
+    ResolvedChatTemplate::builtin(arch, qwen4).unwrap_or_else(|| load_chat_template(dir))
+}
+
+/// Use the model's own Jinja `chat_template` (sidecar `chat_template.jinja`, then
+/// `tokenizer_config.json`) when present; otherwise fall back to the typed Llama-3 template.
+pub(super) fn load_chat_template(dir: &Path) -> ResolvedChatTemplate {
     // The sidecar `chat_template.jinja` wins over the embedded key — see `sidecar_chat_template`.
     if let Some(t) = sidecar_chat_template(dir) {
-        let supports_thinking = t.source().contains("enable_thinking");
-        let supports_tools = t.source().contains("tool_call");
-        let supports_reasoning_effort = t.source().contains("reasoning_effort");
-        let supports_preserve_thinking = t.source().contains("preserve_thinking");
-        return (
-            Box::new(t),
-            supports_thinking,
-            supports_reasoning_effort,
-            supports_preserve_thinking,
-            supports_tools,
-        );
+        return ResolvedChatTemplate::from_jinja(t);
     }
     match JinjaChatTemplate::from_tokenizer_config_file(dir.join("tokenizer_config.json")) {
-        Ok(t) => {
-            let supports_thinking = t.source().contains("enable_thinking");
-            let supports_tools = t.source().contains("tool_call");
-            let supports_reasoning_effort = t.source().contains("reasoning_effort");
-            let supports_preserve_thinking = t.source().contains("preserve_thinking");
-            (
-                Box::new(t),
-                supports_thinking,
-                supports_reasoning_effort,
-                supports_preserve_thinking,
-                supports_tools,
-            )
-        }
-        Err(_) => (Box::new(Llama3Template), false, false, false, false),
+        Ok(t) => ResolvedChatTemplate::from_jinja(t),
+        Err(_) => ResolvedChatTemplate::llama3_default(),
     }
 }
 
@@ -94,50 +77,29 @@ pub(super) fn tokenizer_special_tokens(dir: &Path) -> (String, String) {
 }
 
 /// Pick a chat template for a GGUF load: a sibling `tokenizer_config.json` first, then the GGUF's
-/// own embedded `chat_template` metadata, then the typed Llama-3 default. Also reports
-/// `supports_thinking` (the chosen template's source gates `enable_thinking`) and `supports_tools`
-/// (its source renders tool calls — it mentions `tool_call`).
-pub(super) fn gguf_chat_template(
-    dir: &Path,
-    ck: &GgufCheckpoint,
-) -> (Box<dyn ChatTemplate>, bool, bool, bool, bool) {
+/// own embedded `chat_template` metadata, then the typed Llama-3 default.
+pub(super) fn gguf_chat_template(dir: &Path, ck: &GgufCheckpoint) -> ResolvedChatTemplate {
     if let Ok(t) = JinjaChatTemplate::from_tokenizer_config_file(dir.join("tokenizer_config.json"))
     {
-        let supports_thinking = t.source().contains("enable_thinking");
-        let supports_tools = t.source().contains("tool_call");
-        let supports_reasoning_effort = t.source().contains("reasoning_effort");
-        let supports_preserve_thinking = t.source().contains("preserve_thinking");
-        return (
-            Box::new(t),
-            supports_thinking,
-            supports_reasoning_effort,
-            supports_preserve_thinking,
-            supports_tools,
-        );
+        return ResolvedChatTemplate::from_jinja(t);
     }
     if let Some(src) = &ck.chat_template {
-        let supports_thinking = src.contains("enable_thinking");
-        let supports_tools = src.contains("tool_call");
         let bos = ck.bos_token.clone().unwrap_or_default();
         let eos = ck.eos_token.clone().unwrap_or_default();
-        return (
-            Box::new(JinjaChatTemplate::with_tokens(src.clone(), bos, eos)),
-            supports_thinking,
-            src.contains("reasoning_effort"),
-            src.contains("preserve_thinking"),
-            supports_tools,
-        );
+        return ResolvedChatTemplate::from_jinja(JinjaChatTemplate::with_tokens(
+            src.clone(),
+            bos,
+            eos,
+        ));
     }
-    (Box::new(Llama3Template), false, false, false, false)
+    ResolvedChatTemplate::llama3_default()
 }
 
 /// Whether a rendered prompt ends with an **unclosed** `<think>` block — i.e. the chat template
 /// opened reasoning in the prompt (a Qwen3-style thinking/auto generation prompt) so the model
 /// generates inside it. True iff the last `<think>` occurs after the last `</think>` (or there is no
 /// close), so the segmenter is primed into the Thinking channel.
+#[cfg(test)]
 pub(super) fn prompt_opens_thinking(prompt: &str) -> bool {
-    match prompt.rfind("<think>") {
-        None => false,
-        Some(open) => prompt.rfind("</think>").is_none_or(|close| open > close),
-    }
+    core_llm::prompt_opens_thinking_str(prompt, "<think>", "</think>")
 }

@@ -104,6 +104,7 @@ impl Gemma2Config {
             yarn: None,
             mrope_section: None,
             gemma4: None,
+            quantization_overrides: Default::default(),
             activation_role: ActivationRole::LlmDecode,
         }
     }

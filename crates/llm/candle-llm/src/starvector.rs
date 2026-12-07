@@ -535,6 +535,7 @@ pub fn descriptor() -> core_llm::TextLlmDescriptor {
             tree_verify: None,
             prefix_checkpoints: None,
             supports_lora_adapter: false,
+            image_soft_token_budgets: Vec::new(),
         },
     }
 }

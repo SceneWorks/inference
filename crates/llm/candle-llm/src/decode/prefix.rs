@@ -58,8 +58,13 @@ pub use core_llm::PrefixStats;
 #[derive(Clone, Debug)]
 pub enum PrefixEntry {
     /// A softmax decoder's per-layer KV `[1, heads, len, dim]` (`None` for a layer that caches
-    /// nothing), reused by any leading run.
-    Kv(Vec<Option<(Tensor, Tensor)>>),
+    /// nothing), reused by any leading run, plus an optional co-cached block-draft KV snapshot.
+    Kv {
+        /// Per-layer cached `(k, v)` tensors.
+        layers: Vec<Option<(Tensor, Tensor)>>,
+        /// Compact block-draft KV snapshot aligned to this prefix entry (when captured).
+        block_draft: Option<Box<BlockDraftPrefixSnapshot>>,
+    },
     /// The Qwen3.5/3.6 hybrid's whole cache at a prefill boundary, plus the MTP head's and/or
     /// block draft's state there when captured by the storing request.
     Hybrid {
@@ -77,7 +82,7 @@ impl PrefixEntry {
     /// Positions the stored state covers.
     fn positions(&self) -> usize {
         match self {
-            PrefixEntry::Kv(layers) => layers
+            PrefixEntry::Kv { layers, .. } => layers
                 .iter()
                 .flatten()
                 .map(|(k, _)| k.dims()[SEQ_AXIS])
@@ -90,10 +95,21 @@ impl PrefixEntry {
     /// Bytes the stored tensors occupy (including any co-cached MTP / block-draft snapshots).
     fn bytes(&self) -> u64 {
         match self {
-            PrefixEntry::Kv(layers) => layers.iter().flatten().fold(0u64, |acc, (k, v)| {
-                acc.saturating_add(tensor_bytes(k) as u64)
-                    .saturating_add(tensor_bytes(v) as u64)
-            }),
+            PrefixEntry::Kv {
+                layers,
+                block_draft,
+            } => layers
+                .iter()
+                .flatten()
+                .fold(0u64, |acc, (k, v)| {
+                    acc.saturating_add(tensor_bytes(k) as u64)
+                        .saturating_add(tensor_bytes(v) as u64)
+                })
+                .saturating_add(
+                    block_draft
+                        .as_deref()
+                        .map_or(0, BlockDraftPrefixSnapshot::bytes),
+                ),
             PrefixEntry::Hybrid {
                 state,
                 mtp,
@@ -110,9 +126,16 @@ impl PrefixEntry {
         }
     }
 
-    /// Attach an optional [`BlockDraftPrefixSnapshot`] to a hybrid entry.
+    /// Attach an optional [`BlockDraftPrefixSnapshot`] to a KV or hybrid entry.
     pub fn with_block_draft(self, draft: Option<BlockDraftPrefixSnapshot>) -> Self {
         match self {
+            PrefixEntry::Kv {
+                layers,
+                block_draft: _,
+            } => PrefixEntry::Kv {
+                layers,
+                block_draft: draft.map(Box::new),
+            },
             PrefixEntry::Hybrid {
                 state,
                 mtp,
@@ -122,13 +145,19 @@ impl PrefixEntry {
                 mtp,
                 block_draft: draft.map(Box::new),
             },
-            kv => kv,
         }
     }
 
     /// Drop any co-cached block-draft snapshot (target-only tight-budget fallback).
     pub fn without_block_draft(&self) -> Option<Self> {
         match self {
+            PrefixEntry::Kv {
+                layers,
+                block_draft: Some(_),
+            } => Some(PrefixEntry::Kv {
+                layers: layers.clone(),
+                block_draft: None,
+            }),
             PrefixEntry::Hybrid {
                 state,
                 mtp,
@@ -146,7 +175,7 @@ impl PrefixEntry {
     /// state at the boundary too.
     fn serves(&self, mtp: bool) -> bool {
         match self {
-            PrefixEntry::Kv(_) => !mtp,
+            PrefixEntry::Kv { .. } => !mtp,
             PrefixEntry::Hybrid { mtp: head, .. } => !mtp || head.is_some(),
         }
     }
@@ -176,9 +205,37 @@ fn copy_kv(k: &Tensor, v: &Tensor, len: usize) -> Result<(Tensor, Tensor)> {
     ))
 }
 
+/// Pick a captured block-draft snapshot aligned to `len` (`PrefixReuse::AnyPrefix` KV entries):
+/// exact `next_position() == len`, sliced `[0..len]` from a complete snapshot (`rows == next >= len`),
+/// or (for conversation entries with `allow_shorter`) the longest snapshot with `next <= len`.
+fn draft_snapshot_for_kv(
+    captured: &[BlockDraftPrefixSnapshot],
+    len: usize,
+    allow_shorter: bool,
+) -> Result<Option<BlockDraftPrefixSnapshot>> {
+    if let Some(exact) = captured.iter().find(|s| s.next_position() == len as i32) {
+        return Ok(Some(exact.clone()));
+    }
+    for snap in captured {
+        if snap.next_position() > len as i32 {
+            if let Some(sliced) = snap.slice_to(len)? {
+                return Ok(Some(sliced));
+            }
+        }
+    }
+    if allow_shorter {
+        return Ok(captured
+            .iter()
+            .filter(|s| s.next_position() > 0 && (s.next_position() as usize) <= len)
+            .max_by_key(|s| s.next_position())
+            .cloned());
+    }
+    Ok(None)
+}
+
 /// Write a [`PrefixEntry::Kv`]'s first `len` positions into an empty softmax cache.
 fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Result<()> {
-    let PrefixEntry::Kv(layers) = entry else {
+    let PrefixEntry::Kv { layers, .. } = entry else {
         return Err(Error::Msg(
             "prefix cache: a hybrid entry cannot seed a softmax KV cache".into(),
         ));
@@ -216,7 +273,10 @@ impl PrefixSnapshot for StepKvCache {
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()
-            .map(PrefixEntry::Kv)
+            .map(|layers| PrefixEntry::Kv {
+                layers,
+                block_draft: None,
+            })
     }
 
     fn restore(&mut self, entry: &PrefixEntry, len: usize) -> Result<()> {
@@ -239,7 +299,10 @@ impl PrefixSnapshot for ContiguousKvCache {
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()
-            .map(PrefixEntry::Kv)
+            .map(|layers| PrefixEntry::Kv {
+                layers,
+                block_draft: None,
+            })
     }
 
     fn restore(&mut self, entry: &PrefixEntry, len: usize) -> Result<()> {
@@ -271,7 +334,7 @@ impl PrefixSnapshot for Qwen35Cache {
                 "prefix cache: a recurrent state holds exactly {} positions, not {len}",
                 state.len()
             ))),
-            PrefixEntry::Kv(_) => Err(Error::Msg(
+            PrefixEntry::Kv { .. } => Err(Error::Msg(
                 "prefix cache: a softmax KV entry cannot seed the hybrid cache".into(),
             )),
         }
@@ -612,6 +675,13 @@ impl PrefixCache {
             ) if snap.identity == *expected_id && snap.next_position() == reused as i32 => {
                 Some((**snap).clone())
             }
+            (
+                PrefixEntry::Kv {
+                    block_draft: Some(snap),
+                    ..
+                },
+                Some(expected_id),
+            ) if snap.identity == *expected_id => snap.slice_to(reused)?,
             _ => None,
         };
         Ok(PrefixRestoreOutcome {
@@ -836,7 +906,8 @@ impl PrefixCache {
                             }
                         }
                     }
-                    let entry = cache.snapshot(pb.position)?;
+                    let draft = draft_snapshot_for_kv(draft_captured, pb.position, false)?;
+                    let entry = cache.snapshot(pb.position)?.with_block_draft(draft);
                     self.record_checkpoint_entry_for_adapter(
                         adapter_key,
                         prompt[..pb.position].to_vec(),
@@ -863,7 +934,8 @@ impl PrefixCache {
                     tokens.extend_from_slice(generated);
                     tokens.truncate(cache.positions());
                     if !tokens.is_empty() {
-                        let entry = cache.snapshot(tokens.len())?;
+                        let draft = draft_snapshot_for_kv(draft_captured, tokens.len(), true)?;
+                        let entry = cache.snapshot(tokens.len())?.with_block_draft(draft);
                         self.record_checkpoint_entry_for_adapter(
                             adapter_key,
                             tokens,
@@ -1196,7 +1268,7 @@ impl PrefixCache {
     ) -> core_llm::PrefixInsertOutcome {
         let bytes = entry.bytes();
         let reuse = match entry {
-            PrefixEntry::Kv(_) => PrefixReuse::AnyPrefix,
+            PrefixEntry::Kv { .. } => PrefixReuse::AnyPrefix,
             PrefixEntry::Hybrid { .. } => PrefixReuse::WholeEntry,
         };
         self.store.insert_with_meta_for_adapter(
@@ -1497,7 +1569,10 @@ mod tests {
                 (&[1, 2][..], 30, PrefixKind::SharedRoot, true),
                 (document, 60, PrefixKind::Conversation, false),
             ] {
-                let entry = PrefixEntry::Kv(Vec::new());
+                let entry = PrefixEntry::Kv {
+                    layers: Vec::new(),
+                    block_draft: None,
+                };
                 assert!(
                     cache
                         .store
@@ -2973,7 +3048,7 @@ mod engine_tests {
             .forward_step(&mut cache, StepRequest::last(&prompt))
             .unwrap();
         let entry = PrefixSnapshot::snapshot(&cache, prompt.len()).unwrap();
-        let PrefixEntry::Kv(layers) = &entry else {
+        let PrefixEntry::Kv { layers, .. } = &entry else {
             panic!("a softmax entry");
         };
         let mut charged = 0;
@@ -3688,5 +3763,124 @@ mod engine_tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::prefix::engine_tests::a_block_draft_prefix_hit_resumes_kv_matching_cold_prefill");
+    }
+
+    /// SW-7413: `PrefixEntry::Kv` stores, prices, drops (tight-budget fallback), and restores
+    /// co-cached `BlockDraftPrefixSnapshot`s across exact matches, prefix slices, identity
+    /// mismatches, and sliding-window-evicted snapshots.
+    #[test]
+    fn kv_entry_stores_prices_drops_and_restores_block_draft_snapshots() {
+        let id_a = crate::models::BlockDraftIdentity::for_test(11);
+        let id_b = crate::models::BlockDraftIdentity::for_test(22);
+        let snap = BlockDraftPrefixSnapshot::dummy_for_test(id_a.clone(), 2, 2, 6, 4, 6);
+        let snap_bytes = snap.bytes();
+        assert!(snap_bytes > 0);
+
+        // Build a 6-position ContiguousKvCache and attach `snap` via `with_block_draft`.
+        let mut live = ContiguousKvCache::new(1);
+        let k = Tensor::ones(
+            (1, 2, 6, 4),
+            candle_core::DType::F32,
+            &candle_core::Device::Cpu,
+        )
+        .unwrap();
+        let v = Tensor::ones(
+            (1, 2, 6, 4),
+            candle_core::DType::F32,
+            &candle_core::Device::Cpu,
+        )
+        .unwrap();
+        live.update(0, &k, &v).unwrap();
+        let base_entry = live.snapshot(6).unwrap();
+        let base_bytes = base_entry.bytes();
+        let with_draft = base_entry.with_block_draft(Some(snap.clone()));
+        assert_eq!(with_draft.bytes(), base_bytes + snap_bytes);
+
+        // `without_block_draft` strips the draft snapshot cleanly for tight-budget fallback.
+        let stripped = with_draft
+            .without_block_draft()
+            .expect("Kv entry with block_draft must strip cleanly");
+        assert_eq!(stripped.bytes(), base_bytes);
+        assert!(stripped.without_block_draft().is_none());
+
+        // Store via `store_checkpoints_for_adapter_with_draft` and verify exact + sliced restores.
+        let mut pc = PrefixCache::with_budget(1 << 20);
+        let prompt = [10, 20, 30, 40];
+        let generated = [50, 60];
+        let outcome = pc
+            .store_checkpoints_for_adapter_with_draft(
+                None,
+                &prompt,
+                &generated,
+                crate::decode::FinishReason::MaxTokens,
+                &live,
+                &[],
+                Vec::new(),
+                &[],
+                &[snap],
+                None,
+            )
+            .unwrap();
+        assert!(outcome.captured_bytes > 0);
+        assert_eq!(pc.resident_bytes(), base_bytes + snap_bytes);
+
+        // Exact match on continuation prompt (`reused == 6`): restores full 6-row snapshot.
+        let mut restore_exact = ContiguousKvCache::new(1);
+        let exact_out = pc
+            .restore_with_diagnostic_for_adapter_with_draft(
+                None,
+                &mut restore_exact,
+                &[10, 20, 30, 40, 50, 60, 70],
+                false,
+                Some(&id_a),
+            )
+            .unwrap();
+        let exact_r = exact_out.restored.expect("exact hit");
+        assert_eq!(exact_r.reused, 6);
+        let exact_bd = exact_r
+            .block_draft
+            .expect("Kv restore must return co-cached block_draft on exact hit");
+        assert_eq!(exact_bd.next_position(), 6);
+        assert_eq!(exact_bd.rows(), 6);
+
+        // Prefix hit on repeated prompt (`reused == 3`): slices `[0..3]` cleanly!
+        let mut restore_prefix = ContiguousKvCache::new(1);
+        let prefix_out = pc
+            .restore_with_diagnostic_for_adapter_with_draft(
+                None,
+                &mut restore_prefix,
+                &prompt,
+                false,
+                Some(&id_a),
+            )
+            .unwrap();
+        let prefix_r = prefix_out.restored.expect("prefix hit");
+        assert_eq!(prefix_r.reused, 3);
+        let prefix_bd = prefix_r
+            .block_draft
+            .expect("Kv restore must slice complete block_draft to reused len");
+        assert_eq!(prefix_bd.next_position(), 3);
+        assert_eq!(prefix_bd.rows(), 3);
+
+        // Wrong draft identity -> `block_draft` is `None` while KV still restores.
+        let mut restore_wrong_id = ContiguousKvCache::new(1);
+        let wrong_out = pc
+            .restore_with_diagnostic_for_adapter_with_draft(
+                None,
+                &mut restore_wrong_id,
+                &prompt,
+                false,
+                Some(&id_b),
+            )
+            .unwrap();
+        let wrong_r = wrong_out.restored.expect("KV hit even on draft mismatch");
+        assert_eq!(wrong_r.reused, 3);
+        assert!(wrong_r.block_draft.is_none());
+
+        // Window-evicted snapshot (`rows = 4 < next = 6`): exact match at 6 works, earlier slice
+        // at 3 returns `None` rather than serving truncated history.
+        let evicted = BlockDraftPrefixSnapshot::dummy_for_test(id_a, 2, 2, 4, 4, 6);
+        assert!(evicted.slice_to(6).unwrap().is_some());
+        assert!(evicted.slice_to(3).unwrap().is_none());
     }
 }

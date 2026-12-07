@@ -21,6 +21,7 @@ pub mod block_draft;
 pub mod cancel;
 pub mod continuous;
 pub mod engine;
+pub mod gemma4_batch;
 pub mod graph;
 pub mod prefix;
 pub mod proposers;
@@ -31,8 +32,11 @@ pub mod step;
 pub mod step_profile;
 pub mod stream;
 
-pub use batch::{generate_batch, BatchRequest};
-pub use block_draft::{BlockDraftProposer, TappedQwen35};
+pub use batch::{
+    generate_batch, generate_embeds_batch, generate_embeds_batch_with_cancels, BatchRequest,
+    BatchedEmbedsOutcome, EmbedsBatchRequest,
+};
+pub use block_draft::{BlockDraftProposer, TappedCausalLm, TappedQwen35};
 pub use cancel::CancelFlag;
 pub use continuous::{
     generate_continuous, generate_continuous_qwen35, generate_continuous_qwen35_speculative,
@@ -44,6 +48,7 @@ pub use engine::{
     DraftSample, DraftSampler, Drafts, NoProposer, Proposal, ProposeContext, Proposer,
     RewindableConstraintMask, SpeculativePrompt, SpeculativeRun, TokenSampler,
 };
+pub use gemma4_batch::{generate_gemma4_speculative_batch, BatchedGemma4SpeculativeOutcome};
 pub use graph::{
     cuda_graphs_default_for, cuda_graphs_enabled, cuda_graphs_scope, graph_param_cache_load_bytes,
     graph_tally, graph_workspace_admission_bytes, graph_workspace_admission_bytes_with_hidden_row,
@@ -56,7 +61,9 @@ pub use prefix::{
     PrefixEntry, PrefixPrefill, PrefixRestoreOutcome, PrefixSnapshot, PrefixStats,
     PrefixStoreOutcome, Restored,
 };
-pub use proposers::{DraftModelProposer, MtpBoundary, MtpProposer, NgramProposer};
+pub use proposers::{
+    DraftModelProposer, Gemma4AssistantProposer, MtpBoundary, MtpProposer, NgramProposer,
+};
 pub use record::{
     CountingDecode, DecodePath, DecodeRecord, RequestSpan, SamplerTelemetry, SpanCounters,
 };

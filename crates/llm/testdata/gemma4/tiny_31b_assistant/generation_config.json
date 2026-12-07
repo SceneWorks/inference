@@ -1,0 +1,13 @@
+{
+  "bos_token_id": 2,
+  "do_sample": false,
+  "eos_token_id": [
+    1,
+    106,
+    50
+  ],
+  "is_assistant": true,
+  "num_assistant_tokens": 4,
+  "num_assistant_tokens_schedule": "constant",
+  "pad_token_id": 0
+}

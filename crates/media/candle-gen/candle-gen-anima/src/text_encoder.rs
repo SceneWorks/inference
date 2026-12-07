@@ -108,6 +108,7 @@ impl AnimaQwen3 {
             yarn: None,
             mrope_section: None,
             gemma4: None,
+            stored_overrides: Default::default(),
         };
         let policy = TapPolicy::final_hidden();
         let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.n_layers)

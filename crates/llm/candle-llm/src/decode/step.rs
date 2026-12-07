@@ -477,6 +477,15 @@ pub trait StepModel {
         let _ = (cache, tree, bucket, is_graph_replay);
         Err(Error::Unsupported(TREE_MODEL_UNSUPPORTED.into()))
     }
+
+    /// Capture Gemma 4 shared donor KV tensors (`sliding_attention` + `full_attention`) when a
+    /// `Gemma4Assistant` proposer is active.
+    fn shared_kv(
+        &self,
+        _cache: &Self::Cache,
+    ) -> Result<Option<crate::models::gemma4_assistant::Gemma4SharedKv>> {
+        Ok(None)
+    }
 }
 
 /// Why a model without a tree forward verifies linearly (feature SW-F328).

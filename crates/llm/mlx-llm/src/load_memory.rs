@@ -421,21 +421,26 @@ impl SnapshotFacts {
     pub(crate) fn required(&self, quant: Option<QuantSpec>) -> Result<u64> {
         let cell = LoadCell::of(&self.config, &self.headers, quant);
         let main = self.main_verified_arrays(&cell)?;
-        // The published Qwen4 checkpoint is 68 GiB beside its lookup table, so the two-copy floor
-        // refuses it on the Macs that hold it. It loads in the Qwen3.5 decoder's materialize-at-load
-        // order, whose bound counts every array of every tier. A source with a codec of its own is
-        // outside that bound here as it is for the other families.
+        // The published Qwen4 checkpoint is 68 GiB beside its lookup table, and Gemma 4 31B BF16
+        // is 58.3 GiB, so the two-copy floor refuses both on the 128 GiB Macs that hold them. Both
+        // load in materialize-at-load order, whose bound counts every array of every tier. A source
+        // with a codec of its own is outside that bound here as it is for the other families.
         let qwen4 =
             cell.conversion.is_some() && matches!(Qwen4Moe::from_config(&self.config), Ok(Some(_)));
-        let arrays = if qwen4 || cell.is_in(MATERIALIZED_VERIFIED) {
+        let gemma4 = cell.conversion.is_some()
+            && matches!(
+                core_llm::model_config::Architecture::from_config(&self.config),
+                Ok(core_llm::model_config::Architecture::Gemma4)
+            );
+        let arrays = if qwen4 || gemma4 || cell.is_in(MATERIALIZED_VERIFIED) {
             let is_qwen35 = qwen4
                 || matches!(
                     cell.model_type.as_str(),
                     "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
                 );
-            // A Qwen4 load that quantizes stores the embedding and the LM head at 8 bits.
+            // Qwen4 and Gemma 4 loads that quantize store the embedding and the LM head at 8 bits.
             let vocabulary = quant
-                .filter(|_| qwen4)
+                .filter(|_| qwen4 || gemma4)
                 .map(|spec| QuantSpec { bits: 8, ..spec });
             let materialized = materialized_bound_for(&self.headers, quant, vocabulary, is_qwen35)?;
             main.map_or(materialized, |main| main.min(materialized))
@@ -467,8 +472,10 @@ impl SnapshotFacts {
         let mut extra = 0u64;
         for header in &self.headers {
             for t in header_tensors(header)? {
-                let vision =
-                    t.name.starts_with("model.visual.") || t.name.starts_with("vision_tower.");
+                let vision = t.name.starts_with("model.visual.")
+                    || t.name.starts_with("vision_tower.")
+                    || t.name.starts_with("model.vision_tower.")
+                    || t.name.starts_with("model.embed_vision.");
                 let mut add = |bytes: u64| -> Result<()> {
                     extra = extra.checked_add(bytes).ok_or_else(overflow)?;
                     Ok(())
@@ -945,7 +952,10 @@ fn tensor_derived(t: &HeaderTensor<'_>, quant: Option<QuantSpec>) -> Result<u64>
     let (name, dtype, shape, elements, stored) = (t.name, t.dtype, &t.shape, t.elements, t.stored);
     let bf16 = elements.checked_mul(2).ok_or_else(overflow)?;
     let float = t.float();
-    let vision = name.starts_with("model.visual.") || name.starts_with("vision_tower.");
+    let vision = name.starts_with("model.visual.")
+        || name.starts_with("vision_tower.")
+        || name.starts_with("model.vision_tower.")
+        || name.starts_with("model.embed_vision.");
     // The stored buffer itself (payload) is page-rounded too.
     add(0)?;
     // The load-boundary checksum widens a byte view to u32 when the size is not word-aligned.
@@ -1085,8 +1095,9 @@ fn media_tensor(name: &str) -> bool {
 /// the MoE router and shared-expert gate, Qwen3.5's per-head decay / delta-strength inputs, and the
 /// small matrices Qwen4 adds (stream mixers, attention index, lookup projections).
 /// (Embeddings and the LM head are excluded by name below; conv kernels by their width.)
-const NEVER_QUANTIZED: [&str; 10] = [
+const NEVER_QUANTIZED: [&str; 11] = [
     ".mlp.gate.weight",
+    ".router.proj.weight",
     "shared_expert_gate.weight",
     "linear_attn.in_proj_a.weight",
     "linear_attn.in_proj_b.weight",
@@ -1549,7 +1560,10 @@ mod tests {
                 let shape = info["shape"].as_array().unwrap();
                 let n: u64 = shape.iter().map(|v| v.as_u64().unwrap()).product();
                 let dtype = info["dtype"].as_str().unwrap();
-                let vision = name.starts_with("model.visual.") || name.starts_with("vision_tower.");
+                let vision = name.starts_with("model.visual.")
+                    || name.starts_with("vision_tower.")
+                    || name.starts_with("model.vision_tower.")
+                    || name.starts_with("model.embed_vision.");
                 if !vision && matches!(dtype, "F32" | "F16" | "F64") {
                     extra += 2 * n;
                 }
@@ -1778,11 +1792,10 @@ mod tests {
     /// architectures with no measured peak.
     #[test]
     fn unverified_loads_keep_the_two_copy_bound() {
-        let cases: [(Value, Tensors, Option<core_llm::Quantize>); 9] = [
+        let cases: [(Value, Tensors, Option<core_llm::Quantize>); 8] = [
             (json!({"model_type": "phi3"}), dense("model"), None),
             (json!({"model_type": "glm4"}), dense("model"), None),
             (json!({"model_type": "deepseek_v2"}), dense("model"), None),
-            (json!({"model_type": "gemma4"}), dense("model"), None),
             (json!({"model_type": "other"}), dense("model"), None),
             (
                 json!({"model_type": "qwen3_vl"}),
@@ -2949,5 +2962,281 @@ mod tests {
             adapted_bytes,
             "pre-validated path must reuse ValidatedLlmAdapter without re-reading/re-hashing disk"
         );
+    }
+
+    /// SW-7410 AC2 + E8/E9 (MLX): Gemma 4 31B and 26B-A4B load admission prices `q4`, `q8`, and
+    /// `bf16` tiers build-agnostically (Google == huihui-ai), recognizes prepared `Conversion::Stored`
+    /// tiers (`q4 < q8 < bf16`), and never charges load-time quantization for `model.vision_tower.*`
+    /// or `model.embed_vision.*`.
+    #[test]
+    fn gemma4_q4_q8_bf16_tier_and_vision_admission_are_build_agnostic_and_ordered() {
+        let testdata = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/gemma4"));
+        let make_header = |is_moe: bool, tier_bits: Option<i32>| -> Value {
+            let mut obj = serde_json::Map::new();
+            let vocab = 262_144usize;
+            let hidden = if is_moe { 2816usize } else { 5376usize };
+            let inter = if is_moe { 2112usize } else { 21_504usize };
+            fn insert_tensor(
+                obj: &mut serde_json::Map<String, Value>,
+                name: &str,
+                dtype: &str,
+                shape: Vec<usize>,
+            ) {
+                obj.insert(name.to_string(), json!({ "dtype": dtype, "shape": shape }));
+            }
+            fn insert_matrix(
+                obj: &mut serde_json::Map<String, Value>,
+                base: &str,
+                rows: usize,
+                cols: usize,
+                bits: Option<i32>,
+            ) {
+                match bits {
+                    None => insert_tensor(obj, &format!("{base}.weight"), "BF16", vec![rows, cols]),
+                    Some(b) => {
+                        insert_tensor(
+                            obj,
+                            &format!("{base}.weight"),
+                            "U32",
+                            vec![rows, cols * b as usize / 32],
+                        );
+                        insert_tensor(
+                            obj,
+                            &format!("{base}.scales"),
+                            "BF16",
+                            vec![rows, cols / 64],
+                        );
+                        insert_tensor(
+                            obj,
+                            &format!("{base}.biases"),
+                            "BF16",
+                            vec![rows, cols / 64],
+                        );
+                    }
+                }
+            }
+            // Vocabulary: 8-bit in both q4 and q8, BF16 in bf16 tier.
+            insert_matrix(
+                &mut obj,
+                "model.language_model.embed_tokens",
+                vocab,
+                hidden,
+                tier_bits.map(|_| 8),
+            );
+            // Vision encoder & projector: BF16 in EVERY tier.
+            insert_tensor(
+                &mut obj,
+                "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight",
+                "BF16",
+                vec![1152, 1152],
+            );
+            insert_tensor(
+                &mut obj,
+                "model.vision_tower.encoder.layers.0.mlp.gate_proj.linear.weight",
+                "BF16",
+                vec![4304, 1152],
+            );
+            insert_tensor(
+                &mut obj,
+                "model.embed_vision.embedding_projection.weight",
+                "BF16",
+                vec![hidden, 1152],
+            );
+            // Dense norms / scalars / routers in EVERY tier.
+            insert_tensor(
+                &mut obj,
+                "model.language_model.layers.0.input_layernorm.weight",
+                "BF16",
+                vec![hidden],
+            );
+            insert_tensor(
+                &mut obj,
+                "model.language_model.layers.0.layer_scalar",
+                "BF16",
+                vec![1],
+            );
+            if is_moe {
+                insert_tensor(
+                    &mut obj,
+                    "model.language_model.layers.0.router.proj.weight",
+                    "BF16",
+                    vec![128, hidden],
+                );
+                insert_tensor(
+                    &mut obj,
+                    "model.language_model.layers.0.router.scale",
+                    "BF16",
+                    vec![hidden],
+                );
+                insert_tensor(
+                    &mut obj,
+                    "model.language_model.layers.0.router.per_expert_scale",
+                    "BF16",
+                    vec![128],
+                );
+                let mi = 704usize;
+                match tier_bits {
+                    None => {
+                        insert_tensor(
+                            &mut obj,
+                            "model.language_model.layers.0.experts.gate_up_proj",
+                            "BF16",
+                            vec![128, 2 * mi, hidden],
+                        );
+                        insert_tensor(
+                            &mut obj,
+                            "model.language_model.layers.0.experts.down_proj",
+                            "BF16",
+                            vec![128, hidden, mi],
+                        );
+                    }
+                    Some(b) => {
+                        insert_tensor(
+                            &mut obj,
+                            "model.language_model.layers.0.experts.gate_up_proj.weight",
+                            "U32",
+                            vec![128, 2 * mi, hidden * b as usize / 32],
+                        );
+                        insert_tensor(
+                            &mut obj,
+                            "model.language_model.layers.0.experts.gate_up_proj.scales",
+                            "BF16",
+                            vec![128, 2 * mi, hidden / 64],
+                        );
+                        insert_tensor(
+                            &mut obj,
+                            "model.language_model.layers.0.experts.gate_up_proj.biases",
+                            "BF16",
+                            vec![128, 2 * mi, hidden / 64],
+                        );
+                        insert_tensor(
+                            &mut obj,
+                            "model.language_model.layers.0.experts.down_proj.weight",
+                            "U32",
+                            vec![128, hidden, mi * b as usize / 32],
+                        );
+                        insert_tensor(
+                            &mut obj,
+                            "model.language_model.layers.0.experts.down_proj.scales",
+                            "BF16",
+                            vec![128, hidden, mi / 64],
+                        );
+                        insert_tensor(
+                            &mut obj,
+                            "model.language_model.layers.0.experts.down_proj.biases",
+                            "BF16",
+                            vec![128, hidden, mi / 64],
+                        );
+                    }
+                }
+            }
+            insert_matrix(
+                &mut obj,
+                "model.language_model.layers.0.self_attn.q_proj",
+                hidden,
+                hidden,
+                tier_bits,
+            );
+            insert_matrix(
+                &mut obj,
+                "model.language_model.layers.0.mlp.gate_proj",
+                inter,
+                hidden,
+                tier_bits,
+            );
+            insert_matrix(
+                &mut obj,
+                "model.language_model.layers.0.mlp.down_proj",
+                hidden,
+                inter,
+                tier_bits,
+            );
+            Value::Object(obj)
+        };
+
+        for (is_moe, google_file, huihui_file) in [
+            (false, "google_31b_config.json", "huihui_31b_config.json"),
+            (true, "google_26b_config.json", "huihui_26b_config.json"),
+        ] {
+            let g_cfg: Value =
+                serde_json::from_str(&std::fs::read_to_string(testdata.join(google_file)).unwrap())
+                    .unwrap();
+            let h_cfg: Value =
+                serde_json::from_str(&std::fs::read_to_string(testdata.join(huihui_file)).unwrap())
+                    .unwrap();
+
+            let mut tier_reqs = Vec::new();
+            for bits in [Some(4), Some(8), None] {
+                let hdr = make_header(is_moe, bits);
+                let cell = LoadCell::of(&g_cfg, std::slice::from_ref(&hdr), None);
+                let expected_dtype = if !is_moe && bits.is_some() {
+                    "mixed"
+                } else {
+                    "BF16"
+                };
+                assert_eq!(cell.dtype, expected_dtype);
+                assert_eq!(
+                    cell.conversion,
+                    Some(if bits.is_some() {
+                        Conversion::Stored
+                    } else {
+                        Conversion::Dense
+                    })
+                );
+
+                // Vision tower stays dense even if load-time Q4 is queried.
+                let derived_dense = derived_bytes(std::slice::from_ref(&hdr), None).unwrap();
+                let payload: u64 = header_tensors(&hdr).unwrap().iter().map(|t| t.stored).sum();
+                let make_facts = |cfg: Value| SnapshotFacts {
+                    config: cfg,
+                    headers: vec![hdr.clone()],
+                    payload,
+                    tokenizer_bytes: 1_048_576,
+                    source_load_extra: 0,
+                };
+                let g_req = make_facts(g_cfg.clone()).required(None).unwrap();
+                let h_req = make_facts(h_cfg.clone()).required(None).unwrap();
+                assert_eq!(
+                    g_req, h_req,
+                    "Google and huihui configs must price identically"
+                );
+                // Gemma 4 loads in materialize-at-load order (like Qwen4), so its charge matches
+                // `materialized_bound_for` + host and stays well below the unprobed 2x payload
+                // floor (allowing 31B BF16 58.3 GiB to load on 128 GiB Macs).
+                let expected_materialized =
+                    materialized_bound_for(std::slice::from_ref(&hdr), None, None, false).unwrap()
+                        + make_facts(g_cfg.clone()).host().unwrap();
+                assert_eq!(g_req, expected_materialized);
+                assert!(g_req >= payload && derived_dense < payload * 2);
+                if bits.is_none() {
+                    // Check vision q_proj is not charged load-time quantization in tensor_derived.
+                    let tensors = header_tensors(&hdr).unwrap();
+                    let vis_t = tensors
+                        .iter()
+                        .find(|t| t.name.contains("vision_tower"))
+                        .unwrap();
+                    let ev_t = tensors
+                        .iter()
+                        .find(|t| t.name.contains("embed_vision"))
+                        .unwrap();
+                    assert_eq!(
+                        tensor_derived(vis_t, Some(QuantSpec::q4())).unwrap(),
+                        tensor_derived(vis_t, None).unwrap()
+                    );
+                    assert_eq!(
+                        tensor_derived(ev_t, Some(QuantSpec::q4())).unwrap(),
+                        tensor_derived(ev_t, None).unwrap()
+                    );
+                }
+                tier_reqs.push(g_req);
+            }
+            assert!(
+                tier_reqs[0] < tier_reqs[1] && tier_reqs[1] < tier_reqs[2],
+                "Gemma 4 (moe={is_moe}) must strictly order q4 ({}) < q8 ({}) < bf16 ({})",
+                tier_reqs[0],
+                tier_reqs[1],
+                tier_reqs[2]
+            );
+        }
     }
 }

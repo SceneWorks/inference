@@ -98,6 +98,7 @@ impl ChatGlmConfig {
             yarn: None,
             mrope_section: None,
             gemma4: None,
+            quantization_overrides: Default::default(),
             activation_role: ActivationRole::default(),
         }
     }

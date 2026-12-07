@@ -469,7 +469,220 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
                  52.8/51.3 — against MTP 1.23/1.19 decode (at the bf16 default depth it lost: \
                  41.6/39.3, run 47469334148)",
     },
+    // Gemma 4 31B dense (SW-7413 / SW-7416): per-(backend, tier) decisions between RedHat's
+    // DFlash2 and Google's assistant (`GEMMA4_31B_DRAFT_PREFERENCES`).
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
+        reason: "SW-7416 AT3 CUDA (run 47725828253, RTX PRO 6000): assistant-31b 42.8 tok/s \
+                 (2.12x vs plain 20.2) beats DFlash2 39.9 tok/s (1.98x, auto 34.5)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
+        reason: "SW-7416 AT3 CUDA (run 47724507351, RTX PRO 6000): assistant-31b 52.5 tok/s \
+                 (1.82x vs plain 28.9) beats DFlash2 18.2 cold / 47.2 auto",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q4",
+        prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
+        reason: "SW-7416 AT3 CUDA (run 47722813402, RTX PRO 6000): assistant-31b 55.9 tok/s \
+                 (auto 59.3, 1.14x vs plain 52.0) wins with zero cold JIT over DFlash2 26.7 cold / \
+                 62.7 warm",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "nvfp4",
+        prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on NVFP4 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
+        reason: "SW-7416 AT3 MLX (run 47739196379, Apple M3 Ultra): assistant-31b 11.4 tok/s \
+                 (1.51x vs plain 7.6) beats DFlash2 9.2 tok/s (1.22x)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q8",
+        prefer: true,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
+        reason: "SW-7416 AT3 MLX (run 47739189445, Apple M3 Ultra): DFlash2 22.0 tok/s \
+                 (1.53x vs plain 14.4) beats assistant-31b 20.2 tok/s (1.41x)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "q4",
+        prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
+        reason: "SW-7416 AT3 MLX (run 47739182817, Apple M3 Ultra): assistant-31b 29.1 tok/s \
+                 (1.21x vs plain 24.0) beats DFlash2 28.2 tok/s (1.17x)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCpu,
+        family: crate::BlockDraftFamily::Gemma4,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: false,
+        verify: crate::SpeculativeVerify::Linear,
+        draft_lm_head_quantize: None,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
 ];
+
+/// Measured (or default, pre-SW-7416) `Speculative::Auto` preference between Google's KV-shared
+/// assistant (`DraftModel`) and RedHat's DFlash2 (`BlockDraft`) for dense Gemma 4 31B on one
+/// `(backend, tier)` (SW-7413 AC2). Keyed purely by backend and resident quantization tier — no
+/// vendor/org coupling (E9: Google's 31B and huihui-ai's 31B share the exact same lookup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gemma4DraftPreference {
+    /// The decode backend.
+    pub backend: crate::DecodeBackend,
+    /// The target's resident tier (`"bf16"`, `"f32"`, `"q8"`, `"q4"`, `"nvfp4"`).
+    pub tier: &'static str,
+    /// Preferred proposer when both assistant (`DraftModel`) and DFlash2 (`BlockDraft`) are
+    /// resident and admitted.
+    pub preferred: crate::SpeculativeProposer,
+    /// Measured or default rationale (updated from SW-7416 real-weight sweeps).
+    pub reason: &'static str,
+}
+
+/// Per-(backend, tier) preference table for Gemma 4 31B dual-draft `Speculative::Auto` selection
+/// (SW-7413 AC2). When only one draft is installed or the preferred draft is withheld by request
+/// memory admission / context fit, `resolve_auto_candidates` automatically falls back to the
+/// other installed draft, then prompt lookup, then plain decoding.
+pub const GEMMA4_31B_DRAFT_PREFERENCES: &[Gemma4DraftPreference] = &[
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCuda,
+        tier: "bf16",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7416 AT3 CUDA (run 47725828253, RTX PRO 6000): assistant-31b 42.8 tok/s \
+                 (2.12x vs plain 20.2) beats DFlash2 39.9 tok/s (1.98x, auto 34.5)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCuda,
+        tier: "q8",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7416 AT3 CUDA (run 47724507351, RTX PRO 6000): assistant-31b 52.5 tok/s \
+                 (1.82x vs plain 28.9) beats DFlash2 18.2 cold / 47.2 auto",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCuda,
+        tier: "q4",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7416 AT3 CUDA (run 47722813402, RTX PRO 6000): assistant-31b 55.9 tok/s \
+                 (auto 59.3, 1.14x vs plain 52.0) wins with zero cold JIT over DFlash2 26.7 cold / \
+                 62.7 warm",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCuda,
+        tier: "nvfp4",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on NVFP4 CUDA \
+                 (SW-7416 real-weight sweep pending)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::Mlx,
+        tier: "bf16",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7416 AT3 MLX (run 47739196379, Apple M3 Ultra): assistant-31b 11.4 tok/s \
+                 (1.51x vs plain 7.6) beats DFlash2 9.2 tok/s (1.22x)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::Mlx,
+        tier: "q8",
+        preferred: crate::SpeculativeProposer::BlockDraft,
+        reason: "SW-7416 AT3 MLX (run 47739189445, Apple M3 Ultra): DFlash2 22.0 tok/s \
+                 (1.53x vs plain 14.4) beats assistant-31b 20.2 tok/s (1.41x)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::Mlx,
+        tier: "q4",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7416 AT3 MLX (run 47739182817, Apple M3 Ultra): assistant-31b 29.1 tok/s \
+                 (1.21x vs plain 24.0) beats DFlash2 28.2 tok/s (1.17x)",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCpu,
+        tier: "f32",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCpu,
+        tier: "bf16",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCpu,
+        tier: "q8",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
+    Gemma4DraftPreference {
+        backend: crate::DecodeBackend::CandleCpu,
+        tier: "q4",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7413 default: compact KV-shared assistant preferred on Candle CPU",
+    },
+];
+
+/// Look up the Gemma 4 31B dual-draft preference row for `(backend, tier)`.
+pub fn gemma4_31b_draft_preference(
+    backend: crate::DecodeBackend,
+    tier: &str,
+) -> Option<&'static Gemma4DraftPreference> {
+    GEMMA4_31B_DRAFT_PREFERENCES
+        .iter()
+        .find(|row| row.backend == backend && row.tier == tier)
+}
+
+/// Preferred proposer (`BlockDraft` vs `DraftModel`) for Gemma 4 31B under `Speculative::Auto`
+/// on `backend` at `resident` quantization tier. Falls back to `DraftModel` for any unrecorded
+/// `(backend, tier)` pair.
+pub fn gemma4_31b_preferred_proposer(
+    backend: crate::DecodeBackend,
+    resident: ResidentQuantization,
+) -> crate::SpeculativeProposer {
+    let tier = match (backend, resident) {
+        (crate::DecodeBackend::CandleCpu, ResidentQuantization::Dense) => Some("f32"),
+        (_, r) => auto_block_draft_tier(r),
+    };
+    tier.and_then(|t| gemma4_31b_draft_preference(backend, t))
+        .map_or(crate::SpeculativeProposer::DraftModel, |row| row.preferred)
+}
 
 /// The recorded decision for `backend`, `family`, `format` and `tier`, or `None` (not measured — `auto` keeps
 /// its MTP-then-prompt-lookup order).
@@ -1837,6 +2050,23 @@ fn weight_of(candidates: &[(i32, f32)], token: i32) -> f32 {
         .find(|&&(t, _)| t == token)
         .map(|&(_, w)| w)
         .unwrap_or(0.0)
+}
+
+/// Provable tight upper bound on physical generation KV columns appended across all verify rounds
+/// of a left-padded batched Gemma 4 speculative decode (excluding the transient `draft_depth`
+/// overshoot before the final `cache.truncate`).
+///
+/// In each round `r`, `max_kept_r = max_{active i} k_{i,r} <= sum_{active i} k_{i,r}`, so
+/// `sum_r max_kept_r <= sum_i g_i`. At the same time, every active lane advances by at least
+/// 1 token per round, so there are at most `max_i g_i` rounds of at most `1 + draft_depth`
+/// columns each: `sum_r max_kept_r <= max_gen * (1 + draft_depth)`.
+pub fn gemma4_speculative_batch_physical_gen_cap(max_new_tokens: &[u32], draft_depth: u32) -> u64 {
+    let sum_g: u64 = max_new_tokens
+        .iter()
+        .fold(0u64, |acc, &g| acc.saturating_add(u64::from(g)));
+    let max_g: u64 = max_new_tokens.iter().copied().max().unwrap_or(0).into();
+    let round_cap = max_g.saturating_mul(1u64.saturating_add(u64::from(draft_depth)));
+    sum_g.min(round_cap)
 }
 
 pub mod adaptive;

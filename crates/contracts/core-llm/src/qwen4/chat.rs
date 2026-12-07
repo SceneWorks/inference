@@ -197,20 +197,30 @@ impl Prompt {
         temporal_patch_size: usize,
     ) -> Result<()> {
         self.control("<think>");
-        self.data(reasoning.unwrap_or_default().trim_matches(is_python_space));
+        self.data(
+            reasoning
+                .unwrap_or_default()
+                .trim_matches(crate::template::is_python_space),
+        );
         self.control("</think>");
 
         let mut answer = Prompt(Vec::new());
         answer.content(&message.content, temporal_patch_size)?;
         let mut answer = answer.0;
         for segment in answer.iter_mut().take_while(|s| !s.control) {
-            segment.text = segment.text.trim_start_matches(is_python_space).to_owned();
+            segment.text = segment
+                .text
+                .trim_start_matches(crate::template::is_python_space)
+                .to_owned();
             if !segment.text.is_empty() {
                 break;
             }
         }
         for segment in answer.iter_mut().rev().take_while(|s| !s.control) {
-            segment.text = segment.text.trim_end_matches(is_python_space).to_owned();
+            segment.text = segment
+                .text
+                .trim_end_matches(crate::template::is_python_space)
+                .to_owned();
             if !segment.text.is_empty() {
                 break;
             }
@@ -265,11 +275,6 @@ impl Prompt {
     }
 }
 
-/// What Python's `str.strip` removes: Unicode whitespace plus the four ASCII separators.
-fn is_python_space(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
-}
-
 /// `json.dumps(value, ensure_ascii=False)`.
 fn python_json(value: &Value) -> Result<String> {
     let mut out = Vec::new();
@@ -307,16 +312,8 @@ impl serde_json::ser::Formatter for PythonJson {
 
     /// `repr(float)`: the shortest digits that round-trip, in exponent form outside `1e-4..1e16`.
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        let scientific = format!("{value:e}");
-        let (digits, exponent) = scientific.split_once('e').expect("exponent form");
-        let exponent: i32 = exponent.parse().expect("exponent");
-        if value != 0.0 && !(-4..16).contains(&exponent) {
-            let sign = if exponent < 0 { '-' } else { '+' };
-            write!(writer, "{digits}e{sign}{:02}", exponent.abs())
-        } else if value.fract() == 0.0 {
-            write!(writer, "{value:.1}")
-        } else {
-            write!(writer, "{value}")
-        }
+        let mut s = String::new();
+        crate::template::format_python_f64(&mut s, value);
+        writer.write_all(s.as_bytes())
     }
 }

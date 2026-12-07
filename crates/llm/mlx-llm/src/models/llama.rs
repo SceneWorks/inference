@@ -63,7 +63,10 @@ use crate::primitives::attention::{
     sdpa_capped, sliding_bidirectional_mask, sliding_causal_mask, AttnMask, SDPA_EVAL_GROUP_QLEN,
 };
 use crate::primitives::kv_cache::{KvCache, PackedAttentionMask, PackedCacheEvidence};
-use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
+use crate::primitives::moe::{
+    GateUp as MoeGateUp, GateUpActivation, Gemma4Moe, Gemma4RouterTrace, MoeRouting, SparseMoe,
+    SwiGlu, SwitchLinear,
+};
 use crate::primitives::nn::{embed, gelu_tanh, rms_norm, rms_norm_unscaled, silu, soft_cap};
 use crate::primitives::paged_packed_kv::paged_attention_batch;
 use crate::primitives::projection::{
@@ -902,7 +905,7 @@ impl CausalLm {
                     scales,
                     biases,
                     Some(cfg.hidden_size),
-                    cfg.quantization,
+                    cfg.tensor_quant(embed_key, cfg.quantization),
                 )?;
                 TokenEmbedding::Quantized {
                     inner: QuantizedEmbedding::from_quantized(
@@ -948,7 +951,7 @@ impl CausalLm {
                     scales,
                     biases,
                     Some(cfg.hidden_size),
-                    cfg.quantization,
+                    cfg.tensor_quant(head_key, cfg.quantization),
                 )?;
                 Some(Projection::from_quantized(
                     weight.clone(),
@@ -1345,7 +1348,24 @@ impl CausalLm {
 
     /// Whether the decoder holds native or affine quantized projections.
     pub fn is_quantized(&self) -> bool {
-        self.native_projections || self.resident_quant().is_some()
+        self.native_projections
+            || self.resident_quant().is_some()
+            || match &self.stack {
+                Stack::Resident(layers) => layers.iter().any(LlamaLayer::has_quantized_projections),
+                Stack::Sequential(_) => false,
+            }
+    }
+
+    /// Inspect each resident Gemma 4 MoE layer's routed expert banks (`(&GateUp, &SwitchLinear)`).
+    pub fn gemma4_moe_banks(&self) -> Result<Vec<(&MoeGateUp, &SwitchLinear)>> {
+        let layers = self.resident_layers()?;
+        Ok(layers
+            .iter()
+            .filter_map(|layer| match &layer.ffn {
+                Ffn::Gemma4Moe(g4) => Some((g4.moe.gate_up(), g4.moe.down())),
+                _ => None,
+            })
+            .collect())
     }
 
     /// The affine spec the quantized projections hold — the snapshot's stored one, which its
@@ -1535,14 +1555,51 @@ impl CausalLm {
 
     /// Embed token ids `[batch, seq]` → `[batch, seq, hidden]` (bf16). Gemma scales by √hidden.
     pub fn embed(&self, input_ids: &Array) -> Result<Array> {
-        let e = self
-            .embed_tokens
-            .forward(input_ids)?
-            .as_dtype(self.compute_dtype)?;
+        let e = self.embed_raw(input_ids)?;
         match self.embed_scale {
             Some(s) => Ok(multiply(&e, &Array::from_f32(s).as_dtype(e.dtype())?)?),
             None => Ok(e),
         }
+    }
+
+    /// Raw unscaled token embeddings `[batch, seq]` → `[batch, seq, hidden]` (no Gemma `√hidden`
+    /// scaling). RedHat's Gemma 4 DFlash2 block draft consumes raw `embed_tokens.weight`.
+    pub fn embed_raw(&self, input_ids: &Array) -> Result<Array> {
+        Ok(self
+            .embed_tokens
+            .forward(input_ids)?
+            .as_dtype(self.compute_dtype)?)
+    }
+
+    /// Project already-normalized hidden rows `[.., hidden]` through `lm_head` WITHOUT applying
+    /// `final_logit_softcapping`. RedHat's Gemma 4 DFlash2 draft computes unary logits from the
+    /// raw linear projection.
+    pub fn lm_head_raw(&self, normed_rows: &Array) -> Result<Array> {
+        let lm_head = self.require_lm_head()?;
+        if self.upcast_projections {
+            lm_head.forward_upcast(normed_rows)
+        } else {
+            lm_head.forward(normed_rows)
+        }
+    }
+
+    /// Gather dense rows of `lm_head` by token id (used by DSpine if ever attached; DFlash2 only
+    /// calls [`Self::lm_head_raw`]).
+    pub fn lm_head_rows(&self, ids: &Array) -> Result<Array> {
+        self.require_lm_head()?.rows(ids)
+    }
+
+    /// Build a quantized draft-only shadow `lm_head` over a dense BF16 `CausalLm` head (respecting
+    /// `tie_word_embeddings`), returning `Ok(None)` when the decoder is already quantized. Target
+    /// verification continues to use the unmodified dense `lm_head` (SW-7353 AC2 / SW-7413).
+    pub(crate) fn build_draft_shadow_lm_head(
+        &self,
+        precision: core_llm::BlockDraftPrecision,
+    ) -> Result<Option<Projection>> {
+        if self.is_quantized() || self.native_projections {
+            return Ok(None);
+        }
+        crate::models::block_draft::build_draft_shadow_lm_head(self.require_lm_head()?, precision)
     }
 
     /// Run a forward step over token ids and return logits for the **last** position only,
@@ -1600,6 +1657,546 @@ impl CausalLm {
         }
         let ropes = self.stack_rope(s, offset)?;
         self.forward_to_last_logits(input_embeds, cache, &ropes, AttnMask::Causal)
+    }
+
+    /// Last non-KV-shared `(sliding_attention, full_attention)` decoder layer indices whose cached
+    /// `(K, V)` states form Gemma 4's `shared_kv_states` for an assistant draft, or `None` when
+    /// this decoder is not a Gemma 4 model.
+    pub fn gemma4_shared_kv_layers(&self) -> Option<(Option<usize>, Option<usize>)> {
+        let g = self.cfg.gemma4.as_ref()?;
+        let first = g.first_kv_shared_layer().unwrap_or(self.cfg.num_layers);
+        let mut sliding = None;
+        let mut full = None;
+        for i in 0..first {
+            match g.layer_type(i) {
+                LayerAttentionType::Sliding => sliding = Some(i),
+                LayerAttentionType::Full => full = Some(i),
+            }
+        }
+        Some((sliding, full))
+    }
+
+    /// Forward `input_ids` and return `(last_normed_hidden: [B, 1, H], last_logits: [B, vocab])`.
+    pub fn decode_hidden_and_last_logits(
+        &self,
+        input_ids: &Array,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<(Array, Array)> {
+        let embeds = self.embed(input_ids)?;
+        let s = embeds.shape()[1];
+        let ropes = self.stack_rope(s, offset)?;
+        self.forward_to_last_hidden_and_logits(&embeds, cache, &ropes, AttnMask::Causal)
+    }
+
+    fn gemma4_sliding_window(&self, fallback: usize) -> isize {
+        self.cfg
+            .gemma4
+            .as_ref()
+            .and_then(|g| g.sliding.sliding_window)
+            .unwrap_or(fallback as i32) as isize
+    }
+
+    /// Build Gemma 4's `[1, 1, s, s]` additive mask for `sliding_attention` layers in
+    /// `self.compute_dtype`: causal OR same contiguous vision span (`block_id >= 0`), intersected
+    /// with the asymmetric sliding window (`q - kv < window`), matching `transformers`
+    /// `create_masks_for_vision_model`.
+    pub fn build_gemma4_vision_sliding_mask(&self, block_ids: &[i32]) -> Result<Array> {
+        let s = block_ids.len();
+        let window = self.gemma4_sliding_window(s);
+        let mut data = vec![f32::NEG_INFINITY; s * s];
+        for q in 0..s {
+            let bq = block_ids[q];
+            let row_base = q * s;
+            for kv in 0..s {
+                let bkv = block_ids[kv];
+                let same_vision = bq >= 0 && bq == bkv;
+                // Matches `transformers` `create_masks_for_vision_model`: unidirectional sliding
+                // window (`q - kv < window`) OR same contiguous vision span, intersected with window.
+                let in_window = (q as isize - kv as isize) < window;
+                if (kv <= q || same_vision) && in_window {
+                    data[row_base + kv] = 0.0;
+                }
+            }
+        }
+        let arr = Array::from_slice(&data, &[1, 1, s as i32, s as i32]);
+        Ok(if arr.dtype() != self.compute_dtype {
+            arr.as_dtype(self.compute_dtype)?
+        } else {
+            arr
+        })
+    }
+
+    /// Build Gemma 4 left-padded batched prefill `(positions, full_mask, sliding_mask)` for a
+    /// mixed batch of multimodal and text sequences. `full_mask` is strictly causal + left-pad;
+    /// `sliding_mask` overlays per-span vision bidirectionality and `sliding_window`. Both masks
+    /// keep the diagonal unmasked on left-padding rows to avoid NaN softmax.
+    pub fn build_gemma4_batched_prefill_masks(
+        &self,
+        seq_lens: &[usize],
+        block_ids_per_row: &[Option<Vec<i32>>],
+    ) -> Result<(Vec<i32>, Array, Array)> {
+        let b = seq_lens.len();
+        if b == 0 || b != block_ids_per_row.len() {
+            return Err(Error::Msg(
+                "build_gemma4_batched_prefill_masks: mismatched batch sizes".into(),
+            ));
+        }
+        let width = *seq_lens.iter().max().unwrap_or(&0);
+        let window = self.gemma4_sliding_window(width);
+        let mut positions = Vec::with_capacity(b * width);
+        let mut full_data = vec![f32::NEG_INFINITY; b * width * width];
+        let mut sliding_data = vec![f32::NEG_INFINITY; b * width * width];
+        for (row, &len) in seq_lens.iter().enumerate() {
+            let pad = width - len;
+            let row_blocks = block_ids_per_row[row].as_deref();
+            if let Some(blks) = row_blocks {
+                if blks.len() != len {
+                    return Err(Error::Msg(format!(
+                        "build_gemma4_batched_prefill_masks: block_ids len {} != seq len {len}",
+                        blks.len()
+                    )));
+                }
+            }
+            for c in 0..width {
+                positions.push(if c < pad { 0 } else { (c - pad) as i32 });
+            }
+            let row_off = row * width * width;
+            for q in 0..width {
+                let bq = if q >= pad {
+                    row_blocks.map_or(-1, |blks| blks[q - pad])
+                } else {
+                    -1
+                };
+                for kv in 0..width {
+                    let ok_full = kv <= q && (kv >= pad || kv == q);
+                    if ok_full {
+                        full_data[row_off + q * width + kv] = 0.0;
+                    }
+                    let ok_sliding = if q < pad {
+                        kv == q
+                    } else if kv < pad {
+                        false
+                    } else {
+                        let bkv = row_blocks.map_or(-1, |blks| blks[kv - pad]);
+                        let same_vision = bq >= 0 && bq == bkv;
+                        // Exact match to `transformers` `create_masks_for_vision_model`:
+                        // `(kv <= q || same_vision) && (q - kv < window)`.
+                        let in_window = (q as isize - kv as isize) < window;
+                        (kv <= q || same_vision) && in_window
+                    };
+                    if ok_sliding {
+                        sliding_data[row_off + q * width + kv] = 0.0;
+                    }
+                }
+            }
+        }
+        let full_mask = Array::from_slice(&full_data, &[b as i32, 1, width as i32, width as i32])
+            .as_dtype(self.compute_dtype)?;
+        let sliding_mask =
+            Array::from_slice(&sliding_data, &[b as i32, 1, width as i32, width as i32])
+                .as_dtype(self.compute_dtype)?;
+        Ok((positions, full_mask, sliding_mask))
+    }
+
+    /// Build per-layer-type `(full_mask, sliding_mask)` `[B, 1, 1, k_len]` for one batched `q_len=1`
+    /// decode step after a left-padded prefill of `prefill_width` + `steps_taken` steps.
+    pub fn build_gemma4_batched_decode_masks(
+        &self,
+        seq_lens: &[usize],
+        prefill_width: usize,
+        steps_taken: usize,
+    ) -> Result<(Array, Array)> {
+        let b = seq_lens.len();
+        let k_len = prefill_width + steps_taken + 1;
+        let q_pos = k_len - 1;
+        let window = self.gemma4_sliding_window(k_len);
+        let mut full_data = vec![f32::NEG_INFINITY; b * k_len];
+        let mut sliding_data = vec![f32::NEG_INFINITY; b * k_len];
+        for (row, &len) in seq_lens.iter().enumerate() {
+            let pad = prefill_width - len;
+            let row_off = row * k_len;
+            for kv in pad..k_len {
+                full_data[row_off + kv] = 0.0;
+                if (q_pos as isize - kv as isize) < window {
+                    sliding_data[row_off + kv] = 0.0;
+                }
+            }
+        }
+        let full_mask = Array::from_slice(&full_data, &[b as i32, 1, 1, k_len as i32])
+            .as_dtype(self.compute_dtype)?;
+        let sliding_mask = Array::from_slice(&sliding_data, &[b as i32, 1, 1, k_len as i32])
+            .as_dtype(self.compute_dtype)?;
+        Ok((full_mask, sliding_mask))
+    }
+
+    /// Multimodal Gemma 4 prefill returning `(taps: [1, kept, layers*H], last_logits: [1, vocab])`
+    /// where `taps` concatenates the pre-final-norm decoder layer outputs at `layers` (0-based),
+    /// keeping at most the last `keep` rows along axis 1 (SW-7413).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_tapped_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        layers: &[usize],
+        keep: Option<usize>,
+    ) -> Result<(Array, Array)> {
+        let s = input_embeds.shape()[1];
+        let (h, taps) = self.gemma4_mm_stack_hidden_tapped(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+            Some((layers, keep)),
+        )?;
+        let taps = taps.ok_or_else(|| {
+            Error::Msg("prefill_tapped_from_embeds_mm: missing tapped rows".into())
+        })?;
+        let last_h = take_last(&h, s)?;
+        let logits = self
+            .project_logits(&last_h)?
+            .reshape(&[1, self.cfg.vocab_size])?;
+        Ok((taps, logits))
+    }
+
+    /// Forward `input_ids` `[batch, seq]` returning `(taps, logits)` where `taps` concatenates
+    /// the pre-final-norm outputs of `layers` (0-based), keeping at most the last `keep` rows
+    /// along axis 1 (SW-7413).
+    pub fn forward_tapped(
+        &self,
+        input_ids: &Array,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        layers: &[usize],
+        keep: Option<usize>,
+        all_logits: bool,
+    ) -> Result<(Array, Array)> {
+        self.require_causal_capable("forward_tapped")?;
+        let embeds = self.embed(input_ids)?;
+        let sh = embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        let ropes = self.stack_rope(s, offset)?;
+        let (h, taps) = self.run_decoder_stack_tapped_with_policy(
+            &embeds,
+            cache,
+            &ropes,
+            StackMaskPolicy::Uniform {
+                mask: AttnMask::Causal,
+                narrowing: MaskNarrowing::Causal,
+            },
+            None,
+            Some((layers, keep)),
+        )?;
+        let taps = taps.ok_or_else(|| Error::Msg("forward_tapped: missing tapped rows".into()))?;
+        let logits = if all_logits {
+            self.project_logits(&h)?
+        } else {
+            let last_h = take_last(&h, s)?;
+            self.project_logits(&last_h)?
+                .reshape(&[b, self.cfg.vocab_size])?
+        };
+        Ok((taps, logits))
+    }
+
+    fn gemma4_mm_stack_hidden(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<Array> {
+        self.gemma4_mm_stack_hidden_tapped(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+            None,
+        )
+        .map(|(h, _)| h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemma4_mm_stack_hidden_tapped(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        taps: Option<(&[usize], Option<usize>)>,
+    ) -> Result<(Array, Option<Array>)> {
+        self.require_causal_capable("decode_logits_from_embeds_mm")?;
+        let sh = input_embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        if b != 1 {
+            return Err(Error::Msg(format!(
+                "decode_logits_from_embeds_mm expects batch 1, got {b}"
+            )));
+        }
+        if input_ids.len() != s as usize {
+            return Err(Error::Msg(format!(
+                "decode_logits_from_embeds_mm: input_ids len {} != embeds seq len {s}",
+                input_ids.len()
+            )));
+        }
+        let ropes = self.stack_rope(s, offset)?;
+        let uses_bidir_vision = self
+            .cfg
+            .gemma4
+            .as_ref()
+            .is_some_and(|g| g.bidirectional == Some(BidirectionalAttention::Vision));
+        let blocks = uses_bidir_vision
+            .then(|| gemma4_vision_block_ids(input_ids, image_token_id, video_token_id))
+            .flatten();
+        if let Some(block_ids) = blocks {
+            if offset != 0 {
+                return Err(Error::Msg(
+                    "decode_logits_from_embeds_mm with vision bidirectional spans requires offset == 0"
+                        .to_string(),
+                ));
+            }
+            let sliding_mask = self.build_gemma4_vision_sliding_mask(&block_ids)?;
+            return self.run_decoder_stack_tapped_with_policy(
+                input_embeds,
+                cache,
+                &ropes,
+                StackMaskPolicy::PerLayerType {
+                    full: AttnMask::Causal,
+                    full_narrowing: MaskNarrowing::Causal,
+                    sliding: AttnMask::Additive(&sliding_mask),
+                    sliding_narrowing: MaskNarrowing::Explicit,
+                },
+                None,
+                taps,
+            );
+        }
+        self.run_decoder_stack_tapped_with_policy(
+            input_embeds,
+            cache,
+            &ropes,
+            StackMaskPolicy::Uniform {
+                mask: AttnMask::Causal,
+                narrowing: MaskNarrowing::Causal,
+            },
+            None,
+            taps,
+        )
+    }
+
+    /// Multimodal Gemma 4 prefill over spliced `input_embeds` `[1, S, hidden]`: keeps
+    /// `full_attention` layers strictly causal and applies per-span bidirectional vision
+    /// attention on `sliding_attention` layers when `use_bidirectional_attention == "vision"`.
+    pub fn decode_logits_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<Array> {
+        self.decode_hidden_and_last_logits_from_embeds_mm(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+        )
+        .map(|(_, logits)| logits)
+    }
+
+    /// Multimodal Gemma 4 prefill returning `(last_normed_hidden: [1, 1, H], last_logits: [1, vocab])`.
+    pub fn decode_hidden_and_last_logits_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<(Array, Array)> {
+        let s = input_embeds.shape()[1];
+        let h = self.gemma4_mm_stack_hidden(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+        )?;
+        let last_h = take_last(&h, s)?;
+        let (normed, logits) = self.project_hidden_and_logits(&last_h)?;
+        Ok((normed, logits.reshape(&[1, self.cfg.vocab_size])?))
+    }
+
+    /// All-position counterpart of [`CausalLm::decode_logits_from_embeds_mm`] (`[1, S, vocab]`).
+    pub fn decode_logits_all_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<Array> {
+        let h = self.gemma4_mm_stack_hidden(
+            input_embeds,
+            input_ids,
+            image_token_id,
+            video_token_id,
+            cache,
+            offset,
+        )?;
+        self.project_logits(&h)
+    }
+
+    /// Run `input_embeds` (`[1, S, hidden]`) through the Gemma 4 / causal decoder from an empty
+    /// cache and project each position's logits in small chunks so large vocabularies (e.g. Gemma
+    /// 4's 262k vocab) never materialize `[1, S, vocab]` all at once.
+    pub(crate) fn each_logits_from_embeds_mm(
+        &self,
+        input_embeds: &Array,
+        input_ids: &[i32],
+        image_token_id: Option<i32>,
+        video_token_id: Option<i32>,
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> Result<()> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        const CHUNK: i32 = 16;
+        let s = input_embeds.shape()[1];
+        let h = {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            let mut cache = self.new_cache();
+            let hidden = self.gemma4_mm_stack_hidden(
+                input_embeds,
+                input_ids,
+                image_token_id,
+                video_token_id,
+                &mut cache,
+                0,
+            )?;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&hidden)?;
+            hidden
+        };
+        let vocab = self.cfg.vocab_size as usize;
+        for start in (0..s).step_by(CHUNK as usize) {
+            let end = s.min(start + CHUNK);
+            let slice = h.try_index((.., start..end, ..))?;
+            let logits = self.project_logits(&slice)?;
+            let flat = crate::primitives::nn::to_f32_host(&logits)?;
+            for row in flat.chunks_exact(vocab) {
+                on_row(row);
+            }
+        }
+        Ok(())
+    }
+
+    fn forward_embeds_masked_split_hidden(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: &Array,
+        sliding_mask: &Array,
+    ) -> Result<Array> {
+        self.require_causal_capable("forward_embeds_masked_split_hidden")?;
+        let sh = input_embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        if positions.len() != (b * s) as usize {
+            return Err(Error::Msg(format!(
+                "forward_embeds_masked_split_hidden: {} positions for a {b}x{s} step",
+                positions.len()
+            )));
+        }
+        let ropes = self.stack_rope_at(positions, b, s)?;
+        self.run_decoder_stack_with_policy(
+            input_embeds,
+            cache,
+            &ropes,
+            StackMaskPolicy::PerLayerType {
+                full: AttnMask::Additive(full_mask),
+                full_narrowing: MaskNarrowing::Explicit,
+                sliding: AttnMask::Additive(sliding_mask),
+                sliding_narrowing: MaskNarrowing::Explicit,
+            },
+        )
+    }
+
+    /// Batched masked prefill / decode over precomputed `input_embeds` `[batch, seq, hidden]`
+    /// with per-sequence RoPE `positions` and separate `full_attention` / `sliding_attention`
+    /// additive masks (both using `MaskNarrowing::Explicit` so `LlamaAttention::windowed` keeps
+    /// `sliding_mask` verbatim).
+    pub fn decode_logits_from_embeds_masked_split(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: &Array,
+        sliding_mask: &Array,
+    ) -> Result<Array> {
+        self.decode_hidden_and_last_logits_from_embeds_masked_split(
+            input_embeds,
+            cache,
+            positions,
+            full_mask,
+            sliding_mask,
+        )
+        .map(|(_, logits)| logits)
+    }
+
+    /// Batched masked prefill / decode over precomputed `input_embeds`, returning
+    /// `(last_normed_hidden: [B, 1, H], last_logits: [B, vocab])`.
+    pub fn decode_hidden_and_last_logits_from_embeds_masked_split(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: &Array,
+        sliding_mask: &Array,
+    ) -> Result<(Array, Array)> {
+        let sh = input_embeds.shape();
+        let (b, s) = (sh[0], sh[1]);
+        let h = self.forward_embeds_masked_split_hidden(
+            input_embeds,
+            cache,
+            positions,
+            full_mask,
+            sliding_mask,
+        )?;
+        let last_h = take_last(&h, s)?;
+        let (normed, logits) = self.project_hidden_and_logits(&last_h)?;
+        Ok((normed, logits.reshape(&[b, self.cfg.vocab_size])?))
+    }
+
+    /// All-position batched masked forward returning `(normed_hidden: [B, S, H], logits: [B, S, vocab])`.
+    pub fn decode_hidden_and_logits_all_masked_split(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        positions: &[i32],
+        full_mask: &Array,
+        sliding_mask: &Array,
+    ) -> Result<(Array, Array)> {
+        let h = self.forward_embeds_masked_split_hidden(
+            input_embeds,
+            cache,
+            positions,
+            full_mask,
+            sliding_mask,
+        )?;
+        self.project_hidden_and_logits(&h)
     }
 
     /// Embed token ids `[1, S]` → `[1, S, hidden]` in the compute dtype — the Qwen3-VL multimodal
@@ -1847,12 +2444,23 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         offset: i32,
     ) -> Result<Array> {
-        self.require_causal_capable("decode_logits_all")?;
+        self.decode_hidden_and_logits_all(input_ids, cache, offset)
+            .map(|(_, logits)| logits)
+    }
+
+    /// All-position forward returning `(normed_hidden: [B, S, H], logits: [B, S, vocab])`.
+    pub fn decode_hidden_and_logits_all(
+        &self,
+        input_ids: &Array,
+        cache: &mut dyn KvCache,
+        offset: i32,
+    ) -> Result<(Array, Array)> {
+        self.require_causal_capable("decode_hidden_and_logits_all")?;
         let embeds = self.embed(input_ids)?;
         let s = embeds.shape()[1];
         let ropes = self.stack_rope(s, offset)?;
         let h = self.run_decoder_stack(&embeds, cache, &ropes, AttnMask::Causal)?;
-        self.project_logits(&h) // [batch, seq, vocab]
+        self.project_hidden_and_logits(&h)
     }
 
     /// Verify a candidate tree in one forward (feature SW-F328): `input_ids` `[1, rows]` are the
@@ -2510,13 +3118,24 @@ impl CausalLm {
         ropes: &RopeTables,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
-        self.require_causal_capable("forward_to_last_logits")?;
+        self.forward_to_last_hidden_and_logits(input_embeds, cache, ropes, mask)
+            .map(|(_, logits)| logits)
+    }
+
+    fn forward_to_last_hidden_and_logits(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        ropes: &RopeTables,
+        mask: AttnMask<'_>,
+    ) -> Result<(Array, Array)> {
+        self.require_causal_capable("forward_to_last_hidden_and_logits")?;
         let sh = input_embeds.shape();
         let (b, s) = (sh[0], sh[1]);
         let h = self.run_decoder_stack(input_embeds, cache, ropes, mask)?;
         let last_h = take_last(&h, s)?; // [b, 1, hidden]
-        let logits = self.project_logits(&last_h)?; // [b, 1, vocab]
-        Ok(logits.reshape(&[b, self.cfg.vocab_size])?)
+        let (normed, logits) = self.project_hidden_and_logits(&last_h)?;
+        Ok((normed, logits.reshape(&[b, self.cfg.vocab_size])?))
     }
 
     /// Run every decoder layer, returning the final hidden states `[batch, seq, hidden]`.
@@ -2527,7 +3146,25 @@ impl CausalLm {
         ropes: &RopeTables,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
-        self.run_decoder_stack_collecting(input_embeds, cache, ropes, mask, None)
+        self.run_decoder_stack_with_policy(
+            input_embeds,
+            cache,
+            ropes,
+            StackMaskPolicy::Uniform {
+                mask,
+                narrowing: MaskNarrowing::Causal,
+            },
+        )
+    }
+
+    fn run_decoder_stack_with_policy(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        ropes: &RopeTables,
+        masks: StackMaskPolicy<'_>,
+    ) -> Result<Array> {
+        self.run_decoder_stack_collecting_with_policy(input_embeds, cache, ropes, masks, None)
     }
 
     /// [`CausalLm::run_decoder_stack`] with an optional sink for **every** layer's output — one
@@ -2542,23 +3179,95 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         ropes: &RopeTables,
         mask: AttnMask<'_>,
-        mut collect: Option<&mut Vec<Array>>,
+        collect: Option<&mut Vec<Array>>,
     ) -> Result<Array> {
+        self.run_decoder_stack_collecting_with_policy(
+            input_embeds,
+            cache,
+            ropes,
+            StackMaskPolicy::Uniform {
+                mask,
+                narrowing: MaskNarrowing::Causal,
+            },
+            collect,
+        )
+    }
+
+    fn run_decoder_stack_collecting_with_policy(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        ropes: &RopeTables,
+        masks: StackMaskPolicy<'_>,
+        collect: Option<&mut Vec<Array>>,
+    ) -> Result<Array> {
+        self.run_decoder_stack_tapped_with_policy(input_embeds, cache, ropes, masks, collect, None)
+            .map(|(h, _)| h)
+    }
+
+    fn run_decoder_stack_tapped_with_policy(
+        &self,
+        input_embeds: &Array,
+        cache: &mut dyn KvCache,
+        ropes: &RopeTables,
+        masks: StackMaskPolicy<'_>,
+        mut collect: Option<&mut Vec<Array>>,
+        taps: Option<(&[usize], Option<usize>)>,
+    ) -> Result<(Array, Option<Array>)> {
         let mut h = input_embeds.clone();
         if let Some(sink) = collect.as_deref_mut() {
             sink.push(h.clone());
         }
+        let mut tapped_slots: Vec<Option<Array>> =
+            taps.map_or_else(Vec::new, |(l, _)| vec![None; l.len()]);
+        let record_tap = |layer_idx: usize, h: &Array, slots: &mut [Option<Array>]| -> Result<()> {
+            let Some((layers, keep)) = taps else {
+                return Ok(());
+            };
+            if !layers.contains(&layer_idx) {
+                return Ok(());
+            }
+            let s = h.shape()[1];
+            let slice = match keep {
+                Some(k) if s > k as i32 => {
+                    let idx = Array::arange::<i32, i32>(s - k as i32, s, None)?;
+                    h.take_axis(&idx, 1)?
+                }
+                _ => h.clone(),
+            };
+            for (slot_idx, &want) in layers.iter().enumerate() {
+                if want == layer_idx {
+                    slots[slot_idx] = Some(slice.clone());
+                }
+            }
+            Ok(())
+        };
+        let mask_for = |i: usize| -> (AttnMask<'_>, MaskNarrowing) {
+            match masks {
+                StackMaskPolicy::Uniform { mask, narrowing } => (mask, narrowing),
+                StackMaskPolicy::PerLayerType {
+                    full,
+                    full_narrowing,
+                    sliding,
+                    sliding_narrowing,
+                } => match self.cfg.gemma4.as_ref().map(|g| g.layer_type(i)) {
+                    Some(LayerAttentionType::Sliding) => (sliding, sliding_narrowing),
+                    Some(LayerAttentionType::Full) | None => (full, full_narrowing),
+                },
+            }
+        };
         let mut shared = SharedKv::default();
         match &self.stack {
             Stack::Resident(layers) => {
                 let checkpoint_prefill = input_embeds.shape()[1] > SDPA_EVAL_GROUP_QLEN;
                 for (i, layer) in layers.iter().enumerate() {
                     crate::layer_gate::before_layer(i)?;
+                    let (layer_mask, layer_narrowing) = mask_for(i);
                     h = layer.forward(
                         &h,
                         ropes,
-                        mask,
-                        MaskNarrowing::Causal,
+                        layer_mask,
+                        layer_narrowing,
                         Some(cache),
                         i,
                         &mut shared,
@@ -2577,6 +3286,7 @@ impl CausalLm {
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
                     }
+                    record_tap(i, &h, &mut tapped_slots)?;
                 }
             }
             Stack::Sequential(stream) => {
@@ -2588,6 +3298,7 @@ impl CausalLm {
                 let mut pass = stream.open_pass(n_layers)?;
                 for i in 0..n_layers {
                     crate::layer_gate::before_layer(i)?;
+                    let (layer_mask, layer_narrowing) = mask_for(i);
                     let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
                     h = stream.run_layer_in_pass(
                         &mut pass,
@@ -2595,8 +3306,8 @@ impl CausalLm {
                         i,
                         &h,
                         ropes,
-                        mask,
-                        MaskNarrowing::Causal,
+                        layer_mask,
+                        layer_narrowing,
                         Some(cache),
                         &mut shared,
                         flush_window,
@@ -2604,11 +3315,27 @@ impl CausalLm {
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
                     }
+                    record_tap(i, &h, &mut tapped_slots)?;
                 }
                 stream.observation().record_pass(n_layers);
             }
         }
-        Ok(h)
+        let tapped = if let Some((layers, _)) = taps {
+            let mut picked = Vec::with_capacity(layers.len());
+            for (slot_idx, slot) in tapped_slots.into_iter().enumerate() {
+                picked.push(slot.ok_or_else(|| {
+                    Error::Config(format!(
+                        "tapped layer {} out of range for {}-layer CausalLm",
+                        layers[slot_idx], self.cfg.num_layers
+                    ))
+                })?);
+            }
+            let refs: Vec<&Array> = picked.iter().collect();
+            Some(concatenate_axis(&refs, -1)?)
+        } else {
+            None
+        };
+        Ok((h, tapped))
     }
 
     /// Run a single resident decoder layer `layer_idx` cache-free over `hidden`
@@ -2666,8 +3393,48 @@ impl CausalLm {
         rms_norm(hidden, norm, self.cfg.rms_norm_eps)
     }
 
+    /// Cache-free forward pass capturing layer-0 Gemma 4 MoE routing & branch intermediates
+    /// alongside final logits `[batch, seq, vocab]` for parity verification.
+    pub fn trace_gemma4_layer0_and_logits(
+        &self,
+        input_ids: &Array,
+    ) -> Result<(Gemma4LayerTrace, Array)> {
+        self.require_causal_capable("trace_gemma4_layer0_and_logits")?;
+        let layers = self.resident_layers()?;
+        if layers.is_empty() {
+            return Err(Error::Config(
+                "trace_gemma4_layer0_and_logits requires at least one decoder layer".into(),
+            ));
+        }
+        let embeds = self.embed(input_ids)?;
+        let s = embeds.shape()[1];
+        let ropes = self.stack_rope(s, 0)?;
+        let mut shared = SharedKv::default();
+        let (mut h, trace) = layers[0].forward_with_gemma4_probe(
+            &embeds,
+            &ropes,
+            AttnMask::Causal,
+            MaskNarrowing::Causal,
+            0,
+            &mut shared,
+        )?;
+        for (i, layer) in layers.iter().enumerate().skip(1) {
+            h = layer.forward(
+                &h,
+                &ropes,
+                AttnMask::Causal,
+                MaskNarrowing::Causal,
+                None,
+                i,
+                &mut shared,
+            )?;
+        }
+        let logits = self.project_logits(&h)?;
+        Ok((trace, logits))
+    }
+
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`.
-    fn project_logits(&self, h: &Array) -> Result<Array> {
+    fn project_hidden_and_logits(&self, h: &Array) -> Result<(Array, Array)> {
         let norm = self.require_norm()?;
         let lm_head = self.require_lm_head()?;
         let normed = rms_norm(h, norm, self.cfg.rms_norm_eps)?;
@@ -2676,11 +3443,16 @@ impl CausalLm {
         } else {
             lm_head.forward(&normed)?
         };
-        match self.final_softcap {
+        let logits = match self.final_softcap {
             // Soft-cap in f32 for precision (the cap denominator matters near the extremes).
-            Some(c) => soft_cap(&logits.as_dtype(Dtype::Float32)?, c),
-            None => Ok(logits),
-        }
+            Some(c) => soft_cap(&logits.as_dtype(Dtype::Float32)?, c)?,
+            None => logits,
+        };
+        Ok((normed, logits))
+    }
+
+    fn project_logits(&self, h: &Array) -> Result<Array> {
+        self.project_hidden_and_logits(h).map(|(_, logits)| logits)
     }
 }
 
@@ -2689,7 +3461,7 @@ impl CausalLm {
 /// `ComputePrecision::F32` preserves compact BF16 (or packed Q4/Q8) weight storage and runs
 /// activations, norms, RoPE, and SDPA in F32 with per-matmul projection upcasting
 /// (`Projection::forward_upcast`).
-fn resolve_mlx_dtypes(precision: ComputePrecision) -> (Dtype, Dtype) {
+pub(crate) fn resolve_mlx_dtypes(precision: ComputePrecision) -> (Dtype, Dtype) {
     match precision {
         ComputePrecision::Default => (COMPUTE_DTYPE, COMPUTE_DTYPE),
         ComputePrecision::F32 => (COMPUTE_DTYPE, Dtype::Float32),
@@ -2819,7 +3591,9 @@ fn resolve_checkpoint_layout_from_keys(
         } else {
             join(prefix, "model")
         };
-        let head = if vlm_nested {
+        let head = if has_key("model.language_model.lm_head.weight") {
+            "model.language_model.lm_head.weight".to_string()
+        } else if vlm_nested {
             "lm_head.weight".to_string()
         } else {
             join(prefix, "lm_head.weight")
@@ -3038,6 +3812,46 @@ impl crate::models::VlmDecode for CausalLm {
     }
 }
 
+/// Assign a distinct non-negative block id (`0, 1, 2, ...`) to each contiguous span of vision
+/// soft-token placeholders (`image_token_id` or `video_token_id`), and `-1` to every other token
+/// (text, BOI, EOI, padding). Returns `None` when the prompt contains no vision tokens.
+pub fn gemma4_vision_block_ids(
+    input_ids: &[i32],
+    image_token_id: Option<i32>,
+    video_token_id: Option<i32>,
+) -> Option<Vec<i32>> {
+    let mut block_ids = Vec::with_capacity(input_ids.len());
+    let mut current_block = -1i32;
+    let mut prev_is_vis = false;
+    for &id in input_ids {
+        let is_vis = image_token_id == Some(id) || video_token_id == Some(id);
+        if is_vis {
+            if !prev_is_vis {
+                current_block += 1;
+            }
+            block_ids.push(current_block);
+        } else {
+            block_ids.push(-1);
+        }
+        prev_is_vis = is_vis;
+    }
+    (current_block >= 0).then_some(block_ids)
+}
+
+#[derive(Clone, Copy)]
+enum StackMaskPolicy<'a> {
+    Uniform {
+        mask: AttnMask<'a>,
+        narrowing: MaskNarrowing,
+    },
+    PerLayerType {
+        full: AttnMask<'a>,
+        full_narrowing: MaskNarrowing,
+        sliding: AttnMask<'a>,
+        sliding_narrowing: MaskNarrowing,
+    },
+}
+
 /// Slice the last position off the seq axis, keeping the axis (`[b, 1, hidden]`).
 fn take_last(h: &Array, s: i32) -> Result<Array> {
     let last_idx = Array::from_slice(&[s - 1], &[1]);
@@ -3116,13 +3930,33 @@ impl LlamaLayer {
                 }
                 q_proj(&mut m.down)?;
             }
-            Ffn::Moe(_) => {
+            Ffn::Moe(_) | Ffn::Gemma4Moe(_) => {
                 return Err(Error::Unsupported(
                     "quantize_in_place is not supported for MoE layers".into(),
                 ));
             }
         }
         Ok(())
+    }
+
+    fn has_quantized_projections(&self) -> bool {
+        let proj_quant = |p: &Projection| {
+            matches!(
+                p,
+                Projection::Quantized(_) | Projection::Native(_) | Projection::Prism(_)
+            )
+        };
+        let mut any = false;
+        self.for_each_projection(&mut |p| {
+            if proj_quant(p) {
+                any = true;
+            }
+        });
+        any || match &self.ffn {
+            Ffn::Dense(_) => false,
+            Ffn::Moe(m) => m.is_quantized(),
+            Ffn::Gemma4Moe(g4) => g4.moe.is_quantized(),
+        }
     }
 
     /// Every projection of the layer (attention and FFN; a sparse-MoE block's shared expert).
@@ -3153,17 +3987,9 @@ impl LlamaLayer {
             }
         }
         match &self.ffn {
-            Ffn::Dense(m) => {
-                match &m.gate_up {
-                    GateUp::Separate { gate, up } => {
-                        f(gate);
-                        f(up);
-                    }
-                    GateUp::Fused(gu) => f(gu),
-                }
-                f(&m.down);
-            }
+            Ffn::Dense(m) => m.for_each_projection(f),
             Ffn::Moe(m) => m.for_each_shared_projection(f),
+            Ffn::Gemma4Moe(m) => m.for_each_projection(f),
         }
     }
 
@@ -3200,17 +4026,9 @@ impl LlamaLayer {
             }
         }
         match &self.ffn {
-            Ffn::Dense(m) => {
-                match &m.gate_up {
-                    GateUp::Separate { gate, up } => {
-                        gate.push_arrays(&mut out);
-                        up.push_arrays(&mut out);
-                    }
-                    GateUp::Fused(gu) => gu.push_arrays(&mut out),
-                }
-                m.down.push_arrays(&mut out);
-            }
+            Ffn::Dense(m) => m.push_arrays(&mut out),
             Ffn::Moe(m) => m.push_arrays(&mut out),
+            Ffn::Gemma4Moe(m) => m.push_arrays(&mut out),
         }
         out
     }
@@ -3226,12 +4044,50 @@ impl LlamaLayer {
         layer_idx: usize,
         shared: &mut SharedKv,
     ) -> Result<Array> {
+        let (out, _) =
+            self.forward_inner(x, ropes, mask, narrowing, cache, layer_idx, shared, false)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_gemma4_probe(
+        &self,
+        x: &Array,
+        ropes: &RopeTables,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+        layer_idx: usize,
+        shared: &mut SharedKv,
+    ) -> Result<(Array, Gemma4LayerTrace)> {
+        if !matches!(self.ffn, Ffn::Gemma4Moe(_)) {
+            return Err(Error::Config(
+                "trace_gemma4_layer0_and_logits requires a Gemma 4 MoE layer (`enable_moe_block: true`)"
+                    .into(),
+            ));
+        }
+        let (out, trace) =
+            self.forward_inner(x, ropes, mask, narrowing, None, layer_idx, shared, true)?;
+        Ok((out, trace.expect("gemma4 probe captured")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(
+        &self,
+        x: &Array,
+        ropes: &RopeTables,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+        cache: Option<&mut dyn KvCache>,
+        layer_idx: usize,
+        shared: &mut SharedKv,
+        capture_gemma4: bool,
+    ) -> Result<(Array, Option<Gemma4LayerTrace>)> {
         let (cos, sin) = ropes.get(self.rope_slot);
         let normed = rms_norm(x, &self.input_ln, self.eps)?;
         let attn = self
             .attn
             .forward(&normed, cos, sin, mask, narrowing, cache, layer_idx, shared)?;
-        self.combine_ffn(x, &attn)
+        self.combine_ffn_inner(x, &attn, capture_gemma4)
     }
 
     pub(crate) fn forward_per_seq(
@@ -3246,7 +4102,8 @@ impl LlamaLayer {
         let attn = self
             .attn
             .forward_per_seq(&normed, cos, sin, caches, layer_idx)?;
-        self.combine_ffn(x, &attn)
+        let (out, _) = self.combine_ffn_inner(x, &attn, false)?;
+        Ok(out)
     }
 
     /// The residual + MLP half shared by both forwards: the Llama pre-norm, or the 4-norm sandwich
@@ -3254,11 +4111,49 @@ impl LlamaLayer {
     ///
     /// Gemma 4's `layer_scalar` multiplies the result of *whichever* shape ran, after the final
     /// residual add — it scales the block's whole contribution, residual stream included.
-    fn combine_ffn(&self, x: &Array, attn: &Array) -> Result<Array> {
-        let out = match (&self.pre_ff_ln, &self.post_ff_ln) {
-            // Sandwich (Gemma-2 / GLM-4 / Gemma 4): post-norm the attention and MLP outputs before
-            // each add.
-            (Some(pre_ff), Some(post_ff)) => {
+    fn combine_ffn_inner(
+        &self,
+        x: &Array,
+        attn: &Array,
+        capture_gemma4: bool,
+    ) -> Result<(Array, Option<Gemma4LayerTrace>)> {
+        let mut trace: Option<Gemma4LayerTrace> = None;
+        let out = match (&self.pre_ff_ln, &self.post_ff_ln, &self.ffn) {
+            (Some(pre_ff), Some(post_ff), Ffn::Gemma4Moe(g4)) => {
+                let attn = rms_norm(attn, &self.post_ln, self.eps)?;
+                let r = add(x, &attn)?;
+                let h1 = rms_norm(
+                    &g4.dense.forward(&rms_norm(&r, pre_ff, self.eps)?)?,
+                    &g4.post_ff_ln_1,
+                    self.eps,
+                )?;
+                let sh = r.shape();
+                let r_flat = r.reshape(&[sh[0] * sh[1], sh[2]])?;
+                let x_e = rms_norm(&r_flat, &g4.pre_ff_ln_2, self.eps)?.reshape(sh)?;
+                let (moe_raw, router_trace) = if capture_gemma4 {
+                    let (raw, rt) = g4.moe.forward_with_trace(&r, &x_e, self.eps)?;
+                    (raw, Some(rt))
+                } else {
+                    (g4.moe.forward(&r, &x_e, self.eps)?, None)
+                };
+                let h2 = rms_norm(&moe_raw, &g4.post_ff_ln_2, self.eps)?;
+                let ffn = rms_norm(&add(&h1, &h2)?, post_ff, self.eps)?;
+                let out = add(&r, &ffn)?;
+                if let Some(router) = router_trace {
+                    trace = Some(Gemma4LayerTrace {
+                        layer_input: x.clone(),
+                        residual_before_ffn: r,
+                        router,
+                        mlp_branch_out: h1,
+                        moe_branch_out: h2,
+                        layer_output: out.clone(),
+                    });
+                }
+                out
+            }
+            // Sandwich (Gemma-2 / GLM-4 / Gemma 4 dense): post-norm the attention and MLP outputs
+            // before each add.
+            (Some(pre_ff), Some(post_ff), _) => {
                 let attn = rms_norm(attn, &self.post_ln, self.eps)?;
                 let h = add(x, &attn)?;
                 let ffn = self.ffn.forward(&rms_norm(&h, pre_ff, self.eps)?)?;
@@ -3272,10 +4167,14 @@ impl LlamaLayer {
                 add(&h, &ffn)?
             }
         };
-        match &self.layer_scalar {
-            Some(s) => Ok(multiply(&out, &s.as_dtype(out.dtype())?)?),
-            None => Ok(out),
+        let out = match &self.layer_scalar {
+            Some(s) => multiply(&out, &s.as_dtype(out.dtype())?)?,
+            None => out,
+        };
+        if let Some(ref mut t) = trace {
+            t.layer_output = out.clone();
         }
+        Ok((out, trace))
     }
 }
 
@@ -3999,12 +4898,51 @@ fn row_axis0(a: &Array, i: i32) -> Result<Array> {
     Ok(a.take_axis(&idx, 0)?)
 }
 
-/// A layer's feed-forward network: a dense gated MLP, or a sparse Mixture-of-Experts bank (the shared
-/// [`SparseMoe`] block — Qwen2-MoE, DeepSeek-V2).
+/// Layer-0 intermediates captured by [`CausalLm::trace_gemma4_layer0_and_logits`].
+#[derive(Debug, Clone)]
+pub struct Gemma4LayerTrace {
+    pub layer_input: Array,
+    pub residual_before_ffn: Array,
+    pub router: Gemma4RouterTrace,
+    pub mlp_branch_out: Array,
+    pub moe_branch_out: Array,
+    pub layer_output: Array,
+}
+
+/// Gemma 4 `enable_moe_block: true` combined feed-forward block: always-on dense GeGLU branch
+/// (`post_feedforward_layernorm_1`) in parallel with routed GeGLU experts
+/// (`pre_feedforward_layernorm_2` → `experts` → `post_feedforward_layernorm_2`).
+#[derive(Debug)]
+struct Gemma4MoeBlock {
+    dense: LlamaMlp,
+    post_ff_ln_1: Array,
+    pre_ff_ln_2: Array,
+    post_ff_ln_2: Array,
+    moe: Gemma4Moe,
+}
+
+impl Gemma4MoeBlock {
+    fn for_each_projection(&self, f: &mut dyn FnMut(&Projection)) {
+        self.dense.for_each_projection(f);
+        f(self.moe.router_proj());
+    }
+
+    fn push_arrays(&self, out: &mut Vec<Array>) {
+        self.dense.push_arrays(out);
+        out.push(self.post_ff_ln_1.clone());
+        out.push(self.pre_ff_ln_2.clone());
+        out.push(self.post_ff_ln_2.clone());
+        self.moe.push_arrays(out);
+    }
+}
+
+/// A layer's feed-forward network: a dense gated MLP, a sparse Mixture-of-Experts bank (the shared
+/// [`SparseMoe`] block — Qwen2-MoE, DeepSeek-V2), or Gemma 4's parallel dense+MoE block.
 #[derive(Debug)]
 enum Ffn {
     Dense(LlamaMlp),
     Moe(SparseMoe),
+    Gemma4Moe(Box<Gemma4MoeBlock>),
 }
 
 impl Ffn {
@@ -4012,6 +4950,10 @@ impl Ffn {
         match self {
             Ffn::Dense(m) => m.forward(x),
             Ffn::Moe(m) => m.forward(x),
+            Ffn::Gemma4Moe(_) => Err(Error::Config(
+                "Gemma 4 MoE block requires pre-normed residual routing inside `LlamaLayer::combine_ffn_inner`"
+                    .into(),
+            )),
         }
     }
 }
@@ -4036,6 +4978,28 @@ struct LlamaMlp {
 }
 
 impl LlamaMlp {
+    fn for_each_projection(&self, f: &mut dyn FnMut(&Projection)) {
+        match &self.gate_up {
+            GateUp::Separate { gate, up } => {
+                f(gate);
+                f(up);
+            }
+            GateUp::Fused(gu) => f(gu),
+        }
+        f(&self.down);
+    }
+
+    fn push_arrays(&self, out: &mut Vec<Array>) {
+        match &self.gate_up {
+            GateUp::Separate { gate, up } => {
+                gate.push_arrays(out);
+                up.push_arrays(out);
+            }
+            GateUp::Fused(gu) => gu.push_arrays(out),
+        }
+        self.down.push_arrays(out);
+    }
+
     fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
         if self.upcast {
             p.forward_upcast(x)
@@ -4188,10 +5152,11 @@ impl LayerPlan {
         // A snapshot may store pre-quantized projections (MLX affine packed triples); those are
         // loaded from `weight`/`scales`/`biases` as-is (inferring `(bits, group_size)` from tensor
         // shapes whenever `config.json` omits `quantization`). Otherwise the dense weight is loaded
-        // in `weight_dtype` (and quantized on the fly if a load-time `quant` was requested).
-        let load_proj = |key: &str,
-                         bias: Option<Array>,
-                         expected_in_dim: Option<i32>|
+        // in `weight_dtype` (and quantized on the fly if `quantize_on_load` is `Some`).
+        let load_proj_opt = |key: &str,
+                             bias: Option<Array>,
+                             expected_in_dim: Option<i32>,
+                             quantize_on_load: Option<QuantSpec>|
          -> Result<Projection> {
             if let Some(native) = Projection::native(w, key, bias.is_some())? {
                 return Ok(native);
@@ -4208,7 +5173,7 @@ impl LayerPlan {
                     scales,
                     biases,
                     expected_in_dim,
-                    stored_quant,
+                    cfg.tensor_quant(key, stored_quant),
                 )?;
                 Ok(Projection::Quantized(QuantizedLinear::from_stored(
                     weight.clone(),
@@ -4220,12 +5185,24 @@ impl LayerPlan {
                     weight_dtype,
                 )?))
             } else {
-                Projection::load_with_bias(cast_if_needed(req(key)?, weight_dtype)?, bias, quant)
+                Projection::load_with_bias(
+                    cast_if_needed(req(key)?, weight_dtype)?,
+                    bias,
+                    quantize_on_load,
+                )
             }
         };
+        let load_proj =
+            |key: &str, bias: Option<Array>, expected_in_dim: Option<i32>| -> Result<Projection> {
+                load_proj_opt(key, bias, expected_in_dim, quant)
+            };
         let proj = |key: String, expected_in_dim: Option<i32>| -> Result<Projection> {
             load_proj(&key, None, expected_in_dim)
         };
+        let proj_dense_or_stored =
+            |key: String, expected_in_dim: Option<i32>| -> Result<Projection> {
+                load_proj_opt(&key, None, expected_in_dim, None)
+            };
         // Like `proj`, but also loads a sibling `.bias` when present (Qwen2 / Qwen2.5-VL / GLM-4 /
         // ChatGLM3 attention).
         let proj_b = |wkey: String, expected_in_dim: Option<i32>| -> Result<Projection> {
@@ -4373,7 +5350,50 @@ impl LayerPlan {
             })
         };
 
-        // Feed-forward: a sparse Mixture-of-Experts bank, ChatGLM3 fused SwiGLU, or a dense MLP.
+        let build_dense_mlp = || -> Result<LlamaMlp> {
+            // Dense MLP; Phi-3 fuses gate‖up into one weight, split along axis 0.
+            let gate_up = {
+                let packed = lp("mlp.gate_up_proj.weight");
+                if w.peek(&packed).is_some() {
+                    let parts = Projection::load_split_with_stored(
+                        w,
+                        &packed,
+                        &[inter],
+                        weight_dtype,
+                        quant,
+                        stored_quant,
+                        Some(cfg.hidden_size),
+                    )?;
+                    let [gate, up]: [Projection; 2] = parts
+                        .try_into()
+                        .map_err(|_| Error::Config("expected two gate/up projections".into()))?;
+                    GateUp::Separate { gate, up }
+                } else {
+                    GateUp::Separate {
+                        gate: proj(lp("mlp.gate_proj.weight"), Some(cfg.hidden_size))?,
+                        up: proj(lp("mlp.up_proj.weight"), Some(cfg.hidden_size))?,
+                    }
+                }
+            };
+            let down_in = if cfg
+                .gemma4
+                .as_ref()
+                .is_some_and(|g| g.use_double_wide_mlp && kv_shared)
+            {
+                inter * 2
+            } else {
+                inter
+            };
+            Ok(LlamaMlp {
+                gate_up,
+                down: proj(lp("mlp.down_proj.weight"), Some(down_in))?,
+                gelu: gemma.then_some(cfg.activation_role),
+                upcast,
+            })
+        };
+
+        // Feed-forward: a sparse Mixture-of-Experts bank, Gemma 4 MoE + parallel dense MLP,
+        // ChatGLM3 fused SwiGLU, or a dense MLP.
         let moe_layer = cfg.moe.filter(|m| i >= m.first_k_dense_replace);
         let ffn = if let Some(moe) = moe_layer {
             let (mut gate, mut up, mut down) = (Vec::new(), Vec::new(), Vec::new());
@@ -4416,6 +5436,54 @@ impl LayerPlan {
                     routed_scaling_factor: moe.routed_scaling_factor,
                 },
             )?)
+        } else if let Some(g4_moe) = cfg.gemma4_moe() {
+            let e = i32::try_from(g4_moe.num_experts)
+                .map_err(|_| Error::Config("gemma4 num_experts exceeds i32".into()))?;
+            let mi = g4_moe.moe_intermediate_size;
+            let h = cfg.hidden_size;
+            let dense = build_dense_mlp()?;
+            let post_ff_ln_1 = norm_w(lp("post_feedforward_layernorm_1.weight"))?;
+            let pre_ff_ln_2 = norm_w(lp("pre_feedforward_layernorm_2.weight"))?;
+            let post_ff_ln_2 = norm_w(lp("post_feedforward_layernorm_2.weight"))?;
+            let router_proj = proj_dense_or_stored(lp("router.proj.weight"), Some(h))?;
+            let router_scale = req_compute(lp("router.scale"))?;
+            let per_expert_scale = req_compute(lp("router.per_expert_scale"))?;
+            let gate_up_key = lp("experts.gate_up_proj");
+            let gate_up_bank = SwitchLinear::from_bank(
+                w,
+                &gate_up_key,
+                [e, 2 * mi, h],
+                weight_dtype,
+                quant,
+                cfg.tensor_quant(&gate_up_key, stored_quant),
+            )?;
+            let down_key = lp("experts.down_proj");
+            let down_bank = SwitchLinear::from_bank(
+                w,
+                &down_key,
+                [e, h, mi],
+                weight_dtype,
+                quant,
+                cfg.tensor_quant(&down_key, stored_quant),
+            )?;
+            let moe = Gemma4Moe::new(
+                router_proj,
+                router_scale,
+                per_expert_scale,
+                MoeGateUp::Fused(gate_up_bank),
+                down_bank,
+                h,
+                g4_moe.top_k_experts,
+                GateUpActivation::GeluApprox(cfg.activation_role),
+                upcast,
+            )?;
+            Ffn::Gemma4Moe(Box::new(Gemma4MoeBlock {
+                dense,
+                post_ff_ln_1,
+                pre_ff_ln_2,
+                post_ff_ln_2,
+                moe,
+            }))
         } else if cfg.architecture.is_chatglm3() {
             let gate_up = GateUp::Fused(proj_b(
                 lp("mlp.dense_h_to_4h.weight"),
@@ -4429,45 +5497,7 @@ impl LayerPlan {
                 upcast,
             })
         } else {
-            // Dense MLP; Phi-3 fuses gate‖up into one weight, split along axis 0.
-            let gate_up = {
-                let packed = lp("mlp.gate_up_proj.weight");
-                if w.peek(&packed).is_some() {
-                    let parts = Projection::load_split_with_stored(
-                        w,
-                        &packed,
-                        &[inter],
-                        weight_dtype,
-                        quant,
-                        stored_quant,
-                        Some(cfg.hidden_size),
-                    )?;
-                    let [gate, up]: [Projection; 2] = parts
-                        .try_into()
-                        .map_err(|_| Error::Config("expected two gate/up projections".into()))?;
-                    GateUp::Separate { gate, up }
-                } else {
-                    GateUp::Separate {
-                        gate: proj(lp("mlp.gate_proj.weight"), Some(cfg.hidden_size))?,
-                        up: proj(lp("mlp.up_proj.weight"), Some(cfg.hidden_size))?,
-                    }
-                }
-            };
-            let down_in = if cfg
-                .gemma4
-                .as_ref()
-                .is_some_and(|g| g.use_double_wide_mlp && kv_shared)
-            {
-                inter * 2
-            } else {
-                inter
-            };
-            Ffn::Dense(LlamaMlp {
-                gate_up,
-                down: proj(lp("mlp.down_proj.weight"), Some(down_in))?,
-                gelu: gemma.then_some(cfg.activation_role),
-                upcast,
-            })
+            Ffn::Dense(build_dense_mlp()?)
         };
 
         // Gemma-2 / Gemma-3 / GLM-4 / Gemma 4 wrap the block in a 4-norm "sandwich" (pre+post for
@@ -5002,6 +6032,17 @@ mod tests {
             f32_rope_lm.with_rope_dtype(Dtype::Int32),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn gemma4_vision_block_ids_assigns_separate_spans() {
+        // Text-only returns None.
+        assert!(gemma4_vision_block_ids(&[2, 10, 11], Some(250), Some(252)).is_none());
+
+        // BOI (249), 2x image (250), EOI (251), text (40), BOI (249), 2x video (252), EOI (251)
+        let ids = [2, 249, 250, 250, 251, 40, 249, 252, 252, 251, 41];
+        let blocks = gemma4_vision_block_ids(&ids, Some(250), Some(252)).unwrap();
+        assert_eq!(blocks, vec![-1, -1, 0, 0, -1, -1, -1, 1, 1, -1, -1]);
     }
 }
 

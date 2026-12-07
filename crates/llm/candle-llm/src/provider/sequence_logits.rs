@@ -18,8 +18,8 @@ pub struct SequenceInputs {
 impl LlamaProvider {
     /// Run `req`'s prompt followed by `continuation` through the decoder in one uncached call and
     /// hand `on_row` each position's logits. Given another implementation's tokens as the
-    /// continuation, every position stays comparable after the two would have diverged. Only for a
-    /// request with images, on a Qwen3.5-family decoder.
+    /// continuation, every position stays comparable after the two would have diverged. Supports
+    /// Qwen3.5 vision decoders and Gemma 4 / generic causal decoders.
     pub fn sequence_logits(
         &self,
         req: &TextLlmRequest,
@@ -27,11 +27,27 @@ impl LlamaProvider {
         on_row: &mut dyn FnMut(&[f32]),
     ) -> CoreResult<SequenceInputs> {
         self.validate(req)?;
-        let (Decoder::Qwen35(model), Some(vision)) = (&self.model, &self.vision) else {
-            return Err(CoreError::Unsupported(
-                "sequence_logits needs a Qwen3.5-family decoder with a vision tower".into(),
-            ));
-        };
+        match (&self.model, &self.vision) {
+            (Decoder::Qwen35(model), Some(vision)) => {
+                self.sequence_logits_qwen35(model, vision, req, continuation, on_row)
+            }
+            (Decoder::Causal(model), _) => {
+                self.sequence_logits_causal(model, req, continuation, on_row)
+            }
+            _ => Err(CoreError::Unsupported(
+                "sequence_logits needs a Qwen3.5 vision decoder or a causal decoder".into(),
+            )),
+        }
+    }
+
+    fn sequence_logits_qwen35(
+        &self,
+        model: &crate::models::Qwen35Model,
+        vision: &Qwen35Vision,
+        req: &TextLlmRequest,
+        continuation: &[u32],
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> CoreResult<SequenceInputs> {
         let videos = collect_videos(&req.messages);
         let multimodal = !videos.is_empty() || !collect_images(&req.messages).is_empty();
         let messages = self.vision_messages(&req.messages, &videos, multimodal)?;
@@ -82,6 +98,80 @@ impl LlamaProvider {
         Ok(SequenceInputs {
             ids: prepared.expanded_ids,
             positions: [t, h, w],
+            pixels,
+            image_features,
+        })
+    }
+
+    fn sequence_logits_causal(
+        &self,
+        model: &CausalLm,
+        req: &TextLlmRequest,
+        continuation: &[u32],
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> CoreResult<SequenceInputs> {
+        let images = collect_images(&req.messages);
+        let videos = collect_videos(&req.messages);
+        let has_media = !images.is_empty() || !videos.is_empty();
+        let (_, prompt) = self.render_request(req, &req.messages)?;
+
+        let mut pixels = Vec::new();
+        let mut image_features = Vec::new();
+        let (mut expanded_ids, mut embeds, mut block_ids) = if has_media {
+            let vis = self.gemma4_vision.as_ref().ok_or_else(|| {
+                CoreError::Unsupported(
+                    "sequence_logits for multimodal causal requests requires a Gemma 4 vision tower"
+                        .into(),
+                )
+            })?;
+            let budget = req
+                .image_soft_token_budget
+                .map(core_llm::ImageSoftTokenBudget::as_usize)
+                .unwrap_or_else(|| vis.config().default_output_length.as_usize());
+            for content in req.messages.iter().flat_map(|m| &m.content) {
+                if let Content::Image(image) = content {
+                    let proc = gemma4_vision::preprocess_gemma4_image(image, vis.config(), budget)
+                        .map_err(to_core)?;
+                    pixels.extend(proc.patches);
+                }
+            }
+            let prefill =
+                self.prepare_gemma4_31b(&prompt, &req.messages, req.image_soft_token_budget)?;
+            let img_id = vis.tokens().image_token_id;
+            let vid_id = vis.tokens().video_token_id;
+            for (position, &tok) in prefill.expanded_ids.iter().enumerate() {
+                if img_id == Some(tok) || vid_id == Some(tok) {
+                    image_features.extend(values(&narrow(&prefill.embeds, position)?)?);
+                }
+            }
+            (prefill.expanded_ids, prefill.embeds, prefill.block_ids)
+        } else {
+            let ids_t = input_ids(&prompt, model.device()).map_err(to_core)?;
+            let emb = model.embed_input_ids(&ids_t).map_err(to_core)?;
+            let blocks = vec![-1i32; prompt.len()];
+            (prompt, emb, blocks)
+        };
+
+        if !continuation.is_empty() {
+            let cont_ids: Vec<i32> = continuation.iter().map(|&id| id as i32).collect();
+            let cont_t = input_ids(&cont_ids, model.device()).map_err(to_core)?;
+            let cont_embeds = model.embed_input_ids(&cont_t).map_err(to_core)?;
+            embeds = Tensor::cat(&[&embeds, &cont_embeds], 1).map_err(|e| to_core(e.into()))?;
+            expanded_ids.extend_from_slice(&cont_ids);
+            block_ids.extend(std::iter::repeat_n(-1i32, cont_ids.len()));
+        }
+
+        let sliding_mask = model
+            .gemma4_sliding_mask(&[block_ids.as_slice()], &[0], expanded_ids.len())
+            .map_err(to_core)?;
+        model
+            .each_logits_from_embeds_vision(&embeds, sliding_mask.as_ref(), on_row)
+            .map_err(to_core)?;
+
+        let pos: Vec<i32> = (0..expanded_ids.len() as i32).collect();
+        Ok(SequenceInputs {
+            ids: expanded_ids,
+            positions: [pos.clone(), pos.clone(), pos],
             pixels,
             image_features,
         })

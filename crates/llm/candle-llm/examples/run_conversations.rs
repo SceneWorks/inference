@@ -16,6 +16,9 @@
 //! long a conversation's next turns take to their first token. `table-failure` truncates the Qwen4
 //! lookup table of a snapshot the run owns in the middle of a reply, and then loads and serves the
 //! second snapshot ([`core_llm_testkit::run_table_failure`], SW-7389).
+//! `RUN_CONVERSATIONS_DRAFT=<directory>` sets `LoadSpec::draft_source` (assistant or single block
+//! draft) and `RUN_CONVERSATIONS_BLOCK_DRAFT=<directory>` sets `LoadSpec::block_draft_source`
+//! (dedicated block draft such as DFlash2 alongside an assistant draft).
 
 use candle_llm::decode::step_profile::{self, Event, StepTiming};
 use candle_llm::primitives::moe::with_grouped_dispatch;
@@ -117,6 +120,19 @@ impl SmallCard {
     }
 }
 
+/// An optional draft model or single block draft to load beside the target (`LoadSpec::draft_source`).
+const DRAFT: &str = "RUN_CONVERSATIONS_DRAFT";
+
+/// An optional dedicated block draft (e.g. DFlash2) to load beside the target (`LoadSpec::block_draft_source`).
+const BLOCK_DRAFT: &str = "RUN_CONVERSATIONS_BLOCK_DRAFT";
+
+fn load_spec(snapshot: &str) -> LoadSpec {
+    let mut spec = LoadSpec::dense(snapshot);
+    spec.draft_source = std::env::var(DRAFT).ok().filter(|v| !v.is_empty());
+    spec.block_draft_source = std::env::var(BLOCK_DRAFT).ok().filter(|v| !v.is_empty());
+    spec
+}
+
 /// Run a guarded optimized chat's actual image requests at the workspace its own provider
 /// requires after freeing the encoder. The external CUDA holder stays active across the run.
 struct VisionAdmission<'a> {
@@ -202,15 +218,21 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["estimate", snapshot] => {
-            println!("{}", estimate(&LoadSpec::dense(snapshot))?);
+            println!("{}", estimate(&load_spec(snapshot))?);
             Ok(())
         }
         ["run", snapshot, scenario, record] => {
-            run(&LoadSpec::dense(snapshot), scenario.as_ref(), record.as_ref(), false).map(|_| ())
+            run(
+                &load_spec(snapshot),
+                scenario.as_ref(),
+                record.as_ref(),
+                false,
+            )
+            .map(|_| ())
         }
         ["run", snapshot, scenario, record, reference, output] => {
             let provider = run(
-                &LoadSpec::dense(snapshot),
+                &load_spec(snapshot),
                 scenario.as_ref(),
                 record.as_ref(),
                 false,
@@ -225,7 +247,10 @@ fn main() -> Result<(), String> {
             )
         }
         ["lora-estimate", snapshot, adapter, digest] => {
-            println!("{}", estimate(&qwen4_lora::adapted_spec(snapshot, adapter, digest))?);
+            println!(
+                "{}",
+                estimate(&qwen4_lora::adapted_spec(snapshot, adapter, digest))?
+            );
             Ok(())
         }
         ["lora-qualify", snapshot, adapter, digest, scenario, record] => {
@@ -234,7 +259,7 @@ fn main() -> Result<(), String> {
         ["lora-anchor", snapshot, adapter, digest, scenario, record] => {
             measure_optimized(snapshot, adapter, digest, scenario.as_ref(), record.as_ref())
         }
-        ["profile", snapshot, output] => profile(&LoadSpec::dense(snapshot), output.as_ref()),
+        ["profile", snapshot, output] => profile(&load_spec(snapshot), output.as_ref()),
         ["table-failure", snapshot, second, output] => core_llm_testkit::run_table_failure(
             &|path| {
                 LlamaProvider::load(&LoadSpec::dense(path.to_string_lossy()))

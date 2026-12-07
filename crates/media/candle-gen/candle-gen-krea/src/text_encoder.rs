@@ -454,6 +454,7 @@ impl KreaTextEncoder {
                 cfg.mrope_section[2] as i32,
             ]),
             gemma4: None,
+            stored_overrides: Default::default(),
         };
         let llm_weights = LlmWeights::from_map_with_native(tensors, native, w.device().clone());
         let lm = CausalLm::from_weights_on_device_with_options(

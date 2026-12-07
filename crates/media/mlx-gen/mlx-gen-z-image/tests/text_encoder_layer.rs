@@ -94,6 +94,7 @@ fn encoder_layer_matches_fork() {
         yarn: None,
         mrope_section: None,
         gemma4: None,
+        quantization_overrides: Default::default(),
         activation_role: ActivationRole::LlmDecode,
     };
     let policy = TapPolicy::new(TapLayers::Final)
