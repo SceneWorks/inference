@@ -25,10 +25,10 @@ use core_llm::{
     PrefixCheckpointCapabilities, PrefixCheckpointMode, PrefixCheckpointPolicy, PrefixKind,
     PrefixPlannedContext, PrefixReuse, ProposerCapabilities, ProposerKind, Quantize,
     ReasoningEffort, RenderOptions, Result as CoreResult, Sampling, SpeculativePlan,
-    SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities,
-    TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCall,
-    ToolCallSegmenter, Usage, VideoRef, MAX_CHECKPOINTS_PER_REQUEST, PREFIX_DOCUMENT_UNALIGNED,
-    PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
+    SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, StrictTextLlmOutput, TextLlm,
+    TextLlmCapabilities, TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter,
+    Tokenizer, ToolCall, ToolCallSegmenter, Usage, VideoRef, MAX_CHECKPOINTS_PER_REQUEST,
+    PREFIX_DOCUMENT_UNALIGNED, PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 
 use core_llm::merged_frame_timestamps;
@@ -3916,6 +3916,24 @@ impl TextLlm for LlamaProvider {
         self.generate_inner(req, on_event, None, None, None)
     }
 
+    fn generate_with_strict_tool_completion(
+        &self,
+        req: &TextLlmRequest,
+        on_event: &mut dyn FnMut(CoreEvent),
+    ) -> CoreResult<StrictTextLlmOutput> {
+        self.generate_single(
+            req,
+            on_event,
+            None,
+            None,
+            None,
+            AutoResolveFlags {
+                strict_tool_completion: true,
+                ..AutoResolveFlags::default()
+            },
+        )
+    }
+
     /// Continuous batching of eligible requests across both [`CausalLm`] and hybrid [`Qwen35Model`]
     /// decoders:
     /// - On [`CausalLm`], plain non-speculative text generations run through
@@ -5404,14 +5422,27 @@ impl LlamaProvider {
         packed: Option<&crate::decode::observe::CompressedKvArm>,
         prefix_cache: Option<&mut crate::decode::PrefixCache>,
     ) -> CoreResult<TextLlmOutput> {
-        let output = self.generate_resolving(
+        self.generate_single(
             req,
             on_event,
             observer,
             packed,
             prefix_cache,
             AutoResolveFlags::default(),
-        );
+        )
+        .map(|completed| completed.output)
+    }
+
+    fn generate_single(
+        &self,
+        req: &TextLlmRequest,
+        on_event: &mut dyn FnMut(CoreEvent),
+        observer: Option<&mut dyn crate::decode::observe::Observer>,
+        packed: Option<&crate::decode::observe::CompressedKvArm>,
+        prefix_cache: Option<&mut crate::decode::PrefixCache>,
+        flags: AutoResolveFlags,
+    ) -> CoreResult<StrictTextLlmOutput> {
+        let output = self.generate_resolving(req, on_event, observer, packed, prefix_cache, flags);
         self.release_qwen4_request();
         output
     }
@@ -5536,11 +5567,32 @@ impl LlamaProvider {
         packed: Option<&crate::decode::observe::CompressedKvArm>,
         prefix_cache: Option<&mut crate::decode::PrefixCache>,
         flags: AutoResolveFlags,
-    ) -> CoreResult<TextLlmOutput> {
+    ) -> CoreResult<StrictTextLlmOutput> {
         let _progress = req.install_progress();
         self.validate(req)?;
         if req.cancel.is_cancelled() {
             return Err(CoreError::Canceled); // typed pre-inference cancel
+        }
+        let tool_seg = self.tool_segmenter(req);
+        let tool_seg = if !flags.strict_tool_completion {
+            tool_seg
+        } else if req.tools.is_empty() {
+            None
+        } else {
+            let segmenter = tool_seg
+                .filter(|_| self.template.supports_strict_tool_completion())
+                .ok_or_else(|| {
+                    CoreError::Unsupported(
+                        "strict tool-call completion requires a tagged tool format".into(),
+                    )
+                })?;
+            Some(segmenter.require_close())
+        };
+        #[cfg(test)]
+        if let Some(ids) = tests::take_scripted_tool_reply() {
+            return Ok(tests::finish_scripted_tool_reply(
+                self, tool_seg, ids, on_event,
+            ));
         }
         let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
         // The fused-primitive routes the whole request builds — the vision tower and a prefill
@@ -6373,7 +6425,6 @@ impl LlamaProvider {
         // text) and parses them into structured calls (sc-7636). `None` otherwise, so a no-tools
         // request flows straight through `tool_pieces` unchanged.
         let tools_active = self.tool_call_format.is_some() && !req.tools.is_empty();
-        let tool_seg = self.tool_segmenter(req);
 
         // Whether the stream has delivered a token yet. The segmenter, the tool segmenter and the
         // stop matcher can hold the first engine tokens back (a thinking model's opening marker
@@ -7272,6 +7323,10 @@ impl LlamaProvider {
             tokenizer.decode(&gen_u32, true)?
         };
         let thinking = (!thinking_buf.is_empty()).then_some(thinking_buf);
+        let tool_completion = tool_seg
+            .as_ref()
+            .map(ToolCallSegmenter::completion)
+            .unwrap_or_default();
         let mut tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
         if matches!(self.tool_call_format, Some(ToolCallFormat::BareJson)) && tools_active {
             let parsed = bare_json_tool_calls(&text, &req.tools);
@@ -7290,7 +7345,7 @@ impl LlamaProvider {
             usage,
         });
         let timings = timing.map(|timer| timer.finish());
-        Ok(TextLlmOutput {
+        let output = TextLlmOutput {
             timings,
             text,
             thinking,
@@ -7304,6 +7359,10 @@ impl LlamaProvider {
             decode: (!observed).then_some(report),
             finish_reason: Some(finish),
             kv_cache: kv_report,
+        };
+        Ok(StrictTextLlmOutput {
+            output,
+            tool_completion,
         })
     }
 }
@@ -7479,6 +7538,7 @@ fn tree_verify_capabilities(supported: bool) -> Option<core_llm::TreeVerifyCapab
 /// `mtp_withheld` withdraws the head for an explicit `mtp` request too.
 #[derive(Clone, Copy, Debug, Default)]
 struct AutoResolveFlags {
+    strict_tool_completion: bool,
     block_draft_withheld: bool,
     draft_model_withheld: bool,
     mtp_withheld: bool,

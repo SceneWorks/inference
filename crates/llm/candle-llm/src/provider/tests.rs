@@ -16,6 +16,144 @@ use core_llm::{Error as CoreError, ProposerKind};
 use std::collections::HashMap;
 
 #[test]
+fn strict_tool_completion_candle_entrypoint_requires_an_observed_close() {
+    use core_llm::{Tokenizer, ToolCallCompletion};
+    let tokenizer = Tokenizer::from_json(
+        r#"{
+        "model":{"type":"WordLevel","unk_token":"hello","vocab":{
+            "hello":0,"<tool_call>":1,"<function=lookup></function>":2,"</tool_call>":3
+        }}
+    }"#,
+    )
+    .unwrap();
+
+    let mut provider =
+        super::LlamaProvider::from_parts(tiny_llama_for_admission(), tokenizer, vec![]);
+    provider.template = Box::new(ScriptedToolTemplate(Box::new(
+        core_llm::JinjaChatTemplate::new(include_str!(
+            "../../../../../docs/reference/qwen38/chat_template.jinja"
+        )),
+    )));
+    provider.descriptor.capabilities.supports_tools = true;
+
+    let mut request = core_llm::TextLlmRequest::new(vec![core_llm::Message::user("Look it up")], 8);
+    request.tools.push(core_llm::ToolSpec::new(
+        "lookup",
+        "Look up a value",
+        serde_json::json!({"type": "object"}),
+    ));
+    let engine: &dyn core_llm::TextLlm = &provider;
+    for (ids, expected, call_count) in [
+        (&[0, 1, 2, 3][..], Some(ToolCallCompletion::Complete), 1),
+        (&[0, 1, 2][..], Some(ToolCallCompletion::Incomplete), 0),
+        (&[0, 1, 2][..], None, 1),
+    ] {
+        SCRIPTED_TOOL_REPLY.set(Some(ids));
+        let mut terminal = None;
+        let mut events = |event| {
+            if let core_llm::StreamEvent::Done {
+                finish_reason,
+                usage,
+            } = event
+            {
+                terminal = Some((finish_reason, usage));
+            }
+        };
+        let output = if let Some(expected) = expected {
+            let completed = engine
+                .generate_with_strict_tool_completion(&request, &mut events)
+                .unwrap();
+            assert_eq!(completed.tool_completion, expected);
+            completed.output
+        } else {
+            engine.generate(&request, &mut events).unwrap()
+        };
+        assert_eq!(output.text.trim(), "hello");
+        assert_eq!(output.finish_reason, Some(core_llm::FinishReason::Stop));
+        assert_eq!(output.usage.generated_tokens as usize, ids.len());
+        assert_eq!(terminal, Some((core_llm::FinishReason::Stop, output.usage)));
+        assert_eq!(output.tool_calls.len(), call_count);
+    }
+
+    provider.template = Box::new(ScriptedToolTemplate(Box::new(
+        core_llm::JinjaChatTemplate::new("{{ message.tool_calls }}"),
+    )));
+    SCRIPTED_TOOL_REPLY.set(Some(&[0, 1, 2]));
+    let engine: &dyn core_llm::TextLlm = &provider;
+    let result = engine.generate_with_strict_tool_completion(&request, &mut |_| {
+        panic!("unsupported format emitted a stream event");
+    });
+    assert!(matches!(result, Err(core_llm::Error::Unsupported(_))));
+    assert_eq!(take_scripted_tool_reply(), Some(&[0, 1, 2][..]));
+}
+
+thread_local! {
+    static SCRIPTED_TOOL_REPLY: std::cell::Cell<Option<&'static [u32]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn take_scripted_tool_reply() -> Option<&'static [u32]> {
+    SCRIPTED_TOOL_REPLY.with(std::cell::Cell::take)
+}
+
+/// Keep this fixture from reaching a learned decode if the scripted seam is bypassed.
+struct ScriptedToolTemplate(Box<dyn core_llm::ChatTemplate>);
+
+impl core_llm::ChatTemplate for ScriptedToolTemplate {
+    fn supports_strict_tool_completion(&self) -> bool {
+        self.0.supports_strict_tool_completion()
+    }
+
+    fn render(&self, _: &[core_llm::Message], _: bool) -> core_llm::Result<String> {
+        panic!("scripted tool completion reached prompt rendering")
+    }
+}
+
+pub(super) fn finish_scripted_tool_reply(
+    provider: &super::LlamaProvider,
+    tool_seg: Option<core_llm::ToolCallSegmenter>,
+    ids: &[u32],
+    on_event: &mut dyn FnMut(core_llm::StreamEvent),
+) -> core_llm::StrictTextLlmOutput {
+    let halt = std::cell::Cell::new(false);
+    let mut pipeline = super::generate::TextPipeline::new(
+        &provider.tokenizer,
+        provider
+            .descriptor
+            .capabilities
+            .supports_thinking
+            .then(core_llm::ThinkingSegmenter::default),
+        tool_seg,
+        core_llm::StopMatcher::new(Vec::new()),
+    );
+    for (step, &id) in ids.iter().enumerate() {
+        pipeline.push(id, step, &halt, on_event);
+    }
+    let (text, thinking, tools) = pipeline.finish(&halt, false, on_event);
+    let mut tools = tools.expect("scripted provider should have selected a tool parser");
+    let usage = core_llm::Usage {
+        prompt_tokens: 1,
+        generated_tokens: ids.len() as u32,
+    };
+    let finish_reason = core_llm::FinishReason::Stop;
+    on_event(core_llm::StreamEvent::Done {
+        finish_reason,
+        usage,
+    });
+    core_llm::StrictTextLlmOutput {
+        output: core_llm::TextLlmOutput {
+            text,
+            thinking: (!thinking.is_empty()).then_some(thinking),
+            tool_calls: tools.take_calls(),
+            finish_reason: Some(finish_reason),
+            usage,
+            ..Default::default()
+        },
+        tool_completion: tools.completion(),
+    }
+}
+
+#[test]
 fn a_checkpoint_embedding_keeps_the_decoder_prefix_for_remaining_quantized_copies() {
     use super::{
         price_checkpoint_rows, snapshot_quantized_copy_bytes, snapshot_tensor_headers, CopyFormat,
