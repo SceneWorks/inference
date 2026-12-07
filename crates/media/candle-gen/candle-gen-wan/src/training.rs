@@ -56,6 +56,10 @@ use candle_gen::gen_core::{
     self, BucketSchedule, Image, LoadSpec, Modality, NetworkType, Progress, WeightsSource,
 };
 use candle_gen::op_mode::{with_op_mode, OpMode};
+use candle_gen::train::block_swap::{
+    checkpointed_backward_with_block_swap, offload_blocks_to_host, plan_swappable_blocks,
+    restore_blocks_to_device, BlockSwapDiagnostics, HostBlockWindow,
+};
 use candle_gen::train::checkpoint::file_stem;
 use candle_gen::train::dataset::{bucket_edges, canvas_image_tensor, decode_rgb, image_canvas};
 use candle_gen::train::flow_match::{
@@ -321,6 +325,7 @@ fn step_loss(
 /// does not compute the diffusion term; both the dense and the checkpointed backward (the aux term
 /// rides in the final checkpoint segment, after the velocity head) carry it. `aux = None` ⇒ the
 /// legacy graph.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_step_loss_grads(
     dit: &WanTransformer,
@@ -338,6 +343,44 @@ fn compute_step_loss_grads(
     y_channels: usize,
     aux: Option<&AuxStep<'_>>,
 ) -> Result<(StepLosses, GradStore)> {
+    let (losses, grads, _) = compute_step_loss_grads_with_residency(
+        dit,
+        lora_vars,
+        x0,
+        umt5,
+        t,
+        noise,
+        cos,
+        sin,
+        mae,
+        mask_weight,
+        compute_dtype,
+        use_checkpoint,
+        gen_core_train::ResolvedBlockResidency::Resident,
+        y_channels,
+        aux,
+    )?;
+    Ok((losses, grads))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_step_loss_grads_with_residency(
+    dit: &WanTransformer,
+    lora_vars: &[Var],
+    x0: &Tensor,
+    umt5: &Tensor,
+    t: f64,
+    noise: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    mae: bool,
+    mask_weight: Option<&Tensor>,
+    compute_dtype: DType,
+    use_checkpoint: bool,
+    residency: gen_core_train::ResolvedBlockResidency,
+    y_channels: usize,
+    aux: Option<&AuxStep<'_>>,
+) -> Result<(StepLosses, GradStore, Option<BlockSwapDiagnostics>)> {
     with_op_mode(OpMode::Composable, || {
         let (x_t, target) = flow_match::build_batch(x0, noise, t)?;
         let x_t_latent = x_t.to_dtype(DType::F32)?;
@@ -366,7 +409,12 @@ fn compute_step_loss_grads(
             // Pre-main (patch + time embed) has no adapters → run it detached; no upstream grads to stitch.
             let (hidden, mctx) = dit.forward_pre_main(&x_t, timestep)?;
             let hidden_d = hidden.detach();
-            let mut segs = dit.main_block_segments(&mctx, &ctx, cos, sin);
+            let window = HostBlockWindow::new(dit.blocks(), x_t.device().clone(), residency);
+            let mut segs = if residency.is_streamed() {
+                WanTransformer::main_block_segments_windowed(&window, &mctx, &ctx, cos, sin)
+            } else {
+                dit.main_block_segments(&mctx, &ctx, cos, sin)
+            };
             // Final segment: head → raw velocity (NO negation) → flow-match regression (+ the step's aux
             // term) → [loss].
             let target_owned = target.clone();
@@ -381,8 +429,19 @@ fn compute_step_loss_grads(
                 breakdown_ref.set(Some(losses));
                 Ok(vec![loss])
             }));
-            let (loss_val, grads) =
-                checkpointed_backward(&segs, std::slice::from_ref(&hidden_d), lora_vars)?;
+            let (loss_val, grads, diag) = if residency.is_streamed() {
+                let (loss_val, grads, _cot, diag) = checkpointed_backward_with_block_swap(
+                    &window,
+                    &segs,
+                    std::slice::from_ref(&hidden_d),
+                    lora_vars,
+                )?;
+                (loss_val, grads, Some(diag))
+            } else {
+                let (loss_val, grads) =
+                    checkpointed_backward(&segs, std::slice::from_ref(&hidden_d), lora_vars)?;
+                (loss_val, grads, None)
+            };
             drop(segs);
             let losses = breakdown.get().ok_or_else(|| {
                 CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
@@ -393,13 +452,14 @@ fn compute_step_loss_grads(
                     ..losses
                 },
                 grads,
+                diag,
             ))
         } else {
             // Dense backward (tiny models / tests only — see the `use_checkpoint` note re: OOM at scale).
             let v = dit.forward(&x_t, &ctx, timestep, cos, sin)?;
             let (loss, losses) = step_loss(&v, &target, &x_t_latent, t, mask_weight, mae, aux)?;
             let grads = loss.backward()?;
-            Ok((losses, grads))
+            Ok((losses, grads, None))
         }
     })
 }
@@ -860,6 +920,10 @@ pub struct WanMoeTrainer {
     variant: TrainVariant,
     root: PathBuf,
     device: Device,
+    /// Optional explicit quantization requested on [`LoadSpec`] (refused on dense snapshots).
+    quantize: Option<candle_gen::gen_core::Quant>,
+    /// Whether any expert component on disk is packed Q4/Q8 (requires explicit QLoRA opt-in).
+    base_is_packed: bool,
 }
 
 /// Construct the (lazy) candle Wan A14B trainer from a [`LoadSpec`] whose `weights` is the A14B snapshot
@@ -887,22 +951,29 @@ fn load_variant(spec: &LoadSpec, variant: TrainVariant) -> Result<Box<dyn Traine
         }
     };
     if spec.quantize.is_some() {
-        return Err(CandleError::Msg(format!(
-            "{} trainer requires dense weights; explicit quantization is unsupported",
-            variant.id()
-        )));
+        if !spec.allow_quantized_base {
+            return Err(CandleError::Msg(format!(
+                "{} trainer requires dense weights; explicit quantization is unsupported",
+                variant.id()
+            )));
+        }
+        gen_core_train::validate_qlora_load_quant(variant.id(), spec)?;
     }
     let components: &[&str] = if variant.dual() {
         &["transformer", "transformer_2"]
     } else {
         &["transformer"]
     };
+    let mut base_is_packed = false;
     for component in components {
         if packed_component(&root, component)? {
-            return Err(CandleError::Msg(format!(
-                "{} trainer requires dense weights; {component} is physically packed/quantized",
-                variant.id()
-            )));
+            if !spec.allow_quantized_base {
+                return Err(CandleError::Msg(format!(
+                    "{} trainer requires dense weights; {component} is physically packed/quantized",
+                    variant.id()
+                )));
+            }
+            base_is_packed = true;
         }
     }
     Ok(Box::new(WanMoeTrainer {
@@ -910,6 +981,8 @@ fn load_variant(spec: &LoadSpec, variant: TrainVariant) -> Result<Box<dyn Traine
         variant,
         root,
         device: candle_gen::default_device()?,
+        quantize: spec.quantize,
+        base_is_packed,
     }))
 }
 
@@ -1005,6 +1078,20 @@ impl Trainer for WanMoeTrainer {
                 "{} trainer does not yet support resume",
                 self.variant.id()
             )));
+        }
+        gen_core_train::validate_qlora_request(
+            self.variant.id(),
+            self.base_is_packed || self.quantize.is_some(),
+            &req.config,
+        )?;
+        if let Some(q) = self.quantize {
+            if !self.base_is_packed {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{} trainer: on-load {q:?} quantization of a dense snapshot is unsupported; \
+                     select a prepacked Q4/Q8 tier for QLoRA",
+                    self.variant.id()
+                )));
+            }
         }
         if req
             .items
@@ -1272,7 +1359,6 @@ impl WanMoeTrainer {
         // --- build the two experts (transformer/ = high-noise, transformer_2/ = low-noise) ---
         let suffixes = flow_match::resolve_target_suffixes(cfg, &WAN_ATTN_TARGETS);
         let accum = cfg.gradient_accumulation.max(1);
-        let weight_decay = flow_match::effective_weight_decay(cfg);
         let mae = flow_match::is_mae(cfg);
         let boundary = variant.boundary();
         let plans = if dual {
@@ -1310,12 +1396,7 @@ impl WanMoeTrainer {
                 .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9));
             let set = flow_match::install_adapt_adapters(&mut dit, cfg, &suffixes, seed, device)?;
             dit.prepare_training()?;
-            let opt = TrainOptimizer::from_config(
-                &cfg.optimizer,
-                set.vars.clone(),
-                cfg.learning_rate,
-                weight_decay,
-            )?;
+            let opt = flow_match::optimizer_from_config(cfg, set.vars.clone())?;
             let (total_updates, warmup_updates) =
                 schedule_updates(expert_schedule_micro, accum, expert_warmup);
             experts.push(ExpertState {
@@ -1366,6 +1447,24 @@ impl WanMoeTrainer {
         // Candle's dense backward materializes frozen-base gradients, but a false flag must retain
         // the dense kernel rather than silently changing the requested execution semantics.
         let use_checkpoint = use_checkpointed_backward(cfg);
+        let hw_budget = flow_match::device_training_budget_bytes(device, LABEL);
+        let effective_budget = cfg
+            .memory_limit_bytes
+            .map_or(hw_budget, |limit| hw_budget.min(limit));
+        let mut expert_residencies = Vec::with_capacity(experts.len());
+        for expert in &mut experts {
+            let plan = plan_swappable_blocks(
+                expert.dit.blocks(),
+                cfg,
+                expert.dit.trunk_weight_bytes(),
+                0,
+                Some(effective_budget),
+            )?;
+            if plan.is_streamed() {
+                offload_blocks_to_host(expert.dit.blocks_mut())?;
+            }
+            expert_residencies.push(plan.residency);
+        }
         let mut last_loss = 0.0f32;
         let mut steps_run = 0u32;
         for step in 1..=cfg.steps {
@@ -1407,7 +1506,7 @@ impl WanMoeTrainer {
                 flow_match::noise_seed(cfg.seed, step),
                 device,
             )?;
-            let (losses, grads) = compute_step_loss_grads(
+            let (losses, grads, _) = compute_step_loss_grads_with_residency(
                 &experts[ei].dit,
                 &experts[ei].set.vars,
                 x0,
@@ -1420,6 +1519,7 @@ impl WanMoeTrainer {
                 mask_weight.as_ref(),
                 compute_dtype,
                 use_checkpoint,
+                expert_residencies[ei],
                 y_channels,
                 aux.as_ref(),
             )?;
@@ -1459,6 +1559,11 @@ impl WanMoeTrainer {
                     // Freeze BOTH experts' adapters to detached snapshots so the preview denoise runs
                     // graph-free (the factor `Var`s are otherwise tracked → the forward's activations are
                     // retained → OOM at full resolution). Restored right after so training keeps its grads.
+                    for (ex, &res) in experts.iter_mut().zip(&expert_residencies) {
+                        if res.is_streamed() {
+                            restore_blocks_to_device(ex.dit.blocks_mut(), device)?;
+                        }
+                    }
                     freeze_preview_lora_hosts(experts.iter_mut().map(|ex| &mut ex.dit))?;
                     for (i, prompt) in state.prompts.iter().enumerate() {
                         if req.cancel.is_cancelled() {
@@ -1490,6 +1595,11 @@ impl WanMoeTrainer {
                         }
                     }
                     thaw_preview_lora_hosts(experts.iter_mut().map(|ex| &mut ex.dit))?;
+                    for (ex, &res) in experts.iter_mut().zip(&expert_residencies) {
+                        if res.is_streamed() {
+                            offload_blocks_to_host(ex.dit.blocks_mut())?;
+                        }
+                    }
                 }
             }
 
@@ -2352,6 +2462,189 @@ mod tests {
         );
     }
 
+    /// SW-7433 (AC2): verify shared residency planner selects resident when budget covers all Wan
+    /// blocks and 1-block-window streaming when budget is tighter or optimized composition is on,
+    /// pricing peak device weights at exactly 1 block + trunk.
+    #[test]
+    fn block_residency_planner_accounts_for_wan_1_block_plus_trunk() {
+        let mib = 1u64 << 20;
+        let trunk = 512 * mib;
+        let per_block = 700 * mib; // ~14B / 40 blocks in bf16
+        let mut cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..TrainingConfig::default()
+        };
+        let block_bytes = vec![per_block; 40];
+        let input_fits = gen_core_train::TrainerBlockResidencyInput::from_config(
+            &cfg,
+            trunk,
+            block_bytes.clone(),
+            2048 * mib,
+            Some(48 * 1024 * mib),
+        )
+        .unwrap();
+        let resident = gen_core_train::plan_trainer_block_residency(&input_fits).unwrap();
+        assert_eq!(
+            resident.residency,
+            gen_core_train::ResolvedBlockResidency::Resident
+        );
+        assert_eq!(resident.peak_device_weight_bytes, trunk + 40 * per_block);
+
+        let input_tight = gen_core_train::TrainerBlockResidencyInput::from_config(
+            &cfg,
+            trunk,
+            block_bytes.clone(),
+            2048 * mib,
+            Some(16 * 1024 * mib),
+        )
+        .unwrap();
+        let streamed = gen_core_train::plan_trainer_block_residency(&input_tight).unwrap();
+        assert_eq!(
+            streamed.residency,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(streamed.window_blocks, 1);
+        assert_eq!(streamed.peak_device_weight_bytes, trunk + per_block);
+        assert!(streamed.fits_budget);
+
+        cfg.model_options.insert(
+            gen_core_train::MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+            serde_json::Value::Bool(true),
+        );
+        let input_opt = gen_core_train::TrainerBlockResidencyInput::from_config(
+            &cfg,
+            trunk,
+            block_bytes,
+            2048 * mib,
+            Some(96 * 1024 * mib),
+        )
+        .unwrap();
+        let opt = gen_core_train::plan_trainer_block_residency(&input_opt).unwrap();
+        assert_eq!(
+            opt.residency,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(opt.peak_device_weight_bytes, trunk + per_block);
+    }
+
+    /// SW-7433 (AC1): tiny synthetic 2-block Wan DiT 1-step parity between resident checkpointed
+    /// training and 1-block-window host-swapped streaming (loss + every LoRA adapter gradient +
+    /// 1-block peak residency diagnostics).
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let dev = Device::Cpu;
+        let mut cfg = tiny_cfg();
+        cfg.num_layers = 2;
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let _fixture = WanTransformer::new(&cfg, vb).unwrap();
+        randomize_base(&vm, &dev);
+        let weights = vm
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_tensor().detach()))
+            .collect();
+        let mut dit =
+            WanTransformer::new(&cfg, VarBuilder::from_tensors(weights, DType::F32, &dev)).unwrap();
+        let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        for v in &set.vars {
+            v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
+                .unwrap();
+        }
+        let (x0, umt5, noise, cos, sin) = tiny_inputs(&cfg, &dev);
+
+        // Resident checkpointed baseline.
+        let (loss_res, g_res, diag_res) = compute_step_loss_grads_with_residency(
+            &dit,
+            &set.vars,
+            &x0,
+            &umt5,
+            0.5,
+            &noise,
+            &cos,
+            &sin,
+            false,
+            None,
+            DType::F32,
+            true,
+            gen_core_train::ResolvedBlockResidency::Resident,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(diag_res.is_none());
+
+        // Offload frozen blocks to host and run 1-block-window streamed checkpointed step.
+        let offloaded = offload_blocks_to_host(dit.blocks_mut()).unwrap();
+        assert!(offloaded > 0);
+        let (loss_str, g_str, diag_str) = compute_step_loss_grads_with_residency(
+            &dit,
+            &set.vars,
+            &x0,
+            &umt5,
+            0.5,
+            &noise,
+            &cos,
+            &sin,
+            false,
+            None,
+            DType::F32,
+            true,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block,
+            0,
+            None,
+        )
+        .unwrap();
+        let diag = diag_str.expect("streamed step must emit block-swap diagnostics");
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.block_stages, 2 * cfg.num_layers);
+        assert_eq!(diag.teardown_syncs, 1);
+
+        assert!(
+            (loss_res.total - loss_str.total).abs() < 1e-4,
+            "wan loss parity: resident {} vs streamed {}",
+            loss_res.total,
+            loss_str.total
+        );
+        let mut saw_nonzero = false;
+        for (i, v) in set.vars.iter().enumerate() {
+            let a = g_res
+                .get(v.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let b = g_str
+                .get(v.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert!(
+                    (x - y).abs() < 1e-4,
+                    "wan grad mismatch var {i}: resident {x} vs streamed {y}"
+                );
+                if x.abs() > 1e-6 {
+                    saw_nonzero = true;
+                }
+            }
+        }
+        assert!(saw_nonzero, "expected nonzero adapter grads to compare");
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
+    }
+
     /// sc-24828: subject-masked loss on both backward paths (the checkpointed one is what every
     /// real expert step runs). An all-ones map is the unweighted loss; an all-zero map zeroes the loss
     /// AND every adapter gradient (dense and checkpointed); a half map matches across paths.
@@ -3159,5 +3452,50 @@ mod subject_mask_reference_tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED training::subject_mask_reference_tests::the_video_reference_path_hands_each_entry_its_items_mask");
+    }
+
+    #[test]
+    fn opt9_wan_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            let trainer =
+                load_trainer(&opt_in_spec).expect("allow_quantized_base=true must admit Q4/Q8");
+            // On a dense snapshot (no packed config/scales on disk), validate must explicitly
+            // refuse on-load quantization rather than silently training dense weights.
+            let mut req = TrainingRequest {
+                items: vec![candle_gen::gen_core::train::TrainingItem::captioned(
+                    "/clip.mp4".into(),
+                    "caption".into(),
+                )],
+                config: candle_gen::gen_core::train::TrainingConfig {
+                    qlora_quantized_base: true,
+                    ..Default::default()
+                },
+                output_dir: "/out".into(),
+                file_name: "adapter.safetensors".into(),
+                trigger_words: Vec::new(),
+                cancel: candle_gen::gen_core::runtime::CancelFlag::new(),
+            };
+            let err = trainer.validate(&req).unwrap_err();
+            assert!(
+                matches!(err, candle_gen::gen_core::Error::Unsupported(_)),
+                "dense snapshot with {q:?} must be refused as Unsupported, got {err:?}"
+            );
+            req.config.qlora_quantized_base = false;
+            assert!(
+                trainer.validate(&req).is_err(),
+                "validate must also require qlora_quantized_base=true for {q:?}"
+            );
+        }
     }
 }

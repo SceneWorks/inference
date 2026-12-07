@@ -15,15 +15,20 @@
 //! 3B (default) + 7B (pixel-mode RoPE — sc-5197) are wired; `spec.quantize` Q4/Q8 quantizes the DiT
 //! Linears at load (sc-5198).
 
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 use mlx_rs::Dtype;
 
+use mlx_gen::gen_core::tiling::TilingConfig;
+use mlx_gen::gen_core::{LoadShape, OffloadPolicy};
 use mlx_gen::{
     Conditioning, ConditioningKind, Error, GenerationOutput, GenerationRequest, Generator, Image,
     LoadSpec, Modality, ModelDescriptor, Precision, Progress, Quant, Result, WeightsSource,
 };
 
 use crate::config::DitConfig;
-use crate::pipeline::Seedvr2Pipeline;
+use crate::pipeline::{Seedvr2Pipeline, Seedvr2ResidencyConfig, Seedvr2StagedPipeline};
 
 pub const MODEL_ID: &str = "seedvr2";
 pub const MODEL_ID_3B: &str = "seedvr2_3b";
@@ -99,6 +104,11 @@ fn route_for(
             residency: mlx_gen::gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
+                        mlx_gen::gen_core::ResidencyPhaseKind::ConditioningEncode,
+                        ["seedvr2_vae"],
+                        false,
+                    ),
+                    mlx_gen::gen_core::ResidencyPhaseNode::new(
                         mlx_gen::gen_core::ResidencyPhaseKind::Denoise,
                         [model_id],
                         false,
@@ -109,7 +119,7 @@ fn route_for(
                         false,
                     ),
                 ],
-                supports_sequential_offload: false,
+                supports_sequential_offload: true,
                 ..Default::default()
             },
             weight_plan: mlx_gen::gen_core::WeightPlanDeclaration {
@@ -195,9 +205,85 @@ pub fn descriptor_7b() -> ModelDescriptor {
     descriptor_for(MODEL_ID_7B)
 }
 
+enum ResidencySlot<R, S> {
+    Resident(R),
+    Staged(S),
+    Unloaded,
+}
+
+enum ResolvedBackend<'a, R, S> {
+    Resident {
+        pipe: &'a R,
+        vae_tiling: Option<TilingConfig>,
+    },
+    Staged(&'a S),
+}
+
+impl<R, S> ResidencySlot<R, S> {
+    /// Transition this backend slot to satisfy `residency` without ever holding resident and
+    /// staged pipelines co-resident in unified memory (`SW-7450` / `OPT-23`):
+    ///
+    /// - When `!residency.uses_staged_or_streamed()` (including a `tile_vae_decode`-only request),
+    ///   keep a warm `Resident` pipeline pinned and forward `residency.vae_tiling` directly as a
+    ///   per-request decode override. If the slot was previously evicted or staged, drop it and
+    ///   flush cache before reloading `Resident`.
+    /// - When `residency.uses_staged_or_streamed()`, reuse an existing matching `Staged` pipeline;
+    ///   otherwise drop `Resident` (or a mismatched `Staged` pipeline) and flush cache **before**
+    ///   constructing the staged/streamed pipeline.
+    fn resolve<'a>(
+        &'a mut self,
+        residency: Seedvr2ResidencyConfig,
+        staged_matches: impl Fn(&S, &Seedvr2ResidencyConfig) -> bool,
+        clear_cache: impl Fn(),
+        load_resident: impl FnOnce() -> Result<R>,
+        load_staged: impl FnOnce(Seedvr2ResidencyConfig) -> Result<S>,
+    ) -> Result<ResolvedBackend<'a, R, S>> {
+        if !residency.uses_staged_or_streamed() {
+            if !matches!(self, Self::Resident(_)) {
+                let had_state = !matches!(self, Self::Unloaded);
+                *self = Self::Unloaded;
+                if had_state {
+                    clear_cache();
+                }
+                *self = Self::Resident(load_resident()?);
+            }
+            let Self::Resident(pipe) = self else {
+                unreachable!("resident slot populated above");
+            };
+            return Ok(ResolvedBackend::Resident {
+                pipe,
+                vae_tiling: residency.vae_tiling,
+            });
+        }
+
+        let reuse_staged = matches!(self, Self::Staged(s) if staged_matches(s, &residency));
+        if !reuse_staged {
+            let had_state = !matches!(self, Self::Unloaded);
+            *self = Self::Unloaded;
+            if had_state {
+                clear_cache();
+            }
+            *self = Self::Staged(load_staged(residency)?);
+        }
+        let Self::Staged(staged) = self else {
+            unreachable!("staged slot populated above");
+        };
+        Ok(ResolvedBackend::Staged(staged))
+    }
+}
+
+type Seedvr2Backend = ResidencySlot<Box<Seedvr2Pipeline>, Box<Seedvr2StagedPipeline>>;
+
 pub struct Seedvr2Generator {
     descriptor: ModelDescriptor,
-    pipe: Seedvr2Pipeline,
+    root: PathBuf,
+    dit_file: &'static str,
+    cfg: DitConfig,
+    dtype: Dtype,
+    quant_bits: Option<i32>,
+    offload_policy: OffloadPolicy,
+    load_shape: LoadShape,
+    backend: Mutex<Seedvr2Backend>,
 }
 
 fn load_with(spec: &LoadSpec, id: &'static str) -> Result<Box<dyn Generator>> {
@@ -215,14 +301,40 @@ fn load_with(spec: &LoadSpec, id: &'static str) -> Result<Box<dyn Generator>> {
         }
     };
     let (dit_file, cfg) = variant(id);
-    let mut pipe = Seedvr2Pipeline::load(&dir, dit_file, &cfg, dtype)?;
-    // sc-5198: Q4/Q8 quantize the DiT Linears at load (the VAE stays dense).
-    if let Some(q) = spec.quantize {
-        pipe.quantize(q.bits())?;
-    }
+    let quant_bits = spec.quantize.map(|q| q.bits());
+    let load_residency = Seedvr2ResidencyConfig {
+        stage_residency: matches!(spec.offload_policy, OffloadPolicy::Sequential),
+        dit_block_window: matches!(spec.load_shape, LoadShape::DeferredMaterialization)
+            .then_some(1),
+        vae_tiling: None,
+    };
+    let backend = if load_residency.uses_staged_or_streamed() {
+        Seedvr2Backend::Staged(Box::new(Seedvr2StagedPipeline::from_checkpoint_dir(
+            &dir,
+            dit_file,
+            &cfg,
+            dtype,
+            quant_bits,
+            load_residency,
+        )?))
+    } else {
+        let mut pipe = Seedvr2Pipeline::load(&dir, dit_file, &cfg, dtype)?;
+        // sc-5198: Q4/Q8 quantize the DiT Linears at load (the VAE stays dense).
+        if let Some(bits) = quant_bits {
+            pipe.quantize(bits)?;
+        }
+        Seedvr2Backend::Resident(Box::new(pipe))
+    };
     Ok(Box::new(Seedvr2Generator {
         descriptor: descriptor_for(id),
-        pipe,
+        root: dir,
+        dit_file,
+        cfg,
+        dtype,
+        quant_bits,
+        offload_policy: spec.offload_policy,
+        load_shape: spec.load_shape,
+        backend: Mutex::new(backend),
     }))
 }
 
@@ -322,21 +434,79 @@ fn reference_image(req: &GenerationRequest) -> Option<&Image> {
 }
 
 impl Seedvr2Generator {
+    fn load_resident_pipeline(&self) -> Result<Box<Seedvr2Pipeline>> {
+        let mut pipe = Seedvr2Pipeline::load(&self.root, self.dit_file, &self.cfg, self.dtype)?;
+        if let Some(bits) = self.quant_bits {
+            pipe.quantize(bits)?;
+        }
+        Ok(Box::new(pipe))
+    }
+
+    fn load_staged_pipeline(
+        &self,
+        residency: Seedvr2ResidencyConfig,
+    ) -> Result<Box<Seedvr2StagedPipeline>> {
+        Ok(Box::new(Seedvr2StagedPipeline::from_checkpoint_dir(
+            &self.root,
+            self.dit_file,
+            &self.cfg,
+            self.dtype,
+            self.quant_bits,
+            residency,
+        )?))
+    }
+
+    fn resolve_residency(&self, req: &GenerationRequest) -> Result<Seedvr2ResidencyConfig> {
+        Seedvr2ResidencyConfig::from_load_and_request(
+            self.descriptor.id,
+            self.offload_policy,
+            self.load_shape,
+            req,
+        )
+        .map_err(Into::into)
+    }
+
+    fn effective_weights_bytes(&self, residency: &Seedvr2ResidencyConfig) -> usize {
+        let guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            Seedvr2Backend::Resident(pipe) if !residency.uses_staged_or_streamed() => {
+                pipe.weights_bytes()
+            }
+            Seedvr2Backend::Staged(staged) if staged.residency() == residency => {
+                staged.weights_bytes()
+            }
+            _ => {
+                let total = crate::video::estimated_weights_bytes(self.descriptor.id);
+                let vae_est = 500_000_000usize.min(total / 4);
+                let dit_est = total.saturating_sub(vae_est);
+                residency.effective_weights_bytes(
+                    vae_est,
+                    dit_est,
+                    self.cfg.num_layers.max(1) as usize,
+                )
+            }
+        }
+    }
+
     fn compile_render_plan(
         &self,
         req: &GenerationRequest,
+        residency: &Seedvr2ResidencyConfig,
     ) -> Result<crate::video::Seedvr2RenderPlan> {
         crate::video::Seedvr2RenderPlan::compile(
             &self.descriptor,
             req,
-            self.pipe.weights_bytes(),
+            self.effective_weights_bytes(residency),
             crate::video::safe_budget_gib(),
             None,
         )
         .map_err(Into::into)
     }
 
-    fn validate_impl(&self, req: &GenerationRequest) -> Result<crate::video::Seedvr2RenderPlan> {
+    fn validate_impl(
+        &self,
+        req: &GenerationRequest,
+    ) -> Result<(crate::video::Seedvr2RenderPlan, Seedvr2ResidencyConfig)> {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
@@ -355,7 +525,9 @@ impl Seedvr2Generator {
             )));
         }
         reject_unimplemented_video_clip_knobs(self.descriptor.id, req)?;
-        self.compile_render_plan(req)
+        let residency = self.resolve_residency(req)?;
+        let plan = self.compile_render_plan(req, &residency)?;
+        Ok((plan, residency))
     }
 
     fn generate_impl(
@@ -363,7 +535,28 @@ impl Seedvr2Generator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
-        let plan = self.validate_impl(req)?;
+        let (pre_plan, residency) = self.validate_impl(req)?;
+        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let active = backend.resolve(
+            residency,
+            |staged, r| staged.residency() == r,
+            mlx_rs::memory::clear_cache,
+            || self.load_resident_pipeline(),
+            |r| self.load_staged_pipeline(r),
+        )?;
+        let live_weights_bytes = match &active {
+            ResolvedBackend::Resident { pipe, .. } => pipe.weights_bytes(),
+            ResolvedBackend::Staged(staged) => staged.weights_bytes(),
+        };
+        let plan = pre_plan
+            .with_live_budget(
+                &self.descriptor,
+                req,
+                live_weights_bytes,
+                crate::video::safe_budget_gib(),
+                None,
+            )
+            .map_err(Error::from)?;
         let base_seed = plan.base_seed;
         let softness = plan.softness;
 
@@ -371,16 +564,30 @@ impl Seedvr2Generator {
             if req.cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
-            let frames = self.pipe.generate_video_for_route(
-                clip.frames,
-                req.width as i32,
-                req.height as i32,
-                base_seed,
-                softness,
-                &plan.route,
-                &req.cancel,
-                on_progress,
-            )?;
+            let frames = match &active {
+                ResolvedBackend::Staged(staged) => staged.generate_video_for_route(
+                    clip.frames,
+                    req.width as i32,
+                    req.height as i32,
+                    base_seed,
+                    softness,
+                    &plan.route,
+                    &req.cancel,
+                    on_progress,
+                )?,
+                ResolvedBackend::Resident { pipe, vae_tiling } => pipe
+                    .generate_video_for_route_with_tiling(
+                        clip.frames,
+                        req.width as i32,
+                        req.height as i32,
+                        base_seed,
+                        softness,
+                        &plan.route,
+                        vae_tiling.as_ref(),
+                        &req.cancel,
+                        on_progress,
+                    )?,
+            };
             on_progress(Progress::Decoding);
             let output = GenerationOutput::Video {
                 frames,
@@ -400,19 +607,34 @@ impl Seedvr2Generator {
             let seed = base_seed.wrapping_add(i as u64);
             mlx_gen::video_execution::output_index(i as usize);
             let idx = i as usize;
-            let img = self.pipe.generate_still_for_route(
-                image,
-                req.width as i32,
-                req.height as i32,
-                seed,
-                softness,
-                &plan.route,
-                &req.cancel,
-                &mut |tile_idx, n_tiles| {
-                    let (current, total) = fold_tile_progress(idx, tile_idx, n_tiles, count);
-                    on_progress(Progress::Step { current, total });
-                },
-            )?;
+            let mut tile_cb = |tile_idx: usize, n_tiles: usize| {
+                let (current, total) = fold_tile_progress(idx, tile_idx, n_tiles, count);
+                on_progress(Progress::Step { current, total });
+            };
+            let img = match &active {
+                ResolvedBackend::Staged(staged) => staged.generate_still_for_route(
+                    image,
+                    req.width as i32,
+                    req.height as i32,
+                    seed,
+                    softness,
+                    &plan.route,
+                    &req.cancel,
+                    &mut tile_cb,
+                )?,
+                ResolvedBackend::Resident { pipe, vae_tiling } => pipe
+                    .generate_still_for_route_with_tiling(
+                        image,
+                        req.width as i32,
+                        req.height as i32,
+                        seed,
+                        softness,
+                        &plan.route,
+                        vae_tiling.as_ref(),
+                        &req.cancel,
+                        &mut tile_cb,
+                    )?,
+            };
             out.push(img);
         }
         on_progress(Progress::Decoding);
@@ -778,5 +1000,212 @@ mod tests {
             p_vid_tiled.route,
             Seedvr2Route::VideoSpatialTiled { frame_count: 4, .. }
         ));
+    }
+
+    #[test]
+    fn seedvr2_routes_advertise_sequential_offload_and_streamable_blocks() {
+        for (route, expected_layers) in [
+            (route_base(), 32usize),
+            (route_3b(), 32usize),
+            (route_7b(), 36usize),
+        ] {
+            assert!(
+                route.structure.residency.supports_sequential_offload,
+                "{}: must advertise sequential offload for staged VAE/DiT residency",
+                route.route_id
+            );
+            assert_eq!(route.structure.residency.lifetime_graph.len(), 3);
+            let plan = route
+                .structure
+                .weight_plan
+                .plan
+                .as_ref()
+                .expect("weight plan");
+            let dit = plan
+                .components
+                .iter()
+                .find(|c| c.component_id == "transformer")
+                .expect("transformer component");
+            assert!(
+                matches!(
+                    &dit.block_layout,
+                    mlx_gen::gen_core::weight_plan::BlockLayout::IndexedBlocks {
+                        prefix,
+                        count,
+                        streamable: true,
+                    } if prefix == "blocks." && *count == expected_layers
+                ),
+                "{}: expected streamable {expected_layers}-block layout, got {:?}",
+                route.route_id,
+                dit.block_layout
+            );
+        }
+    }
+
+    #[test]
+    fn residency_slot_evicts_resident_before_staged_and_reuses_resident_for_vae_tiling() {
+        use mlx_gen::gen_core::tiling::SpatialTiling;
+        use std::sync::{Arc, Mutex};
+
+        struct TrackedResident {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            live_count: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Drop for TrackedResident {
+            fn drop(&mut self) {
+                self.live_count
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                self.events.lock().unwrap().push("drop_resident");
+            }
+        }
+
+        struct TrackedStaged {
+            residency: Seedvr2ResidencyConfig,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Drop for TrackedStaged {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push("drop_staged");
+            }
+        }
+
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let live_resident = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+
+        let mut slot: ResidencySlot<TrackedResident, TrackedStaged> =
+            ResidencySlot::Resident(TrackedResident {
+                events: events.clone(),
+                live_count: live_resident.clone(),
+            });
+
+        // 1. tile_vae_decode-only request keeps warm Resident pinned and forwards TilingConfig.
+        let vae_tiling = TilingConfig {
+            spatial: Some(SpatialTiling {
+                tile_px: 512,
+                overlap_px: 64,
+            }),
+            temporal: None,
+        };
+        let tile_only = Seedvr2ResidencyConfig::resident().with_vae_tiling(vae_tiling);
+        assert!(!tile_only.uses_staged_or_streamed());
+        {
+            let resolved = slot
+                .resolve(
+                    tile_only,
+                    |s, r| &s.residency == r,
+                    || events.lock().unwrap().push("clear_cache"),
+                    || panic!("must reuse warm resident for vae_tiling-only request"),
+                    |_| panic!("must not construct staged pipeline for vae_tiling-only request"),
+                )
+                .unwrap();
+            assert!(matches!(
+                resolved,
+                ResolvedBackend::Resident {
+                    vae_tiling: Some(cfg),
+                    ..
+                } if cfg.spatial.map(|s| (s.tile_px, s.overlap_px)) == Some((512, 64))
+                    && cfg.temporal.is_none()
+            ));
+        }
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!(live_resident.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Staged/streamed request evicts Resident + flushes cache BEFORE loading Staged.
+        let staged_cfg = Seedvr2ResidencyConfig::staged_streamed();
+        {
+            let events_load = events.clone();
+            let live_load = live_resident.clone();
+            let resolved = slot
+                .resolve(
+                    staged_cfg.clone(),
+                    |s, r| &s.residency == r,
+                    || events.lock().unwrap().push("clear_cache"),
+                    || panic!("staged request must not load resident"),
+                    |r| {
+                        assert_eq!(
+                            live_load.load(std::sync::atomic::Ordering::SeqCst),
+                            0,
+                            "resident pipeline must be dropped before loading staged"
+                        );
+                        events_load.lock().unwrap().push("load_staged");
+                        Ok(TrackedStaged {
+                            residency: r,
+                            events: events_load,
+                        })
+                    },
+                )
+                .unwrap();
+            assert!(matches!(resolved, ResolvedBackend::Staged(_)));
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["drop_resident", "clear_cache", "load_staged"]
+        );
+
+        // 3. Repeat matching staged request reuses the staged slot with zero reload/eviction.
+        events.lock().unwrap().clear();
+        {
+            let resolved = slot
+                .resolve(
+                    staged_cfg.clone(),
+                    |s, r| &s.residency == r,
+                    || events.lock().unwrap().push("clear_cache"),
+                    || panic!("matching staged request must not reload resident"),
+                    |_| panic!("matching staged request must reuse staged slot"),
+                )
+                .unwrap();
+            assert!(matches!(resolved, ResolvedBackend::Staged(_)));
+        }
+        assert!(events.lock().unwrap().is_empty());
+
+        // 4. Subsequent default resident request drops Staged + flushes cache BEFORE reloading Resident.
+        {
+            let events_load = events.clone();
+            let live_load = live_resident.clone();
+            let resolved = slot
+                .resolve(
+                    Seedvr2ResidencyConfig::resident(),
+                    |s, r| &s.residency == r,
+                    || events.lock().unwrap().push("clear_cache"),
+                    || {
+                        live_load.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        events_load.lock().unwrap().push("load_resident");
+                        Ok(TrackedResident {
+                            events: events_load,
+                            live_count: live_load,
+                        })
+                    },
+                    |_| panic!("resident request must not load staged"),
+                )
+                .unwrap();
+            assert!(matches!(
+                resolved,
+                ResolvedBackend::Resident {
+                    vae_tiling: None,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["drop_staged", "clear_cache", "load_resident"]
+        );
+
+        // 5. Failed staged load after eviction leaves slot Unloaded (no leaked resident).
+        events.lock().unwrap().clear();
+        let err = slot.resolve(
+            staged_cfg,
+            |s, r| &s.residency == r,
+            || events.lock().unwrap().push("clear_cache"),
+            || panic!("staged request must not load resident"),
+            |_| Err(Error::Msg("simulated staged load error".into())),
+        );
+        assert!(err.is_err());
+        assert!(matches!(slot, ResidencySlot::Unloaded));
+        assert_eq!(live_resident.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["drop_resident", "clear_cache"]
+        );
     }
 }

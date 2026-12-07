@@ -25,15 +25,21 @@
 //!
 //! [`flux2_klein_9b`]: crate::model::load_klein_9b
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use mlx_gen::exec_policy::materialize_all;
-use mlx_gen::quant::{load_dir_map, quantize_map, save_map};
+use mlx_gen::exec_policy::{materialize, materialize_all};
+use mlx_gen::quant::{is_quant_aligned, quantize_cached, quantize_map};
+#[cfg(test)]
+use mlx_gen::quant::{load_dir_map, save_map};
+use mlx_gen::safetensors_stream::{
+    mlx_affine_quant_shapes, PlannedTensor, SafetensorsStreamReader, SafetensorsStreamWriter,
+    StoredDtype, StreamWriteStats, STREAM_COPY_CHUNK_BYTES,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::{concatenate_axis, split};
-use mlx_rs::Array;
+use mlx_rs::{Array, Dtype};
 
 /// Borrowed-from-base subdirs: a transformer-only fine-tune does not touch these, so taking them
 /// from the installed base klein-9B is correct. Symlinked (absolute) to avoid duplicating the
@@ -253,8 +259,8 @@ fn safetensors_header_shapes(path: &Path) -> Result<HashMap<String, Vec<i64>>> {
 /// Hard guard: the produced key set + shapes must exactly match the base klein diffusers
 /// transformer (the ground-truth layout the loader consumes). Catches a botched remap (missing /
 /// extra / wrong-shape keys) at convert time rather than as garbage at generate time.
-fn validate_against_base(
-    produced: &HashMap<String, Array>,
+fn validate_shapes_against_base(
+    produced: &HashMap<String, Vec<i64>>,
     base_transformer_dir: &Path,
 ) -> Result<()> {
     let mut base: HashMap<String, Vec<i64>> = HashMap::new();
@@ -278,10 +284,7 @@ fn validate_against_base(
     let mut extra: Vec<&String> = produced.keys().filter(|k| !base.contains_key(*k)).collect();
     let mut bad_shape: Vec<&String> = produced
         .iter()
-        .filter(|(k, v)| {
-            base.get(*k)
-                .is_some_and(|b| b.iter().map(|&d| d as i32).ne(v.shape().iter().copied()))
-        })
+        .filter(|(k, v)| base.get(*k).is_some_and(|b| b != *v))
         .map(|(k, _)| k)
         .collect();
     if missing.is_empty() && extra.is_empty() && bad_shape.is_empty() {
@@ -300,6 +303,109 @@ fn validate_against_base(
         &extra[..extra.len().min(5)],
         &bad_shape[..bad_shape.len().min(5)],
     )))
+}
+
+enum Flux2StreamAction {
+    /// Direct 1:1 raw byte copy of the whole source tensor.
+    Full { src_key: String },
+    /// One contiguous axis-0 third (`part` in `0..3`) of a fused `[3·d, …]` qkv tensor.
+    Third { src_key: String, part: u64 },
+    /// Axis-0 half-swap (`[half..2·half]` followed by `[0..half]`) of `final_layer.adaLN_modulation.1`.
+    SwapHalves { src_key: String },
+}
+
+/// Plan the exact diffusers output layout from the source `.safetensors` header alone (zero weight
+/// payload bytes read). Mirrors [`build_target_state_dict`] 1:1.
+fn plan_target_state_dict(
+    reader: &SafetensorsStreamReader,
+) -> Result<(Vec<PlannedTensor>, BTreeMap<String, Flux2StreamAction>)> {
+    let mut planned = Vec::new();
+    let mut actions = BTreeMap::new();
+
+    for (s, d) in TOP_RENAMES {
+        let info = reader.require(s)?;
+        planned.push(PlannedTensor::new(*d, info.dtype, info.shape.clone()));
+        actions.insert(
+            (*d).to_string(),
+            Flux2StreamAction::Full {
+                src_key: (*s).to_string(),
+            },
+        );
+    }
+
+    let adaln = reader.require(ADALN_SOURCE)?;
+    if adaln.shape.is_empty() || adaln.shape[0] % 2 != 0 {
+        return Err(Error::Msg(format!(
+            "adaLN half-swap expected even axis-0 dim, got shape {:?}",
+            adaln.shape
+        )));
+    }
+    planned.push(PlannedTensor::new(
+        ADALN_TARGET,
+        adaln.dtype,
+        adaln.shape.clone(),
+    ));
+    actions.insert(
+        ADALN_TARGET.to_string(),
+        Flux2StreamAction::SwapHalves {
+            src_key: ADALN_SOURCE.to_string(),
+        },
+    );
+
+    let n_double = count_blocks(reader.keys(), "double_blocks");
+    for i in 0..n_double {
+        let (s, d) = (
+            format!("double_blocks.{i}"),
+            format!("transformer_blocks.{i}"),
+        );
+        for (src_suffix, [q, k, v]) in DOUBLE_QKV {
+            let src_key = format!("{s}.{src_suffix}");
+            let info = reader.require(&src_key)?;
+            if info.shape.is_empty() || info.shape[0] % 3 != 0 {
+                return Err(Error::Msg(format!(
+                    "fused qkv split expected axis-0 dim divisible by 3, got shape {:?}",
+                    info.shape
+                )));
+            }
+            let mut part_shape = info.shape.clone();
+            part_shape[0] /= 3;
+            for (part, dst_suffix) in [q, k, v].into_iter().enumerate() {
+                let dst_key = format!("{d}.{dst_suffix}");
+                planned.push(PlannedTensor::new(&dst_key, info.dtype, part_shape.clone()));
+                actions.insert(
+                    dst_key,
+                    Flux2StreamAction::Third {
+                        src_key: src_key.clone(),
+                        part: part as u64,
+                    },
+                );
+            }
+        }
+        for (src_suffix, dst_suffix) in DOUBLE_RENAMES {
+            let src_key = format!("{s}.{src_suffix}");
+            let info = reader.require(&src_key)?;
+            let dst_key = format!("{d}.{dst_suffix}");
+            planned.push(PlannedTensor::new(&dst_key, info.dtype, info.shape.clone()));
+            actions.insert(dst_key, Flux2StreamAction::Full { src_key });
+        }
+    }
+
+    let n_single = count_blocks(reader.keys(), "single_blocks");
+    for i in 0..n_single {
+        let (s, d) = (
+            format!("single_blocks.{i}"),
+            format!("single_transformer_blocks.{i}"),
+        );
+        for (src_suffix, dst_suffix) in SINGLE_RENAMES {
+            let src_key = format!("{s}.{src_suffix}");
+            let info = reader.require(&src_key)?;
+            let dst_key = format!("{d}.{dst_suffix}");
+            planned.push(PlannedTensor::new(&dst_key, info.dtype, info.shape.clone()));
+            actions.insert(dst_key, Flux2StreamAction::Full { src_key });
+        }
+    }
+
+    Ok((planned, actions))
 }
 
 /// Remove an existing path (file, symlink, or directory) if present, so a re-convert is idempotent.
@@ -321,14 +427,28 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 /// `flux2_klein_9b`) via the worker's `modelPath` seam.
 ///
 /// Faithful Rust/MLX port of the retired Python `mlx_flux_convert.py::convert_and_assemble`
-/// (sc-2235 / sc-3136). The borrowed subdirs are absolute symlinks (so they survive the worker's
-/// temp→final atomic rename without duplicating multi-GB weights); `model_index.json` and the
-/// transformer `config.json` are copied as real files.
+/// (sc-2235 / sc-3136), streaming tensor-by-tensor directly from the source `.safetensors` into
+/// `transformer/diffusion_pytorch_model.safetensors` through a bounded chunk buffer (SW-7449 /
+/// OPT-22) so host RAM stays O(1) instead of materializing the full ~18 GB checkpoint. The
+/// borrowed subdirs are absolute symlinks (so they survive the worker's temp→final atomic rename
+/// without duplicating multi-GB weights); `model_index.json` and the transformer `config.json` are
+/// copied as real files.
 pub fn convert_and_assemble(
     source_file: impl AsRef<Path>,
     base_dir: impl AsRef<Path>,
     out_dir: impl AsRef<Path>,
 ) -> Result<PathBuf> {
+    let (out, _stats) = convert_and_assemble_with_stats(source_file, base_dir, out_dir)?;
+    Ok(out)
+}
+
+/// [`convert_and_assemble`] returning streaming residency telemetry (used by tests to assert O(1)
+/// peak live tensor allocation).
+pub(crate) fn convert_and_assemble_with_stats(
+    source_file: impl AsRef<Path>,
+    base_dir: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+) -> Result<(PathBuf, StreamWriteStats)> {
     let source = source_file.as_ref();
     let base = base_dir.as_ref();
     let out = out_dir.as_ref();
@@ -346,21 +466,70 @@ pub fn convert_and_assemble(
         )));
     }
 
-    let src = Weights::from_file(source)?;
-    let produced = build_target_state_dict(&src)?;
-    validate_against_base(&produced, &base_transformer)?;
-
-    // Materialize before saving (mirrors the fork's explicit `mx.eval`).
-    let arrays: Vec<&Array> = produced.values().collect();
-    materialize_all(arrays)?;
+    // Header-only open, layout plan, and base-shape validation before reading any weight bytes.
+    let mut reader = SafetensorsStreamReader::open(source)?;
+    let (planned, actions) = plan_target_state_dict(&reader)?;
+    let produced_shapes: HashMap<String, Vec<i64>> = planned
+        .iter()
+        .map(|tensor| {
+            let shape = tensor
+                .shape
+                .iter()
+                .map(|&d| {
+                    i64::try_from(d).map_err(|_| {
+                        Error::Msg(format!(
+                            "{}: tensor {} dimension {d} exceeds i64",
+                            source.display(),
+                            tensor.name
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<i64>>>()?;
+            Ok((tensor.name.clone(), shape))
+        })
+        .collect::<Result<_>>()?;
+    validate_shapes_against_base(&produced_shapes, &base_transformer)?;
 
     let out_transformer = out.join("transformer");
     std::fs::create_dir_all(&out_transformer)?;
-    Array::save_safetensors(
-        produced.iter().map(|(k, v)| (k.as_str(), v)),
-        None::<&HashMap<String, String>>,
+    let mut writer = SafetensorsStreamWriter::create(
         out_transformer.join("diffusion_pytorch_model.safetensors"),
+        planned,
+        None,
     )?;
+    let mut scratch = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+    while let Some(dst_key) = writer.next_name().map(str::to_owned) {
+        match &actions[&dst_key] {
+            Flux2StreamAction::Full { src_key } => {
+                let bytes = reader.require(src_key)?.data_bytes;
+                writer.write_from_reader_ranges(
+                    &dst_key,
+                    &mut reader,
+                    &[(src_key.as_str(), 0, bytes)],
+                    &mut scratch,
+                )?;
+            }
+            Flux2StreamAction::Third { src_key, part } => {
+                let third = reader.require(src_key)?.data_bytes / 3;
+                writer.write_from_reader_ranges(
+                    &dst_key,
+                    &mut reader,
+                    &[(src_key.as_str(), *part * third, third)],
+                    &mut scratch,
+                )?;
+            }
+            Flux2StreamAction::SwapHalves { src_key } => {
+                let half = reader.require(src_key)?.data_bytes / 2;
+                writer.write_from_reader_ranges(
+                    &dst_key,
+                    &mut reader,
+                    &[(src_key.as_str(), half, half), (src_key.as_str(), 0, half)],
+                    &mut scratch,
+                )?;
+            }
+        }
+    }
+    let stats = writer.finish()?;
     std::fs::copy(
         base_transformer.join("config.json"),
         out_transformer.join("config.json"),
@@ -388,7 +557,7 @@ pub fn convert_and_assemble(
         std::os::unix::fs::symlink(&src_path, &dst)?;
     }
 
-    Ok(out.to_path_buf())
+    Ok((out.to_path_buf(), stats))
 }
 
 // ============================================================================================
@@ -520,6 +689,146 @@ fn reject_packed_source(src: &Path, component: &str, requested_bits: i32) -> Res
     }
 }
 
+enum QuantDirStreamAction {
+    Passthrough { src_key: String },
+    Quantized { src_key: String, base: String },
+}
+
+/// Stream-quantize every shard under `src` directly into `dst_file`, keeping peak live residency
+/// bounded to one weight tensor + its packed `(weight, scales, biases)` triple. Unpacked tensors
+/// stream directly from their source shard without allocating MLX arrays. Mirrors
+/// [`mlx_gen::quant::quantize_map`] bit-for-bit.
+fn stream_quantize_dir(
+    src: &Path,
+    dst_file: &Path,
+    bits: i32,
+    group_size: i32,
+    is_target: impl Fn(&str) -> bool,
+) -> Result<StreamWriteStats> {
+    let mut reader = SafetensorsStreamReader::open_dir(src)?;
+    let mut planned = Vec::with_capacity(reader.len() * 2);
+    let mut actions: BTreeMap<String, QuantDirStreamAction> = BTreeMap::new();
+
+    for (name, info) in reader.iter() {
+        let base = name.strip_suffix(".weight").filter(|b| is_target(b));
+        let packable = base.is_some()
+            && info.shape.len() == 2
+            && i32::try_from(info.shape[1])
+                .is_ok_and(|in_f| is_quant_aligned(in_f, group_size) && in_f >= group_size);
+        if let (Some(base), true) = (base, packable) {
+            let (wq_shape, sb_shape) = mlx_affine_quant_shapes(&info.shape, bits, group_size)?;
+            let base = base.to_string();
+            for (out_name, dtype, shape) in [
+                (format!("{base}.weight"), StoredDtype::U32, wq_shape),
+                (
+                    format!("{base}.scales"),
+                    StoredDtype::BF16,
+                    sb_shape.clone(),
+                ),
+                (format!("{base}.biases"), StoredDtype::BF16, sb_shape),
+            ] {
+                planned.push(PlannedTensor::new(&out_name, dtype, shape));
+                if actions
+                    .insert(
+                        out_name.clone(),
+                        QuantDirStreamAction::Quantized {
+                            src_key: name.to_string(),
+                            base: base.clone(),
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(Error::Msg(format!(
+                        "flux2: duplicate quantized output key {out_name:?}"
+                    )));
+                }
+            }
+        } else {
+            planned.push(PlannedTensor::new(name, info.dtype, info.shape.clone()));
+            if actions
+                .insert(
+                    name.to_string(),
+                    QuantDirStreamAction::Passthrough {
+                        src_key: name.to_string(),
+                    },
+                )
+                .is_some()
+            {
+                return Err(Error::Msg(format!("flux2: duplicate output key {name:?}")));
+            }
+        }
+    }
+
+    let mut writer = SafetensorsStreamWriter::create(dst_file, planned, None)?;
+    let mut scratch = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+    let mut pending_quant: BTreeMap<String, Array> = BTreeMap::new();
+    let mut pending_bytes: u64 = 0;
+
+    while let Some(dst_key) = writer.next_name().map(str::to_owned) {
+        match &actions[&dst_key] {
+            QuantDirStreamAction::Passthrough { src_key } => {
+                let bytes = reader.require(src_key)?.data_bytes;
+                writer.observe_live(pending_quant.len(), pending_bytes);
+                writer.write_from_reader_ranges(
+                    &dst_key,
+                    &mut reader,
+                    &[(src_key.as_str(), 0, bytes)],
+                    &mut scratch,
+                )?;
+            }
+            QuantDirStreamAction::Quantized { src_key, base } => {
+                if !pending_quant.contains_key(&dst_key) {
+                    let src_arr = reader.read_array(src_key)?;
+                    let wbf16 = if src_arr.dtype() == Dtype::Bfloat16 {
+                        src_arr
+                    } else {
+                        let src_bytes = src_arr.nbytes() as u64;
+                        let cast = src_arr.as_dtype(Dtype::Bfloat16)?;
+                        materialize(&cast)?;
+                        writer.observe_live(
+                            pending_quant.len() + 2,
+                            pending_bytes
+                                .saturating_add(src_bytes)
+                                .saturating_add(cast.nbytes() as u64),
+                        );
+                        drop(src_arr);
+                        cast
+                    };
+                    let wbf16_bytes = wbf16.nbytes() as u64;
+                    let (wq, scales, biases) = quantize_cached(&wbf16, group_size, bits)?;
+                    materialize_all([&wq, &scales, &biases])?;
+                    let packed_bytes = (wq.nbytes() + scales.nbytes() + biases.nbytes()) as u64;
+                    writer.observe_live(
+                        pending_quant.len() + 4,
+                        pending_bytes
+                            .saturating_add(wbf16_bytes)
+                            .saturating_add(packed_bytes),
+                    );
+                    drop(wbf16);
+                    pending_quant.insert(format!("{base}.weight"), wq);
+                    pending_quant.insert(format!("{base}.scales"), scales);
+                    pending_quant.insert(format!("{base}.biases"), biases);
+                    pending_bytes = pending_bytes.saturating_add(packed_bytes);
+                }
+                let arr = pending_quant
+                    .remove(&dst_key)
+                    .expect("quantized output part present");
+                let arr_bytes = arr.nbytes() as u64;
+                writer.observe_live(pending_quant.len() + 1, pending_bytes);
+                writer.write_array(&dst_key, &arr)?;
+                pending_bytes = pending_bytes.saturating_sub(arr_bytes);
+                drop(arr);
+            }
+        }
+    }
+    if !pending_quant.is_empty() {
+        return Err(Error::Msg(
+            "flux2: streaming pre-quantization left unwritten quantized parts".into(),
+        ));
+    }
+    writer.finish()
+}
+
 /// Offline one-shot: read the dense bf16 `src` **transformer** dir (sharded `*.safetensors` +
 /// `config.json`) and write a pre-quantized `dst` transformer dir — a single packed Q4/Q8
 /// `diffusion_pytorch_model.safetensors` + `config.json` (with the `quantization` manifest). The
@@ -530,13 +839,27 @@ fn reject_packed_source(src: &Path, component: &str, requested_bits: i32) -> Res
 /// produces garbage that only fails later, inside the forward pass, so the converter refuses rather
 /// than substituting a tier (epic 11037 SC#5).
 pub fn quantize_flux2_dit(src: &Path, dst: &Path, bits: i32, group_size: i32) -> Result<()> {
+    let _ = quantize_flux2_dit_with_stats(src, dst, bits, group_size)?;
+    Ok(())
+}
+
+pub(crate) fn quantize_flux2_dit_with_stats(
+    src: &Path,
+    dst: &Path,
+    bits: i32,
+    group_size: i32,
+) -> Result<StreamWriteStats> {
     reject_packed_source(src, "transformer", bits)?;
     std::fs::create_dir_all(dst)?;
-    let map = load_dir_map(src)?;
-    let quantized = quantize_flux2_transformer(map, bits, group_size)?;
-    save_map(&dst.join("diffusion_pytorch_model.safetensors"), &quantized)?;
+    let stats = stream_quantize_dir(
+        src,
+        &dst.join("diffusion_pytorch_model.safetensors"),
+        bits,
+        group_size,
+        is_dit_quant_target,
+    )?;
     write_quantized_config(src, dst, bits, group_size)?;
-    Ok(())
+    Ok(stats)
 }
 
 /// Offline one-shot: read the dense bf16 `src` **text_encoder** dir and write a pre-quantized `dst`
@@ -553,13 +876,27 @@ pub fn quantize_flux2_text_encoder_dir(
     bits: i32,
     group_size: i32,
 ) -> Result<()> {
+    let _ = quantize_flux2_text_encoder_dir_with_stats(src, dst, bits, group_size)?;
+    Ok(())
+}
+
+pub(crate) fn quantize_flux2_text_encoder_dir_with_stats(
+    src: &Path,
+    dst: &Path,
+    bits: i32,
+    group_size: i32,
+) -> Result<StreamWriteStats> {
     reject_packed_source(src, "text_encoder", bits)?;
     std::fs::create_dir_all(dst)?;
-    let map = load_dir_map(src)?;
-    let quantized = quantize_flux2_text_encoder(map, bits, group_size)?;
-    save_map(&dst.join("model.safetensors"), &quantized)?;
+    let stats = stream_quantize_dir(
+        src,
+        &dst.join("model.safetensors"),
+        bits,
+        group_size,
+        is_te_quant_target,
+    )?;
     write_quantized_config(src, dst, bits, group_size)?;
-    Ok(())
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -969,5 +1306,367 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    fn synth_tensor(seed: usize, shape: &[i32], dtype: Dtype) -> Array {
+        let n: usize = shape.iter().map(|&d| d as usize).product();
+        let data: Vec<f32> = (0..n)
+            .map(|i| (((i + seed * 37) as f32) * 0.173).sin() * 2.0)
+            .collect();
+        let a = Array::from_slice(&data, shape);
+        let a = if dtype == Dtype::Float32 {
+            a
+        } else {
+            a.as_dtype(dtype).unwrap()
+        };
+        a.eval().unwrap();
+        a
+    }
+
+    /// Build a synthetic BFL-format single-file FLUX.2-klein checkpoint with non-trivial distinct
+    /// values (so qkv 3-way splits and adaLN half-swaps verify exact row ordering) and a matching
+    /// diffusers base directory.
+    fn write_synthetic_flux2_klein_fixture(
+        root: &Path,
+        n_double: usize,
+        n_single: usize,
+    ) -> (PathBuf, PathBuf) {
+        let d = 8i32;
+        let mut src_entries: Vec<(String, Array)> = vec![
+            (
+                "img_in.weight".into(),
+                synth_tensor(1, &[d, 16], Dtype::Bfloat16),
+            ),
+            (
+                "txt_in.weight".into(),
+                synth_tensor(2, &[d, 16], Dtype::Bfloat16),
+            ),
+            (
+                "time_in.in_layer.weight".into(),
+                synth_tensor(3, &[d, 16], Dtype::Float32),
+            ),
+            (
+                "time_in.out_layer.weight".into(),
+                synth_tensor(4, &[d, d], Dtype::Bfloat16),
+            ),
+            (
+                "double_stream_modulation_img.lin.weight".into(),
+                synth_tensor(5, &[d, d], Dtype::Bfloat16),
+            ),
+            (
+                "double_stream_modulation_txt.lin.weight".into(),
+                synth_tensor(6, &[d, d], Dtype::Bfloat16),
+            ),
+            (
+                "single_stream_modulation.lin.weight".into(),
+                synth_tensor(7, &[d, d], Dtype::Bfloat16),
+            ),
+            (
+                "final_layer.linear.weight".into(),
+                synth_tensor(8, &[d, d], Dtype::Bfloat16),
+            ),
+            (
+                "final_layer.adaLN_modulation.1.weight".into(),
+                synth_tensor(9, &[2 * d, d], Dtype::Bfloat16),
+            ),
+        ];
+
+        for i in 0..n_double {
+            for (j, (suf, rows, cols)) in [
+                ("img_attn.qkv.weight", 3 * d, d),
+                ("txt_attn.qkv.weight", 3 * d, d),
+                ("img_attn.norm.query_norm.weight", d, 1),
+                ("img_attn.norm.key_norm.weight", d, 1),
+                ("img_attn.proj.weight", d, d),
+                ("img_mlp.0.weight", d, d),
+                ("img_mlp.2.weight", d, d),
+                ("txt_attn.norm.query_norm.weight", d, 1),
+                ("txt_attn.norm.key_norm.weight", d, 1),
+                ("txt_attn.proj.weight", d, d),
+                ("txt_mlp.0.weight", d, d),
+                ("txt_mlp.2.weight", d, d),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let dtype = if i == 0 && j == 0 {
+                    Dtype::Float32
+                } else {
+                    Dtype::Bfloat16
+                };
+                src_entries.push((
+                    format!("double_blocks.{i}.{suf}"),
+                    synth_tensor(100 + i * 20 + j, &[*rows, *cols], dtype),
+                ));
+            }
+        }
+        for i in 0..n_single {
+            for (j, (suf, rows, cols)) in [
+                ("linear1.weight", d, d),
+                ("linear2.weight", d, d),
+                ("norm.query_norm.weight", d, 1),
+                ("norm.key_norm.weight", d, 1),
+            ]
+            .iter()
+            .enumerate()
+            {
+                src_entries.push((
+                    format!("single_blocks.{i}.{suf}"),
+                    synth_tensor(500 + i * 10 + j, &[*rows, *cols], Dtype::Bfloat16),
+                ));
+            }
+        }
+
+        let source_file = root.join(format!("bfl_{n_double}d_{n_single}s.safetensors"));
+        Array::save_safetensors(
+            src_entries.iter().map(|(k, v)| (k.as_str(), v)),
+            None::<&HashMap<String, String>>,
+            &source_file,
+        )
+        .unwrap();
+
+        // Build matching base diffusers dir using the in-memory reference layout.
+        let base_dir = root.join(format!("base_{n_double}d_{n_single}s"));
+        let base_tf = base_dir.join("transformer");
+        std::fs::create_dir_all(&base_tf).unwrap();
+        let src_weights = Weights::from_file(&source_file).unwrap();
+        let ref_map = build_target_state_dict(&src_weights).unwrap();
+        materialize_all(ref_map.values().collect::<Vec<_>>()).unwrap();
+        Array::save_safetensors(
+            ref_map.iter().map(|(k, v)| (k.as_str(), v)),
+            None::<&HashMap<String, String>>,
+            base_tf.join("diffusion_pytorch_model.safetensors"),
+        )
+        .unwrap();
+        std::fs::write(
+            base_tf.join("config.json"),
+            r#"{"_class_name":"Flux2Transformer2DModel"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base_dir.join("model_index.json"),
+            r#"{"_class_name":"Flux2Pipeline"}"#,
+        )
+        .unwrap();
+        for sub in BORROWED_SUBDIRS {
+            std::fs::create_dir_all(base_dir.join(sub)).unwrap();
+            std::fs::write(base_dir.join(sub).join("marker.txt"), sub).unwrap();
+        }
+        (source_file, base_dir)
+    }
+
+    fn assert_safetensors_tensors_byte_equal(a: &Path, b: &Path, label: &str) {
+        let mut ra = SafetensorsStreamReader::open(a).unwrap();
+        let mut rb = SafetensorsStreamReader::open(b).unwrap();
+        let ka: Vec<String> = ra.keys().map(str::to_string).collect();
+        let kb: Vec<String> = rb.keys().map(str::to_string).collect();
+        assert_eq!(ka, kb, "{label}: tensor keyset mismatch");
+        assert_eq!(
+            ra.metadata_map(),
+            rb.metadata_map(),
+            "{label}: metadata mismatch"
+        );
+        for k in &ka {
+            let ia = ra.require(k).unwrap();
+            let ib = rb.require(k).unwrap();
+            assert_eq!(ia.dtype, ib.dtype, "{label}/{k}: dtype mismatch");
+            assert_eq!(ia.shape, ib.shape, "{label}/{k}: shape mismatch");
+            assert_eq!(
+                ra.read_bytes(k).unwrap(),
+                rb.read_bytes(k).unwrap(),
+                "{label}/{k}: raw tensor bytes differ"
+            );
+        }
+    }
+
+    /// SW-7449 (OPT-22) AC1: streaming FLUX.2-klein `convert_and_assemble` matches the in-memory
+    /// `build_target_state_dict` converter byte-for-byte with zero live MLX tensor allocations
+    /// (O(1) bounded chunk streaming across both small and large block counts), and rejects a
+    /// mismatched base layout from headers alone before writing any output.
+    #[test]
+    fn streaming_convert_and_assemble_matches_in_memory_byte_for_byte_with_o1_residency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src_small, base_small) = write_synthetic_flux2_klein_fixture(tmp.path(), 2, 2);
+        let (src_large, base_large) = write_synthetic_flux2_klein_fixture(tmp.path(), 12, 12);
+
+        let out_small = tmp.path().join("out_small");
+        let out_small_2 = tmp.path().join("out_small_2");
+        let out_large = tmp.path().join("out_large");
+
+        let (returned, stats_small) =
+            convert_and_assemble_with_stats(&src_small, &base_small, &out_small).unwrap();
+        assert_eq!(returned, out_small);
+        convert_and_assemble(&src_small, &base_small, &out_small_2).unwrap();
+        let (_, stats_large) =
+            convert_and_assemble_with_stats(&src_large, &base_large, &out_large).unwrap();
+
+        // Exact tensor byte-for-byte parity vs the in-memory reference (which wrote base_small).
+        let ref_tf = base_small.join("transformer/diffusion_pytorch_model.safetensors");
+        let got_tf = out_small.join("transformer/diffusion_pytorch_model.safetensors");
+        let got_tf_2 = out_small_2.join("transformer/diffusion_pytorch_model.safetensors");
+        assert_safetensors_tensors_byte_equal(&ref_tf, &got_tf, "flux2_klein_small");
+        assert_eq!(
+            std::fs::read(&got_tf).unwrap(),
+            std::fs::read(&got_tf_2).unwrap(),
+            "repeated streaming conversions must be file-byte-identical"
+        );
+        assert_safetensors_tensors_byte_equal(
+            &base_large.join("transformer/diffusion_pytorch_model.safetensors"),
+            &out_large.join("transformer/diffusion_pytorch_model.safetensors"),
+            "flux2_klein_large",
+        );
+
+        // O(1) peak live allocation: pure raw-range streaming allocates zero MLX tensors regardless
+        // of checkpoint block count.
+        assert_eq!(stats_small.peak_live_tensors, 0);
+        assert_eq!(stats_small.peak_live_bytes, 0);
+        assert_eq!(stats_large.peak_live_tensors, 0);
+        assert_eq!(stats_large.peak_live_bytes, 0);
+        assert_eq!(stats_large.transformed_tensors, 0);
+        assert!(stats_large.passthrough_tensors > stats_small.passthrough_tensors * 4);
+
+        // Borrowed layout intact: real files copied, borrowed subdirs symlinked.
+        assert!(out_small.join("model_index.json").is_file());
+        assert!(out_small.join("transformer/config.json").is_file());
+        for sub in BORROWED_SUBDIRS {
+            let link = out_small.join(sub);
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                std::fs::read_to_string(link.join("marker.txt")).unwrap(),
+                *sub
+            );
+        }
+
+        // Header-only validation rejects mismatched base layout BEFORE creating output weights.
+        let bad_out = tmp.path().join("bad_out");
+        let err = convert_and_assemble(&src_small, &base_large, &bad_out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("conversion validation FAILED"),
+            "expected base mismatch error, got: {err}"
+        );
+        assert!(
+            !bad_out.exists(),
+            "header-only validation failure must write nothing"
+        );
+    }
+
+    /// SW-7449 (OPT-22) AC1: streaming sharded pre-quantization (`quantize_flux2_dit` and
+    /// `quantize_flux2_text_encoder_dir`) reproduces `load_dir_map` + `quantize_flux2_*` +
+    /// `save_map` byte-for-byte with O(1 tensor) peak live allocation across block/shard counts.
+    #[test]
+    fn streaming_prequantize_dit_and_te_match_in_memory_byte_for_byte_with_o1_residency() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let make_sharded_dit = |dir: &Path, num_blocks: usize| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("config.json"),
+                r#"{"_class_name":"Flux2Transformer2DModel"}"#,
+            )
+            .unwrap();
+            for b in 0..num_blocks {
+                let q = synth_tensor(b * 10 + 1, &[32, 64], Dtype::Bfloat16);
+                let k = synth_tensor(b * 10 + 2, &[32, 64], Dtype::Float32);
+                let norm = synth_tensor(b * 10 + 3, &[64], Dtype::Float32);
+                let odd = synth_tensor(b * 10 + 4, &[16, 100], Dtype::Bfloat16);
+                Array::save_safetensors(
+                    [
+                        (format!("transformer_blocks.{b}.attn.to_q.weight"), &q),
+                        (format!("transformer_blocks.{b}.attn.to_k.weight"), &k),
+                        (format!("transformer_blocks.{b}.attn.norm_q.weight"), &norm),
+                        (format!("transformer_blocks.{b}.odd_proj.weight"), &odd),
+                    ]
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v)),
+                    None::<&HashMap<String, String>>,
+                    dir.join(format!("shard-{b:05}.safetensors")),
+                )
+                .unwrap();
+            }
+        };
+
+        let dit_small = tmp.path().join("dit_small");
+        let dit_large = tmp.path().join("dit_large");
+        make_sharded_dit(&dit_small, 2);
+        make_sharded_dit(&dit_large, 16);
+
+        for bits in [4, 8] {
+            let ref_dir = tmp.path().join(format!("dit_ref_q{bits}"));
+            let stream_small = tmp.path().join(format!("dit_stream_small_q{bits}"));
+            let stream_large = tmp.path().join(format!("dit_stream_large_q{bits}"));
+
+            let ref_map =
+                quantize_flux2_transformer(load_dir_map(&dit_small).unwrap(), bits, 64).unwrap();
+            save_map(
+                &ref_dir.join("diffusion_pytorch_model.safetensors"),
+                &ref_map,
+            )
+            .unwrap();
+
+            let stats_small =
+                quantize_flux2_dit_with_stats(&dit_small, &stream_small, bits, 64).unwrap();
+            let stats_large =
+                quantize_flux2_dit_with_stats(&dit_large, &stream_large, bits, 64).unwrap();
+
+            assert_safetensors_tensors_byte_equal(
+                &ref_dir.join("diffusion_pytorch_model.safetensors"),
+                &stream_small.join("diffusion_pytorch_model.safetensors"),
+                &format!("flux2_dit_q{bits}"),
+            );
+            assert_eq!(
+                mlx_gen::quant::packed_quant_bits_at(&stream_small).unwrap(),
+                Some(bits)
+            );
+            assert_eq!(stats_large.peak_live_tensors, stats_small.peak_live_tensors);
+            assert!(stats_large.peak_live_tensors <= 4);
+            assert_eq!(stats_large.peak_live_bytes, stats_small.peak_live_bytes);
+            assert!(stats_large.peak_live_bytes * 6 < stats_large.bytes_written);
+        }
+
+        // Also verify text_encoder directory streaming matches in-memory byte-for-byte.
+        let te_src = tmp.path().join("te_src");
+        std::fs::create_dir_all(&te_src).unwrap();
+        std::fs::write(te_src.join("config.json"), r#"{"model_type":"mistral3"}"#).unwrap();
+        let te_q = synth_tensor(701, &[32, 64], Dtype::Bfloat16);
+        let te_emb = synth_tensor(702, &[16, 64], Dtype::Float32);
+        let te_norm = synth_tensor(703, &[64], Dtype::Bfloat16);
+        let te_vis = synth_tensor(704, &[32, 64], Dtype::Bfloat16);
+        Array::save_safetensors(
+            [
+                (
+                    "language_model.model.layers.0.self_attn.q_proj.weight",
+                    &te_q,
+                ),
+                ("language_model.model.embed_tokens.weight", &te_emb),
+                ("language_model.model.norm.weight", &te_norm),
+                (
+                    "vision_tower.transformer.layers.0.attention.q_proj.weight",
+                    &te_vis,
+                ),
+            ],
+            None::<&HashMap<String, String>>,
+            te_src.join("model-00001.safetensors"),
+        )
+        .unwrap();
+
+        let te_ref_dir = tmp.path().join("te_ref");
+        let te_ref = quantize_flux2_text_encoder(load_dir_map(&te_src).unwrap(), 4, 64).unwrap();
+        save_map(&te_ref_dir.join("model.safetensors"), &te_ref).unwrap();
+
+        let te_stream = tmp.path().join("te_stream");
+        let te_stats =
+            quantize_flux2_text_encoder_dir_with_stats(&te_src, &te_stream, 4, 64).unwrap();
+        assert_safetensors_tensors_byte_equal(
+            &te_ref_dir.join("model.safetensors"),
+            &te_stream.join("model.safetensors"),
+            "flux2_te_q4",
+        );
+        assert!(te_stats.peak_live_tensors <= 4);
+        assert_eq!(te_stats.passthrough_tensors, 2); // norm + vision_tower
     }
 }

@@ -1105,6 +1105,12 @@ pub struct Sd3Transformer {
     context_embedder: AdaptableLinear,
     blocks: Vec<JointBlock>,
     block_stream: Option<crate::residency::Sd3BlockStream>,
+    /// Whether the snapshot loaded pre-quantized Q4/Q8 weights (`SW-7436`); retained across
+    /// [`Self::release_resident_blocks`] so `is_quantized()` stays truthful during 1-block streaming.
+    prequantized: bool,
+    /// Runtime Q4/Q8 bit-width applied in-memory to a dense snapshot (`SW-7436`), replayed by
+    /// [`Self::load_train_block`] on streamed dense blocks before `cast_weights`.
+    pub(crate) runtime_quant_bits: Option<i32>,
     norm_out: AdaLnContinuous,
     proj_out: AdaptableLinear,
 }
@@ -1124,15 +1130,22 @@ impl Sd3Transformer {
                 w, i, is_last, is_dual, heads, head_dim,
             )?);
         }
+        let context_embedder = lin(w, "context_embedder")?;
+        let proj_out = lin(w, "proj_out")?;
+        let prequantized = context_embedder.is_quantized()
+            || proj_out.is_quantized()
+            || blocks.first().is_some_and(|b| b.attn.to_out.is_quantized());
         Ok(Self {
             arch: *arch,
             patch_embed: PatchEmbed::from_weights(w, arch)?,
             time_text_embed: TimeTextEmbed::from_weights(w, arch)?,
-            context_embedder: lin(w, "context_embedder")?,
+            context_embedder,
             blocks,
             block_stream: None,
+            prequantized,
+            runtime_quant_bits: None,
             norm_out: AdaLnContinuous::from_weights(w, "norm_out")?,
-            proj_out: lin(w, "proj_out")?,
+            proj_out,
         })
     }
 
@@ -1150,6 +1163,7 @@ impl Sd3Transformer {
     /// equivalent of loading an already-packed checkpoint. The four per-block qk-RMSNorms and the
     /// learned `pos_embed` table stay dense (matching [`crate::convert::quantize_sd3_transformer`]).
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
+        let was_quantized = self.is_quantized();
         self.time_text_embed.quantize(bits)?;
         self.context_embedder.quantize(bits, None)?;
         for b in &mut self.blocks {
@@ -1157,6 +1171,9 @@ impl Sd3Transformer {
         }
         self.norm_out.quantize(bits)?;
         self.proj_out.quantize(bits, None)?;
+        if !was_quantized {
+            self.runtime_quant_bits = Some(bits);
+        }
         Ok(())
     }
 
@@ -1177,12 +1194,228 @@ impl Sd3Transformer {
             .unwrap_or(Dtype::Float32)
     }
 
+    /// Whether the transformer carries a packed Q4/Q8 quantized base (`SW-7436`).
+    pub fn is_quantized(&self) -> bool {
+        self.prequantized
+            || self.runtime_quant_bits.is_some()
+            || self.context_embedder.is_quantized()
+            || self.proj_out.is_quantized()
+            || self
+                .blocks
+                .first()
+                .is_some_and(|b| b.attn.to_out.is_quantized())
+    }
+
     /// The number of joint `transformer_blocks` — the trainer's gradient-checkpoint bookkeeping
     /// indexes per block.
     pub fn num_blocks(&self) -> usize {
-        self.block_stream
-            .as_ref()
-            .map_or(self.blocks.len(), crate::residency::Sd3BlockStream::blocks)
+        self.block_stream.as_ref().map_or(
+            self.arch.num_layers,
+            crate::residency::Sd3BlockStream::blocks,
+        )
+    }
+
+    /// Per-block and trunk byte estimates derived from the SD3 architecture tensor table (`SW-7433`).
+    pub(crate) fn residency_weight_bytes(&self, dtype: Dtype) -> (u64, Vec<u64>) {
+        let elem_bytes = match dtype {
+            Dtype::Bfloat16 | Dtype::Float16 => 2u64,
+            _ => 4u64,
+        };
+        let mut trunk = 0u64;
+        let mut blocks = vec![0u64; self.arch.num_layers];
+        for entry in crate::convert::expected_transformer_tensors(&self.arch) {
+            let elems: u64 = entry.shape.iter().map(|&d| d as u64).product();
+            let bytes = elems.saturating_mul(elem_bytes);
+            if let Some(rest) = entry.key.strip_prefix("transformer_blocks.") {
+                if let Some((idx_str, _)) = rest.split_once('.') {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if idx < blocks.len() {
+                            blocks[idx] = blocks[idx].saturating_add(bytes);
+                            continue;
+                        }
+                    }
+                }
+            }
+            trunk = trunk.saturating_add(bytes);
+        }
+        (trunk, blocks)
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    pub(crate) fn block_residency_plan(
+        &self,
+        cfg: &mlx_gen::TrainingConfig,
+        dtype: Dtype,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let (trunk, blocks) = self.residency_weight_bytes(dtype);
+        mlx_gen::train::block_swap::plan_block_residency(
+            cfg,
+            trunk,
+            blocks,
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    /// Release resident joint blocks for 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn release_resident_blocks(&mut self) -> usize {
+        let count = self.blocks.len();
+        self.blocks.clear();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Load a single joint block from lazy disk weights (or clone resident block `index`).
+    pub(crate) fn load_train_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        index: usize,
+        dtype: Dtype,
+    ) -> Result<JointBlock> {
+        if let Some(src) = source {
+            let view = src.open_view()?;
+            let is_last = index + 1 == self.arch.num_layers;
+            let is_dual = self.arch.is_dual_attention_block(index);
+            let mut blk = JointBlock::from_weights(
+                &view,
+                index,
+                is_last,
+                is_dual,
+                self.arch.num_heads as i32,
+                self.arch.head_dim as i32,
+            )?;
+            if let Some(bits) = self.runtime_quant_bits {
+                blk.quantize(bits)?;
+            }
+            blk.cast_weights(dtype)?;
+            Ok(blk)
+        } else {
+            self.blocks.get(index).cloned().ok_or_else(|| {
+                Error::Msg(format!(
+                    "sd3: block {index} unavailable after resident blocks were released"
+                ))
+            })
+        }
+    }
+
+    /// Compute pre-block trunk activations `(img0, txt0, temb, ph, pw)` for 1-block streaming (`SW-7433`).
+    pub(crate) fn train_pre_blocks(
+        &self,
+        latent: &Array,
+        context: &Array,
+        pooled: &Array,
+        timestep: &Array,
+        dt: Dtype,
+    ) -> Result<(Array, Array, Array, i32, i32)> {
+        let latent = latent.as_dtype(dt)?;
+        let context = context.as_dtype(dt)?;
+        let (img0, ph, pw) = self.patch_embed.forward(&latent)?;
+        let temb = self.time_text_embed.forward(timestep, pooled)?;
+        let txt0 = self.context_embedder.forward(&context)?;
+        Ok((img0, txt0, temb, ph, pw))
+    }
+
+    /// Compute post-block trunk velocity output in f32 (`SW-7433`), installing any tail-trunk
+    /// (`norm_out.*`, `proj_out`) LoRA factors on a lightweight cloned head so `self` stays shared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_post_blocks_with_params(
+        &self,
+        img: &Array,
+        temb: &Array,
+        ph: i32,
+        pw: i32,
+        adapter: &mlx_gen::train::lora::TrainAdapter,
+        tail_params: &LoraParams,
+        alpha: f32,
+        lora_dtype: Option<Dtype>,
+    ) -> Result<Array> {
+        let mut norm_out = self.norm_out.clone();
+        let mut proj_out = self.proj_out.clone();
+        if !tail_params.is_empty() {
+            struct TailHost<'a> {
+                norm_out: &'a mut AdaLnContinuous,
+                proj_out: &'a mut AdaptableLinear,
+            }
+            impl AdaptableHost for TailHost<'_> {
+                fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+                    match path {
+                        ["norm_out", "linear"] => Some(&mut self.norm_out.linear),
+                        ["proj_out"] => Some(self.proj_out),
+                        _ => None,
+                    }
+                }
+                fn adaptable_paths(&self) -> Vec<String> {
+                    vec!["norm_out.linear".into(), "proj_out".into()]
+                }
+            }
+            let mut host = TailHost {
+                norm_out: &mut norm_out,
+                proj_out: &mut proj_out,
+            };
+            if let mlx_gen::train::lora::TrainAdapter::Lora { targets } = adapter {
+                for target_spec in targets {
+                    if target_spec.path == "norm_out.linear" || target_spec.path == "proj_out" {
+                        mlx_gen::train::lora::install_training_lora_as(
+                            &mut host,
+                            tail_params,
+                            std::slice::from_ref(target_spec),
+                            alpha,
+                            lora_dtype,
+                        )?;
+                    }
+                }
+            }
+        }
+        let (shift, scale) = norm_out.forward(temb)?;
+        let img = modulated_layer_norm(img, &shift, &scale)?;
+        let img = proj_out.forward(&img)?;
+        Ok(self.unpatchify(&img, ph, pw)?.as_dtype(Dtype::Float32)?)
+    }
+
+    /// Run one streamed joint block with block-local LoRA factors installed (`SW-7433`).
+    pub(crate) fn forward_train_block(
+        index: usize,
+        block: &mut JointBlock,
+        state: &[Array],
+        locals: &[String],
+        block_params: &LoraParams,
+        alpha: f32,
+    ) -> Result<Vec<Array>> {
+        let hdt = state[0].dtype();
+        for local in locals {
+            let ak = format!("transformer_blocks.{index}.{local}.lora_a");
+            let bk = format!("transformer_blocks.{index}.{local}.lora_b");
+            let a = block_params
+                .get(ak.as_str())
+                .ok_or_else(|| Error::Msg(format!("LoRA param missing: {ak}")))?
+                .t()
+                .as_dtype(hdt)?;
+            let rank = a.shape()[1] as f32;
+            let bb = block_params
+                .get(bk.as_str())
+                .ok_or_else(|| Error::Msg(format!("LoRA param missing: {bk}")))?
+                .t()
+                .multiply(Array::from_slice(&[alpha / rank], &[1]))?
+                .as_dtype(hdt)?;
+            let segs: Vec<&str> = local.split('.').collect();
+            block
+                .adaptable_mut(&segs)
+                .ok_or_else(|| Error::Msg(format!("streamed LoRA target not found: {local}")))?
+                .set_training_adapters(vec![Adapter::Lora {
+                    a,
+                    b: bb,
+                    scale: 1.0,
+                }]);
+        }
+        let (img_o, txt_o) = block.forward(
+            &state[0],
+            &state[1],
+            &state[2],
+            mlx_gen::attention::AttentionPlan::UNBOUNDED,
+        )?;
+        Ok(vec![img_o, txt_o, state[2].clone()])
     }
 
     pub(crate) fn with_block_stream(
@@ -1329,7 +1562,7 @@ impl Sd3Transformer {
         // 2. time + pooled-text embed → temb [B, hidden].
         let temb = self.time_text_embed.forward(timestep, pooled)?;
         // 3. project the joint context to hidden width.
-        let mut txt = self.context_embedder.forward(&context)?;
+        let txt = self.context_embedder.forward(&context)?;
 
         // 4. joint blocks (Large: 38 plain; Medium MMDiT-X: 13 dual-attention + 11 plain).
         if let Some((window_size, cancel)) = window {
@@ -1358,12 +1591,15 @@ impl Sd3Transformer {
                 ),
             )?;
             let config = mlx_gen::block_stack::BlockStackConfig::windowed(window_size);
+            let mut hooks = mlx_gen::step_cache::StepCachePairFirstBlockHooks::new(
+                mlx_gen::block_stack::NoopBlockHooks,
+            );
             let ((next_img, _), _diag) = stack.run_streamed(
                 0,
                 &config,
                 cancel,
                 (img, txt),
-                &mut mlx_gen::block_stack::NoopBlockHooks,
+                &mut hooks,
                 || stream.open(),
                 |view, index| stream.materialize(view, index),
                 |(i, t)| {
@@ -1374,17 +1610,26 @@ impl Sd3Transformer {
             )?;
             img = next_img;
         } else {
-            if self.blocks.is_empty() {
+            let Some((first_block, rest_blocks)) = self.blocks.split_first() else {
                 return Err(Error::Unsupported(
                     "sd3: resident transformer blocks were evicted; select the advertised one-block window"
                         .to_owned(),
                 ));
-            }
-            for block in &self.blocks {
-                let (i, t) = block.forward(&img, &txt, &temb, plan)?;
-                img = i;
-                txt = t;
-            }
+            };
+            img = mlx_gen::step_cache::run_pair_primary(
+                self.blocks.len(),
+                img,
+                txt,
+                |cur_img, cur_txt| first_block.forward(&cur_img, &cur_txt, &temb, plan),
+                |mut cur_img, mut cur_txt| {
+                    for block in rest_blocks {
+                        let (i, t) = block.forward(&cur_img, &cur_txt, &temb, plan)?;
+                        cur_img = i;
+                        cur_txt = t;
+                    }
+                    Ok(cur_img)
+                },
+            )?;
         }
 
         // 5. AdaLN-continuous output norm + proj_out.
@@ -1760,5 +2005,104 @@ mod tests {
         }
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED transformer::tests::ada_ln_zero_x_chunk_order_matches_diffusers");
+    }
+
+    fn tiny_sd3_quant_arch() -> Sd3Arch {
+        Sd3Arch {
+            num_layers: 2,
+            num_heads: 1,
+            head_dim: 64,
+            patch_size: 2,
+            in_channels: 16,
+            out_channels: 16,
+            joint_attention_dim: 64,
+            pooled_projection_dim: 64,
+            caption_projection_dim: 64,
+            pos_embed_max_size: 4,
+            time_proj_dim: 64,
+            dual_attention_layers: 0,
+        }
+    }
+
+    fn write_tiny_sd3_dir(dir: &std::path::Path, arch: &Sd3Arch, prequant_bf16: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let dt = if prequant_bf16 {
+            Dtype::Bfloat16
+        } else {
+            Dtype::Float32
+        };
+        let mut named: Vec<(String, Array)> = Vec::new();
+        for entry in crate::convert::expected_transformer_tensors(arch) {
+            let shape: Vec<i32> = entry.shape.iter().map(|&d| d as i32).collect();
+            let arr = Array::zeros::<f32>(&shape).unwrap().as_dtype(dt).unwrap();
+            let should_quant = prequant_bf16
+                && entry.key.ends_with(".weight")
+                && shape.len() == 2
+                && shape[1] % 64 == 0
+                && entry.key.starts_with("transformer_blocks.");
+            if should_quant {
+                let prefix = entry.key.trim_end_matches(".weight");
+                let (wq, scales, biases) = mlx_rs::ops::quantize(&arr, Some(64), Some(4)).unwrap();
+                named.push((format!("{prefix}.weight"), wq));
+                named.push((format!("{prefix}.scales"), scales));
+                named.push((format!("{prefix}.biases"), biases));
+            } else {
+                named.push((entry.key, arr));
+            }
+        }
+        let refs: Vec<(&str, &Array)> = named.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Array::save_safetensors(refs, None, dir.join("model.safetensors")).unwrap();
+    }
+
+    /// SW-7436: pre-quantized BF16-scale SD3 snapshot trained with `train_dtype = "f32"` under
+    /// 1-block-window streaming must cast streamed quantized blocks to F32 unconditionally.
+    #[test]
+    fn prequantized_bf16_scale_f32_streaming_casts_streamed_block_to_f32() {
+        let arch = tiny_sd3_quant_arch();
+        let tmp = tempfile::tempdir().unwrap();
+        write_tiny_sd3_dir(tmp.path(), &arch, true);
+
+        let mut dit = Sd3Transformer::from_dir(tmp.path(), &arch).unwrap();
+        assert!(dit.is_quantized());
+        assert_eq!(dit.runtime_quant_bits, None);
+
+        dit.cast_weights(Dtype::Float32).unwrap();
+        assert_eq!(dit.release_resident_blocks(), arch.num_layers);
+        assert!(
+            dit.is_quantized(),
+            "pre-quantized SD3 must remain quantized after release_resident_blocks"
+        );
+
+        let src = mlx_gen::train::block_swap::LazyBlockWeights::from_dir(tmp.path()).unwrap();
+        let blk = dit.load_train_block(Some(&src), 0, Dtype::Float32).unwrap();
+        assert!(blk.attn.to_out.is_quantized());
+        assert_eq!(blk.attn.to_out.compute_dtype(), Some(Dtype::Float32));
+    }
+
+    /// SW-7436: runtime `quantize(4)` on a dense SD3 directory records `runtime_quant_bits =
+    /// Some(4)` and quantizes streamed blocks loaded from that dense directory.
+    #[test]
+    fn runtime_quantize_dense_dir_quantizes_streamed_block() {
+        let arch = tiny_sd3_quant_arch();
+        let tmp = tempfile::tempdir().unwrap();
+        write_tiny_sd3_dir(tmp.path(), &arch, false);
+
+        let mut dit = Sd3Transformer::from_dir(tmp.path(), &arch).unwrap();
+        assert!(!dit.is_quantized());
+        dit.quantize(4).unwrap();
+        assert_eq!(dit.runtime_quant_bits, Some(4));
+        assert!(dit.is_quantized());
+
+        dit.cast_weights(Dtype::Float32).unwrap();
+        assert_eq!(dit.release_resident_blocks(), arch.num_layers);
+        assert!(dit.is_quantized());
+
+        let src = mlx_gen::train::block_swap::LazyBlockWeights::from_dir(tmp.path()).unwrap();
+        let blk = dit.load_train_block(Some(&src), 0, Dtype::Float32).unwrap();
+        assert!(
+            blk.attn.to_out.is_quantized(),
+            "streamed dense SD3 block must be quantized when runtime_quant_bits = Some(4)"
+        );
+        assert_eq!(blk.attn.to_out.compute_dtype(), Some(Dtype::Float32));
     }
 }

@@ -1945,7 +1945,13 @@ impl Generator for Flux2Generator {
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
         }
-        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+        let (report_res, step_cache) =
+            candle_gen::step_cache::with_step_cache(req.step_cache, || {
+                self.generate_planned_inner(req, plan, execution, observer, on_progress)
+            });
+        let mut report = report_res?;
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn generate_planned_with_execution(

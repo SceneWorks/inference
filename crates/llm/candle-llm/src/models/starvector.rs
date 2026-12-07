@@ -95,6 +95,9 @@ impl ClipBlock {
         let q = split(0)?.to_dtype(DType::F32)?;
         let k = split(CLIP_WIDTH)?.to_dtype(DType::F32)?;
         let v = split(CLIP_WIDTH * 2)?.to_dtype(DType::F32)?;
+        let budget = crate::models::qwen35::qwen4::SmallPieces::attn_scores_cap(
+            candle_layers::attention::ATTN_SCORES_BUDGET,
+        );
         let attn = candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
             &q,
             &k,
@@ -102,7 +105,7 @@ impl ClipBlock {
             (head as f64).powf(-0.5),
             None,
             softmax_last_dim,
-            candle_layers::attention::ATTN_SCORES_BUDGET,
+            budget,
         )?
         .to_dtype(dtype)?
         .transpose(1, 2)?
@@ -174,6 +177,155 @@ impl StarVectorClip {
         }
         __model_proof_output!(layer_norm(&h, &self.ln_out_w, &self.ln_out_b, 1e-5))
     }
+
+    /// Whether a StarVector-1B tensor belongs to the CLIP image encoder (`model.image_encoder.*`).
+    pub(crate) fn is_vision_tensor(name: &str) -> bool {
+        name.starts_with("model.image_encoder.")
+    }
+
+    /// Required header keys for on-demand CLIP validation before reading weights.
+    pub(crate) fn required_keys() -> Vec<String> {
+        let p = "model.image_encoder.visual_encoder";
+        let mut keys = vec![
+            format!("{p}.conv1.weight"),
+            format!("{p}.class_embedding"),
+            format!("{p}.positional_embedding"),
+            format!("{p}.ln_pre.weight"),
+            format!("{p}.ln_pre.bias"),
+            "model.image_encoder.ln_vision.weight".to_owned(),
+            "model.image_encoder.ln_vision.bias".to_owned(),
+        ];
+        for i in 0..CLIP_LAYERS {
+            let b = format!("{p}.transformer.resblocks.{i}");
+            keys.extend([
+                format!("{b}.ln_1.weight"),
+                format!("{b}.ln_1.bias"),
+                format!("{b}.attn.out_proj.weight"),
+                format!("{b}.attn.out_proj.bias"),
+                format!("{b}.ln_2.weight"),
+                format!("{b}.ln_2.bias"),
+                format!("{b}.mlp.c_fc.weight"),
+                format!("{b}.mlp.c_fc.bias"),
+                format!("{b}.mlp.c_proj.weight"),
+                format!("{b}.mlp.c_proj.bias"),
+            ]);
+        }
+        keys
+    }
+}
+
+/// On-demand staged wrapper for [`StarVectorClip`] (`SW-7429` / `OPT-2`).
+pub(crate) struct StagedStarVectorClip {
+    source: Option<(std::path::PathBuf, Device)>,
+    loaded: std::sync::Mutex<Option<std::sync::Arc<StarVectorClip>>>,
+}
+
+impl StagedStarVectorClip {
+    pub(crate) fn resident(clip: StarVectorClip) -> Self {
+        Self {
+            source: None,
+            loaded: std::sync::Mutex::new(Some(std::sync::Arc::new(clip))),
+        }
+    }
+
+    pub(crate) fn on_demand(dir: &std::path::Path, device: &Device) -> Result<Self> {
+        let tensors =
+            crate::provider::snapshot_tensor_headers(dir).map_err(|e| Error::Msg(e.to_string()))?;
+        let mut missing = StarVectorClip::required_keys();
+        missing.retain(|key| !tensors.contains_key(key));
+        let p = "model.image_encoder.visual_encoder";
+        for i in 0..CLIP_LAYERS {
+            let b = format!("{p}.transformer.resblocks.{i}");
+            if !tensors.contains_key(&format!("{b}.attn.in_proj.weight"))
+                && !tensors.contains_key(&format!("{b}.attn.in_proj_weight"))
+            {
+                missing.push(format!("{b}.attn.in_proj.weight"));
+            }
+            if !tensors.contains_key(&format!("{b}.attn.in_proj.bias"))
+                && !tensors.contains_key(&format!("{b}.attn.in_proj_bias"))
+            {
+                missing.push(format!("{b}.attn.in_proj.bias"));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Error::Msg(format!(
+                "starvector CLIP vision encoder is incomplete; missing {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(Self {
+            source: Some((dir.to_path_buf(), device.clone())),
+            loaded: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.slot().is_some()
+    }
+
+    pub(crate) fn get(&self) -> Result<std::sync::Arc<StarVectorClip>> {
+        let mut slot = self.slot();
+        if let Some(clip) = &*slot {
+            return Ok(clip.clone());
+        }
+        let (dir, device) = self.source.as_ref().ok_or_else(|| {
+            Error::Msg("starvector CLIP: no backing snapshot to load from".into())
+        })?;
+        let weights =
+            Weights::from_dir_without(dir, device, |name| !StarVectorClip::is_vision_tensor(name))?;
+        let clip = std::sync::Arc::new(StarVectorClip::from_weights(&weights)?);
+        *slot = Some(clip.clone());
+        Ok(clip)
+    }
+
+    pub(crate) fn release(&self) {
+        if self.source.is_some() {
+            *self.slot() = None;
+        }
+    }
+
+    pub(crate) fn release_guard<'a>(
+        &'a self,
+        device: &'a Device,
+    ) -> StarVectorClipReleaseGuard<'a> {
+        StarVectorClipReleaseGuard {
+            vision: self,
+            device,
+            disarmed: false,
+        }
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<std::sync::Arc<StarVectorClip>>> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// RAII guard that synchronizes `device` and releases a staged [`StagedStarVectorClip`] on both
+/// success ([`Self::finish`]) and error/unwind (`Drop`).
+pub(crate) struct StarVectorClipReleaseGuard<'a> {
+    vision: &'a StagedStarVectorClip,
+    device: &'a Device,
+    disarmed: bool,
+}
+
+impl StarVectorClipReleaseGuard<'_> {
+    pub(crate) fn finish(mut self) -> Result<()> {
+        let sync = crate::provider::sync_device(self.device);
+        self.vision.release();
+        self.disarmed = true;
+        sync.map_err(Into::into)
+    }
+}
+
+impl Drop for StarVectorClipReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = crate::provider::sync_device(self.device);
+            self.vision.release();
+        }
+    }
 }
 
 /// Checkpoint adapter (`Linear → Swish → Linear → eval BatchNorm1d`).
@@ -224,6 +376,40 @@ impl StarVectorAdapter {
     }
 }
 
+enum StarVectorStack {
+    Resident(Vec<BigCodeBlock>),
+    Sequential(Box<StarVectorSequentialStack>),
+}
+
+struct StarVectorSequentialStack {
+    shard_plan: crate::residency::ShardPlan,
+    prefix: String,
+    num_layers: usize,
+    device: Device,
+    window_size: std::sync::atomic::AtomicUsize,
+    observation: std::sync::Arc<crate::residency::StreamObservation>,
+}
+
+impl StarVectorStack {
+    fn len(&self) -> usize {
+        match self {
+            Self::Resident(layers) => layers.len(),
+            Self::Sequential(s) => s.num_layers,
+        }
+    }
+
+    fn is_sequential(&self) -> bool {
+        matches!(self, Self::Sequential(_))
+    }
+
+    fn observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        match self {
+            Self::Resident(_) => None,
+            Self::Sequential(s) => Some(&s.observation),
+        }
+    }
+}
+
 /// GPTBigCode decoder for the checkpoint's `inputs_embeds` StarVector prefill.
 ///
 /// Stateless: the per-layer multi-query K/V are the caller's [`KvCache`] — a [`StepKvCache`]
@@ -231,7 +417,7 @@ impl StarVectorAdapter {
 pub struct StarVectorDecoder {
     wte: Tensor,
     wpe: Tensor,
-    layers: Vec<BigCodeBlock>,
+    stack: StarVectorStack,
     lnw: Tensor,
     lnb: Tensor,
     head: crate::primitives::Projection,
@@ -432,20 +618,54 @@ impl StarVectorDecoder {
         Self::from_weights_with_geometry(w, StarVectorDecoderGeometry::STARVECTOR_1B)
     }
 
+    /// Build a sequentially streamed StarVector-1B GPTBigCode decoder (`SW-7428` / `OPT-1`).
+    pub fn from_source_sequential(
+        trunk: &Weights,
+        source: crate::residency::StreamedWeightsSource,
+        geometry: StarVectorDecoderGeometry,
+        window_size: usize,
+    ) -> Result<Self> {
+        Self::from_weights_inner(trunk, geometry, Some((source, window_size.max(1))))
+    }
+
     /// [`from_weights`](Self::from_weights) at an explicit geometry (the tiny-config parity
     /// fixtures; the provider always loads [`StarVectorDecoderGeometry::STARVECTOR_1B`]).
     pub fn from_weights_with_geometry(
         w: &Weights,
         geometry: StarVectorDecoderGeometry,
     ) -> Result<Self> {
+        Self::from_weights_inner(w, geometry, None)
+    }
+
+    fn from_weights_inner(
+        w: &Weights,
+        geometry: StarVectorDecoderGeometry,
+        stream: Option<(crate::residency::StreamedWeightsSource, usize)>,
+    ) -> Result<Self> {
         let p = "model.svg_transformer.transformer.transformer";
         let (wte, head) = tied_token_embedding(w, p)?;
+        let stack = match stream {
+            Some((source, window_size)) => {
+                let shard_plan = source.resolve_shard_plan()?;
+                StarVectorStack::Sequential(Box::new(StarVectorSequentialStack {
+                    shard_plan,
+                    prefix: p.to_string(),
+                    num_layers: geometry.layers,
+                    device: w.device().clone(),
+                    window_size: std::sync::atomic::AtomicUsize::new(window_size.max(1)),
+                    observation: std::sync::Arc::new(crate::residency::StreamObservation::default()),
+                }))
+            }
+            None => StarVectorStack::Resident(
+                (0..geometry.layers)
+                    .map(|i| BigCodeBlock::load(w, &format!("{p}.h.{i}")))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+        };
         Ok(Self {
             wte,
             wpe: tensor(w, p, "wpe.weight")?,
-            layers: (0..geometry.layers)
-                .map(|i| BigCodeBlock::load(w, &format!("{p}.h.{i}")))
-                .collect::<Result<Vec<_>>>()?,
+            stack,
             lnw: tensor(w, p, "ln_f.weight")?,
             lnb: tensor(w, p, "ln_f.bias")?,
             head,
@@ -453,6 +673,14 @@ impl StarVectorDecoder {
             step_kv_cache: KvCacheKind::Static,
         })
     }
+
+    /// Observation handle when loaded in sequential layer-streaming mode (`SW-7428` / `OPT-1`).
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.stack.observation()
+    }
+
     pub fn embeddings(&self, ids: &Tensor) -> Result<Tensor> {
         __model_proof_output!(crate::primitives::nn::embed(&self.wte, ids))
     }
@@ -463,8 +691,26 @@ impl StarVectorDecoder {
     /// Last-position logits `[b, vocab]` over `input` `[b, s, hidden]`, appended to `cache` at its
     /// current length.
     pub fn forward_embeds(&self, input: &Tensor, cache: &mut dyn KvCache) -> Result<Tensor> {
+        let s = input.dim(1)?;
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+            if s > chunk {
+                let mut last_out = None;
+                for start in (0..s).step_by(chunk) {
+                    if start > 0 {
+                        crate::decode::cancel::check_canceled()?;
+                    }
+                    let len = (s - start).min(chunk);
+                    let piece = input.narrow(1, start, len)?;
+                    last_out = Some(self.normed_states(&piece, cache)?);
+                }
+                let out = last_out.ok_or_else(|| Error::Msg("starvector: empty embeds".into()))?;
+                let last_len = out.dim(1)?;
+                return self
+                    .head
+                    .forward(&out.narrow(1, last_len - 1, 1)?.squeeze(1)?);
+            }
+        }
         let out = self.normed_states(input, cache)?;
-        let s = out.dim(1)?;
         self.head.forward(&out.narrow(1, s - 1, 1)?.squeeze(1)?)
     }
     /// The block stack over `input` at `cache`'s length, final-LayerNormed: `[b, s, hidden]`.
@@ -481,8 +727,37 @@ impl StarVectorDecoder {
             .reshape((1, s, h))?
             .broadcast_as((b, s, h))?;
         let mut out = input.broadcast_add(&pos)?;
-        for (index, layer) in self.layers.iter().enumerate() {
-            out = layer.forward(&out, past, geometry, cache, index)?;
+        match &self.stack {
+            StarVectorStack::Resident(layers) => {
+                for (index, layer) in layers.iter().enumerate() {
+                    out = layer.forward(&out, past, geometry, cache, index)?;
+                }
+            }
+            StarVectorStack::Sequential(stream) => {
+                let window = stream
+                    .window_size
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let sync = crate::residency::PassSyncGuard::new(&stream.device);
+                for index in 0..stream.num_layers {
+                    let flush_window = (index + 1) % window == 0 || index + 1 == stream.num_layers;
+                    let layer_prefix = format!("{}.h.{index}", stream.prefix);
+                    crate::residency::run_streamed_layer(
+                        &stream.shard_plan,
+                        &stream.device,
+                        index,
+                        &stream.observation,
+                        &sync,
+                        flush_window,
+                        |view| BigCodeBlock::load(view, &layer_prefix),
+                        |layer| {
+                            out = layer.forward(&out, past, geometry, cache, index)?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                stream.observation.record_pass(stream.num_layers);
+                sync.finish()?;
+            }
         }
         layer_norm(&out, &self.lnw, &self.lnb, 1e-5)
     }
@@ -495,7 +770,7 @@ impl StarVectorDecoder {
             device: self.device().clone(),
         };
         KvLayout {
-            layers: vec![Some(shape); self.layers.len()],
+            layers: vec![Some(shape); self.stack.len()],
             dtype: self.wte.dtype(),
         }
     }
@@ -545,6 +820,9 @@ impl StepModel for StarVectorDecoder {
     /// out of `wpe` at the cache's Rust-side length and the KV lands at that host offset, so a
     /// graph would replay at the captured position (`positions_host_scalar`).
     fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        if self.stack.is_sequential() {
+            return Err("sequential_layer_residency");
+        }
         Err("positions_host_scalar")
     }
 
@@ -599,20 +877,60 @@ impl StepModel for StarVectorDecoder {
 /// [`StepKvCache`]); the provider still serializes generations behind a mutex, which bounds the
 /// device memory it holds to one request's activations and cache.
 pub struct StarVectorModel {
-    pub vision: StarVectorClip,
+    vision: StagedStarVectorClip,
     pub adapter: StarVectorAdapter,
     pub decoder: StarVectorDecoder,
+    offload_policy: core_llm::OffloadPolicy,
 }
 impl StarVectorModel {
     pub fn from_weights(weights: &Weights) -> Result<Self> {
         Ok(Self {
-            vision: StarVectorClip::from_weights(weights)?,
+            vision: StagedStarVectorClip::resident(StarVectorClip::from_weights(weights)?),
             adapter: StarVectorAdapter::from_weights(weights)?,
             decoder: StarVectorDecoder::from_weights(weights)?,
+            offload_policy: core_llm::OffloadPolicy::Resident,
         })
     }
+
+    pub(crate) fn from_staged_with_decoder(
+        vision: StagedStarVectorClip,
+        weights: &Weights,
+        decoder: StarVectorDecoder,
+        offload_policy: core_llm::OffloadPolicy,
+    ) -> Result<Self> {
+        Ok(Self {
+            vision,
+            adapter: StarVectorAdapter::from_weights(weights)?,
+            decoder,
+            offload_policy,
+        })
+    }
+
+    pub fn vision_encoder_loaded(&self) -> bool {
+        self.vision.is_loaded()
+    }
+
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.decoder.stream_observation()
+    }
+
     pub fn image_embeddings(&self, pixels: &Tensor) -> Result<Tensor> {
-        self.adapter.forward(&self.vision.forward(pixels)?)
+        let _small = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard(pixels.device()));
+        let features = self.vision.get()?.forward(pixels)?;
+        let projected = self.adapter.forward(&features)?;
+        if let Some(guard) = release_guard {
+            guard.finish()?;
+        }
+        Ok(projected)
     }
 }
 

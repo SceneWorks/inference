@@ -103,7 +103,12 @@ pub(crate) fn modelopt_projection(
 /// Whether `w` is a ModelOpt NVFP4 checkpoint: any projection carries a `.weight_scale` sibling.
 /// Its weights without one were left unquantized by the publisher and load dense.
 pub(crate) fn is_modelopt_checkpoint(w: &Weights) -> bool {
-    w.keys().any(|key| key.ends_with(WEIGHT_SCALE))
+    is_modelopt_keys(w.keys())
+}
+
+/// Header-only equivalent of [`is_modelopt_checkpoint`] for sequential layer streaming (`SW-7428`).
+pub(crate) fn is_modelopt_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> bool {
+    keys.into_iter().any(|key| key.ends_with(WEIGHT_SCALE))
 }
 
 /// The licensed prompt directory a converted tier never carries (see [`convert_snapshot_to_bf16`]).

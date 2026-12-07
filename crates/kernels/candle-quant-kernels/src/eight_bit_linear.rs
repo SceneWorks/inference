@@ -96,6 +96,27 @@ impl Int8Linear {
     pub fn device(&self) -> &Device {
         &self.device
     }
+
+    /// Bytes held by this projection's resident/staged weights, scales, and optional bias.
+    pub fn resident_bytes(&self) -> u64 {
+        let tensor_bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
+        let weight_bytes = self.w_staged.as_ref().map_or_else(
+            || tensor_bytes(&self.w_i8),
+            |staged| tensor_bytes(staged.codes()),
+        );
+        let scale_bytes = match &self.scale_w {
+            WeightScale::PerTensor(_) => std::mem::size_of::<f32>() as u64,
+            WeightScale::PerChannel(v) => (v.len() * std::mem::size_of::<f32>()) as u64,
+            WeightScale::Kitchen(t) => tensor_bytes(t),
+        };
+        let dev_scale_bytes = self.scale_w_dev.as_ref().map_or(0, tensor_bytes);
+        let bias_bytes = self.bias.as_ref().map_or(0, tensor_bytes);
+        weight_bytes
+            .saturating_add(scale_bytes)
+            .saturating_add(dev_scale_bytes)
+            .saturating_add(bias_bytes)
+    }
+
     pub fn from_device(weight: &Tensor, bias: Option<Tensor>, dev: &Device) -> Result<Self> {
         Self::new(weight, bias, Arc::new(CublasLt::new(dev)?))
     }

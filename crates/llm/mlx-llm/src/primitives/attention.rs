@@ -72,6 +72,44 @@ pub fn repeat_kv(x: &Array, groups: i32) -> Result<Array> {
     Ok(mlx_layers::attention::repeat_kv(x, groups)?)
 }
 
+/// Bidirectional SDPA over `[batch, heads, seq, head_dim]` tensors, optionally tiling the query
+/// axis so each tile computes at most `max_scores` attention scores (`SW-7429` / `OPT-2`).
+pub(crate) fn sdpa_bidirectional_within(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    scale: f32,
+    max_scores: Option<usize>,
+) -> Result<Array> {
+    let Some(budget) = max_scores else {
+        return sdpa(queries, keys, values, scale, AttnMask::None);
+    };
+    let q_shape = queries.shape();
+    let k_shape = keys.shape();
+    let batch = q_shape[0].max(1) as usize;
+    let heads = q_shape[1].max(1) as usize;
+    let q_len = q_shape[2];
+    let k_len = k_shape[2].max(1) as usize;
+    let row_scores = batch.saturating_mul(heads).saturating_mul(k_len).max(1);
+    let q_chunk = i32::try_from((budget / row_scores).max(1)).unwrap_or(i32::MAX);
+    if q_chunk >= q_len {
+        return sdpa(queries, keys, values, scale, AttnMask::None);
+    }
+    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    use mlx_rs::ops::indexing::TryIndexOp;
+    let exec = mlx_layers::exec_policy::MlxExecPolicy::new();
+    let mut outputs = Vec::with_capacity((q_len as usize).div_ceil(q_chunk as usize));
+    for start in (0..q_len).step_by(q_chunk as usize) {
+        let end = (start + q_chunk).min(q_len);
+        let q_tile = queries.try_index((.., .., start..end, ..))?;
+        let out_tile = sdpa(&q_tile, keys, values, scale, AttnMask::None)?;
+        exec.materialize(&out_tile)?;
+        outputs.push(out_tile);
+    }
+    let refs: Vec<&Array> = outputs.iter().collect();
+    Ok(mlx_rs::ops::concatenate_axis(&refs, 2)?)
+}
+
 /// Scaled-dot-product attention over `[batch, heads, seq, head_dim]` tensors.
 ///
 /// Delegates through [`mlx_layers::attention::AttentionOp::attend_llm_with_hooks`] (`SW-6986`),

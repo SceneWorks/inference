@@ -732,6 +732,52 @@ impl TrainAdapter {
         }
     }
 
+    /// Install only targets whose dotted path starts with `prefix` (e.g. `"down_blocks.0."` or
+    /// `"mid_block."`) onto a single-block host that routes full dotted paths (`SW-7433`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_prefix_as<H: AdaptableHost>(
+        &self,
+        host: &mut H,
+        prefix: &str,
+        params: &LoraParams,
+        alpha: f32,
+        rank: f32,
+        lora_dtype: Option<Dtype>,
+        lokr_dtype: Dtype,
+    ) -> MlxResult<()> {
+        match self {
+            TrainAdapter::Lora { targets } => {
+                for target in targets {
+                    if target.path.starts_with(prefix) {
+                        install_training_lora_as(
+                            host,
+                            params,
+                            std::slice::from_ref(target),
+                            alpha,
+                            lora_dtype,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            TrainAdapter::Lokr { targets } => {
+                for target in targets {
+                    if target.path.starts_with(prefix) {
+                        install_training_lokr(
+                            host,
+                            params,
+                            std::slice::from_ref(target),
+                            alpha,
+                            rank,
+                            lokr_dtype,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn save(
         &self,
         params: &LoraParams,

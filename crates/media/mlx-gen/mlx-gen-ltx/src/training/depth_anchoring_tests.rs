@@ -373,3 +373,154 @@ fn ltx23_declares_depth_and_missing_decoder_is_named() {
     let err = load_perceptual_path(&c).err().unwrap().to_string();
     assert!(err.contains("TAELTX2.3"), "{err}");
 }
+
+#[test]
+fn block_residency_planner_accounts_for_mlx_ltx_1_block_plus_trunk() {
+    let mib = 1u64 << 20;
+    let trunk = 512 * mib;
+    let per_block = 800 * mib;
+    let cfg = TrainingConfig {
+        gradient_checkpointing: true,
+        ..Default::default()
+    };
+    let plan = mlx_gen::train::block_swap::plan_block_residency(
+        &cfg,
+        trunk,
+        vec![per_block; 48],
+        2048 * mib,
+        Some(16 * 1024 * mib),
+    )
+    .unwrap();
+    assert_eq!(
+        plan.residency,
+        gen_core_train::ResolvedBlockResidency::Streamed1Block
+    );
+    assert_eq!(plan.window_blocks, 1);
+    assert_eq!(plan.peak_device_weight_bytes, trunk + per_block);
+    assert!(plan.fits_budget);
+}
+
+/// SW-7433 (AC1): tiny synthetic 2-block MLX LTX DiT 1-step parity between resident checkpointed
+/// training and 1-block-window streaming (`from_weights_deferred` + `LazyBlockWeights`).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn streamed_1_block_matches_resident_checkpointed_grads() {
+    let mut cfg = crate::transformer::rung4_block_window_tests::tiny_cfg();
+    cfg.num_layers = 2;
+    let map = crate::transformer::rung4_block_window_tests::tiny_weight_map(&cfg);
+    let tmp = tempfile::tempdir().unwrap();
+    let weights_path = tmp.path().join("tiny_ltx.safetensors");
+    mlx_rs::Array::save_safetensors(&map, None, &weights_path).unwrap();
+
+    let weights = Weights::from_file(&weights_path).unwrap();
+    let mut resident = LtxDiT::from_weights(&weights, &cfg, Precision::quant_f32(8, 64)).unwrap();
+    let deferred =
+        LtxDiT::from_weights_deferred(&weights, &cfg, Precision::quant_f32(8, 64)).unwrap();
+
+    let suffixes: Vec<String> = DEFAULT_TARGET_SUFFIXES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (targets, params) = build_targets(&mut resident, cfg.num_layers, &suffixes, 2, 7).unwrap();
+    let params: LoraParams = params
+        .into_iter()
+        .enumerate()
+        .map(|(i, (k, v))| {
+            let r = random::normal::<f32>(
+                v.shape(),
+                None,
+                None,
+                Some(&random::key(300 + i as u64).unwrap()),
+            )
+            .unwrap();
+            (k, multiply(&r, Array::from_f32(0.05)).unwrap())
+        })
+        .collect();
+    mlx_gen::exec_policy::materialize_all(params.values()).unwrap();
+
+    let blocks = group_block_targets(&targets, cfg.num_layers as usize);
+    let key = |k| Some(random::key(k).unwrap());
+    let c = cfg.in_channels;
+    let s = (LE * LE) as i32;
+    let clean = random::normal::<f32>(&[1, s, c], None, None, key(21).as_ref()).unwrap();
+    let noise = random::normal::<f32>(&[1, s, c], None, None, key(22).as_ref()).unwrap();
+    let ctx = random::normal::<f32>(
+        &[1, 3, cfg.cross_attention_dim],
+        None,
+        None,
+        key(23).as_ref(),
+    )
+    .unwrap();
+    let positions = create_position_grid(1, 1, LE, LE);
+    mlx_gen::exec_policy::materialize_all([&clean, &noise, &ctx, &positions]).unwrap();
+
+    resident.set_sdpa_checkpoint(false);
+    let (loss_res, g_res) = compute_step_loss_grads(
+        &mut resident,
+        &params,
+        &targets,
+        4.0,
+        2.0,
+        &clean,
+        &ctx,
+        &positions,
+        0.5,
+        &noise,
+        false,
+        None,
+        Some(blocks.as_slice()),
+        Dtype::Float32,
+        None,
+    )
+    .unwrap();
+    mlx_gen::exec_policy::materialize_all(g_res.values()).unwrap();
+
+    let source = mlx_gen::train::block_swap::LazyBlockWeights::from_file(&weights_path);
+    let (loss_str, g_str, diag) = compute_step_loss_grads_streamed(
+        &deferred,
+        Some(&source),
+        &params,
+        4.0,
+        &clean,
+        &ctx,
+        &positions,
+        0.5,
+        &noise,
+        false,
+        None,
+        blocks.as_slice(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(diag.peak_live_blocks, 1);
+    assert_eq!(diag.forward_stages, cfg.num_layers as usize);
+    assert_eq!(diag.backward_stages, cfg.num_layers as usize);
+    assert_eq!(diag.cache_clears, 2 * cfg.num_layers as usize);
+    assert!(
+        (loss_res.total - loss_str.total).abs() <= 1e-4 * loss_res.total.abs().max(1.0),
+        "mlx ltx loss parity: resident {} vs streamed {}",
+        loss_res.total,
+        loss_str.total
+    );
+    let mut saw_nonzero = false;
+    assert_eq!(g_res.len(), g_str.len());
+    for (k, a) in &g_res {
+        let b = g_str.get(k).unwrap_or_else(|| panic!("missing grad {k}"));
+        let av = a.as_slice::<f32>();
+        let bv = b.as_slice::<f32>();
+        assert_eq!(av.len(), bv.len());
+        for (x, y) in av.iter().zip(bv.iter()) {
+            assert!(
+                (x - y).abs() <= 1e-3,
+                "mlx ltx grad mismatch {k}: resident {x} vs streamed {y}"
+            );
+            if x.abs() > 1e-6 {
+                saw_nonzero = true;
+            }
+        }
+    }
+    assert!(saw_nonzero, "expected nonzero adapter grads");
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED training::depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads");
+}

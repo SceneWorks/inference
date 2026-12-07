@@ -32,6 +32,8 @@ cuda = ["candle-gen/cuda"]
 sceneworks-gen-core-testkit = { workspace = true }
 # Shared test-support helpers (`candle_gen::testkit::tensor_cosine`, sc-27381).
 candle-gen = { path = "../candle-gen", features = ["testkit"] }
+# RAII fixture roots for safetensors streaming parity tests (sc-17791 / SW-7450).
+tempfile = { workspace = true }
 # CUDA smoke harness (tests/cuda_smoke.rs): save the upscaled result as a PNG to eyeball.
 image = { workspace = true }
 

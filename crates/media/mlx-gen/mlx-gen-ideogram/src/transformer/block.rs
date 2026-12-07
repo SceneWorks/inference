@@ -4,11 +4,11 @@
 //! `Ideogram4TransformerBlock`.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, multiply, split, tanh};
+use mlx_rs::ops::split;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::{AttentionChunkAxis, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
 use mlx_gen::qkv::{
     self, AttnPrepSpec, QkNormSpec, QkvSource, RopeSpec, RopeStyle, RopeTables, RotationAxes,
 };
@@ -16,11 +16,6 @@ use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
 use super::{join, lin};
-
-/// `1.0 + a`, broadcasting the scalar.
-fn plus1(a: &Array) -> Result<Array> {
-    Ok(add(a, Array::from_f32(1.0))?)
-}
 
 // ── Attention ────────────────────────────────────────────────────────────────────────────
 pub struct Ideogram4Attention {
@@ -59,6 +54,19 @@ impl Ideogram4Attention {
         sin: &Array,
         mask: Option<&Array>,
     ) -> Result<Array> {
+        self.forward_with_attention(x, cos, sin, mask, AttentionPlan::UNBOUNDED)
+    }
+
+    /// As [`Self::forward`] with a bounded [`AttentionPlan`] routed through [`AttentionOp`]
+    /// (OPT-10). `AttentionPlan::UNBOUNDED` is byte-identical to [`Self::forward`].
+    pub fn forward_with_attention(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        mask: Option<&Array>,
+        attention_plan: AttentionPlan<'_>,
+    ) -> Result<Array> {
         // SC-18319 — the shared prologue. Ideogram's knob selection: fused packed QKV (knob 9),
         // per-head q/k RMSNorm after the head split (knob 1), **half-split** `rotate_half` rotation
         // over FULL-width `[B, L, head_dim]` tables (knob 2 — deliberately NOT the adjacent-pair
@@ -78,8 +86,15 @@ impl Ideogram4Attention {
 
         let mask = mask.map(|m| m.as_dtype(q.dtype())).transpose()?;
         let attn_mask = mask.as_ref().map_or(AttnMask::None, AttnMask::Additive);
-        let o = AttentionOp::attend_bhsd(&q, &k, &v, self.scale, attn_mask, AttnPolicy::dense())?;
+        let policy = AttnPolicy::dense()
+            .with_plan(attention_plan)
+            .with_chunk_axis(AttentionChunkAxis::QueryRows);
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, self.scale, attn_mask, policy)?;
         self.o.forward(&qkv::merge_heads(&o)?)
+    }
+
+    pub fn is_quantized(&self) -> bool {
+        self.qkv.is_quantized() || self.o.is_quantized()
     }
 
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
@@ -191,32 +206,55 @@ impl Ideogram4Block {
         mask: Option<&Array>,
         adaln_input: &Array,
     ) -> Result<Array> {
+        self.forward_with_attention(x, cos, sin, mask, adaln_input, AttentionPlan::UNBOUNDED)
+    }
+
+    /// As [`Self::forward`] with a bounded [`AttentionPlan`] routed through [`AttentionOp`]
+    /// (OPT-10).
+    pub fn forward_with_attention(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        mask: Option<&Array>,
+        adaln_input: &Array,
+        attention_plan: AttentionPlan<'_>,
+    ) -> Result<Array> {
         let mod_ = self.adaln_modulation.forward(adaln_input)?; // [B,1,4*hidden]
         let chunks = split(&mod_, 4, 2)?;
         let (scale_msa, gate_msa, scale_mlp, gate_mlp) =
             (&chunks[0], &chunks[1], &chunks[2], &chunks[3]);
-        let gate_msa = tanh(gate_msa)?;
-        let gate_mlp = tanh(gate_mlp)?;
-        let scale_msa = plus1(scale_msa)?;
-        let scale_mlp = plus1(scale_mlp)?;
 
-        let normed = multiply(&rms_norm(x, &self.attention_norm1, self.eps)?, &scale_msa)?;
-        let attn_out = self.attention.forward(&normed, cos, sin, mask)?;
-        let x = add(
+        let normed = mlx_gen::nn::rms_norm_scale_modulate(
             x,
-            &multiply(
-                &gate_msa,
-                &rms_norm(&attn_out, &self.attention_norm2, self.eps)?,
-            )?,
+            Some(&self.attention_norm1),
+            scale_msa,
+            self.eps,
+            false,
+        )?;
+        let attn_out =
+            self.attention
+                .forward_with_attention(&normed, cos, sin, mask, attention_plan)?;
+        let x = mlx_gen::nn::gated_tanh(
+            x,
+            gate_msa,
+            &rms_norm(&attn_out, &self.attention_norm2, self.eps)?,
         )?;
 
-        let normed2 = multiply(&rms_norm(&x, &self.ffn_norm1, self.eps)?, &scale_mlp)?;
-        let ff = self.feed_forward.forward(&normed2)?;
-        let x = add(
+        let normed2 = mlx_gen::nn::rms_norm_scale_modulate(
             &x,
-            &multiply(&gate_mlp, &rms_norm(&ff, &self.ffn_norm2, self.eps)?)?,
+            Some(&self.ffn_norm1),
+            scale_mlp,
+            self.eps,
+            false,
         )?;
+        let ff = self.feed_forward.forward(&normed2)?;
+        let x = mlx_gen::nn::gated_tanh(&x, gate_mlp, &rms_norm(&ff, &self.ffn_norm2, self.eps)?)?;
         Ok(x)
+    }
+
+    pub fn is_quantized(&self) -> bool {
+        self.attention.is_quantized() || self.adaln_modulation.is_quantized()
     }
 
     pub fn quantize(&mut self, bits: i32) -> Result<()> {

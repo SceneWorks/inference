@@ -139,6 +139,7 @@ pub fn denoise_flow_map_with_references(
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     shared::denoise_flow_map_with_references_pag(
         dit.inner(),
         "flux3_flow_map_mlx",
@@ -191,6 +192,7 @@ pub fn denoise_cfg_with_references(
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     shared::denoise_base_with_references_pag(
         dit.inner(),
         "flux3_base_cfg_mlx",
@@ -259,6 +261,7 @@ pub fn denoise_one_with_references(
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let (h, w) = params.latent_shape()?;
     let channels = dit.config().image_in_channels;
     let ids = image_ids(h, w, dit.config().image_rope_scale as f32);
@@ -337,7 +340,18 @@ pub fn generate_one(
 /// `to_pil(autoencoder.decode(tokens, ids))`: decode the packed tokens and convert the `[−1, 1]`
 /// float image to RGB8 (`clamp(−1, 1)`, `(x + 1) · 127.5`, truncated to u8).
 pub fn decode_tokens(ae: &Flux3AutoEncoder, tokens: &Array, h: usize, w: usize) -> Result<Image> {
-    let image = ae.decode(tokens, h as i32, w as i32)?;
+    decode_tokens_with_tiling(ae, tokens, h, w, None, None)
+}
+
+pub fn decode_tokens_with_tiling(
+    ae: &Flux3AutoEncoder,
+    tokens: &Array,
+    h: usize,
+    w: usize,
+    tiling: Option<&mlx_gen::tiling::TilingConfig>,
+    cancel: Option<&CancelFlag>,
+) -> Result<Image> {
+    let image = ae.decode_with_tiling(tokens, h as i32, w as i32, tiling, cancel)?;
     float_image_to_rgb8(&image)
 }
 

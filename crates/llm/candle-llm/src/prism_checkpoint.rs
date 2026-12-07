@@ -18,6 +18,104 @@ pub(crate) struct PrismMlxCheckpoint {
     pub registry: PrismRegistry,
 }
 
+/// Lightweight per-layer Prism MLX loader retained by [`Qwen35SequentialStack`] (`SW-7428`) so
+/// each streamed layer decodes only its own packed modules from the per-layer [`Weights`] view.
+#[derive(Clone, Debug)]
+pub(crate) struct PrismMlxLayerLoader {
+    metadata: PrismHadamardMetadata,
+    layer_modules: BTreeMap<usize, Vec<(String, bool)>>,
+}
+
+impl PrismMlxLayerLoader {
+    /// Materialize the dense [`Weights`] and packed [`PrismRegistry`] for a single physical
+    /// decoder layer `layer_idx` from a per-layer [`Weights`] view.
+    pub(crate) fn unpack_layer(
+        &self,
+        layer_idx: usize,
+        loaded: Weights,
+        device: &Device,
+    ) -> Result<(Weights, PrismRegistry)> {
+        let mut tensors = loaded.try_into_map()?;
+        let mut packed = HashMap::new();
+        if let Some(entries) = self.layer_modules.get(&layer_idx) {
+            for (path, embedding) in entries {
+                let (weight_key, weight) =
+                    unpack_prism_module(path, *embedding, &self.metadata, &mut tensors)?;
+                packed.insert(weight_key, Arc::new(weight));
+            }
+        }
+        Ok((
+            Weights::from_map(tensors, device.clone()),
+            PrismRegistry::new(packed)?,
+        ))
+    }
+}
+
+fn unpack_prism_module(
+    path: &str,
+    embedding: bool,
+    metadata: &PrismHadamardMetadata,
+    tensors: &mut HashMap<String, candle_core::Tensor>,
+) -> Result<(String, PrismPackedWeight)> {
+    let base = format!("language_model.{path}");
+    let weight_key = format!("{base}.weight");
+    let scales_key = format!("{base}.scales");
+    let biases_key = format!("{base}.biases");
+    let signs_key = format!("{base}.signs");
+    let words = tensors
+        .remove(&weight_key)
+        .ok_or_else(|| Error::MissingTensor(weight_key.clone()))?;
+    let scales = tensors
+        .remove(&scales_key)
+        .ok_or_else(|| Error::MissingTensor(scales_key.clone()))?;
+    let biases = tensors
+        .remove(&biases_key)
+        .ok_or_else(|| Error::MissingTensor(biases_key.clone()))?;
+    let signs = tensors
+        .remove(&signs_key)
+        .ok_or_else(|| Error::MissingTensor(signs_key.clone()))?;
+    let input_width = words
+        .dim(1)?
+        .checked_mul(16)
+        .ok_or_else(|| Error::Config("Prism input width overflow".into()))?;
+    let expected_signs = metadata
+        .signs(input_width)
+        .map_err(|error| Error::Config(format!("Prism module {path}: {error}")))?;
+    if signs.dtype() != DType::F32 || signs.dims1()? != input_width {
+        return Err(Error::Config(format!(
+            "Prism module {path} signs must be F32 with width {input_width}"
+        )));
+    }
+    let actual_signs = signs.to_vec1::<f32>()?;
+    if actual_signs
+        .iter()
+        .zip(expected_signs)
+        .any(|(&actual, &expected)| !actual.is_finite() || actual != f32::from(expected))
+    {
+        return Err(Error::Config(format!(
+            "Prism module {path} signs differ from the declared width vector"
+        )));
+    }
+    let role = metadata.role(&weight_key);
+    if (embedding && role != core_llm::PrismTransformRole::Inverse)
+        || (!embedding && role != core_llm::PrismTransformRole::Forward)
+    {
+        return Err(Error::Config(format!(
+            "Prism module {path} embedding role disagrees with Hadamard metadata"
+        )));
+    }
+    let weight = PrismPackedWeight::from_mlx_affine2(
+        weight_key.clone(),
+        words,
+        scales,
+        &biases,
+        metadata,
+        None,
+        None,
+    )?;
+    Ok((weight_key, weight))
+}
+
 pub(crate) struct PrismGgufCheckpoint {
     pub weights: Weights,
     pub registry: PrismRegistry,
@@ -181,13 +279,22 @@ fn gguf_activation_gdn(
 
 impl PrismMlxCheckpoint {
     pub fn open(dir: &Path, device: &Device, config: &Value) -> Result<Self> {
+        Self::open_without(dir, device, config, |_| false)
+    }
+
+    pub fn open_without(
+        dir: &Path,
+        device: &Device,
+        config: &Value,
+        skip: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         validate_config(config)?;
         let metadata = read_metadata(dir)?;
         let modules = config
             .get("modules")
             .and_then(Value::as_array)
             .ok_or_else(|| Error::Config("Prism config missing modules array".into()))?;
-        let loaded = Weights::from_dir(dir, device)?;
+        let loaded = Weights::from_dir_without(dir, device, skip)?;
         let mut tensors = loaded.try_into_map()?;
         let mut packed = HashMap::with_capacity(modules.len());
         let mut declared = BTreeSet::new();
@@ -296,6 +403,90 @@ impl PrismMlxCheckpoint {
             weights: Weights::from_map(tensors, device.clone()),
             registry: PrismRegistry::new(packed)?,
         })
+    }
+
+    /// Open only the non-layer trunk of a Prism MLX checkpoint for sequential layer streaming
+    /// (`SW-7428` / `OPT-1`), validating the full module manifest against safetensors headers and
+    /// returning a [`PrismMlxLayerLoader`] for on-demand per-layer materialization.
+    pub fn open_sequential_trunk(
+        source: &crate::residency::StreamedWeightsSource,
+        dir: &Path,
+        device: &Device,
+        config: &Value,
+        extra_skip: impl Fn(&str) -> bool,
+    ) -> Result<(Self, PrismMlxLayerLoader)> {
+        validate_config(config)?;
+        let metadata = read_metadata(dir)?;
+        let modules = config
+            .get("modules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::Config("Prism config missing modules array".into()))?;
+        let header_tensors =
+            crate::provider::snapshot_tensor_headers(dir).map_err(|e| Error::Msg(e.to_string()))?;
+        let loaded = source.open_non_layer_excluding(device, extra_skip)?;
+        let mut tensors = loaded.try_into_map()?;
+        let mut packed = HashMap::new();
+        let mut declared = BTreeSet::new();
+        let mut declared_weights = BTreeSet::new();
+        let mut layer_modules: BTreeMap<usize, Vec<(String, bool)>> = BTreeMap::new();
+        for module in modules {
+            let path = module
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Config("Prism module missing path".into()))?;
+            if !declared.insert(path.to_string()) {
+                return Err(Error::Config(format!("duplicate Prism module {path}")));
+            }
+            if module.get("block").and_then(Value::as_u64) != Some(metadata.block_size as u64)
+                || module.get("dtype").and_then(Value::as_str) != Some("float16")
+            {
+                return Err(Error::Config(format!(
+                    "Prism module {path} does not match frozen block/dtype contract"
+                )));
+            }
+            let embedding = module
+                .get("embedding")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let base = format!("language_model.{path}");
+            let weight_key = format!("{base}.weight");
+            for suffix in ["weight", "scales", "biases", "signs"] {
+                let key = format!("{base}.{suffix}");
+                if !header_tensors.contains_key(&key) {
+                    return Err(Error::MissingTensor(key));
+                }
+            }
+            declared_weights.insert(weight_key.clone());
+            if let Some(layer_idx) = crate::residency::layer_index_of(&weight_key) {
+                layer_modules
+                    .entry(layer_idx)
+                    .or_default()
+                    .push((path.to_owned(), embedding));
+            } else {
+                let (key, weight) = unpack_prism_module(path, embedding, &metadata, &mut tensors)?;
+                packed.insert(key, Arc::new(weight));
+            }
+        }
+        let transform_weights = metadata
+            .forward_weight_names
+            .union(&metadata.inverse_weight_names)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if declared_weights != transform_weights {
+            return Err(Error::Config(
+                "Prism module set differs from Hadamard transform membership".into(),
+            ));
+        }
+        Ok((
+            Self {
+                weights: Weights::from_map(tensors, device.clone()),
+                registry: PrismRegistry::new(packed)?,
+            },
+            PrismMlxLayerLoader {
+                metadata,
+                layer_modules,
+            },
+        ))
     }
 }
 

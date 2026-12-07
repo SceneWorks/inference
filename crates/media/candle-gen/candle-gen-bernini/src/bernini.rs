@@ -868,6 +868,13 @@ impl Generator for Bernini {
         if req.frames == Some(1) || req.memory.is_some() {
             crate::memory_strategy::validate_public_request(req)?;
         }
+        if req.memory.is_some() {
+            crate::memory_strategy::resolve_request_memory_options(
+                MODEL_ID,
+                req,
+                !self.adapters.is_empty(),
+            )?;
+        }
         Ok(())
     }
 
@@ -923,14 +930,78 @@ impl Bernini {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<GenerationOutput> {
+        let mem_opts = crate::memory_strategy::resolve_request_memory_options(
+            MODEL_ID,
+            req,
+            !self.adapters.is_empty(),
+        )
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+        if let Some(window_size) = mem_opts.stream_window_size {
+            let evicted = self
+                .components
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if evicted.is_some() {
+                drop(evicted);
+                let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                );
+            }
+            if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
+                crate::memory_strategy::validate_loaded_contract(
+                    MODEL_ID,
+                    &self.loaded_spec,
+                    contract,
+                    tier,
+                )
+                .map_err(|e| CandleError::Msg(e.to_string()))?;
+            }
+            let comps = Arc::new(RendererComponents::load_cancelable_streamed(
+                &self.root,
+                &self.device,
+                MODEL_ID,
+                &self.adapters,
+                window_size,
+                &req.cancel,
+            )?);
+            if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
+                crate::memory_strategy::validate_loaded_contract(
+                    MODEL_ID,
+                    &self.loaded_spec,
+                    contract,
+                    tier,
+                )
+                .map_err(|e| CandleError::Msg(e.to_string()))?;
+            }
+            let out = candle_gen_wan::transformer::with_attention_budget(
+                mem_opts.attn_scores_budget,
+                || self.generate_with_components(req, &comps, on_progress),
+            );
+            drop(comps);
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
+            return out;
+        }
+        // The heavy renderer components (UMT5 + both experts + z16 VAE + tokenizer) are loaded once and
+        // cached across generates (F-097); only the planner is reloaded per request (below).
+        let comps = self.components(&req.cancel)?;
+        candle_gen_wan::transformer::with_attention_budget(mem_opts.attn_scores_budget, || {
+            self.generate_with_components(req, &comps, on_progress)
+        })
+    }
+
+    fn generate_with_components(
+        &self,
+        req: &GenerationRequest,
+        comps: &RendererComponents,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<GenerationOutput> {
         let dev = &self.device;
         let render_plan = self
             .render_plan(req)
             .map_err(|e| CandleError::Msg(e.to_string()))?;
-
-        // The heavy renderer components (UMT5 + both experts + z16 VAE + tokenizer) are loaded once and
-        // cached across generates (F-097); only the planner is reloaded per request (below).
-        let comps = self.components(&req.cancel)?;
 
         // --- Geometry + knobs ---
         let frames = render_plan.frames;
@@ -2302,5 +2373,68 @@ mod render_plan_tests {
                 assert_eq!(flat, expected[s], "step {s} MT19937 noise parity");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_wan_dit_and_chunked_attention_parity() {
+        let dev = Device::Cpu;
+        let cfg = candle_gen_wan::config::TransformerConfig {
+            in_channels: 4,
+            out_channels: 4,
+            num_layers: 2,
+            num_heads: 2,
+            head_dim: 12,
+            dim: 24,
+            ffn_dim: 48,
+            freq_dim: 16,
+            text_dim: 16,
+            patch: (1, 2, 2),
+            eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_max_seq_len: 32,
+        };
+        let vm = candle_gen::candle_nn::VarMap::new();
+        let vb = candle_gen::candle_nn::VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let resident = candle_gen_wan::transformer::WanTransformer::new(&cfg, vb).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bernini_wan_tiny.safetensors");
+        vm.save(&path).unwrap();
+
+        let streamed = candle_gen_wan::transformer::WanTransformer::new_streamed(
+            &cfg,
+            vec![path],
+            DType::F32,
+            &dev,
+            1,
+        )
+        .unwrap();
+        let latents = Tensor::randn(0f32, 0.5f32, (1, 4, 1, 4, 4), &dev).unwrap();
+        let context = Tensor::randn(0f32, 0.5f32, (1, 6, cfg.dim), &dev).unwrap();
+        let rope = candle_gen_wan::rope::WanRope::new(&cfg);
+        let (cos, sin) = rope.cos_sin(1, 2, 2, &dev).unwrap();
+
+        let want = resident
+            .forward(&latents, &context, 500.0, &cos, &sin)
+            .unwrap();
+        let got = candle_gen_wan::transformer::with_attention_budget(Some(16), || {
+            streamed.forward(&latents, &context, 500.0, &cos, &sin)
+        })
+        .unwrap();
+        let max_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "bernini resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED bernini::render_plan_tests::resident_vs_optimized_streamed_wan_dit_and_chunked_attention_parity");
     }
 }

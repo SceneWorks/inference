@@ -287,6 +287,28 @@ pub fn load_text_encoder(root: &Path, device: &Device) -> Result<QwenImage21Text
 
 /// The DiT from `<root>/transformer/`.
 pub fn load_transformer(root: &Path, device: &Device) -> Result<QwenImage21Transformer> {
+    let (cfg, vb) = transformer_vb(root, device)?;
+    QwenImage21Transformer::new(&cfg, vb)
+}
+
+/// The DiT from `<root>/transformer/` in block-streamed mode (rung 4): only non-block global
+/// projections are materialized onto `device` at load time, while `transformer_blocks.{i}` are
+/// materialized per window from the mmap-backed `VarBuilder` through `CandleBlockStack`.
+pub fn load_transformer_block_streamed(
+    root: &Path,
+    device: &Device,
+) -> Result<QwenImage21Transformer> {
+    let (cfg, vb) = transformer_vb(root, device)?;
+    QwenImage21Transformer::new_block_streamed(&cfg, vb)
+}
+
+fn transformer_vb(
+    root: &Path,
+    device: &Device,
+) -> Result<(
+    TransformerConfig,
+    candle_gen::candle_nn::VarBuilder<'static>,
+)> {
     let cfg = TransformerConfig::from_json_file(&root.join("transformer").join("config.json"))?;
     let source = candle_gen::gen_core::WeightsSource::Dir(root.join("transformer"));
     let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
@@ -313,7 +335,7 @@ pub fn load_transformer(root: &Path, device: &Device) -> Result<QwenImage21Trans
         |_compiled, v| Ok(v),
         |v, receipt| Ok((receipt, v)),
     )?;
-    QwenImage21Transformer::new(&cfg, vb)
+    Ok((cfg, vb))
 }
 
 /// The RGBA VAE from `<root>/vae/`.

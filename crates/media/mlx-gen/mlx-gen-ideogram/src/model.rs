@@ -226,6 +226,7 @@ pub struct Ideogram4 {
     /// The numeric tier this load runs at, kept for the contract's own safety gate.
     precision: Precision,
     quant: Option<Quant>,
+    loaded_spec: LoadSpec,
     adapters: Vec<mlx_gen::AdapterSpec>,
     residency: Residency<Ideogram4Text, Ideogram4HeavyOwned>,
 }
@@ -263,6 +264,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         memory_strategy: crate::memory_strategy::memory_strategy_contract(IDEOGRAM_4_ID, spec)?,
         precision: spec.precision,
         quant: spec.quantize,
+        loaded_spec: spec.clone(),
         adapters: spec.adapters.clone(),
         residency: build_residency(spec, false)?,
     }))
@@ -301,6 +303,7 @@ pub fn load_turbo(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         )?,
         precision: spec.precision,
         quant: spec.quantize,
+        loaded_spec: spec.clone(),
         adapters: spec.adapters.clone(),
         residency: build_residency(spec, true)?,
     }))
@@ -349,9 +352,9 @@ pub(crate) fn build_residency(
     } else {
         IDEOGRAM_4_ID
     };
-    Residency::from_policy(
+    Residency::request_scoped_from_policy(
         spec.offload_policy,
-        move || {
+        move |_| {
             let root = snapshot_dir(&spec_text, id)?;
             let mut text = Ideogram4Text::load(root)?;
             // Q4/Q8 quantizes the Qwen3-VL encoder in place after the dense load (the heavy DiTs + VAE
@@ -361,9 +364,9 @@ pub(crate) fn build_residency(
             }
             Ok(text)
         },
-        move |use_pid| {
+        move |use_pid, stream_transformer_blocks| {
             let root = snapshot_dir(&spec_heavy, id)?;
-            load_heavy_owned(&spec_heavy, root, turbo, use_pid)
+            load_heavy_owned(&spec_heavy, root, turbo, use_pid, stream_transformer_blocks)
         },
     )
 }
@@ -378,11 +381,14 @@ fn load_heavy_owned(
     root: &Path,
     turbo: bool,
     use_pid: bool,
+    stream_transformer_blocks: bool,
 ) -> Result<Ideogram4HeavyOwned> {
+    let stream_blocks =
+        crate::memory_strategy::ideogram_streamable(spec) && stream_transformer_blocks;
     let mut heavy = if turbo {
-        Ideogram4Heavy::load_turbo(root)?
+        Ideogram4Heavy::load_turbo_with(root, stream_blocks)?
     } else {
-        Ideogram4Heavy::load(root)?
+        Ideogram4Heavy::load_with(root, stream_blocks)?
     };
     if let Some(q) = spec.quantize {
         heavy.quantize(q.bits())?;
@@ -431,7 +437,10 @@ impl Generator for Ideogram4 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
+        mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
+        })
+        .0
     }
 
     /// sc-22732: the loaded generator publishes its artifact-proven contract, which is what the
@@ -465,6 +474,19 @@ impl Generator for Ideogram4 {
             self.quant,
             context,
         )
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
+        let (out, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_observed(req, on_progress)
+        });
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn generate_with_execution_report(
@@ -501,8 +523,13 @@ impl Generator for Ideogram4 {
                 );
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_observed_with_execution(req, execution, &mut progress)
-                    .map(mlx_gen::gen_core::GenerationReport::from_output)
+                let (out, step_cache) =
+                    mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+                        self.generate_observed_with_execution(req, execution, &mut progress)
+                    });
+                let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
+                report.step_cache = step_cache;
+                Ok(report)
             },
         )
     }
@@ -559,12 +586,24 @@ impl Ideogram4 {
         // Edit (img2img / inpaint): resolve a source `Reference` (+ optional `Mask`); the VAE encode
         // happens in the heavy render closure (the VAE is a heavy-phase component). `None` → T2I.
         let edit = resolve_edit(req)?;
+        let stage_residency = mlx_gen::request_scope::requested_stage_residency(
+            req.memory,
+            self.residency.is_sequential(),
+        );
+        let transformer_window =
+            crate::memory_strategy::transformer_window(self.descriptor.id, &self.loaded_spec, req)?;
+        let decode_tiling = if req.use_pid() {
+            None
+        } else {
+            crate::memory_strategy::decode_tiling(self.descriptor.id, req)?
+        };
+        let attention_plan = crate::memory_strategy::attention_plan(req);
         let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
         let driver = self.residency.stage_driver(
             execution,
             lifetimes,
-            self.residency.is_sequential(),
-            false,
+            stage_residency,
+            transformer_window.is_some(),
         )?;
 
         driver.run_two_phase(
@@ -622,11 +661,16 @@ impl Ideogram4 {
                     capture_sigma,
                 )?;
                 let pid_ref = pid_decoder.as_ref().map(|d| d as &dyn LatentDecoder);
+                let run_options = crate::pipeline::IdeogramRunOptions {
+                    attention_plan,
+                    decode_tiling: decode_tiling.as_ref(),
+                    block_window: transformer_window,
+                };
 
                 let mut images = Vec::with_capacity(req.count as usize);
                 for n in 0..req.count {
                     let seed = base_seed.wrapping_add(n as u64);
-                    let arr = heavy.run_denoise_from_embeds_with_preview(
+                    let arr = heavy.run_denoise_from_embeds_with_options(
                         &te_out,
                         req.height,
                         req.width,
@@ -639,6 +683,7 @@ impl Ideogram4 {
                         &req.cancel,
                         on_progress,
                         &req.preview,
+                        run_options,
                     )?;
                     images.push(array_to_image(&arr)?);
                 }

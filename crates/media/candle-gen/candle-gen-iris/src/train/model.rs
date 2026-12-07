@@ -100,17 +100,62 @@ impl AdapterTarget {
     }
 }
 
+/// One host-resident Iris trunk or pixel block's frozen base tensors for 1-block-window training
+/// streaming (`SW-7433`).
+pub struct IrisHostBlock {
+    tensors: HashMap<String, Tensor>,
+}
+
+impl candle_gen::train::block_swap::SwappableBlock for IrisHostBlock {
+    fn base_weight_bytes(&self) -> u64 {
+        self.tensors
+            .values()
+            .map(candle_gen::train::block_swap::tensor_bytes)
+            .sum()
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        for tensor in self.tensors.values_mut() {
+            *tensor = tensor.to_device(&Device::Cpu)?;
+        }
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> candle_gen::Result<Self> {
+        let mut staged = HashMap::with_capacity(self.tensors.len());
+        for (k, v) in &self.tensors {
+            staged.insert(k.clone(), v.to_device(device)?);
+        }
+        Ok(Self { tensors: staged })
+    }
+}
+
+fn iris_block_slot(key: &str, trunk_depth: usize, pixel_depth: usize) -> Option<usize> {
+    if let Some(rest) = key.strip_prefix("blocks.") {
+        let idx: usize = rest.split_once('.')?.0.parse().ok()?;
+        return (idx < trunk_depth).then_some(idx);
+    }
+    if let Some(rest) = key.strip_prefix("pixel_blocks.") {
+        let idx: usize = rest.split_once('.')?.0.parse().ok()?;
+        return (idx < pixel_depth).then_some(trunk_depth + idx);
+    }
+    None
+}
+
 /// What a run trains.
 pub enum Trainable {
     /// Every backbone tensor (the trainable map holds them all, f32).
     Full,
     /// Factors over frozen Linears; `base` holds every backbone tensor at the provider's load
-    /// dtypes (matrices in the compute dtype, vectors and the text position table f32).
+    /// dtypes (matrices in the compute dtype, vectors and the text position table f32). When
+    /// `host_blocks` is `Some`, all `blocks.*` and `pixel_blocks.*` tensors have been offloaded
+    /// to CPU host memory (`SW-7433`) and `base` holds only the always-resident trunk tensors.
     Adapter {
         kind: AdapterKind,
         targets: Vec<AdapterTarget>,
         base: HashMap<String, Tensor>,
         packs: BTreeMap<String, candle_gen::train::projection::FrozenProjectionPack>,
+        host_blocks: Option<Vec<IrisHostBlock>>,
     },
 }
 
@@ -255,6 +300,7 @@ impl TrainModel {
                 targets,
                 base,
                 packs,
+                host_blocks,
             } => {
                 let mut residuals = BTreeMap::new();
                 for t in targets {
@@ -263,14 +309,173 @@ impl TrainModel {
                         vec![provider_residual(*kind, t, trainable)?],
                     );
                 }
-                let ckpt = Checkpoint::from_tensors(base.clone(), &self.device)
-                    .with_residuals(residuals)?;
+                let mut map = base.clone();
+                if let Some(blocks) = host_blocks {
+                    for blk in blocks {
+                        for (k, v) in &blk.tensors {
+                            map.insert(k.clone(), v.to_device(&self.device)?);
+                        }
+                    }
+                }
+                let ckpt = Checkpoint::from_tensors(map, &self.device).with_residuals(residuals)?;
                 let mut dit =
                     IrisDiT::from_checkpoint(&ckpt, &self.cfg, self.compute, &self.device)?;
                 dit.install_training_projection_packs(packs);
                 Ok(dit.with_training_geometry(&self.geometry))
             }
         }
+    }
+
+    /// Frozen trunk bytes and per-block frozen base bytes across all trunk + pixel blocks
+    /// (`SW-7433`). Returns `None` for full fine-tune runs.
+    pub fn block_residency_weights(&self) -> Option<(u64, Vec<u64>)> {
+        let Trainable::Adapter {
+            base, host_blocks, ..
+        } = &self.trainable
+        else {
+            return None;
+        };
+        let total = self.cfg.depth + self.cfg.pixel.depth;
+        if let Some(blocks) = host_blocks {
+            let trunk: u64 = base
+                .values()
+                .map(candle_gen::train::block_swap::tensor_bytes)
+                .sum();
+            let per_block: Vec<u64> = blocks
+                .iter()
+                .map(candle_gen::train::block_swap::SwappableBlock::base_weight_bytes)
+                .collect();
+            return Some((trunk, per_block));
+        }
+        let mut trunk = 0u64;
+        let mut per_block = vec![0u64; total];
+        for (k, v) in base {
+            let bytes = candle_gen::train::block_swap::tensor_bytes(v);
+            if let Some(slot) = iris_block_slot(k, self.cfg.depth, self.cfg.pixel.depth) {
+                per_block[slot] = per_block[slot].saturating_add(bytes);
+            } else {
+                trunk = trunk.saturating_add(bytes);
+            }
+        }
+        Some((trunk, per_block))
+    }
+
+    /// Plan training block residency (`Resident` vs `Streamed1Block`) for Iris adapter training
+    /// (`SW-7433`).
+    pub fn plan_block_residency(
+        &self,
+        cfg: &candle_gen::gen_core::TrainingConfig,
+        checkpointed: bool,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let (trunk, per_block) = self.block_residency_weights().unwrap_or((0, Vec::new()));
+        let mut effective_cfg = cfg.clone();
+        effective_cfg.gradient_checkpointing = checkpointed;
+        effective_cfg.full_finetune = matches!(self.trainable, Trainable::Full);
+        let input = gen_core_train::block_residency::TrainerBlockResidencyInput::from_config(
+            &effective_cfg,
+            trunk,
+            per_block,
+            0,
+            budget_bytes,
+        )?;
+        Ok(gen_core_train::block_residency::plan_trainer_block_residency(&input)?)
+    }
+
+    /// Offload all frozen trunk and pixel block base tensors to CPU host memory while keeping
+    /// trunk embedders/heads and trainable adapter `Var`s resident on `self.device` (`SW-7433`).
+    pub fn offload_blocks_for_training(&mut self) -> Result<usize> {
+        let Trainable::Adapter {
+            base,
+            packs,
+            host_blocks,
+            ..
+        } = &mut self.trainable
+        else {
+            return Ok(0);
+        };
+        if let Some(existing) = host_blocks {
+            return Ok(existing.len());
+        }
+        let total = self.cfg.depth + self.cfg.pixel.depth;
+        let mut buckets: Vec<HashMap<String, Tensor>> =
+            (0..total).map(|_| HashMap::new()).collect();
+        let mut trunk = HashMap::new();
+        for (k, v) in base.drain() {
+            if let Some(slot) = iris_block_slot(&k, self.cfg.depth, self.cfg.pixel.depth) {
+                buckets[slot].insert(k, v);
+            } else {
+                trunk.insert(k, v);
+            }
+        }
+        *base = trunk;
+        packs.clear();
+        let mut blocks: Vec<IrisHostBlock> = buckets
+            .into_iter()
+            .map(|tensors| IrisHostBlock { tensors })
+            .collect();
+        let _moved = candle_gen::train::block_swap::offload_blocks_to_host(&mut blocks)?;
+        let count = blocks.len();
+        *host_blocks = Some(blocks);
+        Ok(count)
+    }
+
+    /// Whether adapter training blocks are host-offloaded for 1-block-window streaming (`SW-7433`).
+    pub fn is_block_swapped(&self) -> bool {
+        matches!(
+            &self.trainable,
+            Trainable::Adapter {
+                host_blocks: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn dit_deferred(&self, trainable: &Tensors) -> Result<IrisDiT> {
+        let Trainable::Adapter {
+            kind,
+            targets,
+            base,
+            ..
+        } = &self.trainable
+        else {
+            return self.dit(trainable);
+        };
+        let mut residuals = BTreeMap::new();
+        for t in targets {
+            if iris_block_slot(&t.path, self.cfg.depth, self.cfg.pixel.depth).is_none() {
+                residuals.insert(
+                    t.path.clone(),
+                    vec![provider_residual(*kind, t, trainable)?],
+                );
+            }
+        }
+        let ckpt =
+            Checkpoint::from_tensors(base.clone(), &self.device).with_residuals(residuals)?;
+        Ok(
+            IrisDiT::from_checkpoint_deferred(&ckpt, &self.cfg, self.compute, &self.device)?
+                .with_training_geometry(&self.geometry),
+        )
+    }
+
+    fn block_residuals(
+        &self,
+        slot: usize,
+        trainable: &Tensors,
+    ) -> Result<BTreeMap<String, Vec<Residual>>> {
+        let Trainable::Adapter { kind, targets, .. } = &self.trainable else {
+            return Ok(BTreeMap::new());
+        };
+        let mut residuals = BTreeMap::new();
+        for t in targets {
+            if iris_block_slot(&t.path, self.cfg.depth, self.cfg.pixel.depth) == Some(slot) {
+                residuals.insert(
+                    t.path.clone(),
+                    vec![provider_residual(*kind, t, trainable)?],
+                );
+            }
+        }
+        Ok(residuals)
     }
 }
 
@@ -630,6 +835,63 @@ fn note_checkpointed_region() {
     CHECKPOINTED_REGIONS.with(|c| c.set(c.get() + 1));
 }
 
+struct IrisStreamCtx<'a> {
+    model: &'a TrainModel,
+    window: &'a candle_gen::train::block_swap::HostBlockWindow<'a, IrisHostBlock>,
+    tracked_trainable: &'a Tensors,
+    detached_trainable: &'a Tensors,
+}
+
+impl IrisStreamCtx<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk(
+        &self,
+        dit: &IrisDiT,
+        i: usize,
+        ctx: &TrunkCtx,
+        s: &Tensor,
+        y: &Tensor,
+        core_img: &Tensor,
+        core_txt: Option<&Tensor>,
+        tracked: bool,
+    ) -> Result<(Tensor, Tensor)> {
+        let staged = self.window.stage_block(i)?;
+        let trainable = if tracked {
+            self.tracked_trainable
+        } else {
+            self.detached_trainable
+        };
+        let residuals = self.model.block_residuals(i, trainable)?;
+        let ckpt = Checkpoint::from_tensors(staged.tensors.clone(), &self.model.device)
+            .with_residuals(residuals)?;
+        let blk = IrisDiT::load_trunk_block(&ckpt, &self.model.cfg, self.model.compute, i)?;
+        dit.run_external_trunk_block(&blk, ctx, s, y, core_img, core_txt)
+    }
+
+    fn run_pixel(
+        &self,
+        dit: &IrisDiT,
+        i: usize,
+        ctx: &PixelCtx,
+        pixels: &Tensor,
+        s_cond: &Tensor,
+        tracked: bool,
+    ) -> Result<Tensor> {
+        let slot = self.model.cfg.depth + i;
+        let staged = self.window.stage_block(slot)?;
+        let trainable = if tracked {
+            self.tracked_trainable
+        } else {
+            self.detached_trainable
+        };
+        let residuals = self.model.block_residuals(slot, trainable)?;
+        let ckpt = Checkpoint::from_tensors(staged.tensors.clone(), &self.model.device)
+            .with_residuals(residuals)?;
+        let blk = IrisDiT::load_pixel_block(&ckpt, &self.model.cfg, self.model.compute, i)?;
+        dit.run_external_pixel_block(&blk, ctx, pixels, s_cond)
+    }
+}
+
 /// The training forward's hooks. A checkpointed region runs **off the tape** on the detached
 /// backbone (`tape_free`, composable kernels forced so it computes exactly what its recompute
 /// computes) and hands its outputs on as fresh boundary `Var`s; the segmented backward
@@ -641,6 +903,7 @@ struct TrainHooks<'a> {
     capture: Option<usize>,
     captured: Option<Tensor>,
     regions: Vec<Region>,
+    stream: Option<&'a IrisStreamCtx<'a>>,
 }
 
 impl TrainHooks<'_> {
@@ -715,14 +978,27 @@ impl ForwardHooks for TrainHooks<'_> {
         let (so, yo) = if self.ac.should_checkpoint(i) {
             note_checkpointed_region();
             let (so, yo) = with_composable(|| {
-                self.tape_free.run_trunk_block(
-                    i,
-                    ctx,
-                    &s.detach(),
-                    &y.detach(),
-                    &core_img.detach(),
-                    core_txt.map(Tensor::detach).as_ref(),
-                )
+                if let Some(stream) = self.stream {
+                    stream.run_trunk(
+                        self.tape_free,
+                        i,
+                        ctx,
+                        &s.detach(),
+                        &y.detach(),
+                        &core_img.detach(),
+                        core_txt.map(Tensor::detach).as_ref(),
+                        false,
+                    )
+                } else {
+                    self.tape_free.run_trunk_block(
+                        i,
+                        ctx,
+                        &s.detach(),
+                        &y.detach(),
+                        &core_img.detach(),
+                        core_txt.map(Tensor::detach).as_ref(),
+                    )
+                }
             })?;
             let sv = Var::from_tensor(&so)?;
             let yv = Var::from_tensor(&yo)?;
@@ -738,6 +1014,8 @@ impl ForwardHooks for TrainHooks<'_> {
                 outs: [sv.clone(), yv.clone()],
             });
             (sv.as_tensor().clone(), yv.as_tensor().clone())
+        } else if let Some(stream) = self.stream {
+            stream.run_trunk(dit, i, ctx, s, y, core_img, core_txt, true)?
         } else {
             dit.run_trunk_block(i, ctx, s, y, core_img, core_txt)?
         };
@@ -756,12 +1034,27 @@ impl ForwardHooks for TrainHooks<'_> {
         s_cond: &Tensor,
     ) -> Result<Tensor> {
         if !self.ac.should_checkpoint(i) {
-            return dit.run_pixel_block(i, ctx, pixels, s_cond);
+            return if let Some(stream) = self.stream {
+                stream.run_pixel(dit, i, ctx, pixels, s_cond, true)
+            } else {
+                dit.run_pixel_block(i, ctx, pixels, s_cond)
+            };
         }
         note_checkpointed_region();
         let out = with_composable(|| {
-            self.tape_free
-                .run_pixel_block(i, ctx, &pixels.detach(), &s_cond.detach())
+            if let Some(stream) = self.stream {
+                stream.run_pixel(
+                    self.tape_free,
+                    i,
+                    ctx,
+                    &pixels.detach(),
+                    &s_cond.detach(),
+                    false,
+                )
+            } else {
+                self.tape_free
+                    .run_pixel_block(i, ctx, &pixels.detach(), &s_cond.detach())
+            }
         })?;
         let v = Var::from_tensor(&out)?;
         self.regions.push(Region::Pixel {
@@ -846,6 +1139,7 @@ fn backward_segmented(
     regions: Vec<Region>,
     tracked: &IrisDiT,
     params: &Params,
+    stream: Option<&IrisStreamCtx<'_>>,
 ) -> Result<Tensors> {
     let mut acc = Tensors::new();
     let mut cot: HashMap<TensorId, Tensor> = HashMap::new();
@@ -878,14 +1172,27 @@ fn backward_segmented(
                     .iter()
                     .map(|t| Var::from_tensor(&t.detach()))
                     .collect::<candle_gen::candle_core::Result<_>>()?;
-                let (so, yo) = tracked.run_trunk_block(
-                    *i,
-                    ctx,
-                    vars[0].as_tensor(),
-                    vars[1].as_tensor(),
-                    vars[2].as_tensor(),
-                    has_txt.then(|| vars[3].as_tensor()),
-                )?;
+                let (so, yo) = if let Some(stream) = stream {
+                    stream.run_trunk(
+                        tracked,
+                        *i,
+                        ctx,
+                        vars[0].as_tensor(),
+                        vars[1].as_tensor(),
+                        vars[2].as_tensor(),
+                        has_txt.then(|| vars[3].as_tensor()),
+                        true,
+                    )?
+                } else {
+                    tracked.run_trunk_block(
+                        *i,
+                        ctx,
+                        vars[0].as_tensor(),
+                        vars[1].as_tensor(),
+                        vars[2].as_tensor(),
+                        has_txt.then(|| vars[3].as_tensor()),
+                    )?
+                };
                 (
                     vec![
                         (so, take(&mut cot, &outs[0])),
@@ -904,8 +1211,18 @@ fn backward_segmented(
                     .iter()
                     .map(|t| Var::from_tensor(&t.detach()))
                     .collect::<candle_gen::candle_core::Result<_>>()?;
-                let o =
-                    tracked.run_pixel_block(*i, ctx, vars[0].as_tensor(), vars[1].as_tensor())?;
+                let o = if let Some(stream) = stream {
+                    stream.run_pixel(
+                        tracked,
+                        *i,
+                        ctx,
+                        vars[0].as_tensor(),
+                        vars[1].as_tensor(),
+                        true,
+                    )?
+                } else {
+                    tracked.run_pixel_block(*i, ctx, vars[0].as_tensor(), vars[1].as_tensor())?
+                };
                 (vec![(o, take(&mut cot, out))], Some(vars))
             }
         };
@@ -964,10 +1281,11 @@ pub fn grads_under_ac(
         capture: None,
         captured: None,
         regions: Vec::new(),
+        stream: None,
     };
     let loss = loss(&mut hooks)?;
     let regions = std::mem::take(&mut hooks.regions);
-    let mut grads = backward_segmented(loss, regions, tracked, params)?;
+    let mut grads = backward_segmented(loss, regions, tracked, params, None)?;
     for (k, v) in params {
         if !grads.contains_key(k) {
             grads.insert(k.clone(), v.as_tensor().zeros_like()?.detach());
@@ -1108,6 +1426,80 @@ pub fn loss_and_grads_ext(
     grad_scale: f32,
 ) -> Result<(f32, Option<f32>, Tensors)> {
     let snap = super::optim::snapshot(params);
+    if let Trainable::Adapter {
+        host_blocks: Some(blocks),
+        ..
+    } = &model.trainable
+    {
+        let detached: Tensors = snap.iter().map(|(k, v)| (k.clone(), v.detach())).collect();
+        let tracked = model.dit_deferred(&snap)?;
+        let tape_free = model.dit_deferred(&detached)?;
+        let window = candle_gen::train::block_swap::HostBlockWindow::new(
+            blocks,
+            model.device.clone(),
+            gen_core_train::block_residency::ResolvedBlockResidency::Streamed1Block,
+        );
+        let stream_ctx = IrisStreamCtx {
+            model,
+            window: &window,
+            tracked_trainable: &snap,
+            detached_trainable: &detached,
+        };
+        let step_result = (|| -> Result<(f32, Option<f32>, Tensors)> {
+            let mut hooks = TrainHooks {
+                tape_free: &tape_free,
+                ac: extras.ac,
+                capture: extras.repa.as_ref().map(|r| r.layer),
+                captured: None,
+                regions: Vec::new(),
+                stream: Some(&stream_ctx),
+            };
+            let flow = per_sample_loss(&tracked, batch, obj, &mut hooks)?.mean(0)?;
+            let repa_l = match (&extras.repa, repa) {
+                (Some(plan), Some(t)) => {
+                    let feats = hooks.captured.take().ok_or_else(|| {
+                        Error::Msg(format!("iris repa: block {} was never reached", plan.layer))
+                    })?;
+                    Some(repa_loss(plan, &snap, &feats, t)?)
+                }
+                (Some(_), None) => {
+                    return Err(Error::Msg(
+                        "iris repa: the micro-batch carries no teacher targets".into(),
+                    ))
+                }
+                _ => None,
+            };
+            let total = match (&repa_l, &extras.repa) {
+                (Some(r), Some(plan)) => flow.add(&mul_s(r, plan.weight)?)?,
+                _ => flow.clone(),
+            };
+            let scaled = mul_s(&total, grad_scale as f64)?;
+            let regions = std::mem::take(&mut hooks.regions);
+            let scalar =
+                |t: &Tensor| -> Result<f32> { Ok(t.to_dtype(DType::F32)?.to_vec0::<f32>()?) };
+            let flow_value = scalar(&flow)?;
+            let repa_value = repa_l.as_ref().map(scalar).transpose()?;
+            drop((flow, repa_l, total));
+            let mut grads =
+                backward_segmented(scaled, regions, &tracked, params, Some(&stream_ctx))?;
+            drop((tracked, tape_free));
+            for (k, v) in params {
+                if !grads.contains_key(k) {
+                    grads.insert(k.clone(), v.as_tensor().zeros_like()?.detach());
+                }
+            }
+            Ok((flow_value, repa_value, grads))
+        })();
+        let synced = window.finish_step();
+        return match step_result {
+            Err(primary) => Err(primary),
+            Ok(out) => {
+                synced?;
+                Ok(out)
+            }
+        };
+    }
+
     let (tracked, tape_free) = model.dit_pair(&snap, extras.ac.active())?;
     let dummy;
     let mut hooks = TrainHooks {
@@ -1122,6 +1514,7 @@ pub fn loss_and_grads_ext(
         capture: extras.repa.as_ref().map(|r| r.layer),
         captured: None,
         regions: Vec::new(),
+        stream: None,
     };
     let flow = per_sample_loss(&tracked, batch, obj, &mut hooks)?.mean(0)?;
     let repa_l = match (&extras.repa, repa) {
@@ -1149,7 +1542,7 @@ pub fn loss_and_grads_ext(
     let flow_value = scalar(&flow)?;
     let repa_value = repa_l.as_ref().map(scalar).transpose()?;
     drop((flow, repa_l, total));
-    let mut grads = backward_segmented(scaled, regions, &tracked, params)?;
+    let mut grads = backward_segmented(scaled, regions, &tracked, params, None)?;
     drop(tracked);
     for (k, v) in params {
         if !grads.contains_key(k) {
@@ -1240,5 +1633,198 @@ mod tests {
             .unwrap();
             assert_eq!(grads["p"].to_vec0::<f32>().unwrap(), plain, "{ac:?} cores");
         }
+    }
+
+    /// SW-7433 AC2: Iris adapter residency planner selects Resident when budget fits all trunk +
+    /// pixel blocks + trunk, and Streamed1Block (1 block + trunk) under tight budget.
+    #[test]
+    fn block_residency_planner_accounts_for_iris_1_block_plus_trunk() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-iris/tests/fixtures/tiny-snapshot/iris");
+        let cfg = gen_core_iris::IrisConfig::from_dir(&dir).unwrap().model;
+        let weights = random_init(&cfg, 0, false, &Device::Cpu).unwrap();
+        let base: HashMap<String, Tensor> = weights
+            .into_iter()
+            .map(|(k, v)| (k, v.as_tensor().detach()))
+            .collect();
+        let model = TrainModel {
+            geometry: Default::default(),
+            cfg,
+            compute: DType::F32,
+            device: Device::Cpu,
+            trainable: Trainable::Adapter {
+                kind: AdapterKind::Lora {
+                    rank: 2,
+                    alpha: 4.0,
+                },
+                targets: Vec::new(),
+                base,
+                packs: BTreeMap::new(),
+                host_blocks: None,
+            },
+        };
+        let (trunk, blocks) = model.block_residency_weights().unwrap();
+        let max_blk = *blocks.iter().max().unwrap();
+        let all_blks: u64 = blocks.iter().sum();
+        assert!(blocks.len() >= 2 && max_blk > 0 && all_blks > max_blk);
+
+        let train_cfg = candle_gen::gen_core::TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let resident = model
+            .plan_block_residency(&train_cfg, true, Some(trunk + all_blks + 1024))
+            .unwrap();
+        assert!(!resident.is_streamed());
+        assert_eq!(resident.peak_device_weight_bytes, trunk + all_blks);
+
+        let streamed = model
+            .plan_block_residency(&train_cfg, true, Some(trunk + max_blk + 1))
+            .unwrap();
+        assert!(streamed.is_streamed());
+        assert_eq!(streamed.peak_device_weight_bytes, trunk + max_blk);
+        assert_eq!(streamed.window_blocks, 1);
+    }
+
+    /// SW-7433 AC1: 1-block-window streaming over Iris trunk + pixel blocks matches resident
+    /// checkpointed loss and adapter gradients on the tiny synthetic Iris DiT.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_adapter_matches_resident_checkpointed_grads() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-iris/tests/fixtures/tiny-snapshot/iris");
+        let cfg = gen_core_iris::IrisConfig::from_dir(&dir).unwrap().model;
+        let weights = random_init(&cfg, 7, false, &Device::Cpu).unwrap();
+        let base: HashMap<String, Tensor> = weights
+            .into_iter()
+            .map(|(k, v)| (k, v.as_tensor().detach()))
+            .collect();
+        let kind = AdapterKind::Lora {
+            rank: 2,
+            alpha: 4.0,
+        };
+        let targets: Vec<AdapterTarget> = base
+            .iter()
+            .filter_map(|(k, v)| {
+                let path = k.strip_suffix(".weight")?;
+                if v.rank() == 2
+                    && (path.starts_with("blocks.") || path.starts_with("pixel_blocks."))
+                    && (path.ends_with("proj_x")
+                        || path.ends_with("attn_proj")
+                        || path.ends_with("compress"))
+                {
+                    let (out_f, in_f) = v.dims2().ok()?;
+                    Some(AdapterTarget {
+                        path: path.to_owned(),
+                        in_f,
+                        out_f,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(!targets.is_empty(), "expected trunk and pixel LoRA targets");
+
+        let mut params = Params::new();
+        for (idx, t) in targets.iter().enumerate() {
+            let a_vals: Vec<f32> = (0..2 * t.in_f)
+                .map(|j| (((idx * 17 + j * 11) % 19) as f32 - 9.0) * 0.01)
+                .collect();
+            let b_vals: Vec<f32> = (0..t.out_f * 2)
+                .map(|j| (((idx * 23 + j * 7) % 17) as f32 - 8.0) * 0.01)
+                .collect();
+            params.insert(
+                format!("{}.lora_A.weight", t.path),
+                Var::from_tensor(&Tensor::from_vec(a_vals, (2, t.in_f), &Device::Cpu).unwrap())
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{}.lora_B.weight", t.path),
+                Var::from_tensor(&Tensor::from_vec(b_vals, (t.out_f, 2), &Device::Cpu).unwrap())
+                    .unwrap(),
+            );
+        }
+
+        let mut model = TrainModel {
+            geometry: Default::default(),
+            cfg: cfg.clone(),
+            compute: DType::F32,
+            device: Device::Cpu,
+            trainable: Trainable::Adapter {
+                kind,
+                targets,
+                base,
+                packs: BTreeMap::new(),
+                host_blocks: None,
+            },
+        };
+        let p = cfg.patch_size;
+        let h = p * 2;
+        let w = p * 2;
+        let batch = StepBatch {
+            x0: Tensor::randn(0f32, 0.5f32, (1, cfg.in_channels, h, w), &Device::Cpu).unwrap(),
+            noise: Tensor::randn(0f32, 0.5f32, (1, cfg.in_channels, h, w), &Device::Cpu).unwrap(),
+            sigma: Tensor::from_vec(vec![0.5f32], (1, 1, 1, 1), &Device::Cpu).unwrap(),
+            t: Tensor::from_vec(vec![500.0f32], (1,), &Device::Cpu).unwrap(),
+            states: Tensor::randn(
+                0f32,
+                0.2f32,
+                (1, cfg.text_len, cfg.text_lap_num_layers, cfg.text_dim),
+                &Device::Cpu,
+            )
+            .unwrap(),
+            masks: vec![vec![1i32; cfg.text_len]],
+        };
+        let obj = FlowObjective {
+            num_train_timesteps: 1000,
+            shift: 1.0,
+            base_shift: 1.0,
+            shift_law: "fixed".into(),
+            shift_base_tokens: 256,
+            sampler: gen_core_iris::train::TimestepSampler::Uniform,
+            prediction: Prediction::Velocity,
+            x_pred_sigma_min: 0.05,
+        };
+        let extras = TrainExtras {
+            repa: None,
+            ac: AcPolicy::Full,
+        };
+
+        let (loss_res, _, g_res) =
+            loss_and_grads_ext(&model, &params, &batch, &obj, &extras, None, 1.0).unwrap();
+
+        let offloaded = model.offload_blocks_for_training().unwrap();
+        assert_eq!(offloaded, cfg.depth + cfg.pixel.depth);
+        assert!(model.is_block_swapped());
+
+        let (loss_stream, _, g_stream) =
+            loss_and_grads_ext(&model, &params, &batch, &obj, &extras, None, 1.0).unwrap();
+
+        assert!(
+            (loss_res - loss_stream).abs() < 1e-5,
+            "iris candle loss parity: resident={loss_res} streamed={loss_stream}"
+        );
+        for (k, gr) in &g_res {
+            let gs = &g_stream[k];
+            let diff = gr
+                .sub(gs)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                diff < 1e-5,
+                "iris candle grad mismatch on {k}: max_abs_diff={diff}"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED train::model::tests::streamed_1_block_adapter_matches_resident_checkpointed_grads"
+        );
     }
 }

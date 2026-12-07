@@ -210,7 +210,12 @@ impl Pipeline {
     /// Build one expert from an in-place ComfyUI file (sc-10671): load its native tensor map on CPU,
     /// remap keys + dequant the scaled-fp8 weights ([`crate::comfyui`]) into the diffusers schema, then
     /// build via `VarBuilder::from_tensors` (the in-memory path the packed/adapter loads already use).
-    fn build_expert_comfyui(&self, file: &Path, cancel: &CancelFlag) -> CResult<WanTransformer> {
+    fn build_expert_comfyui(
+        &self,
+        file: &Path,
+        block_window: Option<usize>,
+        cancel: &CancelFlag,
+    ) -> CResult<WanTransformer> {
         let vb = crate::comfyui::scaled_builder_cancelable(
             file,
             DIT_DTYPE,
@@ -218,7 +223,16 @@ impl Pipeline {
             crate::comfyui::remap_wan_key,
             cancel,
         )?;
-        Ok(WanTransformer::new(&self.dit_cfg, vb)?)
+        if let Some(window) = block_window {
+            Ok(WanTransformer::new_deferred(
+                &self.dit_cfg,
+                vb,
+                window,
+                cancel.clone(),
+            )?)
+        } else {
+            Ok(WanTransformer::new(&self.dit_cfg, vb)?)
+        }
     }
 
     /// Build the UMT5 text encoder from an in-place ComfyUI file (sc-10909): load its native tensor map
@@ -278,8 +292,15 @@ impl Pipeline {
         &self,
         sub: &str,
         expert: MoeExpert,
+        block_window: Option<usize>,
         cancel: &CancelFlag,
     ) -> CResult<(WanTransformer, Option<usize>)> {
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(CandleError::Unsupported(format!(
+                "{}: bounded transformer residency does not support runtime adapters",
+                self.variant.id()
+            )));
+        }
         let device = self.device.clone();
         let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
             let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -319,7 +340,11 @@ impl Pipeline {
             return Ok((dit, Some(report.applied)));
         }
         if specs.is_empty() {
-            let dit = WanTransformer::new(&self.dit_cfg, vb)?;
+            let dit = if let Some(window) = block_window {
+                WanTransformer::new_deferred(&self.dit_cfg, vb, window, cancel.clone())?
+            } else {
+                WanTransformer::new(&self.dit_cfg, vb)?
+            };
             check_cancel(cancel)?;
             guard.commit();
             return Ok((dit, None));
@@ -363,6 +388,7 @@ impl Pipeline {
     fn load_expert_staged_cancelable(
         &self,
         expert: MoeExpert,
+        block_window: Option<usize>,
         cancel: &CancelFlag,
     ) -> CResult<(WanTransformer, Option<usize>)> {
         check_cancel(cancel)?;
@@ -380,7 +406,7 @@ impl Pipeline {
                     MoeExpert::Low => &experts.low_file,
                 };
                 // The ComfyUI base lane folds no adapters, so `None` (zero-match guard inert).
-                let dit = self.build_expert_comfyui(file, cancel)?;
+                let dit = self.build_expert_comfyui(file, block_window, cancel)?;
                 check_cancel(cancel)?;
                 guard.commit();
                 Ok((dit, None))
@@ -390,7 +416,7 @@ impl Pipeline {
                     MoeExpert::High => "transformer",
                     MoeExpert::Low => "transformer_2",
                 };
-                self.build_expert_cancelable(sub, expert, cancel)
+                self.build_expert_cancelable(sub, expert, block_window, cancel)
             }
         }
     }
@@ -452,9 +478,11 @@ impl Pipeline {
         let te = self.load_te()?;
         check_cancel(cancel)?;
         // transformer/ = high-noise expert, transformer_2/ = low-noise expert (diffusers WanPipeline).
-        let (high, high_applied) = self.load_expert_staged_cancelable(MoeExpert::High, cancel)?;
+        let (high, high_applied) =
+            self.load_expert_staged_cancelable(MoeExpert::High, None, cancel)?;
         check_cancel(cancel)?;
-        let (low, low_applied) = self.load_expert_staged_cancelable(MoeExpert::Low, cancel)?;
+        let (low, low_applied) =
+            self.load_expert_staged_cancelable(MoeExpert::Low, None, cancel)?;
         check_cancel(cancel)?;
         self.adapter_zero_match_guard(high_applied, low_applied)?;
         let vae = self.load_vae()?;
@@ -623,6 +651,8 @@ impl Pipeline {
         if range.is_empty() {
             return Ok(());
         }
+        // Never carry cached block-0 / tail residuals across an MoE high→low expert swap.
+        candle_gen::step_cache::reset_cache();
         candle_gen::execution::policy(
             "wan14b_expert_range",
             serde_json::json!({
@@ -671,18 +701,23 @@ impl Pipeline {
             knobs.sampler,
             knobs.steps,
             knobs.shift,
-            |latents: &Tensor, _step: usize, t: f64| -> CResult<Tensor> {
+            |latents: &Tensor, step: usize, t: f64| -> CResult<Tensor> {
+                candle_gen::step_cache::begin_step(step, knobs.steps);
                 // I2V: concat the conditioning `y` onto the noise latent (→ in_dim 36) before the forward.
                 let x = match y {
                     Some(y) => Tensor::cat(&[latents, y], 1)?,
                     None => latents.clone(),
                 };
-                let v_pos = expert.forward_prepared(&x, t, &pos_kv, cos, sin)?;
+                let v_pos = expert
+                    .forward_prepared(&x, t, &pos_kv, cos, sin)
+                    .map_err(|err| crate::map_forward_err(err, cancel))?;
                 // Negative branch (and CFG combine) only when this expert's guidance enables it; `ctx_neg`
                 // is `Some` iff that guidance > 1.0 (sc-8993).
                 match &neg_kv {
                     Some(neg_kv) if cfg_active(guidance) => {
-                        let v_neg = expert.forward_prepared(&x, t, neg_kv, cos, sin)?;
+                        let v_neg = expert
+                            .forward_prepared(&x, t, neg_kv, cos, sin)
+                            .map_err(|err| crate::map_forward_err(err, cancel))?;
                         Ok(candle_gen::gen_core::guidance::cfg(
                             &candle_gen::CandleLatentOps,
                             &v_pos,
@@ -801,38 +836,41 @@ impl Pipeline {
         // are monotonically decreasing, so the crossing is a single prefix/suffix split (sc-12733).
         let k = crossing_index(&sched, knobs.steps, knobs.boundary_ts);
         let mut driver_state = candle_gen::driver::DriverRunState::new();
-        self.denoise_expert_slice(
-            &comps.high,
-            &high_pos,
-            high_neg.as_ref(),
-            knobs.g_high,
-            y.as_ref(),
-            &cos,
-            &sin,
-            &knobs,
-            &mut latents,
-            0..k,
-            0,
-            &mut driver_state,
-            &req.cancel,
-            on_progress,
-        )?;
-        self.denoise_expert_slice(
-            &comps.low,
-            &low_pos,
-            low_neg.as_ref(),
-            knobs.g_low,
-            y.as_ref(),
-            &cos,
-            &sin,
-            &knobs,
-            &mut latents,
-            k..knobs.steps,
-            1,
-            &mut driver_state,
-            &req.cancel,
-            on_progress,
-        )?;
+        let attn_budget = crate::i2v_memory_strategy::selected_attention_budget(req)?;
+        crate::transformer::with_dit_attn_scores_budget(attn_budget, || -> CResult<()> {
+            self.denoise_expert_slice(
+                &comps.high,
+                &high_pos,
+                high_neg.as_ref(),
+                knobs.g_high,
+                y.as_ref(),
+                &cos,
+                &sin,
+                &knobs,
+                &mut latents,
+                0..k,
+                0,
+                &mut driver_state,
+                &req.cancel,
+                on_progress,
+            )?;
+            self.denoise_expert_slice(
+                &comps.low,
+                &low_pos,
+                low_neg.as_ref(),
+                knobs.g_low,
+                y.as_ref(),
+                &cos,
+                &sin,
+                &knobs,
+                &mut latents,
+                k..knobs.steps,
+                1,
+                &mut driver_state,
+                &req.cancel,
+                on_progress,
+            )
+        })?;
 
         on_progress(Progress::Decoding);
         // sc-12758: free-aware budgeted **spatial** tiling for the z16 decode. Falls back to plain
@@ -938,6 +976,8 @@ impl Pipeline {
         // Load high, project + denoise `0..k`, DROP high; then load low, project + denoise `k..steps`.
         // Driven through [`staged_expert_swap`], carrying multistep solver history in request-owned
         // `DriverRunState` via `Carry` (`PIPE-3`, `PIPE-7`).
+        let attn_budget = crate::i2v_memory_strategy::selected_attention_budget(req)?;
+        let block_window = crate::i2v_memory_strategy::selected_transformer_window(req)?;
         let high_applied: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
         let mut swap_state = SwapState {
             driver_state: candle_gen::driver::DriverRunState::new(),
@@ -945,93 +985,95 @@ impl Pipeline {
             // Reborrow so `on_progress` is usable again for Stage 3 after `swap_state` dies.
             on_progress: &mut *on_progress,
         };
-        staged_expert_swap_cancelable(
-            k,
-            knobs.steps,
-            cancel,
-            &mut swap_state,
-            // load high
-            |st| {
-                check_cancel(cancel)?;
-                (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (mut high, applied) =
-                    self.load_expert_staged_cancelable(MoeExpert::High, cancel)?;
-                // sc-12768: bound the async denoise pipeline (per-block stream drain) so it can't race
-                // the churned cudarc pool this staged path reuses — the full-res illegal-memory access.
-                high.set_bounded_offload(true);
-                high_applied.set(applied);
-                Ok(high)
-            },
-            // use high over `0..k`
-            |high, st| {
-                check_cancel(cancel)?;
-                let high_pos = high.embed_text(&pos)?;
-                let high_neg = match &neg {
-                    Some(neg) if cfg_active(knobs.g_high) => Some(high.embed_text(neg)?),
-                    _ => None,
-                };
-                self.denoise_expert_slice(
-                    high,
-                    &high_pos,
-                    high_neg.as_ref(),
-                    knobs.g_high,
-                    y.as_ref(),
-                    &cos,
-                    &sin,
-                    &knobs,
-                    st.latents,
-                    0..k,
-                    0,
-                    &mut st.driver_state,
-                    cancel,
-                    st.on_progress,
-                )
-            },
-            // load low
-            |st| {
-                check_cancel(cancel)?;
-                (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (mut low, low_applied) =
-                    self.load_expert_staged_cancelable(MoeExpert::Low, cancel)?;
-                // sc-12768: same per-block stream drain as the high expert — this is the expert whose
-                // full-res forward faulted at the swap boundary without it.
-                low.set_bounded_offload(true);
-                // Both experts have now loaded (whenever both own steps) → the cross-expert guard is exact.
-                self.adapter_zero_match_guard(high_applied.get(), low_applied)?;
-                Ok(low)
-            },
-            // use low over `k..steps`
-            |low, st| {
-                check_cancel(cancel)?;
-                let low_pos = low.embed_text(&pos)?;
-                let low_neg = match &neg {
-                    Some(neg) if cfg_active(knobs.g_low) => Some(low.embed_text(neg)?),
-                    _ => None,
-                };
-                self.denoise_expert_slice(
-                    low,
-                    &low_pos,
-                    low_neg.as_ref(),
-                    knobs.g_low,
-                    y.as_ref(),
-                    &cos,
-                    &sin,
-                    &knobs,
-                    st.latents,
-                    k..knobs.steps,
-                    1,
-                    &mut st.driver_state,
-                    cancel,
-                    st.on_progress,
-                )
-            },
-            // sc-12195 boundary sync: drain kernels before the dropped expert's pool is reused.
-            || {
-                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-                )
-            },
-        )?;
+        crate::transformer::with_dit_attn_scores_budget(attn_budget, || {
+            staged_expert_swap_cancelable(
+                k,
+                knobs.steps,
+                cancel,
+                &mut swap_state,
+                // load high
+                |st| {
+                    check_cancel(cancel)?;
+                    (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
+                    let (mut high, applied) =
+                        self.load_expert_staged_cancelable(MoeExpert::High, block_window, cancel)?;
+                    // sc-12768: bound the async denoise pipeline (per-block stream drain) so it can't race
+                    // the churned cudarc pool this staged path reuses — the full-res illegal-memory access.
+                    high.set_bounded_offload(true);
+                    high_applied.set(applied);
+                    Ok(high)
+                },
+                // use high over `0..k`
+                |high, st| {
+                    check_cancel(cancel)?;
+                    let high_pos = high.embed_text(&pos)?;
+                    let high_neg = match &neg {
+                        Some(neg) if cfg_active(knobs.g_high) => Some(high.embed_text(neg)?),
+                        _ => None,
+                    };
+                    self.denoise_expert_slice(
+                        high,
+                        &high_pos,
+                        high_neg.as_ref(),
+                        knobs.g_high,
+                        y.as_ref(),
+                        &cos,
+                        &sin,
+                        &knobs,
+                        st.latents,
+                        0..k,
+                        0,
+                        &mut st.driver_state,
+                        cancel,
+                        st.on_progress,
+                    )
+                },
+                // load low
+                |st| {
+                    check_cancel(cancel)?;
+                    (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
+                    let (mut low, low_applied) =
+                        self.load_expert_staged_cancelable(MoeExpert::Low, block_window, cancel)?;
+                    // sc-12768: same per-block stream drain as the high expert — this is the expert whose
+                    // full-res forward faulted at the swap boundary without it.
+                    low.set_bounded_offload(true);
+                    // Both experts have now loaded (whenever both own steps) → the cross-expert guard is exact.
+                    self.adapter_zero_match_guard(high_applied.get(), low_applied)?;
+                    Ok(low)
+                },
+                // use low over `k..steps`
+                |low, st| {
+                    check_cancel(cancel)?;
+                    let low_pos = low.embed_text(&pos)?;
+                    let low_neg = match &neg {
+                        Some(neg) if cfg_active(knobs.g_low) => Some(low.embed_text(neg)?),
+                        _ => None,
+                    };
+                    self.denoise_expert_slice(
+                        low,
+                        &low_pos,
+                        low_neg.as_ref(),
+                        knobs.g_low,
+                        y.as_ref(),
+                        &cos,
+                        &sin,
+                        &knobs,
+                        st.latents,
+                        k..knobs.steps,
+                        1,
+                        &mut st.driver_state,
+                        cancel,
+                        st.on_progress,
+                    )
+                },
+                // sc-12195 boundary sync: drain kernels before the dropped expert's pool is reused.
+                || {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                },
+            )
+        })?;
         check_cancel(cancel)?;
 
         // ── Stage 3: reload the VAE and decode. ──
@@ -1415,6 +1457,19 @@ impl Generator for Wan14bGenerator {
         Ok(())
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        });
+        let mut report = gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -1424,6 +1479,57 @@ impl Generator for Wan14bGenerator {
     }
 
     fn generate(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        })
+        .0
+    }
+
+    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
+        self.i2v_memory.as_ref().map(|prepared| &prepared.contract)
+    }
+
+    fn memory_strategy_safety_check(
+        &self,
+        context: &gen_core::MemoryRunContext,
+    ) -> gen_core::MemorySafetyDecision {
+        self.i2v_memory.as_ref().map_or_else(
+            || {
+                if context.selection.strategy == gen_core::MemoryStrategy::Resident {
+                    gen_core::MemorySafetyDecision::Accept
+                } else {
+                    gen_core::MemorySafetyDecision::Reject {
+                        reason: format!("{} has no prepared I2V memory receipt", self.variant.id()),
+                    }
+                }
+            },
+            |prepared| crate::i2v_memory_strategy::safety_check(prepared, context),
+        )
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        match &self.i2v_memory {
+            Some(prepared) => crate::i2v_memory_strategy::prepare_execution(
+                prepared,
+                self.device.clone(),
+                context,
+            ),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Wan14bGenerator {
+    fn generate_inner(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
@@ -1505,44 +1611,6 @@ impl Generator for Wan14bGenerator {
             fps,
             audio: None,
         })
-    }
-
-    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
-        self.i2v_memory.as_ref().map(|prepared| &prepared.contract)
-    }
-
-    fn memory_strategy_safety_check(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::MemorySafetyDecision {
-        self.i2v_memory.as_ref().map_or_else(
-            || {
-                if context.selection.strategy == gen_core::MemoryStrategy::Resident {
-                    gen_core::MemorySafetyDecision::Accept
-                } else {
-                    gen_core::MemorySafetyDecision::Reject {
-                        reason: format!("{} has no prepared I2V memory receipt", self.variant.id()),
-                    }
-                }
-            },
-            |prepared| crate::i2v_memory_strategy::safety_check(prepared, context),
-        )
-    }
-
-    fn prepare_memory_execution(
-        &self,
-        _request: &GenerationRequest,
-        context: &gen_core::MemoryRunContext,
-        _plan: Option<&gen_core::RenderPlan>,
-    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
-        match &self.i2v_memory {
-            Some(prepared) => crate::i2v_memory_strategy::prepare_execution(
-                prepared,
-                self.device.clone(),
-                context,
-            ),
-            None => Ok(None),
-        }
     }
 }
 
@@ -1642,6 +1710,10 @@ fn route_for(variant: Variant) -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
+                plan: Some(crate::weight_plan::wan_14b_moe_weight_plan(match variant {
+                    Variant::T2v => "wan2_2_t2v_14b_candle",
+                    Variant::I2v => "wan2_2_i2v_14b_candle",
+                })),
                 ..Default::default()
             },
             memory_contract: Some(memory_contract),
@@ -2922,7 +2994,7 @@ mod tests {
 
         let cancel = CancelFlag::new();
         let err = pipe
-            .load_expert_staged_cancelable(MoeExpert::High, &cancel)
+            .load_expert_staged_cancelable(MoeExpert::High, None, &cancel)
             .err()
             .expect("missing required keys must refuse at header preflight");
         assert!(
@@ -2961,7 +3033,7 @@ mod tests {
         let cancelled = CancelFlag::new();
         cancelled.cancel();
         let err_cancel = pipe
-            .load_expert_staged_cancelable(MoeExpert::High, &cancelled)
+            .load_expert_staged_cancelable(MoeExpert::High, None, &cancelled)
             .err()
             .expect("cancelled Wan 14B expert load must abort");
         assert!(

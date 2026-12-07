@@ -252,6 +252,9 @@ pub struct GenerationReport {
     /// `DEC-19`): resolved passes, decimal-string seeds, transitions, history resets, executed
     /// outer steps, and evaluation accounting. `None` when `chained_denoise_passes` is absent.
     pub chained_denoise: Option<crate::ChainedDenoiseExecutionReport>,
+    /// Observed diffusion step-cache execution telemetry (`SW-7444` / `OPT-17`). `None` when
+    /// [`GenerationRequest::step_cache`](crate::GenerationRequest::step_cache) was `None`.
+    pub step_cache: Option<crate::StepCacheTelemetry>,
     /// Actual per-adapter install outcomes observed during this run (`PIPE-12`), replacing the
     /// former `&self` `Generator::adapter_apply_reports` side-channel getter.
     pub adapter_apply_reports: Vec<crate::AdapterApplyReport>,
@@ -273,6 +276,7 @@ impl GenerationReport {
             nag: None,
             low_res_start: None,
             chained_denoise: None,
+            step_cache: None,
             adapter_apply_reports: Vec::new(),
             family_report: None,
         }

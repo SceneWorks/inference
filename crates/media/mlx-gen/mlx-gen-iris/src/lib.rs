@@ -43,6 +43,8 @@ pub mod depth;
 pub mod dit;
 pub mod memory_strategy;
 pub mod model;
+#[cfg(test)]
+pub(crate) mod model_inference_device;
 pub mod nn;
 pub mod packed;
 pub mod pipeline;

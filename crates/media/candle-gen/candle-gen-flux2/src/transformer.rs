@@ -1235,7 +1235,7 @@ impl Flux2Transformer {
 
         // VACE control hints (sc-7460): computed once from the post-embedder image+caption streams,
         // before the base double-block loop (the fork's `forward_control`), then injected per block.
-        let mut ctrl_injector = match control {
+        let ctrl_injector = match control {
             Some((branch, cc, scale)) => {
                 let hints = branch.forward_control(
                     &img,
@@ -1296,6 +1296,8 @@ impl Flux2Transformer {
                 ctx.perturbation.is_active().then_some(target_seq),
             )
         };
+        let mut step_cache_hooks =
+            candle_gen::step_cache::StepCacheDeferredTailPairSecondHooks::new(ctrl_injector);
         let (txt, img) = match (&stack, double_group) {
             (Some(stack), Some(double_group)) => {
                 let (out, _) = stack.run_resident(
@@ -1304,7 +1306,7 @@ impl Flux2Transformer {
                     &stack_config,
                     cancel,
                     (txt, img),
-                    &mut ctrl_injector,
+                    &mut step_cache_hooks,
                     run_double,
                 )?;
                 out
@@ -1312,38 +1314,44 @@ impl Flux2Transformer {
             _ => (txt, img),
         };
 
-        let txt_seq = txt.dim(1)?;
-        let hidden = Tensor::cat(&[&txt, &img], 1)?;
-        let single_mod = self.mod_single.forward(&temb)?;
-        let hidden = match (&stack, single_group) {
-            (Some(stack), Some(single_group)) => {
-                let (out, _) = stack.run_resident(
-                    single_group,
-                    single,
-                    &stack_config,
-                    cancel,
-                    hidden,
-                    &mut NoopBlockHooks,
-                    |block, hidden, _kv, ctx| {
-                        block.forward(
-                            &hidden,
-                            &single_mod[0],
-                            &cos,
-                            &sin,
-                            attention_plan,
-                            ctx.perturbation
-                                .is_active()
-                                .then_some((txt_seq, target_seq)),
-                        )
-                    },
-                )?;
-                out
-            }
-            _ => hidden,
-        };
+        let img_out = if step_cache_hooks.was_skipped() {
+            img
+        } else {
+            let txt_seq = txt.dim(1)?;
+            let hidden = Tensor::cat(&[&txt, &img], 1)?;
+            let single_mod = self.mod_single.forward(&temb)?;
+            let hidden = match (&stack, single_group) {
+                (Some(stack), Some(single_group)) => {
+                    let (out, _) = stack.run_resident(
+                        single_group,
+                        single,
+                        &stack_config,
+                        cancel,
+                        hidden,
+                        &mut NoopBlockHooks,
+                        |block, hidden, _kv, ctx| {
+                            block.forward(
+                                &hidden,
+                                &single_mod[0],
+                                &cos,
+                                &sin,
+                                attention_plan,
+                                ctx.perturbation
+                                    .is_active()
+                                    .then_some((txt_seq, target_seq)),
+                            )
+                        },
+                    )?;
+                    out
+                }
+                _ => hidden,
+            };
 
-        let img_seq = hidden.dim(1)? - txt_seq;
-        let img_out = hidden.narrow(1, txt_seq, img_seq)?;
+            let img_seq = hidden.dim(1)? - txt_seq;
+            let img_out = hidden.narrow(1, txt_seq, img_seq)?;
+            step_cache_hooks.capture_final(&img_out)?;
+            img_out
+        };
         let img_out = self.norm_out.forward(&img_out.contiguous()?, &temb)?;
         Ok(self.proj_out.forward(&img_out)?)
     }
@@ -1382,7 +1390,7 @@ impl Flux2Transformer {
         let (cos, sin) = self.rope_tables(img_ids, txt_ids)?;
         let img_mod = self.mod_img.forward(&temb)?;
         let txt_mod = self.mod_txt.forward(&temb)?;
-        let mut ctrl_injector = match control {
+        let ctrl_injector = match control {
             Some((branch, cc, scale)) => {
                 let hints = branch.forward_control(
                     &img,
@@ -1424,6 +1432,8 @@ impl Flux2Transformer {
             }
         }
 
+        let mut step_cache_hooks =
+            candle_gen::step_cache::StepCacheDeferredTailPairSecondHooks::new(ctrl_injector);
         let (txt, img) = match (&stack, double_group) {
             (Some(stack), Some(double_group)) => {
                 let (out, _) = candle_gen::block_stack::run_streamed(
@@ -1433,7 +1443,7 @@ impl Flux2Transformer {
                     &stack_config,
                     cancel,
                     (txt, img),
-                    &mut ctrl_injector,
+                    &mut step_cache_hooks,
                     || Ok(weights.clone()),
                     |view, idx| {
                         let mut block = DoubleBlock::new(
@@ -1463,49 +1473,55 @@ impl Flux2Transformer {
             _ => (txt, img),
         };
 
-        let txt_seq = txt.dim(1)?;
-        let hidden = Tensor::cat(&[&txt, &img], 1)?;
-        let single_mod = self.mod_single.forward(&temb)?;
-        let hidden = match (&stack, single_group) {
-            (Some(stack), Some(single_group)) => {
-                let (out, _) = candle_gen::block_stack::run_streamed(
-                    stack,
-                    target_device,
-                    single_group,
-                    &stack_config,
-                    cancel,
-                    hidden,
-                    &mut NoopBlockHooks,
-                    || Ok(weights.clone()),
-                    |view, idx| {
-                        let mut block = SingleBlock::new(
-                            config,
-                            DitWeights::Vb(view.pp("single_transformer_blocks").pp(idx)),
-                        )?;
-                        if let Some(quant) = quant {
-                            block.quantize_onto(*quant, target_device)?;
-                        }
-                        Ok(block)
-                    },
-                    |block, hidden, _kv, ctx| {
-                        block.forward(
-                            &hidden,
-                            &single_mod[0],
-                            &cos,
-                            &sin,
-                            attention_plan,
-                            ctx.perturbation
-                                .is_active()
-                                .then_some((txt_seq, target_seq)),
-                        )
-                    },
-                )?;
-                out
-            }
-            _ => hidden,
+        let img_out = if step_cache_hooks.was_skipped() {
+            img
+        } else {
+            let txt_seq = txt.dim(1)?;
+            let hidden = Tensor::cat(&[&txt, &img], 1)?;
+            let single_mod = self.mod_single.forward(&temb)?;
+            let hidden = match (&stack, single_group) {
+                (Some(stack), Some(single_group)) => {
+                    let (out, _) = candle_gen::block_stack::run_streamed(
+                        stack,
+                        target_device,
+                        single_group,
+                        &stack_config,
+                        cancel,
+                        hidden,
+                        &mut NoopBlockHooks,
+                        || Ok(weights.clone()),
+                        |view, idx| {
+                            let mut block = SingleBlock::new(
+                                config,
+                                DitWeights::Vb(view.pp("single_transformer_blocks").pp(idx)),
+                            )?;
+                            if let Some(quant) = quant {
+                                block.quantize_onto(*quant, target_device)?;
+                            }
+                            Ok(block)
+                        },
+                        |block, hidden, _kv, ctx| {
+                            block.forward(
+                                &hidden,
+                                &single_mod[0],
+                                &cos,
+                                &sin,
+                                attention_plan,
+                                ctx.perturbation
+                                    .is_active()
+                                    .then_some((txt_seq, target_seq)),
+                            )
+                        },
+                    )?;
+                    out
+                }
+                _ => hidden,
+            };
+            let img_seq = hidden.dim(1)? - txt_seq;
+            let img_out = hidden.narrow(1, txt_seq, img_seq)?;
+            step_cache_hooks.capture_final(&img_out)?;
+            img_out
         };
-        let img_seq = hidden.dim(1)? - txt_seq;
-        let img_out = hidden.narrow(1, txt_seq, img_seq)?;
         let img_out = self.norm_out.forward(&img_out.contiguous()?, &temb)?;
         Ok(self.proj_out.forward(&img_out)?)
     }

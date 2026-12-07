@@ -258,8 +258,8 @@ pub(crate) fn load_transformer(
     // `transformer/config.json` (64); a dense Edit snapshot loads unchanged (the group size is inert on
     // the dense path). See `crate::transformer_group_size`.
     let gs = crate::transformer_group_size(&dit_dir);
-    if adapters.is_empty() {
-        if stream_transformer_blocks {
+    let build_base = |stream: bool| -> Result<QwenTransformer> {
+        if stream {
             let files = candle_gen::sorted_safetensors(&dit_dir, "qwen edit")?;
             if let Some(packed) = crate::transformer_packed_config(&dit_dir) {
                 use candle_gen::quant::PackedWeightSidecars;
@@ -288,17 +288,14 @@ pub(crate) fn load_transformer(
                 gs,
             )?);
         }
-        return Ok(QwenTransformer::new_gs(
+        Ok(QwenTransformer::new_gs(
             &cfg,
             component_vb(root, "transformer", dtype, device)?,
             gs,
-        )?);
-    }
-    if stream_transformer_blocks {
-        return Err(CandleError::Msg(
-            "qwen edit: bounded transformer residency is unavailable when adapters are attached"
-                .into(),
-        ));
+        )?)
+    };
+    if adapters.is_empty() {
+        return build_base(stream_transformer_blocks);
     }
     // Additive residual for anything with a deferred form — REQUIRED on a packed base (no dense `W` to
     // fold), and now the default on a DENSE base too (sc-11684) so the adapted DiT loads at the base's
@@ -308,20 +305,25 @@ pub(crate) fn load_transformer(
         || crate::adapters::adapters_additive_capable(adapters)?
     {
         // Base kept as-is (packed q4/q8 codes or dense weights) via the mmap fast path, then push the
-        // LoRA/LoKr as forward-time residuals — never folding a delta into the base.
-        let mut dit =
-            QwenTransformer::new_gs(&cfg, component_vb(root, "transformer", dtype, device)?, gs)?;
+        // LoRA/LoKr as forward-time residuals — never folding a delta into the base. When
+        // `stream_transformer_blocks` is active, block residuals attach per-window in `run_blocks`
+        // (`SW-7439` / OPT-12, unlocking `qwen_image_edit_2511_lightning` R4 parity).
+        let mut dit = build_base(stream_transformer_blocks)?;
         // Discard the report — like the fold path below, library code stays quiet on stderr; a
         // non-matching adapter surface already errors inside `install_additive` (sc-9035 / F-051).
         let _ = crate::adapters::install_additive(&mut dit, adapters)?;
         return Ok(dit);
     }
     // LoHa and untagged LyCORIS LoKr reconstruct full module deltas. Dense targets fold in
-    // source order; a source-native projection applies each delta to its original input.
+    // source order into a lazy `CheckpointDeltas` VarBuilder, which supports both resident and
+    // per-window streamed block materialization.
     let vb = crate::adapters::fold_checkpoint(
         component_vb(root, "transformer", dtype, device)?,
         adapters,
     )?;
+    if stream_transformer_blocks {
+        return Ok(QwenTransformer::new_block_streamed_gs(&cfg, vb, gs)?);
+    }
     Ok(QwenTransformer::new_gs(&cfg, vb, gs)?)
 }
 

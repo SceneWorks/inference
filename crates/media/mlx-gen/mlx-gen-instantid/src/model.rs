@@ -43,10 +43,10 @@ use mlx_gen_sdxl::tokenizer::ClipBpeTokenizer;
 use mlx_gen_sdxl::unet::{ControlNet, UNet2DConditionModel};
 use mlx_gen_sdxl::vae::Autoencoder;
 use mlx_gen_sdxl::{
-    apply_sdxl_adapters_with, decode_image, denoise_curated, denoise_ip_multi_control,
-    encode_conditioning_windows, load_controlnet, load_text_encoder_1_dtype,
-    load_text_encoder_2_dtype, load_tokenizer, load_unet_dtype, load_vae, preprocess_control_image,
-    seeded_prior, text_time_ids, ControlContext, Denoiser, LoraCoverage, PID_BACKBONE,
+    apply_sdxl_adapters_with, denoise_ip_multi_control, encode_conditioning_windows,
+    load_controlnet, load_text_encoder_1_dtype, load_text_encoder_2_dtype, load_tokenizer,
+    load_unet_dtype, load_vae, preprocess_control_image, seeded_prior, text_time_ids,
+    ControlContext, Denoiser, LoraCoverage, PID_BACKBONE,
 };
 
 use mlx_gen::image::resize_lanczos_u8;
@@ -312,6 +312,8 @@ pub struct InstantId {
     memory_tier: Option<MemoryNumericTier>,
     memory_identity: Option<crate::memory_strategy::InstantIdMemoryIdentity>,
     active_phase_observer: RefCell<Option<Rc<SharedPhaseObserver>>>,
+    active_decode_tiling: Option<mlx_gen::tiling::TilingConfig>,
+    active_stream_window: Option<usize>,
 }
 
 struct SharedPhaseObserver {
@@ -485,7 +487,16 @@ impl InstantId {
             return Ok(());
         }
         let root = self.reload.paths.sdxl_base.as_path();
-        let mut unet = load_unet_dtype(root, DTYPE)?;
+        let mut unet = if self.active_stream_window.is_some() {
+            mlx_gen_sdxl::load_unet_with_config_streamed(
+                root,
+                DTYPE,
+                &mlx_gen_sdxl::UNetConfig::sdxl_base(),
+                true,
+            )?
+        } else {
+            load_unet_dtype(root, DTYPE)?
+        };
         if !self.reload.paths.adapters.is_empty() {
             let surface = crate::registry::route_instantid().structure.adapters;
             let _plan = mlx_gen::adapters::loader::enforce_adapter_install_policy(
@@ -545,6 +556,22 @@ impl InstantId {
             identitynet.quantize(bits)?;
             if let Some(value) = &mut openpose {
                 value.quantize(bits)?;
+            }
+        }
+        if self.active_stream_window.is_some() {
+            // Arm ladder rung 4 LAST — after adapters, IP-Adapter K/V projections, and load-time
+            // quantization — so each streamed block captures the finished resident state.
+            let unet_file = mlx_gen_sdxl::resolve_unet_weight_file(root, DTYPE)?;
+            unet.arm_block_streams(
+                &WeightsSource::File(unet_file),
+                DTYPE,
+                self.reload.quant_bits,
+            );
+            if !unet.can_stream_blocks() {
+                return Err(Error::Msg(
+                    "instantid: arming ladder rung 4 left at least one Transformer2D without a re-openable block stream"
+                        .into(),
+                ));
             }
         }
         self.unet = Some(unet);
@@ -712,6 +739,8 @@ impl InstantId {
             memory_tier: None,
             memory_identity: None,
             active_phase_observer: RefCell::new(None),
+            active_decode_tiling: None,
+            active_stream_window: None,
         })
     }
 
@@ -722,12 +751,28 @@ impl InstantId {
         identity: crate::memory_strategy::InstantIdMemoryIdentity,
         context: MemoryRunContext,
     ) -> Result<Self> {
+        let load_shape = context.load_shape;
+        let offload_policy = if load_shape == mlx_gen::gen_core::LoadShape::DeferredMaterialization
+            || matches!(
+                context.selection.strategy,
+                MemoryStrategy::StagedResidency | MemoryStrategy::BoundedTransformerResidency
+            ) {
+            mlx_gen::gen_core::OffloadPolicy::Sequential
+        } else {
+            mlx_gen::gen_core::OffloadPolicy::Resident
+        };
         // SC-22667: the LOADED contract prices what this load materializes. `provider_contract`
         // takes only a numeric tier and published `MemoryAssetFacts::default()` — five zeros for a
         // route that holds a whole SDXL base plus the IdentityNet and face IP-Adapter.
-        let contract = crate::memory_strategy::provider_contract_for_paths(paths, tier);
+        let contract = crate::memory_strategy::provider_contract_for_paths_with_load_shape(
+            paths,
+            tier,
+            offload_policy,
+            load_shape,
+        );
         crate::memory_strategy::validate_context(&contract, tier, &identity, &context)?;
-        let staged_residency = context.selection.strategy == MemoryStrategy::StagedResidency;
+        let staged_residency =
+            contract.engages(context.selection.strategy, MemoryStrategy::StagedResidency);
         let mut model = if staged_residency {
             let cfg = DiffusionConfig::sdxl_base();
             Self {
@@ -754,6 +799,8 @@ impl InstantId {
                 memory_tier: None,
                 memory_identity: None,
                 active_phase_observer: RefCell::new(None),
+                active_decode_tiling: None,
+                active_stream_window: None,
             }
         } else {
             Self::load(paths)?
@@ -800,12 +847,55 @@ impl InstantId {
             ));
         }
         crate::memory_strategy::validate_context(&contract, tier, identity, context)?;
-        let staged = context.selection.strategy == MemoryStrategy::StagedResidency;
-        if staged != self.staged_residency {
+        let staged = contract.engages(context.selection.strategy, MemoryStrategy::StagedResidency);
+        let next_decode_tiling = if contract
+            .engages(context.selection.strategy, MemoryStrategy::BoundedDecode)
+            && !req.use_pid
+        {
+            let edge = context
+                .selection
+                .parameters
+                .decode_tile_edge
+                .unwrap_or(crate::memory_strategy::DECODE_TILE_EDGE);
+            let overlap = context
+                .selection
+                .parameters
+                .decode_overlap
+                .unwrap_or(crate::memory_strategy::DECODE_OVERLAP);
+            Some(mlx_gen::tiling::TilingConfig::spatial_only(
+                edge as i32,
+                overlap as i32,
+            ))
+        } else {
+            None
+        };
+        let next_stream_window = if contract.engages(
+            context.selection.strategy,
+            MemoryStrategy::BoundedTransformerResidency,
+        ) {
+            Some(
+                context
+                    .selection
+                    .parameters
+                    .transformer_window_size
+                    .unwrap_or(crate::memory_strategy::TRANSFORMER_WINDOW_SIZE)
+                    as usize,
+            )
+        } else {
+            None
+        };
+        let stream_changed = next_stream_window != self.active_stream_window;
+        self.active_decode_tiling = next_decode_tiling;
+        self.active_stream_window = next_stream_window;
+        if staged != self.staged_residency || stream_changed {
             if staged {
                 self.staged_residency = true;
                 self.release_all_staged_components()?;
             } else {
+                if stream_changed && self.unet.is_some() {
+                    drop_resident_component(&mut self.unet);
+                    mlx_gen::residency::drain_allocator_cache();
+                }
                 let load = (|| {
                     self.load_conditioning_components()?;
                     self.load_denoise_components()?;
@@ -822,14 +912,30 @@ impl InstantId {
             crate::memory_strategy::PROVIDER_ID,
             &contract,
             context,
-        )?;
+        )?
+        .with_transformer_blocks(70)?;
         let shared = Rc::new(SharedPhaseObserver {
             observer: RefCell::new(Box::new(
                 PreparedExecutionObserver::owned(plan.execution.clone()).with_decode_validator(
-                    |_, _, _| {
-                        Err(mlx_gen::gen_core::Error::Unsupported(
-                            "instantid: bounded decode is Missing".into(),
-                        ))
+                    |use_pid, edge, overlap| {
+                        if use_pid {
+                            if edge != 2048
+                                || overlap != mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32
+                            {
+                                return Err(mlx_gen::gen_core::Error::Unsupported(format!(
+                                    "instantid: PiD decode tile geometry ({edge}, {overlap}) is outside published domain"
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        if !crate::memory_strategy::DECODE_TILE_EDGES.contains(&edge)
+                            || overlap != crate::memory_strategy::DECODE_OVERLAP
+                        {
+                            return Err(mlx_gen::gen_core::Error::Unsupported(format!(
+                                "instantid: decode tile geometry ({edge}, {overlap}) is outside published domain"
+                            )));
+                        }
+                        Ok(())
                     },
                 ),
             )),
@@ -1292,7 +1398,13 @@ impl InstantId {
         // when this generation opted in (`req.use_pid`) and `with_pid` loaded one (epic 7840, sc-8370).
         let pid_decoder = self.pid_decoder_for(req)?;
         let pid_ref = pid_decoder.as_ref().map(|d| d as &dyn LatentDecoder);
-        let image = decode_image(Self::require(&self.vae, "VAE")?, &latents, pid_ref)?;
+        let image = mlx_gen_sdxl::decode_image_tiled(
+            Self::require(&self.vae, "VAE")?,
+            &latents,
+            pid_ref,
+            self.active_decode_tiling.as_ref(),
+            Some(&req.cancel),
+        )?;
         self.release_decode_components()?;
         Ok(image)
     }
@@ -1347,6 +1459,13 @@ impl InstantId {
         // B3 / PIPE-14: InstantID seeds MLX's process-global RNG and draws initial + ancestral
         // step noise lazily. Serialize the whole trajectory (seed → draws → materialization) on
         // the shared MLX global-RNG gate so concurrent requests cannot interleave seeds/draws.
+        let forward_plan = mlx_gen_sdxl::plan::SdxlForwardPlan::UNBOUNDED.with_window(
+            self.active_stream_window
+                .map(|size| mlx_gen_sdxl::plan::SdxlBlockWindow {
+                    size,
+                    cancel: &req.cancel,
+                }),
+        );
         mlx_gen::with_global_rng_trajectory(|| -> Result<Array> {
             let latents = if sampler_curated || scheduler_curated {
                 // Curated unified-sampler path (epic 7114, sc-7297): k-diffusion VE-σ sampling over the SDXL
@@ -1365,12 +1484,16 @@ impl InstantId {
                 mlx_rs::random::seed(req.seed)?;
                 let noise = mlx_rs::random::normal::<f32>(&latent_shape, None, None, None)?;
                 let init = multiply(&noise, scalar(sigmas[0]))?;
+                let span = 0..sigmas.len().saturating_sub(1);
+                let preview = mlx_gen::PreviewSink::default();
                 mlx_gen::image_execution::with_primary_seed(req.seed, || {
-                    denoise_curated(
+                    mlx_gen_sdxl::pipeline::denoise_curated_planned(
                         Self::require(&self.unet, "UNet")?,
                         Some(sampler_name),
                         &ms,
                         &sigmas,
+                        std::slice::from_ref(&span),
+                        None,
                         init,
                         conditioning,
                         pooled,
@@ -1379,9 +1502,11 @@ impl InstantId {
                         req.seed,
                         &req.cancel,
                         on_progress,
+                        &preview,
                         controls,
                         Some((face_tokens, ip_scale)),
                         Some(face_tokens),
+                        forward_plan,
                     )
                 })?
             } else {
@@ -1391,7 +1516,11 @@ impl InstantId {
                 let prior = seeded_prior(&self.sampler, req.seed, width, height)?;
                 let ancestral =
                     AncestralEuler::new(&self.sampler, req.steps, self.sampler.max_time())?;
-                let d = Denoiser::new(Self::require(&self.unet, "UNet")?, &ancestral);
+                let d = Denoiser::with_plan(
+                    Self::require(&self.unet, "UNet")?,
+                    &ancestral,
+                    forward_plan,
+                );
                 mlx_gen::image_execution::with_primary_seed(req.seed, || {
                     denoise_ip_multi_control(
                         &d,
@@ -1650,7 +1779,13 @@ impl InstantId {
         // when this generation opted in (`req.use_pid`) and `with_pid` loaded one (epic 7840, sc-8370).
         let pid_decoder = self.pid_decoder_for(req)?;
         let pid_ref = pid_decoder.as_ref().map(|d| d as &dyn LatentDecoder);
-        let image = decode_image(Self::require(&self.vae, "VAE")?, &latents, pid_ref)?;
+        let image = mlx_gen_sdxl::decode_image_tiled(
+            Self::require(&self.vae, "VAE")?,
+            &latents,
+            pid_ref,
+            self.active_decode_tiling.as_ref(),
+            Some(&req.cancel),
+        )?;
         self.release_decode_components()?;
         Ok(image)
     }
@@ -2186,5 +2321,70 @@ mod tests {
             (18.0, 20.0),
         ];
         assert!(build_instantid_ref_bundle(vec![0.0f32; 4], kps, zero).is_err());
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_unet_parity() {
+        let cfg = mlx_gen_sdxl::test_support::tiny_unet_config();
+        let weights = mlx_gen_sdxl::test_support::tiny_unet_weights(7).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("instantid_unet_tiny.safetensors");
+        let keys: Vec<String> = weights.keys().map(str::to_owned).collect();
+        let named: Vec<(&str, &Array)> = keys
+            .iter()
+            .map(|k| (k.as_str(), weights.get(k).unwrap()))
+            .collect();
+        Array::save_safetensors(named, None, &path).unwrap();
+
+        let resident = mlx_gen_sdxl::UNet2DConditionModel::from_weights(&weights, &cfg).unwrap();
+        let mut streamed = mlx_gen_sdxl::UNet2DConditionModel::from_weights(
+            &mlx_gen::weights::Weights::from_file(&path).unwrap(),
+            &cfg,
+        )
+        .unwrap();
+        streamed.arm_block_streams(&mlx_gen::WeightsSource::File(path), Dtype::Float32, None);
+        assert!(
+            streamed.can_stream_blocks(),
+            "mlx instantid streamed UNet must arm every Transformer2D block stream"
+        );
+
+        let x = Array::ones::<f32>(&[1, 8, 8, 4]).unwrap();
+        let ctx_dim = cfg.cross_attention_dim[0];
+        let ctx = Array::ones::<f32>(&[1, 4, ctx_dim]).unwrap();
+        let pooled_dim = cfg.projection_class_embeddings_input_dim.unwrap()
+            - 6 * cfg.addition_time_embed_dim.unwrap();
+        let pooled = Array::ones::<f32>(&[1, pooled_dim]).unwrap();
+        let time_ids = Array::from_slice(&[512.0f32, 512.0, 0.0, 0.0, 512.0, 512.0], &[1, 6]);
+        let cancel = CancelFlag::new();
+        let plan = mlx_gen_sdxl::plan::SdxlForwardPlan::UNBOUNDED.with_window(Some(
+            mlx_gen_sdxl::plan::SdxlBlockWindow {
+                size: 1,
+                cancel: &cancel,
+            },
+        ));
+
+        let want = resident
+            .forward(&x, 500.0, &ctx, &pooled, &time_ids)
+            .unwrap();
+        let got = streamed
+            .forward_planned(&x, 500.0, &ctx, &pooled, &time_ids, None, None, plan)
+            .unwrap();
+        let max_diff = want
+            .subtract(&got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        assert!(
+            max_diff < 1e-5,
+            "mlx instantid resident vs streamed UNet max_diff={max_diff}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::resident_vs_optimized_streamed_unet_parity");
     }
 }

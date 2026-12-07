@@ -119,6 +119,38 @@ impl Flux3AutoEncoder {
     pub fn decode(&self, tokens: &Tensor, h: usize, w: usize) -> Result<Tensor> {
         self.codec.decode_tokens_f32(tokens, h, w, &NoopKl2dHooks)
     }
+
+    /// Bounded tiled counterpart of [`Self::decode`]: when `tiling` is `Some`, routes through
+    /// shared [`AutoencoderKl2d`]'s [`LatentCodec::decode_tiled`] over the `[1, 4·EMBED_DIM, h, w]`
+    /// packed latent grid; otherwise decodes whole.
+    pub fn decode_with_tiling(
+        &self,
+        tokens: &Tensor,
+        h: usize,
+        w: usize,
+        tiling: Option<&TilingConfig>,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        let Some(tiling) = tiling else {
+            return self.decode(tokens, h, w);
+        };
+        let c = self.latent_channels();
+        let dims = tokens.dims().to_vec();
+        if h == 0 || w == 0 || dims != [h * w, c] {
+            return Err(Error::Msg(format!(
+                "flux3 autoencoder: decode expects tokens [{}, {c}] for a {h}x{w} grid, got {dims:?}",
+                h * w
+            )));
+        }
+        let grid = tokens
+            .to_dtype(DType::F32)?
+            .to_device(self.device())?
+            .reshape((h, w, c))?
+            .permute((2, 0, 1))?
+            .contiguous()?
+            .unsqueeze(0)?;
+        LatentCodec::decode_tiled(&self.codec, &grid, tiling, cancel)
+    }
 }
 
 impl LatentCodec for Flux3AutoEncoder {

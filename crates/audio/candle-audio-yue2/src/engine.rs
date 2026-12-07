@@ -56,17 +56,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use candle_audio::candle_core::{DType, Device, DeviceLocation};
+use candle_audio::cuda_graph::CudaGraphPolicy;
 use candle_audio::gen_core;
 use serde_json::{json, Map, Value};
 
 use crate::decode::{decode_latents, DecodeMode, DecodeOptions, DecodedAudio};
 use crate::fp8::{self, ArPrecision};
 use crate::generate::{
-    generate_semantic as semantic_decode, plan_score, stage_rng, timing_of, DecodeObserver, Hooks,
+    generate_semantic_with_graph_policy as semantic_decode, plan_score_with_graph_policy,
+    stage_rng, timing_of, DecodeObserver, Hooks,
 };
 use crate::inventory::{Closure, Component, ComponentId, VaeVariant};
 use crate::latent::AcousticLatents;
 use crate::license::{self, Authorization, IntendedUse};
+use crate::model::{LayerResidency, Yue2WeightResidency};
 use crate::nar::{
     synthesize as nar_synthesize, NarOptions, QueryTile, SongNoise, Synthesis, SynthesisHooks,
     SynthesisObserver, SynthesisRequest, Yue2Nar,
@@ -368,15 +371,17 @@ impl EngineHooks<'_> {
 /// The effective-configuration keys that record memory controls ([`EngineOptions`]). None
 /// changes a result, so no run, stage or cached-decode identity binds them
 /// ([`Yue2Engine::identity_config`]); `config.json` records them.
-pub const MEMORY_CONFIG_KEYS: [&str; 5] = [
+pub const MEMORY_CONFIG_KEYS: [&str; 7] = [
     "offload_ar",
     "query_tile",
+    "layer_residency",
+    "cuda_graphs",
     "vae_decode",
     "vae_core_frames",
     "vae_halo_frames",
 ];
 
-/// Memory controls of the engine. Neither changes a result (they are recorded in the effective
+/// Memory controls of the engine. None changes a result (they are recorded in the effective
 /// configuration, not in any identity — see [`MEMORY_CONFIG_KEYS`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineOptions {
@@ -384,14 +389,21 @@ pub struct EngineOptions {
     pub nar: NarOptions,
     /// Decode tiling.
     pub decode: DecodeOptions,
+    /// MoT decoder layer residency (`OPT-20`: resident or host-streamed bounded window).
+    pub layer_residency: LayerResidency,
+    /// E11 droppable-rung CUDA-graph AR decode policy (`OPT-19`, `SW-7446`).
+    pub cuda_graphs: CudaGraphPolicy,
 }
 
 impl Default for EngineOptions {
-    /// Upstream's off-CUDA acoustic defaults and the production decode tiling.
+    /// Upstream's off-CUDA acoustic defaults, production decode tiling, resident MoT layers, and
+    /// `Auto` droppable CUDA-graph AR decode policy.
     fn default() -> Self {
         Self {
             nar: NarOptions::default(),
             decode: DecodeOptions::production(),
+            layer_residency: LayerResidency::Resident,
+            cuda_graphs: CudaGraphPolicy::Auto,
         }
     }
 }
@@ -493,6 +505,10 @@ fn vae_component(variant: VaeVariant) -> ComponentId {
 pub struct Yue2Engine {
     tokenizer: Yue2TextTokenizer,
     nar: Mutex<Yue2Nar>,
+    /// Serializes per-request layer residency overrides (`LayerResidencyGuard`) across concurrent
+    /// `&self` requests so no request can mutate `lm.layer_residency` out from under another.
+    /// Lock ordering: always acquire `residency_lock` before `nar`.
+    residency_lock: Mutex<()>,
     vae_source: VaeSource,
     vaes: Mutex<BTreeMap<&'static str, Arc<Yue2Vae>>>,
     mot_identity: Value,
@@ -754,6 +770,13 @@ impl Yue2Engine {
     ) -> gen_core::Result<Self> {
         check_stage_compute(compute_policy, dtype, vae_dtype, device, precision.ar)?;
         if precision.ar == ArPrecision::Fp8 {
+            if options.layer_residency.is_host_streamed() {
+                return Err(gen_core::Error::Unsupported(
+                    "yue2: experimental FP8 AR mode cannot be combined with host-streamed layer \
+                     residency"
+                        .into(),
+                ));
+            }
             fp8::check_fp8_request(precision.tier.unwrap_or(Tier::Bf16), dtype, device)?;
         }
         let authorization = license::authorize(
@@ -766,7 +789,13 @@ impl Yue2Engine {
             crate::tokenizer::TokenizerError::Asset(a) => gen_core::Error::from(a),
             other => msg(other),
         })?;
-        let mut nar = Yue2Nar::load_tier(dirs, precision.tier, dtype, device)?;
+        let mut nar = Yue2Nar::load_tier_with_residency(
+            dirs,
+            precision.tier,
+            dtype,
+            device,
+            options.layer_residency,
+        )?;
         if precision.ar == ArPrecision::Fp8 {
             fp8::prepare_fp8_ar(nar.lm_mut())?;
         }
@@ -796,6 +825,7 @@ impl Yue2Engine {
         Ok(Self {
             tokenizer,
             nar: Mutex::new(nar),
+            residency_lock: Mutex::new(()),
             dtype,
             vae_dtype,
             compute_policy,
@@ -821,7 +851,12 @@ impl Yue2Engine {
     #[cfg(test)]
     pub(crate) fn synthetic(options: EngineOptions) -> Self {
         Self::synthetic_with(
-            crate::nar::synthetic::model(1.0),
+            crate::nar::synthetic::model_on_dtype_with_residency(
+                1.0,
+                &Device::Cpu,
+                DType::F32,
+                options.layer_residency,
+            ),
             ArPrecision::Native,
             options,
         )
@@ -837,6 +872,13 @@ impl Yue2Engine {
         options: EngineOptions,
         weights: &std::path::Path,
     ) -> gen_core::Result<Self> {
+        if precision.ar == ArPrecision::Fp8 && options.layer_residency.is_host_streamed() {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: experimental FP8 AR mode cannot be combined with host-streamed layer \
+                 residency"
+                    .into(),
+            ));
+        }
         let engine = Self::synthetic(options);
         if precision.ar == ArPrecision::Fp8 {
             fp8::check_fp8_request(
@@ -876,6 +918,7 @@ impl Yue2Engine {
             attention_heads: nar.lm().config().num_attention_heads,
             max_positions: nar.lm().config().max_position_embeddings,
             nar: Mutex::new(nar),
+            residency_lock: Mutex::new(()),
             weights_sha256: "synthetic".into(),
             ar,
             vae_source: VaeSource::Fixture,
@@ -909,6 +952,12 @@ impl Yue2Engine {
     ) -> Self {
         self.compute_policy = policy;
         self.vae_dtype = vae_dtype;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ar_precision(mut self, ar: ArPrecision) -> Self {
+        self.ar = ar;
         self
     }
 
@@ -960,10 +1009,57 @@ impl Yue2Engine {
     }
 
     /// Measured resident weight bytes of the loaded MoT and NAR heads (the decoders are loaded on
-    /// demand and are FP32 at every tier). In the FP8 AR mode the host-resident BF16 originals are
-    /// [`Residency::host_bytes`].
+    /// demand and are FP32 at every tier). Under [`LayerResidency::HostStreamed`], `device_bytes`
+    /// is the peak device residency (`trunk + window × active_path`) and `host_bytes` holds the
+    /// host-resident layers (plus any FP8 originals).
     pub fn weight_residency(&self) -> gen_core::Result<Residency> {
         Ok(self.lock_nar()?.weight_residency())
+    }
+
+    /// Detailed weight residency breakdown of the loaded MoT and NAR heads (`OPT-20`).
+    pub fn detailed_weight_residency(&self) -> gen_core::Result<Yue2WeightResidency> {
+        Ok(self.lock_nar()?.detailed_weight_residency())
+    }
+
+    /// Temporarily apply `residency` to the loaded MoT until the returned guard drops, restoring
+    /// the previous residency on exit (including error or panic). A no-op when `residency` matches
+    /// the model's current residency.
+    ///
+    /// Refuses `window == 0` and `self.ar == ArPrecision::Fp8 && residency.is_host_streamed()`
+    /// before acquiring locks or migrating any layers. Holds an engine-level residency lock for
+    /// the lifetime of the returned guard so concurrent `&self` requests cannot race on
+    /// `lm.layer_residency`.
+    pub(crate) fn enter_layer_residency(
+        &self,
+        residency: LayerResidency,
+    ) -> gen_core::Result<LayerResidencyGuard<'_>> {
+        if let LayerResidency::HostStreamed { window: 0 } = residency {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer window must be >= 1".into(),
+            ));
+        }
+        if self.ar == ArPrecision::Fp8 && residency.is_host_streamed() {
+            return Err(gen_core::Error::Unsupported(
+                "yue2: host-streamed layer residency cannot be combined with experimental FP8 AR \
+                 mode"
+                    .into(),
+            ));
+        }
+        let lock = candle_audio::lock_recover(&self.residency_lock);
+        let prev = {
+            let mut nar = self.lock_nar()?;
+            let prev = nar.lm().layer_residency();
+            if prev != residency {
+                nar.lm_mut().set_layer_residency(residency)?;
+            }
+            prev
+        };
+        Ok(LayerResidencyGuard {
+            engine: self,
+            prev,
+            current: residency,
+            _lock: lock,
+        })
     }
 
     /// The FP8 AR mode's status (upstream `quantization_status`).
@@ -1156,6 +1252,8 @@ impl Yue2Engine {
             "device": device,
             "offload_ar": options.nar.offload_ar,
             "query_tile": query_tile,
+            "layer_residency": options.layer_residency.to_json(),
+            "cuda_graphs": options.cuda_graphs.to_json(),
             "decoder_release": variant_name(settings.decoder),
             "token_rng": "splitmix64 per stage from the request seed",
             "noise": "splitmix64 box-muller from the request seed",
@@ -1316,6 +1414,17 @@ impl Yue2Engine {
         generation: &GenerationConfig,
         hooks: &mut EngineHooks<'_>,
     ) -> gen_core::Result<SymbolicPlan> {
+        self.plan_with_graph_policy(request, generation, self.options.cuda_graphs, hooks)
+    }
+
+    /// [`Yue2Engine::plan`] with an explicit E11 droppable-rung [`CudaGraphPolicy`] (`OPT-19`).
+    pub fn plan_with_graph_policy(
+        &self,
+        request: &SongRequest,
+        generation: &GenerationConfig,
+        cuda_graphs: CudaGraphPolicy,
+        hooks: &mut EngineHooks<'_>,
+    ) -> gen_core::Result<SymbolicPlan> {
         hooks.check_cancel()?;
         hooks.observer.on_stage(Stage::Plan, StageEvent::Started);
         let plan = match SymbolicPlan::prepare(request.clone(), &self.tokenizer).map_err(msg)? {
@@ -1345,11 +1454,13 @@ impl Yue2Engine {
                     stage: Stage::Plan,
                     observer: &mut *hooks.observer,
                 };
-                let (plan, _) = plan_score(
+                let (plan, _) = plan_score_with_graph_policy(
                     nar.lm(),
                     planning,
                     &self.tokenizer,
                     generation,
+                    cuda_graphs,
+                    None,
                     &mut rng,
                     Hooks {
                         cancelled: hooks.cancelled,
@@ -1391,6 +1502,18 @@ impl Yue2Engine {
         generation: &GenerationConfig,
         hooks: &mut EngineHooks<'_>,
     ) -> gen_core::Result<SemanticResult> {
+        self.generate_semantic_with_graph_policy(plan, generation, self.options.cuda_graphs, hooks)
+    }
+
+    /// [`Yue2Engine::generate_semantic`] with an explicit E11 droppable-rung [`CudaGraphPolicy`]
+    /// (`OPT-19`).
+    pub fn generate_semantic_with_graph_policy(
+        &self,
+        plan: &SymbolicPlan,
+        generation: &GenerationConfig,
+        cuda_graphs: CudaGraphPolicy,
+        hooks: &mut EngineHooks<'_>,
+    ) -> gen_core::Result<SemanticResult> {
         hooks.check_cancel()?;
         hooks
             .observer
@@ -1413,6 +1536,8 @@ impl Yue2Engine {
             plan,
             &conditioning,
             generation,
+            cuda_graphs,
+            None,
             &mut rng,
             Hooks {
                 cancelled: hooks.cancelled,
@@ -1585,7 +1710,10 @@ impl Yue2Engine {
     ) -> gen_core::Result<SongResult> {
         let start = Instant::now();
         self.check_decoder_available(settings.decoder)?;
-        let plan = self.plan(request, &settings.generation, hooks)?;
+        let options = self.options_for(settings);
+        let _residency = self.enter_layer_residency(options.layer_residency)?;
+        let plan =
+            self.plan_with_graph_policy(request, &settings.generation, options.cuda_graphs, hooks)?;
         self.generate_from_plan_timed(plan, settings, hooks, start)
     }
 
@@ -1618,6 +1746,7 @@ impl Yue2Engine {
         hooks: &mut EngineHooks<'_>,
     ) -> gen_core::Result<SongResult> {
         self.check_decoder_available(settings.decoder)?;
+        let _residency = self.enter_layer_residency(self.options_for(settings).layer_residency)?;
         self.generate_from_plan_timed(plan, settings, hooks, Instant::now())
     }
 
@@ -1649,7 +1778,12 @@ impl Yue2Engine {
         start: Instant,
     ) -> gen_core::Result<SongResult> {
         let options = self.options_for(settings);
-        let semantic = self.generate_semantic(&plan, &settings.generation, hooks)?;
+        let semantic = self.generate_semantic_with_graph_policy(
+            &plan,
+            &settings.generation,
+            options.cuda_graphs,
+            hooks,
+        )?;
         let synthesis =
             self.synthesize_with(&semantic, &settings.generation, &options.nar, hooks)?;
         hooks.check_cancel()?;
@@ -1680,6 +1814,25 @@ impl Yue2Engine {
     /// The load timings.
     pub fn load_timing(&self) -> &Map<String, Value> {
         &self.load_timing
+    }
+}
+
+pub(crate) struct LayerResidencyGuard<'a> {
+    engine: &'a Yue2Engine,
+    prev: LayerResidency,
+    current: LayerResidency,
+    /// Held until after `Drop::drop` restores `prev`, serializing per-request residency overrides
+    /// across concurrent `&self` requests.
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl Drop for LayerResidencyGuard<'_> {
+    fn drop(&mut self) {
+        if self.prev != self.current {
+            if let Ok(mut nar) = self.engine.lock_nar() {
+                let _ = nar.lm_mut().set_layer_residency(self.prev);
+            }
+        }
     }
 }
 
@@ -1776,6 +1929,8 @@ mod identity_tests {
                     offload_ar: true,
                 },
                 decode: DecodeOptions::tiled(3).unwrap(),
+                layer_residency: LayerResidency::SINGLE_LAYER,
+                cuda_graphs: CudaGraphPolicy::Disabled,
             }),
             ..plain.clone()
         };
@@ -1875,5 +2030,93 @@ mod identity_tests {
 
         let fp32 = base.with_stage_compute(gen_core::Yue2ComputePolicy::Fp32, DType::F32);
         assert_ne!(fp32.run_identity(&request, &settings).unwrap(), legacy_id);
+    }
+
+    #[test]
+    fn enter_layer_residency_refuses_fp8_engine_even_when_fp8_is_not_prepared() {
+        let engine =
+            Yue2Engine::synthetic(EngineOptions::default()).with_ar_precision(ArPrecision::Fp8);
+        assert_eq!(engine.ar_precision(), ArPrecision::Fp8);
+        // `lm.fp8` is `None` (same state as after `restore_ar_bf16` following acoustic synthesis):
+        // `enter_layer_residency` must check `self.ar == ArPrecision::Fp8`, not only `lm.fp8`.
+        assert!(!engine.fp8_status().unwrap().active);
+        let err = engine
+            .enter_layer_residency(LayerResidency::SINGLE_LAYER)
+            .err()
+            .expect("FP8 engine must refuse host-streamed residency");
+        assert!(
+            matches!(err, gen_core::Error::Unsupported(ref m) if m.contains("experimental FP8 AR")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            engine.detailed_weight_residency().unwrap().stream_window,
+            None
+        );
+        // Resident residency remains permitted on an FP8 engine.
+        let _guard = engine
+            .enter_layer_residency(LayerResidency::Resident)
+            .unwrap();
+    }
+
+    #[test]
+    fn enter_layer_residency_serializes_concurrent_overrides_across_requests() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let engine = Yue2Engine::synthetic(EngineOptions::default());
+        assert_eq!(
+            engine.detailed_weight_residency().unwrap().stream_window,
+            None
+        );
+        let barrier = Barrier::new(2);
+        let releasing = AtomicBool::new(false);
+        let worker_entered = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let guard1 = engine
+                .enter_layer_residency(LayerResidency::SINGLE_LAYER)
+                .unwrap();
+            assert_eq!(
+                engine.detailed_weight_residency().unwrap().stream_window,
+                Some(1)
+            );
+            // The engine-level residency lock must be held for the lifetime of `guard1`.
+            assert!(engine.residency_lock.try_lock().is_err());
+
+            scope.spawn(|| {
+                barrier.wait();
+                let guard2 = engine
+                    .enter_layer_residency(LayerResidency::HostStreamed { window: 2 })
+                    .unwrap();
+                assert!(
+                    releasing.load(Ordering::SeqCst),
+                    "second request must not enter residency override before first guard releases"
+                );
+                worker_entered.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    engine.detailed_weight_residency().unwrap().stream_window,
+                    Some(2)
+                );
+                drop(guard2);
+            });
+
+            barrier.wait();
+            for _ in 0..16 {
+                std::thread::yield_now();
+            }
+            assert!(!worker_entered.load(Ordering::SeqCst));
+            assert_eq!(
+                engine.detailed_weight_residency().unwrap().stream_window,
+                Some(1)
+            );
+            releasing.store(true, Ordering::SeqCst);
+            drop(guard1);
+        });
+
+        assert!(worker_entered.load(Ordering::SeqCst));
+        assert_eq!(
+            engine.detailed_weight_residency().unwrap().stream_window,
+            None
+        );
     }
 }

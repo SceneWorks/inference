@@ -371,7 +371,8 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_runtime_facts(memory_strategy::runtime_facts)
             .with_memory_load_validation(memory_strategy::validate_load)
-            .with_memory_registration(memory_strategy::MEMORY_REGISTRATION),
+            .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
+            .with_memory_execution_registration(memory_strategy::memory_execution()),
     }
 }
 
@@ -894,9 +895,33 @@ impl SvdGenerator {
                 },
             )
         };
+        let effective_offload = if req.memory.is_some_and(|memory| memory.stage_residency) {
+            OffloadPolicy::Sequential
+        } else {
+            self.offload
+        };
+        let spatial_cap = req
+            .memory
+            .filter(|memory| memory.tile_vae_decode)
+            .map(|memory| {
+                (
+                    memory
+                        .decode_tile_edge
+                        .unwrap_or(*vae::DECODE_TILE_EDGES.last().expect("svd decode edges")),
+                    memory.decode_overlap.unwrap_or(vae::DECODE_OVERLAP),
+                )
+            });
+        if effective_offload == OffloadPolicy::Sequential {
+            // Release any previously cached resident aggregate before staged execution begins.
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )?;
+            }
+        }
         let mut dispatch_state = (on_progress, Some(latents), observer);
         let frames = dispatch_svd_offload(
-            self.offload,
+            effective_offload,
             &mut dispatch_state,
             |dispatch| {
                 let (on_progress, latents, observer) = dispatch;
@@ -930,11 +955,12 @@ impl SvdGenerator {
                     },
                 )?;
                 dbg("final_latents", &final_latents);
-                pipeline::decode_to_images_incremental(
+                pipeline::decode_to_images_incremental_with_tiling(
                     &comps.vae,
                     &final_latents,
                     params.num_frames,
                     params.decode_chunk_size,
+                    spatial_cap,
                     &req.cancel,
                     &mut **on_progress,
                 )
@@ -1012,13 +1038,14 @@ impl SvdGenerator {
                         )
                     },
                     |vae, st| {
-                        pipeline::decode_to_images_incremental(
+                        pipeline::decode_to_images_incremental_with_tiling(
                             vae,
                             st.latents
                                 .as_ref()
                                 .expect("denoised latents produced in UNet phase"),
                             params.num_frames,
                             params.decode_chunk_size,
+                            spatial_cap,
                             &req.cancel,
                             st.on_progress,
                         )
@@ -1086,11 +1113,10 @@ fn load_generator(spec: &LoadSpec) -> gen_core::Result<SvdGenerator> {
     };
     validate_load_options(spec)?;
     let device = candle_gen::default_device()?;
-    // The public prepared route advertises request-scoped Resident authority. Materialize its
-    // sealed components inside the admitted cache load transaction so the cache's before/after
-    // device snapshots attribute the actual F32 residency. Direct callers without a prepared
-    // receipt retain the historical lazy Resident/Sequential behavior.
-    let components = if memory.is_some() {
+    // The public prepared route advertises request-scoped Resident and Sequential authority.
+    // Materialize sealed components eagerly on Resident loads so cache snapshots attribute the
+    // F32 residency; keep Sequential loads staged so components load per phase.
+    let components = if memory.is_some() && spec.offload_policy == OffloadPolicy::Resident {
         Some(Components::load(&root, &device)?)
     } else {
         None

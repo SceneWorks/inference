@@ -1300,7 +1300,7 @@ impl KreaGenerator {
                     *memory,
                 )?;
             }
-            if self.descriptor.id != KREA_2_TURBO_ID
+            if !matches!(self.descriptor.id, KREA_2_TURBO_ID | KREA_2_RAW_ID)
                 || !self.descriptor.capabilities.supports_sequential_offload
                 || reference.is_some()
                 || req.features.phases.is_some()
@@ -1308,7 +1308,7 @@ impl KreaGenerator {
             {
                 return Err(gen_core::Error::Unsupported(format!(
                     "{}: per-generation memory adaptation is supported only for native-VAE, \
-                     ordinary Turbo text-to-image requests",
+                     ordinary Turbo/Raw single-phase text-to-image requests",
                     self.descriptor.id
                 )));
             }
@@ -1327,7 +1327,9 @@ impl KreaGenerator {
                     )));
                 }
             }
-            let run = turbo.expect("ordinary Turbo requests have a compiled plan");
+            let run = turbo
+                .or(raw_single)
+                .expect("ordinary Turbo/Raw single-phase requests have a compiled plan");
             // Keep Krea's established text → DiT → VAE phase bodies disjoint. The shared owner
             // contributes the request-scoped warm-cache transition; this pipeline retains the
             // three-stage execution needed by every cumulative memory rung.
@@ -1335,7 +1337,9 @@ impl KreaGenerator {
                 self.file_pin_spec.read_files_unchanged(
                     self.file_pin_spec.file_source_paths(),
                     || {
-                        pipeline::render_three_stage_with_native(
+                        pipeline::render_three_stage_with_native_route(
+                            self.descriptor.id,
+                            raw,
                             &self.root,
                             &self.text_encoder_source,
                             self.native_dit.as_ref(),
@@ -1774,7 +1778,7 @@ pub(crate) fn route_raw() -> gen_core::RouteRecord {
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
             ),
     );
-    route.structure.memory_contract = Some(krea_request_scoped_memory_contract_spec("krea-2-raw"));
+    route.structure.memory_contract = Some(krea_raw_memory_contract_spec());
     route.defaults.steps = Some(pipeline::RAW_STEPS as u32);
     route.defaults.guidance = Some(pipeline::RAW_GUIDANCE);
     route.defaults.shift = None;
@@ -3513,6 +3517,81 @@ const KREA_REQUEST_SCOPED_FORMULA_VARIABLES: &[gen_core::MemoryFormulaVariable] 
     gen_core::MemoryFormulaVariable::ConditioningTokenCount,
 ];
 
+fn krea_raw_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardCandle,
+        backend: gen_core::RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: SUPPORTED_DECODE_TILE_EDGES,
+            overlaps: KREA_TURBO_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: SUPPORTED_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SUPPORTED_TRANSFORMER_WINDOWS,
+            components: &[],
+            requires_deferred_materialization: false,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: KREA_TURBO_PREREQUISITES,
+        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: KREA_REQUEST_SCOPED_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "krea-2-candle-registry-behavior-v1-{route}-{tier}",
+                route_label: "krea-2-raw",
+                pins: &[],
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: true,
+            allow_identity: false,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
 fn krea_request_scoped_memory_contract_spec(
     route_label: &'static str,
 ) -> gen_core::RouteMemoryContractSpec {
@@ -3907,11 +3986,15 @@ mod weights_free_behavior_tests {
                 );
                 for strategy in gen_core::MemoryStrategy::ALL {
                     let support = &surface.contract.capability(strategy).unwrap().support;
-                    let expected = matches!(
-                        strategy,
-                        gen_core::MemoryStrategy::Resident
-                            | gen_core::MemoryStrategy::StagedResidency
-                    );
+                    let expected = if provider_id == KREA_2_RAW_ID {
+                        true
+                    } else {
+                        matches!(
+                            strategy,
+                            gen_core::MemoryStrategy::Resident
+                                | gen_core::MemoryStrategy::StagedResidency
+                        )
+                    };
                     assert_eq!(
                         support == &gen_core::MemoryStrategySupport::Implemented,
                         expected,
@@ -4333,6 +4416,12 @@ const KREA_CONTROL_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] = &[
         scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
         emission: gen_core::RoutePrerequisiteEmission::Always,
     },
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
 ];
 const KREA_CONTROL_EXCLUSIONS: &[gen_core::RouteDefaultEngagementExclusionSpec] =
     &[gen_core::RouteDefaultEngagementExclusionSpec {
@@ -4349,12 +4438,7 @@ pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContra
     gen_core::RouteMemoryContractSpec {
         resident_only: false,
         surface_universe: gen_core::RouteMemorySurfaceUniverse::CandleNvfp4,
-        backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
-            device_residency: true,
-            host_backed_weights: gen_core::RouteCudaCapabilityMode::Always,
-            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::Disabled,
-            window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
-        },
+        backend: gen_core::RouteMemoryBackendSpec::CANDLE_STAGED,
         staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
         codec: gen_core::RouteCodecMemorySpec::TilingSupported {
@@ -4372,9 +4456,16 @@ pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContra
             clean_base_only: false,
             requires_staged_residency: false,
         },
-        block_stack: gen_core::RouteBlockStackMemorySpec::StructurallyNotApplicable(
-            "the Krea control provider has no transformer-window execution path",
-        ),
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SUPPORTED_TRANSFORMER_WINDOWS,
+            components: &[],
+            requires_deferred_materialization: false,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: KREA_CONTROL_PREREQUISITES,
         default_engagement_exclusions: KREA_CONTROL_EXCLUSIONS,
         resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
@@ -4413,7 +4504,7 @@ pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContra
             allow_external_text_encoder: true,
             allow_named_components: true,
         },
-        pinned_load_shape: Some(gen_core::LoadShape::EagerMaterialization),
+        pinned_load_shape: Some(gen_core::LoadShape::DeferredMaterialization),
         lifecycle_phases_override: None,
     }
 }
@@ -6433,7 +6524,7 @@ mod tests {
                 .capability(gen_core::MemoryStrategy::BoundedTransformerResidency)
                 .unwrap()
                 .support,
-            gen_core::MemoryStrategySupport::StructurallyNotApplicable { .. }
+            gen_core::MemoryStrategySupport::Implemented
         ));
         assert!(matches!(
             contract

@@ -52,8 +52,8 @@ use super::degradation::{
 use super::restoration::{bicubic_scale_factor, RestorationResources};
 use super::train::ac::AcPolicy;
 use super::train::{
-    mix_seed, select_adapter_targets, HostRng, LrShape, MixedPrecision, ResumeDataPolicy,
-    WeightsSelect,
+    mix_seed, resolve_optimizer_precision, select_adapter_targets, HostRng, LrShape,
+    MixedPrecision, OptimizerOffload, OptimizerPrecision, ResumeDataPolicy, WeightsSelect,
 };
 use super::{IrisConfig, IrisTask};
 use gen_core::runtime::{LoadSpec, WeightsSource};
@@ -622,7 +622,7 @@ pub fn recipe_training_config() -> TrainingConfig {
     cfg
 }
 
-const OPTION_KEYS: [&str; 26] = [
+const OPTION_KEYS: [&str; 28] = [
     "loss_l2",
     "loss_lpips",
     "loss_gan",
@@ -649,6 +649,8 @@ const OPTION_KEYS: [&str; 26] = [
     "export_dtype",
     "preview_weights",
     "lora_init",
+    "optimizer_offload",
+    "optimizer_precision",
 ];
 
 /// The `TrainingConfig::model_options["iris_restore"]` object (every key optional).
@@ -670,6 +672,7 @@ const OPTION_KEYS: [&str; 26] = [
 /// | `num_epochs`, `nan_loss_tolerance`, `keep_last_checkpoints`, `milestone_steps`, `resume_from`, `resume_data_policy` | lifecycle | as the generation trainer |
 /// | `export_weights` / `preview_weights` | paper "EMA … is scored" | `"ema"` when EMA is on |
 /// | `export_dtype` | the release export is FP32 | `"fp32"` (`"bf16"`) |
+/// | `optimizer_offload` | (resident) | `"none"` (`"cpu"` — Candle/CUDA discrete VRAM only; refused on MLX) |
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RestoreOptions(pub JsonMap<String, JsonValue>);
 
@@ -968,6 +971,9 @@ pub struct RestoreTrainPlan {
     pub gan_real_label: f64,
     pub generator: AdamWPlan,
     pub critic: AdamWPlan,
+    /// Where FP32 optimizer states and EMA master weights live (`none` | `cpu`).
+    pub optimizer_offload: OptimizerOffload,
+    pub optimizer_precision: OptimizerPrecision,
     pub schedule: LrShape,
     /// Warmup in steps.
     pub warmup_steps: u64,
@@ -1337,6 +1343,15 @@ impl RestoreTrainPlan {
                 )))
             }
         };
+        let optimizer_offload = OptimizerOffload::parse(
+            "iris restore training",
+            opts.string("optimizer_offload")?.as_deref(),
+        )?;
+        let optimizer_precision = resolve_optimizer_precision(
+            "iris restore training",
+            cfg.optimizer_precision,
+            opts.string("optimizer_precision")?.as_deref(),
+        )?;
         Ok(Self {
             artifact,
             init,
@@ -1362,6 +1377,8 @@ impl RestoreTrainPlan {
             gan_real_label,
             generator,
             critic,
+            optimizer_offload,
+            optimizer_precision,
             schedule,
             warmup_steps: cfg.lr_warmup_steps.div_ceil(per_step) as u64,
             ema,
@@ -1395,11 +1412,18 @@ impl RestoreTrainPlan {
                 targets,
             } => format!("lokr:{rank}:{alpha}:{decompose_factor}:{}", digest(targets)),
         };
-        format!(
+        let mut id = format!(
             "task=restoration;artifact={artifact};ema={};critic=convnext_xxlarge:{}",
             self.ema.is_some(),
             CRITIC_HEAD_WIDTH
-        )
+        );
+        if self.optimizer_precision.is_int8() {
+            id.push_str(&format!(
+                ";optimizer_precision={}",
+                self.optimizer_precision.as_str()
+            ));
+        }
+        id
     }
 
     /// The data-shaping identity an `exact` resume also requires.
@@ -2376,5 +2400,55 @@ mod tests {
         let mut gen = s.to_json();
         gen["format"] = json!(super::super::train::CHECKPOINT_FORMAT);
         assert!(RestoreCheckpointState::from_json(&gen).is_err());
+    }
+
+    #[test]
+    fn restoration_optimizer_offload_preserves_defaults_and_resume_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(super::super::BACKBONE_CONFIG_FILE),
+            "model:\n  patch_size: 16\ntask:\n  name: restoration\n  sigma: 0.5\n  tile: 1024\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(super::super::BACKBONE_WEIGHTS_FILE), b"").unwrap();
+        std::fs::write(
+            dir.path().join(super::super::downstream::EMPTY_PROMPT_FILE),
+            b"",
+        )
+        .unwrap();
+        let export = RestorationResources::from_dir(dir.path(), TRAINER_ID).unwrap();
+        let mut base = recipe_training_config();
+        base.batch_size = 1;
+        base.steps = 2;
+        let req = |c: TrainingConfig| TrainingRequest {
+            items: vec![],
+            config: c,
+            output_dir: PathBuf::from("out"),
+            file_name: "restore.safetensors".into(),
+            trigger_words: vec![],
+            cancel: Default::default(),
+        };
+        let default_plan =
+            RestoreTrainPlan::resolve(&req(base.clone()), &export, &[], false).unwrap();
+        assert_eq!(default_plan.optimizer_offload, OptimizerOffload::None);
+
+        let mut offloaded = base.clone();
+        offloaded
+            .model_options
+            .insert(OPTIONS_KEY.into(), json!({"optimizer_offload": "cpu"}));
+        let offloaded_plan =
+            RestoreTrainPlan::resolve(&req(offloaded), &export, &[], false).unwrap();
+        assert_eq!(offloaded_plan.optimizer_offload, OptimizerOffload::Cpu);
+        assert_eq!(
+            offloaded_plan.state_identity(),
+            default_plan.state_identity()
+        );
+        assert_eq!(offloaded_plan.data_identity(), default_plan.data_identity());
+
+        let mut bad = base;
+        bad.model_options
+            .insert(OPTIONS_KEY.into(), json!({"optimizer_offload": "disk"}));
+        let err = RestoreTrainPlan::resolve(&req(bad), &export, &[], false).unwrap_err();
+        assert!(err.to_string().contains("optimizer_offload"), "{err}");
     }
 }

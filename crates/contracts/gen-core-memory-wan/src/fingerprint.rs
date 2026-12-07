@@ -227,6 +227,8 @@ pub fn validate_weights_free_context(
             MemoryStrategy::Resident
                 | MemoryStrategy::StagedResidency
                 | MemoryStrategy::BoundedDecode
+                | MemoryStrategy::BoundedAttention
+                | MemoryStrategy::BoundedTransformerResidency
         )
     {
         return Err(gen_core::Error::Unsupported(format!(

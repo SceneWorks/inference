@@ -626,3 +626,29 @@ fn depth_resume_checks_task_state_base_and_data() {
     assert_eq!(json["trainer"], DEPTH_TRAINER_ID);
     assert_eq!(CheckpointState::from_json(&json).unwrap(), saved);
 }
+
+#[test]
+fn depth_optimizer_offload_preserves_defaults_and_resume_identity() {
+    let cfg = tiny_config();
+    let default_plan = DepthTrainPlan::resolve(&request(vec![], base_cfg()), &cfg).unwrap();
+    assert_eq!(default_plan.optimizer_offload, OptimizerOffload::None);
+
+    let mut offloaded_cfg = base_cfg();
+    offloaded_cfg
+        .model_options
+        .insert(OPTIONS_KEY.into(), json!({"optimizer_offload": "cpu"}));
+    let offloaded_plan = DepthTrainPlan::resolve(&request(vec![], offloaded_cfg), &cfg).unwrap();
+    assert_eq!(offloaded_plan.optimizer_offload, OptimizerOffload::Cpu);
+    assert_eq!(
+        offloaded_plan.state_identity(),
+        default_plan.state_identity()
+    );
+    assert_eq!(offloaded_plan.data_identity(), default_plan.data_identity());
+
+    let mut bad_cfg = base_cfg();
+    bad_cfg
+        .model_options
+        .insert(OPTIONS_KEY.into(), json!({"optimizer_offload": "disk"}));
+    let err = DepthTrainPlan::resolve(&request(vec![], bad_cfg), &cfg).unwrap_err();
+    assert!(err.to_string().contains("optimizer_offload"), "{err}");
+}

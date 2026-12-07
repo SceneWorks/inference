@@ -87,6 +87,7 @@ pub mod vocoder;
 pub mod weight_plan;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use candle_gen::candle_core::{DType, Device, Tensor};
@@ -133,6 +134,19 @@ const DEFAULT_DIFFVAE_MODE: DiffVaeMode = DiffVaeMode::ChunkedEager;
 /// Public provider id for the split-component Gemma-4 LTX-2.5 distilled route.
 pub const MODEL_25_ID: &str = "ltx_2_5_distilled";
 
+static STAGED_TEXT_ENCODER_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of completed staged-residency text-encoder drops performed before `AvDiT` allocation
+/// across Candle LTX-2.3 and LTX-2.5 runs (`SW-7441`, `OPT-14`).
+pub fn staged_text_encoder_drops() -> u64 {
+    STAGED_TEXT_ENCODER_DROPS.load(Ordering::Relaxed)
+}
+
+/// Reset the staged text-encoder drop counter prior to a bounded-memory observation.
+pub fn reset_staged_text_encoder_drops() {
+    STAGED_TEXT_ENCODER_DROPS.store(0, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod vae_tiling_assignment_tests {
     #[test]
@@ -162,7 +176,6 @@ struct Components {
     duration_head: Option<Arc<DurationHead>>,
     upsampler: Arc<LatentUpsampler>,
     temporal_upsampler: Option<Arc<LatentUpsampler>>,
-    vae_has_encoder: bool,
     /// Audio decode chain — `None` on the packed MLX tier path (sc-9545), which is **video-only**: the
     /// tier's audio-VAE + vocoder ship in a different key layout (channels-last convs, no `decoder.`/
     /// `vocoder.` prefix) that is a separate ingestion slice (follow-up), and the sc-9417 render AC is a
@@ -373,24 +386,49 @@ impl Pipeline {
         candle_gen::sorted_safetensors(dir, "ltx")
     }
 
+    fn build_ltx23_avdit(
+        &self,
+        dit_root: candle_gen::candle_nn::VarBuilder<'static>,
+        adapters: &[AdapterSpec],
+        execution: memory_strategy_2_5::TransformerExecution,
+    ) -> CResult<AvDiT> {
+        let mut avdit = if execution.is_streamed() {
+            let stream = LtxBlockStream::new(dit_root.clone(), self.av_cfg.clone(), adapters)?;
+            AvDiT::new_block_streamed(dit_root, &self.av_cfg, stream)?
+        } else {
+            AvDiT::new(dit_root, &self.av_cfg)?
+        };
+        adapters::install_ltx_adapters(&mut avdit, adapters)?;
+        if let Some(chunk) = execution.attention_chunk_size {
+            avdit.set_attention_budget(chunk as usize);
+        }
+        if let Some(window) = execution.transformer_window_size {
+            avdit.set_transformer_window(window as usize)?;
+        }
+        Ok(avdit)
+    }
+
+    fn sync_device(&self) -> CResult<()> {
+        let exec = candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone());
+        gen_core::exec_policy::ExecPolicy::synchronize(&exec)
+            .map_err(|error| CandleError::Msg(error.to_string()))
+    }
+
     fn load_components(
         &self,
         adapters: &[AdapterSpec],
         with_vae_encoder: bool,
+        execution: memory_strategy_2_5::TransformerExecution,
+        cancel: &gen_core::CancelFlag,
     ) -> CResult<Components> {
         if self.split_bundle.is_some() {
-            return self.load_components_split(
-                adapters,
-                with_vae_encoder,
-                memory_strategy_2_5::TransformerExecution::default(),
-                &gen_core::CancelFlag::new(),
-            );
+            return self.load_components_split(adapters, with_vae_encoder, execution, cancel);
         }
         // sc-9545: a packed MLX split-tier subdir (`.../q4` or `.../q8`) is ingested through the
         // remapping VarBuilders in `tier` so the sc-9417 packed-detect seam fires on the real tier
         // weights with no dense staging; the single-bundle dense checkpoint keeps the legacy path below.
         if let Some(paths) = tier::TierPaths::detect(&self.root, self.gemma_override.as_deref()) {
-            return self.load_components_tier(&paths, adapters, with_vae_encoder);
+            return self.load_components_tier(&paths, adapters, with_vae_encoder, execution);
         }
 
         let ltx_file = self.ltx_checkpoint()?;
@@ -406,8 +444,7 @@ impl Pipeline {
             .pp("language_model.model");
 
         let dit_vb = vb_bf16.pp("model.diffusion_model");
-        let mut avdit = AvDiT::new(dit_vb.clone(), &self.av_cfg)?;
-        adapters::install_ltx_adapters(&mut avdit, adapters)?;
+        let avdit = self.build_ltx23_avdit(dit_vb.clone(), adapters, execution)?;
         let te = LtxTextEncoder::new_av(
             gemma_vb,
             vb_bf16.clone(),
@@ -453,7 +490,6 @@ impl Pipeline {
             duration_head: None,
             upsampler: Arc::new(upsampler),
             temporal_upsampler: None,
-            vae_has_encoder: with_vae_encoder,
             audio: Some(AudioChain {
                 decoder: Arc::new(audio_decoder),
                 vocoder: Arc::new(vocoder),
@@ -720,7 +756,6 @@ impl Pipeline {
             duration_head,
             upsampler: Arc::new(upsampler),
             temporal_upsampler,
-            vae_has_encoder: with_vae_encoder,
             audio: Some(AudioChain {
                 decoder: Arc::new(audio_decoder),
                 vocoder: Arc::new(vocoder),
@@ -742,6 +777,7 @@ impl Pipeline {
         paths: &tier::TierPaths,
         adapters: &[AdapterSpec],
         with_vae_encoder: bool,
+        execution: memory_strategy_2_5::TransformerExecution,
     ) -> CResult<Components> {
         // Read + validate the tier's group_size (AC): errors loudly if a tier ever ships a group the
         // packed loaders don't repack at, rather than mis-aligning the MLX→GGML repack.
@@ -764,8 +800,7 @@ impl Pipeline {
         // projection sits at the connector-file root (also reached through that builder).
         let dit_root = dit_vb.pp("model.diffusion_model");
         let conn_root = conn_vb.pp("model.diffusion_model");
-        let mut avdit = AvDiT::new(dit_root.clone(), &self.av_cfg)?;
-        adapters::install_ltx_adapters(&mut avdit, adapters)?;
+        let avdit = self.build_ltx23_avdit(dit_root, adapters, execution)?;
         let te = LtxTextEncoder::new_av(
             gemma_vb,
             conn_root.clone(),
@@ -805,10 +840,433 @@ impl Pipeline {
             duration_head: None,
             upsampler: Arc::new(upsampler),
             temporal_upsampler: None,
-            vae_has_encoder: with_vae_encoder,
             audio: None,
             tokenizer: Arc::new(PromptTokenizer::Gemma3(tokenizer)),
         })
+    }
+
+    /// Phase 1 (staged residency): load ONLY the Gemma text encoder, tokenizer, and (for split
+    /// LTX-2.5) `DurationHead` without allocating `AvDiT` or decoders.
+    fn load_phase1_text_encoder(
+        &self,
+    ) -> CResult<(TextEncoder, PromptTokenizer, Option<DurationHead>)> {
+        if let Some(bundle) = &self.split_bundle {
+            let transformer = bundle
+                .require(LtxComponent::Transformer)
+                .map_err(|e| CandleError::Msg(e.to_string()))?
+                .path();
+            let connector = transformer.with_file_name("connector.safetensors");
+            let converted_tier = tier::Ltx25Tier::detect(&self.root)?;
+            if let Some(tier) = &converted_tier {
+                tier.validate()?;
+            }
+            let (projection_vb, connector_vb) = if converted_tier.is_some() {
+                if !connector.is_file() {
+                    return Err(CandleError::Msg(format!(
+                        "ltx_2_5: converted tier is missing connector.safetensors beside {}",
+                        transformer.display()
+                    )));
+                }
+                let connector_all = tier::ltx25_connector_vb(&connector, DIT_DTYPE, &self.device)?;
+                (
+                    connector_all.clone(),
+                    connector_all.pp("model.diffusion_model"),
+                )
+            } else {
+                let dit_all = candle_gen::mmap_var_builder(
+                    &[transformer.to_path_buf()],
+                    DIT_DTYPE,
+                    &self.device,
+                )?;
+                let dit_root = dit_all.pp("model.diffusion_model");
+                (dit_all, dit_root)
+            };
+            let te = Ltx25TextEncoder::from_bundle_av(
+                bundle,
+                projection_vb,
+                connector_vb,
+                &self.av_cfg,
+                &self.conn_cfg,
+                &self.audio_conn_cfg,
+            )?;
+            let duration_weights = candle_gen::Weights::from_file(
+                bundle
+                    .require(LtxComponent::DurationHead)
+                    .map_err(|e| CandleError::Msg(e.to_string()))?
+                    .path(),
+                &self.device,
+                DType::F32,
+            )?;
+            let duration_head = DurationHead::from_weights(&duration_weights, &self.device)?;
+            let tokenizer = Ltx25Tokenizer::from_packed_te_file(
+                bundle
+                    .require(LtxComponent::TextEncoder)
+                    .map_err(|e| CandleError::Msg(e.to_string()))?
+                    .path(),
+            )?;
+            return Ok((
+                TextEncoder::Gemma4(Box::new(te)),
+                PromptTokenizer::Gemma4(tokenizer),
+                Some(duration_head),
+            ));
+        }
+
+        if let Some(paths) = tier::TierPaths::detect(&self.root, self.gemma_override.as_deref()) {
+            let _group = paths.validate_group_size()?;
+            let conn_vb = paths.connector_vb(DIT_DTYPE, &self.device)?;
+            let gemma_vb = paths.gemma_vb(DIT_DTYPE, &self.device)?;
+            let conn_root = conn_vb.pp("model.diffusion_model");
+            let te = LtxTextEncoder::new_av(
+                gemma_vb,
+                conn_root.clone(),
+                conn_root,
+                &self.gemma_cfg,
+                &self.conn_cfg,
+                &self.audio_conn_cfg,
+            )?;
+            let tok_path = paths.tokenizer_path();
+            let tokenizer = candle_gen::gen_core::__model_input_reader!(
+                tokenizers::Tokenizer::from_file(&tok_path),
+                "candle-gen-ltx::Pipeline::load_phase1_text_encoder/tier_tokenizer",
+                Tokenizer,
+                &tok_path,
+                |actual_path| tokenizers::Tokenizer::from_file(actual_path)
+            )
+            .map_err(|e| CandleError::Msg(format!("ltx tier: load gemma tokenizer: {e}")))?;
+            return Ok((
+                TextEncoder::Gemma3(Box::new(te)),
+                PromptTokenizer::Gemma3(tokenizer),
+                None,
+            ));
+        }
+
+        let ltx_file = self.ltx_checkpoint()?;
+        let gemma_dir = self.gemma_dir()?;
+        let gemma_files = Self::safetensors_in(&gemma_dir)?;
+        let vb_bf16 = candle_gen::mmap_var_builder(&[ltx_file], DIT_DTYPE, &self.device)?;
+        let gemma_vb = candle_gen::mmap_var_builder(&gemma_files, DIT_DTYPE, &self.device)?
+            .pp("language_model.model");
+        let dit_vb = vb_bf16.pp("model.diffusion_model");
+        let te = LtxTextEncoder::new_av(
+            gemma_vb,
+            vb_bf16.clone(),
+            dit_vb,
+            &self.gemma_cfg,
+            &self.conn_cfg,
+            &self.audio_conn_cfg,
+        )?;
+        let tok_path = gemma_dir.join("tokenizer.json");
+        let tokenizer = candle_gen::gen_core::__model_input_reader!(
+            tokenizers::Tokenizer::from_file(&tok_path),
+            "candle-gen-ltx::Pipeline::load_phase1_text_encoder/tokenizer",
+            Tokenizer,
+            &tok_path,
+            |actual_path| tokenizers::Tokenizer::from_file(actual_path)
+        )
+        .map_err(|e| CandleError::Msg(format!("ltx: load gemma tokenizer: {e}")))?;
+        Ok((
+            TextEncoder::Gemma3(Box::new(te)),
+            PromptTokenizer::Gemma3(tokenizer),
+            None,
+        ))
+    }
+
+    /// Phase 1b (staged residency): load ONLY the causal video VAE encoder when the request carries
+    /// image/keyframe/clip conditioning.
+    fn load_phase1_vae_encoder(&self) -> CResult<LtxVideoVae> {
+        if let Some(bundle) = &self.split_bundle {
+            let converted_tier = tier::Ltx25Tier::detect(&self.root)?;
+            if let Some(tier) = &converted_tier {
+                tier.validate()?;
+            }
+            let video_component = ltx25_video_component(self.use_diffusion_decoder);
+            let video = bundle
+                .require(video_component)
+                .map_err(|e| CandleError::Msg(e.to_string()))?
+                .path();
+            let encoder_path = ltx25_encoder_path(&self.root, video_component, video);
+            return if converted_tier.is_some() {
+                let encoder_vb =
+                    tier::ltx25_vae_encoder_vb(&encoder_path, VAE_DTYPE, &self.device)?;
+                Ok(LtxVideoVae::new_encoder_only(
+                    encoder_vb.pp("vae"),
+                    config::LATENT_CHANNELS,
+                    4,
+                )?)
+            } else {
+                let encoder_vb =
+                    candle_gen::mmap_var_builder(&[encoder_path], VAE_DTYPE, &self.device)?;
+                Ok(LtxVideoVae::new_encoder_only(
+                    encoder_vb,
+                    config::LATENT_CHANNELS,
+                    4,
+                )?)
+            };
+        }
+
+        if let Some(paths) = tier::TierPaths::detect(&self.root, self.gemma_override.as_deref()) {
+            let encoder_vb = paths.vae_encoder_vb(VAE_DTYPE, &self.device)?.pp("vae");
+            return Ok(LtxVideoVae::new_encoder_only(
+                encoder_vb,
+                config::LATENT_CHANNELS,
+                4,
+            )?);
+        }
+
+        let ltx_file = self.ltx_checkpoint()?;
+        let vb_f32 = candle_gen::mmap_var_builder(&[ltx_file], VAE_DTYPE, &self.device)?;
+        Ok(LtxVideoVae::new_encoder_only(
+            vb_f32.pp("vae"),
+            config::LATENT_CHANNELS,
+            4,
+        )?)
+    }
+
+    /// Phase 2 (staged residency): load `AvDiT` (resident or block-streamed), learned upsamplers,
+    /// and the tiny per-channel VAE statistics surface (no Gemma TE, no full VAE encoder/decoder).
+    fn load_phase2_denoiser(
+        &self,
+        adapters: &[AdapterSpec],
+        execution: memory_strategy_2_5::TransformerExecution,
+        cancel: &gen_core::CancelFlag,
+    ) -> CResult<(AvDiT, LatentUpsampler, Option<LatentUpsampler>, LtxVideoVae)> {
+        if let Some(bundle) = &self.split_bundle {
+            let transformer = bundle
+                .require(LtxComponent::Transformer)
+                .map_err(|e| CandleError::Msg(e.to_string()))?
+                .path();
+            let converted_tier = tier::Ltx25Tier::detect(&self.root)?;
+            if let Some(tier) = &converted_tier {
+                tier.validate()?;
+            }
+            let dit_vb = if converted_tier.is_some() {
+                tier::ltx25_transformer_vb(transformer, DIT_DTYPE, &self.device)?
+                    .pp("model.diffusion_model")
+            } else {
+                candle_gen::mmap_var_builder(&[transformer.to_path_buf()], DIT_DTYPE, &self.device)?
+                    .pp("model.diffusion_model")
+            };
+            let advanced_source = if matches!(
+                self.quant_mode,
+                Ltx25QuantMode::Int8ConvRot | Ltx25QuantMode::Nvfp4
+            ) {
+                Some(advanced_quant::AdvancedQuantSource::open(
+                    transformer,
+                    self.quant_mode,
+                    &self.device,
+                )?)
+            } else {
+                None
+            };
+            let mut avdit = if execution.is_streamed() {
+                let stream = LtxBlockStream::new_with_advanced(
+                    dit_vb.clone(),
+                    self.av_cfg.clone(),
+                    adapters,
+                    advanced_source.clone(),
+                )?;
+                advanced_quant::with_advanced_source(advanced_source, || {
+                    AvDiT::new_block_streamed(dit_vb.clone(), &self.av_cfg, stream)
+                })?
+            } else {
+                advanced_quant::with_advanced_source(advanced_source, || {
+                    AvDiT::new(dit_vb.clone(), &self.av_cfg)
+                })?
+            };
+            if self.transformer_variant.is_dev() {
+                drop(dit_vb);
+                adapters::install_ltx25_dev_adapters(&mut avdit, adapters, cancel)?;
+            } else {
+                adapters::install_ltx25_adapters(&mut avdit, adapters)?;
+            }
+            if let Some(chunk) = execution.attention_chunk_size {
+                avdit.set_attention_budget(chunk as usize);
+            }
+            if let Some(window) = execution.transformer_window_size {
+                avdit.set_transformer_window(window as usize)?;
+            }
+            let upsampler = LatentUpsampler::from_checkpoint(
+                bundle
+                    .require(LtxComponent::SpatialUpsampler)
+                    .map_err(|e| CandleError::Msg(e.to_string()))?
+                    .path(),
+                VAE_DTYPE,
+                &self.device,
+            )?;
+            let temporal_upsampler = Some(LatentUpsampler::from_checkpoint(
+                bundle
+                    .require(LtxComponent::TemporalUpsampler)
+                    .map_err(|e| CandleError::Msg(e.to_string()))?
+                    .path(),
+                VAE_DTYPE,
+                &self.device,
+            )?);
+            let video_component = ltx25_video_component(self.use_diffusion_decoder);
+            let video = bundle
+                .require(video_component)
+                .map_err(|e| CandleError::Msg(e.to_string()))?
+                .path();
+            let stats_vae = if converted_tier.is_some() {
+                if self.use_diffusion_decoder {
+                    let (_, stats_vb) = tier::ltx25_diff_vae_vb(video, VAE_DTYPE, &self.device)?;
+                    LtxVideoVae::new_statistics_only(stats_vb, config::LATENT_CHANNELS, 4)?
+                } else {
+                    let decoder_vb =
+                        tier::ltx25_vae_decoder_vb(video, VAE_DTYPE, &self.device)?.pp("vae");
+                    LtxVideoVae::new_statistics_only(decoder_vb, config::LATENT_CHANNELS, 4)?
+                }
+            } else {
+                let video_vb =
+                    candle_gen::mmap_var_builder(&[video.to_path_buf()], VAE_DTYPE, &self.device)?;
+                LtxVideoVae::new_statistics_only(video_vb, config::LATENT_CHANNELS, 4)?
+            };
+            return Ok((avdit, upsampler, temporal_upsampler, stats_vae));
+        }
+
+        if let Some(paths) = tier::TierPaths::detect(&self.root, self.gemma_override.as_deref()) {
+            let _group = paths.validate_group_size()?;
+            let dit_vb = paths.dit_vb(DIT_DTYPE, &self.device)?;
+            let vae_vb = paths.vae_vb(VAE_DTYPE, &self.device)?;
+            let upsampler_file = if self.upsampler_override.is_some() {
+                self.upsampler_file()?
+            } else {
+                paths.upsampler_file()?
+            };
+            let avdit =
+                self.build_ltx23_avdit(dit_vb.pp("model.diffusion_model"), adapters, execution)?;
+            let upsampler =
+                LatentUpsampler::from_checkpoint(&upsampler_file, VAE_DTYPE, &self.device)?;
+            let stats_vae =
+                LtxVideoVae::new_statistics_only(vae_vb.pp("vae"), config::LATENT_CHANNELS, 4)?;
+            return Ok((avdit, upsampler, None, stats_vae));
+        }
+
+        let ltx_file = self.ltx_checkpoint()?;
+        let vb_bf16 =
+            candle_gen::mmap_var_builder(std::slice::from_ref(&ltx_file), DIT_DTYPE, &self.device)?;
+        let vb_f32 = candle_gen::mmap_var_builder(&[ltx_file], VAE_DTYPE, &self.device)?;
+        let upsampler_file = self.upsampler_file()?;
+        let avdit =
+            self.build_ltx23_avdit(vb_bf16.pp("model.diffusion_model"), adapters, execution)?;
+        let upsampler = LatentUpsampler::from_checkpoint(&upsampler_file, VAE_DTYPE, &self.device)?;
+        let stats_vae =
+            LtxVideoVae::new_statistics_only(vb_f32.pp("vae"), config::LATENT_CHANNELS, 4)?;
+        Ok((avdit, upsampler, None, stats_vae))
+    }
+
+    /// Phase 3 (staged residency): load ONLY the video decoder (conv VAE or DiffVAE) and optional
+    /// audio decode chain after `AvDiT` has been dropped.
+    fn load_phase3_decoders(
+        &self,
+    ) -> CResult<(
+        Option<LtxVideoVae>,
+        Option<NaDiffusionDecoder>,
+        Option<AudioChain>,
+    )> {
+        if let Some(bundle) = &self.split_bundle {
+            let converted_tier = tier::Ltx25Tier::detect(&self.root)?;
+            if let Some(tier) = &converted_tier {
+                tier.validate()?;
+            }
+            let diff_vae_quant = converted_tier.as_ref().and_then(tier::Ltx25Tier::quant);
+            let video_component = ltx25_video_component(self.use_diffusion_decoder);
+            let video = bundle
+                .require(video_component)
+                .map_err(|e| CandleError::Msg(e.to_string()))?
+                .path();
+            let audio = bundle
+                .require(LtxComponent::AudioVae)
+                .map_err(|e| CandleError::Msg(e.to_string()))?
+                .path();
+            let (vae, diffusion_decoder) = if self.use_diffusion_decoder {
+                let component = bundle
+                    .require(LtxComponent::DiffusionVideoVae)
+                    .map_err(|e| CandleError::Msg(e.to_string()))?;
+                let cfg = NaDiffusionDecoderConfig::from_embedded_vae(
+                    component
+                        .config()
+                        .map_err(|e| CandleError::Msg(e.to_string()))?,
+                )?;
+                let (body_vb, stats_vb) = if converted_tier.is_some() {
+                    tier::ltx25_diff_vae_vb(video, VAE_DTYPE, &self.device)?
+                } else {
+                    let diff_vb = candle_gen::mmap_var_builder(
+                        &[component.path().to_path_buf()],
+                        VAE_DTYPE,
+                        &self.device,
+                    )?;
+                    (diff_vb.pp("decoder"), diff_vb)
+                };
+                (
+                    None,
+                    Some(NaDiffusionDecoder::load_quantized(
+                        body_vb,
+                        stats_vb,
+                        &cfg,
+                        diff_vae_quant,
+                    )?),
+                )
+            } else {
+                let decoder_vb = if converted_tier.is_some() {
+                    tier::ltx25_vae_decoder_vb(video, VAE_DTYPE, &self.device)?.pp("vae")
+                } else {
+                    candle_gen::mmap_var_builder(&[video.to_path_buf()], VAE_DTYPE, &self.device)?
+                };
+                (
+                    Some(LtxVideoVae::new(decoder_vb, config::LATENT_CHANNELS, 4)?),
+                    None,
+                )
+            };
+            let (audio_vb, vocoder_vb) = if converted_tier.is_some() {
+                let vocoder_path = audio.with_file_name("vocoder.safetensors");
+                if !vocoder_path.is_file() {
+                    return Err(CandleError::Msg(format!(
+                        "ltx_2_5: converted tier is missing vocoder.safetensors beside {}",
+                        audio.display()
+                    )));
+                }
+                (
+                    tier::ltx25_audio_vae_vb(audio, VAE_DTYPE, &self.device)?,
+                    tier::ltx25_vocoder_vb(&vocoder_path, VAE_DTYPE, &self.device)?,
+                )
+            } else {
+                let audio_vb =
+                    candle_gen::mmap_var_builder(&[audio.to_path_buf()], VAE_DTYPE, &self.device)?;
+                (audio_vb.clone(), audio_vb)
+            };
+            let audio_decoder = AudioDecoder::load(&audio_vb.pp("audio_vae"), &self.audio_vae_cfg)?;
+            let vocoder = LtxVocoder::load(vocoder_vb, &self.device, &self.vocoder_cfg)?;
+            return Ok((
+                vae,
+                diffusion_decoder,
+                Some(AudioChain {
+                    decoder: Arc::new(audio_decoder),
+                    vocoder: Arc::new(vocoder),
+                    sample_rate: self.vocoder_cfg.final_sample_rate() as u32,
+                }),
+            ));
+        }
+
+        if let Some(paths) = tier::TierPaths::detect(&self.root, self.gemma_override.as_deref()) {
+            let vae_vb = paths.vae_vb(VAE_DTYPE, &self.device)?;
+            let vae = LtxVideoVae::new(vae_vb.pp("vae"), config::LATENT_CHANNELS, 4)?;
+            return Ok((Some(vae), None, None));
+        }
+
+        let ltx_file = self.ltx_checkpoint()?;
+        let vb_f32 = candle_gen::mmap_var_builder(&[ltx_file], VAE_DTYPE, &self.device)?;
+        let vae = LtxVideoVae::new(vb_f32.pp("vae"), config::LATENT_CHANNELS, 4)?;
+        let audio_decoder = AudioDecoder::load(&vb_f32.pp("audio_vae"), &self.audio_vae_cfg)?;
+        let vocoder = LtxVocoder::load(vb_f32, &self.device, &self.vocoder_cfg)?;
+        Ok((
+            Some(vae),
+            None,
+            Some(AudioChain {
+                decoder: Arc::new(audio_decoder),
+                vocoder: Arc::new(vocoder),
+                sample_rate: self.vocoder_cfg.final_sample_rate() as u32,
+            }),
+        ))
     }
 
     /// Tokenize `prompt` with the Gemma tokenizer (exactly one leading BOS, right-truncate then
@@ -991,22 +1449,40 @@ impl Pipeline {
         Ok(out)
     }
 
-    /// The split LTX-2.5 DFR execution branch.  It deliberately consumes the ordinary provider's
-    /// already-materialised Gemma contexts, VAE conditioning latents, DiT, and learned upsamplers;
-    /// there is no second loader or helper-only sampler path.
-    #[allow(clippy::too_many_arguments)]
-    fn render_dfr(
+    fn encode_dfr_keyframes(
         &self,
         req: &GenerationRequest,
-        comps: &Components,
+        vae: &LtxVideoVae,
+        geometry_t: usize,
+    ) -> CResult<Vec<dfr::DfrStageKeyframe>> {
+        let stage1 = self.build_keyframes(req, vae, geometry_t, req.width / 2, req.height / 2)?;
+        let stage2 = self.build_keyframes(req, vae, geometry_t, req.width, req.height)?;
+        if stage1.len() != stage2.len()
+            || stage1
+                .iter()
+                .zip(&stage2)
+                .any(|(left, right)| left.frame_idx != right.frame_idx)
+        {
+            return Err(CandleError::Msg(
+                "ltx_2_5_distilled: DFR keyframe encodes disagree between stages".into(),
+            ));
+        }
+        Ok(stage1
+            .into_iter()
+            .zip(stage2)
+            .map(|(low, full)| dfr::DfrStageKeyframe {
+                stage1: low.latent,
+                stage2: full.latent,
+                frame_idx: low.frame_idx,
+                strength: low.strength,
+            })
+            .collect())
+    }
+
+    fn resolve_dfr_canvas(
+        req: &GenerationRequest,
         frames: u32,
-        fps: u32,
-        seed: u64,
-        video_ctx: &Tensor,
-        audio_ctx: &Tensor,
-        negative_context: Option<(&Tensor, &Tensor)>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> CResult<(Vec<Image>, u32, Option<AudioTrack>)> {
+    ) -> CResult<(i64, Vec<i64>, pipeline::TwoStageGeometry)> {
         let (canvas_frames, _, mut keyframe_positions) =
             gen_core_ltx::ltx_dfr::resolve_canvas(frames as i64, config::TEMPORAL_SCALE as i64)
                 .map_err(|e| CandleError::Msg(e.to_string()))?;
@@ -1025,38 +1501,38 @@ impl Pipeline {
             keyframe_positions.dedup();
         }
         let geometry = pipeline::two_stage_geometry(canvas_frames as u32, req.width, req.height);
+        Ok((canvas_frames, keyframe_positions, geometry))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_dfr_latents(
+        &self,
+        req: &GenerationRequest,
+        avdit: &AvDiT,
+        stats_vae: &LtxVideoVae,
+        upsampler: &LatentUpsampler,
+        temporal_upsampler: Option<&LatentUpsampler>,
+        frames: u32,
+        fps: u32,
+        seed: u64,
+        canvas_frames: i64,
+        keyframe_positions: &[i64],
+        geometry: pipeline::TwoStageGeometry,
+        image_keyframes: &[dfr::DfrStageKeyframe],
+        video_ctx: &Tensor,
+        audio_ctx: &Tensor,
+        negative_context: Option<(&Tensor, &Tensor)>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<dfr::DfrOutput> {
         let audio_frames = compute_audio_frames(canvas_frames as usize, fps as f64).max(1);
         let audio_grid = rope::create_audio_position_grid(audio_frames, &self.device)?;
-        let stage1 =
-            self.build_keyframes(req, &comps.vae, geometry.t, req.width / 2, req.height / 2)?;
-        let stage2 = self.build_keyframes(req, &comps.vae, geometry.t, req.width, req.height)?;
-        if stage1.len() != stage2.len()
-            || stage1
-                .iter()
-                .zip(&stage2)
-                .any(|(left, right)| left.frame_idx != right.frame_idx)
-        {
-            return Err(CandleError::Msg(
-                "ltx_2_5_distilled: DFR keyframe encodes disagree between stages".into(),
-            ));
-        }
-        let image_keyframes: Vec<dfr::DfrStageKeyframe> = stage1
-            .into_iter()
-            .zip(stage2)
-            .map(|(low, full)| dfr::DfrStageKeyframe {
-                stage1: low.latent,
-                stage2: full.latent,
-                frame_idx: low.frame_idx,
-                strength: low.strength,
-            })
-            .collect();
-        let temporal = comps.temporal_upsampler.as_deref().ok_or_else(|| {
+        let temporal = temporal_upsampler.ok_or_else(|| {
             CandleError::Msg("ltx_2_5_distilled: DFR requires the temporal latent upsampler".into())
         })?;
         let parts = dfr::DfrComponents {
-            dit: &comps.avdit,
-            vae: &comps.vae,
-            spatial_upsampler: &comps.upsampler,
+            dit: avdit,
+            vae: stats_vae,
+            spatial_upsampler: upsampler,
             temporal_upsampler: Some(temporal),
             video_ctx,
             audio_ctx,
@@ -1069,7 +1545,7 @@ impl Pipeline {
         let dfr_req = dfr::DfrRequest {
             canvas_frames,
             requested_frames: frames as i64,
-            keyframe_positions: &keyframe_positions,
+            keyframe_positions,
             geometry,
             fps: fps as f32,
             seed,
@@ -1080,145 +1556,133 @@ impl Pipeline {
                 .and_then(|ltx| ltx.temporal_upsample_rounds)
                 .unwrap_or(0),
             detailing_downscale: None,
-            video_keyframes: &image_keyframes,
+            video_keyframes: image_keyframes,
         };
-        let output = dfr::generate_dfr_av_latents(&parts, &dfr_req, &req.cancel, on_progress)?;
+        dfr::generate_dfr_av_latents(&parts, &dfr_req, &req.cancel, on_progress)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_av_outputs(
+        &self,
+        req: &GenerationRequest,
+        seed: u64,
+        vlat: &Tensor,
+        alat: &Tensor,
+        vae: Option<&LtxVideoVae>,
+        diffusion_decoder: Option<&NaDiffusionDecoder>,
+        audio: Option<&AudioChain>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<(Vec<Image>, Option<AudioTrack>)> {
         on_progress(Progress::Decoding);
-        let decoded = match &comps.diffusion_decoder {
-            Some(decoder) => decoder.decode_budgeted_seeded(
-                &output.video_latent,
-                seed.wrapping_add(4),
-                DEFAULT_DIFFVAE_MODE,
-            )?,
-            None => match self.selected_decode_cap(req)? {
-                Some((edge, overlap)) => comps.vae.decode_budgeted_with_spatial_cap(
-                    &output.video_latent,
-                    edge,
-                    overlap,
-                )?,
-                None => comps.vae.decode_budgeted(&output.video_latent)?,
-            },
+        // sc-7076 — memory-bounded + catchable VAE decode (budgeted tiling), replacing the single-pass
+        // full-video decode that OOMs the worker on large/long outputs.
+        let decoded = match diffusion_decoder {
+            // The explicit `diffusion_video_vae` LoadSpec component is an alternate decoder, not a
+            // second denoise route.  It consumes the same final normalized latent as the conv VAE.
+            Some(decoder) => {
+                decoder.decode_budgeted_seeded(vlat, seed.wrapping_add(4), DEFAULT_DIFFVAE_MODE)?
+            }
+            None => {
+                let vae = vae.ok_or_else(|| {
+                    CandleError::Msg("ltx: video VAE decoder unavailable for decode".into())
+                })?;
+                match self.selected_decode_cap(req)? {
+                    Some((edge, overlap)) => {
+                        vae.decode_budgeted_with_spatial_cap(vlat, edge, overlap)?
+                    }
+                    None => vae.decode_budgeted(vlat)?,
+                }
+            }
         };
         let images = pipeline::frames_to_images(&decoded)?;
-        let audio = match &comps.audio {
+        // Audio decode only when the audio chain is loaded (the dense bundle); the packed MLX tier is
+        // video-only (sc-9545) — its audio VAE/vocoder are a separate ingestion slice.
+        let audio = match audio {
             Some(chain) => Some(pipeline::decode_audio_track(
                 &chain.decoder,
                 &chain.vocoder,
-                &output.audio_latent,
+                alat,
                 chain.sample_rate,
             )?),
             None => None,
         };
-        Ok((images, output.playback_fps.round() as u32, audio))
+        Ok((images, audio))
     }
 
-    fn render(
+    /// The split LTX-2.5 DFR execution branch.  It deliberately consumes the ordinary provider's
+    /// already-materialised Gemma contexts, VAE conditioning latents, DiT, and learned upsamplers;
+    /// there is no second loader or helper-only sampler path.
+    #[allow(clippy::too_many_arguments)]
+    fn render_dfr(
         &self,
         req: &GenerationRequest,
         comps: &Components,
+        frames: u32,
+        fps: u32,
+        seed: u64,
+        video_ctx: &Tensor,
+        audio_ctx: &Tensor,
+        negative_context: Option<(&Tensor, &Tensor)>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32, Option<AudioTrack>)> {
-        candle_gen::execution::policy(
-            "ltx_pipeline",
-            serde_json::json!({
-                "transformer": format!("{:?}", self.transformer_variant),
-                "diffusion_decoder": comps.diffusion_decoder.is_some(),
-                "attention_budget": comps.avdit.attention_budget(),
-                "block_plan": format!("{:?}", comps.avdit.block_plan())
-            }),
-        );
-        let fps = req.fps.unwrap_or(DEFAULT_FPS);
-        let seed = req.seed.unwrap_or_else(gen_core::default_seed);
-        let mut orchestration = pipeline::TwoStageOrchestration::new(seed);
-        // Every render begins at stage one with adapter pass zero.  A dev transformer therefore
-        // runs raw stage one; the incoming distilled rank-450 adapter contract remains selected at
-        // pass one only when the shared stage-two refinement begins.
-
-        // Text encode → video (1,256,4096) + audio (1,256,2048) contexts (one Gemma pass).
-        let (input_ids, mask01) = self.tokenize(&comps.tokenizer, &req.prompt)?;
-        let (video_ctx, audio_ctx, negative_context) = candle_gen::gen_core::with_prompt_encoding(
-            on_progress,
-            || -> std::result::Result<_, candle_gen::CandleError> {
-                let (video_ctx, audio_ctx) = comps.te.encode_both(&input_ids, &mask01)?;
-                let negative_context = if self.transformer_variant.is_dev() {
-                    // Empty negative text is the official unconditional conditioning when a caller omits
-                    // `negative_prompt`; it still takes a real Gemma pass, never aliases the positive stack.
-                    let negative_prompt = req.negative_prompt.as_deref().unwrap_or("");
-                    let (negative_ids, negative_mask) =
-                        self.tokenize(&comps.tokenizer, negative_prompt)?;
-                    Some(comps.te.encode_both(&negative_ids, &negative_mask)?)
-                } else {
-                    None
-                };
-                Ok((video_ctx, audio_ctx, negative_context))
-            },
-        )?;
-        let mut predict = || -> gen_core::Result<f32> {
-            let head = comps.duration_head.as_ref().ok_or_else(|| {
-                gen_core::Error::Unsupported(
-                    "ltx_2_5_distilled: auto_duration requires the DurationHead component".into(),
-                )
-            })?;
-            head.predict_seconds(Some(&video_ctx), Some(&audio_ctx))
-                .map_err(|e| gen_core::Error::Msg(e.to_string()))
-        };
-        let ltx = req.extensions.ltx.as_ref();
-        let frames = gen_core_ltx::duration_head::resolve_request_num_frames(
-            req.frames,
-            ltx.and_then(|ext| ext.auto_duration),
-            fps as f32,
-            config::TEMPORAL_SCALE as u32,
-            &mut predict,
-        )?
-        .unwrap_or(DEFAULT_FRAMES);
-        let family = if self.split_bundle.is_some() {
-            gen_core_ltx::LtxModelFamily::Ltx25
-        } else {
-            gen_core_ltx::LtxModelFamily::Ltx23
-        };
-        let _render_plan = drivers::render_plan_for_request(
-            family,
-            self.transformer_variant,
+        let (canvas_frames, keyframe_positions, geometry) = Self::resolve_dfr_canvas(req, frames)?;
+        let image_keyframes = self.encode_dfr_keyframes(req, &comps.vae, geometry.t)?;
+        let output = self.denoise_dfr_latents(
             req,
+            &comps.avdit,
+            &comps.vae,
+            &comps.upsampler,
+            comps.temporal_upsampler.as_deref(),
             frames,
-            fps as f32,
-            comps.temporal_upsampler.is_some(),
+            fps,
+            seed,
+            canvas_frames,
+            &keyframe_positions,
+            geometry,
+            &image_keyframes,
+            video_ctx,
+            audio_ctx,
+            negative_context,
+            on_progress,
         )?;
-        let uses_dfr = ltx
-            .and_then(|ext| ext.num_generated_keyframes)
-            .is_some_and(|count| count > 0)
-            || ltx
-                .and_then(|ext| ext.temporal_upsample_rounds)
-                .is_some_and(|rounds| rounds > 0);
-        if uses_dfr {
-            return self.render_dfr(
-                req,
-                comps,
-                frames,
-                fps,
-                seed,
-                &video_ctx,
-                &audio_ctx,
-                negative_context
-                    .as_ref()
-                    .map(|(video, audio)| (video, audio)),
-                on_progress,
-            );
-        }
+        let (images, audio) = self.decode_av_outputs(
+            req,
+            seed,
+            &output.video_latent,
+            &output.audio_latent,
+            Some(&comps.vae),
+            comps.diffusion_decoder.as_deref(),
+            comps.audio.as_ref(),
+            on_progress,
+        )?;
+        Ok((images, output.playback_fps.round() as u32, audio))
+    }
 
-        // Stage one lives on the half-resolution grid; the learned upsampler is
-        // the only bridge to the full-resolution stage-two grid.
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_two_stage_latents(
+        &self,
+        req: &GenerationRequest,
+        avdit: &AvDiT,
+        stats_vae: &LtxVideoVae,
+        upsampler: &LatentUpsampler,
+        frames: u32,
+        fps: u32,
+        seed: u64,
+        video_ctx: &Tensor,
+        audio_ctx: &Tensor,
+        negative_context: Option<(&Tensor, &Tensor)>,
+        keyframes: &[EncodedKeyframe],
+        stage2_keyframes: &[EncodedKeyframe],
+        clips: &[EncodedClip],
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<(Tensor, Tensor)> {
+        let mut orchestration = pipeline::TwoStageOrchestration::new(seed);
         let geometry = pipeline::two_stage_geometry(frames, req.width, req.height);
         let (t_lat, h_lat, w_lat) = (geometry.t, geometry.h1, geometry.w1);
         let af = compute_audio_frames(frames as usize, fps as f64).max(1);
         let video_grid = rope::create_position_grid(t_lat, h_lat, w_lat, fps as f32, &self.device)?;
         let audio_grid = rope::create_audio_position_grid(af, &self.device)?;
 
-        let keyframes =
-            self.build_keyframes(req, &comps.vae, t_lat, req.width / 2, req.height / 2)?;
-        let stage2_keyframes =
-            self.build_keyframes(req, &comps.vae, geometry.t, req.width, req.height)?;
-        let clips = self.build_clips(req, &comps.vae, t_lat, req.width / 2, req.height / 2)?;
         let (stage_seeds, stage1_scales) =
             orchestration.stage1_setup(!keyframes.is_empty(), !clips.is_empty());
         let vnoise =
@@ -1238,13 +1702,6 @@ impl Pipeline {
             ));
         }
 
-        // Unified curated sampling over the JOINT video+audio streams (epic 7114 P4, sc-7125). LTX is
-        // distilled rectified-flow with the fixed `STAGE1_SIGMAS` schedule, so per decision 3b it exposes
-        // the SAMPLER axis but NO scheduler axis (the baked σ schedule is the native default). The
-        // default `euler` reproduces the legacy per-stream `to_denoised`→`euler_step` loop exactly (the
-        // FLOW `x0 = x − σ·v` recombine + euler == the native scheduler), the N1 no-op. Both streams are
-        // velocity-prediction (`Sigma` convention); the AvDiT couples them via cross-modal attention each
-        // forward, so the per-step model eval (flatten → AvDiT → unflatten) lives inside the closure.
         let stage1_plan = ExecutionPlan::for_variant(self.transformer_variant);
         let stage1_steps = stage1_plan.transitions() as u32;
         let total_steps = stage1_steps + STAGE2_SIGMAS.len() as u32 - 1;
@@ -1271,7 +1728,7 @@ impl Pipeline {
                     .noised(&vnoise, stage1_plan.sigmas[0])?;
                 conditioning::VideoTokenState::from_i2v(&i2v, &video_grid)?
             };
-            for clip in &clips {
+            for clip in clips {
                 state = conditioning::append_keyframe_clip(
                     &state,
                     &clip.latent,
@@ -1280,12 +1737,11 @@ impl Pipeline {
                     fps as f32,
                 )?;
             }
-            let (negative_video_ctx, negative_audio_ctx) =
-                negative_context.as_ref().ok_or_else(|| {
-                    CandleError::Msg(
-                        "ltx_2_5: dev transformer is missing its negative-text conditioning".into(),
-                    )
-                })?;
+            let (negative_video_ctx, negative_audio_ctx) = negative_context.ok_or_else(|| {
+                CandleError::Msg(
+                    "ltx_2_5: dev transformer is missing its negative-text conditioning".into(),
+                )
+            })?;
             let mut stage1_forward = || Ok(());
             let stage1_stg_blocks: Vec<usize> = stage1_plan
                 .stg_blocks
@@ -1293,11 +1749,11 @@ impl Pipeline {
                 .map(|&block| block as usize)
                 .collect();
             let (state, audio) = pipeline::denoise_av_dev_conditioned_with_scales(
-                &comps.avdit,
+                avdit,
                 &state,
                 &anoise,
-                &video_ctx,
-                &audio_ctx,
+                video_ctx,
+                audio_ctx,
                 negative_video_ctx,
                 negative_audio_ctx,
                 af,
@@ -1333,7 +1789,7 @@ impl Pipeline {
                     .noised(&vnoise, STAGE1_SIGMAS[0])?;
                 conditioning::VideoTokenState::from_i2v(&i2v, &video_grid)?
             };
-            for clip in &clips {
+            for clip in clips {
                 state = conditioning::append_keyframe_clip(
                     &state,
                     &clip.latent,
@@ -1344,11 +1800,11 @@ impl Pipeline {
             }
             let mut stage1_forward = || Ok(());
             let (state, audio) = pipeline::denoise_av_conditioned_with_scales(
-                &comps.avdit,
+                avdit,
                 &state,
                 &anoise,
-                &video_ctx,
-                &audio_ctx,
+                video_ctx,
+                audio_ctx,
                 af,
                 &audio_grid,
                 &STAGE1_SIGMAS,
@@ -1365,7 +1821,7 @@ impl Pipeline {
         } else {
             let stage1_video_request = pipeline::flatten_latent(&vnoise)?;
             let stage1_audio_request = pipeline::flatten_audio_latent(&anoise)?;
-            let stage1_rope = comps.avdit.prepare_rope(
+            let stage1_rope = avdit.prepare_rope(
                 &stage1_video_request,
                 &stage1_audio_request,
                 &video_grid,
@@ -1384,12 +1840,12 @@ impl Pipeline {
                 |av, sigma| -> CResult<AvLatents> {
                     let vflat = pipeline::flatten_latent(&av.video)?;
                     let aflat = pipeline::flatten_audio_latent(&av.audio)?;
-                    let (vvel, avel) = comps.avdit.forward_prepared(
+                    let (vvel, avel) = avdit.forward_prepared(
                         &vflat,
                         &aflat,
                         sigma as f64,
-                        &video_ctx,
-                        &audio_ctx,
+                        video_ctx,
+                        audio_ctx,
                         &video_grid,
                         &audio_grid,
                         &stage1_rope,
@@ -1409,10 +1865,6 @@ impl Pipeline {
             (out.video, out.audio)
         };
 
-        // The denoised half-resolution latent enters the learned upsampler in
-        // VAE space, then returns to DiT-normalized space before fresh stage-two
-        // video/audio re-noise. Guard both boundaries with explicit `StreamTransition`
-        // contracts (`PIPE-4`) alongside `TwoStageOrchestration`.
         let v_upsample_tr = pipeline::stage2_video_upsample_transition(384 * 1024 * 1024)?;
         let v_renoise_tr = pipeline::stage2_stream_renoise_transition(
             candle_gen::driver::StreamId::Video,
@@ -1432,10 +1884,8 @@ impl Pipeline {
                         source: candle_gen::gen_core::EstimateSource::EndpointEvaluation,
                     },
                     |clean| {
-                        Ok(comps.vae.normalize_latents(
-                            &comps
-                                .upsampler
-                                .forward(&comps.vae.denormalize_latents(&clean)?)?,
+                        Ok(stats_vae.normalize_latents(
+                            &upsampler.forward(&stats_vae.denormalize_latents(&clean)?)?,
                         )?)
                     },
                 )?
@@ -1511,7 +1961,7 @@ impl Pipeline {
         let stage2 = if stage2_keyframes.is_empty() {
             let stage2_video_request = pipeline::flatten_latent(&stage2_initial.video)?;
             let stage2_audio_request = pipeline::flatten_audio_latent(&stage2_initial.audio)?;
-            let stage2_rope = comps.avdit.prepare_rope(
+            let stage2_rope = avdit.prepare_rope(
                 &stage2_video_request,
                 &stage2_audio_request,
                 &stage2_grid,
@@ -1528,12 +1978,12 @@ impl Pipeline {
                     orchestration.stage2_forward(|| {
                         let vflat = pipeline::flatten_latent(&av.video)?;
                         let aflat = pipeline::flatten_audio_latent(&av.audio)?;
-                        let (vvel, avel) = comps.avdit.forward_prepared(
+                        let (vvel, avel) = avdit.forward_prepared(
                             &vflat,
                             &aflat,
                             sigma as f64,
-                            &video_ctx,
-                            &audio_ctx,
+                            video_ctx,
+                            audio_ctx,
                             &stage2_grid,
                             &audio_grid,
                             &stage2_rope,
@@ -1555,9 +2005,6 @@ impl Pipeline {
                 },
             )?
         } else {
-            // FLF/I2V keys are encoded at both grids. Clips deliberately stop at
-            // stage one: their appended-token positions are half-resolution IC-LoRA
-            // controls, while stage two conditions only its target video tokens.
             let borrowed = stage2_keyframes
                 .iter()
                 .map(|keyframe| conditioning::Keyframe {
@@ -1577,11 +2024,11 @@ impl Pipeline {
                     .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))
             };
             let (state, audio) = pipeline::denoise_av_conditioned_with_scales(
-                &comps.avdit,
+                avdit,
                 &state,
                 &stage2_initial.audio,
-                &video_ctx,
-                &audio_ctx,
+                video_ctx,
+                audio_ctx,
                 af,
                 &audio_grid,
                 &STAGE2_SIGMAS,
@@ -1601,38 +2048,365 @@ impl Pipeline {
                 audio,
             }
         };
-        let (vlat, alat) = (stage2.video, stage2.audio);
+        Ok((stage2.video, stage2.audio))
+    }
 
-        on_progress(Progress::Decoding);
-        // sc-7076 — memory-bounded + catchable VAE decode (budgeted tiling), replacing the single-pass
-        // full-video decode that OOMs the worker on large/long outputs.
-        let decoded = match &comps.diffusion_decoder {
-            // The explicit `diffusion_video_vae` LoadSpec component is an alternate decoder, not a
-            // second denoise route.  It consumes the same final normalized latent as the conv VAE.
-            Some(decoder) => {
-                decoder.decode_budgeted_seeded(&vlat, seed.wrapping_add(4), DEFAULT_DIFFVAE_MODE)?
-            }
-            None => match self.selected_decode_cap(req)? {
-                Some((edge, overlap)) => comps
-                    .vae
-                    .decode_budgeted_with_spatial_cap(&vlat, edge, overlap)?,
-                None => comps.vae.decode_budgeted(&vlat)?,
+    fn render(
+        &self,
+        req: &GenerationRequest,
+        comps: &Components,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<(Vec<Image>, u32, Option<AudioTrack>)> {
+        candle_gen::execution::policy(
+            "ltx_pipeline",
+            serde_json::json!({
+                "transformer": format!("{:?}", self.transformer_variant),
+                "diffusion_decoder": comps.diffusion_decoder.is_some(),
+                "attention_budget": comps.avdit.attention_budget(),
+                "block_plan": format!("{:?}", comps.avdit.block_plan()),
+                "staged_residency": false
+            }),
+        );
+        let fps = req.fps.unwrap_or(DEFAULT_FPS);
+        let seed = req.seed.unwrap_or_else(gen_core::default_seed);
+        // Text encode → video (1,256,4096) + audio (1,256,2048) contexts (one Gemma pass).
+        let (input_ids, mask01) = self.tokenize(&comps.tokenizer, &req.prompt)?;
+        let (video_ctx, audio_ctx, negative_context) = candle_gen::gen_core::with_prompt_encoding(
+            on_progress,
+            || -> std::result::Result<_, candle_gen::CandleError> {
+                let (video_ctx, audio_ctx) = comps.te.encode_both(&input_ids, &mask01)?;
+                let negative_context = if self.transformer_variant.is_dev() {
+                    let negative_prompt = req.negative_prompt.as_deref().unwrap_or("");
+                    let (negative_ids, negative_mask) =
+                        self.tokenize(&comps.tokenizer, negative_prompt)?;
+                    Some(comps.te.encode_both(&negative_ids, &negative_mask)?)
+                } else {
+                    None
+                };
+                Ok((video_ctx, audio_ctx, negative_context))
             },
+        )?;
+        let mut predict = || -> gen_core::Result<f32> {
+            let head = comps.duration_head.as_ref().ok_or_else(|| {
+                gen_core::Error::Unsupported(
+                    "ltx_2_5_distilled: auto_duration requires the DurationHead component".into(),
+                )
+            })?;
+            head.predict_seconds(Some(&video_ctx), Some(&audio_ctx))
+                .map_err(|e| gen_core::Error::Msg(e.to_string()))
         };
-        let images = pipeline::frames_to_images(&decoded)?;
-        // Audio decode only when the audio chain is loaded (the dense bundle); the packed MLX tier is
-        // video-only (sc-9545) — its audio VAE/vocoder are a separate ingestion slice.
-        let audio = match &comps.audio {
-            Some(chain) => Some(pipeline::decode_audio_track(
-                &chain.decoder,
-                &chain.vocoder,
-                &alat,
-                chain.sample_rate,
-            )?),
-            None => None,
+        let ltx = req.extensions.ltx.as_ref();
+        let frames = gen_core_ltx::duration_head::resolve_request_num_frames(
+            req.frames,
+            ltx.and_then(|ext| ext.auto_duration),
+            fps as f32,
+            config::TEMPORAL_SCALE as u32,
+            &mut predict,
+        )?
+        .unwrap_or(DEFAULT_FRAMES);
+        let family = if self.split_bundle.is_some() {
+            gen_core_ltx::LtxModelFamily::Ltx25
+        } else {
+            gen_core_ltx::LtxModelFamily::Ltx23
         };
+        let _render_plan = drivers::render_plan_for_request(
+            family,
+            self.transformer_variant,
+            req,
+            frames,
+            fps as f32,
+            comps.temporal_upsampler.is_some(),
+        )?;
+        let uses_dfr = ltx
+            .and_then(|ext| ext.num_generated_keyframes)
+            .is_some_and(|count| count > 0)
+            || ltx
+                .and_then(|ext| ext.temporal_upsample_rounds)
+                .is_some_and(|rounds| rounds > 0);
+        if uses_dfr {
+            return self.render_dfr(
+                req,
+                comps,
+                frames,
+                fps,
+                seed,
+                &video_ctx,
+                &audio_ctx,
+                negative_context
+                    .as_ref()
+                    .map(|(video, audio)| (video, audio)),
+                on_progress,
+            );
+        }
+
+        let geometry = pipeline::two_stage_geometry(frames, req.width, req.height);
+        let keyframes =
+            self.build_keyframes(req, &comps.vae, geometry.t, req.width / 2, req.height / 2)?;
+        let stage2_keyframes =
+            self.build_keyframes(req, &comps.vae, geometry.t, req.width, req.height)?;
+        let clips = self.build_clips(req, &comps.vae, geometry.t, req.width / 2, req.height / 2)?;
+        let (vlat, alat) = self.denoise_two_stage_latents(
+            req,
+            &comps.avdit,
+            &comps.vae,
+            &comps.upsampler,
+            frames,
+            fps,
+            seed,
+            &video_ctx,
+            &audio_ctx,
+            negative_context
+                .as_ref()
+                .map(|(video, audio)| (video, audio)),
+            &keyframes,
+            &stage2_keyframes,
+            &clips,
+            on_progress,
+        )?;
+        let (images, audio) = self.decode_av_outputs(
+            req,
+            seed,
+            &vlat,
+            &alat,
+            Some(&comps.vae),
+            comps.diffusion_decoder.as_deref(),
+            comps.audio.as_ref(),
+            on_progress,
+        )?;
         Ok((images, fps, audio))
     }
+
+    /// Staged-residency execution for Candle LTX-2.3 and LTX-2.5 (`SW-7441`, `OPT-14`):
+    /// Phase 1 loads ONLY Gemma TE (+ optional `DurationHead`) -> encodes prompt -> drops Gemma TE
+    /// and synchronizes BEFORE `AvDiT` is allocated (and runs VAE encoder-only if conditioned,
+    /// dropping it before Phase 2). Phase 2 loads `AvDiT` (resident or block-streamed) + upsamplers
+    /// and tiny VAE stats -> denoises -> drops `AvDiT` and synchronizes. Phase 3 loads decoders ->
+    /// decodes video/audio -> drops decoders.
+    fn render_staged(
+        &self,
+        req: &GenerationRequest,
+        adapters: &[AdapterSpec],
+        execution: memory_strategy_2_5::TransformerExecution,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<(Vec<Image>, u32, Option<AudioTrack>)> {
+        let fps = req.fps.unwrap_or(DEFAULT_FPS);
+        let seed = req.seed.unwrap_or_else(gen_core::default_seed);
+
+        // Phase 1a: Gemma text encoder ONLY -> encode -> explicit drop + sync BEFORE DiT load.
+        let (video_ctx, audio_ctx, negative_context, frames) = {
+            candle_gen::residency::check_cancel(&req.cancel)?;
+            let (te, tokenizer, duration_head) = self.load_phase1_text_encoder()?;
+            candle_gen::residency::check_cancel(&req.cancel)?;
+            let (input_ids, mask01) = self.tokenize(&tokenizer, &req.prompt)?;
+            let (video_ctx, audio_ctx, negative_context) =
+                candle_gen::gen_core::with_prompt_encoding(
+                    on_progress,
+                    || -> std::result::Result<_, candle_gen::CandleError> {
+                        let (video_ctx, audio_ctx) = te.encode_both(&input_ids, &mask01)?;
+                        let negative_context = if self.transformer_variant.is_dev() {
+                            let negative_prompt = req.negative_prompt.as_deref().unwrap_or("");
+                            let (negative_ids, negative_mask) =
+                                self.tokenize(&tokenizer, negative_prompt)?;
+                            Some(te.encode_both(&negative_ids, &negative_mask)?)
+                        } else {
+                            None
+                        };
+                        Ok((video_ctx, audio_ctx, negative_context))
+                    },
+                )?;
+            let mut predict = || -> gen_core::Result<f32> {
+                let head = duration_head.as_ref().ok_or_else(|| {
+                    gen_core::Error::Unsupported(
+                        "ltx_2_5_distilled: auto_duration requires the DurationHead component"
+                            .into(),
+                    )
+                })?;
+                head.predict_seconds(Some(&video_ctx), Some(&audio_ctx))
+                    .map_err(|e| gen_core::Error::Msg(e.to_string()))
+            };
+            let ltx = req.extensions.ltx.as_ref();
+            let frames = gen_core_ltx::duration_head::resolve_request_num_frames(
+                req.frames,
+                ltx.and_then(|ext| ext.auto_duration),
+                fps as f32,
+                config::TEMPORAL_SCALE as u32,
+                &mut predict,
+            )?
+            .unwrap_or(DEFAULT_FRAMES);
+            drop(duration_head);
+            drop(tokenizer);
+            drop(te);
+            self.sync_device()?;
+            STAGED_TEXT_ENCODER_DROPS.fetch_add(1, Ordering::Relaxed);
+            (video_ctx, audio_ctx, negative_context, frames)
+        };
+
+        let family = if self.split_bundle.is_some() {
+            gen_core_ltx::LtxModelFamily::Ltx25
+        } else {
+            gen_core_ltx::LtxModelFamily::Ltx23
+        };
+        let _render_plan = drivers::render_plan_for_request(
+            family,
+            self.transformer_variant,
+            req,
+            frames,
+            fps as f32,
+            self.split_bundle.is_some(),
+        )?;
+        let ltx = req.extensions.ltx.as_ref();
+        let uses_dfr = ltx
+            .and_then(|ext| ext.num_generated_keyframes)
+            .is_some_and(|count| count > 0)
+            || ltx
+                .and_then(|ext| ext.temporal_upsample_rounds)
+                .is_some_and(|rounds| rounds > 0);
+
+        // Phase 1b: optional conditioning VAE encoder ONLY -> encode -> explicit drop + sync.
+        let (dfr_canvas, dfr_keyframes, keyframes, stage2_keyframes, clips) = if uses_dfr {
+            let (canvas_frames, keyframe_positions, geometry) =
+                Self::resolve_dfr_canvas(req, frames)?;
+            let image_keyframes = if needs_ltx_vae_encoder(req) {
+                candle_gen::residency::check_cancel(&req.cancel)?;
+                let encoder_vae = self.load_phase1_vae_encoder()?;
+                candle_gen::residency::check_cancel(&req.cancel)?;
+                let encoded = self.encode_dfr_keyframes(req, &encoder_vae, geometry.t)?;
+                drop(encoder_vae);
+                self.sync_device()?;
+                encoded
+            } else {
+                Vec::new()
+            };
+            (
+                Some((canvas_frames, keyframe_positions, geometry)),
+                image_keyframes,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else if needs_ltx_vae_encoder(req) {
+            let geometry = pipeline::two_stage_geometry(frames, req.width, req.height);
+            candle_gen::residency::check_cancel(&req.cancel)?;
+            let encoder_vae = self.load_phase1_vae_encoder()?;
+            candle_gen::residency::check_cancel(&req.cancel)?;
+            let keyframes =
+                self.build_keyframes(req, &encoder_vae, geometry.t, req.width / 2, req.height / 2)?;
+            let stage2_keyframes =
+                self.build_keyframes(req, &encoder_vae, geometry.t, req.width, req.height)?;
+            let clips =
+                self.build_clips(req, &encoder_vae, geometry.t, req.width / 2, req.height / 2)?;
+            drop(encoder_vae);
+            self.sync_device()?;
+            (None, Vec::new(), keyframes, stage2_keyframes, clips)
+        } else {
+            (None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
+        // Phase 2: AvDiT (resident or block-streamed) + upsamplers + stats-only VAE -> denoise ->
+        // explicit drop (including Phase-1 conditioning tensors) + sync BEFORE video/audio decoders load.
+        let (vlat, alat, out_fps) = {
+            candle_gen::residency::check_cancel(&req.cancel)?;
+            let (avdit, upsampler, temporal_upsampler, stats_vae) =
+                self.load_phase2_denoiser(adapters, execution, &req.cancel)?;
+            candle_gen::residency::check_cancel(&req.cancel)?;
+            candle_gen::execution::policy(
+                "ltx_pipeline",
+                serde_json::json!({
+                    "transformer": format!("{:?}", self.transformer_variant),
+                    "diffusion_decoder": self.use_diffusion_decoder,
+                    "attention_budget": avdit.attention_budget(),
+                    "block_plan": format!("{:?}", avdit.block_plan()),
+                    "staged_residency": true
+                }),
+            );
+            let result = if let Some((canvas_frames, keyframe_positions, geometry)) = dfr_canvas {
+                let output = self.denoise_dfr_latents(
+                    req,
+                    &avdit,
+                    &stats_vae,
+                    &upsampler,
+                    temporal_upsampler.as_ref(),
+                    frames,
+                    fps,
+                    seed,
+                    canvas_frames,
+                    &keyframe_positions,
+                    geometry,
+                    &dfr_keyframes,
+                    &video_ctx,
+                    &audio_ctx,
+                    negative_context
+                        .as_ref()
+                        .map(|(video, audio)| (video, audio)),
+                    on_progress,
+                )?;
+                (
+                    output.video_latent,
+                    output.audio_latent,
+                    output.playback_fps.round() as u32,
+                )
+            } else {
+                let (vlat, alat) = self.denoise_two_stage_latents(
+                    req,
+                    &avdit,
+                    &stats_vae,
+                    &upsampler,
+                    frames,
+                    fps,
+                    seed,
+                    &video_ctx,
+                    &audio_ctx,
+                    negative_context
+                        .as_ref()
+                        .map(|(video, audio)| (video, audio)),
+                    &keyframes,
+                    &stage2_keyframes,
+                    &clips,
+                    on_progress,
+                )?;
+                (vlat, alat, fps)
+            };
+            drop(video_ctx);
+            drop(audio_ctx);
+            drop(negative_context);
+            drop(dfr_keyframes);
+            drop(keyframes);
+            drop(stage2_keyframes);
+            drop(clips);
+            drop(stats_vae);
+            drop(temporal_upsampler);
+            drop(upsampler);
+            drop(avdit);
+            self.sync_device()?;
+            result
+        };
+
+        // Phase 3: Video + audio decoders ONLY -> decode -> explicit drop + sync.
+        candle_gen::residency::check_cancel(&req.cancel)?;
+        let (vae, diffusion_decoder, audio_chain) = self.load_phase3_decoders()?;
+        candle_gen::residency::check_cancel(&req.cancel)?;
+        let (images, audio) = self.decode_av_outputs(
+            req,
+            seed,
+            &vlat,
+            &alat,
+            vae.as_ref(),
+            diffusion_decoder.as_ref(),
+            audio_chain.as_ref(),
+            on_progress,
+        )?;
+        drop(audio_chain);
+        drop(diffusion_decoder);
+        drop(vae);
+        self.sync_device()?;
+        Ok((images, out_fps, audio))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LtxComponentsKey {
+    with_vae_encoder: bool,
+    execution: memory_strategy_2_5::TransformerExecution,
 }
 
 pub struct LtxGenerator {
@@ -1644,9 +2418,10 @@ pub struct LtxGenerator {
     gemma_override: Option<PathBuf>,
     upsampler_override: Option<PathBuf>,
     adapters: Vec<AdapterSpec>,
+    offload_policy: gen_core::OffloadPolicy,
     memory_strategy: Option<gen_core::MemoryProviderContract>,
     memory_tier: Option<gen_core::MemoryNumericTier>,
-    components: Mutex<Option<Components>>,
+    components: Mutex<Option<(LtxComponentsKey, Components)>>,
 }
 
 fn capture_ltx_execution<G: Generator + ?Sized>(
@@ -1666,17 +2441,26 @@ fn capture_ltx_execution<G: Generator + ?Sized>(
 }
 
 impl LtxGenerator {
-    #[allow(clippy::unnecessary_map_or)] // `Option::is_none_or` is newer than the repository MSRV.
-    fn components(&self, pipe: &Pipeline, with_vae_encoder: bool) -> gen_core::Result<Components> {
+    fn components(
+        &self,
+        pipe: &Pipeline,
+        key: LtxComponentsKey,
+        cancel: &gen_core::CancelFlag,
+    ) -> gen_core::Result<Components> {
         let mut slot = candle_gen::lock_recover(&self.components);
-        if slot.as_ref().map_or(true, |components| {
-            components.vae_has_encoder != with_vae_encoder
-        }) {
-            // Switching request modes must not retain both VAE variants at once.
-            *slot = None;
-            *slot = Some(pipe.load_components(&self.adapters, with_vae_encoder)?);
+        if slot
+            .as_ref()
+            .is_none_or(|(cached_key, _)| *cached_key != key)
+        {
+            // Switching request modes must not retain both VAE variants or loader styles at once.
+            if slot.take().is_some() {
+                pipe.sync_device()?;
+            }
+            let loaded =
+                pipe.load_components(&self.adapters, key.with_vae_encoder, key.execution, cancel)?;
+            *slot = Some((key, loaded));
         }
-        Ok(slot.as_ref().expect("component cache populated").clone())
+        Ok(slot.as_ref().expect("component cache populated").1.clone())
     }
 }
 
@@ -1946,7 +2730,27 @@ impl Generator for LtxGenerator {
             TransformerVariant::Distilled,
             false,
             req,
-        )
+        )?;
+        memory_strategy_2_5::transformer_execution_for_provider(
+            MODEL_ID,
+            req,
+            self.memory_strategy.as_ref(),
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        });
+        let mut report = gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn generate_with_execution_report(
@@ -1962,16 +2766,10 @@ impl Generator for LtxGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.validate(req)?;
-        let pipe = Pipeline::load(
-            &self.root,
-            &self.device,
-            self.gemma_override.clone(),
-            self.upsampler_override.clone(),
-        );
-        let components = self.components(&pipe, needs_ltx_vae_encoder(req))?;
-        let (frames, fps, audio) = pipe.render(req, &components, on_progress)?;
-        Ok(GenerationOutput::Video { frames, fps, audio })
+        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        })
+        .0
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -2006,6 +2804,45 @@ impl Generator for LtxGenerator {
             return Ok(None);
         };
         memory_strategy::prepare_execution(contract, tier, self.device.clone(), context)
+    }
+}
+
+impl LtxGenerator {
+    fn generate_inner(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.validate(req)?;
+        let pipe = Pipeline::load(
+            &self.root,
+            &self.device,
+            self.gemma_override.clone(),
+            self.upsampler_override.clone(),
+        );
+        let execution = memory_strategy_2_5::transformer_execution_for_provider(
+            MODEL_ID,
+            req,
+            self.memory_strategy.as_ref(),
+            false,
+        )?;
+        let stage_residency = self.offload_policy == gen_core::OffloadPolicy::Sequential
+            || req.memory.as_ref().is_some_and(|m| m.stage_residency);
+        let (frames, fps, audio) = if stage_residency {
+            // Release any previously cached resident components before staged execution.
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                pipe.sync_device()?;
+            }
+            pipe.render_staged(req, &self.adapters, execution, on_progress)?
+        } else {
+            let key = LtxComponentsKey {
+                with_vae_encoder: needs_ltx_vae_encoder(req),
+                execution,
+            };
+            let components = self.components(&pipe, key, &req.cancel)?;
+            pipe.render(req, &components, on_progress)?
+        };
+        Ok(GenerationOutput::Video { frames, fps, audio })
     }
 }
 
@@ -2103,6 +2940,7 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
                 true,
             )),
             residency: gen_core::ResidencySurface {
+                supports_sequential_offload: true,
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::PromptEncode,
@@ -2112,12 +2950,12 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Denoise,
                         ["ltx_av_dit"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Upsample,
                         ["ltx_spatial_upsampler"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Decode,
@@ -2182,6 +3020,7 @@ pub(crate) fn route_ltx_2_5_for_variant(
         "gemma4",
         Some(TEXT_MAX_LENGTH as u32),
     )];
+    route.structure.residency.lifetime_graph[0].components = vec!["gemma4"];
     route.structure.text_encoders.supports_prompt_enhancement = false;
     route.structure.adapters =
         gen_core::AdapterSurface::lora_only(gen_core::AdapterInstallPolicy::ForwardResidual)
@@ -2561,6 +3400,7 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
         gemma_override,
         upsampler_override,
         adapters: spec.adapters.clone(),
+        offload_policy: spec.offload_policy,
         memory_strategy,
         memory_tier,
         components: Mutex::new(None),
@@ -2569,12 +3409,6 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
 
 /// Lazy LTX-2.5 split-bundle provider.  Metadata/configuration is resolved at ordinary catalog
 /// load time; multi-gigabyte tensors remain request-scoped in the existing LTX renderer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Ltx25ComponentsKey {
-    with_vae_encoder: bool,
-    execution: memory_strategy_2_5::TransformerExecution,
-}
-
 pub struct Ltx25Generator {
     descriptor: ModelDescriptor,
     bundle: LtxBundle,
@@ -2589,6 +3423,7 @@ pub struct Ltx25Generator {
     /// Selected LoRA stack retained through the lazy provider boundary and installed while the
     /// request-scoped split transformer is materialised.
     adapters: Vec<AdapterSpec>,
+    offload_policy: gen_core::OffloadPolicy,
     /// Exact loaded-route declaration and numeric tier. CUDA installs these from the same
     /// `LoadSpec` that selected the component bundle; non-CUDA builds expose no executable ladder.
     memory_strategy: Option<gen_core::MemoryProviderContract>,
@@ -2596,7 +3431,7 @@ pub struct Ltx25Generator {
     /// Request-local transformer controls are part of the cache identity. Reusing components from
     /// a prior resident/windowed request would otherwise truthfully validate a rung and then run the
     /// wrong loader.
-    components: Mutex<Option<(Ltx25ComponentsKey, Components)>>,
+    components: Mutex<Option<(LtxComponentsKey, Components)>>,
 }
 
 /// Load the split LTX-2.5 route through the standard generator registry.  The selected decoder is
@@ -2785,6 +3620,7 @@ fn load_25_selected(
         transformer_variant,
         quant_mode,
         adapters: spec.adapters.clone(),
+        offload_policy: spec.offload_policy,
         memory_strategy,
         memory_tier,
         components: Mutex::new(None),
@@ -2813,6 +3649,19 @@ impl Generator for Ltx25Generator {
         Ok(())
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        });
+        let mut report = gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -2826,47 +3675,10 @@ impl Generator for Ltx25Generator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.validate(req)?;
-        let pipe = Pipeline::load_split(
-            self.bundle.clone(),
-            &self.device,
-            self.use_diffusion_decoder,
-            self.quant_mode,
-            self.transformer_variant,
-        )?;
-        let execution = memory_strategy_2_5::transformer_execution(
-            req,
-            self.memory_strategy.as_ref(),
-            self.use_diffusion_decoder,
-        )?;
-        let mut slot = candle_gen::lock_recover(&self.components);
-        let key = Ltx25ComponentsKey {
-            with_vae_encoder: needs_ltx_vae_encoder(req),
-            execution,
-        };
-        if slot
-            .as_ref()
-            .is_none_or(|(cached_key, _)| *cached_key != key)
-        {
-            if self.transformer_variant.is_dev() {
-                candle_gen::residency::check_cancel(&req.cancel)?;
-            }
-            *slot = None;
-            let components = pipe.load_components_split(
-                &self.adapters,
-                key.with_vae_encoder,
-                execution,
-                &req.cancel,
-            )?;
-            if self.transformer_variant.is_dev() {
-                candle_gen::residency::check_cancel(&req.cancel)?;
-            }
-            *slot = Some((key, components));
-        }
-        let components = slot.as_ref().expect("split components populated").1.clone();
-        drop(slot);
-        let (frames, fps, audio) = pipe.render(req, &components, on_progress)?;
-        Ok(GenerationOutput::Video { frames, fps, audio })
+        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        })
+        .0
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -2909,6 +3721,69 @@ impl Generator for Ltx25Generator {
             self.device.clone(),
             context,
         )
+    }
+}
+
+impl Ltx25Generator {
+    fn generate_inner(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.validate(req)?;
+        let pipe = Pipeline::load_split(
+            self.bundle.clone(),
+            &self.device,
+            self.use_diffusion_decoder,
+            self.quant_mode,
+            self.transformer_variant,
+        )?;
+        let execution = memory_strategy_2_5::transformer_execution(
+            req,
+            self.memory_strategy.as_ref(),
+            self.use_diffusion_decoder,
+        )?;
+        let stage_residency = self.offload_policy == gen_core::OffloadPolicy::Sequential
+            || req.memory.as_ref().is_some_and(|m| m.stage_residency);
+        let (frames, fps, audio) = if stage_residency {
+            // Release any previously cached resident components before staged execution so Gemma-4
+            // TE and AvDiT never coexist in device memory.
+            if candle_gen::lock_recover(&self.components).take().is_some() {
+                pipe.sync_device()?;
+            }
+            pipe.render_staged(req, &self.adapters, execution, on_progress)?
+        } else {
+            let mut slot = candle_gen::lock_recover(&self.components);
+            let key = LtxComponentsKey {
+                with_vae_encoder: needs_ltx_vae_encoder(req),
+                execution,
+            };
+            if slot
+                .as_ref()
+                .is_none_or(|(cached_key, _)| *cached_key != key)
+            {
+                if self.transformer_variant.is_dev() {
+                    candle_gen::residency::check_cancel(&req.cancel)?;
+                }
+                if slot.take().is_some() {
+                    pipe.sync_device()?;
+                }
+                let components = pipe.load_components_split(
+                    &self.adapters,
+                    key.with_vae_encoder,
+                    execution,
+                    &req.cancel,
+                )?;
+                if self.transformer_variant.is_dev() {
+                    candle_gen::residency::check_cancel(&req.cancel)?;
+                }
+                *slot = Some((key, components));
+            }
+            let components = slot.as_ref().expect("split components populated").1.clone();
+            drop(slot);
+            pipe.render(req, &components, on_progress)?
+        };
+        Ok(GenerationOutput::Video { frames, fps, audio })
     }
 }
 
@@ -3146,6 +4021,7 @@ mod tests {
             transformer_variant: TransformerVariant::Distilled,
             quant_mode: Ltx25QuantMode::Bf16,
             adapters: Vec::new(),
+            offload_policy: gen_core::OffloadPolicy::Resident,
             memory_strategy: None,
             memory_tier: None,
             components: Mutex::new(None),
@@ -3199,6 +4075,7 @@ mod tests {
             transformer_variant: variant,
             quant_mode: Ltx25QuantMode::Bf16,
             adapters: Vec::new(),
+            offload_policy: gen_core::OffloadPolicy::Resident,
             memory_strategy: None,
             memory_tier: None,
             components: Mutex::new(None),
@@ -3581,14 +4458,17 @@ mod tests {
             .nth(1)
             .expect("LTX-2.5 provider implementation exists");
         assert!(provider.contains("pipe.render(req, &components, on_progress)"));
+        assert!(provider.contains("pipe.render_staged("));
         let renderer = source
             .split("fn render(")
             .nth(1)
             .expect("ordinary renderer exists");
         assert!(renderer.contains("resolve_request_num_frames("));
         assert!(renderer.contains("self.render_dfr("));
-        assert!(renderer.contains("denoise_av_dev_conditioned_with_scales("));
+        assert!(renderer.contains("self.denoise_two_stage_latents("));
         assert!(renderer.contains("negative_context"));
+        let denoise = function_body(source, "denoise_two_stage_latents");
+        assert!(denoise.contains("denoise_av_dev_conditioned_with_scales("));
         assert!(source.contains("dfr::generate_dfr_av_latents("));
     }
 
@@ -3610,8 +4490,9 @@ mod tests {
             .nth(1)
             .expect("LTX-2.5 provider implementation exists");
         assert!(provider.contains("memory_strategy_2_5::transformer_execution("));
-        assert!(provider.contains("let key = Ltx25ComponentsKey"));
+        assert!(provider.contains("let key = LtxComponentsKey"));
         assert!(provider.contains("pipe.load_components_split("));
+        assert!(provider.contains("pipe.render_staged("));
         assert!(provider.contains("memory_strategy_2_5::safety_check("));
         assert!(provider.contains("memory_strategy_2_5::prepare_execution("));
     }
@@ -3654,37 +4535,47 @@ mod tests {
     #[test]
     fn ltx25_conv_decode_selection_reaches_normal_and_dfr_production_routes() {
         let source = include_str!("lib.rs");
-        for name in ["render_dfr", "render"] {
+        for name in ["render_dfr", "render", "render_staged"] {
             let body = function_body(source, name);
             assert!(
-                body.contains("self.selected_decode_cap(req)?"),
-                "{name} bypasses request-selected LTX-2.5 conv decode geometry"
+                body.contains("self.decode_av_outputs("),
+                "{name} bypasses shared AV decode path"
             );
-            assert!(body.contains("decode_budgeted_with_spatial_cap("));
         }
+        let decode_body = function_body(source, "decode_av_outputs");
+        assert!(
+            decode_body.contains("self.selected_decode_cap(req)?"),
+            "decode_av_outputs bypasses request-selected LTX conv decode geometry"
+        );
+        assert!(decode_body.contains("decode_budgeted_with_spatial_cap("));
     }
 
     #[test]
     fn ltx25_diffvae_provider_paths_execute_the_budgeted_seeded_decoder() {
-        // The normal render and DFR render are distinct ordinary request paths.  Assert their exact
-        // bodies so deleting the budgeted call, replacing it with `decode_seeded(..., None)`, or
-        // changing its mode leaves a concrete production seam red rather than only a planner test.
+        // The normal render, DFR render, and staged render all delegate to `decode_av_outputs`.
+        // Assert every entry point delegates there and that the shared decoder executes the
+        // budgeted seeded DiffVAE path.
         let source = include_str!("lib.rs");
-        for name in ["render_dfr", "render"] {
+        for name in ["render_dfr", "render", "render_staged"] {
             let body = function_body(source, name);
             assert!(
-                body.contains("decoder.decode_budgeted_seeded("),
-                "{name} bypasses the DiffVAE budgeted decode:\n{body}"
-            );
-            assert!(
-                body.contains("DEFAULT_DIFFVAE_MODE"),
-                "{name} no longer passes the declared DiffVAE mode:\n{body}"
-            );
-            assert!(
-                !body.contains("decoder.decode_seeded("),
-                "{name} retained an unbounded DiffVAE seeded decode:\n{body}"
+                body.contains("self.decode_av_outputs("),
+                "{name} bypasses shared AV decode path:\n{body}"
             );
         }
+        let decode_body = function_body(source, "decode_av_outputs");
+        assert!(
+            decode_body.contains("decoder.decode_budgeted_seeded("),
+            "decode_av_outputs bypasses the DiffVAE budgeted decode:\n{decode_body}"
+        );
+        assert!(
+            decode_body.contains("DEFAULT_DIFFVAE_MODE"),
+            "decode_av_outputs no longer passes the declared DiffVAE mode:\n{decode_body}"
+        );
+        assert!(
+            !decode_body.contains("decoder.decode_seeded("),
+            "decode_av_outputs retained an unbounded DiffVAE seeded decode:\n{decode_body}"
+        );
     }
 
     #[test]
@@ -3758,14 +4649,15 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_does_not_claim_staged_residency() {
-        let caps = descriptor().capabilities;
-        assert!(!caps.unconditionally_engages_staged_residency);
-        assert!(!caps.supports_sequential_offload);
-        assert_eq!(
-            caps.staged_residency_availability(),
-            candle_gen::gen_core::StagedResidencyAvailability::Absent
-        );
+    fn descriptor_declares_selectable_staged_residency() {
+        for caps in [descriptor().capabilities, descriptor_25().capabilities] {
+            assert!(!caps.unconditionally_engages_staged_residency);
+            assert!(caps.supports_sequential_offload);
+            assert_eq!(
+                caps.staged_residency_availability(),
+                candle_gen::gen_core::StagedResidencyAvailability::Selectable
+            );
+        }
     }
 
     #[test]
@@ -4347,28 +5239,37 @@ mod tests {
             height: 1280,
             ..Default::default()
         };
-        // The finding's pathological case: 2001 frames satisfies `% 8 == 1` (shape-valid) but is
-        // ~400k latent tokens at 1280² — far over the cap.
+        // A request under the 4 GiB whole-job retained-output cap (721 frames @ 1280² ≈ 3.54 GiB)
+        // still exceeds the AvDiT latent-token cap (91 * 40 * 40 = 145_600 > 131_072) and must be
+        // rejected with the clear latent-token message.
         assert_eq!(
-            2001 % config::TEMPORAL_SCALE as u32,
+            721 % config::TEMPORAL_SCALE as u32,
             1,
             "shape-valid frame count"
         );
-        let huge = GenerationRequest {
-            frames: Some(2001),
+        let over_tokens = GenerationRequest {
+            frames: Some(721),
             ..base.clone()
         };
-        let err = g.validate(&huge).unwrap_err().to_string();
+        let err = g.validate(&over_tokens).unwrap_err().to_string();
         assert!(
             err.contains("latent tokens") && err.contains("cap"),
             "over-cap request rejected with a clear message: {err}"
         );
 
+        // The pathological 2001@1280² request is also rejected up front (by the whole-job
+        // retained-output cap).
+        let huge = GenerationRequest {
+            frames: Some(2001),
+            ..base.clone()
+        };
+        assert!(g.validate(&huge).is_err());
+
         // The token count is the actual driver: computing it here mirrors `validate`.
-        let (t, h, w) = pipeline::latent_dims(2001, 1280, 1280);
+        let (t, h, w) = pipeline::latent_dims(721, 1280, 1280);
         assert!(
             t * h * w > config::max_latent_tokens(),
-            "2001@1280² exceeds the cap"
+            "721@1280² exceeds the cap"
         );
 
         // A generous but in-bounds clip still validates: 129 frames at 704×480 → t_lat 17 ·

@@ -1610,15 +1610,16 @@ fn auto_prefers_a_block_draft_only_when_asked() {
         resolve_speculative_with(Speculative::Auto, &lookup_only, true).plan,
         run(SpeculativeProposer::PromptLookup, 2)
     );
-    // MLX quantized tiers and Candle/CUDA BF16 DFlash2 (run 47280977455) prefer a block draft;
-    // every other backend and tier keeps MTP.
+    // MLX quantized tiers, MLX BF16 DFlash2 (run 47707031105), and Candle/CUDA BF16 DFlash2
+    // (run 47280977455) prefer a block draft; every other backend and tier keeps MTP.
     for backend in DecodeBackend::ALL {
         for format in BlockDraftFormat::ALL {
             for tier in ["q4", "q8", "bf16"] {
                 let prefer =
                     auto_block_draft_decision(backend, BlockDraftFamily::Qwen35, format, tier)
                         .is_some_and(|d| d.prefer);
-                let expected = (backend == DecodeBackend::Mlx && tier != "bf16")
+                let expected = (backend == DecodeBackend::Mlx
+                    && (tier != "bf16" || format == BlockDraftFormat::DFlash2))
                     || (backend == DecodeBackend::CandleCuda
                         && format == BlockDraftFormat::DFlash2
                         && tier == "bf16");
@@ -1665,28 +1666,58 @@ fn auto_block_draft_decisions_record_the_mlx_campaign() {
         assert!(d.reason.contains("44587316639"), "{}", d.reason);
         assert!(d.reason.contains(numbers), "{}", d.reason);
     }
-    // SW-7353: bf16 cells are explicitly tracked alongside q4/q8, remaining non-preferred while
-    // live real-weight bf16 benchmark verification against MTP is pending.
-    for format in BlockDraftFormat::ALL {
-        let d =
-            auto_block_draft_decision(DecodeBackend::Mlx, BlockDraftFamily::Qwen35, format, "bf16")
-                .unwrap_or_else(|| panic!("MLX {format:?} bf16 is recorded"));
-        assert!(!d.prefer, "pending live bf16 campaign");
-        assert!(d.reason.contains("SW-7353"), "{}", d.reason);
-        assert!(d.reason.contains("pending"), "{}", d.reason);
-    }
-    // Six CUDA (q4, q8, bf16) and six MLX (q4, q8, bf16) entries; MLX quantized tiers and
-    // Candle/CUDA BF16 DFlash2 (run 47280977455) prefer.
+    // SW-7430 (run 47707031105): MLX bf16 cells measured with shadow lm_head=q8.
+    let mlx_dflash_bf16 = auto_block_draft_decision(
+        DecodeBackend::Mlx,
+        BlockDraftFamily::Qwen35,
+        BlockDraftFormat::DFlash2,
+        "bf16",
+    )
+    .expect("MLX DFlash2 bf16 is recorded");
+    assert!(
+        mlx_dflash_bf16.prefer,
+        "MLX DFlash2 bf16 (lm_head=q8) beats MTP on every prompt in run 47707031105"
+    );
+    assert_eq!(
+        mlx_dflash_bf16.draft_lm_head_quantize,
+        Some(crate::Quantize::Q8)
+    );
+    assert!(mlx_dflash_bf16.reason.contains("47707031105"));
+
+    let mlx_dspine_bf16 = auto_block_draft_decision(
+        DecodeBackend::Mlx,
+        BlockDraftFamily::Qwen35,
+        BlockDraftFormat::DSpine,
+        "bf16",
+    )
+    .expect("MLX DSpine bf16 is recorded");
+    assert!(
+        !mlx_dspine_bf16.prefer,
+        "MLX DSpine bf16 loses to MTP in run 47707031105"
+    );
+    assert_eq!(
+        mlx_dspine_bf16.draft_lm_head_quantize,
+        Some(crate::Quantize::Q8)
+    );
+    assert!(mlx_dspine_bf16.reason.contains("47707031105"));
+
+    // Six CUDA (q4, q8, bf16) and six MLX (q4, q8, bf16) entries; MLX quantized tiers,
+    // MLX BF16 DFlash2 (run 47707031105), and Candle/CUDA BF16 DFlash2 (run 47280977455) prefer.
     let qwen35 = AUTO_BLOCK_DRAFT_DECISIONS
         .iter()
         .filter(|d| d.family == BlockDraftFamily::Qwen35);
     assert_eq!(qwen35.clone().count(), 12);
     for d in qwen35 {
-        let expected = (d.backend == DecodeBackend::Mlx && d.tier != "bf16")
+        let expected = (d.backend == DecodeBackend::Mlx
+            && (d.tier != "bf16" || d.format == BlockDraftFormat::DFlash2))
             || (d.backend == DecodeBackend::CandleCuda
                 && d.format == BlockDraftFormat::DFlash2
                 && d.tier == "bf16");
         assert_eq!(d.prefer, expected, "{d:?}");
+        assert!(
+            !d.reason.contains("pending"),
+            "all Qwen3.5 cells settled by live CI campaigns: {d:?}"
+        );
     }
 }
 
@@ -1774,10 +1805,14 @@ fn auto_block_draft_decisions_record_the_cuda_campaign() {
     .expect("CUDA DSpine bf16 is recorded");
     assert!(
         !dspine_bf16.prefer,
-        "pending live CUDA DSpine bf16 benchmark"
+        "CUDA DSpine bf16 (run 47698988831) does not beat MTP on every prompt (min 0.86x)"
+    );
+    assert_eq!(
+        dspine_bf16.draft_lm_head_quantize,
+        Some(crate::Quantize::Q8)
     );
     assert!(
-        dspine_bf16.reason.contains("SW-7353"),
+        dspine_bf16.reason.contains("47698988831"),
         "{}",
         dspine_bf16.reason
     );
@@ -1848,8 +1883,8 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
             ));
         }
     }
-    // MLX prefers a resident draft beside a Q4/Q8 target — never without a draft, beside a bf16
-    // target (unmeasured) or beside one whose tier is unknown.
+    // MLX prefers a resident draft beside Q4/Q8 targets and DFlash2 beside bf16 (run 47707031105),
+    // never without a draft, beside DSpine bf16, or beside a target whose tier is unknown.
     for format in BlockDraftFormat::ALL {
         for bits in [4, 8] {
             assert!(auto_prefers_block_draft(
@@ -1859,7 +1894,16 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
                 R::Bits(bits)
             ));
         }
-        for resident in [R::Dense, R::Unknown, R::Bits(6)] {
+        assert_eq!(
+            auto_prefers_block_draft(
+                DecodeBackend::Mlx,
+                BlockDraftFamily::Qwen35,
+                Some(format),
+                R::Dense
+            ),
+            format == BlockDraftFormat::DFlash2
+        );
+        for resident in [R::Unknown, R::Bits(6)] {
             assert!(!auto_prefers_block_draft(
                 DecodeBackend::Mlx,
                 BlockDraftFamily::Qwen35,
@@ -1888,4 +1932,115 @@ fn auto_prefers_block_draft_only_for_a_preferring_record() {
             d.prefer
         );
     }
+}
+
+#[test]
+fn recommended_block_draft_verify_and_shadow_lm_head_read_single_owner_table() {
+    use crate::{
+        BlockDraftFamily, BlockDraftFormat, DecodeBackend, Quantize, ResidentQuantization as R,
+        SpeculativeVerify,
+    };
+
+    // Every recorded decision's verify & shadow lm_head fields satisfy the contract invariants
+    // and match the pure query helpers.
+    for d in AUTO_BLOCK_DRAFT_DECISIONS {
+        assert_eq!(
+            recommended_block_draft_verify(d.backend, d.family, d.format, d.tier),
+            d.verify,
+            "{d:?}"
+        );
+        assert_eq!(
+            recommended_draft_lm_head_quantize(d.backend, d.family, d.format, d.tier),
+            d.draft_lm_head_quantize,
+            "{d:?}"
+        );
+        // Until post-SW-7354 / shadow-head CI timing probes complete, no row claims tree verify or
+        // shadow lm_head quantization without measured campaign evidence.
+        assert_eq!(d.verify, SpeculativeVerify::Linear, "{d:?}");
+        if d.tier != "bf16" {
+            assert_eq!(
+                d.draft_lm_head_quantize, None,
+                "quantized target tiers never request a shadow lm_head: {d:?}"
+            );
+        }
+        if let Some(q) = d.draft_lm_head_quantize {
+            assert!(
+                matches!(q, Quantize::Q8 | Quantize::Q4),
+                "shadow lm_head quantization must be Q8 or Q4, got {q:?}"
+            );
+        }
+        let resident = match d.tier {
+            "q4" => R::Bits(4),
+            "q8" => R::Bits(8),
+            "nvfp4" => R::Nvfp4,
+            "bf16" => R::Dense,
+            other => panic!("unrecorded tier {other}"),
+        };
+        let expected_auto_verify = if d.prefer {
+            d.verify
+        } else {
+            SpeculativeVerify::Linear
+        };
+        assert_eq!(
+            auto_block_draft_verify(d.backend, d.family, Some(d.format), resident),
+            expected_auto_verify,
+            "{d:?}"
+        );
+    }
+
+    // Unrecorded backends, tiers, unknown resident quantization, and missing drafts conservatively
+    // fall back to Linear verification and no shadow lm_head quantization.
+    for (backend, family, format, tier) in [
+        (
+            DecodeBackend::CandleMetal,
+            BlockDraftFamily::Qwen35,
+            BlockDraftFormat::DFlash2,
+            "q4",
+        ),
+        (
+            DecodeBackend::CandleCpu,
+            BlockDraftFamily::Qwen4,
+            BlockDraftFormat::DFlash2,
+            "bf16",
+        ),
+        (
+            DecodeBackend::CandleCuda,
+            BlockDraftFamily::Qwen35,
+            BlockDraftFormat::DFlash2,
+            "nvfp4",
+        ),
+        (
+            DecodeBackend::Mlx,
+            BlockDraftFamily::Qwen4,
+            BlockDraftFormat::DSpine,
+            "q8",
+        ),
+    ] {
+        assert_eq!(
+            recommended_block_draft_verify(backend, family, format, tier),
+            SpeculativeVerify::Linear
+        );
+        assert_eq!(
+            recommended_draft_lm_head_quantize(backend, family, format, tier),
+            None
+        );
+    }
+    assert_eq!(
+        auto_block_draft_verify(
+            DecodeBackend::Mlx,
+            BlockDraftFamily::Qwen35,
+            None,
+            R::Bits(4),
+        ),
+        SpeculativeVerify::Linear
+    );
+    assert_eq!(
+        auto_block_draft_verify(
+            DecodeBackend::Mlx,
+            BlockDraftFamily::Qwen35,
+            Some(BlockDraftFormat::DFlash2),
+            R::Unknown,
+        ),
+        SpeculativeVerify::Linear
+    );
 }

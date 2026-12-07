@@ -513,6 +513,7 @@ impl EditSampling<'_> {
         cancel: &CancelFlag,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let cache = if self.use_cache {
             Some(
                 self.transformer

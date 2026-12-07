@@ -157,6 +157,12 @@ impl SheetSage2Model {
         &self.device
     }
 
+    /// Bytes required for the BART decoder's preallocated self-attention
+    /// [`candle_llm::primitives::StaticKvCache`] at `capacity` positions (in F32).
+    pub fn decoder_static_kv_bytes(&self, capacity: usize) -> usize {
+        self.decoder.static_kv_cache_bytes(capacity)
+    }
+
     /// Upstream `_prepare_audio` for one waveform: finite, at least `n_fft/2 + 1` and at most one
     /// window of samples, zero-padded to the fixed window (the encoder always attends to the whole
     /// window, silence included).
@@ -257,7 +263,7 @@ impl SheetSage2Model {
             state.update(tokenizer, token)?;
         }
         let mut output = prefix.clone();
-        let mut cache = self.decoder.start(memory)?;
+        let mut cache = self.decoder.start_with_capacity(memory, max_length)?;
         let mut input = prefix;
         while output.len() < max_length {
             let logits = self.decoder.step(&mut cache, &input)?.to_vec1::<f32>()?;

@@ -242,6 +242,21 @@ impl Pipeline {
         Ok(DenoiseComponents { transformer })
     }
 
+    fn load_denoise_components_streamed(&self, window_size: usize) -> Result<DenoiseComponents> {
+        if !self.adapters.is_empty() {
+            return Err(CandleError::Msg(
+                "chroma: block streaming is unsupported with runtime adapters".into(),
+            ));
+        }
+        let cfg = ChromaTransformerConfig::default();
+        let dit_dir = self.root.join("transformer");
+        let gs = self.transformer_group_size(&dit_dir);
+        let files = candle_gen::sorted_safetensors(&dit_dir, "chroma")?;
+        let transformer =
+            ChromaTransformer::new_streamed_gs(cfg, files, &self.device, gs, window_size)?;
+        Ok(DenoiseComponents { transformer })
+    }
+
     fn load_native_decoder(&self) -> Result<Vae> {
         let vae_dtype = crate::native_component_dtype(crate::NativeComponent::Vae);
         Vae::new(self.vb(&self.root.join("vae"), vae_dtype)?)
@@ -292,6 +307,8 @@ impl Pipeline {
         req: &GenerationRequest,
         run: &gen_core::RenderRun<'_, '_>,
         components: &Components,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+        attn_scores_budget: Option<usize>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
         let guidance = run.plan().guidance();
@@ -390,6 +407,7 @@ impl Pipeline {
                     &phase0_ropes,
                     phase1_ropes.as_ref(),
                     seed,
+                    attn_scores_budget,
                     &preview,
                     &req.cancel,
                     on_progress,
@@ -405,6 +423,8 @@ impl Pipeline {
                     &latents,
                     req.height,
                     req.width,
+                    decode_tiling,
+                    Some(&req.cancel),
                 )
             },
         )
@@ -414,6 +434,9 @@ impl Pipeline {
         &self,
         req: &GenerationRequest,
         run: &gen_core::RenderRun<'_, '_>,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+        attn_scores_budget: Option<usize>,
+        stream_window_size: Option<usize>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
         let _cleanup = StagedCleanup {
@@ -468,7 +491,10 @@ impl Pipeline {
         candle_gen::check_cancel(&req.cancel)?;
         check_calibration_fault(req, gen_core::MemoryPhase::Denoise)?;
         let denoise = SynchronizedPhase::new(
-            self.load_denoise_components()?,
+            match stream_window_size {
+                Some(window_size) => self.load_denoise_components_streamed(window_size)?,
+                None => self.load_denoise_components()?,
+            },
             self.device.clone(),
             "denoise components",
         );
@@ -490,6 +516,7 @@ impl Pipeline {
                 &phase0_ropes,
                 phase1_ropes.as_ref(),
                 seed,
+                attn_scores_budget,
                 &preview,
                 &req.cancel,
                 on_progress,
@@ -535,15 +562,23 @@ impl Pipeline {
             let image = run.decode_phase(|| {
                 on_progress(Progress::Decoding);
                 match &*decoder {
-                    DecoderComponents::Native(vae) => {
-                        self.decode(vae, None, latent, req.height, req.width)
-                    }
+                    DecoderComponents::Native(vae) => self.decode(
+                        vae,
+                        None,
+                        latent,
+                        req.height,
+                        req.width,
+                        decode_tiling,
+                        Some(&req.cancel),
+                    ),
                     DecoderComponents::Pid(_) => self.decode_tensor(
                         None,
                         pid_decoder.as_ref(),
                         latent,
                         req.height,
                         req.width,
+                        decode_tiling,
+                        Some(&req.cancel),
                     ),
                 }
             })?;
@@ -597,6 +632,7 @@ impl Pipeline {
         phase0_ropes: &(rope::RopeTable, Option<rope::RopeTable>),
         phase1_ropes: Option<&(rope::RopeTable, Option<rope::RopeTable>)>,
         seed: u64,
+        attn_scores_budget: Option<usize>,
         preview: &candle_gen::preview::PreviewHook<'_>,
         cancel: &gen_core::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
@@ -634,7 +670,14 @@ impl Pipeline {
                 };
                 let ts = Tensor::from_vec(vec![sigma], 1, &self.device)?;
                 let pooled = transformer.pooled_temb(&ts)?;
-                let pos = transformer.forward_prepared(latents, pos_embeds, &pooled, rope_pos)?;
+                let pos = transformer.forward_prepared_with_memory(
+                    latents,
+                    pos_embeds,
+                    &pooled,
+                    rope_pos,
+                    attn_scores_budget,
+                    cancel,
+                )?;
                 candle_gen::execution::component_runtime(
                     "chroma/transformer",
                     pos.device(),
@@ -642,7 +685,14 @@ impl Pipeline {
                 );
                 match (neg_embeds, rope_neg) {
                     (Some(neg), Some(rope_n)) => {
-                        let neg = transformer.forward_prepared(latents, neg, &pooled, rope_n)?;
+                        let neg = transformer.forward_prepared_with_memory(
+                            latents,
+                            neg,
+                            &pooled,
+                            rope_n,
+                            attn_scores_budget,
+                            cancel,
+                        )?;
                         Ok((&neg + ((&pos - &neg)? * guidance as f64)?)?)
                     }
                     _ => Ok(pos),
@@ -656,6 +706,7 @@ impl Pipeline {
     /// its own scale/shift un-scale internally. When a PiD decoder resolved (epic 7840 / sc-7853), the
     /// super-resolving `flux`-student consumes the SAME unpacked latent the VAE receives (a zero-transform
     /// seam) and emits a larger `[1,3,4H,4W]` tensor; the size is read from the tensor (never `latent*8`).
+    #[allow(clippy::too_many_arguments)]
     fn decode(
         &self,
         vae: &Vae,
@@ -663,10 +714,21 @@ impl Pipeline {
         latents: &Tensor,
         height: u32,
         width: u32,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+        cancel: Option<&gen_core::CancelFlag>,
     ) -> Result<Image> {
-        self.decode_tensor(Some(vae), pid, latents, height, width)
+        self.decode_tensor(
+            Some(vae),
+            pid,
+            latents,
+            height,
+            width,
+            decode_tiling,
+            cancel,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_tensor(
         &self,
         vae: Option<&Vae>,
@@ -674,6 +736,8 @@ impl Pipeline {
         latents: &Tensor,
         height: u32,
         width: u32,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+        cancel: Option<&gen_core::CancelFlag>,
     ) -> Result<Image> {
         let latents = unpack(latents, height as usize, width as usize)?;
         let decoded = match pid {
@@ -691,13 +755,12 @@ impl Pipeline {
                 decoded
             }
             None => {
+                let default_tiling =
+                    candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0);
+                let tiling = decode_tiling.unwrap_or(&default_tiling);
                 let decoded = vae
                     .ok_or_else(|| CandleError::Msg("chroma: native decode lacks VAE".into()))?
-                    .decode_tiled(
-                        &latents,
-                        &candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0),
-                        None,
-                    )?;
+                    .decode_tiled(&latents, tiling, cancel)?;
                 candle_gen::execution::component_runtime(
                     "chroma/vae",
                     decoded.device(),

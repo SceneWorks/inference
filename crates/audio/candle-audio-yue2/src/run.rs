@@ -1091,6 +1091,7 @@ impl Yue2Engine {
         output.check_attachments()?;
         self.check_decoder_available(settings.decoder)?;
         let options = self.options_for(settings);
+        let _residency = self.enter_layer_residency(options.layer_residency)?;
         let run_identity = output.bind(self.input_identity(input, settings)?);
         let work = match open_output(output)? {
             Opened::Complete => return self.reuse_complete(&output.dir, &run_identity, hooks),
@@ -1133,7 +1134,12 @@ impl Yue2Engine {
             None => {
                 work.clear_unrecorded(&PLAN_FILES_ALL)?;
                 let plan = match input {
-                    SongInput::Request(r) => self.plan(r, &settings.generation, hooks)?,
+                    SongInput::Request(r) => self.plan_with_graph_policy(
+                        r,
+                        &settings.generation,
+                        options.cuda_graphs,
+                        hooks,
+                    )?,
                     SongInput::Plan(p) => {
                         hooks.observer.on_stage(Stage::Plan, StageEvent::Started);
                         hooks.observer.on_stage(Stage::Plan, StageEvent::Finished);
@@ -1183,7 +1189,12 @@ impl Yue2Engine {
             }
             None => {
                 work.clear_unrecorded(&[SEMANTIC_NPY])?;
-                let semantic = self.generate_semantic(&plan, &settings.generation, hooks)?;
+                let semantic = self.generate_semantic_with_graph_policy(
+                    &plan,
+                    &settings.generation,
+                    options.cuda_graphs,
+                    hooks,
+                )?;
                 write_semantic(&work.path(SEMANTIC_NPY), &semantic.codes)?;
                 work.record(
                     Stage::Semantic,

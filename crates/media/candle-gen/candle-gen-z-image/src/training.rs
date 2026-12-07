@@ -199,29 +199,50 @@ fn compute_loss_grads(
         // The final segment's loss breakdown is read back through `parts` (declared before the
         // segments, which borrow it).
         let parts = std::cell::Cell::new(None);
-        let mut segs = dit.main_layer_segments(&ctx);
-        // Final segment: the post-main head + the negated-velocity flow-match regression (+ the
-        // planned perceptual term) -> [loss]. (`squeeze(2)` drops the singleton frame axis:
-        // (1, 16, 1, h, w) -> (1, 16, h, w).)
         let target_owned = target.clone();
         let ctx_ref = &ctx;
         let (x_t_ref, parts_ref) = (&x_t_f32, &parts);
-        segs.push(Box::new(move |st: &[Tensor]| {
-            let v = dit.velocity_out(&st[0], ctx_ref)?.squeeze(2)?.neg()?;
-            let (loss, losses) =
-                step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-            parts_ref.set(Some(losses));
-            Ok(vec![loss])
-        }));
         // Seed the checkpointed chain with the detached `unified` boundary, recovering its cotangent.
         let unified_d = unified.detach();
-        let (_, mut grads, input_cot) = checkpointed_backward_with_input_grad(
-            &segs,
-            std::slice::from_ref(&unified_d),
-            lora_vars,
-        )?;
-        drop(segs); // release the closures' borrows of `dit`/`ctx` before the stitch backward
+        let (mut grads, input_cot) = if dit.is_block_swapped() {
+            let window = dit.host_block_window(device);
+            let mut segs = dit.main_layer_segments_windowed(&ctx, &window);
+            segs.push(Box::new(move |st: &[Tensor]| {
+                let v = dit.velocity_out(&st[0], ctx_ref)?.squeeze(2)?.neg()?;
+                let (loss, losses) =
+                    step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                parts_ref.set(Some(losses));
+                Ok(vec![loss])
+            }));
+            let (_, grads, input_cot, _diag) =
+                candle_gen::train::block_swap::checkpointed_backward_with_block_swap(
+                    &window,
+                    &segs,
+                    std::slice::from_ref(&unified_d),
+                    lora_vars,
+                )?;
+            (grads, input_cot)
+        } else {
+            let mut segs = dit.main_layer_segments(&ctx);
+            // Final segment: the post-main head + the negated-velocity flow-match regression (+ the
+            // planned perceptual term) -> [loss]. (`squeeze(2)` drops the singleton frame axis:
+            // (1, 16, 1, h, w) -> (1, 16, h, w).)
+            segs.push(Box::new(move |st: &[Tensor]| {
+                let v = dit.velocity_out(&st[0], ctx_ref)?.squeeze(2)?.neg()?;
+                let (loss, losses) =
+                    step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                parts_ref.set(Some(losses));
+                Ok(vec![loss])
+            }));
+            let (_, grads, input_cot) = checkpointed_backward_with_input_grad(
+                &segs,
+                std::slice::from_ref(&unified_d),
+                lora_vars,
+            )?;
+            (grads, input_cot)
+        };
         let losses = parts.take().ok_or_else(|| {
             CandleError::Msg(format!("{LABEL}: the checkpointed loss segment never ran"))
         })?;
@@ -366,14 +387,48 @@ fn build_trainable_dit(
     root: &Path,
     device: &Device,
     dtype: DType,
+    allow_quantized_base: bool,
+    quantize: Option<candle_gen::gen_core::Quant>,
+    req: &TrainingRequest,
 ) -> Result<ZImageTransformer2DModel> {
     let vb = flow_match::component_vb(root, "transformer", device, dtype, LABEL)?;
+    let base_is_packed = vb.contains_tensor("layers.0.attention.to_q.scales")
+        || vb.contains_tensor("all_x_embedder.2-1.scales")
+        || candle_gen::quant::stored_ggml::stored_ggml_vb(&vb, "layers.0.attention.to_q")?
+            .is_some()
+        || candle_gen::quant::stored_ggml::stored_ggml_vb(&vb, "all_x_embedder.2-1")?.is_some();
+    let qlora = gen_core_train::validate_qlora_request(
+        LABEL,
+        base_is_packed || quantize.is_some(),
+        &req.config,
+    )
+    .map_err(|e| CandleError::Msg(e.to_string()))?;
+    if (base_is_packed || quantize.is_some()) && !allow_quantized_base {
+        return Err(CandleError::Msg(format!(
+            "{LABEL}: packed Q4/Q8 base requires explicit LoadSpec::allow_quantized_base = true (QLoRA opt-in)"
+        )));
+    }
+    if let Some(q) = quantize {
+        if !base_is_packed {
+            return Err(CandleError::Unsupported(format!(
+                "{LABEL}: on-load {q:?} quantization of a dense snapshot is unsupported; \
+                 select a prepacked Q4/Q8 tier for QLoRA"
+            )));
+        }
+    }
     // The vendored DiT always runs the materialized math attention (the flash/SDPA paths have no
     // backward); the stock `use_accelerated_attn` knob is irrelevant to it. `z_image_turbo` config.
-    Ok(ZImageTransformer2DModel::new(
-        &DitConfig::z_image_turbo(),
-        vb,
-    )?)
+    if base_is_packed && qlora {
+        Ok(ZImageTransformer2DModel::new_qlora(
+            &DitConfig::z_image_turbo(),
+            vb,
+        )?)
+    } else {
+        Ok(ZImageTransformer2DModel::new(
+            &DitConfig::z_image_turbo(),
+            vb,
+        )?)
+    }
 }
 
 /// Z-Image's latent family for the shared aux-loss builder (epic 2123 E8): the FLUX.1 16-channel
@@ -492,11 +547,15 @@ pub struct ZImageTrainer {
     descriptor: TrainerDescriptor,
     root: PathBuf,
     device: Device,
+    allow_quantized_base: bool,
+    quantize: Option<candle_gen::gen_core::Quant>,
 }
 
 /// Construct the (lazy) candle Z-Image trainer from a [`LoadSpec`] whose `weights` is the Z-Image
 /// snapshot directory (`tokenizer/ text_encoder/ transformer/ vae/`).
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant(LABEL, spec)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {
@@ -511,6 +570,8 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
         descriptor: trainer_descriptor(),
         root,
         device: candle_gen::default_device()?,
+        allow_quantized_base: spec.allow_quantized_base,
+        quantize: spec.quantize,
     }))
 }
 
@@ -537,6 +598,8 @@ impl Trainer for ZImageTrainer {
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
+        let _ =
+            gen_core_train::validate_qlora_request(LABEL, self.quantize.is_some(), &req.config)?;
         validate_flow_match_request(req, LABEL).map_err(Into::into)
     }
 
@@ -741,7 +804,7 @@ impl FlowMatchTrainer for ZImageTrainer {
         cache: &mut [Self::Cached],
         _aux: &mut Self::Aux,
         req: &TrainingRequest,
-        _device: &Device,
+        device: &Device,
     ) -> Result<()> {
         #[cfg(feature = "model-inference-proof")]
         if candle_gen::train::comparison::active_stage().is_some() {
@@ -750,7 +813,18 @@ impl FlowMatchTrainer for ZImageTrainer {
                 "entries": cache.iter().map(|(latent, caption, _)| serde_json::json!({"latent":latent.dims(),"caption":caption.dims(),"video_frames":1,"audio_mode":"none"})).collect::<Vec<_>>()
             }));
         }
-        dit.prepare_training_projections()?;
+        let budget = flow_match::device_training_budget_bytes(device, LABEL);
+        let plan = dit.plan_block_residency(&req.config, Some(budget))?;
+        if req.config.gradient_checkpointing && plan.is_streamed() {
+            let offloaded = dit.offload_blocks_for_training(device)?;
+            eprintln!(
+                "z_image training: 1-block-window streaming enabled ({offloaded} main layers on host; peak weights {} MiB vs resident {} MiB)",
+                plan.peak_device_weight_bytes / (1024 * 1024),
+                plan.resident_estimated_device_bytes / (1024 * 1024),
+            );
+        } else {
+            dit.prepare_training_projections()?;
+        }
         if !candle_gen::train::policy::cache_enabled() {
             return Ok(());
         }
@@ -777,7 +851,14 @@ impl FlowMatchTrainer for ZImageTrainer {
         device: &Device,
     ) -> Result<ZImageTransformer2DModel> {
         let dtype = flow_match::parse_compute_dtype(&req.config.train_dtype);
-        let mut dit = build_trainable_dit(&self.root, device, dtype)?;
+        let mut dit = build_trainable_dit(
+            &self.root,
+            device,
+            dtype,
+            self.allow_quantized_base,
+            self.quantize,
+            req,
+        )?;
         // sc-25213: the training adapter rides every projection it targets as a frozen residual for
         // the training forward/backward (off for previews, see `render_sample`). None ⇒ untouched.
         if let Some(file) = &req.config.training_adapter {
@@ -922,9 +1003,13 @@ fn render_preview(
             // `t` is the `1 − σ` conditioning the DiT embeds; the raw velocity is NEGATED to match
             // inference's `noise_pred.neg()` (the Z-Image sign convention).
             let t_tensor = Tensor::from_vec(vec![t], (1,), device)?;
-            let velocity = dit
-                .forward(latents, &t_tensor, &cap_feats, &cap_mask)?
-                .neg()?;
+            let velocity = if dit.is_block_swapped() {
+                dit.forward_windowed(latents, &t_tensor, &cap_feats, &cap_mask)?
+                    .neg()?
+            } else {
+                dit.forward(latents, &t_tensor, &cap_feats, &cap_mask)?
+                    .neg()?
+            };
             Ok(velocity)
         },
     )?;
@@ -981,6 +1066,137 @@ mod tests {
         cfg.cap_feat_dim = 64;
         let model = ZImageTransformer2DModel::new(&cfg, vb).unwrap();
         (model, cfg)
+    }
+
+    fn tiny_dit_layers(vb: VarBuilder, n_layers: usize) -> (ZImageTransformer2DModel, Config) {
+        let mut cfg = Config::z_image_turbo();
+        cfg.dim = 128;
+        cfg.n_heads = 1;
+        cfg.n_kv_heads = 1;
+        cfg.n_layers = n_layers;
+        cfg.n_refiner_layers = 1;
+        cfg.cap_feat_dim = 64;
+        let model = ZImageTransformer2DModel::new(&cfg, vb).unwrap();
+        (model, cfg)
+    }
+
+    /// SW-7433 AC2: Z-Image residency planner selects Resident when budget fits all main layers +
+    /// trunk (including refiners), and Streamed1Block (1 block + trunk) under tight budget.
+    #[test]
+    fn block_residency_planner_accounts_for_z_image_1_block_plus_trunk() {
+        let dev = Device::Cpu;
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let (dit, _cfg) = tiny_dit_layers(vb, 2);
+        let trunk = dit.trunk_weight_bytes();
+        let blocks = dit.main_layer_weight_bytes();
+        let max_blk = *blocks.iter().max().unwrap();
+        let all_blks: u64 = blocks.iter().sum();
+        assert_eq!(dit.main_layer_count(), 2);
+        assert!(max_blk > 0 && all_blks > max_blk);
+
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let resident = dit
+            .plan_block_residency(&cfg, Some(trunk + all_blks + 1024))
+            .unwrap();
+        assert!(!resident.is_streamed());
+        assert_eq!(resident.peak_device_weight_bytes, trunk + all_blks);
+
+        let streamed = dit
+            .plan_block_residency(&cfg, Some(trunk + max_blk + 1))
+            .unwrap();
+        assert!(streamed.is_streamed());
+        assert_eq!(streamed.peak_device_weight_bytes, trunk + max_blk);
+        assert_eq!(streamed.window_blocks, 1);
+    }
+
+    /// SW-7433 AC1: 1-block-window streaming over Z-Image main layers matches resident checkpointed
+    /// loss and adapter gradients across BOTH main-layer AND pre-main refiner adapters.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let dev = Device::Cpu;
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let (_fixture, cfg) = tiny_dit_layers(vb, 2);
+        let weights = vm
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_tensor().detach()))
+            .collect();
+        let (mut dit, _) = tiny_dit_layers(VarBuilder::from_tensors(weights, DType::F32, &dev), 2);
+        let suffixes: Vec<String> = Z_IMAGE_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        for (idx, v) in set.vars.iter().enumerate() {
+            let n: usize = v.as_tensor().dims().iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|j| (((idx * 29 + j * 11) % 19) as f32 - 9.0) * 0.01)
+                .collect();
+            v.set(&Tensor::from_vec(vals, v.as_tensor().dims(), &dev).unwrap())
+                .unwrap();
+        }
+        let x0 = Tensor::randn(0f32, 1f32, (1, cfg.in_channels, 4, 4), &dev).unwrap();
+        let cap = Tensor::randn(0f32, 1f32, (3usize, cfg.cap_feat_dim), &dev).unwrap();
+        let noise = Tensor::randn(0f32, 1f32, (1, cfg.in_channels, 4, 4), &dev).unwrap();
+
+        let (loss_res, g_res) = compute_loss_grads(
+            &dit,
+            &set.vars,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            DType::F32,
+            true,
+        )
+        .unwrap();
+
+        let offloaded = dit.offload_blocks_for_training(&dev).unwrap();
+        assert_eq!(offloaded, 2);
+        let (loss_stream, g_stream) = compute_loss_grads(
+            &dit,
+            &set.vars,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            DType::F32,
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            (loss_res - loss_stream).abs() < 1e-5,
+            "z-image loss parity: resident={loss_res} streamed={loss_stream}"
+        );
+        for (idx, v) in set.vars.iter().enumerate() {
+            let diff = (g_res.get(v.as_tensor()).unwrap() - g_stream.get(v.as_tensor()).unwrap())
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                diff < 1e-5,
+                "z-image streamed vs resident grad mismatch on var {idx}: {diff}"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
     }
 
     /// The pre-epic-2123 call shape (no perceptual step) for the legacy tests.
@@ -1756,6 +1972,8 @@ mod tests {
                 descriptor: trainer_descriptor(),
                 root: PathBuf::from("/nonexistent"),
                 device: Device::Cpu,
+                allow_quantized_base: false,
+                quantize: None,
             };
             let cfg = TrainingConfig {
                 train_dtype: "f32".into(),
@@ -2127,6 +2345,8 @@ mod training_adapter_tests {
             descriptor: trainer_descriptor(),
             root: PathBuf::new(),
             device: dev.clone(),
+            allow_quantized_base: false,
+            quantize: None,
         };
         let with_adapter = render_preview(&dev, &dit, &state, 0, &tcfg, 3).unwrap();
         let bare_img = trainer.render_sample(&bare, &state, 0, &tcfg, 3).unwrap();
@@ -2285,5 +2505,236 @@ mod training_adapter_tests {
         let (file, _) = write_adapter(tmp.path(), &dit, &refs, 0.05);
         let n = install_training_adapter(&mut dit, &file, DType::F32, &Device::Cpu).unwrap();
         assert_eq!(n, OSTRIS_MODULES.len());
+    }
+
+    #[test]
+    fn opt9_z_image_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            let trainer =
+                load_trainer(&opt_in_spec).expect("allow_quantized_base=true must admit Q4/Q8");
+            let req_no_qlora = TrainingRequest {
+                items: vec![candle_gen::gen_core::train::TrainingItem::captioned(
+                    "/img.png".into(),
+                    "caption".into(),
+                )],
+                config: TrainingConfig::default(),
+                output_dir: "/out".into(),
+                file_name: "adapter.safetensors".into(),
+                trigger_words: Vec::new(),
+                cancel: candle_gen::gen_core::runtime::CancelFlag::new(),
+            };
+            assert!(
+                trainer.validate(&req_no_qlora).is_err(),
+                "validate must require qlora_quantized_base=true when {q:?} is requested"
+            );
+        }
+    }
+
+    #[test]
+    fn opt9_z_image_qlora_packed_q4_base_converges_and_exports_portable_lora() {
+        use candle_gen::train::lora::{build_lora_targets, save_lora_peft};
+        use candle_gen::train::optim::TrainOptimizer;
+        use std::collections::HashMap;
+
+        let dev = Device::Cpu;
+        let vm = VarMap::new();
+        let vb_dense = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let mut cfg = DitConfig::z_image_turbo();
+        cfg.dim = 128;
+        cfg.n_heads = 1;
+        cfg.n_kv_heads = 1;
+        cfg.n_layers = 1;
+        cfg.n_refiner_layers = 1;
+        cfg.cap_feat_dim = 64;
+        // Populate dense VarMap with every tensor required by the tiny Z-Image DiT.
+        let _dense_probe = ZImageTransformer2DModel::new(&cfg, vb_dense).unwrap();
+
+        // Build a synthetic MLX-packed Q4 safetensors file where every `layers.0` linear
+        // projection is stored as packed `(weight: U32, scales: F32, biases: F32)` (group 64).
+        let pack_q4 = |out_dim: usize, in_dim: usize, seed: u32| -> (Tensor, Tensor, Tensor) {
+            let words_per_row = in_dim / 8;
+            let groups = in_dim / 64;
+            let mut wq = Vec::with_capacity(out_dim * words_per_row);
+            for r in 0..out_dim {
+                for w in 0..words_per_row {
+                    let mut word = 0u32;
+                    for n in 0..8 {
+                        let nib = (r as u32 * 7 + w as u32 * 13 + n + seed) & 0xF;
+                        word |= nib << (n * 4);
+                    }
+                    wq.push(word);
+                }
+            }
+            let scales = vec![0.01f32; out_dim * groups];
+            let biases = vec![-0.075f32; out_dim * groups];
+            (
+                Tensor::from_vec(wq, (out_dim, words_per_row), &dev).unwrap(),
+                Tensor::from_vec(scales, (out_dim, groups), &dev).unwrap(),
+                Tensor::from_vec(biases, (out_dim, groups), &dev).unwrap(),
+            )
+        };
+
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        let data = vm.data().lock().unwrap();
+        for (name, var) in data.iter() {
+            let t = var.as_tensor().clone();
+            if name.starts_with("layers.0.")
+                && name.ends_with(".weight")
+                && t.rank() == 2
+                && t.dim(1).unwrap() % 64 == 0
+            {
+                let stem = name.strip_suffix(".weight").unwrap();
+                let (out_dim, in_dim) = t.dims2().unwrap();
+                let (wq, s, b) = pack_q4(out_dim, in_dim, name.len() as u32);
+                tensors.insert(name.clone(), wq);
+                tensors.insert(format!("{stem}.scales"), s);
+                tensors.insert(format!("{stem}.biases"), b);
+            } else {
+                tensors.insert(name.clone(), t);
+            }
+        }
+        drop(data);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let packed_path = tmp.path().join("packed_z_image.safetensors");
+        candle_gen::candle_core::safetensors::save(&tensors, &packed_path).unwrap();
+        // SAFETY: freshly written tempdir file, single-reader.
+        let vb_packed =
+            unsafe { VarBuilder::from_mmaped_safetensors(&[&packed_path], DType::F32, &dev) }
+                .unwrap();
+
+        let mut dit = ZImageTransformer2DModel::new_qlora(&cfg, vb_packed).unwrap();
+        assert!(
+            dit.is_packed(),
+            "new_qlora must keep packed Q4 base projections quantized"
+        );
+
+        let target_paths: Vec<String> = [
+            "layers.0.attention.to_q",
+            "layers.0.attention.to_k",
+            "layers.0.attention.to_v",
+            "layers.0.attention.to_out.0",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let lora = build_lora_targets(&mut dit, &target_paths, 4, 4.0, 7, &dev).unwrap();
+        let vars = lora.vars.clone();
+        let mut opt = TrainOptimizer::from_config("adamw", vars.clone(), 1e-2, 0.0).unwrap();
+
+        let x0 = Tensor::from_vec(
+            (0..16 * 4 * 4)
+                .map(|i| ((i as f32) * 0.17).sin() * 0.5)
+                .collect::<Vec<_>>(),
+            (1, 16, 4, 4),
+            &dev,
+        )
+        .unwrap();
+        let cap = Tensor::from_vec(
+            (0..6 * cfg.cap_feat_dim)
+                .map(|i| ((i as f32) * 0.29).cos() * 0.5)
+                .collect::<Vec<_>>(),
+            (6, cfg.cap_feat_dim),
+            &dev,
+        )
+        .unwrap();
+        let noise = Tensor::from_vec(
+            (0..16 * 4 * 4)
+                .map(|i| ((i as f32) * 0.37).cos() * 0.5)
+                .collect::<Vec<_>>(),
+            (1, 16, 4, 4),
+            &dev,
+        )
+        .unwrap();
+
+        let (first_losses, first_grads) = compute_loss_grads(
+            &dit,
+            &vars,
+            &x0,
+            &cap,
+            0.5,
+            &noise,
+            false,
+            None,
+            DType::F32,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(first_losses.total.is_finite());
+        let nonzero = vars
+            .iter()
+            .filter(|v| {
+                first_grads
+                    .get(v.as_tensor())
+                    .map(|g| {
+                        let vals = g.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                        assert!(vals.iter().all(|x| x.is_finite()));
+                        vals.iter().any(|x| x.abs() > 0.0)
+                    })
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(
+            nonzero > 0,
+            "Z-Image QLoRA must produce finite non-zero grads"
+        );
+        opt.step(&first_grads).unwrap();
+
+        let mut last_loss = first_losses.total;
+        for _ in 0..8 {
+            let (losses, grads) = compute_loss_grads(
+                &dit,
+                &vars,
+                &x0,
+                &cap,
+                0.5,
+                &noise,
+                false,
+                None,
+                DType::F32,
+                false,
+                None,
+            )
+            .unwrap();
+            assert!(losses.total.is_finite());
+            opt.step(&grads).unwrap();
+            last_loss = losses.total;
+        }
+        assert!(
+            last_loss < first_losses.total,
+            "Z-Image QLoRA loss must decrease: first={} last={}",
+            first_losses.total,
+            last_loss
+        );
+
+        let exported = tmp.path().join("z_image_qlora.safetensors");
+        save_lora_peft(&lora, "diffusion_model", &HashMap::new(), &exported).unwrap();
+        let loaded = candle_gen::candle_core::safetensors::load(&exported, &dev).unwrap();
+        assert!(
+            loaded.len() >= target_paths.len() * 2,
+            "portable PEFT LoRA export must include A/B tensors for every target"
+        );
+        for t in loaded.values() {
+            let vals = t
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            assert!(vals.iter().all(|v| v.is_finite()));
+        }
     }
 }

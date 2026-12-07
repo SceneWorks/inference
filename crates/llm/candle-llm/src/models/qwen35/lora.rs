@@ -86,13 +86,19 @@ impl Qwen35Model {
         validated: &ValidatedLlmAdapter,
         weights: &Weights,
     ) -> Result<()> {
+        let Qwen35Stack::Resident(layers) = &mut self.stack else {
+            return Err(Error::Unsupported(
+                "LoRA adapters require a resident decoder stack; layer_residency=Sequential is unsupported"
+                    .into(),
+            ));
+        };
         let experts = self.cfg.moe.as_ref().map_or(0, |m| m.num_experts as usize);
         if validated.geometry.model_type != "qwen4_moe_text"
-            || validated.geometry.num_hidden_layers != self.layers.len()
+            || validated.geometry.num_hidden_layers != layers.len()
             || validated.geometry.num_experts != experts
             || experts == 0
             || validated.projections.is_empty()
-            || self.layers.iter().any(DecoderLayer::has_qwen4_adapter)
+            || layers.iter().any(DecoderLayer::has_qwen4_adapter)
         {
             return Err(Error::Config(
                 "Qwen4 adapter geometry mismatch, empty targets, or adapter already installed"
@@ -103,8 +109,7 @@ impl Qwen35Model {
         let mut prepared = Vec::with_capacity(validated.projections.len());
         for p in &validated.projections {
             core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
-            let layer = self
-                .layers
+            let layer = layers
                 .get(p.layer)
                 .ok_or_else(|| Error::Config(format!("invalid adapter layer {}", p.layer)))?;
             let (slot, dims) = layer.qwen4_adapter_slot(p.projection)?;
@@ -144,7 +149,7 @@ impl Qwen35Model {
         }
         core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         for (i, factors) in prepared {
-            let layer = &mut self.layers[i];
+            let layer = &mut layers[i];
             match (&mut layer.mixer, &mut layer.ffn, factors) {
                 (Mixer::Attn(a), _, Prepared::Linear(Slot::Attention(i), f)) => {
                     a.adapters.insert(i, f)

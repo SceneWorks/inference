@@ -8,10 +8,10 @@
 pub mod dit;
 pub mod sampling;
 
-pub use dit::{SupraBlockParts, SupraDit, SupraDitParts, LN_EPS};
+pub use dit::{run_block_parts_with_sdpa, SupraBlockParts, SupraDit, SupraDitParts, LN_EPS};
 pub use sampling::{
-    broadcast, denoise, predict_velocity_with_dit, velocity, ContextBatch, Supra2DriverMeta,
-    Supra2EulerDriver, Supra2VelocityForward,
+    broadcast, denoise, denoise_with_forward, predict_velocity_with_dit, velocity, ContextBatch,
+    Supra2DriverMeta, Supra2EulerDriver, Supra2VelocityForward,
 };
 
 #[cfg(test)]

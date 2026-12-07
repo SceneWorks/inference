@@ -12,47 +12,82 @@ pub(crate) fn footprint_sources(s: &Sources) -> gen_core::Result<PerComponentByt
         vae: facts.decoder_bytes,
     })
 }
-pub(crate) fn memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+pub const DECODE_TILE_EDGES: &[u32] = &[768, 640, 512];
+pub const DECODE_TILE_EDGE: u32 = 768;
+pub const DECODE_OVERLAP: u32 = 128;
+pub const ATTENTION_CHUNK_SIZE: u32 = 67_108_864;
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+pub const BASE_CALIBRATION_FINGERPRINT: &str = "moss-image-base-candle-v1";
+pub const SFT_CALIBRATION_FINGERPRINT: &str = "moss-image-sft-candle-v1";
+
+const MOSS_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const MOSS_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+
+pub(crate) fn memory_contract_spec(variant: MossImageVariant) -> gen_core::RouteMemoryContractSpec {
     const FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
         MemoryFormulaVariable::AssetBytes,
         MemoryFormulaVariable::BatchCount,
         MemoryFormulaVariable::ConditioningTokenCount,
         MemoryFormulaVariable::PixelCount,
     ];
+    let calibration = match variant {
+        MossImageVariant::Base => BASE_CALIBRATION_FINGERPRINT,
+        MossImageVariant::Sft => SFT_CALIBRATION_FINGERPRINT,
+    };
     gen_core::RouteMemoryContractSpec {
-        resident_only: true,
+        resident_only: false,
         surface_universe: gen_core::RouteMemorySurfaceUniverse::Bf16Only,
-        backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
-            device_residency: true,
-            host_backed_weights: gen_core::RouteCudaCapabilityMode::Disabled,
-            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::Disabled,
-            window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
-        },
-        staged_residency: gen_core::RouteStagedResidencyMode::Unsupported,
+        backend: gen_core::RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
-        codec: gen_core::RouteCodecMemorySpec::Missing,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: &[DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
         pid_decode: None,
-        attention: gen_core::RouteAttentionMemorySpec::Missing,
-        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: MOSS_WINDOW_SIZES,
+            components: MOSS_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: true,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: gen_core::RouteMemoryFormulaSpec {
             mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
-            include_overlay_when_resident_overlay_present: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
+            include_overlay_when_resident_overlay_present: true,
             static_resident_components: &[],
-            include_decode_tile_when_implemented: false,
+            include_decode_tile_when_implemented: true,
             formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
-            weights_free: gen_core::RouteCalibrationSource::None,
-            production_default: gen_core::RouteCalibrationSource::None,
+            weights_free: gen_core::RouteCalibrationSource::Fixed(calibration),
+            production_default: gen_core::RouteCalibrationSource::Fixed(calibration),
             route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
-        phase_facts: None,
+        phase_facts: Some(gen_core::RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::ThreeStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
         load_rules: gen_core::RouteMemoryLoadRules {
             require_dir_in_weights_free: false,
             require_dir_in_production: false,
@@ -282,12 +317,12 @@ pub fn selected_preload_estimate_with_check(
     if request.cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
-    check_request(request)?;
+    check_request(spec, request)?;
     check()?;
     let r = MossImageResolved::resolve(variant, request)?;
     let images = inputs.validate(request, &r)?;
     crate::checked_host_elements(request, images)?;
-    check_request(request)?;
+    check_request(spec, request)?;
     let s = Sources::selected_with_check(variant, spec, r.acceleration, &request.cancel, check)?;
     let asset_facts = selected_facts(&s, r.acceleration)?;
     let branches = branches(&r);
@@ -299,16 +334,12 @@ pub fn selected_preload_estimate_with_check(
         branches,
     )?;
     let owned_shard_transient_bytes = owned_shard_bytes(&s, r.acceleration)?;
-    let staged = request
-        .memory
-        .map_or(spec.offload_policy == OffloadPolicy::Sequential, |m| {
-            m.stage_residency
-        });
-    let peak_bytes = estimate(&s, &r, request, images, staged)?;
+    let mem_opts = resolve_request_memory_options(spec, request)?;
+    let peak_bytes = estimate(&s, &r, request, images, mem_opts.stage_residency)?;
     if request.cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
-    check_request(request)?;
+    check_request(spec, request)?;
     check()?;
     Ok(SelectedPreloadEstimate {
         asset_facts,
@@ -417,21 +448,120 @@ pub fn request_workspace_bytes(
         .max(w.decode)
         .saturating_add(512 * 1024 * 1024))
 }
-pub(crate) fn check_request(req: &GenerationRequest) -> gen_core::Result<()> {
-    if req.memory.is_some_and(|m| {
-        m.tile_vae_decode
-            || m.chunk_attention
-            || m.stream_transformer_blocks
-            || m.decode_tile_edge.is_some()
-            || m.decode_overlap.is_some()
-            || m.attention_chunk_size.is_some()
-            || m.transformer_window_size.is_some()
-            || m.transformer_window_component.is_some()
-    }) {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MossMemoryOptions {
+    pub(crate) stage_residency: bool,
+    pub(crate) decode_tiling: Option<(u32, u32)>,
+    pub(crate) attn_scores_budget: Option<usize>,
+    pub(crate) stream_window_size: Option<usize>,
+}
+
+pub(crate) fn resolve_request_memory_options(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<MossMemoryOptions> {
+    let Some(memory) = req.memory else {
+        return Ok(MossMemoryOptions {
+            stage_residency: spec.offload_policy == OffloadPolicy::Sequential,
+            decode_tiling: None,
+            attn_scores_budget: None,
+            stream_window_size: (spec.load_shape == LoadShape::DeferredMaterialization)
+                .then_some(TRANSFORMER_WINDOW_SIZE as usize),
+        });
+    };
+
+    let decode_tiling = if memory.tile_vae_decode {
+        let edge = memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGE);
+        let overlap = memory.decode_overlap.unwrap_or(DECODE_OVERLAP);
+        if !DECODE_TILE_EDGES.contains(&edge) || overlap != DECODE_OVERLAP {
+            return Err(gen_core::Error::Unsupported(format!(
+                "MOSS decode tile geometry ({edge}, {overlap}) is outside published domain"
+            )));
+        }
+        Some((edge, overlap))
+    } else if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
         return Err(gen_core::Error::Unsupported(
-            "MOSS does not support request-selected VAE tiling, attention chunk sizes or block streaming".into(),
+            "MOSS decode tile geometry requires tile_vae_decode = true".into(),
         ));
-    }
+    } else {
+        None
+    };
+
+    let attn_scores_budget = if memory.chunk_attention {
+        let chunk = memory.attention_chunk_size.unwrap_or(ATTENTION_CHUNK_SIZE);
+        if chunk != ATTENTION_CHUNK_SIZE {
+            return Err(gen_core::Error::Unsupported(format!(
+                "MOSS attention chunk size {chunk} is outside published domain ({ATTENTION_CHUNK_SIZE})"
+            )));
+        }
+        Some(chunk as usize)
+    } else if memory.attention_chunk_size.is_some() {
+        return Err(gen_core::Error::Unsupported(
+            "MOSS attention_chunk_size requires chunk_attention = true".into(),
+        ));
+    } else {
+        None
+    };
+
+    let stream_window_size = if memory.stream_transformer_blocks {
+        if !memory.stage_residency {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS stream_transformer_blocks requires stage_residency = true".into(),
+            ));
+        }
+        if spec.load_shape != LoadShape::DeferredMaterialization {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS stream_transformer_blocks requires DeferredMaterialization".into(),
+            ));
+        }
+        if !spec.adapters.is_empty() {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS stream_transformer_blocks does not support runtime adapters".into(),
+            ));
+        }
+        if let Some(component) = memory.transformer_window_component {
+            if component != TransformerComponent::Dit {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "MOSS unsupported transformer_window_component {component:?}"
+                )));
+            }
+        }
+        let window = memory
+            .transformer_window_size
+            .unwrap_or(TRANSFORMER_WINDOW_SIZE);
+        if window != TRANSFORMER_WINDOW_SIZE {
+            return Err(gen_core::Error::Unsupported(format!(
+                "MOSS transformer_window_size {window} is outside published domain ({TRANSFORMER_WINDOW_SIZE})"
+            )));
+        }
+        Some(window as usize)
+    } else if memory.transformer_window_size.is_some()
+        || memory.transformer_window_component.is_some()
+    {
+        return Err(gen_core::Error::Unsupported(
+            "MOSS transformer window parameters require stream_transformer_blocks = true".into(),
+        ));
+    } else if spec.load_shape == LoadShape::DeferredMaterialization {
+        if !spec.adapters.is_empty() {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS DeferredMaterialization does not support runtime adapters".into(),
+            ));
+        }
+        Some(TRANSFORMER_WINDOW_SIZE as usize)
+    } else {
+        None
+    };
+
+    Ok(MossMemoryOptions {
+        stage_residency: memory.stage_residency || spec.offload_policy == OffloadPolicy::Sequential,
+        decode_tiling,
+        attn_scores_budget,
+        stream_window_size,
+    })
+}
+
+pub(crate) fn check_request(spec: &LoadSpec, req: &GenerationRequest) -> gen_core::Result<()> {
+    let _ = resolve_request_memory_options(spec, req)?;
     Ok(())
 }
 
@@ -460,20 +590,26 @@ pub fn edit_request_peak(
     let resolved = MossImageResolved::resolve(variant, &request)?;
     let images = inputs.advanced.validate(&request, &resolved)?;
     crate::checked_host_elements(&request, images)?;
-    check_request(&request)?;
+    let mem_opts = resolve_request_memory_options(spec, &request)?;
+    if mem_opts.stream_window_size.is_some() {
+        return Err(gen_core::Error::Unsupported(
+            "MOSS edit requests do not support block-streamed transformer execution".into(),
+        ));
+    }
     crate::transformer::check_cancel(&request.cancel)?;
     let edit = crate::edit::extra_peak(inputs, &request)?;
     crate::edit::EditAssets::prepare(spec)?;
     let sources =
         Sources::selected_with_cancel(variant, spec, MossImageAcceleration::Off, &request.cancel)?;
-    let staged = request
-        .memory
-        .map_or(spec.offload_policy == OffloadPolicy::Sequential, |m| {
-            m.stage_residency
-        });
-    edit_estimate(&sources, &resolved, &request, images, staged)?
-        .checked_add(edit)
-        .ok_or_else(|| gen_core::Error::Unsupported("MOSS edit peak overflow".into()))
+    edit_estimate(
+        &sources,
+        &resolved,
+        &request,
+        images,
+        mem_opts.stage_residency,
+    )?
+    .checked_add(edit)
+    .ok_or_else(|| gen_core::Error::Unsupported("MOSS edit peak overflow".into()))
 }
 pub(crate) fn safety_check(
     spec: &LoadSpec,
@@ -491,6 +627,87 @@ pub(crate) fn safety_check(
         return MemorySafetyDecision::Reject { reason: "MOSS accepts one to four typed edit reference slots only with its exact edit component; PID/phases are unsupported".into() };
     }
     gen_core::default_registered_memory_strategy_safety_check(spec, contract, context)
+}
+
+fn route_gate(
+    _contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<()> {
+    if context.geometry.reference_count != 0 || context.use_pid || context.has_phases {
+        return Err(gen_core::Error::Unsupported(
+            "MOSS accepts edit references only with its exact edit component; PID/phases are unsupported".into(),
+        ));
+    }
+    Ok(())
+}
+
+const MEMORY_PROFILE: ProviderMemoryProfile = ProviderMemoryProfile {
+    tier: MemoryProfileTier::Requested,
+    gates: MemoryProfileGates::within(route_gate),
+    fixtures: MemoryProfileFixtures::routes(&[MemoryFixtureRoute::TEXT_TO_IMAGE])
+        .implemented_only(),
+    ..ProviderMemoryProfile::STANDARD
+};
+
+pub(crate) fn valid_behavior_fixtures(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    strategy: MemoryStrategy,
+) -> gen_core::Result<Vec<MemoryBehaviorFixture>> {
+    standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
+}
+
+pub(crate) fn prepare_execution_with_device(
+    spec: &LoadSpec,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let provider_id = if contract.provider_id == MossImageVariant::Base.provider_id() {
+        MossImageVariant::Base.provider_id()
+    } else {
+        MossImageVariant::Sft.provider_id()
+    };
+    let decision = safety_check(spec, contract, context);
+    let blocks = contract.architecture_facts.transformer_blocks.unwrap_or(42) as usize;
+    candle_gen::request_scope::prepare_candle_execution(
+        decision,
+        provider_id,
+        device,
+        contract,
+        context,
+        move |plan| {
+            plan.with_component_lifetimes(Some(ComponentLifetimes::for_staged_schedule(
+                StagedWeightSchedule::ThreeStage,
+            )))
+            .with_transformer_blocks(blocks)
+        },
+    )
+}
+
+fn prepare_admitted_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_device(
+        spec,
+        candle_gen::candle_core::Device::Cpu,
+        contract,
+        context,
+    )
+}
+
+pub(crate) const fn memory_execution(variant: MossImageVariant) -> MemoryExecutionRegistration {
+    MemoryExecutionRegistration {
+        provider_id: match variant {
+            MossImageVariant::Base => "moss_image_base",
+            MossImageVariant::Sft => "moss_image_sft",
+        },
+        valid_fixtures: valid_behavior_fixtures,
+        prepare_execution: prepare_admitted_execution,
+    }
 }
 
 #[cfg(test)]
@@ -573,6 +790,10 @@ mod tests {
         let mut spec = LoadSpec::new(WeightsSource::Dir("unused-memory-guard".into()));
         let contract =
             contract_sources(MossImageVariant::Sft, &crate::tests::synthetic_sources()).unwrap();
+        let cal = contract
+            .calibration
+            .as_ref()
+            .expect("moss_image_sft publishes calibration");
         let mut context = MemoryRunContext {
             selection: MemorySelection {
                 strategy: MemoryStrategy::Resident,
@@ -584,8 +805,8 @@ mod tests {
                 },
             },
             optimization_authority: MemoryOptimizationAuthority::Resident,
-            calibration_abi: 0,
-            calibration_fingerprint: String::new(),
+            calibration_abi: cal.abi,
+            calibration_fingerprint: cal.fingerprint.clone(),
             load_shape: spec.load_shape,
             mode: MemoryMode::Edit,
             has_reference: true,
@@ -952,5 +1173,61 @@ mod tests {
             footprint.dit + footprint.text_encoder + footprint.vae,
             "adapter must be charged exactly once in the public memory contract"
         );
+    }
+
+    #[test]
+    fn resident_deferred_load_and_memory_options_align_with_surface() {
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-moss".into()))
+            .with_offload_policy(OffloadPolicy::Resident)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        // Loader must not reject (Resident, DeferredMaterialization) with an offload-policy error.
+        let load_err = crate::MossImageGenerator::load_on_device(
+            MossImageVariant::Sft,
+            &spec,
+            candle_gen::candle_core::Device::Cpu,
+        )
+        .err()
+        .expect("nonexistent dir still fails source resolution");
+        assert!(
+            !load_err.to_string().contains("OffloadPolicy::Sequential"),
+            "unexpected offload-policy rejection: {load_err}"
+        );
+
+        let req = GenerationRequest::default();
+        let default_opts = resolve_request_memory_options(&spec, &req).unwrap();
+        assert!(!default_opts.stage_residency);
+        assert_eq!(
+            default_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let mut non_staged = req.clone();
+        non_staged.memory = Some(GenerationMemory::default());
+        let non_staged_opts = resolve_request_memory_options(&spec, &non_staged).unwrap();
+        assert!(!non_staged_opts.stage_residency);
+        assert_eq!(
+            non_staged_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let mut streamed = req.clone();
+        streamed.memory = Some(GenerationMemory {
+            stage_residency: true,
+            stream_transformer_blocks: true,
+            transformer_window_size: Some(TRANSFORMER_WINDOW_SIZE),
+            transformer_window_component: Some(TransformerComponent::Dit),
+            ..Default::default()
+        });
+        let streamed_opts = resolve_request_memory_options(&spec, &streamed).unwrap();
+        assert!(streamed_opts.stage_residency);
+        assert_eq!(
+            streamed_opts.stream_window_size,
+            Some(TRANSFORMER_WINDOW_SIZE as usize)
+        );
+
+        let eager_spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-moss".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::EagerMaterialization);
+        assert!(resolve_request_memory_options(&eager_spec, &streamed).is_err());
     }
 }

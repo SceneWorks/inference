@@ -127,6 +127,18 @@ impl AttentionMHA {
         Ok(())
     }
 
+    #[cfg(feature = "training")]
+    fn weight_elems(&self) -> u64 {
+        let mut total = [&self.q, &self.k, &self.v, &self.out]
+            .into_iter()
+            .map(super::linear_elems)
+            .fold(0u64, u64::saturating_add);
+        for lin in [&self.to_k_ip, &self.to_v_ip].into_iter().flatten() {
+            total = total.saturating_add(super::linear_elems(lin));
+        }
+        total
+    }
+
     fn quantize_using(
         &mut self,
         prefix: &str,
@@ -447,6 +459,26 @@ impl TransformerBlock {
         self.linear2.cast_weights(dtype)?;
         self.linear3.cast_weights(dtype)?;
         Ok(())
+    }
+
+    #[cfg(feature = "training")]
+    fn weight_elems(&self) -> u64 {
+        [
+            &self.norm1_w,
+            &self.norm1_b,
+            &self.norm2_w,
+            &self.norm2_b,
+            &self.norm3_w,
+            &self.norm3_b,
+        ]
+        .into_iter()
+        .map(super::array_elems)
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(self.attn1.weight_elems())
+        .saturating_add(self.attn2.weight_elems())
+        .saturating_add(super::linear_elems(&self.linear1))
+        .saturating_add(super::linear_elems(&self.linear2))
+        .saturating_add(super::linear_elems(&self.linear3))
     }
 
     /// iOS quantum scratch (sc-26270) for this block over `tokens` latent tokens at the forward's
@@ -779,6 +811,18 @@ impl Transformer2D {
             b.cast_weights(dtype)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "training")]
+    pub(crate) fn weight_elems(&self) -> u64 {
+        let mut total = super::array_elems(&self.norm_w)
+            .saturating_add(super::array_elems(&self.norm_b))
+            .saturating_add(super::linear_elems(&self.proj_in))
+            .saturating_add(super::linear_elems(&self.proj_out));
+        for b in &self.blocks {
+            total = total.saturating_add(b.weight_elems());
+        }
+        total
     }
 
     /// `x`: NHWC `[B, H, W, C]`; `encoder_x`: text memory `[B, S, Dctx]`.

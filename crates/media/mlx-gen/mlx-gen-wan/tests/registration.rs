@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use mlx_gen::gen_core::GenerationMemory;
 use mlx_gen::{
     AdapterKind, AdapterSpec, Conditioning, ConditioningKind, GenerationRequest, Image, LoadSpec,
-    Modality, OffloadPolicy, Precision, Quant, ReplacementMode, WeightsSource,
+    Modality, Precision, Quant, ReplacementMode, WeightsSource,
 };
 
 use mlx_gen_wan::{MODEL_ID, MODEL_ID_I2V_14B, MODEL_ID_T2V_14B, MODEL_ID_VACE, MODEL_ID_VACE_FUN};
@@ -169,10 +169,9 @@ fn load_reads_config_and_wires_generate() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = temp_model_dir(&tmp, "load");
     // This config-only fixture intentionally exercises the legacy loader without production assets;
-    // Sequential is outside SC-19236's calibrated Resident/Eager surface, so it keeps publishing no
-    // contract and defers the missing-weight error until generate as this test historically expects.
-    let load_spec = LoadSpec::new(WeightsSource::Dir(dir.clone()))
-        .with_offload_policy(OffloadPolicy::Sequential);
+    // load-time quantization over an unquantized config.json uses the compatibility path that
+    // publishes no contract and defers the missing-weight error until generate as this test expects.
+    let load_spec = LoadSpec::new(WeightsSource::Dir(dir.clone())).with_quant(Quant::Q8);
     let g = mlx_gen_wan::provider_registry()
         .unwrap()
         .load(MODEL_ID, &load_spec)
@@ -218,8 +217,7 @@ fn load_reads_config_and_wires_generate() {
 fn bounded_decode_carrier_is_validated_before_stage_one_loads_weights() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = temp_model_dir(&tmp, "bounded-before-stage-one");
-    let load_spec =
-        LoadSpec::new(WeightsSource::Dir(dir)).with_offload_policy(OffloadPolicy::Sequential);
+    let load_spec = LoadSpec::new(WeightsSource::Dir(dir)).with_quant(Quant::Q8);
     let generator = mlx_gen_wan::provider_registry()
         .unwrap()
         .load(MODEL_ID, &load_spec)
@@ -258,8 +256,7 @@ fn dense_wan_ids_enforce_the_shared_frame_ceiling() {
     ] {
         let dir = temp_model_dir_with(&tmp, &format!("{id}-frame-cap"), config);
         let load_spec = if id == MODEL_ID {
-            LoadSpec::new(WeightsSource::Dir(dir.clone()))
-                .with_offload_policy(OffloadPolicy::Sequential)
+            LoadSpec::new(WeightsSource::Dir(dir.clone())).with_quant(Quant::Q8)
         } else {
             LoadSpec::new(WeightsSource::Dir(dir.clone()))
         };

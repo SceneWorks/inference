@@ -10,6 +10,10 @@ use candle_gen::gen_core::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
 use candle_gen::Result;
 
 pub fn seedvr2_dit_component_plan() -> ComponentPlan {
+    seedvr2_dit_component_plan_for_blocks(32)
+}
+
+pub fn seedvr2_dit_component_plan_for_blocks(blocks: usize) -> ComponentPlan {
     ComponentPlan {
         component_id: "transformer".into(),
         required: true,
@@ -41,7 +45,7 @@ pub fn seedvr2_dit_component_plan() -> ComponentPlan {
         tier: ComponentTier::follow_selected(),
         block_layout: BlockLayout::IndexedBlocks {
             prefix: "blocks.".into(),
-            count: 32,
+            count: blocks,
             streamable: true,
         },
         expectations: WeightExpectation {
@@ -101,9 +105,13 @@ pub fn seedvr2_vae_component_plan() -> ComponentPlan {
 }
 
 pub fn seedvr2_weight_plan(plan_id: &str) -> WeightPlan {
+    let blocks = if plan_id.contains("7b") { 36 } else { 32 };
     WeightPlan::new(
         plan_id,
-        vec![seedvr2_dit_component_plan(), seedvr2_vae_component_plan()],
+        vec![
+            seedvr2_dit_component_plan_for_blocks(blocks),
+            seedvr2_vae_component_plan(),
+        ],
     )
 }
 

@@ -130,6 +130,7 @@ const _: fn() = || {
     );
 };
 
+pub use candle_audio::cuda_graph::CudaGraphPolicy;
 pub use candle_audio::gen_core;
 
 pub mod closure;
@@ -174,6 +175,7 @@ pub use engine::{
 pub use fp8::ArPrecision;
 pub use inventory::{Closure, Component, ComponentId, VaeVariant};
 pub use license::COMPONENT_LICENSES;
+pub use model::{LayerResidency, Yue2WeightResidency};
 pub use nar::{synthesize, NarOptions, QueryTile, SongNoise, SynthesisRequest, Yue2Nar};
 pub use plan::{PlanError, PlanIdentity, PlanStep, SemanticConditioning, SymbolicPlan};
 pub use precision::Tier;

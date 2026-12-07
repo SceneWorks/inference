@@ -99,6 +99,9 @@ pub struct TransformRequest {
     /// declared default; a provider without the knob refuses `Some(_)`
     /// ([`TransformCapabilities::supports_color_fix`]).
     pub color_fix: Option<bool>,
+    /// Optional request-scoped memory strategy controls (e.g. bounded attention on Iris-3B
+    /// restoration, `SW-7439` / OPT-12). `None` keeps the provider's default execution path.
+    pub memory: Option<crate::GenerationMemory>,
     pub cancel: CancelFlag,
 }
 

@@ -61,6 +61,45 @@ impl<F: Supra2VelocityForward> gen_model_supra2::Supra2VelocityForward<Tensor>
     }
 }
 
+struct CandleDitForward<'a> {
+    dit: &'a SupraDit,
+    cond: ContextBatch<'a>,
+    uncond: Option<ContextBatch<'a>>,
+}
+
+impl gen_model_supra2::Supra2VelocityForward<Tensor> for CandleDitForward<'_> {
+    type Error = Error;
+
+    fn predict_velocity(
+        &self,
+        z: &Tensor,
+        t: f32,
+        _step_index: usize,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let n = z.dim(0)?;
+        match self.uncond {
+            Some(u) => {
+                let z2 = Tensor::cat(&[z, z], 0)?;
+                let tf = self.dit.timestep_features(&vec![t; 2 * n])?;
+                let ctx = Tensor::cat(&[self.cond.context, u.context], 0)?;
+                let mask = Tensor::cat(&[self.cond.mask, u.mask], 0)?;
+                let both = self.dit.forward(&z2, &tf, &ctx, &mask)?;
+                let vc = both.narrow(0, 0, n)?;
+                let vu = both.narrow(0, n, n)?;
+                Ok((vc, Some(vu)))
+            }
+            None => {
+                let tf = self.dit.timestep_features(&vec![t; n])?;
+                Ok((
+                    self.dit
+                        .forward(z, &tf, self.cond.context, self.cond.mask)?,
+                    None,
+                ))
+            }
+        }
+    }
+}
+
 /// One velocity evaluation, upstream's loop body: with `uncond`, the conditional and unconditional
 /// halves run as one `2B` batch and mix via [`gen_core::guidance::cfg`] (`v_u + g·(v_c − v_u)`);
 /// without, a plain conditional pass.
@@ -72,7 +111,12 @@ pub fn velocity(
     uncond: Option<ContextBatch<'_>>,
     guidance: f32,
 ) -> Result<Tensor> {
-    shared::velocity(dit.inner(), z, t, cond, uncond, guidance)
+    let fwd = CandleDitForward { dit, cond, uncond };
+    let (vc, vu) = gen_model_supra2::Supra2VelocityForward::predict_velocity(&fwd, z, t, 0)?;
+    match vu {
+        Some(vu) => Ok((&vu + &((&vc - &vu)? * f64::from(guidance))?)?),
+        None => Ok(vc),
+    }
 }
 
 /// Typed [`FamilyDriver`] for Candle Supra2-IMG uniform-Euler rectified-flow denoising (`SW-6970`,
@@ -147,14 +191,14 @@ pub fn denoise(
         "supra2_guidance",
         serde_json::json!({"guidance_bits":guidance.to_bits(),"cfg":uncond.is_some(),"dt_bits":dt.to_bits()}),
     );
-    shared::denoise(
-        dit.inner(),
+    shared::denoise_with_forward(
+        CandleLayerBackend,
+        dit.device(),
         CANDLE_META,
         z0,
         steps,
         guidance,
-        cond,
-        uncond,
+        CandleDitForward { dit, cond, uncond },
         cancel,
         progress,
     )

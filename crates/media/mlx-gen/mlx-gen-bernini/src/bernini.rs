@@ -1073,6 +1073,7 @@ impl Bernini {
         init_noise: &Array,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let cfg = &self.config;
         let base_g = VitGuidanceParams {
             omega_txt: render_plan.omega_txt,

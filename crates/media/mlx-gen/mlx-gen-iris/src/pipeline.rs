@@ -190,6 +190,7 @@ pub(crate) fn denoise_in_with_seeds(
     pixel_rows: bool,
     seeds: &[u64],
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let plan_metadata = params.plan_metadata()?;
     mlx_gen::ios_quantum::before(crate::solver::PLAN_QUANTUM, plan_metadata.host_bytes()?)?;
     let plan = params.plan()?;

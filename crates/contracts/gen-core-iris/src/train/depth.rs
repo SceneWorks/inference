@@ -75,7 +75,8 @@ use sha2::{Digest, Sha256};
 use super::ac::AcPolicy;
 use super::{
     batch_seed, mix_seed, scale_lr, CheckpointState, DataWalk, HostRng, LrShape, MixedPrecision,
-    MuonAdjustLr, OptimizerKind, OptimizerPlan, ResumeDataPolicy, WeightsSelect, OPTIONS_KEY,
+    MuonAdjustLr, OptimizerKind, OptimizerOffload, OptimizerPlan, OptimizerPrecision,
+    ResumeDataPolicy, WeightsSelect, OPTIONS_KEY,
 };
 use crate::{IrisConfig, IrisTask, ModelConfig, DEPTH_MODEL_ID};
 use gen_core::{
@@ -251,6 +252,9 @@ pub struct DepthTrainPlan {
     /// the checkpoint transform per region; Candle: the segmented backward).
     pub ac: AcPolicy,
     pub optimizer: OptimizerPlan,
+    /// Where FP32 optimizer states and EMA master weights live (`none` | `cpu`).
+    pub optimizer_offload: OptimizerOffload,
+    pub optimizer_precision: OptimizerPrecision,
     pub schedule: LrShape,
     pub warmup_steps: u64,
     pub gradient_clip: f64,
@@ -290,7 +294,8 @@ pub struct DepthTrainPlan {
 /// | `load_from`, `resume_from`, `resume_data_policy`, `override_lr_on_resume` | unset, unset, `exact`, false |
 /// | `preview_items`, `preview_weights` | 4 (capped by the dataset), `raw` |
 /// | `export_weights` | `raw` (the paper evaluates the raw weights) |
-pub const DEPTH_OPTION_KEYS: [&str; 32] = [
+/// | `optimizer_offload` | `"none"` (`"cpu"` — Candle/CUDA discrete VRAM only; refused on MLX) |
+pub const DEPTH_OPTION_KEYS: [&str; 34] = [
     "depth_size",
     "resize",
     "crop",
@@ -323,6 +328,8 @@ pub const DEPTH_OPTION_KEYS: [&str; 32] = [
     "preview_items",
     "preview_weights",
     "export_weights",
+    "optimizer_offload",
+    "optimizer_precision",
 ];
 
 /// The default number of preview items.
@@ -751,6 +758,15 @@ impl DepthTrainPlan {
                 )))
             }
         };
+        let optimizer_offload = OptimizerOffload::parse(
+            "iris depth training",
+            opts.string("optimizer_offload")?.as_deref(),
+        )?;
+        let optimizer_precision = super::resolve_optimizer_precision(
+            "iris depth training",
+            cfg.optimizer_precision,
+            opts.string("optimizer_precision")?.as_deref(),
+        )?;
         let preview_items = opts
             .u64("preview_items")?
             .map(|v| v as usize)
@@ -770,6 +786,8 @@ impl DepthTrainPlan {
                 AcPolicy::None
             },
             optimizer,
+            optimizer_offload,
+            optimizer_precision,
             schedule,
             warmup_steps: cfg.lr_warmup_steps.div_ceil(accum) as u64,
             gradient_clip,
@@ -808,11 +826,18 @@ impl DepthTrainPlan {
 
     /// The identity any resume must match (the trained state's shape and routing).
     pub fn state_identity(&self) -> String {
-        format!(
+        let mut id = format!(
             "task=depth;artifact=full;optimizer={};ema={}",
             self.optimizer.kind.as_str(),
             self.ema.is_some()
-        )
+        );
+        if self.optimizer_precision.is_int8() {
+            id.push_str(&format!(
+                ";optimizer_precision={}",
+                self.optimizer_precision.as_str()
+            ));
+        }
+        id
     }
 
     /// The data-shaping identity an `exact` resume additionally requires.

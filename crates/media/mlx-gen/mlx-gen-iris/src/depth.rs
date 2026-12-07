@@ -350,7 +350,16 @@ pub struct DepthParts<'a> {
 /// `IrisDepth.forward` over `parts`: RGB ‖ zero channel, one backbone forward at model time
 /// `num_train_timesteps` on the empty prompt, the 1×1 reducer. `[B, 3, H, W]` → `[B, 1, H, W]` f32.
 pub fn depth_forward(parts: &DepthParts, rgb: &Array) -> Result<Array> {
-    depth_forward_with(parts, rgb, None)
+    depth_forward_with_plan(parts, rgb, mlx_gen::AttentionPlan::UNBOUNDED, None)
+}
+
+/// [`depth_forward`] with an explicit [`mlx_gen::AttentionPlan`] (`SW-7439` / OPT-12).
+pub fn depth_forward_with_attention(
+    parts: &DepthParts,
+    rgb: &Array,
+    plan: mlx_gen::AttentionPlan<'_>,
+) -> Result<Array> {
+    depth_forward_with_plan(parts, rgb, plan, None)
 }
 
 /// [`depth_forward`] with `hooks` around every trunk and pixel block of the backbone forward — the
@@ -361,12 +370,13 @@ pub fn depth_forward_hooked(
     rgb: &Array,
     hooks: &mut dyn ForwardHooks,
 ) -> Result<Array> {
-    depth_forward_with(parts, rgb, Some(hooks))
+    depth_forward_with_plan(parts, rgb, mlx_gen::AttentionPlan::UNBOUNDED, Some(hooks))
 }
 
-fn depth_forward_with(
+fn depth_forward_with_plan(
     parts: &DepthParts,
     rgb: &Array,
+    plan: mlx_gen::AttentionPlan<'_>,
     hooks: Option<&mut dyn ForwardHooks>,
 ) -> Result<Array> {
     let sh = rgb.shape();
@@ -381,7 +391,7 @@ fn depth_forward_with(
     };
     let out = match hooks {
         Some(hooks) => parts.dit.forward_hooked(&x, &t, &text, hooks)?,
-        None => parts.dit.forward(&x, &t, &text)?,
+        None => parts.dit.forward_plan(&x, &t, &text, plan)?,
     };
     mlx_gen::ios_quantum::run(
         quanta::REDUCER,
@@ -542,11 +552,26 @@ impl IrisDepth {
         depth_forward(&self.parts(), rgb)
     }
 
+    pub fn forward_with_attention(
+        &self,
+        rgb: &Array,
+        plan: mlx_gen::AttentionPlan<'_>,
+    ) -> Result<Array> {
+        depth_forward_with_attention(&self.parts(), rgb, plan)
+    }
+
     fn estimate_impl(
         &self,
         req: &DepthRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<DepthOutput> {
+        let attention_plan = crate::memory_strategy::downstream_attention_plan(
+            DEPTH_MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+            &req.cancel,
+        )
+        .map_err(gen_core::Error::from)?;
         let compute = match self.compute_dtype() {
             Dtype::Float32 => "float32",
             _ => "bfloat16",
@@ -597,7 +622,7 @@ impl IrisDepth {
                 mlx_gen::ios_quantum::finish(quanta::HOST_PREP, &[])
                     .map_err(gen_core::Error::from)?;
                 let prediction = self
-                    .predict(input, plan.model_width, plan.model_height)
+                    .predict_with_plan(input, plan.model_width, plan.model_height, attention_plan)
                     .map_err(gen_core::Error::from)?;
                 if plan.resized() {
                     mlx_gen::ios_quantum::before(quanta::HOST_POST, host.postprocess_new)
@@ -613,7 +638,13 @@ impl IrisDepth {
     }
 
     /// One `[3, h, w]` host input → the `h × w` host prediction.
-    fn predict(&self, input: &[f32], width: u32, height: u32) -> Result<Vec<f32>> {
+    fn predict_with_plan(
+        &self,
+        input: &[f32],
+        width: u32,
+        height: u32,
+        plan: mlx_gen::AttentionPlan<'_>,
+    ) -> Result<Vec<f32>> {
         let (h, w) = (height as i32, width as i32);
         let rgb_bytes = crate::retention::allocated(mlx_gen::ios_quantum::tensor_bytes(
             4,
@@ -622,7 +653,7 @@ impl IrisDepth {
         mlx_gen::ios_quantum::before(quanta::RGB, rgb_bytes)?;
         let rgb = Array::from_slice(input, &[1, 3, h, w]);
         mlx_gen::ios_quantum::finish(quanta::RGB, &[&rgb])?;
-        let depth = self.forward(&rgb)?;
+        let depth = self.forward_with_attention(&rgb, plan)?;
         materialize(&depth)?;
         mlx_gen::ios_quantum::before(
             quanta::HOST_MAP,
@@ -683,5 +714,40 @@ mod tests {
         ));
         dense.quantize = Some(mlx_gen::Quant::Q4);
         refused(&dense, "quantize");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_depth_chunked_attention_parity() {
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-depth");
+        let spec = LoadSpec::new(WeightsSource::Dir(dir));
+        let estimator = load_depth(&spec).unwrap();
+        let side = estimator.export.config.model.patch_size as i32 * 2;
+        let n = (3 * side * side) as usize;
+        let vals: Vec<f32> = (0..n).map(|i| ((i % 29) as f32 / 29.0) - 0.5).collect();
+        let rgb = Array::from_slice(&vals, &[1, 3, side, side]);
+
+        let want = estimator.forward(&rgb).unwrap();
+        let plan = mlx_gen::AttentionPlan::budgeted(
+            mlx_gen::gen_core::attention::AttentionBudget::from_score_elements(32, true),
+        );
+        let got = estimator.forward_with_attention(&rgb, plan).unwrap();
+        let max_diff = want
+            .subtract(&got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        assert!(
+            max_diff < 1e-4,
+            "mlx iris depth resident vs chunked attention max_diff={max_diff}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED depth::tests::resident_vs_optimized_depth_chunked_attention_parity");
     }
 }

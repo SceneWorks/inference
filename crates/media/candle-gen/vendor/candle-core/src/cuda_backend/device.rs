@@ -2,12 +2,14 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::{CpuStorage, CpuStorageRef, DType, Layout, Result, Shape};
 pub use candle_kernels as kernels;
 pub use cudarc;
-use cudarc::driver::CudaFunction;
+use cudarc::driver::{CudaFunction, DevicePtrMut, DeviceSlice};
 use float8::F8E4M3;
 use half::{bf16, f16};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::{CudaError, CudaStorage, CudaStorageSlice, WrapErr};
@@ -30,10 +32,39 @@ unsafe impl Send for CudaRng {}
 
 const CUDA_GRAPH_HTOD_CACHE_MAX_BYTES: usize = 4096;
 
+/// Scoped async H2D staging sink installed on the current thread for a single [`CudaDevice`]
+/// during double-buffered block prefetch (`OPT-15` / `SW-7442`).
+pub trait CudaH2dStagingSink {
+    /// Dedicated non-blocking transfer stream to allocate destination buffers on and issue
+    /// asynchronous H2D copies against.
+    fn transfer_stream(&self) -> &Arc<cudarc::driver::CudaStream>;
+
+    /// Copy `src` host bytes into page-locked (pinned) host staging memory owned by this sink and
+    /// return a pointer valid until the next synchronization of the transfer stream or slot event.
+    ///
+    /// Returning `Ok(None)` declines pinned staging for this transfer (e.g. staging cap reached),
+    /// falling back to `transfer_stream.memcpy_htod`.
+    fn stage_bytes(
+        &mut self,
+        src: &[u8],
+    ) -> std::result::Result<Option<*const c_void>, cudarc::driver::DriverError>;
+}
+
+type ActiveH2dSink = (DeviceId, NonNull<dyn CudaH2dStagingSink>);
+
 thread_local! {
     static CUDA_GRAPH_HTOD_CACHE: RefCell<HashMap<(DeviceId, TypeId, Vec<u8>), Box<dyn Any>>> =
         RefCell::new(HashMap::new());
     static CUDA_GRAPH_HTOD_CACHE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static CUDA_H2D_STAGING_SINK: Cell<Option<ActiveH2dSink>> = const { Cell::new(None) };
+}
+
+struct H2dSinkRestoreGuard(Option<ActiveH2dSink>);
+
+impl Drop for H2dSinkRestoreGuard {
+    fn drop(&mut self) {
+        CUDA_H2D_STAGING_SINK.set(self.0);
+    }
 }
 
 #[must_use]
@@ -94,6 +125,24 @@ impl CudaDevice {
         &self,
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
+        let caller = std::panic::Location::caller();
+        if !cuda_graph_htod_cache_enabled() {
+            if let Some(res) = self.with_active_h2d_sink(|sink| {
+                let stream = sink.transfer_stream();
+                if !super::proof_pool::is_installed(self.context.ordinal())? {
+                    return stream.alloc_zeros::<T>(len).w();
+                }
+                super::proof_pool::allocate(
+                    stream,
+                    len.checked_mul(std::mem::size_of::<T>()),
+                    "alloc_zeros_prefetch",
+                    caller,
+                    || stream.alloc_zeros::<T>(len),
+                )
+            }) {
+                return res;
+            }
+        }
         if !super::proof_pool::is_installed(self.context.ordinal())? {
             return self.stream.alloc_zeros::<T>(len).w();
         }
@@ -101,9 +150,45 @@ impl CudaDevice {
             &self.stream,
             len.checked_mul(std::mem::size_of::<T>()),
             "alloc_zeros",
-            std::panic::Location::caller(),
+            caller,
             || self.stream.alloc_zeros::<T>(len),
         )
+    }
+
+    /// Temporarily route `alloc_zeros`, `clone_htod`, and transfer-stream `memcpy_htod` calls on
+    /// this `CudaDevice` (current thread only) through `sink`'s dedicated transfer stream and
+    /// pinned host staging buffer for the dynamic extent of `body` (`OPT-15` / `SW-7442`).
+    pub fn with_async_h2d_staging<R>(
+        &self,
+        sink: &mut dyn CudaH2dStagingSink,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        let raw: *mut (dyn CudaH2dStagingSink + '_) = sink;
+        // SAFETY: `raw` is erased to `'static` strictly for the dynamic extent of `body`;
+        // `H2dSinkRestoreGuard` unconditionally restores `prev` before `sink`'s borrow can end
+        // (including on panic unwind). `with_active_h2d_sink` temporarily clears the TLS slot
+        // while holding `&mut`, preventing re-entrant aliasing.
+        let erased: *mut (dyn CudaH2dStagingSink + 'static) = unsafe { std::mem::transmute(raw) };
+        let ptr = NonNull::new(erased).expect("non-null staging sink reference");
+        let prev = CUDA_H2D_STAGING_SINK.replace(Some((self.id, ptr)));
+        let _restore = H2dSinkRestoreGuard(prev);
+        body()
+    }
+
+    fn with_active_h2d_sink<R>(
+        &self,
+        f: impl FnOnce(&mut dyn CudaH2dStagingSink) -> R,
+    ) -> Option<R> {
+        let active = CUDA_H2D_STAGING_SINK.get()?;
+        if active.0 != self.id {
+            return None;
+        }
+        let mut ptr = active.1;
+        CUDA_H2D_STAGING_SINK.set(None);
+        let _restore = H2dSinkRestoreGuard(Some(active));
+        // SAFETY: Installed exclusively by `with_async_h2d_staging` on this thread for a live
+        // `&mut dyn CudaH2dStagingSink`, and TLS is cleared for the duration of this borrow.
+        Some(f(unsafe { ptr.as_mut() }))
     }
 
     pub fn enable_cuda_graph_htod_cache(&self) -> CudaGraphHtodCacheGuard {
@@ -122,6 +207,45 @@ impl CudaDevice {
     ) -> Result<()> {
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.memcpy_htod_capture_cached(src, dst);
+        }
+        if !src.is_empty() {
+            if let Some(res) = self.with_active_h2d_sink(|sink| {
+                let stream = sink.transfer_stream().clone();
+                if !Arc::ptr_eq(dst.stream(), &stream) {
+                    return self.stream.memcpy_htod(src, dst).w();
+                }
+                assert!(dst.len() >= src.len());
+                let (src_slice, _sync_src) = unsafe { src.stream_synced_slice(&stream) };
+                let byte_len = std::mem::size_of_val(src_slice);
+                if byte_len == 0 {
+                    return Ok(());
+                }
+                let src_bytes = unsafe {
+                    std::slice::from_raw_parts(src_slice.as_ptr().cast::<u8>(), byte_len)
+                };
+                if let Some(pinned_ptr) = sink.stage_bytes(src_bytes).w()? {
+                    stream.context().bind_to_thread().w()?;
+                    let (dst_ptr, _record_dst) = dst.device_ptr_mut(&stream);
+                    // SAFETY: `pinned_ptr` points to `byte_len` bytes of page-locked host memory
+                    // owned by `sink` until `stream` reaches its post-block event; `dst` was
+                    // allocated on `stream` with at least `src.len()` elements (`byte_len` bytes).
+                    unsafe {
+                        cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
+                            dst_ptr,
+                            pinned_ptr,
+                            byte_len,
+                            stream.cu_stream(),
+                        )
+                        .result()
+                        .w()?;
+                    }
+                    Ok(())
+                } else {
+                    stream.memcpy_htod(src, dst).w()
+                }
+            }) {
+                return res;
+            }
         }
         self.stream.memcpy_htod(src, dst).w()
     }
@@ -167,8 +291,56 @@ impl CudaDevice {
         &self,
         src: &Src,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
+        let caller = std::panic::Location::caller();
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.clone_htod_capture_cached(src);
+        }
+        if !src.is_empty() {
+            if let Some(res) = self.with_active_h2d_sink(|sink| {
+                let stream = sink.transfer_stream().clone();
+                let (src_slice, _sync_src) = unsafe { src.stream_synced_slice(&stream) };
+                let byte_len = std::mem::size_of_val(src_slice);
+                if byte_len == 0 {
+                    return unsafe { stream.alloc::<T>(src_slice.len()) }.w();
+                }
+                let mut dst = if !super::proof_pool::is_installed(self.context.ordinal())? {
+                    unsafe { stream.alloc::<T>(src_slice.len()) }.w()?
+                } else {
+                    super::proof_pool::allocate(
+                        &stream,
+                        Some(byte_len),
+                        "clone_htod_prefetch",
+                        caller,
+                        || unsafe { stream.alloc::<T>(src_slice.len()) },
+                    )?
+                };
+                let src_bytes = unsafe {
+                    std::slice::from_raw_parts(src_slice.as_ptr().cast::<u8>(), byte_len)
+                };
+                if let Some(pinned_ptr) = sink.stage_bytes(src_bytes).w()? {
+                    stream.context().bind_to_thread().w()?;
+                    let (dst_ptr, _record_dst) = dst.device_ptr_mut(&stream);
+                    // SAFETY: `pinned_ptr` points to `byte_len` bytes of page-locked host memory
+                    // owned by `sink` until `stream` reaches its post-block event; `dst` was
+                    // freshly allocated on `stream` for `src_slice.len()` elements (`byte_len`
+                    // bytes), and `_record_dst` records `dst`'s write event on `stream`.
+                    unsafe {
+                        cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
+                            dst_ptr,
+                            pinned_ptr,
+                            byte_len,
+                            stream.cu_stream(),
+                        )
+                        .result()
+                        .w()?;
+                    }
+                } else {
+                    stream.memcpy_htod(src, &mut dst).w()?;
+                }
+                Ok(dst)
+            }) {
+                return res;
+            }
         }
         if !super::proof_pool::is_installed(self.context.ordinal())? {
             return self.stream.clone_htod(src).w();
@@ -177,7 +349,7 @@ impl CudaDevice {
             &self.stream,
             src.len().checked_mul(std::mem::size_of::<T>()),
             "clone_htod",
-            std::panic::Location::caller(),
+            caller,
             || self.stream.clone_htod(src),
         )
     }

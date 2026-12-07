@@ -335,6 +335,19 @@ impl Flux2Vae {
             .decode_packed_nhwc_tiled(packed, cfg, cancel, &NoopKl2dHooks)
     }
 
+    /// Bounded raw-latent NHWC decode (`GlobalGroupNorm` + halo-expanded 3×3 tiled tail),
+    /// for callers that unpack into the 32-channel NHWC VAE latent space before decoding
+    /// (such as Ideogram 4's `(ph, pw, c)` channel ordering).
+    pub fn decode_tiled_nhwc(
+        &self,
+        latents: &Array,
+        cfg: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        self.codec
+            .decode_nhwc_tiled(latents, cfg, cancel, &NoopKl2dHooks)
+    }
+
     pub fn unpack_flux_packed_latents(&self, packed: &Array) -> Result<Array> {
         self.codec.unpack_flux_packed_nhwc(packed)
     }
@@ -703,6 +716,40 @@ mod tiled_decode_tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED vae::tiled_decode_tests::tiled_packed_decode_tracks_dense_with_global_group_norm");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn tiled_nhwc_decode_tracks_dense_with_global_group_norm() {
+        let vae = Flux2Vae::from_weights(&fixture()).unwrap();
+        let packed = packed_latents(4, 5);
+        // Unpack into the 32-channel NHWC latent space using Ideogram's patch-major ordering
+        // and verify `decode_tiled_nhwc` tracks dense `decode` under GlobalGroupNorm (OPT-10).
+        let packed_seq = packed.reshape(&[1, 20, 128]).unwrap();
+        let latents = vae
+            .unpack_ideogram_packed_latents(&packed_seq, 4, 5)
+            .unwrap();
+        let dense = vae.decode(&latents).unwrap();
+        let tiled = vae
+            .decode_tiled_nhwc(
+                &latents,
+                &mlx_gen::tiling::TilingConfig::spatial_only(16, 0),
+                None,
+            )
+            .unwrap();
+        dense.eval().unwrap();
+        tiled.eval().unwrap();
+        assert_eq!(tiled.shape(), dense.shape());
+        let delta = max_abs_delta(&dense, &tiled);
+        assert!(
+            delta < 3e-3,
+            "layer-wise NHWC tiled VAE diverged from dense decode: max|delta|={delta:.3e}"
+        );
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED vae::tiled_decode_tests::tiled_nhwc_decode_tracks_dense_with_global_group_norm"
+        );
     }
 
     #[test]

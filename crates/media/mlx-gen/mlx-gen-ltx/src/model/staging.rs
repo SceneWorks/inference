@@ -59,7 +59,7 @@ impl Ltx {
     /// freed (sc-10976), so the 24 GB TE and the DiT never co-reside. LoRA is a forward-time residual
     /// over the (quantized/dense) base; `pass_scales` carries one strength per distilled denoise pass.
     pub(super) fn build_transformer(&self, req: &GenerationRequest) -> Result<AvDiT> {
-        let plan = crate::weight_plan::transformer_plan(self.descriptor.id == MODEL_25_ID);
+        let plan = crate::weight_plan::transformer_plan(true);
         let source = WeightsSource::File(self.transformer_path.clone());
         let cancel = mlx_gen::CancelFlag::new();
         let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
@@ -74,14 +74,12 @@ impl Ltx {
         )?;
         let transformer_w = Weights::from_file(&self.transformer_path)?;
         let memory = req.memory.unwrap_or_default();
-        let execution = if self.descriptor.id == MODEL_25_ID {
-            crate::memory_strategy_2_5::validate_request_memory(
-                self.memory_strategy
-                    .as_ref()
-                    .expect("ltx_2_5 route must retain its loaded memory contract"),
-                &memory,
-            )
-            .map_err(Error::from)?
+        let execution = if let Some(contract) = self.memory_strategy.as_ref() {
+            crate::memory_strategy_2_5::validate_request_memory(contract, &memory)
+                .map_err(Error::from)?
+        } else if memory.stream_transformer_blocks || memory.chunk_attention {
+            crate::memory_strategy_2_5::validate_direct_request_memory(self.descriptor.id, &memory)
+                .map_err(Error::from)?
         } else {
             crate::memory_strategy_2_5::TransformerExecution::default()
         };
@@ -90,11 +88,6 @@ impl Ltx {
             serde_json::json!({"execution":format!("{execution:?}"),"precision":format!("{:?}",self.dit_prec)}),
         );
         let mut transformer = if memory.stream_transformer_blocks {
-            if self.descriptor.id != MODEL_25_ID {
-                return Err(Error::Unsupported(
-                    "ltx: bounded transformer residency is implemented only for ltx_2_5".into(),
-                ));
-            }
             let window = execution
                 .window_size
                 .expect("validated streamed execution has a window");

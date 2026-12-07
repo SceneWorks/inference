@@ -5,18 +5,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-#[cfg(test)]
-use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
     self, AdapterKind, ComponentLifetimes, GenerationRequest, LoadShape, LoadSpec,
     MemoryAssetFacts, MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier,
     MemoryPhase, MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
-    MemoryStrategy, MemoryStructuralResidentEvidence, Precision, Quant, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    MemoryStrategy, MemoryStrategySupport, MemoryStructuralResidentEvidence, Precision, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
     RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
     WeightsSource, MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
 };
@@ -955,32 +953,133 @@ fn static_preset_architecture_facts() -> RouteStaticArchitectureFacts {
     }
 }
 
+const SCAIL2_DECODE_TILE_EDGES: &[u32] = &[384, 320, 256, 192];
+const SCAIL2_DECODE_OVERLAPS: &[u32] = &[64];
+const SCAIL2_ATTENTION_CHUNK_SIZES: &[u32] = &[67_108_864, 16_777_216];
+const SCAIL2_TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8];
+const SCAIL2_TRANSFORMER_WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
+    &[gen_core::TransformerComponent::Dit];
+
+pub(crate) fn staged_from_memory(memory: Option<gen_core::GenerationMemory>) -> bool {
+    memory.is_some_and(|m| m.stage_residency || m.chunk_attention || m.stream_transformer_blocks)
+}
+
+pub(crate) fn attention_budget_from_memory(
+    memory: Option<gen_core::GenerationMemory>,
+) -> mlx_gen::Result<mlx_gen::attention::AttentionBudget> {
+    let Some(memory) = memory else {
+        return Ok(mlx_gen::attention::AttentionBudget::UNBOUNDED);
+    };
+    if !memory.chunk_attention {
+        if memory.attention_chunk_size.is_some() {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{PROVIDER_ID}: attention_chunk_size requires chunk_attention"
+            )));
+        }
+        return Ok(mlx_gen::attention::AttentionBudget::UNBOUNDED);
+    }
+    let size = memory
+        .attention_chunk_size
+        .unwrap_or(SCAIL2_ATTENTION_CHUNK_SIZES[0]);
+    if size == 0 {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{PROVIDER_ID}: attention_chunk_size must be > 0"
+        )));
+    }
+    Ok(mlx_gen::attention::AttentionBudget::from_score_elements(
+        u64::from(size),
+        true,
+    ))
+}
+
+pub(crate) fn transformer_window_from_memory(
+    memory: Option<gen_core::GenerationMemory>,
+) -> mlx_gen::Result<Option<usize>> {
+    let Some(memory) = memory else {
+        return Ok(None);
+    };
+    if !memory.stream_transformer_blocks {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{PROVIDER_ID}: transformer window parameters require stream_transformer_blocks"
+            )));
+        }
+        return Ok(None);
+    }
+    if let Some(component) = memory.transformer_window_component {
+        if !SCAIL2_TRANSFORMER_WINDOW_COMPONENTS.contains(&component) {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{PROVIDER_ID}: unsupported transformer window component {component:?}"
+            )));
+        }
+    }
+    let window = memory
+        .transformer_window_size
+        .unwrap_or(SCAIL2_TRANSFORMER_WINDOW_SIZES[0]);
+    if window == 0 {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{PROVIDER_ID}: transformer_window_size must be > 0"
+        )));
+    }
+    Ok(Some(window as usize))
+}
+
+pub(crate) fn explicit_decode_tiling(
+    memory: Option<gen_core::GenerationMemory>,
+) -> mlx_gen::Result<Option<mlx_gen::tiling::TilingConfig>> {
+    mlx_gen::request_scope::explicit_decode_tiling_with_law(
+        PROVIDER_ID,
+        &gen_core::SCAIL2_TILING_LAW,
+        memory,
+        SCAIL2_DECODE_TILE_EDGES,
+        SCAIL2_DECODE_OVERLAPS,
+        |_, _| Ok(()),
+    )
+}
+
 pub(crate) fn scail2_memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
-        resident_only: true,
+        resident_only: false,
         surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
-        backend: RouteMemoryBackendSpec::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: SCAIL2_DECODE_TILE_EDGES,
+            overlaps: SCAIL2_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
-        staged_residency: RouteStagedResidencyMode::Unsupported,
-        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
-        codec: RouteCodecMemorySpec::Missing,
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: SCAIL2_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SCAIL2_TRANSFORMER_WINDOW_SIZES,
+            components: SCAIL2_TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: SCAIL2_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
-            include_decode_tile_when_implemented: false,
+            include_decode_tile_when_implemented: true,
             formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
@@ -1082,10 +1181,9 @@ fn validate_route(
             .overlay
             .as_deref()
             .is_some_and(|overlay| overlay != "adapter")
-        || context.selection.strategy != MemoryStrategy::Resident
     {
         return Err(gen_core::Error::Unsupported(format!(
-            "{PROVIDER_ID}: requires the exact one-character animation/replacement Resident route"
+            "{PROVIDER_ID}: requires the exact one-character animation/replacement route"
         )));
     }
     mlx_gen::request_scope::admit(gen_core::standard_memory_strategy_safety_check(
@@ -1146,14 +1244,17 @@ pub(crate) fn validate_generation_request(request: &GenerationRequest) -> gen_co
         || request.count != 1
         || request.use_pid()
         || request.features.phases.is_some()
-        || request
-            .memory
-            .is_some_and(|memory| memory != gen_core::GenerationMemory::default())
     {
         return Err(gen_core::Error::Unsupported(format!(
             "{PROVIDER_ID}: request left the admitted animation/replacement envelope"
         )));
     }
+    let _ = explicit_decode_tiling(request.memory)
+        .map_err(|err| gen_core::Error::Unsupported(err.to_string()))?;
+    let _ = attention_budget_from_memory(request.memory)
+        .map_err(|err| gen_core::Error::Unsupported(err.to_string()))?;
+    let _ = transformer_window_from_memory(request.memory)
+        .map_err(|err| gen_core::Error::Unsupported(err.to_string()))?;
     Ok(())
 }
 
@@ -1177,6 +1278,7 @@ pub(crate) fn prepare_execution<'a>(
         context,
     )?
     .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(40)?
     .with_component_lifetimes(Some(lifetimes));
     let active_guard = Rc::new(RefCell::new(ActiveScail2Context::new(
         Arc::clone(&memory.active_context),
@@ -1198,10 +1300,33 @@ pub(crate) fn prepare_execution<'a>(
     )))
 }
 
-pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
-    provider_id: PROVIDER_ID,
-    contract: provider_contract,
-    safety_check: |spec, contract, context| match PreparedMemory::prepare(spec) {
+fn is_weights_free_contract(contract: &MemoryProviderContract) -> bool {
+    contract
+        .calibration
+        .as_ref()
+        .is_some_and(|id| id.fingerprint == WEIGHTS_FREE_CONFORMANCE_FINGERPRINT)
+}
+
+fn weights_free_tier(spec: &LoadSpec) -> gen_core::Result<MemoryNumericTier> {
+    validate_load_spec(spec)?;
+    Ok(MemoryNumericTier {
+        precision: Precision::Bf16,
+        quant: spec.quantize,
+        component_precision_floors: &[],
+    })
+}
+
+fn scail2_registered_safety(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> MemorySafetyDecision {
+    if is_weights_free_contract(contract) {
+        let decision =
+            weights_free_tier(spec).and_then(|tier| validate_route(contract, tier, context));
+        return MemorySafetyDecision::from_validation(decision);
+    }
+    match PreparedMemory::prepare(spec) {
         Ok(prepared) if contract != &prepared.contract => MemorySafetyDecision::Reject {
             reason: format!(
                 "{PROVIDER_ID}: caller contract does not match the sealed load receipt"
@@ -1212,8 +1337,109 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
                 .and_then(|_| validate_route(&prepared.contract, prepared.tier, context)),
         ),
         Err(error) => MemorySafetyDecision::rejected(error),
-    },
+    }
+}
+
+fn scail2_valid_fixtures(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    strategy: MemoryStrategy,
+) -> gen_core::Result<Vec<gen_core::MemoryBehaviorFixture>> {
+    if !matches!(
+        contract
+            .capability(strategy)
+            .map(|capability| &capability.support),
+        Some(MemoryStrategySupport::Implemented)
+    ) {
+        return Ok(Vec::new());
+    }
+    let tier = if is_weights_free_contract(contract) {
+        weights_free_tier(spec)?
+    } else {
+        PreparedMemory::prepare(spec)?.tier
+    };
+    let mut context = gen_core::standard_memory_behavior_context(
+        contract,
+        strategy,
+        tier,
+        gen_core::MemoryBehaviorRoute {
+            mode: gen_core::MemoryMode::Other("animation".to_owned()),
+            reference_count: 1,
+            use_pid: false,
+            has_phases: false,
+            overlay: None,
+        },
+    )?;
+    context.geometry.width = PUBLIC_BUCKETS[0].0;
+    context.geometry.height = PUBLIC_BUCKETS[0].1;
+    context.geometry.frames = PUBLIC_FRAMES[0];
+    if contract.engages(strategy, MemoryStrategy::BoundedDecode) {
+        context.selection.parameters.decode_tile_edge = SCAIL2_DECODE_TILE_EDGES.first().copied();
+        context.selection.parameters.decode_overlap = SCAIL2_DECODE_OVERLAPS.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
+        context.selection.parameters.attention_chunk_size =
+            SCAIL2_ATTENTION_CHUNK_SIZES.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
+        context.selection.parameters.transformer_window_size =
+            SCAIL2_TRANSFORMER_WINDOW_SIZES.first().copied();
+        context.selection.parameters.transformer_window_component =
+            SCAIL2_TRANSFORMER_WINDOW_COMPONENTS.first().copied();
+    }
+    contract.validate_selection(&context.selection)?;
+    let mut fixture = gen_core::MemoryBehaviorFixture::new(context);
+    fixture.request.prompt = "weights-free SCAIL-2 MLX memory behavior".to_owned();
+    Ok(vec![fixture])
+}
+
+fn scail2_prepare_registered_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    if !is_weights_free_contract(contract) {
+        let prepared = PreparedMemory::prepare(spec)?;
+        validate_context_identity(&prepared, context)?;
+        validate_route(&prepared.contract, prepared.tier, context)?;
+        let lifetimes = scail2_component_lifetimes()?;
+        let plan = mlx_gen::request_scope::MlxExecutionPlan::from_contract(
+            PROVIDER_ID,
+            &prepared.contract,
+            context,
+        )?
+        .with_default_frames(context.geometry.frames)
+        .with_transformer_blocks(40)?
+        .with_component_lifetimes(Some(lifetimes));
+        return Ok(Some(plan.into_handle_with_action(|_| {
+            mlx_gen::request_scope::mlx_device_cleanup()
+        })));
+    }
+    let tier = weights_free_tier(spec)?;
+    validate_route(contract, tier, context)?;
+    let lifetimes = scail2_component_lifetimes()?;
+    let plan =
+        mlx_gen::request_scope::MlxExecutionPlan::from_contract(PROVIDER_ID, contract, context)?
+            .with_default_frames(context.geometry.frames)
+            .with_transformer_blocks(40)?
+            .with_component_lifetimes(Some(lifetimes));
+    Ok(Some(plan.into_handle_with_action(|_| {
+        mlx_gen::request_scope::mlx_device_cleanup()
+    })))
+}
+
+pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
+    provider_id: PROVIDER_ID,
+    contract: provider_contract,
+    safety_check: scail2_registered_safety,
 };
+
+pub const MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: PROVIDER_ID,
+        valid_fixtures: scail2_valid_fixtures,
+        prepare_execution: scail2_prepare_registered_execution,
+    };
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1238,7 +1464,11 @@ pub(crate) mod tests {
     fn the_weights_free_witness_set_covers_every_shipped_tier() {
         let route = crate::pipeline::route_scail2();
         let surfaces = route.memory_contract_surface_specs().unwrap();
-        assert!(route.derive_memory_contract_surfaces().unwrap().is_empty());
+        assert_eq!(
+            route.derive_memory_contract_surfaces().unwrap().len(),
+            surfaces.len(),
+            "S+D+A+T SCAIL-2 derives every standard MLX surface"
+        );
         assert_eq!(
             surfaces
                 .iter()
@@ -1476,7 +1706,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn public_cells_and_resident_only_contract_are_exact() {
+    fn public_cells_and_sdat_contract_are_exact() {
         for &(width, height) in PUBLIC_BUCKETS {
             for &frames in PUBLIC_FRAMES {
                 for mode in ["animation", "replacement"] {
@@ -1484,16 +1714,32 @@ pub(crate) mod tests {
                 }
             }
         }
-        let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/unread")));
-        let contract = weights_free_resident_contract(&spec).unwrap();
+        let eager_spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/unread")));
+        let eager = weights_free_resident_contract(&eager_spec).unwrap();
+        gen_core_testkit::check_memory_strategy_contract(&eager).unwrap();
         for strategy in MemoryStrategy::ALL {
-            let expected = if strategy == MemoryStrategy::Resident {
-                MemoryStrategySupport::Implemented
-            } else {
+            let expected = if strategy == MemoryStrategy::BoundedTransformerResidency {
                 MemoryStrategySupport::Missing
+            } else {
+                MemoryStrategySupport::Implemented
             };
-            assert_eq!(contract.capability(strategy).unwrap().support, expected);
+            assert_eq!(eager.capability(strategy).unwrap().support, expected);
         }
+
+        let deferred_spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/unread")))
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let deferred = weights_free_resident_contract(&deferred_spec).unwrap();
+        gen_core_testkit::check_memory_strategy_contract(&deferred).unwrap();
+        for strategy in MemoryStrategy::ALL {
+            assert_eq!(
+                deferred.capability(strategy).unwrap().support,
+                MemoryStrategySupport::Implemented
+            );
+        }
+
+        let registry = crate::provider_registry().unwrap();
+        gen_core_testkit::memory_strategy_registry_conformance(&registry, &eager_spec);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &eager_spec);
     }
 
     #[test]

@@ -969,6 +969,23 @@ fn production_calibration_identity(
         .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, load_shape))
 }
 
+pub const DECODE_TILE_EDGE: u32 = 512;
+pub const DECODE_TILE_EDGES: &[u32] = &[768, 640, 512];
+pub const DECODE_OVERLAP: u32 = 128;
+const KOLORS_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+pub const ATTENTION_CHUNK_SIZE: u32 = 67_108_864;
+const KOLORS_ATTENTION_CHUNK_SIZES: &[u32] = &[ATTENTION_CHUNK_SIZE];
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+const KOLORS_TRANSFORMER_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const KOLORS_TRANSFORMER_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const KOLORS_ADDITIONAL_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] =
+    &[gen_core::RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::WhenStrategyImplemented,
+    }];
+
 const KOLORS_STATIC_FINGERPRINT: &str = "kolors-candle-registry-behavior-v1-kolors";
 const KOLORS_IP_STATIC_FINGERPRINT: &str = "kolors-candle-registry-behavior-v1-ipadapter";
 const KOLORS_CONTROL_STATIC_FINGERPRINT: &str = "kolors-candle-registry-behavior-v1-control";
@@ -1008,26 +1025,68 @@ pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec
         CONTROL_PROVIDER_ID => KOLORS_CONTROL_STATIC_FINGERPRINT,
         _ => KOLORS_STATIC_FINGERPRINT,
     };
+    let is_base = provider_id == crate::MODEL_ID;
     RouteMemoryContractSpec {
         resident_only: false,
         surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
-        backend: RouteMemoryBackendSpec::CANDLE_STREAMABLE,
+        backend: if is_base {
+            RouteMemoryBackendSpec::CANDLE_STAGED
+        } else {
+            RouteMemoryBackendSpec::CANDLE_STREAMABLE
+        },
         staged_residency: RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
-        codec: RouteCodecMemorySpec::Missing,
+        codec: if is_base {
+            RouteCodecMemorySpec::TilingSupported {
+                tile_edges: DECODE_TILE_EDGES,
+                overlaps: KOLORS_DECODE_OVERLAPS,
+                clean_base_only: false,
+                requires_staged_residency: false,
+                decode_geometry_policy_authoritative: false,
+                decode_geometry_policy_family: None,
+                absent_when_component: None,
+            }
+        } else {
+            RouteCodecMemorySpec::Missing
+        },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
-        additional_prerequisites: &[],
+        attention: if is_base {
+            RouteAttentionMemorySpec::Chunked {
+                chunk_sizes: KOLORS_ATTENTION_CHUNK_SIZES,
+                clean_base_only: false,
+                requires_staged_residency: false,
+            }
+        } else {
+            RouteAttentionMemorySpec::Missing
+        },
+        block_stack: if is_base {
+            RouteBlockStackMemorySpec::Streamable {
+                window_sizes: KOLORS_TRANSFORMER_WINDOW_SIZES,
+                components: KOLORS_TRANSFORMER_WINDOW_COMPONENTS,
+                requires_deferred_materialization: true,
+                requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+                require_streamable_weight_plan: false,
+                overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+                withheld_reason: None,
+                dense_only: false,
+            }
+        } else {
+            RouteBlockStackMemorySpec::Unsupported
+        },
+        additional_prerequisites: if is_base {
+            KOLORS_ADDITIONAL_PREREQUISITES
+        } else {
+            &[]
+        },
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: KOLORS_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: is_base,
+            include_transformer_window_when_implemented: is_base,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
-            include_decode_tile_when_implemented: false,
+            include_decode_tile_when_implemented: is_base,
             formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
@@ -1507,15 +1566,112 @@ pub fn bespoke_prepare_execution(
 pub(crate) fn decode_validator(
     provider_id: &'static str,
 ) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
-    move |_pid, edge, overlap| {
-        Err(gen_core::Error::Unsupported(format!(
-            "{provider_id}: bounded decode is Missing; tile {edge}/{overlap} was never admitted"
-        )))
+    move |use_pid, edge, overlap| {
+        if use_pid {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: bounded PiD decode is unsupported"
+            )));
+        }
+        if !DECODE_TILE_EDGES.contains(&edge) || overlap != DECODE_OVERLAP {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: unsupported decode tile geometry ({edge}, {overlap})"
+            )));
+        }
+        Ok(())
     }
 }
 
 pub(crate) fn kolors_component_lifetimes() -> gen_core::ComponentLifetimes {
     gen_core::ComponentLifetimes::from_residency_surface(&crate::route_base().structure.residency)
+}
+
+pub(crate) struct ResolvedMemoryOptions {
+    pub decode_tiling: Option<candle_gen::gen_core::tiling::TilingConfig>,
+    pub chunk_attention: bool,
+    pub stream_window_size: Option<usize>,
+}
+
+pub(crate) fn resolve_request_memory_options(
+    memory: &GenerationMemory,
+    has_adapters: bool,
+) -> gen_core::Result<ResolvedMemoryOptions> {
+    let decode_tiling = if memory.tile_vae_decode {
+        let edge = memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGE);
+        let overlap = memory.decode_overlap.unwrap_or(DECODE_OVERLAP);
+        if !DECODE_TILE_EDGES.contains(&edge) || overlap != DECODE_OVERLAP {
+            return Err(gen_core::Error::Unsupported(format!(
+                "kolors: decode tile geometry ({edge}, {overlap}) is outside published domain"
+            )));
+        }
+        Some(candle_gen::gen_core::tiling::TilingConfig::spatial_only(
+            edge as i32,
+            overlap as i32,
+        ))
+    } else {
+        if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
+            return Err(gen_core::Error::Unsupported(
+                "kolors: decode tile parameters require tile_vae_decode=true".into(),
+            ));
+        }
+        None
+    };
+
+    if memory.chunk_attention {
+        let chunk = memory.attention_chunk_size.unwrap_or(ATTENTION_CHUNK_SIZE);
+        if !KOLORS_ATTENTION_CHUNK_SIZES.contains(&chunk) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "kolors: attention_chunk_size={chunk} is outside published domain"
+            )));
+        }
+    } else if memory.attention_chunk_size.is_some() {
+        return Err(gen_core::Error::Unsupported(
+            "kolors: attention_chunk_size requires chunk_attention=true".into(),
+        ));
+    }
+
+    let stream_window_size = if memory.stream_transformer_blocks {
+        if !memory.stage_residency {
+            return Err(gen_core::Error::Unsupported(
+                "kolors: stream_transformer_blocks requires stage_residency=true".into(),
+            ));
+        }
+        if has_adapters {
+            return Err(gen_core::Error::Unsupported(
+                "kolors: stream_transformer_blocks is unsupported with runtime adapters".into(),
+            ));
+        }
+        if let Some(component) = memory.transformer_window_component {
+            if component != TransformerComponent::Dit {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "kolors: transformer_window_component={component:?} is unsupported (expected Dit)"
+                )));
+            }
+        }
+        let window = memory
+            .transformer_window_size
+            .unwrap_or(TRANSFORMER_WINDOW_SIZE);
+        if !KOLORS_TRANSFORMER_WINDOW_SIZES.contains(&window) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "kolors: transformer_window_size={window} is outside published domain"
+            )));
+        }
+        Some(window as usize)
+    } else {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(gen_core::Error::Unsupported(
+                "kolors: transformer window parameters require stream_transformer_blocks=true"
+                    .into(),
+            ));
+        }
+        None
+    };
+
+    Ok(ResolvedMemoryOptions {
+        decode_tiling,
+        chunk_attention: memory.chunk_attention,
+        stream_window_size,
+    })
 }
 
 fn prepare_route_execution(
@@ -1526,13 +1682,21 @@ fn prepare_route_execution(
     safety: MemorySafetyDecision,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let lifetimes = kolors_component_lifetimes();
+    let blocks = if provider_id == crate::MODEL_ID {
+        70
+    } else {
+        0
+    };
     candle_gen::request_scope::prepare_candle_execution(
         safety,
         provider_id,
         device,
         contract,
         context,
-        |plan| Ok(plan.with_component_lifetimes(Some(lifetimes))),
+        |plan| {
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)
+        },
     )
 }
 
@@ -2022,7 +2186,8 @@ pub(crate) fn prepare_bound_execution(
         contract,
         context,
     )?
-    .with_component_lifetimes(Some(lifetimes));
+    .with_component_lifetimes(Some(lifetimes))
+    .with_transformer_blocks(70)?;
     let token = admission.begin_execution(contract, context)?;
     let admission_for_apply = admission.clone();
     let admission_for_cleanup = admission;
@@ -2055,24 +2220,23 @@ mod tests {
     }
 
     #[test]
-    fn only_resident_and_staged_are_advertised() {
+    fn eager_resident_advertises_s_d_a_and_deferred_adds_t() {
         let contract = provider_contract();
         for capability in contract.strategies {
             assert_eq!(
-                capability.support,
-                if matches!(
+                matches!(capability.support, MemoryStrategySupport::Implemented),
+                matches!(
                     capability.strategy,
-                    MemoryStrategy::Resident | MemoryStrategy::StagedResidency
-                ) {
-                    MemoryStrategySupport::Implemented
-                } else {
-                    MemoryStrategySupport::Missing
-                }
+                    MemoryStrategy::Resident
+                        | MemoryStrategy::StagedResidency
+                        | MemoryStrategy::BoundedDecode
+                        | MemoryStrategy::BoundedAttention
+                )
             );
         }
         assert!(contract.lifecycle.synchronized_phase_release);
-        assert!(!contract.lifecycle.decode_tiling);
-        assert!(!contract.lifecycle.attention_chunking);
+        assert!(contract.lifecycle.decode_tiling);
+        assert!(contract.lifecycle.attention_chunking);
         assert!(!contract.lifecycle.transformer_window_materialization);
     }
 

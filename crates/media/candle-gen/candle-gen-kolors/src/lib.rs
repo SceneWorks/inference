@@ -109,13 +109,12 @@ pub struct KolorsGenerator {
 }
 
 impl KolorsGenerator {
-    fn components(&self, pipe: &Pipeline) -> gen_core::Result<Components> {
-        // SW-6132: the UNet build follows the job's lossy-attention opt-in
-        // (`pipeline::select_unet_build`), and the job switch can change between jobs. A warm set
-        // built for the other build is retired first, so an opted-in job never renders on the stock
-        // UNet (whose attention the lossy kernels cannot reach) and an exact job never keeps the
-        // vendored one.
-        let want = pipe.unet_build()?;
+    fn components(&self, pipe: &Pipeline, force_vendored: bool) -> gen_core::Result<Components> {
+        let want = if force_vendored {
+            pipeline::UnetBuild::Vendored
+        } else {
+            pipe.unet_build()?
+        };
         let stale = {
             let mut slot = candle_gen::lock_recover(&self.components);
             if slot.as_ref().is_some_and(|warm| warm.unet_build() != want) {
@@ -127,9 +126,8 @@ impl KolorsGenerator {
         if let Some(stale) = stale {
             release_warm_after_synchronize(&self.device, stale)?;
         }
-        // `?` bridges the candle-side `load_components` error into `gen_core::Error`.
         Ok(candle_gen::cached(&self.components, || {
-            pipe.load_components()
+            pipe.load_components_with_memory(force_vendored)
         })?)
     }
 
@@ -176,11 +174,8 @@ impl KolorsGenerator {
             .and_then(|exec| exec.effective_memory_for(req))
             .or(req.memory)
             .unwrap_or_default();
-        if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
-            return Err(gen_core::Error::Unsupported(
-                "kolors: Decode, Attention, and Transformer memory strategies are Missing".into(),
-            ));
-        }
+        let resolved_memory =
+            memory_strategy::resolve_request_memory_options(&memory, !self.adapters.is_empty())?;
         let pipe = Pipeline::load(
             &self.root,
             &self.device,
@@ -188,20 +183,36 @@ impl KolorsGenerator {
             self.adapters.clone(),
         )
         .with_load_seal(self.load_seal.clone());
-        let images = if memory.stage_residency {
-            if let Some(warm) = evict_warm_for_staged(&self.components) {
-                release_warm_after_synchronize(&self.device, warm)?;
-            } else {
-                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-                )
-                .map_err(gen_core::Error::from)?;
-            }
-            pipe.render_staged(req, run.as_mut(), on_progress)?
-        } else {
-            let components = self.components(&pipe)?;
-            pipe.render(req, &components, run.as_mut(), on_progress)?
-        };
+        let images =
+            candle_gen_sdxl::with_attention_memory(Some(memory), || -> gen_core::Result<_> {
+                if memory.stage_residency {
+                    if let Some(warm) = evict_warm_for_staged(&self.components) {
+                        release_warm_after_synchronize(&self.device, warm)?;
+                    } else {
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                        )
+                        .map_err(gen_core::Error::from)?;
+                    }
+                    Ok(pipe.render_staged(
+                        req,
+                        resolved_memory.decode_tiling.as_ref(),
+                        resolved_memory.chunk_attention,
+                        resolved_memory.stream_window_size,
+                        run.as_mut(),
+                        on_progress,
+                    )?)
+                } else {
+                    let components = self.components(&pipe, resolved_memory.chunk_attention)?;
+                    Ok(pipe.render(
+                        req,
+                        &components,
+                        resolved_memory.decode_tiling.as_ref(),
+                        run.as_mut(),
+                        on_progress,
+                    )?)
+                }
+            })?;
         Ok(GenerationOutput::Images(images))
     }
 }

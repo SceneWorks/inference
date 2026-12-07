@@ -1360,6 +1360,27 @@ pub struct DraftSampler<'a, 'c> {
     advanced: bool,
 }
 
+impl<'a, 'c> DraftSampler<'a, 'c> {
+    /// Construct a draft sampler for continuous batched speculative decoding (`continuous.rs`).
+    pub(crate) fn new(
+        config: &'a GenerationConfig,
+        sampler: &'a mut dyn TokenSampler,
+        constraint: Option<&'a mut (dyn RewindableConstraintMask + 'c)>,
+    ) -> Self {
+        Self {
+            config,
+            sampler,
+            constraint,
+            advanced: false,
+        }
+    }
+
+    /// Whether any draft advanced the constraint state and therefore requires a rewind.
+    pub(crate) fn did_advance(&self) -> bool {
+        self.advanced
+    }
+}
+
 impl DraftSampler<'_, '_> {
     /// Whether drafts may be taken as the on-device argmax and stay there (`[1, K]` `Int32`):
     /// plain greedy (no temperature, no penalties) with no constraint (SW-7353 AC1).

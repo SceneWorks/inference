@@ -44,7 +44,6 @@ fn streamable(spec: &LoadSpec) -> bool {
     // a snapshot measurement must not be claimed for a File source.
     matches!(spec.load_shape, LoadShape::DeferredMaterialization)
         && matches!(spec.weights, WeightsSource::Dir(_))
-        && spec.adapters.is_empty()
         && spec.pid.is_none()
 }
 
@@ -263,7 +262,7 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             requires_deferred_materialization: true,
             requires_sequential_offload: RouteWindowSequentialOffload::None,
             require_streamable_weight_plan: false,
-            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
             withheld_reason: None,
             dense_only: false,
         },
@@ -1763,7 +1762,11 @@ mod tests {
         );
         let mut eager = spec(&tmp);
         eager.load_shape = LoadShape::EagerMaterialization;
-        for candidate in [adapted, lightning, eager] {
+        for (candidate, expected_r4) in [
+            (adapted, MemoryStrategySupport::Implemented),
+            (lightning, MemoryStrategySupport::Implemented),
+            (eager, MemoryStrategySupport::Missing),
+        ] {
             let contract = provider_contract("qwen_image_edit", &candidate).unwrap();
             assert!(
                 contract.conformance_errors().is_empty(),
@@ -1783,7 +1786,7 @@ mod tests {
                     .capability(MemoryStrategy::BoundedTransformerResidency)
                     .unwrap()
                     .support,
-                MemoryStrategySupport::Missing
+                expected_r4
             );
         }
     }

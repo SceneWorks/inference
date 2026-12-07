@@ -22,10 +22,11 @@ use candle_gen::gen_core::Quant;
 use candle_gen::{CandleError, Result};
 
 use crate::common::{
-    conv2d_nhwc, conv2d_nhwc_grouped, conv_transpose2d_nhwc, join, layer_norm, sdpa, Linear,
-    Weights,
+    conv2d_nhwc, conv2d_nhwc_grouped, conv_transpose2d_nhwc, join, layer_norm, matmul_bf16_safe,
+    sdpa, tensor_bytes, Linear, Weights,
 };
 use crate::config::Sam3VisionConfig;
+use crate::precision::Sam3Precision;
 use crate::vision::{Backbone, FpnLayer, SAM3_ROPE};
 
 // --- fixed facebook/sam3 tracker hyperparameters (Sam3TrackerVideoMaskDecoderConfig) -------------
@@ -54,6 +55,17 @@ fn weight_bias(w: &Weights, prefix: &str) -> Result<(Tensor, Tensor)> {
         w.require(&join(prefix, "weight"))?,
         w.require(&join(prefix, "bias"))?,
     ))
+}
+
+fn weight_bias_f32(w: &Weights, prefix: &str) -> Result<(Tensor, Tensor)> {
+    Ok((
+        w.require_f32(&join(prefix, "weight"))?,
+        w.require_f32(&join(prefix, "bias"))?,
+    ))
+}
+
+fn pair_bytes(p: &(Tensor, Tensor)) -> usize {
+    tensor_bytes(&p.0) + tensor_bytes(&p.1)
 }
 
 fn ln(x: &Tensor, p: &(Tensor, Tensor)) -> Result<Tensor> {
@@ -125,6 +137,16 @@ impl FeedForward {
         }
         self.proj_out.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.proj_in.resident_weight_bytes()
+            + self
+                .layers
+                .iter()
+                .map(Linear::resident_weight_bytes)
+                .sum::<usize>()
+            + self.proj_out.resident_weight_bytes()
+    }
 }
 
 // --- Attention (Sam3TrackerVideoAttention, with q/k/v down-projection) ---------------------------
@@ -176,6 +198,13 @@ impl Attention {
         self.v.quantize(quant)?;
         self.o.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.q.resident_weight_bytes()
+            + self.k.resident_weight_bytes()
+            + self.v.resident_weight_bytes()
+            + self.o.resident_weight_bytes()
+    }
 }
 
 // --- Two-way attention block + transformer (Sam3TrackerVideoTwoWayTransformer) -------------------
@@ -196,13 +225,13 @@ impl TwoWayBlock {
     fn from_weights(w: &Weights, prefix: &str, skip_first_layer_pe: bool) -> Result<Self> {
         Ok(Self {
             self_attn: Attention::from_weights(w, &join(prefix, "self_attn"))?,
-            norm1: weight_bias(w, &join(prefix, "layer_norm1"))?,
+            norm1: weight_bias_f32(w, &join(prefix, "layer_norm1"))?,
             cross_t2i: Attention::from_weights(w, &join(prefix, "cross_attn_token_to_image"))?,
-            norm2: weight_bias(w, &join(prefix, "layer_norm2"))?,
+            norm2: weight_bias_f32(w, &join(prefix, "layer_norm2"))?,
             mlp: FeedForward::from_weights(w, &join(prefix, "mlp"), 2, false)?,
-            norm3: weight_bias(w, &join(prefix, "layer_norm3"))?,
+            norm3: weight_bias_f32(w, &join(prefix, "layer_norm3"))?,
             cross_i2t: Attention::from_weights(w, &join(prefix, "cross_attn_image_to_token"))?,
-            norm4: weight_bias(w, &join(prefix, "layer_norm4"))?,
+            norm4: weight_bias_f32(w, &join(prefix, "layer_norm4"))?,
             skip_first_layer_pe,
         })
     }
@@ -246,6 +275,17 @@ impl TwoWayBlock {
         self.mlp.quantize(quant)?;
         self.cross_i2t.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.self_attn.resident_weight_bytes()
+            + pair_bytes(&self.norm1)
+            + self.cross_t2i.resident_weight_bytes()
+            + pair_bytes(&self.norm2)
+            + self.mlp.resident_weight_bytes()
+            + pair_bytes(&self.norm3)
+            + self.cross_i2t.resident_weight_bytes()
+            + pair_bytes(&self.norm4)
+    }
 }
 
 struct TwoWayTransformer {
@@ -262,7 +302,7 @@ impl TwoWayTransformer {
                 TwoWayBlock::from_weights(w, &join(prefix, "layers.1"), false)?,
             ],
             final_attn: Attention::from_weights(w, &join(prefix, "final_attn_token_to_image"))?,
-            norm_final: weight_bias(w, &join(prefix, "layer_norm_final_attn"))?,
+            norm_final: weight_bias_f32(w, &join(prefix, "layer_norm_final_attn"))?,
         })
     }
 
@@ -294,6 +334,15 @@ impl TwoWayTransformer {
             layer.quantize(quant)?;
         }
         self.final_attn.quantize(quant)
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(TwoWayBlock::resident_weight_bytes)
+            .sum::<usize>()
+            + self.final_attn.resident_weight_bytes()
+            + pair_bytes(&self.norm_final)
     }
 }
 
@@ -354,24 +403,33 @@ impl GeometryCache {
 // --- Prompt encoder (Sam3TrackerVideoPromptEncoder, box path) ------------------------------------
 
 /// `PositionEmbeddingRandom` (`shared_embedding`): `cat[sin, cos](2π · (2·coord−1) @ gaussian)`.
-/// `gaussian` is `[2, HIDDEN/2]`. Coords are normalized to `[0,1]`.
+/// `gaussian` is `[2, HIDDEN/2]` (kept in F32 for accurate trig, cast to `output_dtype` after
+/// sin/cos). Coords are normalized to `[0,1]`.
 struct PositionEmbeddingRandom {
-    gaussian: Tensor, // [2, 128]
+    gaussian: Tensor, // [2, 128] in F32
+    output_dtype: DType,
 }
 
 impl PositionEmbeddingRandom {
-    /// `coords_norm`: `[..., 2]` in `[0,1]`. Returns `[..., HIDDEN]`.
+    /// `coords_norm`: `[..., 2]` in `[0,1]`. Returns `[..., HIDDEN]` in `self.output_dtype`.
     fn forward(&self, coords_norm: &Tensor) -> Result<Tensor> {
         let dims = coords_norm.dims().to_vec();
         let lead: usize = dims[..dims.len() - 1].iter().product();
         let half = self.gaussian.dim(1)?; // 128
                                           // [.., 2] → [lead, 2] @ [2, 128] → [lead, 128], scaled by 2π.
-        let flat = coords_norm.affine(2.0, -1.0)?.reshape((lead, 2))?;
+        let flat = coords_norm
+            .to_dtype(DType::F32)?
+            .affine(2.0, -1.0)?
+            .reshape((lead, 2))?;
         let proj = flat.matmul(&self.gaussian)?.affine(2.0 * PI, 0.0)?;
         let cat = Tensor::cat(&[&proj.sin()?, &proj.cos()?], 1)?; // [lead, 256]
         let mut out_dims = dims;
         *out_dims.last_mut().unwrap() = half * 2;
-        Ok(cat.reshape(out_dims)?)
+        Ok(cat.reshape(out_dims)?.to_dtype(self.output_dtype)?)
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        tensor_bytes(&self.gaussian)
     }
 
     /// Dense positional grid for a `g×g` feature map → NHWC `[1, g, g, HIDDEN]` (each cell at its
@@ -413,24 +471,42 @@ impl PromptEncoder {
         let me = join(prefix, "mask_embed");
         Ok(Self {
             pe: PositionEmbeddingRandom {
-                gaussian: w.require(&join(prefix, "shared_embedding.positional_embedding"))?,
+                gaussian: w.require_f32(&join(prefix, "shared_embedding.positional_embedding"))?,
+                output_dtype: w.dtype(),
             },
             point_embed: w.require(&join(prefix, "point_embed.weight"))?,
             not_a_point: w.require(&join(prefix, "not_a_point_embed.weight"))?,
             no_mask_embed: w.require(&join(prefix, "no_mask_embed.weight"))?,
             mask_conv1: weight_bias(w, &join(&me, "conv1"))?,
-            mask_ln1: weight_bias(w, &join(&me, "layer_norm1"))?,
+            mask_ln1: weight_bias_f32(w, &join(&me, "layer_norm1"))?,
             mask_conv2: weight_bias(w, &join(&me, "conv2"))?,
-            mask_ln2: weight_bias(w, &join(&me, "layer_norm2"))?,
+            mask_ln2: weight_bias_f32(w, &join(&me, "layer_norm2"))?,
             mask_conv3: weight_bias(w, &join(&me, "conv3"))?,
         })
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.pe.resident_weight_bytes()
+            + tensor_bytes(&self.point_embed)
+            + tensor_bytes(&self.not_a_point)
+            + tensor_bytes(&self.no_mask_embed)
+            + pair_bytes(&self.mask_conv1)
+            + pair_bytes(&self.mask_ln1)
+            + pair_bytes(&self.mask_conv2)
+            + pair_bytes(&self.mask_ln2)
+            + pair_bytes(&self.mask_conv3)
     }
 
     /// `mask_embed` forward plus the empty-point sparse, for a mask-conditioned (detection-seeded)
     /// frame. `mask_288`: NHWC `[1, 288, 288, 1]`. Returns `(sparse [1, 1, 2, 256] (2× not_a_point),
     /// dense [1, 72, 72, 256])`.
     fn encode_mask_prompt(&self, mask_288: &Tensor) -> Result<(Tensor, Tensor)> {
-        let h = conv2d_nhwc(mask_288, &self.mask_conv1.0, Some(&self.mask_conv1.1), 2, 0)?;
+        let mask_in = if mask_288.dtype() == self.mask_conv1.0.dtype() {
+            mask_288.clone()
+        } else {
+            mask_288.to_dtype(self.mask_conv1.0.dtype())?
+        };
+        let h = conv2d_nhwc(&mask_in, &self.mask_conv1.0, Some(&self.mask_conv1.1), 2, 0)?;
         let h = ln(&h, &self.mask_ln1)?.gelu_erf()?;
         let h = conv2d_nhwc(&h, &self.mask_conv2.0, Some(&self.mask_conv2.1), 2, 0)?;
         let h = ln(&h, &self.mask_ln2)?.gelu_erf()?;
@@ -539,7 +615,7 @@ impl MaskDecoder {
             mask_tokens: w.require(&join(prefix, "mask_tokens.weight"))?,
             obj_score_token: w.require(&join(prefix, "obj_score_token.weight"))?,
             upscale_conv1: weight_bias(w, &join(prefix, "upscale_conv1"))?,
-            upscale_layer_norm: weight_bias(w, &join(prefix, "upscale_layer_norm"))?,
+            upscale_layer_norm: weight_bias_f32(w, &join(prefix, "upscale_layer_norm"))?,
             upscale_conv2: weight_bias(w, &join(prefix, "upscale_conv2"))?,
             hypernet,
             iou_head: FeedForward::from_weights(w, &join(prefix, "iou_prediction_head"), 3, true)?,
@@ -616,9 +692,7 @@ impl MaskDecoder {
             .reshape((1, mg * mg, ch))?
             .transpose(1, 2)?
             .contiguous()?; // [1, ch, mg²]
-        let masks = hyper
-            .matmul(&up_flat)?
-            .reshape((1, NUM_MASK_TOKENS, mg, mg))?;
+        let masks = matmul_bf16_safe(&hyper, &up_flat)?.reshape((1, NUM_MASK_TOKENS, mg, mg))?;
         let ious = self.iou_head.forward(&iou_token_out)?; // [1, 4]
 
         let (masks, ious) = if multimask_output {
@@ -641,6 +715,23 @@ impl MaskDecoder {
         }
         self.iou_head.quantize(quant)?;
         self.obj_score_head.quantize(quant)
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.transformer.resident_weight_bytes()
+            + tensor_bytes(&self.iou_token)
+            + tensor_bytes(&self.mask_tokens)
+            + tensor_bytes(&self.obj_score_token)
+            + pair_bytes(&self.upscale_conv1)
+            + pair_bytes(&self.upscale_layer_norm)
+            + pair_bytes(&self.upscale_conv2)
+            + self
+                .hypernet
+                .iter()
+                .map(FeedForward::resident_weight_bytes)
+                .sum::<usize>()
+            + self.iou_head.resident_weight_bytes()
+            + self.obj_score_head.resident_weight_bytes()
     }
 }
 
@@ -688,6 +779,15 @@ impl TrackerNeck {
         let feat_s1 = conv2d_nhwc(&fpn[1], &self.conv_s1.0, Some(&self.conv_s1.1), 1, 0)?; // 144², 64
         let image_embedding = fpn[2].clone(); // 72², 256
         Ok((image_embedding, [feat_s0, feat_s1]))
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.fpn_layers
+            .iter()
+            .map(FpnLayer::resident_weight_bytes)
+            .sum::<usize>()
+            + pair_bytes(&self.conv_s0)
+            + pair_bytes(&self.conv_s1)
     }
 }
 
@@ -761,7 +861,7 @@ impl MaskDownSampler {
                 let lp = join(prefix, &format!("layers.{i}"));
                 Ok((
                     weight_bias(w, &join(&lp, "conv"))?,
-                    weight_bias(w, &join(&lp, "layer_norm"))?,
+                    weight_bias_f32(w, &join(&lp, "layer_norm"))?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -769,6 +869,14 @@ impl MaskDownSampler {
             layers,
             final_conv: weight_bias(w, &join(prefix, "final_conv"))?,
         })
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|(c, n)| pair_bytes(c) + pair_bytes(n))
+            .sum::<usize>()
+            + pair_bytes(&self.final_conv)
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -796,11 +904,19 @@ impl CxBlock {
     fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
         Ok(Self {
             depthwise: weight_bias(w, &join(prefix, "depthwise_conv"))?,
-            norm: weight_bias(w, &join(prefix, "layer_norm"))?,
+            norm: weight_bias_f32(w, &join(prefix, "layer_norm"))?,
             pw1: Linear::load(w, &join(prefix, "pointwise_conv1"))?,
             pw2: Linear::load(w, &join(prefix, "pointwise_conv2"))?,
             scale: w.require(&join(prefix, "scale"))?,
         })
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        pair_bytes(&self.depthwise)
+            + pair_bytes(&self.norm)
+            + self.pw1.resident_weight_bytes()
+            + self.pw2.resident_weight_bytes()
+            + tensor_bytes(&self.scale)
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -857,8 +973,20 @@ impl MemoryEncoder {
             x = layer.forward(&x)?;
         }
         let features = conv2d_nhwc(&x, &self.projection.0, Some(&self.projection.1), 1, 0)?; // [1,72,72,64]
-        let pos = position_embedding_sine(features.dim(1)?, MEM_POS_FEATS, features.device())?;
+        let pos = position_embedding_sine(features.dim(1)?, MEM_POS_FEATS, features.device())?
+            .to_dtype(features.dtype())?;
         Ok((features, pos))
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.mask_downsampler.resident_weight_bytes()
+            + pair_bytes(&self.feature_projection)
+            + self
+                .fuser
+                .iter()
+                .map(CxBlock::resident_weight_bytes)
+                .sum::<usize>()
+            + pair_bytes(&self.projection)
     }
 }
 
@@ -1019,6 +1147,13 @@ impl RoPEAttention {
         self.v.quantize(quant)?;
         self.o.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.q.resident_weight_bytes()
+            + self.k.resident_weight_bytes()
+            + self.v.resident_weight_bytes()
+            + self.o.resident_weight_bytes()
+    }
 }
 
 /// One memory-attention layer: pre-norm self-attn → pre-norm cross-attn over `keys + key_pos` →
@@ -1038,9 +1173,9 @@ impl MemAttnLayer {
         Ok(Self {
             self_attn: RoPEAttention::from_weights(w, &join(prefix, "self_attn"), false)?,
             cross_attn: RoPEAttention::from_weights(w, &join(prefix, "cross_attn_image"), true)?,
-            norm1: weight_bias(w, &join(prefix, "layer_norm1"))?,
-            norm2: weight_bias(w, &join(prefix, "layer_norm2"))?,
-            norm3: weight_bias(w, &join(prefix, "layer_norm3"))?,
+            norm1: weight_bias_f32(w, &join(prefix, "layer_norm1"))?,
+            norm2: weight_bias_f32(w, &join(prefix, "layer_norm2"))?,
+            norm3: weight_bias_f32(w, &join(prefix, "layer_norm3"))?,
             linear1: Linear::load(w, &join(prefix, "linear1"))?,
             linear2: Linear::load(w, &join(prefix, "linear2"))?,
         })
@@ -1076,6 +1211,16 @@ impl MemAttnLayer {
         self.linear1.quantize(quant)?;
         self.linear2.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.self_attn.resident_weight_bytes()
+            + self.cross_attn.resident_weight_bytes()
+            + pair_bytes(&self.norm1)
+            + pair_bytes(&self.norm2)
+            + pair_bytes(&self.norm3)
+            + self.linear1.resident_weight_bytes()
+            + self.linear2.resident_weight_bytes()
+    }
 }
 
 /// `Sam3TrackerVideoMemoryAttention`: 4 layers + a final LayerNorm, over precomputed RoPE tables.
@@ -1094,7 +1239,7 @@ impl MemoryAttention {
         let (rope_cos, rope_sin) = build_rope_tables(grid, device)?;
         Ok(Self {
             layers,
-            norm: weight_bias(w, &join(prefix, "layer_norm"))?,
+            norm: weight_bias_f32(w, &join(prefix, "layer_norm"))?,
             rope_cos,
             rope_sin,
         })
@@ -1133,6 +1278,14 @@ impl MemoryAttention {
         }
         Ok(())
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(MemAttnLayer::resident_weight_bytes)
+            .sum::<usize>()
+            + pair_bytes(&self.norm)
+    }
 }
 
 // --- single-frame tracker -----------------------------------------------------------------------
@@ -1168,6 +1321,7 @@ pub struct Sam3Tracker {
     /// Memoized frame-/object-invariant geometry tables (dense PE, neck sine PE, resize matrices) so
     /// the video hot loop builds each once instead of once per object per frame (F-016).
     geometry_cache: GeometryCache,
+    compute_dtype: DType,
     device: Device,
 }
 
@@ -1207,20 +1361,48 @@ impl Sam3Tracker {
         Self::from_weights_with_backbone(w, backbone)
     }
 
+    /// Load the tracker with an explicit [`Sam3Precision`] policy (OPT-24 / SW-7451): verifies
+    /// `w.dtype()` matches either `precision.effective_for_device(dev).compute_dtype()` (paired
+    /// `Weights::from_*_with_precision` fallback on CPU/Metal) or `precision.compute_dtype()`
+    /// (explicit CPU BF16 weights), builds the model, and selectively folds non-backbone tracker
+    /// heads to `Q8_0` when `precision` requests selective Q8 (never quantizing the `sc-6361` PE
+    /// ViT vision backbone).
+    pub fn from_weights_with_precision(w: &Weights, precision: Sam3Precision) -> Result<Self> {
+        let effective =
+            crate::common::validate_weights_for_precision(w, precision, "sam3 tracker")?;
+        let mut tracker = Self::from_weights(w)?;
+        if let Some(quant) = effective.heads_quant() {
+            tracker.quantize_selective(quant)?;
+        }
+        Ok(tracker)
+    }
+
     /// Load the tracker reusing an already-loaded (and possibly shared) PE [`Backbone`] (F-028).
     pub(crate) fn from_weights_with_backbone(w: &Weights, backbone: Arc<Backbone>) -> Result<Self> {
-        let cfg = Sam3VisionConfig::sam3();
+        Self::from_weights_with_backbone_and_config(w, backbone, &Sam3VisionConfig::sam3())
+    }
+
+    /// Load the tracker reusing an already-loaded PE [`Backbone`] with an explicit vision config
+    /// (used by [`Self::from_weights_with_backbone`] with `Sam3VisionConfig::sam3()` and by
+    /// synthetic tiny-architecture parity proofs).
+    pub(crate) fn from_weights_with_backbone_and_config(
+        w: &Weights,
+        backbone: Arc<Backbone>,
+        cfg: &Sam3VisionConfig,
+    ) -> Result<Self> {
         let device = w
             .require("tracker_model.no_memory_embedding")?
             .device()
             .clone();
         Ok(Self {
             backbone,
-            neck: TrackerNeck::from_weights(w, "tracker_neck", "tracker_model.mask_decoder", &cfg)?,
+            neck: TrackerNeck::from_weights(w, "tracker_neck", "tracker_model.mask_decoder", cfg)?,
             prompt: PromptEncoder::from_weights(w, "tracker_model.prompt_encoder")?,
             decoder: MaskDecoder::from_weights(w, "tracker_model.mask_decoder")?,
             image_pe_embed: PositionEmbeddingRandom {
-                gaussian: w.require("tracker_model.shared_image_embedding.positional_embedding")?,
+                gaussian: w
+                    .require_f32("tracker_model.shared_image_embedding.positional_embedding")?,
+                output_dtype: w.dtype(),
             },
             no_memory_embedding: w.require("tracker_model.no_memory_embedding")?,
             memory_encoder: MemoryEncoder::from_weights(w, "tracker_model.memory_encoder")?,
@@ -1228,7 +1410,7 @@ impl Sam3Tracker {
             memory_attention: MemoryAttention::from_weights(
                 w,
                 "tracker_model.memory_attention",
-                (INPUT_SIZE as usize) / 14, // 72² RoPE grid
+                cfg.image_size / cfg.patch_size, // 72² RoPE grid for shipped SAM3
                 &device,
             )?,
             object_pointer_proj: FeedForward::from_weights(
@@ -1245,6 +1427,7 @@ impl Sam3Tracker {
             )?,
             mask_downsample: weight_bias(w, "tracker_model.mask_downsample")?,
             geometry_cache: GeometryCache::default(),
+            compute_dtype: w.dtype(),
             device,
         })
     }
@@ -1256,6 +1439,11 @@ impl Sam3Tracker {
         self.backbone.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn heads_quantized(&self) -> bool {
+        self.tpos_proj.is_quantized()
+    }
+
     /// Replace the PE backbone with a (typically once-quantized, shared) one — the video model
     /// quantizes the backbone once via the segmenter and reinstalls it here (F-028).
     pub(crate) fn set_backbone(&mut self, backbone: Arc<Backbone>) {
@@ -1263,9 +1451,47 @@ impl Sam3Tracker {
     }
 
     /// Affine-quantize the whole single-frame tracker to Q4/Q8 (the shared PE backbone + the heads).
+    ///
+    /// Note: quantizing the PE ViT backbone can trigger `sc-6361` GGUF f16 block-scale overflow on
+    /// real SAM3 checkpoints; prefer [`Self::quantize_selective`] or
+    /// [`Self::from_weights_with_precision`].
     pub fn quantize(&mut self, quant: Quant) -> Result<()> {
         Arc::make_mut(&mut self.backbone).quantize(quant)?;
         self.quantize_heads(quant)
+    }
+
+    /// Selective quantization (`sc-6361`-safe): quantizes the tracker heads (mask decoder, memory
+    /// attention, object-pointer projection, temporal-pos projection) while keeping the scale-
+    /// sensitive PE ViT vision backbone dense (`BF16` or `F32`).
+    pub fn quantize_selective(&mut self, quant: Quant) -> Result<()> {
+        self.quantize_heads(quant)
+    }
+
+    /// Compute dtype of this tracker (`DType::F32` or `DType::BF16`).
+    pub fn compute_dtype(&self) -> DType {
+        self.compute_dtype
+    }
+
+    /// Resident weight bytes of the tracker including its PE backbone.
+    pub fn resident_weight_bytes(&self) -> u64 {
+        (self.backbone.resident_weight_bytes() + self.heads_resident_weight_bytes()) as u64
+    }
+
+    /// Resident weight bytes of tracker-owned heads/necks excluding the shared `Arc<Backbone>`.
+    pub(crate) fn heads_resident_weight_bytes(&self) -> usize {
+        self.neck.resident_weight_bytes()
+            + self.prompt.resident_weight_bytes()
+            + self.decoder.resident_weight_bytes()
+            + self.image_pe_embed.resident_weight_bytes()
+            + tensor_bytes(&self.no_memory_embedding)
+            + self.memory_encoder.resident_weight_bytes()
+            + tensor_bytes(&self.occlusion)
+            + self.memory_attention.resident_weight_bytes()
+            + self.object_pointer_proj.resident_weight_bytes()
+            + tensor_bytes(&self.no_object_pointer)
+            + tensor_bytes(&self.mem_temporal_pos_enc)
+            + self.tpos_proj.resident_weight_bytes()
+            + pair_bytes(&self.mask_downsample)
     }
 
     /// Quantize everything **except** the PE backbone — the mask decoder, the memory attention, the
@@ -1357,7 +1583,8 @@ impl Sam3Tracker {
                 .iter()
                 .map(|(o, _)| *o as f32 / max_temporal_diff)
                 .collect();
-            let sine_pe = sine_pe_1d(&offsets, HIDDEN, MEM_SINE_TEMPERATURE, &self.device)?; // [P, 256]
+            let sine_pe = sine_pe_1d(&offsets, HIDDEN, MEM_SINE_TEMPERATURE, &self.device)?
+                .to_dtype(self.compute_dtype)?; // [P, 256]
             let proj = self.tpos_proj.forward(&sine_pe)?; // [P, 64]
             let p = object_pointers.len();
             let rows: Vec<Tensor> = object_pointers
@@ -1399,7 +1626,7 @@ impl Sam3Tracker {
     ) -> Result<Tensor> {
         let dims = pred_high_res.dims();
         let (in_h, in_w) = (dims[dims.len() - 2], dims[dims.len() - 1]);
-        let m = pred_high_res.reshape((in_h, in_w))?;
+        let m = pred_high_res.reshape((in_h, in_w))?.to_dtype(DType::F32)?;
         let resized = if in_h == MASK_MEM_SIZE && in_w == MASK_MEM_SIZE {
             m
         } else {
@@ -1416,7 +1643,9 @@ impl Sam3Tracker {
         } else {
             sigmoid(&resized)?
         };
-        let scaled = prob.affine(SIGMOID_SCALE_FOR_MEM as f64, SIGMOID_BIAS_FOR_MEM as f64)?;
+        let scaled = prob
+            .affine(SIGMOID_SCALE_FOR_MEM as f64, SIGMOID_BIAS_FOR_MEM as f64)?
+            .to_dtype(self.compute_dtype)?;
         Ok(scaled.reshape((1, MASK_MEM_SIZE, MASK_MEM_SIZE, 1))?)
     }
 
@@ -1458,13 +1687,9 @@ impl Sam3Tracker {
     /// it is built once per grid size and reused across the whole video (F-016).
     pub fn frame_position_encoding(&self, g: usize) -> Result<Tensor> {
         self.geometry_cache.frame_pos(g, || {
-            Ok(
-                position_embedding_sine(g, HIDDEN / 2, &self.device)?.reshape((
-                    g * g,
-                    1,
-                    HIDDEN,
-                ))?,
-            )
+            Ok(position_embedding_sine(g, HIDDEN / 2, &self.device)?
+                .to_dtype(self.compute_dtype)?
+                .reshape((g * g, 1, HIDDEN))?)
         })
     }
 
@@ -1507,7 +1732,9 @@ impl Sam3Tracker {
         let iv = to_vec(&ious)?;
         let best = argmax(&iv);
         let mg = masks.dim(2)?;
-        let low_res = take1(&take1(&masks, 0, 0)?, best, 0)?.reshape((mg, mg))?;
+        let low_res = take1(&take1(&masks, 0, 0)?, best, 0)?
+            .reshape((mg, mg))?
+            .to_dtype(DType::F32)?;
         Ok(TrackerMask {
             low_res,
             iou: iv[best],
@@ -1539,13 +1766,15 @@ impl Sam3Tracker {
         let iv = to_vec(&ious)?;
         let best = argmax(&iv);
         let mg = masks.dim(2)?;
-        let best_mask = take1(&masks, best, 1)?.reshape((1, 1, mg, mg))?;
+        let best_mask = take1(&masks, best, 1)?
+            .reshape((1, 1, mg, mg))?
+            .to_dtype(DType::F32)?;
         let low_res = if object_score > 0.0 {
             best_mask
         } else {
             Tensor::full(NO_OBJ_SCORE, (1, 1, mg, mg), &self.device)?
         };
-        // high-res: separable bilinear 288→1008 (align_corners=False), for the memory encoder.
+        // high-res: separable bilinear 288→1008 (align_corners=False) in F32, for the memory encoder.
         let big = INPUT_SIZE as usize;
         let m = low_res.reshape((mg, mg))?;
         let up = self
@@ -1580,17 +1809,19 @@ impl Sam3Tracker {
         let big = INPUT_SIZE as usize;
         // detection mask presence (drives the object score + outer pointer gate).
         let is_appearing = to_vec(mask_det)?.iter().any(|&v| v > 0.0);
-        // upsample the binary mask to 1008² and turn it into ± logits.
-        let md = mask_det.reshape((in_sz, in_sz))?;
+        // upsample the binary mask to 1008² in F32 and turn it into ± logits.
+        let md = mask_det.reshape((in_sz, in_sz))?.to_dtype(DType::F32)?;
         let up = self.geometry_cache.resize(in_sz, big, || {
             bilinear_resize_matrix(in_sz, big, &self.device)
         })?;
-        let mask_big = up.matmul(&md)?.matmul(&up.t()?.contiguous()?)?; // [1008,1008]
+        let mask_big = up.matmul(&md)?.matmul(&up.t()?.contiguous()?)?; // [1008,1008] in F32
         let high = mask_big
             .affine(SIGMOID_SCALE_FOR_MEM as f64, SIGMOID_BIAS_FOR_MEM as f64)?
             .reshape((1, 1, big, big))?;
         // mask prompt: mask_downsample (k4s4 → 252²) then bilinear up to mask_input_size 288².
-        let mask_big_nhwc = mask_big.reshape((1, big, big, 1))?;
+        let mask_big_nhwc = mask_big
+            .reshape((1, big, big, 1))?
+            .to_dtype(self.compute_dtype)?;
         let mds = conv2d_nhwc(
             &mask_big_nhwc,
             &self.mask_downsample.0,
@@ -1599,14 +1830,15 @@ impl Sam3Tracker {
             0,
         )?; // [1,252,252,1]
         let ds = mds.dim(1)?;
-        let mds2 = mds.reshape((ds, ds))?;
+        let mds2 = mds.reshape((ds, ds))?.to_dtype(DType::F32)?;
         let up2 = self.geometry_cache.resize(ds, MASK_INPUT_SIZE, || {
             bilinear_resize_matrix(ds, MASK_INPUT_SIZE, &self.device)
         })?;
         let mask_288 = up2
             .matmul(&mds2)?
             .matmul(&up2.t()?.contiguous()?)?
-            .reshape((1, MASK_INPUT_SIZE, MASK_INPUT_SIZE, 1))?;
+            .reshape((1, MASK_INPUT_SIZE, MASK_INPUT_SIZE, 1))?
+            .to_dtype(self.compute_dtype)?;
         let (sparse, dense) = self.prompt.encode_mask_prompt(&mask_288)?;
         // decoder on the RAW image embedding (no no_memory_embedding), multimask=true.
         let image_pe = self

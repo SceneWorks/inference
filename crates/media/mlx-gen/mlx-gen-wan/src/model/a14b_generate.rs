@@ -84,10 +84,14 @@ impl Generator for Wan14b {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let output = mlx_gen::video_execution::without_capture(|| {
-            self.generate_execution_attempt(req, None, on_progress)
-        })?;
+        let (output_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::video_execution::without_capture(|| {
+                self.generate_execution_attempt(req, None, on_progress)
+            })
+        });
+        let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+        report.step_cache = step_cache;
         report.adapter_apply_reports = self
             .adapter_reports
             .lock()
@@ -117,10 +121,15 @@ impl Generator for Wan14b {
                 .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
         };
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            let output = self.generate_execution_attempt(req, active_observer, &mut |event| {
-                mlx_gen::video_execution::without_capture(|| on_progress(event));
-            })?;
+            let (output_res, step_cache) =
+                mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+                    self.generate_execution_attempt(req, active_observer, &mut |event| {
+                        mlx_gen::video_execution::without_capture(|| on_progress(event));
+                    })
+                });
+            let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+            report.step_cache = step_cache;
             report.adapter_apply_reports = self
                 .adapter_reports
                 .lock()
@@ -143,9 +152,12 @@ impl Generator for Wan14b {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        mlx_gen::video_execution::without_capture(|| {
-            self.generate_execution_attempt(request, None, on_progress)
+        mlx_gen::step_cache::with_step_cache(request.step_cache, || {
+            mlx_gen::video_execution::without_capture(|| {
+                self.generate_execution_attempt(request, None, on_progress)
+            })
         })
+        .0
     }
 
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
@@ -308,6 +320,14 @@ impl Wan14b {
         // byte-identical pre-swap path (both experts co-resident, no per-stage `clear_cache`).
         let offload = crate::i2v_memory_strategy::effective_offload(self.offload_policy, req);
         let sequential = offload == OffloadPolicy::Sequential;
+        let attn_budget = crate::i2v_memory_strategy::attention_budget_from_request(req)?;
+        let block_window = crate::i2v_memory_strategy::transformer_window_from_request(req)?;
+        if block_window.is_some() && !self.adapters.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: bounded transformer residency does not support runtime adapters",
+                self.descriptor.id
+            )));
+        }
 
         // --- Resolve request knobs against config defaults ---
         let vae = A14bProviderVae::VAE_TILING;
@@ -339,11 +359,17 @@ impl Wan14b {
         // sc-12736/sc-12795: every `Sequential` route keeps only ONE expert resident; `Resident`
         // budgets BOTH so an oversized both-resident job is rejected before loading. The
         // denoise always runs cond+uncond (batch 2).
-        let low_bytes =
-            dit_resident_bytes(&[self.root.join("low_noise_model.safetensors")], self.quant);
-        let high_bytes = dit_resident_bytes(
+        let low_bytes = dit_resident_bytes_for_window(
+            &[self.root.join("low_noise_model.safetensors")],
+            self.quant,
+            block_window,
+            cfg.num_layers,
+        );
+        let high_bytes = dit_resident_bytes_for_window(
             &[self.root.join("high_noise_model.safetensors")],
             self.quant,
+            block_window,
+            cfg.num_layers,
         );
         let adapter_mode = if self.config.quantization.is_some() {
             AdapterResidencyMode::Additive
@@ -484,7 +510,12 @@ impl Wan14b {
                     } else {
                         MoeExpert::Low
                     };
-                    let (dit, report) = self.build_expert_staged_cancelable(which, &req.cancel)?;
+                    let (dit, report) = self.build_expert_staged_with_memory(
+                        which,
+                        &req.cancel,
+                        attn_budget,
+                        block_window,
+                    )?;
                     if req.cancel.is_cancelled() {
                         return Err(Error::Canceled);
                     }
@@ -519,11 +550,16 @@ impl Wan14b {
                 boundary_timestep,
                 &init_noise,
                 y.as_ref(),
+                attn_budget,
+                block_window,
                 &req.cancel,
                 on_progress,
             )?
         } else {
-            let (low_dit, high_dit) = self.build_resident_experts_cancelable(&req.cancel)?;
+            let (mut low_dit, mut high_dit) =
+                self.build_resident_experts_cancelable(&req.cancel)?;
+            low_dit.set_attention_budget(attn_budget);
+            high_dit.set_attention_budget(attn_budget);
 
             // Each expert has its own text_embedding weights, so contexts are embedded per expert.
             let low = Expert {

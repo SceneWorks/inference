@@ -172,6 +172,23 @@ pub struct DraftSampler<'a, 'c> {
     device_greedy: bool,
 }
 
+impl<'a, 'c> DraftSampler<'a, 'c> {
+    /// Construct a draft sampler for continuous batched speculative decoding (`continuous.rs`).
+    pub(crate) fn new(
+        config: &'a GenerationConfig,
+        rng: &'a mut SplitMix64,
+        constraint: Option<&'a mut (dyn RewindableConstraintMask + 'c)>,
+        device_greedy: bool,
+    ) -> Self {
+        Self {
+            config,
+            rng,
+            constraint,
+            device_greedy,
+        }
+    }
+}
+
 impl DraftSampler<'_, '_> {
     /// True when drafts may be taken as the on-device argmax and stay there: plain greedy (no
     /// temperature, no penalties) with no constraint. Otherwise drafts are sampled on the host

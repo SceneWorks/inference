@@ -10,16 +10,27 @@ pub use gen_core::train::*;
 
 pub mod aspect_ratio;
 pub mod aux_schedule;
+pub mod block_residency;
 pub mod body;
 pub mod canvas;
 pub mod face_loss;
 pub mod h3_image;
+pub mod qlora;
 pub mod resume;
 pub mod subject_mask;
 
 pub use aux_schedule::{
     combine_step_terms, perceptual_footprint_bytes, plan_in_band, plan_step, AltKey,
     AuxAlternation, AuxModelFootprint, StepPlan,
+};
+pub use block_residency::{
+    optimized_composition_from_config, plan_trainer_block_residency,
+    trainer_block_residency_from_config, ResolvedBlockResidency, TrainerBlockResidencyInput,
+    TrainerBlockResidencyPlan, MODEL_OPTION_BLOCK_RESIDENCY, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+};
+pub use qlora::{
+    optimizer_precision_from_config, qlora_quantized_base_from_config, validate_qlora_load_quant,
+    validate_qlora_request, MODEL_OPTION_OPTIMIZER_PRECISION, MODEL_OPTION_QLORA_QUANTIZED_BASE,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue};
 

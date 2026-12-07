@@ -467,6 +467,57 @@ impl SdxlGenerator {
         }
         let _request = candle_gen::lock_recover(&self.request);
         let staged = staged_execution(self.file_pin_spec.offload_policy, req.memory);
+        let stream_window_size = {
+            let mem = req.memory.unwrap_or_default();
+            if mem.stream_transformer_blocks {
+                if !staged {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{}: stream_transformer_blocks requires stage_residency=true",
+                        self.descriptor.id
+                    )));
+                }
+                if self.file_pin_spec.load_shape != gen_core::LoadShape::DeferredMaterialization {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{}: stream_transformer_blocks requires LoadShape::DeferredMaterialization",
+                        self.descriptor.id
+                    )));
+                }
+                if !self.adapters.is_empty() || self.ldm.is_some() {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{}: stream_transformer_blocks requires a clean directory snapshot without runtime adapters",
+                        self.descriptor.id
+                    )));
+                }
+                if let Some(component) = mem.transformer_window_component {
+                    if component != gen_core::TransformerComponent::Dit {
+                        return Err(gen_core::Error::Unsupported(format!(
+                            "{}: transformer_window_component={component:?} is unsupported (expected Dit)",
+                            self.descriptor.id
+                        )));
+                    }
+                }
+                let window = mem
+                    .transformer_window_size
+                    .unwrap_or(memory_strategy::TRANSFORMER_WINDOW_SIZE);
+                if !memory_strategy::TRANSFORMER_WINDOW_SIZES.contains(&window) {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{}: transformer_window_size={window} is outside published domain",
+                        self.descriptor.id
+                    )));
+                }
+                Some(window as usize)
+            } else {
+                if mem.transformer_window_size.is_some()
+                    || mem.transformer_window_component.is_some()
+                {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{}: transformer window parameters require stream_transformer_blocks=true",
+                        self.descriptor.id
+                    )));
+                }
+                None
+            }
+        };
         let mut effective_req = req.clone();
         effective_req.seed = Some(resolve_effective_seed(req, plan));
         if staged {
@@ -529,8 +580,12 @@ impl SdxlGenerator {
                     |_| {
                         candle_gen::residency::check_cancel(&req.cancel)?;
                         verify_artifacts(&self.artifact_seal)?;
-                        self.file_pin_spec
-                            .read_prepared_files_unchanged(|| pipe.load_unet())
+                        self.file_pin_spec.read_prepared_files_unchanged(
+                            || match stream_window_size {
+                                Some(window_size) => pipe.load_unet_streamed(window_size),
+                                None => pipe.load_unet(),
+                            },
+                        )
                     },
                     |unet, state| {
                         if let Some(ref run) = state.3 {
@@ -1153,7 +1208,11 @@ fn with_request_attention_budget<T>(request: &GenerationRequest, f: impl FnOnce(
     with_attention_memory(request.memory, f)
 }
 
-pub(crate) fn with_attention_memory<T>(
+pub use crate::unet::attention::{
+    with_spatial_transformer_stream_source, SpatialTransformerStreamSource,
+};
+
+pub fn with_attention_memory<T>(
     memory: Option<gen_core::GenerationMemory>,
     f: impl FnOnce() -> T,
 ) -> T {
@@ -1180,12 +1239,16 @@ impl Drop for AttentionMemoryGuard {
 /// would have re-enabled the CUDA softmax `int`-index overflow the budget exists to prevent
 /// — a request can ask for smaller attention chunks, never for larger-than-safe ones.
 pub(crate) fn effective_attention_budget(memory: Option<gen_core::GenerationMemory>) -> usize {
-    memory
-        .filter(|memory| memory.chunk_attention)
-        .and_then(|memory| memory.attention_chunk_size)
-        .map_or(candle_gen::ATTN_SCORES_BUDGET, |budget| {
-            (budget as usize).min(candle_gen::ATTN_SCORES_BUDGET)
-        })
+    match memory {
+        Some(memory) if memory.chunk_attention => {
+            let requested = memory.attention_chunk_size.map_or(
+                gen_core::attention_budget::CONSTRAINED_ATTN_SCORES_BUDGET as usize,
+                |budget| budget as usize,
+            );
+            requested.min(candle_gen::ATTN_SCORES_BUDGET)
+        }
+        _ => candle_gen::ATTN_SCORES_BUDGET,
+    }
 }
 
 pub(crate) fn enter_attention_memory(

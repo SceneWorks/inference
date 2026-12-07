@@ -57,7 +57,7 @@
 //! with **synthetic** packed fixtures built on the **real** AvDiT block-0 key layout the hf-header audit
 //! captured — they prove the packed-detect seam fires on that layout, not that a real tier was ingested.
 
-use candle_gen::candle_core::{DType, Result, Tensor};
+use candle_gen::candle_core::{DType, Device, Result, Tensor};
 use candle_gen::candle_nn::{Embedding, Linear, Module, VarBuilder};
 use candle_gen::gen_core::phase::ScaleContext;
 use candle_gen::quant as shared;
@@ -131,6 +131,69 @@ impl QLinear {
     }
 
     pub fn operator_kind(&self) -> AdvancedOperatorKind {
+        match &self.base {
+            QLinearBase::Adapt(_) | QLinearBase::ConvRot(_) | QLinearBase::Nvfp4(_) => {
+                self.operator_kind_inner()
+            }
+        }
+    }
+
+    /// Frozen base weight bytes held by this projection (`SW-7433`).
+    pub fn base_weight_bytes(&self) -> u64 {
+        match &self.base {
+            QLinearBase::Adapt(linear) => linear.base_weight_bytes(),
+            QLinearBase::ConvRot(linear) => candle_gen::train::block_swap::linear_bytes(linear),
+            QLinearBase::Nvfp4(_) => {
+                ((self.out_features.saturating_mul(self.in_features)) as u64) / 2
+            }
+        }
+    }
+
+    /// Offload ONLY the frozen base weight to host RAM (`Device::Cpu`), preserving trainable
+    /// adapter `Var`s on device (`SW-7433`).
+    pub fn offload_frozen_base_to_host(&mut self) -> Result<()> {
+        match &mut self.base {
+            QLinearBase::Adapt(linear) => linear.offload_frozen_base_to_host(),
+            QLinearBase::ConvRot(linear) => {
+                *linear = candle_gen::train::block_swap::linear_to_device(linear, &Device::Cpu)?;
+                Ok(())
+            }
+            QLinearBase::Nvfp4(linear) => {
+                if !linear.device().same_device(&Device::Cpu) {
+                    candle_gen::candle_core::bail!(
+                        "ltx Nvfp4Linear refuses host offload of staged NVFP4 base"
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Stage a copy of the frozen base weight onto `device`, preserving trainable adapter `Var`s
+    /// on `device` with their exact `Var::id()` (`SW-7433`).
+    pub fn copy_base_to_device(&self, device: &Device) -> Result<Self> {
+        let base = match &self.base {
+            QLinearBase::Adapt(linear) => QLinearBase::Adapt(linear.copy_base_to_device(device)?),
+            QLinearBase::ConvRot(linear) => QLinearBase::ConvRot(
+                candle_gen::train::block_swap::linear_to_device(linear, device)?,
+            ),
+            QLinearBase::Nvfp4(_) => {
+                candle_gen::candle_core::bail!(
+                    "ltx Nvfp4Linear does not support 1-block trainer block swap"
+                );
+            }
+        };
+        Ok(Self {
+            base,
+            path: self.path.clone(),
+            in_features: self.in_features,
+            out_features: self.out_features,
+            attestation: self.attestation.clone(),
+            bounded_packed_training: self.bounded_packed_training,
+        })
+    }
+
+    fn operator_kind_inner(&self) -> AdvancedOperatorKind {
         match &self.base {
             QLinearBase::Adapt(_)
                 if self.attestation == candle_gen::gen_core::convrot_int8::CODEC_ID =>

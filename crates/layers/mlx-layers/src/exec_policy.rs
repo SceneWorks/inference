@@ -28,9 +28,14 @@ use mlx_rs::transforms::compile::{
 use mlx_rs::{Array, Dtype, Stream};
 
 use crate::adaln::{
-    gated_impl, gated_residual_impl, modulate_f32_one_impl, modulate_matching_one_impl,
+    gated_impl, gated_residual_impl, gated_tanh_impl, modulate_f32_one_impl,
+    modulate_matching_one_impl, scale_modulate_f32_one_impl, scale_modulate_matching_one_impl,
+    scale_shift_impl,
 };
-use crate::mlp::{gelu_exact_impl, gelu_quick_impl, gelu_tanh, gelu_tanh_ffn_impl};
+use crate::mlp::{
+    geglu_exact_impl, geglu_impl, gelu_exact_impl, gelu_quick_impl, gelu_tanh, gelu_tanh_ffn_impl,
+    sigmoid_gate_impl, swiglu_impl,
+};
 use crate::rope::rope_rotate_impl;
 use crate::{
     record_compile_event, record_fallback_event, record_toggle_event, retained_compilation_enabled,
@@ -47,6 +52,15 @@ pub const SITE_ROPE_ROTATE: &str = "mlx_gen::nn::rope_rotate";
 pub const SITE_MODULATE: &str = "mlx_gen::nn::modulate";
 pub const SITE_GELU_EXACT: &str = "mlx_gen::nn::gelu_exact";
 pub const SITE_GELU_QUICK: &str = "mlx_gen::nn::gelu_quick";
+/// Shared site names for extended OPT-16 retained-compiled epilogues (`SW-7443`).
+pub const SITE_SCALE_SHIFT: &str = "mlx_gen::nn::scale_shift";
+pub const SITE_SCALE_MODULATE: &str = "mlx_gen::nn::scale_modulate";
+pub const SITE_GATED_TANH: &str = "mlx_gen::nn::gated_tanh";
+pub const SITE_SWIGLU: &str = "mlx_gen::nn::swiglu";
+pub const SITE_SIGMOID_GATE: &str = "mlx_gen::nn::sigmoid_gate";
+pub const SITE_GEGLU: &str = "mlx_gen::nn::geglu";
+pub const SITE_GEGLU_EXACT: &str = "mlx_gen::nn::geglu_exact";
+pub const SITE_GELU_TANH: &str = "mlx_gen::nn::gelu_tanh";
 
 #[doc(hidden)]
 pub const TRACE_GATED: usize = 0;
@@ -61,16 +75,44 @@ pub const TRACE_GELU_EXACT: usize = 4;
 #[doc(hidden)]
 pub const TRACE_GELU_QUICK: usize = 5;
 
+#[doc(hidden)]
+pub const TRACE_SCALE_SHIFT: usize = 0;
+#[doc(hidden)]
+pub const TRACE_SCALE_MODULATE_MATCHING_ONE: usize = 1;
+#[doc(hidden)]
+pub const TRACE_SCALE_MODULATE_F32_ONE: usize = 2;
+#[doc(hidden)]
+pub const TRACE_GATED_TANH: usize = 3;
+#[doc(hidden)]
+pub const TRACE_SWIGLU: usize = 4;
+#[doc(hidden)]
+pub const TRACE_SIGMOID_GATE: usize = 5;
+#[doc(hidden)]
+pub const TRACE_GEGLU: usize = 6;
+#[doc(hidden)]
+pub const TRACE_GEGLU_EXACT: usize = 7;
+#[doc(hidden)]
+pub const TRACE_GELU_TANH: usize = 8;
+
 static COMPILE_TRACE_COUNTS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+static EXTENDED_COMPILE_TRACE_COUNTS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
 #[inline(always)]
 pub(crate) fn note_compile_trace(index: usize) {
     COMPILE_TRACE_COUNTS[index].fetch_add(1, Ordering::Relaxed);
 }
 
+#[inline(always)]
+pub(crate) fn note_extended_compile_trace(index: usize) {
+    EXTENDED_COMPILE_TRACE_COUNTS[index].fetch_add(1, Ordering::Relaxed);
+}
+
 #[doc(hidden)]
 pub fn reset_compile_trace_counts() {
     for count in &COMPILE_TRACE_COUNTS {
+        count.store(0, Ordering::Relaxed);
+    }
+    for count in &EXTENDED_COMPILE_TRACE_COUNTS {
         count.store(0, Ordering::Relaxed);
     }
 }
@@ -81,8 +123,18 @@ pub fn compile_trace_count(index: usize) -> usize {
 }
 
 #[doc(hidden)]
+pub fn extended_compile_trace_count(index: usize) -> usize {
+    EXTENDED_COMPILE_TRACE_COUNTS[index].load(Ordering::Relaxed)
+}
+
+#[doc(hidden)]
 pub fn all_compile_trace_counts() -> [usize; 6] {
     std::array::from_fn(|i| COMPILE_TRACE_COUNTS[i].load(Ordering::Relaxed))
+}
+
+#[doc(hidden)]
+pub fn all_extended_compile_trace_counts() -> [usize; 9] {
+    std::array::from_fn(|i| EXTENDED_COMPILE_TRACE_COUNTS[i].load(Ordering::Relaxed))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -614,7 +666,65 @@ pub(crate) fn compiled_gelu_quick(x: &Array) -> std::result::Result<Array, Excep
     gelu_quick_impl(x)
 }
 
-/// The six retained `mx.compile` transforms owned by the shared L1 layer.
+pub(crate) fn compiled_scale_shift(
+    args: (&Array, &Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_SCALE_SHIFT);
+    scale_shift_impl(args)
+}
+
+pub(crate) fn compiled_scale_modulate_matching_one(
+    args: (&Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_SCALE_MODULATE_MATCHING_ONE);
+    scale_modulate_matching_one_impl(args)
+}
+
+pub(crate) fn compiled_scale_modulate_f32_one(
+    args: (&Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_SCALE_MODULATE_F32_ONE);
+    scale_modulate_f32_one_impl(args)
+}
+
+pub(crate) fn compiled_gated_tanh(
+    args: (&Array, &Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_GATED_TANH);
+    gated_tanh_impl(args)
+}
+
+pub(crate) fn compiled_swiglu(args: (&Array, &Array)) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_SWIGLU);
+    swiglu_impl(args)
+}
+
+pub(crate) fn compiled_sigmoid_gate(
+    args: (&Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_SIGMOID_GATE);
+    sigmoid_gate_impl(args)
+}
+
+pub(crate) fn compiled_geglu(args: (&Array, &Array)) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_GEGLU);
+    geglu_impl(args)
+}
+
+pub(crate) fn compiled_geglu_exact(
+    args: (&Array, &Array),
+) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_GEGLU_EXACT);
+    geglu_exact_impl(args)
+}
+
+pub(crate) fn compiled_gelu_tanh(x: &Array) -> std::result::Result<Array, Exception> {
+    note_extended_compile_trace(TRACE_GELU_TANH);
+    gelu_tanh_ffn_impl(x)
+}
+
+/// The retained `mx.compile` transforms owned by the shared L1 layer (core six + OPT-16 shared
+/// hot-path epilogues).
 pub(crate) struct RetainedCompileGlue {
     pub(crate) gated: RetainedTernary,
     pub(crate) rope_rotate: RetainedSlice,
@@ -622,6 +732,15 @@ pub(crate) struct RetainedCompileGlue {
     pub(crate) modulate_f32_one: RetainedTernary,
     pub(crate) gelu_exact: RetainedUnary,
     pub(crate) gelu_quick: RetainedUnary,
+    pub(crate) scale_shift: RetainedTernary,
+    pub(crate) scale_modulate_matching_one: RetainedBinary,
+    pub(crate) scale_modulate_f32_one: RetainedBinary,
+    pub(crate) gated_tanh: RetainedTernary,
+    pub(crate) swiglu: RetainedBinary,
+    pub(crate) sigmoid_gate: RetainedBinary,
+    pub(crate) geglu: RetainedBinary,
+    pub(crate) geglu_exact: RetainedBinary,
+    pub(crate) gelu_tanh: RetainedUnary,
 }
 
 impl RetainedCompileGlue {
@@ -639,6 +758,21 @@ impl RetainedCompileGlue {
             )),
             gelu_exact: RetainedUnary::new(compile_retained(compiled_gelu_exact, true)),
             gelu_quick: RetainedUnary::new(compile_retained(compiled_gelu_quick, true)),
+            scale_shift: RetainedTernary::new(compile_retained(compiled_scale_shift, true)),
+            scale_modulate_matching_one: RetainedBinary::new(compile_retained(
+                compiled_scale_modulate_matching_one,
+                true,
+            )),
+            scale_modulate_f32_one: RetainedBinary::new(compile_retained(
+                compiled_scale_modulate_f32_one,
+                true,
+            )),
+            gated_tanh: RetainedTernary::new(compile_retained(compiled_gated_tanh, true)),
+            swiglu: RetainedBinary::new(compile_retained(compiled_swiglu, true)),
+            sigmoid_gate: RetainedBinary::new(compile_retained(compiled_sigmoid_gate, true)),
+            geglu: RetainedBinary::new(compile_retained(compiled_geglu, true)),
+            geglu_exact: RetainedBinary::new(compile_retained(compiled_geglu_exact, true)),
+            gelu_tanh: RetainedUnary::new(compile_retained(compiled_gelu_tanh, true)),
         }
     }
 }
@@ -782,5 +916,165 @@ mod tests {
         let err: Result<()> =
             policy.stream_scope(StreamScope::Cpu, || Err(Error::Msg("primary".into())));
         assert!(matches!(err, Err(Error::Msg(ref m)) if m == "primary"));
+    }
+
+    #[test]
+    fn shared_retained_epilogues_match_eager_and_bypass_in_composable_mode() {
+        use crate::adaln::{
+            gated, gated_impl, gated_tanh, gated_tanh_eager, modulate, modulate_eager,
+            rms_norm_modulate, rms_norm_scale_modulate, scale_modulate, scale_modulate_eager,
+            scale_shift, scale_shift_eager,
+        };
+        use crate::mlp::{
+            geglu, geglu_eager, geglu_exact, geglu_exact_eager, gelu_tanh, gelu_tanh_compiled,
+            sigmoid_gate, sigmoid_gate_eager, swiglu, swiglu_eager,
+        };
+        use crate::norm::{rms_norm, rms_norm_unscaled};
+        use crate::op_mode::{with_op_mode, OpMode};
+
+        release_retained_compile_glue();
+        reset_compile_trace_counts();
+
+        let mk = |vals: &[f32], shape: &[i32], dt: Dtype| -> Array {
+            Array::from_slice(vals, shape).as_dtype(dt).unwrap()
+        };
+        let vals_a = [-1.75f32, -0.5, 0.25, 1.5, 2.25, -0.125, 0.875, -1.0];
+        let vals_b = [0.5f32, -0.25, 1.25, -0.75, 0.125, 0.625, -1.125, 0.375];
+        let vals_c = [0.25f32, 0.75, -0.5, 0.125, -0.375, 1.0, -0.25, 0.5];
+        let w_vals = [1.1f32, 0.9, 1.05, 0.95];
+
+        for dt in [Dtype::Float32, Dtype::Bfloat16, Dtype::Float16] {
+            let tol = match dt {
+                Dtype::Float32 => COMPILED_GLUE_F32_ULP_TOL,
+                Dtype::Float16 => 2.0e-3,
+                Dtype::Bfloat16 => 2.0e-2,
+                _ => unreachable!(),
+            };
+            let x = mk(&vals_a, &[1, 2, 4], dt);
+            let s = mk(&vals_b, &[1, 2, 4], dt);
+            let b = mk(&vals_c, &[1, 2, 4], dt);
+            let w = mk(&w_vals, &[4], dt);
+
+            set_compile_glue(false);
+            let e_mod_t = modulate_eager(&x, &s, &b, true).unwrap();
+            let e_mod_f = modulate_eager(&x, &s, &b, false).unwrap();
+            let e_gated = gated_impl((&x, &s, &b)).unwrap();
+            let e_ss = scale_shift_eager(&x, &s, &b).unwrap();
+            let e_sm_t = scale_modulate_eager(&x, &s, true).unwrap();
+            let e_sm_f = scale_modulate_eager(&x, &s, false).unwrap();
+            let e_gtanh = gated_tanh_eager(&x, &s, &b).unwrap();
+            let e_rm_w = modulate_eager(&rms_norm(&x, &w, 1e-6).unwrap(), &s, &b, true).unwrap();
+            let e_rm_u =
+                modulate_eager(&rms_norm_unscaled(&x, 1e-6).unwrap(), &s, &b, false).unwrap();
+            let e_rsm = scale_modulate_eager(&rms_norm(&x, &w, 1e-6).unwrap(), &s, false).unwrap();
+            let e_swiglu = swiglu_eager(&x, &b).unwrap();
+            let e_siggate = sigmoid_gate_eager(&x, &s).unwrap();
+            let e_geglu = geglu_eager(&x, &b).unwrap();
+            let e_geglu_ex = geglu_exact_eager(&x, &b).unwrap();
+            let e_gelu_t = gelu_tanh(&x).unwrap();
+
+            let _guard = CompileGlueGuard::enable();
+            let c_mod_t = modulate(&x, &s, &b, true).unwrap();
+            let c_mod_f = modulate(&x, &s, &b, false).unwrap();
+            let c_gated = gated(&x, &s, &b).unwrap();
+            let c_ss = scale_shift(&x, &s, &b).unwrap();
+            let c_sm_t = scale_modulate(&x, &s, true).unwrap();
+            let c_sm_f = scale_modulate(&x, &s, false).unwrap();
+            let c_gtanh = gated_tanh(&x, &s, &b).unwrap();
+            let c_rm_w = rms_norm_modulate(&x, Some(&w), &s, &b, 1e-6, true).unwrap();
+            let c_rm_u = rms_norm_modulate(&x, None, &s, &b, 1e-6, false).unwrap();
+            let c_rsm = rms_norm_scale_modulate(&x, Some(&w), &s, 1e-6, false).unwrap();
+            let c_swiglu = swiglu(&x, &b).unwrap();
+            let c_siggate = sigmoid_gate(&x, &s).unwrap();
+            let c_geglu = geglu(&x, &b).unwrap();
+            let c_geglu_ex = geglu_exact(&x, &b).unwrap();
+            let c_gelu_t = gelu_tanh_compiled(&x).unwrap();
+
+            for (name, compiled, eager) in [
+                ("modulate(true)", &c_mod_t, &e_mod_t),
+                ("modulate(false)", &c_mod_f, &e_mod_f),
+                ("gated", &c_gated, &e_gated),
+                ("scale_shift", &c_ss, &e_ss),
+                ("scale_modulate(true)", &c_sm_t, &e_sm_t),
+                ("scale_modulate(false)", &c_sm_f, &e_sm_f),
+                ("gated_tanh", &c_gtanh, &e_gtanh),
+                ("rms_norm_modulate(weighted)", &c_rm_w, &e_rm_w),
+                ("rms_norm_modulate(unscaled)", &c_rm_u, &e_rm_u),
+                ("rms_norm_scale_modulate", &c_rsm, &e_rsm),
+                ("swiglu", &c_swiglu, &e_swiglu),
+                ("sigmoid_gate", &c_siggate, &e_siggate),
+                ("geglu", &c_geglu, &e_geglu),
+                ("geglu_exact", &c_geglu_ex, &e_geglu_ex),
+                ("gelu_tanh_compiled", &c_gelu_t, &e_gelu_t),
+            ] {
+                assert_eq!(
+                    compiled.dtype(),
+                    eager.dtype(),
+                    "{name} dtype mismatch for {dt:?}"
+                );
+                let diff = max_rel_diff(compiled, eager);
+                assert!(
+                    diff <= tol,
+                    "{name} compiled vs eager rel_diff={diff} > {tol} for {dt:?}"
+                );
+            }
+        }
+
+        // Verify OpMode::Composable bypasses retained compiled closures completely even while
+        // CompileGlueGuard is active.
+        release_retained_compile_glue();
+        reset_compile_trace_counts();
+        let x = mk(&vals_a, &[1, 2, 4], Dtype::Float32);
+        let s = mk(&vals_b, &[1, 2, 4], Dtype::Float32);
+        let b = mk(&vals_c, &[1, 2, 4], Dtype::Float32);
+        {
+            let _guard = CompileGlueGuard::enable();
+            with_op_mode(OpMode::Composable, || {
+                let _ = scale_shift(&x, &s, &b).unwrap();
+                let _ = scale_modulate(&x, &s, true).unwrap();
+                let _ = scale_modulate(&x, &s, false).unwrap();
+                let _ = gated_tanh(&x, &s, &b).unwrap();
+                let _ = swiglu(&x, &b).unwrap();
+                let _ = sigmoid_gate(&x, &s).unwrap();
+                let _ = geglu(&x, &b).unwrap();
+                let _ = geglu_exact(&x, &b).unwrap();
+                let _ = gelu_tanh_compiled(&x).unwrap();
+            });
+        }
+        assert!(
+            !retained_compile_glue_installed(),
+            "OpMode::Composable must never initialize retained compile handles"
+        );
+        assert_eq!(
+            all_extended_compile_trace_counts(),
+            [0; 9],
+            "OpMode::Composable must never trace any extended compiled epilogue"
+        );
+
+        // Verify shapeless retained reuse: calling twice with different shapes traces only once.
+        {
+            let _guard = CompileGlueGuard::enable();
+            let x2 = mk(&vals_a[..4], &[1, 1, 4], Dtype::Float32);
+            let s2 = mk(&vals_b[..4], &[1, 1, 4], Dtype::Float32);
+            let b2 = mk(&vals_c[..4], &[1, 1, 4], Dtype::Float32);
+            for (xa, sa, ba) in [(&x, &s, &b), (&x2, &s2, &b2)] {
+                scale_shift(xa, sa, ba).unwrap().eval().unwrap();
+                scale_modulate(xa, sa, true).unwrap().eval().unwrap();
+                scale_modulate(xa, sa, false).unwrap().eval().unwrap();
+                gated_tanh(xa, sa, ba).unwrap().eval().unwrap();
+                swiglu(xa, ba).unwrap().eval().unwrap();
+                sigmoid_gate(xa, sa).unwrap().eval().unwrap();
+                geglu(xa, ba).unwrap().eval().unwrap();
+                geglu_exact(xa, ba).unwrap().eval().unwrap();
+                gelu_tanh_compiled(xa).unwrap().eval().unwrap();
+            }
+        }
+        assert_eq!(
+            all_extended_compile_trace_counts(),
+            [1; 9],
+            "each extended retained epilogue must trace once per dtype/rank signature"
+        );
+
+        release_retained_compile_glue();
     }
 }

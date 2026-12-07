@@ -185,12 +185,20 @@ impl IrisRestoreTrainer {
     }
 
     fn plan(&self, req: &TrainingRequest, linear_paths: &[String]) -> Result<RestoreTrainPlan> {
-        Ok(RestoreTrainPlan::resolve(
+        let plan = RestoreTrainPlan::resolve(
             req,
             &self.res.export,
             linear_paths,
             self.res.parent.is_some(),
-        )?)
+        )?;
+        if plan.optimizer_offload == gen_core_iris::train::OptimizerOffload::Cpu {
+            return Err(Error::Unsupported(
+                "iris restore training: optimizer_offload = cpu is not supported on MLX unified \
+                 memory (CPU and GPU share one physical memory pool; host offload saves zero bytes)"
+                    .into(),
+            ));
+        }
+        Ok(plan)
     }
 }
 
@@ -685,6 +693,7 @@ impl Run {
                             kind,
                             targets,
                             base,
+                            block_source: None,
                         },
                     },
                     params,
@@ -704,9 +713,10 @@ impl Run {
         };
         let g = &plan.generator;
         let cfg_model = config.model.clone();
-        let mut opt = IrisOptimizer::new(
+        let mut opt = IrisOptimizer::new_with_precision(
             &adamw_plan(g.lr, g.betas, g.weight_decay),
             &params,
+            plan.optimizer_precision,
             |k, nd| match adapter_targets.get(k) {
                 Some(t) => adapter_param_route(t, nd, OptimizerKind::AdamW),
                 None => full_param_route(k, nd, OptimizerKind::AdamW, &cfg_model),
@@ -717,9 +727,10 @@ impl Run {
         let (frozen, mut head, mut sn) = build_frozen(res, &plan, trainer.nets.as_ref())?;
         let head_cfg = frozen.critic.head;
         let c = &plan.critic;
-        let mut critic_opt = IrisOptimizer::new(
+        let mut critic_opt = IrisOptimizer::new_with_precision(
             &adamw_plan(c.lr, c.betas, c.weight_decay),
             &head,
+            plan.optimizer_precision,
             critic_routes,
         )?;
 
@@ -1195,5 +1206,64 @@ pub fn adapter_delta(kind: AdapterKind, t: &AdapterTarget, p: &Params) -> Result
             get("lokr_w2_b"),
             Dtype::Float32,
         )?),
+    }
+}
+
+#[cfg(test)]
+mod opt8_mlx_restore_contract_tests {
+    use super::*;
+    use gen_core_iris::restoration::RestorationResources;
+    use gen_core_iris::restoration_train::{recipe_training_config, OPTIONS_KEY};
+    use mlx_gen::gen_core::TrainingItem;
+    use serde_json::json;
+
+    #[test]
+    fn mlx_restore_trainer_refuses_cpu_optimizer_offload() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(gen_core_iris::BACKBONE_CONFIG_FILE),
+            "model:\n  patch_size: 16\ntask:\n  name: restoration\n  sigma: 0.5\n  tile: 1024\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(gen_core_iris::BACKBONE_WEIGHTS_FILE), b"").unwrap();
+        std::fs::write(
+            dir.path()
+                .join(gen_core_iris::downstream::EMPTY_PROMPT_FILE),
+            b"",
+        )
+        .unwrap();
+        let export = RestorationResources::from_dir(dir.path(), TRAINER_ID).unwrap();
+        let res = RestoreTrainResources {
+            export,
+            parent: None,
+            vgg16: dir.path().join("vgg.safetensors"),
+            lpips_lin: dir.path().join("lpips.safetensors"),
+            critic_trunk: dir.path().join("critic.safetensors"),
+        };
+        let trainer = IrisRestoreTrainer::with_networks(
+            res,
+            Box::new(|_| unreachable!("validate must not load frozen networks")),
+        );
+        let mut cfg = recipe_training_config();
+        cfg.batch_size = 1;
+        cfg.steps = 2;
+        cfg.model_options
+            .insert(OPTIONS_KEY.into(), json!({"optimizer_offload": "cpu"}));
+        let req = TrainingRequest {
+            items: vec![TrainingItem::captioned(
+                dir.path().join("img.png"),
+                String::new(),
+            )],
+            config: cfg,
+            output_dir: dir.path().to_path_buf(),
+            file_name: "restore.safetensors".into(),
+            trigger_words: Vec::new(),
+            cancel: Default::default(),
+        };
+        let err = trainer.validate(&req).unwrap_err();
+        assert!(
+            matches!(&err, gen_core::Error::Unsupported(m) if m.contains("MLX unified memory")),
+            "expected MLX unified memory refusal, got {err:?}"
+        );
     }
 }

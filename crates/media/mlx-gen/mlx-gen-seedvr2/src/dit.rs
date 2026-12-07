@@ -17,15 +17,20 @@
 //! text is averaged across the windows it appeared in.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackDiagnostics, BlockStackLayout,
+    MlxBlockStack, MlxBlockState, NoopBlockHooks,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-use mlx_gen::nn::{gelu_tanh, quantized_matmul_with_bias, silu};
+use mlx_gen::nn::{quantized_matmul_with_bias, silu};
 use mlx_gen::patchify::{patchify_3d, unpatchify_3d, PatchOrder};
 use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
-use mlx_gen::{Error, Result};
+use mlx_gen::{CancelFlag, Error, Result};
 use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{
     add, broadcast_to, concatenate_axis, cos, matmul, multiply, quantize as quantize_affine, sin,
@@ -33,6 +38,7 @@ use mlx_rs::ops::{
 use mlx_rs::{Array, Dtype};
 
 use crate::config::DitConfig;
+use crate::convert;
 
 // ---------------------------------------------------------------------------
 // small leaves
@@ -513,11 +519,17 @@ fn modulate_in(
     mlx_gen::nn::scale_shift(hidden, &scale, &shift)
 }
 
-/// adaLN-single output **gate** `x·(emb_gate + p_gate)` — a single multiply, not a modulation
-/// affine, so it stays local (SW-6140 route table: kept).
-fn modulate_out(hidden: &Array, emb: &Array, layer_idx: i32, p_gate: &Array) -> Result<Array> {
+/// adaLN-single gated residual `residual + hidden·(emb_gate + p_gate)` routed through the shared
+/// retained-compiled [`mlx_gen::nn::gated`] epilogue (`SW-7443`).
+fn gated_out(
+    residual: &Array,
+    hidden: &Array,
+    emb: &Array,
+    layer_idx: i32,
+    p_gate: &Array,
+) -> Result<Array> {
     let gate = ada_param(emb, layer_idx, 2, p_gate)?;
-    Ok(multiply(hidden, &gate)?)
+    mlx_gen::nn::gated(residual, &gate, hidden)
 }
 
 // ---------------------------------------------------------------------------
@@ -556,11 +568,13 @@ impl Mlp {
                 proj_in,
                 gate,
                 proj_out,
-            } => {
-                let g = silu(&gate.forward(x)?)?;
-                proj_out.forward(&multiply(&g, &proj_in.forward(x)?)?)
+            } => proj_out.forward(&mlx_gen::mlp::swiglu(
+                &gate.forward(x)?,
+                &proj_in.forward(x)?,
+            )?),
+            Mlp::Gelu { proj_in, proj_out } => {
+                proj_out.forward(&mlx_gen::nn::gelu_tanh_compiled(&proj_in.forward(x)?)?)
             }
-            Mlp::Gelu { proj_in, proj_out } => proj_out.forward(&gelu_tanh(&proj_in.forward(x)?)?),
         }
     }
     fn quantize(&mut self, bits: i32, group: i32) -> Result<()> {
@@ -653,14 +667,10 @@ struct MMAttention {
     out_txt: Linear,
     nq_txt: Array,
     nk_txt: Array,
-    freqs: Array,
     heads: i32,
     head_dim: i32,
     scale: f32,
     eps: f32,
-    window: (i32, i32, i32),
-    rope_on_text: bool,
-    rope_pixel: bool,
     /// True for shared blocks (`idx >= mm_layers`): the checkpoint stores the attention projections
     /// once under `.attn.*.all`, and `convert_dit` duplicates that single tensor into the `_vid`/
     /// `_txt` keys — so the vid/txt fields hold identical weights by construction. `quantize` uses
@@ -678,14 +688,10 @@ impl MMAttention {
             out_txt: Linear::load(w, &format!("{prefix}.proj_out_txt"), true)?,
             nq_txt: w.require(&format!("{prefix}.norm_q_txt.weight"))?.clone(),
             nk_txt: w.require(&format!("{prefix}.norm_k_txt.weight"))?.clone(),
-            freqs: w.require(&format!("{prefix}.rope.freqs"))?.clone(),
             heads: cfg.heads,
             head_dim: cfg.head_dim,
             scale: (cfg.head_dim as f32).powf(-0.5),
             eps: cfg.norm_eps,
-            window: cfg.window,
-            rope_on_text: cfg.rope_on_text,
-            rope_pixel: cfg.rope_pixel,
             shared,
         })
     }
@@ -980,7 +986,7 @@ impl Block {
     ) -> Result<(Array, Array)> {
         // attention
         let av = self.ada_v()?;
-        let mut vid_attn = modulate_in(
+        let vid_attn = modulate_in(
             &rms_plain(vid, self.eps)?,
             emb,
             0,
@@ -993,17 +999,15 @@ impl Block {
             txt_attn = modulate_in(&txt_attn, emb, 0, &at.attn_shift, &at.attn_scale)?;
         }
         let (va, ta) = self.attn.forward(&vid_attn, &txt_attn, cache)?;
-        vid_attn = modulate_out(&va, emb, 0, &av.attn_gate)?;
-        let vid = add(vid, &vid_attn)?;
+        let vid = gated_out(vid, &va, emb, 0, &av.attn_gate)?;
         let txt = if self.is_last {
             txt.clone()
         } else {
-            let ta = modulate_out(&ta, emb, 0, &self.ada_t()?.attn_gate)?;
-            add(txt, &ta)?
+            gated_out(txt, &ta, emb, 0, &self.ada_t()?.attn_gate)?
         };
 
         // mlp
-        let mut vid_mlp = modulate_in(
+        let vid_mlp = modulate_in(
             &rms_plain(&vid, self.eps)?,
             emb,
             1,
@@ -1022,15 +1026,13 @@ impl Block {
                 &at.mlp_scale,
             )?
         };
-        vid_mlp = self.mlp_v()?.forward(&vid_mlp)?;
-        vid_mlp = modulate_out(&vid_mlp, emb, 1, &av.mlp_gate)?;
-        let vid = add(&vid, &vid_mlp)?;
+        let vid_mlp = self.mlp_v()?.forward(&vid_mlp)?;
+        let vid = gated_out(&vid, &vid_mlp, emb, 1, &av.mlp_gate)?;
         let txt = if self.is_last {
             txt
         } else {
-            let mut tm = self.mlp_t()?.forward(&txt_mlp_in)?;
-            tm = modulate_out(&tm, emb, 1, &self.ada_t()?.mlp_gate)?;
-            add(&txt, &tm)?
+            let tm = self.mlp_t()?.forward(&txt_mlp_in)?;
+            gated_out(&txt, &tm, emb, 1, &self.ada_t()?.mlp_gate)?
         };
         Ok((vid, txt))
     }
@@ -1054,11 +1056,122 @@ impl Block {
 // transformer
 // ---------------------------------------------------------------------------
 
+/// Prefixes loaded once into the DiT trunk when transformer blocks are streamed via
+/// [`MlxBlockStack`]. Keeps only patch in/out, text/time embeddings, output AdaLN, and the
+/// shared RoPE base-frequency vector resident (~1% of the 3B/7B checkpoint).
+const STREAMED_TRUNK_PREFIXES: &[&str] = &[
+    "vid_in.",
+    "txt_in.",
+    "emb_in.",
+    "vid_out_norm.",
+    "vid_out_ada.",
+    "out_shift",
+    "out_scale",
+    "vid_out.",
+    "blocks.0.attn.rope.",
+];
+
+/// Declarative [`BlockStackLayout`] for SeedVR2's MLX DiT stack (`SW-7450` / `OPT-23`).
+pub(crate) fn dit_block_stack_layout(num_layers: usize) -> BlockStackLayout {
+    BlockStackLayout::single_group(
+        "seedvr2_dit",
+        BlockGroupLayout::new(
+            "blocks",
+            "blocks.",
+            BlockGroupKind::DoubleStream,
+            num_layers,
+        )
+        .with_streamable(true)
+        .with_default_window_size(Some(1)),
+    )
+}
+
+/// Shared single-owner [`MlxBlockStack`] driver for SeedVR2's DiT blocks.
+pub(crate) fn dit_block_stack(num_layers: usize) -> Result<MlxBlockStack> {
+    MlxBlockStack::new(dit_block_stack_layout(num_layers))
+}
+
+#[derive(Clone)]
+enum StreamedBlockSource {
+    File {
+        path: PathBuf,
+        cfg: DitConfig,
+        dtype: Dtype,
+        quant_bits: Option<i32>,
+    },
+    InMemory {
+        weights: Box<Weights>,
+        cfg: DitConfig,
+        quant_bits: Option<i32>,
+    },
+}
+
+impl StreamedBlockSource {
+    fn set_quant_bits(&mut self, bits: i32) {
+        match self {
+            Self::File { quant_bits, .. } | Self::InMemory { quant_bits, .. } => {
+                *quant_bits = Some(bits);
+            }
+        }
+    }
+
+    fn open_view(&self) -> Result<Weights> {
+        match self {
+            Self::File { path, .. } => Weights::from_file(path),
+            Self::InMemory { weights, .. } => Ok((**weights).clone()),
+        }
+    }
+
+    fn load_block(&self, view: &mut Weights, index: usize) -> Result<Block> {
+        let prefix = format!("blocks.{index}.");
+        let (mut block, cfg_quant) = match self {
+            Self::File {
+                cfg,
+                dtype,
+                quant_bits,
+                ..
+            } => {
+                let block_w =
+                    convert::convert_dit_subset(view, *dtype, |k| k.starts_with(&prefix))?;
+                let block = Block::load(&block_w, index as i32, cfg)?;
+                block_w.materialize_accessed()?;
+                // Drain accessed keys from the outer lazy safetensors view so its refcounted
+                // Array handles drop as soon as this window closes.
+                view.remove_accessed();
+                (block, *quant_bits)
+            }
+            Self::InMemory {
+                cfg, quant_bits, ..
+            } => {
+                let block = Block::load(view, index as i32, cfg)?;
+                view.remove_accessed();
+                (block, *quant_bits)
+            }
+        };
+        if let Some(bits) = cfg_quant {
+            block.quantize(bits, mlx_gen::quant::DEFAULT_GROUP_SIZE)?;
+        }
+        Ok(block)
+    }
+}
+
+enum BlockStorage {
+    Resident(Vec<Block>),
+    Streamed(Box<StreamedBlockSource>),
+}
+
 pub struct Seedvr2Transformer {
     vid_in: PatchIn,
     txt_in: Linear,
     emb_in: TimeEmbedding,
-    blocks: Vec<Block>,
+    blocks: BlockStorage,
+    block_stack: MlxBlockStack,
+    block_window: usize,
+    rope_freqs: Array,
+    window: (i32, i32, i32),
+    rope_pixel: bool,
+    rope_on_text: bool,
+    num_layers: usize,
     vid_out_norm: Option<Array>,
     out_shift: Option<Array>,
     out_scale: Option<Array>,
@@ -1074,10 +1187,18 @@ pub struct Seedvr2Transformer {
 }
 
 impl Seedvr2Transformer {
-    pub fn from_weights(w: &Weights, cfg: &DitConfig) -> Result<Self> {
-        let blocks = (0..cfg.num_layers)
-            .map(|i| Block::load(w, i, cfg))
-            .collect::<Result<Vec<_>>>()?;
+    fn build_trunk(
+        w: &Weights,
+        cfg: &DitConfig,
+        blocks: BlockStorage,
+        block_window: usize,
+    ) -> Result<Self> {
+        if cfg.num_layers <= 0 {
+            return Err(Error::Msg("seedvr2 dit: num_layers must be >= 1".into()));
+        }
+        let num_layers = cfg.num_layers as usize;
+        let block_stack = dit_block_stack(num_layers)?;
+        let rope_freqs = w.require("blocks.0.attn.rope.freqs")?.clone();
         let (vid_out_norm, out_shift, out_scale) = if cfg.use_output_ada {
             (
                 Some(w.require("vid_out_norm.weight")?.clone()),
@@ -1092,6 +1213,13 @@ impl Seedvr2Transformer {
             txt_in: Linear::load(w, "txt_in", true)?,
             emb_in: TimeEmbedding::load(w, "emb_in")?,
             blocks,
+            block_stack,
+            block_window: block_window.max(1),
+            rope_freqs,
+            window: cfg.window,
+            rope_pixel: cfg.rope_pixel,
+            rope_on_text: cfg.rope_on_text,
+            num_layers,
             vid_out_norm,
             out_shift,
             out_scale,
@@ -1103,21 +1231,114 @@ impl Seedvr2Transformer {
         })
     }
 
-    /// vid `(1,33,T,H,W)`, txt `(1,Lt,5120)`, timestep scalar -> `(1,16,T,H,W)`.
-    pub fn forward(&self, vid: &Array, txt: &Array, timestep: &Array) -> Result<Array> {
+    pub fn from_weights(w: &Weights, cfg: &DitConfig) -> Result<Self> {
+        let blocks = (0..cfg.num_layers)
+            .map(|i| Block::load(w, i, cfg))
+            .collect::<Result<Vec<_>>>()?;
+        Self::build_trunk(
+            w,
+            cfg,
+            BlockStorage::Resident(blocks),
+            cfg.num_layers.max(1) as usize,
+        )
+    }
+
+    /// Build a 1-block-streamed (or `window_size`-block-streamed) SeedVR2 DiT from a raw
+    /// safetensors checkpoint: only the small trunk tensors are materialized at load, and each
+    /// transformer block streams through the shared [`MlxBlockStack`] during the 1-step forward.
+    pub fn load_streamed_from_file(
+        path: impl AsRef<Path>,
+        cfg: &DitConfig,
+        dt: Dtype,
+        quant_bits: Option<i32>,
+        window_size: usize,
+    ) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let raw = Weights::from_file(&path)?;
+        let trunk_w = convert::convert_dit_subset(&raw, dt, |key| {
+            STREAMED_TRUNK_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        })?;
+        let mut model = Self::build_trunk(
+            &trunk_w,
+            cfg,
+            BlockStorage::Streamed(Box::new(StreamedBlockSource::File {
+                path,
+                cfg: *cfg,
+                dtype: dt,
+                quant_bits: None,
+            })),
+            window_size,
+        )?;
+        trunk_w.materialize_accessed()?;
+        if let Some(bits) = quant_bits {
+            model.quantize(bits)?;
+        }
+        Ok(model)
+    }
+
+    /// Build a block-streamed SeedVR2 DiT over an already-converted [`Weights`] map (used by
+    /// synthetic parity tests to verify `MlxBlockStack` streaming matches resident execution).
+    pub fn from_weights_streamed(
+        weights: Weights,
+        cfg: &DitConfig,
+        quant_bits: Option<i32>,
+        window_size: usize,
+    ) -> Result<Self> {
+        let trunk_ref = weights.clone();
+        let mut model = Self::build_trunk(
+            &trunk_ref,
+            cfg,
+            BlockStorage::Streamed(Box::new(StreamedBlockSource::InMemory {
+                weights: Box::new(weights),
+                cfg: *cfg,
+                quant_bits: None,
+            })),
+            window_size,
+        )?;
+        if let Some(bits) = quant_bits {
+            model.quantize(bits)?;
+        }
+        Ok(model)
+    }
+
+    /// Whether this DiT streams transformer blocks through [`MlxBlockStack`] instead of holding
+    /// all layers resident.
+    pub fn is_streamed(&self) -> bool {
+        matches!(self.blocks, BlockStorage::Streamed(_))
+    }
+
+    /// Configured block-residency window size (1 for 1-block streaming, `num_layers` for resident).
+    pub fn block_window(&self) -> usize {
+        self.block_window
+    }
+
+    /// Total number of transformer blocks in this DiT.
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    /// vid `(1,33,T,H,W)`, txt `(1,Lt,5120)`, timestep scalar -> `(1,16,T,H,W)` plus
+    /// [`BlockStackDiagnostics`] from the single-owner [`MlxBlockStack`] seam.
+    pub fn forward_with_cancel(
+        &self,
+        vid: &Array,
+        txt: &Array,
+        timestep: &Array,
+        cancel: &CancelFlag,
+    ) -> Result<(Array, BlockStackDiagnostics)> {
         let txt = self.txt_in.forward(txt)?;
-        let (mut vid, vid_shape) = self.vid_in.forward(vid)?;
+        let (vid, vid_shape) = self.vid_in.forward(vid)?;
         let emb = self
             .emb_in
             .forward(timestep)?
             .reshape(&[-1, self.vid_dim, 2, 3])?;
-        let mut txt = txt;
 
         // Build the window partition + RoPE freqs once per shift parity (shared across blocks). The
-        // RoPE `freqs` buffer is identical across blocks (a fixed base-frequency vector), so block 0's
-        // is representative; the grid is constant through the stack. Both depend only on
-        // `(vid_shape, lt)`, so cache them across chunks (sc-6954) — equal-T chunks reuse, a partial
-        // chunk rebuilds.
+        // RoPE `freqs` buffer is identical across blocks (a fixed base-frequency vector); the grid
+        // is constant through the stack. Both depend only on `(vid_shape, lt)`, so cache them
+        // across chunks (sc-6954) — equal-T chunks reuse, a partial chunk rebuilds.
         let lt = txt.shape()[1];
         let (cache_even, cache_odd) = {
             let cached = self.window_cache.borrow();
@@ -1125,23 +1346,22 @@ impl Seedvr2Transformer {
                 Some((s, l, e, o)) if *s == vid_shape && *l == lt => (e.clone(), o.clone()),
                 _ => {
                     drop(cached);
-                    let a0 = &self.blocks[0].attn;
                     let e = build_window_cache(
-                        &a0.freqs,
+                        &self.rope_freqs,
                         vid_shape,
-                        a0.window,
+                        self.window,
                         false,
-                        a0.rope_pixel,
-                        a0.rope_on_text,
+                        self.rope_pixel,
+                        self.rope_on_text,
                         lt,
                     )?;
                     let o = build_window_cache(
-                        &a0.freqs,
+                        &self.rope_freqs,
                         vid_shape,
-                        a0.window,
+                        self.window,
                         true,
-                        a0.rope_pixel,
-                        a0.rope_on_text,
+                        self.rope_pixel,
+                        self.rope_on_text,
                         lt,
                     )?;
                     *self.window_cache.borrow_mut() = Some((vid_shape, lt, e.clone(), o.clone()));
@@ -1149,12 +1369,46 @@ impl Seedvr2Transformer {
                 }
             }
         };
-        for (i, block) in self.blocks.iter().enumerate() {
-            let cache = if i % 2 == 1 { &cache_odd } else { &cache_even };
-            let (v, t) = block.forward(&vid, &txt, &emb, cache)?;
-            vid = v;
-            txt = t;
-        }
+        let ((mut vid, _txt), diag) = match &self.blocks {
+            BlockStorage::Resident(blocks) => self.block_stack.run_resident(
+                0,
+                blocks,
+                &BlockStackConfig::resident_default(),
+                cancel,
+                (vid, txt),
+                &mut NoopBlockHooks,
+                |block, (v, t), _kv, ctx| {
+                    let cache = if ctx.local_index % 2 == 1 {
+                        &cache_odd
+                    } else {
+                        &cache_even
+                    };
+                    block.forward(&v, &t, &emb, cache)
+                },
+            )?,
+            BlockStorage::Streamed(source) => {
+                let cfg = BlockStackConfig::windowed(self.block_window);
+                mlx_gen::block_stack::run_weights_streamed(
+                    &self.block_stack,
+                    0,
+                    &cfg,
+                    cancel,
+                    (vid, txt),
+                    &mut NoopBlockHooks,
+                    || source.open_view(),
+                    |view, idx| source.load_block(view, idx),
+                    |state| state.materialize_mlx(),
+                    |block, (v, t), _kv, ctx| {
+                        let cache = if ctx.local_index % 2 == 1 {
+                            &cache_odd
+                        } else {
+                            &cache_even
+                        };
+                        block.forward(&v, &t, &emb, cache)
+                    },
+                )?
+            }
+        };
         if self.use_output_ada {
             vid = rms_norm(&vid, self.vid_out_norm.as_ref().unwrap(), self.eps)?;
             let shift_a = emb_param(&emb, 0, 0)?; // (1,1,vid_dim)
@@ -1163,7 +1417,14 @@ impl Seedvr2Transformer {
             let shift = add(&shift_a, self.out_shift.as_ref().unwrap())?;
             vid = mlx_gen::nn::scale_shift(&vid, &scale, &shift)?;
         }
-        self.vid_out.forward(&vid, vid_shape)
+        Ok((self.vid_out.forward(&vid, vid_shape)?, diag))
+    }
+
+    /// vid `(1,33,T,H,W)`, txt `(1,Lt,5120)`, timestep scalar -> `(1,16,T,H,W)`.
+    pub fn forward(&self, vid: &Array, txt: &Array, timestep: &Array) -> Result<Array> {
+        let cancel = CancelFlag::new();
+        self.forward_with_cancel(vid, txt, timestep, &cancel)
+            .map(|(out, _)| out)
     }
 
     /// Quantize every Linear to `bits` (group-wise affine, group 64) — sc-5198. Linear-only by
@@ -1174,8 +1435,13 @@ impl Seedvr2Transformer {
         self.vid_in.quantize(bits, group)?;
         self.txt_in.quantize(bits, group)?;
         self.emb_in.quantize(bits, group)?;
-        for block in &mut self.blocks {
-            block.quantize(bits, group)?;
+        match &mut self.blocks {
+            BlockStorage::Resident(blocks) => {
+                for block in blocks {
+                    block.quantize(bits, group)?;
+                }
+            }
+            BlockStorage::Streamed(source) => source.set_quant_bits(bits),
         }
         self.vid_out.quantize(bits, group)
     }
@@ -1384,5 +1650,54 @@ mod stage_tests {
                 "{label}: quantization biases must be deterministic"
             );
         }
+    }
+
+    #[test]
+    fn compiled_seedvr2_modulate_in_and_gated_out_match_eager() {
+        let x = Array::from_slice(
+            &[1.0f32, -0.5, 0.25, 2.0, -1.0, 0.5, 1.5, -0.25],
+            &[1, 2, 4],
+        );
+        let emb = Array::from_slice(&[0.1f32; 24], &[1, 4, 2, 3]);
+        let p_shift = Array::from_slice(&[-0.25f32, 0.75, -0.5, 0.5], &[1, 1, 4]);
+        let p_scale = Array::from_slice(&[0.25f32, -0.5, 1.0, 0.125], &[1, 1, 4]);
+        let p_gate = Array::from_slice(&[0.5f32, -0.25, 0.75, -0.5], &[1, 1, 4]);
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager_in = modulate_in(&x, &emb, 0, &p_shift, &p_scale).unwrap();
+        let eager_out = gated_out(&x, &eager_in, &emb, 0, &p_gate).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope = mlx_gen::diagnostics::begin_observed_request(
+            "seedvr2-opt16-epilogue-parity",
+            "seedvr2",
+        )
+        .unwrap();
+        let compiled_in = modulate_in(&x, &emb, 0, &p_shift, &p_scale).unwrap();
+        let compiled_out = gated_out(&x, &compiled_in, &emb, 0, &p_gate).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_in, &eager_in)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_out, &eager_out)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_SCALE_SHIFT,
+                ..
+            }
+        )));
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_GATED,
+                ..
+            }
+        )));
     }
 }

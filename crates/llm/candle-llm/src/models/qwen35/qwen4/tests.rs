@@ -255,7 +255,7 @@ fn gates_are_computed_in_f32_and_rounded_once() {
     // The decoder's layers, by what they were loaded with.
     let mut model = tiny(&device, DType::BF16);
     let (mut attentions, mut deltas, mut lookups) = (0, 0, 0);
-    for layer in &mut model.layers {
+    for layer in model.resident_layers_mut() {
         match &layer.mixer {
             Mixer::Attn(attention) => {
                 attentions += 1;

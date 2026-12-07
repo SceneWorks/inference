@@ -65,7 +65,7 @@ pub const PROVIDER_ID: &str = "candle-llama";
 
 /// Synchronize `device` via [`candle_layers::exec_policy::CandleExecPolicy`], preserving the exact
 /// `candle_core::Error` classification.
-fn sync_device(device: &Device) -> candle_core::Result<()> {
+pub(crate) fn sync_device(device: &Device) -> candle_core::Result<()> {
     use candle_layers::exec_policy::CandleExecPolicy;
     use candle_layers::gen_core::exec_policy::ExecPolicy;
     ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone())).map_err(|err| match err {
@@ -81,6 +81,7 @@ use core_llm::{PREFIX_COPY_FAILED, PREFIX_PAGED_NOT_SNAPSHOTTED};
 // The provider split by concern (sc-27302); every item stays reachable from this module, its
 // siblings and the tests through the glob imports below.
 mod admission;
+pub(crate) use admission::snapshot_tensor_headers;
 mod chat_template;
 mod constraint;
 mod descriptor;
@@ -109,7 +110,9 @@ pub use sequence_logits::SequenceInputs;
 #[cfg(test)]
 pub(crate) use snapshot_headers::write_test_snapshot_tensors;
 use snapshot_headers::*;
-use vision_tower::{describe_bytes, is_vision_tensor, VisionTower};
+use vision_tower::{
+    describe_bytes, is_any_vision_tensor, is_vision_tensor, VisionTower, VisionTowerLayout,
+};
 
 /// The prefix-cache reason for a failed [`PrefixCache::store`]: the paged backing's typed refusal
 /// (`Unsupported` — the only one a snapshot raises) is named as such; anything else is a failed
@@ -311,6 +314,30 @@ fn priced_request_bytes_tapped(
         DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
     };
     let geometry = model.prompt_memory_geometry(admitted_prompt, retained);
+    if model.supports_small_prefill_chunk() {
+        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+            let prompt = u64::try_from(admitted_prompt).ok()?;
+            let total = prompt.checked_add(u64::from(max_new_tokens))?;
+            let kv = geometry.kv_shape().dense_bytes(total)?;
+            let active_rows = admitted_prompt.min(chunk);
+            let attention_rows =
+                u64::try_from(active_rows.min(EAGER_ATTN_QUERY_CHUNK_SIZE)).ok()?;
+            let attention = prompt
+                .checked_mul(attention_rows)?
+                .checked_mul(geometry.query_heads)?
+                .checked_mul(geometry.score_element_bytes)?
+                .checked_mul(3)?;
+            return core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+                active_rows,
+                geometry,
+                vision_workspace.checked_add(graph_workspace)?,
+                route.drafts(),
+                attention,
+                1,
+                kv,
+            );
+        }
+    }
     core_llm::estimate_chunked_request_bytes_with_recurrent_copies(
         admitted_prompt,
         max_new_tokens,
@@ -473,6 +500,16 @@ impl Decoder {
         match self {
             Decoder::Qwen35(m) => m.config().qwen4.as_ref(),
             Decoder::Causal(_) => None,
+        }
+    }
+
+    /// Whether this decoder can split prompt prefill into [`SmallPieces`] chunks. Gemma 4 models
+    /// with a KV-sharing tail (`num_kv_shared_layers > 0`) publish donor KV only within a single
+    /// forward and must prefill unchunked from an empty cache.
+    pub(super) fn supports_small_prefill_chunk(&self) -> bool {
+        match self {
+            Decoder::Causal(m) => !m.kv_sharing(),
+            Decoder::Qwen35(_) => true,
         }
     }
 
@@ -1217,6 +1254,8 @@ pub struct LlamaProvider {
     kv_family: Option<core_llm::KvModelFamily>,
     /// Validated external PEFT LoRA adapter identity bound to this loaded provider, if any.
     adapter_identity: Option<core_llm::AdapterIdentity>,
+    /// Component-residency policy selected at load (`SW-7429` / `OPT-2`).
+    offload_policy: core_llm::OffloadPolicy,
 }
 
 // The partial model's tensors unwind before this earlier-declared guard. Fence
@@ -1874,6 +1913,18 @@ impl LlamaProvider {
         Some(self.vision.as_ref()?.tower.load_bytes() == 0)
     }
 
+    /// Decoder layer-streaming observation handle when loaded with
+    /// `LoadSpec::layer_residency == Sequential` (`SW-7428` / `OPT-1`), or `None` for resident
+    /// decoders.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        match &self.model {
+            Decoder::Qwen35(m) => m.stream_observation(),
+            Decoder::Causal(m) => m.stream_observation(),
+        }
+    }
+
     /// Drop every entry from the cross-turn prefix cache.
     pub fn clear_prefix_cache(&self) {
         self.prefix_cache().clear();
@@ -2043,14 +2094,19 @@ impl LlamaProvider {
             // A Qwen4 variant this runtime does not run is refused before any weight is read.
             Qwen4Moe::from_config(&config).map_err(CoreError::Unsupported)?;
         }
+        // Pre-allocation sequential layer-residency gate (SW-7428 / OPT-1): refuse unsupported
+        // LoRA / GGUF combinations before selecting devices or reading weights.
+        validate_sequential_layer_residency(spec)?;
         // Pre-allocation LoRA contract gate (SW-7292 / SW-F382): validate base family, density,
         // PEFT configuration, layer mapping, and tensor digests before selecting devices or reading weights.
         let validated_adapter = validated_adapter_for_load(spec)?;
         // The load's CUDA-graph policy (sc-24139): settled before the device is opened — the
         // graph runner needs the model on its own CUDA stream, which the device selection picks
         // under this switch — and held for the whole load, then recorded so every generation on
-        // this provider runs under the same switch.
-        let cuda_graphs = spec.cuda_graphs.unwrap_or_else(cuda_graphs_enabled);
+        // this provider runs under the same switch. Sequential layer residency disables CUDA graph
+        // capture (`SW-7428`).
+        let cuda_graphs = !spec.layer_residency.is_sequential()
+            && spec.cuda_graphs.unwrap_or_else(cuda_graphs_enabled);
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(cuda_graphs));
         let device = select_device().map_err(to_core)?;
         let fence_device = device.clone();
@@ -2206,7 +2262,14 @@ impl LlamaProvider {
                     "an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into(),
                 ));
             }
-            Self::load_dir(source_path, &device, requested.as_ref(), native_head)?
+            Self::load_dir(
+                source_path,
+                &device,
+                requested.as_ref(),
+                native_head,
+                spec.offload_policy,
+                spec.layer_residency,
+            )?
         };
         provider.load_record.requested = spec.quantize;
         provider.load_record.cuda_graphs = Some(cuda_graphs);
@@ -2477,7 +2540,14 @@ impl LlamaProvider {
                         requested.and_then(ProjectionFormat::ggml),
                     )
                 } else {
-                    Self::load_dir(path, device, requested, true)
+                    Self::load_dir(
+                        path,
+                        device,
+                        requested,
+                        true,
+                        core_llm::OffloadPolicy::Resident,
+                        core_llm::LayerResidency::Resident,
+                    )
                 };
                 match loaded {
                     Err(e) => Err(core_llm::draft_load_refusal(e)),
@@ -2770,6 +2840,7 @@ impl LlamaProvider {
         target: bool,
         device: Option<&Device>,
     ) -> CoreResult<LoadMemoryEstimate> {
+        validate_sequential_layer_residency(spec)?;
         let validated_adapter = validated_adapter_for_load(spec)?;
         Self::load_memory_estimate_for_device_with_adapter(
             spec,
@@ -2790,6 +2861,7 @@ impl LlamaProvider {
         validated_adapter: Option<&core_llm::ValidatedLlmAdapter>,
         native_head: bool,
     ) -> CoreResult<LoadMemoryEstimate> {
+        validate_sequential_layer_residency(spec)?;
         let source = spec.source_path();
         let config = source
             .is_dir()
@@ -2808,6 +2880,8 @@ impl LlamaProvider {
             }
             None => false,
         };
+        let defer_vision = qwen4.is_some() || spec.offload_policy.is_sequential();
+        let sequential_layers = spec.layer_residency.is_sequential();
         let (payload, staging) = if let Some(v) = loop_config {
             core_llm::sensenova_loop::SenseNovaLoop::from_config(v).map_err(CoreError::Load)?;
             let projection = match requested {
@@ -2820,9 +2894,27 @@ impl LlamaProvider {
                 None => None,
             };
             let tier = crate::sensenova_loop::tier(v, projection.as_ref()).map_err(to_core)?;
-            crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
+            if sequential_layers {
+                crate::sensenova_loop::validate_snapshot(source, tier).map_err(to_core)?;
+                let shards = crate::sensenova_loop::shards(source);
+                sequential_window_bytes_for_shards(&shards, defer_vision, without_head, 1)?
+            } else if spec.offload_policy.is_sequential() {
+                crate::sensenova_loop::indexed_sizes_without_vision(source, tier)
+                    .map_err(to_core)?
+            } else {
+                crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
+            }
+        } else if sequential_layers {
+            if qwen4.is_some() {
+                let shards = core_llm::qwen4::weight_shards(source)?;
+                sequential_window_bytes_for_shards(&shards, defer_vision, without_head, 1)?
+            } else {
+                sequential_window_bytes(source, defer_vision, without_head, 1)?
+            }
         } else if qwen4.is_some() {
             qwen4_checkpoint_bytes(source, !without_head)?
+        } else if spec.offload_policy.is_sequential() && !crate::gguf::is_gguf_file_path(source) {
+            checkpoint_bytes_without_vision(source)?
         } else {
             (
                 core_llm::checkpoint_payload_bytes(source)?,
@@ -2860,7 +2952,7 @@ impl LlamaProvider {
             if let (PricedDecoder::Qwen35(cfg, _), true) = (&mut decoder, without_head) {
                 cfg.mtp_num_hidden_layers = 0;
             }
-            moe_tables = decoder.moe_indexed_table_bytes();
+            moe_tables = decoder.moe_indexed_table_bytes_for_residency(sequential_layers);
             hidden_steps |=
                 matches!(&decoder, PricedDecoder::Qwen35(cfg, _) if cfg.mtp_num_hidden_layers > 0);
             // A ModelOpt NVFP4 snapshot's own format is NVFP4 (SW-7099), as `load_dir` loads it.
@@ -2883,10 +2975,14 @@ impl LlamaProvider {
             {
                 let mut tensors = snapshot_tensor_headers(source)?;
                 tensors.retain(|name, _| {
-                    !(qwen4.is_some() && is_vision_tensor(name)
-                        || without_head && is_mtp_tensor(name))
+                    !(defer_vision && is_any_vision_tensor(name)
+                        || without_head && is_mtp_tensor(name)
+                        || qwen4.is_some() && core_llm::qwen4::is_table_tensor(name))
                 });
                 let decoder_root = decoder.snapshot_root(&tensors);
+                if sequential_layers {
+                    keep_largest_decoder_layer_window(&mut tensors, 1);
+                }
                 if let Some(device) = device {
                     if let Some((encoded_source, encoded_resident)) = price_checkpoint_rows(
                         source,
@@ -2995,6 +3091,7 @@ impl LlamaProvider {
             .ok_or_else(overflow)?;
         let on_device = |bytes: u64| if cuda { bytes } else { 0 };
         let graphs = target
+            && !sequential_layers
             && spec
                 .cuda_graphs
                 .unwrap_or_else(|| crate::decode::graph::cuda_graphs_default_for(cuda));
@@ -3043,6 +3140,8 @@ impl LlamaProvider {
         device: &Device,
         requested: Option<&ProjectionFormat>,
         native_head: bool,
+        offload_policy: core_llm::OffloadPolicy,
+        layer_residency: core_llm::LayerResidency,
     ) -> CoreResult<Self> {
         let cfg_value = read_json(dir, "config.json")
             .ok_or_else(|| CoreError::Load(format!("read config.json in {}", dir.display())))?;
@@ -3106,27 +3205,89 @@ impl LlamaProvider {
             .map(|qwen4| qwen4_native_mtp(dir, &qwen4))
             .transpose()?;
         let is_qwen4 = qwen4_head.is_some();
+        let stage_vision = is_qwen4 || offload_policy.is_sequential();
+        let sequential_layers = layer_residency.is_sequential();
+        let stream_source = sequential_layers.then(|| {
+            if loop_model.is_some() {
+                crate::residency::StreamedWeightsSource::validated_dir(
+                    dir,
+                    crate::sensenova_loop::shards(dir),
+                )
+            } else {
+                crate::residency::StreamedWeightsSource::Dir(dir.to_path_buf())
+            }
+        });
+        let vision_layout = if is_prism {
+            VisionTowerLayout::PrismMlx
+        } else if loop_model.is_some() {
+            VisionTowerLayout::SenseNovaLoop
+        } else {
+            VisionTowerLayout::Standard
+        };
         let later = match Qwen35VisionConfig::from_json(&cfg_value) {
-            Ok(vcfg) if is_qwen4 => VisionTower::on_demand(dir, device, &vcfg)?,
+            Ok(vcfg)
+                if stage_vision
+                    && (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl) =>
+            {
+                VisionTower::on_demand_with(dir, device, &vcfg, vision_layout)?
+            }
             _ => None,
         };
-        let (mut weights, prism) = if is_prism {
-            let checkpoint =
-                crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
+        let (mut weights, prism, prism_layer_loader) = if is_prism {
+            if let Some(source) = stream_source.as_ref() {
+                let (checkpoint, layer_loader) =
+                    crate::prism_checkpoint::PrismMlxCheckpoint::open_sequential_trunk(
+                        source,
+                        dir,
+                        device,
+                        &cfg_value,
+                        |name| later.is_some() && is_any_vision_tensor(name),
+                    )
                     .map_err(to_core)?;
-            (checkpoint.weights, Some(checkpoint.registry))
+                (
+                    checkpoint.weights,
+                    Some(checkpoint.registry),
+                    Some(layer_loader),
+                )
+            } else {
+                let checkpoint = if later.is_some() {
+                    crate::prism_checkpoint::PrismMlxCheckpoint::open_without(
+                        dir,
+                        device,
+                        &cfg_value,
+                        is_any_vision_tensor,
+                    )
+                } else {
+                    crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
+                }
+                .map_err(to_core)?;
+                (checkpoint.weights, Some(checkpoint.registry), None)
+            }
+        } else if let Some(source) = stream_source.as_ref() {
+            let build = native_head && qwen4_head == Some(core_llm::NativeMtp::Build);
+            let weights = source
+                .open_non_layer_excluding(device, |name| {
+                    (stage_vision && is_vision_tensor(name))
+                        || (is_qwen4 && !build && is_mtp_tensor(name))
+                })
+                .map_err(to_core)?;
+            (weights, None, None)
         } else if loop_model.is_some() {
             (
-                Weights::from_shards(crate::sensenova_loop::shards(dir), device)
-                    .map_err(to_core)?,
+                Weights::from_shards_without(crate::sensenova_loop::shards(dir), device, &|name| {
+                    stage_vision && is_vision_tensor(name)
+                })
+                .map_err(to_core)?,
+                None,
                 None,
             )
         } else {
             let build = native_head && qwen4_head == Some(core_llm::NativeMtp::Build);
             let weights = Weights::from_dir_without(dir, device, |name| {
-                is_qwen4 && (is_vision_tensor(name) || !build && is_mtp_tensor(name))
+                (stage_vision && is_vision_tensor(name))
+                    || (is_qwen4 && !build && is_mtp_tensor(name))
             });
-            (weights.map_err(to_core)?, None)
+            (weights.map_err(to_core)?, None, None)
         };
         // What the decoder's own load could not attach (E2): a configured native MTP head the
         // snapshot does not carry, or a variant this runtime does not run.
@@ -3154,12 +3315,43 @@ impl LlamaProvider {
                 (_, requested) => requested.cloned(),
             };
             let m = if let Some(registry) = prism.as_ref() {
-                Qwen35Model::from_prism_weights(
-                    &weights,
-                    "language_model.model",
+                if let (Some(source), Some(layer_loader)) =
+                    (stream_source.clone(), prism_layer_loader)
+                {
+                    Qwen35Model::from_prism_sequential(
+                        &mut weights,
+                        source,
+                        "language_model.model",
+                        qcfg,
+                        registry,
+                        layer_loader,
+                        crate::device::compute_dtype(device),
+                        1,
+                    )
+                    .map_err(to_core)?
+                } else {
+                    Qwen35Model::from_prism_weights(
+                        &weights,
+                        "language_model.model",
+                        qcfg,
+                        registry,
+                        crate::device::compute_dtype(device),
+                    )
+                    .map_err(to_core)?
+                }
+            } else if let Some(source) = stream_source.clone() {
+                let header_keys = source.header_keys().map_err(to_core)?;
+                let prefix = qwen35_dense_prefix(|key| header_keys.contains(key))?;
+                let is_modelopt =
+                    crate::modelopt::is_modelopt_keys(header_keys.iter().map(String::as_str));
+                Qwen35Model::from_source_sequential(
+                    &mut weights,
+                    source,
+                    prefix,
                     qcfg,
-                    registry,
-                    crate::device::compute_dtype(device),
+                    format.as_ref(),
+                    is_modelopt,
+                    1,
                 )
                 .map_err(to_core)?
             } else {
@@ -3173,6 +3365,7 @@ impl LlamaProvider {
                 .map_err(to_core)?
             };
             if is_prism
+                || sequential_layers
                 || ((format.is_some() || m.is_quantized())
                     && !(m.config().qwen4.is_some()
                         && requested.is_none()
@@ -3212,14 +3405,22 @@ impl LlamaProvider {
             (Decoder::Qwen35(m), descriptor, mtp)
         } else {
             let cfg = ModelConfig::from_dir(dir).map_err(to_core)?;
-            let descriptor = descriptor_for(&cfg, device);
+            let mut descriptor = descriptor_for(&cfg, device);
+            if sequential_layers {
+                descriptor.capabilities.supports_lora_adapter = false;
+            }
             // An explicit request (Q4 / Q8 / NVFP4, sc-24140) wins; otherwise the snapshot's own
             // persisted `quantization` block, as before.
             let format = requested
                 .cloned()
                 .or_else(|| cfg.quantization.map(ProjectionFormat::from));
-            let m = CausalLm::from_weights_format(&weights, "", cfg, format.as_ref())
-                .map_err(to_core)?;
+            let m = if let Some(source) = stream_source.clone() {
+                CausalLm::from_source_sequential(&weights, source, "", cfg, format.as_ref(), 1)
+                    .map_err(to_core)?
+            } else {
+                CausalLm::from_weights_format(&weights, "", cfg, format.as_ref())
+                    .map_err(to_core)?
+            };
             (Decoder::Causal(m), descriptor, None)
         };
         if mtp.is_some() {
@@ -3409,6 +3610,7 @@ impl LlamaProvider {
             draft_report: None,
             kv_family: kv_family_of(arch, &cfg_value),
             adapter_identity: None,
+            offload_policy,
             vision,
             gemma4,
             load_record,
@@ -3560,6 +3762,7 @@ impl LlamaProvider {
                 // The Prism/Bonsai hybrid has no table family.
                 kv_family: None,
                 adapter_identity: None,
+                offload_policy: core_llm::OffloadPolicy::Resident,
                 constraint_table: OnceCell::new(),
                 vision,
                 gemma4: None,
@@ -3629,6 +3832,7 @@ impl LlamaProvider {
             // cannot be told to be the Llama family the evidence measured (as `from_parts`).
             kv_family: None,
             adapter_identity: None,
+            offload_policy: core_llm::OffloadPolicy::Resident,
             constraint_table: OnceCell::new(),
             vision: None, // GGUF is the dense Llama-family path only — no Qwen3.6 VLM.
             // Likewise no Gemma 4 front-ends: the GGUF path reconstructs a dense text decoder,
@@ -3764,6 +3968,7 @@ impl LlamaProvider {
             // be told from a Mistral or dense Qwen2 one (as MLX's `from_parts`).
             kv_family: None,
             adapter_identity: None,
+            offload_policy: core_llm::OffloadPolicy::Resident,
             descriptor,
             model,
             mtp: None,
@@ -3948,11 +4153,22 @@ impl LlamaProvider {
         prompt_ids: &[i32],
         messages: &[Message],
     ) -> CoreResult<MultimodalPrefill> {
+        self.prepare_multimodal_with(prompt_ids, messages, self.offload_policy.is_sequential())
+    }
+
+    fn prepare_multimodal_with(
+        &self,
+        prompt_ids: &[i32],
+        messages: &[Message],
+        release_tower: bool,
+    ) -> CoreResult<MultimodalPrefill> {
         let vision = self.vision.as_ref().ok_or_else(|| {
             CoreError::Load("qwen-vl vision: provider has no vision tower".into())
         })?;
         let model = self.model.as_vlm();
         let merge = vision.spatial_merge_size;
+        let release_now = self.offload_policy.is_sequential() || release_tower;
+        let release_guard = release_now.then(|| vision.tower.release_guard(self.model.device()));
 
         // Walk the conversation in document order; encode each visual once, in order, so the
         // concatenated feature buffer lines up one-to-one with the visual placeholder spans of the
@@ -4018,6 +4234,9 @@ impl LlamaProvider {
                     }
                 }
             }
+        }
+        if let Some(guard) = release_guard {
+            guard.finish()?;
         }
 
         // Expand both placeholder tokens to their per-occurrence counts. Each call only touches its

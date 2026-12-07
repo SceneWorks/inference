@@ -67,6 +67,20 @@ pub(crate) fn validate_snapshot(dir: &Path, q: Option<QuantSpec>) -> Result<()> 
 }
 
 pub(crate) fn indexed_sizes(dir: &Path, q: Option<QuantSpec>) -> Result<(u64, u64)> {
+    indexed_sizes_filtered(dir, q, |_| false)
+}
+
+/// [`indexed_sizes`] validating the full released SenseNova-Loop shard inventory while subtracting
+/// deferred `model.visual.*` tensors that sequential residency leaves on disk at load time.
+pub(crate) fn indexed_sizes_without_vision(dir: &Path, q: Option<QuantSpec>) -> Result<(u64, u64)> {
+    indexed_sizes_filtered(dir, q, |name| name.starts_with("model.visual."))
+}
+
+fn indexed_sizes_filtered(
+    dir: &Path,
+    q: Option<QuantSpec>,
+    skip: impl Fn(&str) -> bool,
+) -> Result<(u64, u64)> {
     let index = dir.join("model.safetensors.index.json");
     let index: Value = serde_json::from_reader(std::fs::File::open(&index).map_err(|e| {
         Error::Config(format!(
@@ -98,10 +112,7 @@ pub(crate) fn indexed_sizes(dir: &Path, q: Option<QuantSpec>) -> Result<(u64, u6
             Error::Config(format!("SenseNova-Loop: reading {}: {e}", path.display()))
         })?;
         let bytes = path.metadata()?.len();
-        total = total
-            .checked_add(bytes)
-            .ok_or_else(|| Error::Config("SenseNova checkpoint size overflow".into()))?;
-        largest = largest.max(bytes);
+        let mut skipped = 0u64;
         for (key, tensor) in header {
             if key == "__metadata__" {
                 continue;
@@ -121,7 +132,20 @@ pub(crate) fn indexed_sizes(dir: &Path, q: Option<QuantSpec>) -> Result<(u64, u6
             let shape: Vec<usize> = serde_json::from_value(tensor["shape"].clone())
                 .map_err(|e| Error::Config(format!("SenseNova-Loop: {key} shape: {e}")))?;
             validate_tensor(&key, dtype, &shape, dims, original_dtype, q)?;
+            if skip(&key) {
+                if let Some(len) = tensor["data_offsets"][1]
+                    .as_u64()
+                    .and_then(|end| end.checked_sub(tensor["data_offsets"][0].as_u64()?))
+                {
+                    skipped = skipped.saturating_add(len);
+                }
+            }
         }
+        let shard_bytes = bytes.saturating_sub(skipped);
+        total = total
+            .checked_add(shard_bytes)
+            .ok_or_else(|| Error::Config("SenseNova checkpoint size overflow".into()))?;
+        largest = largest.max(shard_bytes);
     }
     if let Some((key, _)) = expected.first_key_value() {
         return Err(Error::Config(format!(

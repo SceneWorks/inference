@@ -547,7 +547,7 @@ impl MochiVaeDecoder {
     }
 
     /// De-normalize then chunk-decode a raw latent → video (the production entry point). See
-    /// [`decode_denormalized_chunked`](Self::decode_denormalized_chunked)(Self::decode_denormalized_chunked); `chunk_frames` of
+    /// [`decode_denormalized_chunked`](Self::decode_denormalized_chunked); `chunk_frames` of
     /// [`DEFAULT_DECODE_CHUNK_FRAMES`] is the shipped default.
     pub fn decode_chunked(
         &self,
@@ -555,10 +555,46 @@ impl MochiVaeDecoder {
         chunk_frames: usize,
         cancel: Option<&CancelFlag>,
     ) -> Result<Array> {
+        self.decode_with_tiling(latents, chunk_frames, None, cancel)
+    }
+
+    /// Decode a raw latent with causal temporal chunking and optional blended spatial tiling
+    /// (`SW-7441` rung 2 bounded decode).
+    pub fn decode_with_tiling(
+        &self,
+        latents: &Array,
+        chunk_frames: usize,
+        spatial_cap: Option<(u32, u32)>,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
         // De-normalization is per-element on the *latent*, so doing it once up front costs a latent-
         // sized tensor (12 ch), not a decode-sized one.
         let denorm = self.denormalize(latents)?;
-        self.decode_denormalized_chunked(&denorm, chunk_frames, cancel)
+        let Some((tile_edge, overlap)) = spatial_cap else {
+            return self.decode_denormalized_chunked(&denorm, chunk_frames, cancel);
+        };
+        let sh = denorm.shape();
+        let (f, h, w) = (sh[2], sh[3], sh[4]);
+        let cfg = TilingConfig {
+            spatial: Some(mlx_gen::gen_core::tiling::SpatialTiling {
+                tile_px: tile_edge as i32,
+                overlap_px: overlap as i32,
+            }),
+            temporal: None,
+        };
+        let vae_tiling = MOCHI_TILING_LAW.to_vae_tiling().ok_or_else(|| {
+            Error::Msg("mochi: MOCHI_TILING_LAW has no VAE tiling geometry".into())
+        })?;
+        if !cfg.needs_tiling(vae_tiling, f, h, w) {
+            return self.decode_denormalized_chunked(&denorm, chunk_frames, cancel);
+        }
+        let plan = cfg.plan(vae_tiling, f, h, w);
+        mlx_gen::vae_tiling::tiled_decode(&denorm, &plan, [2, 3, 4], cancel, |tile| {
+            self.decode_denormalized_chunked(tile, chunk_frames, cancel)
+        })
     }
 
     /// Drop the leading `temporal_ratio − 1` decoded frames (`drop_last_temporal_frames=True`), which
@@ -628,6 +664,11 @@ fn load_plain_conv(w: &Weights, prefix: &str, dtype: Dtype) -> Result<CausalConv
     CausalConv3d::from_mlx_tensors(w_mlx, bias)
 }
 
+/// Published spatial tile edges (px) for Mochi bounded VAE decode (`SW-7441`).
+pub const DECODE_TILE_EDGES: &[u32] = &[512, 384, 256];
+/// Published spatial tile overlap (px) for Mochi bounded VAE decode (`SW-7441`).
+pub const DECODE_OVERLAP: u32 = 64;
+
 impl LatentCodec for MochiVaeDecoder {
     fn latent_space(&self) -> Option<&LatentSpace> {
         Some(&MOCHI_VIDEO_LATENT_SPACE)
@@ -653,7 +694,10 @@ impl LatentCodec for MochiVaeDecoder {
         let chunk_frames = tiling.temporal.map_or(DEFAULT_DECODE_CHUNK_FRAMES, |t| {
             (t.tile_frames / 6).max(1) as usize
         });
-        self.decode_chunked(latents, chunk_frames, cancel)
+        let spatial_cap = tiling
+            .spatial
+            .map(|s| (s.tile_px.max(0) as u32, s.overlap_px.max(0) as u32));
+        self.decode_with_tiling(latents, chunk_frames, spatial_cap, cancel)
     }
 }
 

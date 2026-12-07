@@ -58,6 +58,49 @@ impl<F: Supra2VelocityForward> gen_model_supra2::Supra2VelocityForward<Array> fo
     }
 }
 
+struct DitVelocityForward<'a> {
+    dit: &'a SupraDit,
+    cond: ContextBatch<'a>,
+    uncond: Option<ContextBatch<'a>>,
+}
+
+impl gen_model_supra2::Supra2VelocityForward<Array> for DitVelocityForward<'_> {
+    type Error = mlx_gen::Error;
+
+    fn predict_velocity(
+        &self,
+        z: &Array,
+        t: f32,
+        _step_index: usize,
+    ) -> Result<(Array, Option<Array>)> {
+        let batch = z.shape()[0] as usize;
+        match self.uncond {
+            None => {
+                let t_feat = self.dit.timestep_features(&vec![t; batch]);
+                let v = self
+                    .dit
+                    .forward(z, &t_feat, self.cond.context, self.cond.mask)?;
+                Ok((v, None))
+            }
+            Some(uncond) => {
+                let t_feat = self.dit.timestep_features(&vec![t; 2 * batch]);
+                let z2 = mlx_rs::ops::concatenate_axis(&[z, z], 0)?;
+                let ctx2 = mlx_rs::ops::concatenate_axis(&[self.cond.context, uncond.context], 0)?;
+                let mask2 = mlx_rs::ops::concatenate_axis(&[self.cond.mask, uncond.mask], 0)?;
+                let v = self.dit.forward(&z2, &t_feat, &ctx2, &mask2)?;
+                let mut parts = v.split_axis(&[batch as i32], 0)?;
+                let v_uncond = parts.pop().ok_or_else(|| {
+                    mlx_gen::Error::Msg("supra2: CFG split missing unconditional half".into())
+                })?;
+                let v_cond = parts.pop().ok_or_else(|| {
+                    mlx_gen::Error::Msg("supra2: CFG split missing conditional half".into())
+                })?;
+                Ok((v_cond, Some(v_uncond)))
+            }
+        }
+    }
+}
+
 /// One velocity evaluation, upstream's loop body: with `uncond`, the conditional and unconditional
 /// halves run as one `2B` batch and mix via [`gen_core::guidance::cfg`] (`v_u + g·(v_c − v_u)`);
 /// without, a plain conditional pass.
@@ -69,7 +112,18 @@ pub fn velocity(
     uncond: Option<ContextBatch<'_>>,
     guidance: f32,
 ) -> Result<Array> {
-    shared::velocity(dit.inner(), z, t, cond, uncond, guidance)
+    let fwd = DitVelocityForward { dit, cond, uncond };
+    let (v_cond, v_uncond) = <DitVelocityForward<'_> as gen_model_supra2::Supra2VelocityForward<
+        Array,
+    >>::predict_velocity(&fwd, z, t, 0)?;
+    match v_uncond {
+        None => Ok(v_cond),
+        Some(vu) => {
+            let diff = mlx_rs::ops::subtract(&v_cond, &vu)?;
+            let scaled = mlx_rs::ops::multiply(&diff, Array::from_f32(guidance))?;
+            Ok(mlx_rs::ops::add(&vu, &scaled)?)
+        }
+    }
 }
 
 /// Typed [`FamilyDriver`] for MLX Supra2-IMG uniform-Euler rectified-flow denoising (`SW-6970`,
@@ -126,14 +180,14 @@ pub fn denoise(
     cancel: &CancelFlag,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
-    shared::denoise(
-        dit.inner(),
+    shared::denoise_with_forward(
+        MlxLayerBackend,
+        &(),
         MLX_META,
         z0,
         steps,
         guidance,
-        cond,
-        uncond,
+        DitVelocityForward { dit, cond, uncond },
         cancel,
         progress,
     )

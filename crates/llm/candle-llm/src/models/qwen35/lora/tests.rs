@@ -628,8 +628,11 @@ fn projection_parity(provider: &LlamaProvider, v: &ValidatedLlmAdapter, tier: &s
     let weights = Weights::from_file(&v.weights_path, m.device()).unwrap();
     let mut max_gap = 0f32;
     let mut weakest_signal = f32::INFINITY;
+    let Qwen35Stack::Resident(layers) = &m.stack else {
+        panic!("expected resident decoder stack");
+    };
     for p in &v.projections {
-        let layer = &m.layers[p.layer];
+        let layer = &layers[p.layer];
         let a = weights.require(&p.lora_a_key).unwrap();
         let b = weights.require(&p.lora_b_key).unwrap();
         let (slot, _) = layer.qwen4_adapter_slot(p.projection).unwrap();

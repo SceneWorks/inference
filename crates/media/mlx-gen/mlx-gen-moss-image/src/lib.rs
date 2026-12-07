@@ -14,6 +14,9 @@ pub mod training;
 mod training_memory;
 mod transformer;
 pub mod weight_plan;
+
+#[cfg(test)]
+pub(crate) mod model_inference_device;
 pub use model::{descriptor_base, descriptor_sft, load_base, load_sft, MossImage};
 
 /// Compose both MOSS generators and their footprint/memory surfaces into an explicit registry.

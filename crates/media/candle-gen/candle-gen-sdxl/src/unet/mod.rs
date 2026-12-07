@@ -20,7 +20,7 @@
 //!
 //! As vendored this is a byte-faithful replica; the LoRA seam + checkpoint boundaries are layered on
 //! in subsequent slices of this story.
-mod attention;
+pub(crate) mod attention;
 mod controlnet;
 mod conv;
 mod embeddings;
@@ -71,6 +71,11 @@ impl DenseGroupNorm {
             self.eps,
         )?;
         Ok(())
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        candle_gen::train::block_swap::tensor_bytes(&self.weight)
+            .saturating_add(candle_gen::train::block_swap::tensor_bytes(&self.bias))
     }
 }
 

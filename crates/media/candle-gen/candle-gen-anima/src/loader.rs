@@ -632,6 +632,37 @@ impl AnimaRenderComponents {
             dtype,
         })
     }
+
+    /// Load a block-streamed DiT (`CandleBlockStack`) and VAE for a staged R4 request.
+    pub fn load_streamed(
+        source: &WeightsSource,
+        variant: Variant,
+        device: &Device,
+        window_size: usize,
+    ) -> Result<Self> {
+        let root = resolve_split_files(source)?;
+        let dit_path = root.join("diffusion_models").join(variant.dit_filename());
+        if !dit_path.is_file() {
+            return Err(CandleError::Msg(format!(
+                "anima: DiT file not found: {}",
+                dit_path.display()
+            )));
+        }
+        let dtype = compute_dtype();
+        let prefix = detect_dit_prefix(&dit_path)?;
+        Ok(Self {
+            dit: CosmosDiT::new_streamed(
+                dit_path,
+                prefix,
+                DitConfig::anima(),
+                dtype,
+                device,
+                window_size,
+            )?,
+            vae: load_vae(root.join(VAE_FILE), device)?,
+            dtype,
+        })
+    }
 }
 
 #[cfg(test)]
