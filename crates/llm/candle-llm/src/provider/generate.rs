@@ -2794,7 +2794,8 @@ impl LlamaProvider {
         }
         matches!(
             &self.model,
-            Decoder::Causal(model) if model.config().is_gemma4() && model.config().is_moe()
+            Decoder::Causal(model)
+                if model.config().is_gemma4() && model.config().gemma4_moe().is_some()
         )
     }
 

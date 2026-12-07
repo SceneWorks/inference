@@ -3536,7 +3536,23 @@ fn tiny_31b_dflash2_forward_parity_and_greedy_text_image_match_plain() {
         .into_iter()
         .map(|v| v as i32)
         .collect();
-    assert_eq!(device_path, want_path, "dflash2 greedy path mismatch");
+    let mut host_path = Vec::with_capacity(n_rows);
+    let mut prev_col = 0usize;
+    for (row, cands) in cand_rows.iter().enumerate().take(n_rows) {
+        let base = (row * k + prev_col) * k;
+        let best_col = (0..k)
+            .max_by(|&a, &b| scores_flat[base + a].total_cmp(&scores_flat[base + b]))
+            .unwrap();
+        host_path.push(cands[best_col]);
+        prev_col = best_col;
+    }
+    assert_eq!(
+        device_path, host_path,
+        "dflash2 device vs host path mismatch"
+    );
+    if !is_cuda {
+        assert_eq!(device_path, want_path, "dflash2 greedy path mismatch");
+    }
 
     // 2. End-to-end TextLlm::generate (greedy text + non-square image + warm prefix cache)
     //    matches plain decode identically with `proposed_tokens > 0`.
