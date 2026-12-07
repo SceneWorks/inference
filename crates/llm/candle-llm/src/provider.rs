@@ -20,14 +20,14 @@ use core_llm::{
     prompt_opens_thinking_segments, AudioRef, BoundaryCandidates, Channel, ChatTemplate,
     CheckpointTelemetry, Constraint, ConstraintDecodeTable, ConstraintKind, Content,
     Error as CoreError, FinishReason as CoreFinish, GenerationTimings, ImageRef, IncrementalDetok,
-    JinjaChatTemplate, JsonConstraint, Llama3Template, LlmMemoryGeometry, LoadSpec, Message,
-    ModelSamplingDefaults, MtpStats, NearTailConfig, PlannedAdmission, PlannedBoundary,
-    PrefixCheckpointMode, PrefixCheckpointPolicy, PrefixKind, PrefixPlannedContext, PrefixReuse,
-    ProposerCapabilities, ProposerKind, Quantize, ReasoningEffort, RenderOptions,
-    ResolvedChatTemplate, Result as CoreResult, Sampling, SpeculativePlan, SpeculativeProposer,
-    StopMatcher, StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities, TextLlmDescriptor,
-    TextLlmOutput, TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCallFormat, ToolCallSegmenter,
-    Usage, VideoRef, DEFAULT_THINKING_MARKERS, PREFIX_DOCUMENT_UNALIGNED, PREFIX_MULTIMODAL_BYPASS,
+    JinjaChatTemplate, Llama3Template, LlmMemoryGeometry, LoadSpec, Message, ModelSamplingDefaults,
+    MtpStats, NearTailConfig, PlannedAdmission, PlannedBoundary, PrefixCheckpointMode,
+    PrefixCheckpointPolicy, PrefixKind, PrefixPlannedContext, PrefixReuse, ProposerCapabilities,
+    ProposerKind, Quantize, ReasoningEffort, RenderOptions, ResolvedChatTemplate,
+    Result as CoreResult, Sampling, SpeculativePlan, SpeculativeProposer, StopMatcher,
+    StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities, TextLlmDescriptor, TextLlmOutput,
+    TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCallFormat, ToolCallSegmenter, Usage,
+    VideoRef, DEFAULT_THINKING_MARKERS, PREFIX_DOCUMENT_UNALIGNED, PREFIX_MULTIMODAL_BYPASS,
     PREFIX_PROPOSER_INCOMPATIBLE,
 };
 use serde_json::Value;
@@ -3125,9 +3125,42 @@ impl LlamaProvider {
         })
     }
 
+    /// Whether a Gemma 4 request with thinking enabled ends at `<|turn>model\n` (not pre-opening
+    /// `<|channel>thought\n`), so a JSON constraint must permit opening `<|channel>thought\n` at
+    /// token 0 before enforcing JSON after `<channel|>`.
+    fn allows_optional_reasoning_open(&self, req: &TextLlmRequest, opens_thinking: bool) -> bool {
+        self.architecture == Architecture::Gemma4
+            && self.descriptor.capabilities.supports_thinking
+            && !opens_thinking
+            && req.enable_thinking_kwarg() == Some(true)
+    }
+
     /// The mask that holds a reply to `constraint`, from the end of its reasoning on when the
     /// prompt left a reasoning block open.
+    #[cfg(test)]
     fn json_mask(&self, constraint: &Constraint, reasoning: bool) -> JsonMask<'_> {
+        self.json_mask_with_optional_open(constraint, reasoning, false)
+    }
+
+    /// The mask that holds a reply to `constraint` for `req`, permitting Gemma 4 to open
+    /// `<|channel>thought\n` before JSON when thinking is enabled on a turn that did not pre-open
+    /// reasoning.
+    fn json_mask_for_request(
+        &self,
+        constraint: &Constraint,
+        req: &TextLlmRequest,
+        opens_thinking: bool,
+    ) -> JsonMask<'_> {
+        let allow_open = self.allows_optional_reasoning_open(req, opens_thinking);
+        self.json_mask_with_optional_open(constraint, opens_thinking, allow_open)
+    }
+
+    fn json_mask_with_optional_open(
+        &self,
+        constraint: &Constraint,
+        reasoning: bool,
+        allow_open_reasoning: bool,
+    ) -> JsonMask<'_> {
         // The token that ends a Qwen4 or Gemma 4 reasoning block. The same characters written as
         // ordinary tokens are part of the reasoning.
         let close_marker = if self.model.qwen4().is_some() {
@@ -3137,16 +3170,25 @@ impl LlamaProvider {
         } else {
             None
         };
-        let close = close_marker
-            .and_then(|marker| self.tokenizer.encode(marker, false).ok())
-            .and_then(|ids| ids.first().copied());
-        JsonMask::for_constraint(
+        let single_token = |marker: &str| {
+            self.tokenizer
+                .encode(marker, false)
+                .ok()
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| ids.first().copied())
+        };
+        let close = close_marker.and_then(single_token);
+        let mut mask = JsonMask::for_constraint(
             constraint,
             self.constraint_table(),
             self.stop_tokens.iter().map(|&i| i as u32),
             reasoning,
         )
-        .closed_by(close)
+        .closed_by(close);
+        if allow_open_reasoning && self.architecture == Architecture::Gemma4 {
+            mask = mask.with_optional_open(single_token("<|channel>"), "thought\n");
+        }
+        mask
     }
 
     /// Build the reasoning segmenter for this model's markers, priming it if the prompt opened a

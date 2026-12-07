@@ -10020,3 +10020,255 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
         assert_eq!(d_fallback.primary().proposer, ProposerKind::BlockDraft);
     }
 }
+
+#[test]
+fn gemma4_thinking_enabled_json_constraint_permits_thought_channel_and_direct_json() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        include_str!("../../../testdata/gemma4/tiny_31b/tokenizer.json"),
+    )
+    .unwrap();
+    let provider = gemma4_test_provider(dir.path());
+
+    // Normal user prompt (no preceding tool response) with thinking enabled + JSON constraint:
+    // template ends at `<|turn>model\n` so `opens_thinking == false`, yet thinking IS enabled.
+    let mut req = TextLlmRequest::new(vec![Message::user("Return a JSON object")], 32);
+    req.thinking = core_llm::ThinkingMode::Enabled;
+    req.constraint = Some(Constraint::Json);
+
+    let (prompt, _ids, opens_thinking) = provider
+        .render_prompt_with_segments(&req, &req.messages)
+        .unwrap();
+    assert!(prompt.ends_with("<|turn>model\n"));
+    assert!(!opens_thinking);
+    assert!(provider.allows_optional_reasoning_open(&req, opens_thinking));
+
+    let open_id = provider.tokenizer.encode("<|channel>", false).unwrap()[0];
+    let close_id = provider.tokenizer.encode("<channel|>", false).unwrap()[0];
+    let stop_id = provider.stop_tokens[0] as u32;
+
+    // 1. Model opens `<|channel>thought\n`, reasons, closes `<channel|>`, then emits valid JSON.
+    let mut mask =
+        provider.json_mask_for_request(req.constraint.as_ref().unwrap(), &req, opens_thinking);
+    assert!(
+        mask.allowed()[open_id as usize],
+        "Gemma 4 thinking-enabled JSON mask must allow <|channel> at token 0"
+    );
+    let reply_ids = provider
+        .tokenizer
+        .encode("<|channel>thought\nplan<channel|>{\"a\":1}", false)
+        .unwrap();
+    let halt = std::cell::Cell::new(false);
+    let mut pipeline = TextPipeline::new(
+        &provider.tokenizer,
+        provider.thinking_segmenter(opens_thinking),
+        None,
+        StopMatcher::new(Vec::new()),
+    );
+    for (step, &id) in reply_ids.iter().enumerate() {
+        assert!(
+            mask.allowed()[id as usize],
+            "token {id} at step {step} must be admitted by Gemma 4 thinking-enabled JSON mask"
+        );
+        mask.accept(id as i32);
+        pipeline.push(id, &halt, &mut |_| {});
+    }
+    assert!(
+        mask.allowed()[stop_id as usize],
+        "stop token must be allowed after complete JSON"
+    );
+    assert!(
+        !mask.allowed()[open_id as usize] && !mask.allowed()[close_id as usize],
+        "structural channel tokens must be forbidden inside/after JSON answer"
+    );
+    let (answer, thinking, _) = pipeline.finish(&halt, false, &mut |_| {});
+    assert_eq!(thinking, "plan");
+    assert_eq!(answer, "{\"a\":1}");
+
+    // 2. Model can also skip thinking and emit JSON directly from token 0.
+    let mut direct_mask =
+        provider.json_mask_for_request(req.constraint.as_ref().unwrap(), &req, opens_thinking);
+    let direct_ids = provider.tokenizer.encode("{\"ok\":true}", false).unwrap();
+    for (step, &id) in direct_ids.iter().enumerate() {
+        assert!(
+            direct_mask.allowed()[id as usize],
+            "direct JSON token {id} at step {step} must be admitted"
+        );
+        direct_mask.accept(id as i32);
+    }
+    assert!(direct_mask.allowed()[stop_id as usize]);
+    assert!(!direct_mask.allowed()[open_id as usize]);
+
+    // 3. Thinking disabled -> `<|channel>` must stay forbidden at token 0.
+    let mut disabled = req.clone();
+    disabled.thinking = core_llm::ThinkingMode::Disabled;
+    let (_p2, _ids2, opens_disabled) = provider
+        .render_prompt_with_segments(&disabled, &disabled.messages)
+        .unwrap();
+    assert!(!opens_disabled);
+    assert!(!provider.allows_optional_reasoning_open(&disabled, opens_disabled));
+    let mut mask_disabled = provider.json_mask_for_request(
+        disabled.constraint.as_ref().unwrap(),
+        &disabled,
+        opens_disabled,
+    );
+    assert!(
+        !mask_disabled.allowed()[open_id as usize],
+        "thinking-disabled Gemma 4 JSON mask must forbid <|channel>"
+    );
+}
+
+#[test]
+fn gemma4_mlx_workspace_contract_covers_31b_at4_and_26b_workloads() {
+    let g31_json: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/gemma4/google_31b_config.json"
+    ))
+    .unwrap();
+    let g26_json: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/gemma4/google_26b_config.json"
+    ))
+    .unwrap();
+    let g31_cfg = ModelConfig::from_json(&g31_json).unwrap();
+    let g26_cfg = ModelConfig::from_json(&g26_json).unwrap();
+    let g31_vcfg = core_llm::gemma4::Gemma4Descriptor::from_json(&g31_json)
+        .unwrap()
+        .unwrap()
+        .vision
+        .unwrap();
+    let g26_vcfg = core_llm::gemma4::Gemma4Descriptor::from_json(&g26_json)
+        .unwrap()
+        .unwrap()
+        .vision
+        .unwrap();
+
+    let geom_for = |c: &ModelConfig| {
+        let (kv_heads, head_dim) = causal_widest_kv_layer(c);
+        let moe_extra = c.gemma4_moe().map_or(0, |g4| {
+            (g4.top_k_experts as u64).saturating_mul(g4.moe_intermediate_size.max(0) as u64)
+        });
+        LlmMemoryGeometry {
+            query_heads: c.num_heads.max(0) as u64,
+            kv_heads,
+            head_dim,
+            layers: c.num_layers as u64,
+            element_bytes: 2, // BF16 compute dtype
+            score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
+            hidden_size: c.hidden_size as u64,
+            intermediate_size: (c.intermediate_size.max(0) as u64).saturating_add(moe_extra),
+            vocab_size: c.vocab_size as u64,
+            recurrent_bytes: 0,
+        }
+    };
+
+    let g31_geom = geom_for(&g31_cfg);
+    let g26_geom = geom_for(&g26_cfg);
+
+    let patches_560 = 560 * g31_vcfg.pooling_kernel_size * g31_vcfg.pooling_kernel_size;
+    let vis_ws_31 = gemma4_vision_workspace_bytes(
+        &g31_vcfg,
+        g31_cfg.hidden_size,
+        560,
+        1024 * 1024 * 3,
+        1,
+        patches_560,
+    )
+    .unwrap();
+    let vis_ws_26 = gemma4_vision_workspace_bytes(
+        &g26_vcfg,
+        g26_cfg.hidden_size,
+        560,
+        1024 * 1024 * 3,
+        1,
+        patches_560,
+    )
+    .unwrap();
+
+    let gib = 1u64 << 30;
+    // Live MLX AT4 measured working memory on 2230-token `describe` (`max_new_tokens = 512`):
+    // 31B-q4 = 4.45 GiB, 31B-q8 = 4.42 GiB. Free room: 36 GiB Mac (31B-q4) = 8.66 GiB,
+    // 48 GiB Mac (31B-q8) = 7.02 GiB.
+    let measured_31b_describe_bytes: u64 = 4_778_000_000;
+    let max_31b_describe_bytes: u64 = 7 * gib;
+
+    let est_31b_describe = estimate_mlx_request_bytes(
+        2_230,
+        512,
+        g31_geom,
+        vis_ws_31,
+        0,
+        MlxWorkspaceContract::Gemma4(&g31_cfg),
+    )
+    .unwrap();
+    assert!(
+        est_31b_describe >= measured_31b_describe_bytes,
+        "31B describe estimate ({est_31b_describe} bytes / {:.3} GiB) must cover measured 4.45 GiB",
+        est_31b_describe as f64 / gib as f64
+    );
+    assert!(
+        est_31b_describe <= max_31b_describe_bytes,
+        "31B describe estimate ({est_31b_describe} bytes / {:.3} GiB) must stay <= 7.0 GiB so 31B-q4 admits on 36 GiB and 31B-q8 admits on 48 GiB Macs",
+        est_31b_describe as f64 / gib as f64
+    );
+
+    // 26B-A4B `describe` (2230 prompt, 512 new) and `25K` chat (25000 prompt, 512 new):
+    let est_26b_describe = estimate_mlx_request_bytes(
+        2_230,
+        512,
+        g26_geom,
+        vis_ws_26,
+        0,
+        MlxWorkspaceContract::Gemma4(&g26_cfg),
+    )
+    .unwrap();
+    let est_26b_chat_25k = estimate_mlx_request_bytes(
+        25_000,
+        512,
+        g26_geom,
+        0,
+        0,
+        MlxWorkspaceContract::Gemma4(&g26_cfg),
+    )
+    .unwrap();
+    println!(
+        "gemma4 mlx estimates: 31b_describe={est_31b_describe} ({:.3} GiB, vis_ws={vis_ws_31}), 26b_describe={est_26b_describe} ({:.3} GiB, vis_ws={vis_ws_26}), 26b_chat_25k={est_26b_chat_25k} ({:.3} GiB)",
+        est_31b_describe as f64 / gib as f64,
+        est_26b_describe as f64 / gib as f64,
+        est_26b_chat_25k as f64 / gib as f64,
+    );
+    assert!(
+        est_26b_describe < est_31b_describe && est_26b_describe >= vis_ws_26,
+        "26B describe ({est_26b_describe}) must cover vis_ws ({vis_ws_26}) and stay below 31B ({est_31b_describe})"
+    );
+    assert!(
+        est_26b_chat_25k < 20 * gib,
+        "26B 25K chat ({:.2} GiB) must avoid Eager quadratic blowup",
+        est_26b_chat_25k as f64 / gib as f64
+    );
+
+    // KV-shared tail layers reduce estimated KV bytes strictly.
+    let mut shared_json = g31_json;
+    shared_json["text_config"]["num_kv_shared_layers"] = json!(12);
+    let shared_cfg = ModelConfig::from_json(&shared_json).unwrap();
+    let est_31b_shared = estimate_mlx_request_bytes(
+        2_230,
+        512,
+        geom_for(&shared_cfg),
+        vis_ws_31,
+        0,
+        MlxWorkspaceContract::Gemma4(&shared_cfg),
+    )
+    .unwrap();
+    assert!(est_31b_shared < est_31b_describe);
+
+    // Overflow returns `None`.
+    assert!(estimate_mlx_request_bytes(
+        usize::MAX,
+        u32::MAX,
+        g31_geom,
+        u64::MAX,
+        3,
+        MlxWorkspaceContract::Gemma4(&g31_cfg),
+    )
+    .is_none());
+}

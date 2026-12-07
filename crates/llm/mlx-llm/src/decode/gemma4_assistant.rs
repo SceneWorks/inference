@@ -593,7 +593,7 @@ pub fn prefill_gemma4_assistant_batch(
 ///
 /// Supports arbitrary prompt lengths (left-padded), mixed text + Gemma 4 multimodal prompts,
 /// per-request greedy or stochastic sampling (preserving each request's exact target distribution
-/// via [`decide_with_drafts`]), per-slot mid-flight cancellation, per-lane adaptive speculative
+/// via `decide_with_drafts`), per-slot mid-flight cancellation, per-lane adaptive speculative
 /// control under [`Speculative::Auto`], and dynamic lane compaction when early sequences finish.
 pub fn generate_gemma4_assistant_batch(
     model: &CausalLm,

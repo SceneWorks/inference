@@ -21,14 +21,14 @@ use core_llm::{
     prompt_opens_thinking_segments, AudioRef, BoundaryCandidates, Channel, ChatTemplate,
     CheckpointTelemetry, Constraint, ConstraintDecodeTable, ConstraintKind, Content,
     Error as CoreError, FinishReason as CoreFinish, ImageRef, IncrementalDetok, JinjaChatTemplate,
-    JsonConstraint, KvCacheShape, Llama3Template, LlmMemoryGeometry, LoadSpec, Message,
-    ModelSamplingDefaults, NearTailConfig, PlannedBoundary, PrefixCheckpointCapabilities,
-    PrefixCheckpointMode, PrefixCheckpointPolicy, PrefixKind, PrefixPlannedContext, PrefixReuse,
-    ProposerCapabilities, ProposerKind, Quantize, ReasoningEffort, RenderOptions,
-    ResolvedChatTemplate, Result as CoreResult, Sampling, SpeculativePlan, SpeculativeProposer,
-    StopMatcher, StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities, TextLlmDescriptor,
-    TextLlmOutput, TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCall, ToolCallFormat,
-    ToolCallSegmenter, Usage, VideoRef, DEFAULT_THINKING_MARKERS, MAX_CHECKPOINTS_PER_REQUEST,
+    KvCacheShape, Llama3Template, LlmMemoryGeometry, LoadSpec, Message, ModelSamplingDefaults,
+    NearTailConfig, PlannedBoundary, PrefixCheckpointCapabilities, PrefixCheckpointMode,
+    PrefixCheckpointPolicy, PrefixKind, PrefixPlannedContext, PrefixReuse, ProposerCapabilities,
+    ProposerKind, Quantize, ReasoningEffort, RenderOptions, ResolvedChatTemplate,
+    Result as CoreResult, Sampling, SpeculativePlan, SpeculativeProposer, StopMatcher,
+    StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities, TextLlmDescriptor, TextLlmOutput,
+    TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCall, ToolCallFormat, ToolCallSegmenter,
+    Usage, VideoRef, DEFAULT_THINKING_MARKERS, MAX_CHECKPOINTS_PER_REQUEST,
     PREFIX_DOCUMENT_UNALIGNED, PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 
@@ -584,7 +584,9 @@ impl Decoder {
             Decoder::Qwen35(_) => MlxWorkspaceContract::Eager,
             Decoder::Causal(m) => {
                 let c = m.config();
-                if c.attn_logit_softcap.is_none() && !c.is_mla() && c.gemma4.is_none() {
+                if c.gemma4.is_some() {
+                    MlxWorkspaceContract::Gemma4(c)
+                } else if c.attn_logit_softcap.is_none() && !c.is_mla() {
                     MlxWorkspaceContract::Chunked
                 } else {
                     MlxWorkspaceContract::Eager
@@ -3839,19 +3841,9 @@ fn campaign_cancellation_probe_request() -> TextLlmRequest {
     }
 }
 
-/// Adapts a `core_llm::JsonConstraint` to the engine's [`ConstraintMask`] decode seam.
+/// Adapts a `core_llm::ReasoningJsonMask` to the engine's [`ConstraintMask`] decode seam.
 struct JsonMask<'a> {
-    inner: JsonConstraint<'a>,
-    table: &'a ConstraintDecodeTable,
-    stop_ids: Vec<u32>,
-    accepted: Vec<i32>,
-    initial_reasoning: bool,
-    reasoning: bool,
-    reasoning_tail: String,
-    /// The token that ends the reasoning, for a model whose text may also spell `</think>`.
-    reasoning_end: Option<i32>,
-    allow: Vec<bool>,
-    allow_packed: Vec<u32>,
+    inner: core_llm::ReasoningJsonMask<'a>,
 }
 
 impl<'a> JsonMask<'a> {
@@ -3871,76 +3863,35 @@ impl<'a> JsonMask<'a> {
         stop_ids: impl IntoIterator<Item = u32>,
         reasoning: bool,
     ) -> Self {
-        let stop_ids = stop_ids.into_iter().collect::<Vec<_>>();
         Self {
-            inner: JsonConstraint::for_constraint(constraint, table, stop_ids.iter().copied()),
-            table,
-            stop_ids,
-            accepted: Vec::new(),
-            initial_reasoning: reasoning,
-            reasoning,
-            reasoning_tail: String::new(),
-            reasoning_end: None,
-            allow: vec![false; table.pieces.len()],
-            allow_packed: vec![0u32; table.pieces.len().div_ceil(32)],
+            inner: core_llm::ReasoningJsonMask::for_constraint(
+                constraint, table, stop_ids, reasoning,
+            ),
         }
     }
 
     /// End the reasoning at `token` only, when there is one, and not at text that spells
     /// `</think>`.
-    fn ending_reasoning_at(mut self, token: Option<i32>) -> Self {
-        self.reasoning_end = token;
-        self
-    }
-
-    fn accept_reasoning_piece(&mut self, piece: &str) {
-        self.reasoning_tail.push_str(piece);
-        if let Some(end) = self.reasoning_tail.find("</think>") {
-            let answer = self.reasoning_tail[end + "</think>".len()..].to_string();
-            self.reasoning = false;
-            self.reasoning_tail.clear();
-            let accepted = self.inner.accept_text(&answer);
-            debug_assert!(accepted);
-            return;
-        }
-        let keep = (1.."</think>".len())
-            .rev()
-            .find(|&n| self.reasoning_tail.ends_with(&"</think>"[..n]))
-            .unwrap_or(0);
-        if self.reasoning_tail.len() > keep {
-            self.reasoning_tail
-                .drain(..self.reasoning_tail.len() - keep);
+    fn ending_reasoning_at(self, token: Option<i32>) -> Self {
+        Self {
+            inner: self
+                .inner
+                .closed_by(token.and_then(|t| u32::try_from(t).ok())),
         }
     }
 
-    fn fill_reasoning_allow(&mut self) {
-        if self.reasoning_end.is_some() {
-            for (id, slot) in self.allow.iter_mut().enumerate() {
-                *slot = !self.stop_ids.contains(&(id as u32));
-            }
-            return;
-        }
-        for (id, slot) in self.allow.iter_mut().enumerate() {
-            if self.stop_ids.contains(&(id as u32)) {
-                *slot = false;
-                continue;
-            }
-            let mut candidate = self.reasoning_tail.clone();
-            candidate.push_str(&self.table.pieces[id]);
-            *slot = candidate
-                .find("</think>")
-                .is_none_or(|end| self.inner.allows_text(&candidate[end + "</think>".len()..]));
+    /// Permit opening a reasoning block at token 0 via `open` + `suffix` (e.g. Gemma 4
+    /// `<|channel>` + `"thought\n"`) before applying the JSON constraint.
+    fn with_optional_open(self, open: Option<u32>, suffix: &'static str) -> Self {
+        Self {
+            inner: self.inner.with_optional_open(open, suffix),
         }
     }
 }
 
 impl ConstraintMask for JsonMask<'_> {
     fn allowed(&mut self) -> &[bool] {
-        if !self.reasoning {
-            return self.inner.allowed();
-        }
-        self.fill_reasoning_allow();
-        &self.allow
+        self.inner.allowed()
     }
 
     fn allowed_packed(&mut self, vocab: usize) -> std::borrow::Cow<'_, [u32]> {
@@ -3951,89 +3902,25 @@ impl ConstraintMask for JsonMask<'_> {
         &mut self,
         vocab: usize,
     ) -> (std::borrow::Cow<'_, [u32]>, Option<u64>, bool) {
-        let need_words = vocab.div_ceil(32);
-        if !self.reasoning {
-            let table_vocab = self.table.pieces.len();
-            let (packed, mask_id, inner_any) = self.inner.allowed_packed_with_id();
-            if vocab == table_vocab {
-                return (std::borrow::Cow::Borrowed(packed), Some(mask_id), inner_any);
-            }
-            self.allow_packed.clear();
-            let copy_words = packed.len().min(need_words);
-            self.allow_packed.extend_from_slice(&packed[..copy_words]);
-            if self.allow_packed.len() < need_words {
-                self.allow_packed.resize(need_words, 0);
-            }
-            let rem = vocab % 32;
-            if rem > 0 {
-                if let Some(last) = self.allow_packed.last_mut() {
-                    *last &= (1u32 << rem) - 1;
-                }
-            }
-            let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
-            return (
-                std::borrow::Cow::Borrowed(&self.allow_packed),
-                Some(mask_id),
-                any,
-            );
-        }
-        self.fill_reasoning_allow();
-        let len = vocab.min(self.allow.len());
-        core_llm::pack_allow_mask_into(&self.allow[..len], &mut self.allow_packed);
-        if self.allow_packed.len() < need_words {
-            self.allow_packed.resize(need_words, 0);
-        }
-        let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
-        (std::borrow::Cow::Borrowed(&self.allow_packed), None, any)
+        self.inner.allowed_packed_cached(vocab)
     }
 
     fn accept(&mut self, token: i32) {
-        if self.reasoning && self.reasoning_end.is_some() {
-            self.reasoning = self.reasoning_end != Some(token);
-        } else if self.reasoning {
-            let piece = self
-                .table
-                .pieces
-                .get(token as usize)
-                .cloned()
-                .unwrap_or_default();
-            self.accept_reasoning_piece(&piece);
-        } else {
-            self.inner.accept(token as u32);
-        }
-        self.accepted.push(token);
+        self.inner.accept(token);
     }
 }
 
 impl RewindableConstraintMask for JsonMask<'_> {
     fn checkpoint(&self) -> usize {
-        self.accepted.len()
+        self.inner.checkpoint()
     }
 
     fn rewind(&mut self, checkpoint: usize) {
-        // Nothing was accepted since the checkpoint: the state is already there, and a rebuild +
-        // replay of every accepted token would make each constrained step O(n).
-        if checkpoint == self.accepted.len() {
-            return;
-        }
-        self.accepted.truncate(checkpoint);
-        // Back to the document start; the inner constraint keeps the masks it has computed.
-        self.inner.restart();
-        self.reasoning_tail.clear();
-        self.reasoning = self.initial_reasoning;
-        let accepted = self.accepted.clone();
-        for token in accepted {
-            self.accept(token);
-        }
-        self.accepted.truncate(checkpoint);
+        self.inner.rewind(checkpoint);
     }
 
     fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
-        if self.reasoning {
-            Vec::new()
-        } else {
-            self.inner.forced_tokens(max_len)
-        }
+        self.inner.forced_tokens(max_len)
     }
 }
 
@@ -5915,7 +5802,7 @@ impl LlamaProvider {
                 let req = &reqs[p.orig_index];
                 req.constraint
                     .as_ref()
-                    .map(|c| self.json_mask(c, p.opens_thinking))
+                    .map(|c| self.json_mask_for_request(c, req, p.opens_thinking))
             })
             .collect();
 
@@ -6183,9 +6070,42 @@ impl LlamaProvider {
         })
     }
 
+    /// Whether a Gemma 4 request with thinking enabled ends at `<|turn>model\n` (not pre-opening
+    /// `<|channel>thought\n`), so a JSON constraint must permit opening `<|channel>thought\n` at
+    /// token 0 before enforcing JSON after `<channel|>`.
+    fn allows_optional_reasoning_open(&self, req: &TextLlmRequest, opens_thinking: bool) -> bool {
+        self.architecture == Architecture::Gemma4
+            && self.descriptor.capabilities.supports_thinking
+            && !opens_thinking
+            && req.enable_thinking_kwarg() == Some(true)
+    }
+
     /// The mask that holds a reply to `constraint`, from the end of its reasoning on when the prompt
     /// left a reasoning block open.
+    #[cfg(test)]
     fn json_mask(&self, constraint: &Constraint, reasoning: bool) -> JsonMask<'_> {
+        self.json_mask_with_optional_open(constraint, reasoning, false)
+    }
+
+    /// The mask that holds a reply to `constraint` for `req`, permitting Gemma 4 to open
+    /// `<|channel>thought\n` before JSON when thinking is enabled on a turn that did not pre-open
+    /// reasoning.
+    fn json_mask_for_request(
+        &self,
+        constraint: &Constraint,
+        req: &TextLlmRequest,
+        opens_thinking: bool,
+    ) -> JsonMask<'_> {
+        let allow_open = self.allows_optional_reasoning_open(req, opens_thinking);
+        self.json_mask_with_optional_open(constraint, opens_thinking, allow_open)
+    }
+
+    fn json_mask_with_optional_open(
+        &self,
+        constraint: &Constraint,
+        reasoning: bool,
+        allow_open_reasoning: bool,
+    ) -> JsonMask<'_> {
         let close_marker = if self.model.qwen4().is_some() {
             Some("</think>")
         } else if self.architecture == Architecture::Gemma4 {
@@ -6193,16 +6113,25 @@ impl LlamaProvider {
         } else {
             None
         };
-        let end = close_marker
-            .and_then(|marker| self.tokenizer.encode(marker, false).ok())
-            .and_then(|ids| ids.first().map(|&id| id as i32));
-        JsonMask::for_constraint(
+        let single_token = |marker: &str| {
+            self.tokenizer
+                .encode(marker, false)
+                .ok()
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| ids.first().copied())
+        };
+        let end = close_marker.and_then(single_token).map(|id| id as i32);
+        let mut mask = JsonMask::for_constraint(
             constraint,
             self.constraint_table(),
             self.stop_tokens.iter().map(|&id| id as u32),
             reasoning,
         )
-        .ending_reasoning_at(end)
+        .ending_reasoning_at(end);
+        if allow_open_reasoning && self.architecture == Architecture::Gemma4 {
+            mask = mask.with_optional_open(single_token("<|channel>"), "thought\n");
+        }
+        mask
     }
 
     /// Build the reasoning segmenter for this model's markers, priming it if the prompt opened a
@@ -7633,11 +7562,10 @@ impl LlamaProvider {
         };
 
         // Structured-output constraint (story 7166): build a JSON mask over the cached decode table.
-        let constraint_starts_in_reasoning = opens_thinking;
         let mut json_mask = req
             .constraint
             .as_ref()
-            .map(|constraint| self.json_mask(constraint, constraint_starts_in_reasoning));
+            .map(|constraint| self.json_mask_for_request(constraint, req, opens_thinking));
 
         // Request `stop` strings (story 7349): a backend-neutral matcher over the decoded text.
         // Matching is in the detokenization seam below (not the token-id loop) because a stop string
@@ -9154,12 +9082,17 @@ impl LlamaProvider {
             | SpeculativeRoute::DraftModel { width }
             | SpeculativeRoute::BlockDraft { width } => {
                 let width = u64::try_from(width).ok()?;
-                let kv_position = geometry
-                    .layers
-                    .checked_mul(geometry.kv_heads)?
-                    .checked_mul(geometry.head_dim)?
-                    .checked_mul(geometry.element_bytes)?
-                    .checked_mul(2)?;
+                let kv_position = match self.model.workspace_contract() {
+                    MlxWorkspaceContract::Gemma4(config) => {
+                        gemma4_kv_layer_stats(config, geometry.element_bytes)?.0
+                    }
+                    _ => geometry
+                        .layers
+                        .checked_mul(geometry.kv_heads)?
+                        .checked_mul(geometry.head_dim)?
+                        .checked_mul(geometry.element_bytes)?
+                        .checked_mul(2)?,
+                };
                 let rows = geometry
                     .hidden_size
                     .checked_add(geometry.vocab_size)?
@@ -10242,6 +10175,7 @@ fn parse_token_ids(v: Option<&serde_json::Value>) -> Option<Vec<i32>> {
 enum MlxWorkspaceContract<'a> {
     Eager,
     Chunked,
+    Gemma4(&'a ModelConfig),
     Qwen35 {
         config: &'a Qwen35Config,
         prism: bool,
@@ -10668,6 +10602,7 @@ fn estimate_mlx_compressed_request_bytes(
             )?)
         }
         MlxWorkspaceContract::Eager
+        | MlxWorkspaceContract::Gemma4(..)
         | MlxWorkspaceContract::Qwen35 { .. }
         | MlxWorkspaceContract::Qwen4(..) => estimate_mlx_request_bytes(
             prompt_tokens,
@@ -10678,6 +10613,106 @@ fn estimate_mlx_compressed_request_bytes(
             contract,
         ),
     }
+}
+
+/// Exact per-position K/V cache statistics for a Gemma 4 [`ModelConfig`] at `element_bytes`,
+/// summing only non-KV-shared layers (`sliding_attention` + `full_attention`):
+/// `(kv_bytes_per_position, widest_layer_bytes_per_position, kv_layer_count)`.
+fn gemma4_kv_layer_stats(config: &ModelConfig, element_bytes: u64) -> Option<(u64, u64, u64)> {
+    let mut kv_per_pos = 0u64;
+    let mut widest_layer_per_pos = 0u64;
+    let mut kv_layers = 0u64;
+    for i in 0..config.num_layers {
+        if config.gemma4.as_deref().is_some_and(|g| g.is_kv_shared(i)) {
+            continue;
+        }
+        let la = config.layer_attention(i);
+        let layer_bytes = checked_product([
+            u64::try_from(la.num_kv_heads.max(0)).ok()?,
+            u64::try_from(la.head_dim.max(0)).ok()?,
+            element_bytes,
+            2,
+        ])?;
+        kv_per_pos = kv_per_pos.checked_add(layer_bytes)?;
+        widest_layer_per_pos = widest_layer_per_pos.max(layer_bytes);
+        kv_layers = kv_layers.checked_add(1)?;
+    }
+    Some((kv_per_pos, widest_layer_per_pos, kv_layers))
+}
+
+/// Peak single-tile attention transient across all Gemma 4 layer geometries (sliding + full).
+fn gemma4_attention_tile_bytes(
+    config: &ModelConfig,
+    prompt: u64,
+    query_heads: u64,
+    score_element_bytes: u64,
+) -> Option<u64> {
+    let mut peak = 0u64;
+    for i in 0..config.num_layers {
+        let la = config.layer_attention(i);
+        let tile = prefill_attention_tile_bytes(
+            prompt,
+            query_heads,
+            u64::try_from(la.num_kv_heads.max(0)).ok()?,
+            u64::try_from(la.head_dim.max(0)).ok()?,
+            score_element_bytes,
+        )?;
+        peak = peak.max(tile);
+    }
+    Some(peak)
+}
+
+/// Decoder workspace bytes for a Gemma 4 [`CausalLm`] on MLX:
+/// - Exact per-layer K/V bytes over non-KV-shared layers (sliding + full).
+/// - Routed/tiled SDPA attention transient (never quadratic eager `prompt^2 * heads * 12`).
+/// - Single-row `take_last` logits + one layer's live MLP/hidden activations.
+/// - One `[1, 1, prompt, prompt]` sliding-vision mask (host `f32` + device `dtype`) plus retained
+///   spliced embeddings when multimodal (`vision_workspace_bytes > 0`); ViT encoder workspace is
+///   freed before decoder prefill begins, so peak is `answering.max(vision_workspace_bytes)`.
+fn estimate_gemma4_decoder_bytes(
+    prompt_tokens: usize,
+    max_new_tokens: u32,
+    geometry: LlmMemoryGeometry,
+    vision_workspace_bytes: u64,
+    mtp_width: u32,
+    config: &ModelConfig,
+) -> Option<u64> {
+    let prompt = u64::try_from(prompt_tokens).ok()?;
+    let total = prompt.checked_add(u64::from(max_new_tokens))?;
+    let (kv_per_pos, _, _) = gemma4_kv_layer_stats(config, geometry.element_bytes)?;
+    let kv_bytes = kv_per_pos.checked_mul(total)?;
+    let attention = gemma4_attention_tile_bytes(
+        config,
+        prompt,
+        geometry.query_heads,
+        geometry.score_element_bytes,
+    )?;
+    let (sliding_mask, retained_embeds) = if vision_workspace_bytes > 0 {
+        let mask =
+            if config.gemma4.as_deref().is_some_and(|g| {
+                g.bidirectional == Some(crate::config::BidirectionalAttention::Vision)
+            }) {
+                prompt
+                    .checked_mul(prompt)?
+                    .checked_mul(4u64.checked_add(geometry.element_bytes)?)?
+            } else {
+                0
+            };
+        let embeds = checked_product([prompt, geometry.hidden_size, geometry.element_bytes])?;
+        (mask, embeds)
+    } else {
+        (0, 0)
+    };
+    let answering = core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+        prompt_tokens,
+        geometry,
+        sliding_mask.checked_add(retained_embeds)?,
+        mtp_width,
+        attention,
+        1,
+        kv_bytes,
+    )?;
+    Some(answering.max(vision_workspace_bytes))
 }
 
 /// Select the estimate matching the complete decoder execution graph. Generic fused attention uses
@@ -10723,24 +10758,51 @@ fn estimate_mlx_request_bytes(
             geometry,
             true,
         )?,
+        MlxWorkspaceContract::Gemma4(config) => {
+            let (kv_per_pos, _, _) = gemma4_kv_layer_stats(config, geometry.element_bytes)?;
+            mlx_runtime_request_bytes_with_kv_position(
+                prompt_tokens,
+                total,
+                u64::from(mtp_width),
+                prompt.min(SDPA_MAX_FUSED_QLEN as u64),
+                geometry,
+                kv_per_pos,
+                true,
+            )?
+        }
     };
     // Block growth (sc-20682 review): at each block growth the MLX dense cache holds every layer's
     // pre-growth buffer beside its successor until the evaluator releases it (a dense decode across
     // growth blocks peaked 1.30x the shared estimate). The generic runtime term already prices the
     // block padding itself, so it adds only those retired buffers; the hybrid's frozen probes price
     // neither, so it is charged the whole growth (padding and retired buffers).
-    let shape = geometry.kv_shape();
-    let final_kv = crate::kv_policy::dense_final_kv_bytes(shape, total)?;
-    let priced_kv = match contract {
-        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(..) => {
-            shape.dense_bytes(total)?
-        }
-        MlxWorkspaceContract::Eager | MlxWorkspaceContract::Chunked => {
+    let growth_extra = match contract {
+        MlxWorkspaceContract::Gemma4(config) => {
+            let (_, widest_layer_per_pos, kv_layers) =
+                gemma4_kv_layer_stats(config, geometry.element_bytes)?;
             let block = u64::try_from(crate::primitives::kv_cache::KV_BLOCK_TOKENS).ok()?;
-            shape.dense_bytes(round_up(total, block)?.max(block))?
+            let capacity = round_up(total, block)?.max(block);
+            widest_layer_per_pos
+                .checked_mul(capacity)?
+                .checked_mul(kv_layers.min(MLX_EVAL_BUFFER_WINDOW))?
+        }
+        _ => {
+            let shape = geometry.kv_shape();
+            let final_kv = crate::kv_policy::dense_final_kv_bytes(shape, total)?;
+            let priced_kv = match contract {
+                MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(..) => {
+                    shape.dense_bytes(total)?
+                }
+                MlxWorkspaceContract::Eager | MlxWorkspaceContract::Chunked => {
+                    let block = u64::try_from(crate::primitives::kv_cache::KV_BLOCK_TOKENS).ok()?;
+                    shape.dense_bytes(round_up(total, block)?.max(block))?
+                }
+                MlxWorkspaceContract::Gemma4(..) => unreachable!("handled above"),
+            };
+            final_kv.checked_sub(priced_kv)?
         }
     };
-    checked_sum([decoder, runtime, final_kv.checked_sub(priced_kv)?])
+    checked_sum([decoder, runtime, growth_extra])
 }
 
 /// The `phys_footprint` a request re-acquires from the Metal driver after the process has idled
@@ -10787,7 +10849,6 @@ fn mlx_runtime_request_bytes(
     geometry: LlmMemoryGeometry,
     dense_block_padding: bool,
 ) -> Option<u64> {
-    let prompt = u64::try_from(prompt_tokens).ok()?;
     let kv_position = checked_product([
         geometry.layers,
         geometry.kv_heads,
@@ -10795,6 +10856,27 @@ fn mlx_runtime_request_bytes(
         geometry.element_bytes,
         2,
     ])?;
+    mlx_runtime_request_bytes_with_kv_position(
+        prompt_tokens,
+        committed,
+        verify_width,
+        attention_rows,
+        geometry,
+        kv_position,
+        dense_block_padding,
+    )
+}
+
+fn mlx_runtime_request_bytes_with_kv_position(
+    prompt_tokens: usize,
+    committed: u64,
+    verify_width: u64,
+    attention_rows: u64,
+    geometry: LlmMemoryGeometry,
+    kv_position: u64,
+    dense_block_padding: bool,
+) -> Option<u64> {
+    let prompt = u64::try_from(prompt_tokens).ok()?;
     // Every allocated position past the committed ones: the verify width the step writes beyond
     // them and — on a dense block-allocated cache — the rest of their last block.
     let block_padding = if dense_block_padding {
@@ -10866,6 +10948,14 @@ fn estimate_mlx_decoder_bytes(
             geometry,
             vision_workspace_bytes,
             mtp_width,
+        ),
+        MlxWorkspaceContract::Gemma4(config) => estimate_gemma4_decoder_bytes(
+            prompt_tokens,
+            max_new_tokens,
+            geometry,
+            vision_workspace_bytes,
+            mtp_width,
+            config,
         ),
         MlxWorkspaceContract::Qwen35 { config, prism } => {
             let base = estimate_routed_request_bytes(

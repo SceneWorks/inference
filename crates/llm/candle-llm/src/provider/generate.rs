@@ -1460,11 +1460,10 @@ impl LlamaProvider {
             stop_tokens: self.stop_tokens.clone(),
         };
         // Structured-output constraint: build a JSON mask over the cached decode table.
-        let constraint_starts_in_reasoning = opens_thinking;
         let mut json_mask = req
             .constraint
             .as_ref()
-            .map(|constraint| self.json_mask(constraint, constraint_starts_in_reasoning));
+            .map(|constraint| self.json_mask_for_request(constraint, req, opens_thinking));
 
         let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
         let stop_active = !stop_matcher.is_empty();
@@ -3708,6 +3707,59 @@ impl LlamaProvider {
             .checked_add(max_single_vision_ws)
     }
 
+    /// Peak memory required for a left-padded Gemma 4 **assistant speculative** batch
+    /// ([`crate::decode::generate_gemma4_speculative_batch`]): adds the assistant step workspace,
+    /// the conservative physical KV width covering accumulated per-round verification gaps
+    /// (`physical_gen_cap = min(sum_i g_i, max_gen * (1 + draft_depth))`) plus one verify
+    /// overshoot (`draft_depth`), and the explicit full+sliding verify masks at peak width.
+    pub(super) fn gemma4_assistant_batch_required_bytes(
+        &self,
+        model: &CausalLm,
+        slots: &[(usize, u32, bool)],
+        max_single_vision_ws: u64,
+        draft_depth: u32,
+    ) -> Option<u64> {
+        let base = self.gemma4_batch_required_bytes(model, slots, max_single_vision_ws)?;
+        let n = u64::try_from(slots.len()).ok()?;
+        if n == 0 {
+            return Some(0);
+        }
+        let asst = self.gemma4_assistant.as_ref()?;
+        let mp = u64::try_from(slots.iter().map(|&(p, _, _)| p).max().unwrap_or(0)).ok()?;
+        let gens: Vec<u32> = slots.iter().map(|&(_, g, _)| g).collect();
+        let max_gen = u64::from(gens.iter().copied().max().unwrap_or(0));
+        let physical_gen_cap =
+            crate::decode::gemma4_batch::gemma4_speculative_batch_physical_gen_cap(
+                &gens,
+                draft_depth,
+            );
+        // `base` already prices `max_gen` generation KV positions per lane; charge the extra gap
+        // columns up to `physical_gen_cap` plus one verify overshoot (`draft_depth`).
+        let extra_kv_cols = physical_gen_cap
+            .saturating_sub(max_gen)
+            .checked_add(u64::from(draft_depth))?;
+        let per_pos = u64::try_from(model.kv_layout().bytes_per_position()).ok()?;
+        let extra_kv = n.checked_mul(extra_kv_cols)?.checked_mul(per_pos)?;
+
+        // Step B verify masks (`full_mask` + `sliding_mask` at `[N, 1, 1 + k, peak_width]`).
+        let dtype_bytes = model.compute_dtype().size_in_bytes() as u64;
+        let q_len = 1u64.checked_add(u64::from(draft_depth))?;
+        let peak_width = mp
+            .checked_add(physical_gen_cap)?
+            .checked_add(u64::from(draft_depth))?;
+        let verify_masks = n
+            .checked_mul(q_len)?
+            .checked_mul(peak_width)?
+            .checked_mul(4u64.checked_add(dtype_bytes)?)?
+            .checked_mul(2)?;
+
+        let asst_step =
+            n.checked_mul(crate::models::gemma4_assistant_request_bytes(&asst.model)?)?;
+        base.checked_add(asst_step)?
+            .checked_add(extra_kv)?
+            .checked_add(verify_masks)
+    }
+
     /// Left-padded batched generation for dense Gemma 4 (`Architecture::Gemma4`) handling mixed
     /// image/video+text and text-only prompts in one batch through
     /// [`crate::decode::generate_embeds_batch_with_cancels`].
@@ -3811,14 +3863,6 @@ impl LlamaProvider {
             if wave.len() < 2 {
                 continue;
             }
-            let asst_extra_bytes = |slots: &[(usize, u32, bool)], k: u32| -> Option<u64> {
-                let asst = self.gemma4_assistant.as_ref()?;
-                let n = u64::try_from(slots.len()).ok()?;
-                let step = crate::models::gemma4_assistant_request_bytes(&asst.model)?;
-                let per_pos = u64::try_from(model.kv_layout().bytes_per_position()).ok()?;
-                let verify_kv = n.checked_mul(u64::from(k))?.checked_mul(per_pos)?;
-                n.checked_mul(step)?.checked_add(verify_kv)
-            };
 
             let admit_wave = |cands: &[CandidateGemma4], with_asst: bool| -> Vec<CandidateGemma4> {
                 let mut out: Vec<CandidateGemma4> = Vec::new();
@@ -3834,14 +3878,6 @@ impl LlamaProvider {
                         .iter()
                         .map(|c| c.vision_ws)
                         .fold(cand.vision_ws, u64::max);
-                    let Ok(base_req) = self
-                        .gemma4_batch_required_bytes(model, &trial, trial_vis_ws)
-                        .ok_or_else(|| {
-                            CoreError::InvalidRequest("request memory estimate overflow".into())
-                        })
-                    else {
-                        continue;
-                    };
                     let required = if with_asst {
                         let k = out
                             .iter()
@@ -3849,15 +3885,22 @@ impl LlamaProvider {
                             .filter_map(|c| c.assistant_plan.map(|(d, _)| d))
                             .min()
                             .unwrap_or(1);
-                        let Some(extra) = asst_extra_bytes(&trial, k) else {
+                        let Some(req_bytes) = self.gemma4_assistant_batch_required_bytes(
+                            model,
+                            &trial,
+                            trial_vis_ws,
+                            k,
+                        ) else {
                             continue;
                         };
-                        let Some(sum) = base_req.checked_add(extra) else {
-                            continue;
-                        };
-                        sum
+                        req_bytes
                     } else {
-                        base_req
+                        let Some(req_bytes) =
+                            self.gemma4_batch_required_bytes(model, &trial, trial_vis_ws)
+                        else {
+                            continue;
+                        };
+                        req_bytes
                     };
                     if core_llm::admit_request_memory_with_geometry(
                         trial_mp,
@@ -4474,7 +4517,7 @@ impl LlamaProvider {
                 let req = &reqs[p.orig_index];
                 req.constraint
                     .as_ref()
-                    .map(|c| self.json_mask(c, p.opens_thinking))
+                    .map(|c| self.json_mask_for_request(c, req, p.opens_thinking))
             })
             .collect();
 

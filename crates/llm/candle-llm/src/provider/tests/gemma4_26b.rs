@@ -439,7 +439,7 @@ fn stacked_mlx_affine_experts_load_quantized_without_dequantizing() {
     let b = Tensor::zeros((2, 4, groups), DType::BF16, &dev).unwrap();
     candle_core::safetensors::save(
         &HashMap::from([
-            (key.to_string(), w),
+            (format!("{key}.weight"), w),
             (format!("{key}.scales"), s),
             (format!("{key}.biases"), b),
         ]),

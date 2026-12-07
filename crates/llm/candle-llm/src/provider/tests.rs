@@ -8730,3 +8730,102 @@ fn gemma4_provider_extracts_thinking_tool_calls_and_resists_user_spoofing() {
     let close_channel_id = provider.tokenizer.encode("<channel|>", false).unwrap()[0];
     assert!(mask.allowed()[close_channel_id as usize]);
 }
+
+#[test]
+fn gemma4_thinking_enabled_json_constraint_permits_thought_channel_and_direct_json() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        include_str!("../../../testdata/gemma4/tiny_31b/tokenizer.json"),
+    )
+    .unwrap();
+    let provider = gemma4_test_provider(dir.path());
+
+    // Normal user prompt (no preceding tool response) with thinking enabled + JSON constraint:
+    // template ends at `<|turn>model\n` so `opens_thinking == false`, yet thinking IS enabled.
+    let mut req =
+        core_llm::TextLlmRequest::new(vec![core_llm::Message::user("Return a JSON object")], 32);
+    req.thinking = core_llm::ThinkingMode::Enabled;
+    req.constraint = Some(core_llm::Constraint::Json);
+
+    let (prompt, _ids, opens_thinking) = provider
+        .render_request_with_segments(&req, &req.messages)
+        .unwrap();
+    assert!(prompt.ends_with("<|turn>model\n"));
+    assert!(!opens_thinking);
+    assert!(provider.allows_optional_reasoning_open(&req, opens_thinking));
+
+    let open_id = provider.tokenizer.encode("<|channel>", false).unwrap()[0];
+    let close_id = provider.tokenizer.encode("<channel|>", false).unwrap()[0];
+    let stop_id = provider.stop_tokens[0] as u32;
+
+    // 1. Model opens `<|channel>thought\n`, reasons, closes `<channel|>`, then emits valid JSON.
+    let mut mask =
+        provider.json_mask_for_request(req.constraint.as_ref().unwrap(), &req, opens_thinking);
+    assert!(
+        mask.allowed()[open_id as usize],
+        "Gemma 4 thinking-enabled JSON mask must allow <|channel> at token 0"
+    );
+    let reply_ids = provider
+        .tokenizer
+        .encode("<|channel>thought\nplan<channel|>{\"a\":1}", false)
+        .unwrap();
+    let halt = std::cell::Cell::new(false);
+    let mut pipeline = super::generate::TextPipeline::new(
+        &provider.tokenizer,
+        provider.thinking_segmenter(opens_thinking),
+        None,
+        core_llm::StopMatcher::new(Vec::new()),
+    );
+    for (step, &id) in reply_ids.iter().enumerate() {
+        assert!(
+            mask.allowed()[id as usize],
+            "token {id} at step {step} must be admitted by Gemma 4 thinking-enabled JSON mask"
+        );
+        mask.accept(id as i32);
+        pipeline.push(id, step, &halt, &mut |_| {});
+    }
+    assert!(
+        mask.allowed()[stop_id as usize],
+        "stop token must be allowed after complete JSON"
+    );
+    assert!(
+        !mask.allowed()[open_id as usize] && !mask.allowed()[close_id as usize],
+        "structural channel tokens must be forbidden inside/after JSON answer"
+    );
+    let (answer, thinking, _) = pipeline.finish(&halt, false, &mut |_| {});
+    assert_eq!(thinking, "plan");
+    assert_eq!(answer, "{\"a\":1}");
+
+    // 2. Model can also skip thinking and emit JSON directly from token 0.
+    let mut direct_mask =
+        provider.json_mask_for_request(req.constraint.as_ref().unwrap(), &req, opens_thinking);
+    let direct_ids = provider.tokenizer.encode("{\"ok\":true}", false).unwrap();
+    for (step, &id) in direct_ids.iter().enumerate() {
+        assert!(
+            direct_mask.allowed()[id as usize],
+            "direct JSON token {id} at step {step} must be admitted"
+        );
+        direct_mask.accept(id as i32);
+    }
+    assert!(direct_mask.allowed()[stop_id as usize]);
+    assert!(!direct_mask.allowed()[open_id as usize]);
+
+    // 3. Thinking disabled -> `<|channel>` must stay forbidden at token 0.
+    let mut disabled = req.clone();
+    disabled.thinking = core_llm::ThinkingMode::Disabled;
+    let (_p2, _ids2, opens_disabled) = provider
+        .render_request_with_segments(&disabled, &disabled.messages)
+        .unwrap();
+    assert!(!opens_disabled);
+    assert!(!provider.allows_optional_reasoning_open(&disabled, opens_disabled));
+    let mut mask_disabled = provider.json_mask_for_request(
+        disabled.constraint.as_ref().unwrap(),
+        &disabled,
+        opens_disabled,
+    );
+    assert!(
+        !mask_disabled.allowed()[open_id as usize],
+        "thinking-disabled Gemma 4 JSON mask must forbid <|channel>"
+    );
+}

@@ -32,6 +32,26 @@ fn is_plain_greedy(s: &SamplingParams) -> bool {
     s.temperature <= 0.0 && s.repetition_penalty == 1.0 && s.presence_penalty == 0.0
 }
 
+/// Provable tight upper bound on physical generation KV columns appended across all verify rounds
+/// of [`generate_gemma4_speculative_batch`] (excluding the transient `draft_depth` overshoot
+/// before the final `cache.truncate`).
+///
+/// In each round `r`, `max_kept_r = max_{active i} k_{i,r} <= sum_{active i} k_{i,r}`, so
+/// `sum_r max_kept_r <= sum_i g_i`. At the same time, every active lane advances by at least
+/// 1 token per round, so there are at most `max_i g_i` rounds of at most `1 + draft_depth`
+/// columns each: `sum_r max_kept_r <= max_gen * (1 + draft_depth)`.
+pub(crate) fn gemma4_speculative_batch_physical_gen_cap(
+    max_new_tokens: &[u32],
+    draft_depth: u32,
+) -> u64 {
+    let sum_g: u64 = max_new_tokens
+        .iter()
+        .fold(0u64, |acc, &g| acc.saturating_add(u64::from(g)));
+    let max_g: u64 = max_new_tokens.iter().copied().max().unwrap_or(0).into();
+    let round_cap = max_g.saturating_mul(1u64.saturating_add(u64::from(draft_depth)));
+    sum_g.min(round_cap)
+}
+
 /// Telemetry and outputs of [`generate_gemma4_speculative_batch`].
 #[derive(Clone, Debug)]
 pub struct BatchedGemma4SpeculativeOutcome {
@@ -183,14 +203,15 @@ pub fn generate_gemma4_speculative_batch(
     let mut embed_rows = Vec::with_capacity(b0);
     let mut prefill_positions = vec![0i32; b0 * max_prompt];
     let mut full_vals = vec![MASK_NEG; b0 * max_prompt * max_prompt];
-    let mut sliding_vals = vec![MASK_NEG; b0 * max_prompt * max_prompt];
     let mut pad_lens = Vec::with_capacity(b0);
+    let mut block_refs = Vec::with_capacity(b0);
 
     for (bi, &ri) in prefill_indices.iter().enumerate() {
         let er = &requests[ri];
         let p_len = er.request.prompt_ids.len();
         let pad = max_prompt - p_len;
         pad_lens.push(pad);
+        block_refs.push(er.block_ids.as_slice());
 
         let padded = if pad > 0 {
             let z = Tensor::zeros((pad, backbone_hidden), dtype, device)?;
@@ -214,21 +235,9 @@ pub fn generate_gemma4_speculative_batch(
             if q < pad {
                 // Keep diagonal unmasked for pad queries so softmax is never all -inf.
                 full_vals[row_off + q] = 0.0;
-                sliding_vals[row_off + q] = 0.0;
             } else {
-                let q_blk = er.block_ids[q - pad];
-                for k in pad..max_prompt {
-                    let causal = k <= q;
-                    if causal {
-                        full_vals[row_off + k] = 0.0;
-                    }
-                    let causal_sw = causal && ((q - k) as i64) < sliding_window;
-                    let same_vis = q_blk >= 0
-                        && q_blk == er.block_ids[k - pad]
-                        && ((q as isize - k as isize).unsigned_abs() as i64) < sliding_window;
-                    if causal_sw || same_vis {
-                        sliding_vals[row_off + k] = 0.0;
-                    }
+                for k in pad..=q {
+                    full_vals[row_off + k] = 0.0;
                 }
             }
         }
@@ -238,8 +247,9 @@ pub fn generate_gemma4_speculative_batch(
     let batched_embeds = Tensor::cat(&embed_refs, 0)?;
     let full_mask =
         Tensor::from_vec(full_vals, (b0, 1, max_prompt, max_prompt), device)?.to_dtype(dtype)?;
-    let sliding_mask =
-        Tensor::from_vec(sliding_vals, (b0, 1, max_prompt, max_prompt), device)?.to_dtype(dtype)?;
+    // Reuse the shared Gemma 4 sliding-vision mask (same rule as `decode/batch.rs`): returns
+    // `None` for text-only batches so no redundant `[B, 1, mp, mp]` sliding mask is allocated.
+    let sliding_mask = target.gemma4_sliding_mask(&block_refs, &pad_lens, max_prompt)?;
     let tables = target.rope_tables(&prefill_positions, b0 as i32, max_prompt as i32)?;
 
     let mut cache: ContiguousKvCache = target.new_cache();
@@ -249,7 +259,7 @@ pub fn generate_gemma4_speculative_batch(
             &mut cache,
             &tables,
             AttnMask::Additive(&full_mask),
-            Some(&sliding_mask),
+            sliding_mask.as_ref(),
             true,
         )?;
     let prefill_hidden = prefill_hidden_opt.ok_or_else(|| {
@@ -774,5 +784,160 @@ fn finish_outcome(
         },
         speculative,
         draft_depth,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::{DType, Device};
+
+    /// Simulate the exact physical KV width evolution of `generate_gemma4_speculative_batch`
+    /// under an arbitrary per-round acceptance schedule `(round, lane) -> accepted_drafts` and
+    /// return `(final_gen_cols, peak_verify_gen_cols)`.
+    fn simulate_physical_gen_cols(
+        max_new_tokens: &[u32],
+        draft_depth: usize,
+        mut accepted_for: impl FnMut(usize, usize, usize) -> usize,
+    ) -> (u64, u64) {
+        let mut remaining: Vec<usize> = max_new_tokens
+            .iter()
+            .filter_map(|&g| (g > 1).then_some((g - 1) as usize))
+            .collect();
+        let mut cache_gen_cols = 0u64;
+        let mut peak_verify_cols = 0u64;
+        let mut round = 0usize;
+        while !remaining.is_empty() {
+            let caps: Vec<usize> = remaining
+                .iter()
+                .map(|&rem| draft_depth.min(rem.saturating_sub(1)))
+                .collect();
+            let k_step = caps.iter().copied().max().unwrap_or(0);
+            let q_len = 1 + k_step;
+            peak_verify_cols = peak_verify_cols.max(cache_gen_cols + q_len as u64);
+
+            let mut max_kept = 1usize;
+            let mut next_rem = Vec::with_capacity(remaining.len());
+            for (lane_idx, (&rem, &cap)) in remaining.iter().zip(&caps).enumerate() {
+                let acc = accepted_for(round, lane_idx, cap).min(cap);
+                let kept = 1 + acc;
+                max_kept = max_kept.max(kept);
+                let produced = kept.min(rem);
+                if rem > produced {
+                    next_rem.push(rem - produced);
+                }
+            }
+            cache_gen_cols += max_kept as u64;
+            remaining = next_rem;
+            round += 1;
+        }
+        (cache_gen_cols, peak_verify_cols)
+    }
+
+    #[test]
+    fn gemma4_batch_long_vision_span_matches_shared_sliding_vision_mask() {
+        // Vision span of length 6 strictly exceeds `sliding_window = 3` (mirrors 1120 soft tokens
+        // vs 1024 sliding window on 31B/26B). Future tokens in the same vision block must remain
+        // unmasked (`0.0`), while past tokens strictly older than `sliding_window` stay masked.
+        let r0 = [-1, 0, 0, 0, 0, 0, 0, -1];
+        let r1 = [-1, -1];
+        let mask = crate::models::llama::build_gemma4_sliding_vision_mask(
+            &[&r0, &r1],
+            &[0, 6],
+            8,
+            3,
+            DType::F32,
+            &Device::Cpu,
+        )
+        .unwrap();
+        let flat = mask.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let at = |b: usize, q: usize, k: usize| flat[(b * 8 + q) * 8 + k];
+
+        // Query at start of vision span (`q = 1`) attends all future tokens `k = 2..=6` in the
+        // same vision block, including `k = 4, 5, 6` where `k - q >= sliding_window (3)`.
+        for k in 0..=6 {
+            assert_eq!(at(0, 1, k), 0.0, "q=1 must see k={k} in same vision block");
+        }
+        assert!(at(0, 1, 7) < -1e20, "q=1 must not see text after vision");
+
+        // Query at end of vision span (`q = 6`) obeys the causal lower bound `k > q - window`:
+        // masks `k = 0..=3`, allows `k = 4, 5, 6`.
+        for k in 0..=3 {
+            assert!(at(0, 6, k) < -1e20, "q=6 must mask k={k} outside window");
+        }
+        for k in 4..=6 {
+            assert_eq!(at(0, 6, k), 0.0, "q=6 must see k={k} inside window");
+        }
+
+        // Text-only rows report `has_gemma4_vision_blocks == false` so `CausalLm::gemma4_sliding_mask`
+        // skips allocating a redundant `[B, 1, mp, mp]` prefill sliding mask.
+        assert!(!crate::models::llama::has_gemma4_vision_blocks(&r1));
+        assert!(crate::models::llama::has_gemma4_vision_blocks(&r0));
+    }
+
+    #[test]
+    fn gemma4_speculative_batch_physical_gen_cap_covers_alternating_acceptance_gaps() {
+        // Depth = 3, 2 lanes alternating full accept (kept=4) and zero accept (kept=1):
+        // physical width grows past `max_gen = 20` due to permanent invalid gaps, yet stays
+        // strictly within `physical_gen_cap` (final) and `physical_gen_cap + depth` (peak verify).
+        let gens_2 = [20u32, 20u32];
+        let depth = 3u32;
+        let cap_2 = gemma4_speculative_batch_physical_gen_cap(&gens_2, depth);
+        assert_eq!(cap_2, 40);
+        let (final_2, peak_2) =
+            simulate_physical_gen_cols(&gens_2, depth as usize, |round, lane, cap| {
+                if round % 2 == lane % 2 {
+                    cap
+                } else {
+                    0
+                }
+            });
+        assert!(
+            final_2 > 20,
+            "alternating gaps must exceed single-lane max_gen=20 (got {final_2})"
+        );
+        assert!(
+            final_2 <= cap_2,
+            "final physical gen cols {final_2} exceeded cap {cap_2}"
+        );
+        assert!(
+            peak_2 <= cap_2 + u64::from(depth),
+            "peak verify gen cols {peak_2} exceeded cap+depth {}",
+            cap_2 + u64::from(depth)
+        );
+
+        // 8 lanes with `g = 16`, `depth = 3`: `round_cap = 16 * 4 = 64 < sum_g = 128`.
+        let gens_8 = [16u32; 8];
+        let cap_8 = gemma4_speculative_batch_physical_gen_cap(&gens_8, depth);
+        assert_eq!(cap_8, 64);
+        let (final_8, peak_8) =
+            simulate_physical_gen_cols(&gens_8, depth as usize, |round, lane, cap| {
+                if round % 8 == lane % 8 {
+                    cap
+                } else {
+                    0
+                }
+            });
+        assert!(final_8 > 16 && final_8 <= cap_8);
+        assert!(peak_8 <= cap_8 + u64::from(depth));
+
+        // Heterogeneous lengths `[5, 12, 30]`, `depth = 4`: `sum_g = 47 < 30 * 5 = 150`.
+        let gens_het = [5u32, 12u32, 30u32];
+        let cap_het = gemma4_speculative_batch_physical_gen_cap(&gens_het, 4);
+        assert_eq!(cap_het, 47);
+        let (final_het, peak_het) =
+            simulate_physical_gen_cols(
+                &gens_het,
+                4,
+                |round, lane, cap| {
+                    if (round + lane) % 3 == 0 {
+                        cap
+                    } else {
+                        0
+                    }
+                },
+            );
+        assert!(final_het <= cap_het);
+        assert!(peak_het <= cap_het + 4);
     }
 }

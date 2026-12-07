@@ -1,23 +1,15 @@
 //! The JSON-constraint adapter for [`LlamaProvider`](super::LlamaProvider)'s decode (sc-27302): a
-//! `core_llm::JsonConstraint` behind the engine's constraint-mask seams.
+//! `core_llm::ReasoningJsonMask` behind the engine's constraint-mask seams.
 
 use std::borrow::Cow;
 
+use core_llm::ReasoningJsonMask;
+
 use super::*;
 
-/// Adapts a `core_llm::JsonConstraint` to the engine's [`ConstraintMask`] decode seam.
+/// Adapts a `core_llm::ReasoningJsonMask` to the engine's [`ConstraintMask`] decode seam.
 pub(super) struct JsonMask<'a> {
-    inner: JsonConstraint<'a>,
-    table: &'a ConstraintDecodeTable,
-    stop_ids: Vec<u32>,
-    accepted: Vec<i32>,
-    initial_reasoning: bool,
-    reasoning: bool,
-    reasoning_tail: String,
-    /// The only token that ends the reasoning, when its text alone does not.
-    close: Option<u32>,
-    allow: Vec<bool>,
-    allow_packed: Vec<u32>,
+    inner: ReasoningJsonMask<'a>,
 }
 
 impl<'a> JsonMask<'a> {
@@ -37,72 +29,30 @@ impl<'a> JsonMask<'a> {
         stop_ids: impl IntoIterator<Item = u32>,
         reasoning: bool,
     ) -> Self {
-        let stop_ids = stop_ids.into_iter().collect::<Vec<_>>();
         Self {
-            inner: JsonConstraint::for_constraint(constraint, table, stop_ids.iter().copied()),
-            table,
-            stop_ids,
-            accepted: Vec::new(),
-            initial_reasoning: reasoning,
-            reasoning,
-            reasoning_tail: String::new(),
-            close: None,
-            allow: vec![false; table.pieces.len()],
-            allow_packed: vec![0u32; table.pieces.len().div_ceil(32)],
+            inner: ReasoningJsonMask::for_constraint(constraint, table, stop_ids, reasoning),
         }
     }
 
     /// Let only the token `close`, if one is given, end the reasoning, and not text that spells it.
     pub(super) fn closed_by(self, close: Option<u32>) -> Self {
-        Self { close, ..self }
-    }
-
-    pub(super) fn accept_reasoning_piece(&mut self, piece: &str) {
-        self.reasoning_tail.push_str(piece);
-        if let Some(end) = self.reasoning_tail.find("</think>") {
-            let answer = self.reasoning_tail[end + "</think>".len()..].to_string();
-            self.reasoning = false;
-            self.reasoning_tail.clear();
-            let accepted = self.inner.accept_text(&answer);
-            debug_assert!(accepted);
-            return;
-        }
-        let keep = (1.."</think>".len())
-            .rev()
-            .find(|&n| self.reasoning_tail.ends_with(&"</think>"[..n]))
-            .unwrap_or(0);
-        if self.reasoning_tail.len() > keep {
-            self.reasoning_tail
-                .drain(..self.reasoning_tail.len() - keep);
+        Self {
+            inner: self.inner.closed_by(close),
         }
     }
 
-    fn fill_reasoning_allow(&mut self) {
-        for (id, slot) in self.allow.iter_mut().enumerate() {
-            if self.stop_ids.contains(&(id as u32)) {
-                *slot = false;
-                continue;
-            }
-            if self.close.is_some() {
-                *slot = true;
-                continue;
-            }
-            let mut candidate = self.reasoning_tail.clone();
-            candidate.push_str(&self.table.pieces[id]);
-            *slot = candidate
-                .find("</think>")
-                .is_none_or(|end| self.inner.allows_text(&candidate[end + "</think>".len()..]));
+    /// Allow opening a reasoning block at token 0 via `open` + `suffix` (e.g. Gemma 4
+    /// `<|channel>` + `"thought\n"`) before applying the JSON constraint.
+    pub(super) fn with_optional_open(self, open: Option<u32>, suffix: &'static str) -> Self {
+        Self {
+            inner: self.inner.with_optional_open(open, suffix),
         }
     }
 }
 
 impl ConstraintMask for JsonMask<'_> {
     fn allowed(&mut self) -> &[bool] {
-        if !self.reasoning {
-            return self.inner.allowed();
-        }
-        self.fill_reasoning_allow();
-        &self.allow
+        self.inner.allowed()
     }
 
     fn allowed_packed(&mut self, vocab: usize) -> Cow<'_, [u32]> {
@@ -110,84 +60,25 @@ impl ConstraintMask for JsonMask<'_> {
     }
 
     fn allowed_packed_cached(&mut self, vocab: usize) -> (Cow<'_, [u32]>, Option<u64>, bool) {
-        let need_words = vocab.div_ceil(32);
-        if !self.reasoning {
-            let table_vocab = self.table.pieces.len();
-            let (packed, mask_id, inner_any) = self.inner.allowed_packed_with_id();
-            if vocab == table_vocab {
-                return (Cow::Borrowed(packed), Some(mask_id), inner_any);
-            }
-            self.allow_packed.clear();
-            let copy_words = packed.len().min(need_words);
-            self.allow_packed.extend_from_slice(&packed[..copy_words]);
-            if self.allow_packed.len() < need_words {
-                self.allow_packed.resize(need_words, 0);
-            }
-            let rem = vocab % 32;
-            if rem > 0 {
-                if let Some(last) = self.allow_packed.last_mut() {
-                    *last &= (1u32 << rem) - 1;
-                }
-            }
-            let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
-            return (Cow::Borrowed(&self.allow_packed), Some(mask_id), any);
-        }
-        self.fill_reasoning_allow();
-        let len = vocab.min(self.allow.len());
-        core_llm::pack_allow_mask_into(&self.allow[..len], &mut self.allow_packed);
-        if self.allow_packed.len() < need_words {
-            self.allow_packed.resize(need_words, 0);
-        }
-        let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
-        (Cow::Borrowed(&self.allow_packed), None, any)
+        self.inner.allowed_packed_cached(vocab)
     }
 
     fn accept(&mut self, token: i32) {
-        if self.reasoning && self.close.is_some() {
-            self.reasoning = self.close != Some(token as u32);
-        } else if self.reasoning {
-            let piece = self
-                .table
-                .pieces
-                .get(token as usize)
-                .cloned()
-                .unwrap_or_default();
-            self.accept_reasoning_piece(&piece);
-        } else {
-            self.inner.accept(token as u32);
-        }
-        self.accepted.push(token);
+        self.inner.accept(token);
     }
 }
 
 impl RewindableConstraintMask for JsonMask<'_> {
     fn checkpoint(&self) -> usize {
-        self.accepted.len()
+        self.inner.checkpoint()
     }
 
     fn rewind(&mut self, checkpoint: usize) {
-        if checkpoint == self.accepted.len() {
-            return;
-        }
-        self.accepted.truncate(checkpoint);
-        // Back to the document start; the inner constraint keeps the masks it has computed.
-        self.inner.restart();
-        self.reasoning_tail.clear();
-        self.reasoning = self.initial_reasoning;
-        // Replay committed tokens to restore both the reasoning phase and JSON grammar.
-        let accepted = self.accepted.clone();
-        for token in accepted {
-            self.accept(token);
-        }
-        self.accepted.truncate(checkpoint);
+        self.inner.rewind(checkpoint);
     }
 
     fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
-        if self.reasoning {
-            Vec::new()
-        } else {
-            self.inner.forced_tokens(max_len)
-        }
+        self.inner.forced_tokens(max_len)
     }
 }
 

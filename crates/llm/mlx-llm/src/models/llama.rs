@@ -2074,7 +2074,7 @@ impl CausalLm {
 
     /// Batched masked prefill / decode over precomputed `input_embeds` `[batch, seq, hidden]`
     /// with per-sequence RoPE `positions` and separate `full_attention` / `sliding_attention`
-    /// additive masks (both using [`MaskNarrowing::Explicit`] so `LlamaAttention::windowed` keeps
+    /// additive masks (both using `MaskNarrowing::Explicit` so `LlamaAttention::windowed` keeps
     /// `sliding_mask` verbatim).
     pub fn decode_logits_from_embeds_masked_split(
         &self,

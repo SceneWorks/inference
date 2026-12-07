@@ -3931,26 +3931,6 @@ pub(crate) fn stacked_expert_projections(
             return Ok(projections);
         }
     }
-    let raw = if let Some(t) = w.encoded_dense(key, dtype, Some(device))? {
-        t
-    } else {
-        w.require(key)?.clone()
-    };
-    if is_ggml_block_tensor(&raw) {
-        let (blocks, bytes) = (raw.dim(2)?, raw.dim(3)?);
-        let matrix = raw.reshape((experts * full_rows, blocks, bytes))?;
-        let mode_fmt = (quant_mode == QuantizedMode::Dequant)
-            .then(|| format.and_then(ProjectionFormat::ggml))
-            .flatten()
-            .map(|q| ProjectionFormat::Ggml(q.with_dequantized_forward()));
-        return Projection::load_stored_block_parts(
-            key,
-            &matrix,
-            experts * parts,
-            mode_fmt.as_ref().or(format),
-            device,
-        );
-    }
     let stem = key.strip_suffix(".weight").unwrap_or(key);
     let scales_key = format!("{stem}.scales");
     if w.contains(&scales_key) {
@@ -3960,6 +3940,12 @@ pub(crate) fn stacked_expert_projections(
                  are quantized from a dense snapshot"
             )));
         }
+        let weight_key = format!("{stem}.weight");
+        let raw = if w.contains(&weight_key) {
+            w.require(&weight_key)?
+        } else {
+            w.require(key)?
+        };
         let scales = w.require(&scales_key)?;
         let biases = w.require(&format!("{stem}.biases"))?;
         for expert in 0..experts {
@@ -3997,6 +3983,26 @@ pub(crate) fn stacked_expert_projections(
             }
         }
         return Ok(projections);
+    }
+    let raw = if let Some(t) = w.encoded_dense(key, dtype, Some(device))? {
+        t
+    } else {
+        w.require(key)?.clone()
+    };
+    if is_ggml_block_tensor(&raw) {
+        let (blocks, bytes) = (raw.dim(2)?, raw.dim(3)?);
+        let matrix = raw.reshape((experts * full_rows, blocks, bytes))?;
+        let mode_fmt = (quant_mode == QuantizedMode::Dequant)
+            .then(|| format.and_then(ProjectionFormat::ggml))
+            .flatten()
+            .map(|q| ProjectionFormat::Ggml(q.with_dequantized_forward()));
+        return Projection::load_stored_block_parts(
+            key,
+            &matrix,
+            experts * parts,
+            mode_fmt.as_ref().or(format),
+            device,
+        );
     }
     let stack = raw.to_device(device)?.to_dtype(dtype)?;
     if stack.dims() != [experts, full_rows, cols] {

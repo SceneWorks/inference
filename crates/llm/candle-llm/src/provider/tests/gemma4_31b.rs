@@ -4161,3 +4161,100 @@ fn gemma4_31b_bf16_request_workspace_pricing_fits_under_35_gib_and_covers_alloca
     assert!(priced_shared > shared_kv);
     assert!(priced_shared < priced_plain);
 }
+
+#[test]
+fn gemma4_assistant_batch_admission_prices_gaps_and_matches_shared_sliding_mask() {
+    let mut spec = LoadSpec::dense(gemma4_testdata("tiny_31b").to_string_lossy().into_owned());
+    spec.draft_source = Some(
+        gemma4_testdata("tiny_31b_assistant")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let provider = LlamaProvider::load(&spec).unwrap();
+    let Decoder::Causal(target) = &provider.model else {
+        panic!("expected CausalLm");
+    };
+    let asst = &provider
+        .gemma4_assistant
+        .as_ref()
+        .expect("assistant loaded")
+        .model;
+
+    // 1. Text-only batch: `target.gemma4_sliding_mask` returns `None`, so prefill allocates only
+    //    `full_mask` (1x `[N, 1, mp, mp]`); multimodal batch returns `Some(mask)` (2x).
+    let text_r0 = vec![-1i32; 16];
+    let text_r1 = vec![-1i32; 10];
+    assert!(
+        target
+            .gemma4_sliding_mask(&[&text_r0, &text_r1], &[0, 6], 16)
+            .unwrap()
+            .is_none(),
+        "text-only batch must not allocate an explicit prefill sliding mask"
+    );
+
+    // Vision span longer than `tiny_31b`'s sliding_window (32): `gemma4_sliding_mask` allows
+    // future tokens in the same vision block past `q + sliding_window`.
+    let window = target
+        .config()
+        .gemma4
+        .as_deref()
+        .and_then(|g| g.sliding.sliding_window)
+        .unwrap() as usize;
+    let span = window + 6;
+    let mut vis_r0 = vec![0i32; span + 2];
+    vis_r0[0] = -1;
+    vis_r0[span + 1] = -1;
+    let vis_mask = target
+        .gemma4_sliding_mask(
+            &[&vis_r0, &text_r1],
+            &[0, vis_r0.len() - text_r1.len()],
+            vis_r0.len(),
+        )
+        .unwrap()
+        .expect("multimodal batch must build shared sliding-vision mask");
+    let flat = vis_mask
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let s = vis_r0.len();
+    // q = 1 (first token of vision block) must see k = 1 + window + 2 (still inside same block).
+    assert_eq!(flat[s + (1 + window + 2)], 0.0);
+    // q = span (last token of vision block) must still mask k = 1 (beyond causal lower bound).
+    assert!(flat[span * s + 1] < -1e20);
+
+    // 2. Assistant batch admission prices accumulated verification gaps (`physical_gen_cap`) +
+    //    verify overshoot + Step B verify masks + assistant step workspace.
+    let slots_text = [(16usize, 20u32, false), (10usize, 20u32, false)];
+    let slots_media = [(16usize, 20u32, true), (10usize, 20u32, false)];
+    let depth = 3u32;
+    let plain_text = provider
+        .gemma4_batch_required_bytes(target, &slots_text, 0)
+        .unwrap();
+    let asst_text = provider
+        .gemma4_assistant_batch_required_bytes(target, &slots_text, 0, depth)
+        .unwrap();
+    let asst_media = provider
+        .gemma4_assistant_batch_required_bytes(target, &slots_media, 0, depth)
+        .unwrap();
+
+    let per_pos = target.kv_layout().bytes_per_position() as u64;
+    let dtype_bytes = target.compute_dtype().size_in_bytes() as u64;
+    let prefill_mask_bytes = 2u64 * 16 * 16 * (4 + dtype_bytes);
+    assert_eq!(
+        asst_media - asst_text,
+        prefill_mask_bytes,
+        "multimodal assistant batch must add exactly one prefill sliding mask over text-only"
+    );
+
+    // `physical_gen_cap = min(20+20, 20*(1+3)) = 40`, so extra KV columns beyond `max_gen = 20`
+    // are `(40 - 20) + depth(3) = 23` per lane, strictly more than `depth(3)` alone.
+    let gap_plus_overshoot_kv = 2u64 * (20 + u64::from(depth)) * per_pos;
+    let asst_step = 2u64 * crate::models::gemma4_assistant_request_bytes(asst).unwrap();
+    assert!(
+        asst_text >= plain_text + gap_plus_overshoot_kv + asst_step,
+        "asst_text={asst_text} must cover plain ({plain_text}) + gap/overshoot KV ({gap_plus_overshoot_kv}) + assistant step ({asst_step})"
+    );
+}

@@ -14,9 +14,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::message::{merged_frame_timestamps, Content, Message, Role};
 use crate::request::ReasoningEffort;
-use crate::template::{
-    format_python_f64, is_python_space, ChatTemplate, PromptSegment, RenderOptions,
-};
+use crate::template::{ChatTemplate, PromptSegment, RenderOptions};
 use crate::tokenizer::Tokenizer;
 use crate::tool::{ToolCall, ToolSpec};
 
@@ -199,20 +197,30 @@ impl Prompt {
         temporal_patch_size: usize,
     ) -> Result<()> {
         self.control("<think>");
-        self.data(reasoning.unwrap_or_default().trim_matches(is_python_space));
+        self.data(
+            reasoning
+                .unwrap_or_default()
+                .trim_matches(crate::template::is_python_space),
+        );
         self.control("</think>");
 
         let mut answer = Prompt(Vec::new());
         answer.content(&message.content, temporal_patch_size)?;
         let mut answer = answer.0;
         for segment in answer.iter_mut().take_while(|s| !s.control) {
-            segment.text = segment.text.trim_start_matches(is_python_space).to_owned();
+            segment.text = segment
+                .text
+                .trim_start_matches(crate::template::is_python_space)
+                .to_owned();
             if !segment.text.is_empty() {
                 break;
             }
         }
         for segment in answer.iter_mut().rev().take_while(|s| !s.control) {
-            segment.text = segment.text.trim_end_matches(is_python_space).to_owned();
+            segment.text = segment
+                .text
+                .trim_end_matches(crate::template::is_python_space)
+                .to_owned();
             if !segment.text.is_empty() {
                 break;
             }
@@ -305,7 +313,7 @@ impl serde_json::ser::Formatter for PythonJson {
     /// `repr(float)`: the shortest digits that round-trip, in exponent form outside `1e-4..1e16`.
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
         let mut s = String::new();
-        format_python_f64(&mut s, value);
+        crate::template::format_python_f64(&mut s, value);
         writer.write_all(s.as_bytes())
     }
 }

@@ -137,7 +137,7 @@ pub use capabilities::{
 };
 pub use constraint::{
     mask_has_any_allowed, pack_allow_mask, pack_allow_mask_into, Constraint, ConstraintDecodeTable,
-    ConstraintKind, JsonConstraint, JsonState,
+    ConstraintKind, JsonConstraint, JsonState, ReasoningJsonMask,
 };
 pub use defaults::{speculative_default, DecodeBackend, DecodeDefaults, RecommendedDepths};
 pub use detok::IncrementalDetok;
