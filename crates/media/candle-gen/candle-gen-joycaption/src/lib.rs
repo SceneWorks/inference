@@ -105,6 +105,8 @@ pub fn load_joycaption(spec: &LoadSpec) -> Result<JoyCaptioner> {
                     reg.load_for_model_with(
                         &CoreLoadSpec {
                             source: root.to_string_lossy().into_owned(),
+                            offload_policy: spec.offload_policy,
+                            layer_residency: spec.offload_policy,
                             ..CoreLoadSpec::default()
                         },
                         &ModelRequirements::default().with_vision(),
