@@ -1457,9 +1457,9 @@ version = "0.0.0"
 dependencies = [
  "half",
  "libc",
- "memmap2",
  "minijinja",
  "minijinja-contrib",
+ "regex",
  "sceneworks-load-progress",
  "serde",
  "serde_json",
@@ -2894,6 +2894,7 @@ dependencies = [
  "mlx-gen-perceptual",
  "mlx-llm",
  "pmetal-mlx-rs",
+ "safetensors 0.4.5",
  "sceneworks-gen-core-ltx",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-train",
@@ -4135,6 +4136,7 @@ dependencies = [
  "sceneworks-gen-core-tokenizer",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokenizers 0.21.4",
 ]

@@ -1903,14 +1903,10 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
     core_llm::effective_memory_budget(capacity, load_memory_budget()?)
 }
 
-/// Pre-allocation contract validation for `LoadSpec::adapter` (SW-7292 / SW-F382).
-///
-/// Runs before any checkpoint weight or device tensor allocation:
-/// 1. Refuses quantized load specs (`CoreError::Unsupported`).
-/// 2. Refuses non-Qwen3.5/3.8 architectures (GGUF, Llama/CausalLm, Prism, SenseNova-Loop, MoE,
-///    packed/quantized checkpoints) with `CoreError::Unsupported`.
-/// 3. Validates the PEFT LoRA adapter config, complete projection mapping, headers, and SHA-256
-///    digests via [`core_llm::adapter::validate_qwen_adapter_load`].
+/// Validates the adapter and its base before allocating model tensors. Qwen4 accepts
+/// dense weights and Candle's prepared GGML tiers. Dense Qwen3.5/3.8 keeps its original
+/// architecture and weight-format restrictions. Shared validation authenticates the
+/// PEFT configuration, projection headers and checkpoint identity.
 pub(super) fn validated_adapter_for_load(
     spec: &LoadSpec,
 ) -> CoreResult<Option<core_llm::ValidatedLlmAdapter>> {
@@ -1926,6 +1922,22 @@ pub(super) fn validated_adapter_for_load(
     }
     if source.is_dir() {
         if let Some(cfg) = read_json(source, "config.json") {
+            if is_qwen4(&cfg) {
+                if let Some(quantization) = cfg
+                    .get("quantization")
+                    .or_else(|| cfg.pointer("/text_config/quantization"))
+                    .filter(|block| !block.is_null())
+                {
+                    if quantization.get("storage").and_then(Value::as_str)
+                        != Some(crate::prepare::GGML_STORAGE)
+                    {
+                        return Err(CoreError::Unsupported(
+                            "Candle Qwen4 LoRA requires a dense or prepared GGML base".into(),
+                        ));
+                    }
+                }
+                return core_llm::adapter::validate_qwen_adapter_load(spec);
+            }
             let root_model_type = cfg.get("model_type").and_then(Value::as_str).map(str::trim);
             let text_model_type = cfg
                 .pointer("/text_config/model_type")
@@ -2017,7 +2029,20 @@ pub(super) fn adapter_load_memory_bytes(
             };
             let elems = (p.rank as u64)
                 .checked_mul((p.in_features as u64).checked_add(p.out_features as u64)?)?;
-            acc.checked_add(elems.checked_mul(dtype_bytes)?)
+            let routed = p.projection.is_expert_parameter();
+            let experts = if routed {
+                validated.geometry.num_experts as u64
+            } else {
+                1
+            };
+            let factors = elems.checked_mul(experts)?.checked_mul(dtype_bytes)?;
+            // IndexedExperts retains one device address per expert per factor.
+            let tables = if cuda && routed {
+                experts.checked_mul(16)?
+            } else {
+                0
+            };
+            acc.checked_add(factors)?.checked_add(tables)
         })
         .ok_or_else(overflow)?;
     let host_bytes = if cuda {

@@ -29,8 +29,7 @@ use crate::primitives::projection::Projection;
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
 
-/// Tokens one forward of a long prompt covers. The streams are `count` times as wide as the hidden
-/// state, so a prompt runs in pieces and only its cache grows with its length.
+/// Maximum vectorized prefill width and the interval at which Qwen4 releases freed MLX buffers.
 pub(crate) const PREFILL_TOKENS: i32 = 2048;
 
 /// [`PREFILL_TOKENS`] for a request short of memory or running sequential residency
@@ -135,12 +134,17 @@ pub(crate) fn small_prefill_tokens() -> Option<i32> {
     SmallPieces::active().then(prefill_tokens)
 }
 
-/// The pieces a prompt of `s` tokens runs in.
+/// The pieces a prompt of `s` tokens runs in, using the active [`prefill_tokens`] chunk size.
 pub(crate) fn prefill_pieces(s: i32) -> impl Iterator<Item = Range<i32>> {
-    let chunk = prefill_tokens();
+    prefill_pieces_with_width(s, prefill_tokens())
+}
+
+/// The pieces a prompt of `s` tokens runs in, with an explicit chunk `width`.
+pub(super) fn prefill_pieces_with_width(s: i32, width: i32) -> impl Iterator<Item = Range<i32>> {
+    let width = width.max(1);
     (0..s)
-        .step_by(chunk as usize)
-        .map(move |start| start..(start + chunk).min(s))
+        .step_by(width as usize)
+        .map(move |start| start..(start + width).min(s))
 }
 
 /// Before the next of those pieces: return what the finished one left in MLX's buffer cache, and stop
@@ -150,6 +154,15 @@ pub(crate) fn prefill_pieces(s: i32) -> impl Iterator<Item = Range<i32>> {
 /// reuses a freed buffer only for about its own size. Kept, they add up over a long prompt.
 pub(crate) fn between_pieces() -> Result<()> {
     mlx_rs::memory::clear_cache();
+    crate::decode::cancel::check_prefill()
+}
+
+/// Stop a cancelled prefill between forwards. Release freed MLX buffers every
+/// [`prefill_tokens`] tokens as sparse attention's working set grows with the context.
+pub(super) fn between_prefill_rows(end: i32) -> Result<()> {
+    if end % prefill_tokens() == 0 {
+        mlx_rs::memory::clear_cache();
+    }
     crate::decode::cancel::check_prefill()
 }
 
@@ -387,10 +400,10 @@ impl Lookup {
             rows.extend(self.hasher.rows(&mut history, new));
         }
         let part = step_profile::part("table: read");
-        let values = self
-            .table
-            .read(&rows)
-            .map_err(|e| Error::Msg(e.to_string()))?;
+        let values = self.table.read(&rows).map_err(|e| match e {
+            core_llm::Error::FileUnreadable(e) => Error::FileUnreadable(e),
+            e => Error::Msg(e.to_string()),
+        })?;
         drop(part);
         let shape = [states.len() as i32, len as i32, self.embed_dim];
         Ok(Array::from_slice(&values, &shape).as_dtype(compute())?)

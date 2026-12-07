@@ -40,6 +40,7 @@ sceneworks-gen-core-ltx = { workspace = true }
 sceneworks-gen-core-train = { workspace = true }
 
 [dev-dependencies]
+safetensors = { workspace = true }
 # Shared test comparison helpers (`mlx_gen::testing`, sc-27323).
 mlx-gen = { path = "..", features = ["test-support"] }
 # Tiny random-init Depth-Anything-V2 for the depth-anchoring step tests (sc-24830).

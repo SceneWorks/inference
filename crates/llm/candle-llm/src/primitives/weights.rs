@@ -94,6 +94,36 @@ impl std::fmt::Debug for Weights {
     }
 }
 
+/// The `*.safetensors` files of a snapshot to map. A Qwen4 lookup table is read row by row from its
+/// own files (SW-7389), so when the index names one, the files are those
+/// [`core_llm::qwen4::weight_shards`] lists: a file that holds nothing but the table is never mapped,
+/// and cutting or removing it cannot fault a load or a step through a mapping.
+fn snapshot_shards(dir: &Path) -> Result<Vec<PathBuf>> {
+    let index = dir.join("model.safetensors.index.json");
+    if index.is_file() {
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&index)?)
+            .map_err(|e| Error::Msg(format!("{}: {e}", index.display())))?;
+        if value["weight_map"]
+            .as_object()
+            .is_some_and(|map| map.keys().any(|name| is_table_tensor(name)))
+        {
+            return core_llm::qwen4::weight_shards(dir).map_err(|e| Error::Msg(e.to_string()));
+        }
+    }
+    let mut shards: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .collect();
+    if shards.is_empty() {
+        return Err(Error::Msg(format!(
+            "no .safetensors files in {}",
+            dir.display()
+        )));
+    }
+    shards.sort();
+    Ok(shards)
+}
+
 impl Weights {
     /// Construct directly from an in-memory map (used by converters and tests).
     pub fn from_map(tensors: HashMap<String, Tensor>, device: Device) -> Self {
@@ -225,18 +255,7 @@ impl Weights {
         device: &Device,
         skip: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        let dir = dir.as_ref();
-        let mut shards: Vec<_> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-            .collect();
-        if shards.is_empty() {
-            return Err(Error::Msg(format!(
-                "no .safetensors files in {}",
-                dir.display()
-            )));
-        }
-        shards.sort();
+        let shards = snapshot_shards(dir.as_ref())?;
         Self::from_shards_without(shards, device, &skip)
     }
 
@@ -271,18 +290,7 @@ impl Weights {
         device: Device,
         place: impl Fn(&str) -> Device,
     ) -> Result<Self> {
-        let dir = dir.as_ref();
-        let mut shards: Vec<_> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-            .collect();
-        if shards.is_empty() {
-            return Err(Error::Msg(format!(
-                "no .safetensors files in {}",
-                dir.display()
-            )));
-        }
-        shards.sort();
+        let shards = snapshot_shards(dir.as_ref())?;
         let weights = Self::mapped(&shards, &device, Some(&place), false, &|_| false)?;
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
@@ -883,6 +891,57 @@ mod tests {
         assert!(w.require("a.weight").is_ok());
         assert!(w.get("missing").is_none());
         assert!(matches!(w.require("missing"), Err(Error::MissingTensor(_))));
+    }
+
+    /// SW-7389: a file that holds nothing but a Qwen4 lookup table is never mapped, by either
+    /// directory load, so it is not in the shard list; the other files load as before. The table
+    /// file here is not even safetensors, so mapping it would fail the load.
+    #[test]
+    fn a_file_that_holds_only_the_lookup_table_is_never_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = Device::Cpu;
+        let table = "model.language_model.ple.ple_embedding.shard_0.weight";
+        candle_core::safetensors::save(
+            &HashMap::from([
+                ("proj.weight", Tensor::new(&[1f32, 2.], &dev).unwrap()),
+                (
+                    "model.language_model.ple.ple_embedding.hash.weight",
+                    Tensor::new(&[3i64], &dev).unwrap(),
+                ),
+            ]),
+            dir.path().join("model-1.safetensors"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("table-1.safetensors"), b"not safetensors").unwrap();
+        let index = serde_json::json!({ "weight_map": {
+            "proj.weight": "model-1.safetensors",
+            "model.language_model.ple.ple_embedding.hash.weight": "model-1.safetensors",
+            (table): "table-1.safetensors",
+        }});
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            index.to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            snapshot_shards(dir.path()).unwrap(),
+            [dir.path().join("model-1.safetensors")]
+        );
+        let loaded = Weights::from_dir_without(dir.path(), &dev, |_| false).unwrap();
+        assert_eq!(loaded.keys().collect::<Vec<_>>(), ["proj.weight"]);
+        let sharded = Weights::from_dir_sharded(dir.path(), dev.clone(), |_| dev.clone()).unwrap();
+        assert_eq!(sharded.keys().collect::<Vec<_>>(), ["proj.weight"]);
+
+        // Without an index naming a table, every safetensors file is a shard, as before.
+        std::fs::remove_file(dir.path().join("model.safetensors.index.json")).unwrap();
+        assert_eq!(
+            snapshot_shards(dir.path()).unwrap(),
+            [
+                dir.path().join("model-1.safetensors"),
+                dir.path().join("table-1.safetensors")
+            ]
+        );
     }
 
     #[test]

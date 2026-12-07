@@ -35,6 +35,12 @@ use mlx_gen_ltx::convert::convert_vae_components;
 use mlx_gen_ltx::vae::LtxVideoVae;
 use mlx_gen_ltx::vocoder::LtxVocoder;
 
+#[cfg(feature = "model-inference-proof")]
+use mlx_gen::gen_core;
+#[cfg(feature = "model-inference-proof")]
+#[path = "../../../ltx25_clip_proof.rs"]
+mod clip_proof;
+
 const CONV_VAE: &str = "ltx-2.5-video-vae-conv-bf16.safetensors";
 const AUDIO_VAE: &str = "ltx-2.5-audio-vae-bf16.safetensors";
 
@@ -385,4 +391,30 @@ fn diffvae_encoder_loads_at_constant_logvar_and_the_mode_is_checked_against_the_
     );
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED ltx_2_5_vae_real_weights::diffvae_encoder_loads_at_constant_logvar_and_the_mode_is_checked_against_the_weights");
+}
+
+/// Actual production checkpoint encoders on a deterministic changing RGB fixture and stereo PCM.
+/// Each workflow must admit its bundle. Changing the right channel must leave the video latent equal.
+#[test]
+#[cfg(feature = "model-inference-proof")]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn catalog_clip_preparation_is_admitted_by_t2v_and_i2v() {
+    use mlx_gen_ltx::training::{validate_ltx25_training_request, Ltx25ClipEncoder};
+
+    let (_discovery, spec, audio_encoder) = clip_proof::staged_assets();
+    let cancel = gen_core::CancelFlag::new();
+    let mut encoder = Ltx25ClipEncoder::load_with_cancel(&spec, &audio_encoder, &cancel)
+        .expect("construct the production clip encoder");
+    reset_peak_memory();
+    clip_proof::prove_clip_preparation(
+        &cancel,
+        |clip, output, cancel| encoder.prepare(clip, output, cancel),
+        |request| {
+            validate_ltx25_training_request(request)
+                .expect("existing trainer admits the prepared bundle")
+        },
+        || Some(get_peak_memory()),
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v");
 }

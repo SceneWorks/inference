@@ -334,6 +334,23 @@ impl SwitchLinear {
         })
     }
 
+    fn forward_with_lora(
+        &self,
+        x: &Array,
+        idx: &Array,
+        sorted: bool,
+        offsets: Option<&[i32]>,
+        lora: Option<&ExpertLora>,
+    ) -> Result<Array> {
+        let out = self.forward(x, idx, sorted, offsets)?;
+        match lora {
+            Some(lora) if lora.scale != 0.0 => {
+                Ok(add(&out, lora.residual(x, idx, sorted, out.dtype())?)?)
+            }
+            _ => Ok(out),
+        }
+    }
+
     /// The experts stacked on the leading axis.
     pub fn num_experts(&self) -> usize {
         match self {
@@ -378,6 +395,39 @@ impl SwitchLinear {
     }
 }
 
+/// PEFT ParamWrapper stores A in expert/rank order and B in rank/expert order.
+#[derive(Debug)]
+pub(crate) struct ExpertLora {
+    a: Array, // [expert, in, rank]
+    b: Array, // [expert, rank, out]
+    scale: f32,
+}
+
+impl ExpertLora {
+    pub(crate) fn new(a: &Array, b: &Array, experts: i32, rank: i32, scale: f32) -> Result<Self> {
+        Ok(Self {
+            a: a.reshape(&[experts, rank, a.shape()[1]])?.swap_axes(1, 2)?,
+            // PEFT interleaves experts on B's last axis. Pack this once in the
+            // adapter materialization group so gather_mm can read its matrix rows directly.
+            b: crate::primitives::nn::contiguous(
+                &b.reshape(&[b.shape()[0], rank, experts])?
+                    .transpose_axes(&[2, 1, 0])?,
+            )?,
+            scale,
+        })
+    }
+
+    fn residual(&self, x: &Array, idx: &Array, sorted: bool, dtype: Dtype) -> Result<Array> {
+        let x = x.as_dtype(self.a.dtype())?;
+        let low = gather_mm(&x, &self.a, None, idx, sorted)?;
+        let delta = gather_mm(&low, &self.b, None, idx, sorted)?;
+        Ok(
+            multiply(&delta, Array::from_f32(self.scale).as_dtype(delta.dtype())?)?
+                .as_dtype(dtype)?,
+        )
+    }
+}
+
 /// The routed experts' gate and up projections.
 #[derive(Debug)]
 pub enum GateUp {
@@ -403,10 +453,11 @@ impl GateUp {
         sorted: bool,
         offsets: Option<&[i32]>,
         qwen4: bool,
+        lora: Option<&ExpertLora>,
     ) -> Result<Array> {
         match self {
             Self::Fused(bank) => {
-                let gu = bank.forward(x, idx, sorted, offsets)?;
+                let gu = bank.forward_with_lora(x, idx, sorted, offsets, lora)?;
                 if qwen4 {
                     if let Some(out) = decode_kernels::silu_times(&gu, None)? {
                         return Ok(out);
@@ -415,11 +466,17 @@ impl GateUp {
                 let halves = split_sections(&gu, &[bank.out_features() / 2], -1)?;
                 silu_times(&halves[0], &halves[1], qwen4)
             }
-            Self::Split { gate, up } => silu_times(
-                &gate.forward(x, idx, sorted, offsets)?,
-                &up.forward(x, idx, sorted, offsets)?,
-                qwen4,
-            ),
+            Self::Split { gate, up } => {
+                let mut g = gate.forward(x, idx, sorted, offsets)?;
+                let mut u = up.forward(x, idx, sorted, offsets)?;
+                if let Some(lora) = lora {
+                    let delta = lora.residual(x, idx, sorted, g.dtype())?;
+                    let halves = split_sections(&delta, &[gate.out_features()], -1)?;
+                    g = add(&g, &halves[0])?;
+                    u = add(&u, &halves[1])?;
+                }
+                silu_times(&g, &u, qwen4)
+            }
         }
     }
 
@@ -508,7 +565,9 @@ pub struct SparseMoe {
     gate_up: GateUp,
     down: SwitchLinear,
     num_experts: usize,
-    shared: Box<SwiGlu>,
+    pub(crate) gate_up_lora: Option<ExpertLora>,
+    pub(crate) down_lora: Option<ExpertLora>,
+    pub(crate) shared: Box<SwiGlu>,
     /// Shared-expert sigmoid gate `[1, hidden]`; `None` ⇒ the shared expert is added ungated.
     shared_gate: Option<Projection>,
     routing: MoeRouting,
@@ -602,6 +661,8 @@ impl SparseMoe {
             down,
             num_experts,
             shared: Box::new(shared),
+            gate_up_lora: None,
+            down_lora: None,
             shared_gate,
             routing,
             qwen4: false,
@@ -627,6 +688,57 @@ impl SparseMoe {
     /// Whether the routed experts are quantized.
     pub fn is_quantized(&self) -> bool {
         self.down.is_quantized()
+    }
+
+    pub(crate) fn expert_projection_shape(&self, gate_up: bool) -> Result<[i32; 2]> {
+        let hidden = self.router.expert_shape()?[1];
+        let inter = match &self.gate_up {
+            GateUp::Fused(bank) => bank.out_features() / 2,
+            GateUp::Split { gate, .. } => gate.out_features(),
+        };
+        Ok(if gate_up {
+            [2 * inter, hidden]
+        } else {
+            [self.down.out_features(), inter]
+        })
+    }
+
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn probe_routed_lora(
+        &self,
+        gate_up: bool,
+        x: &Array,
+        ids: &Array,
+    ) -> Result<(Array, Array)> {
+        let (bank, lora) = if gate_up {
+            let GateUp::Fused(bank) = &self.gate_up else {
+                return Err(Error::Config(
+                    "proof requires the published fused expert bank".into(),
+                ));
+            };
+            (bank, self.gate_up_lora.as_ref())
+        } else {
+            (&self.down, self.down_lora.as_ref())
+        };
+        let packed = &lora.expect("installed routed factors").b;
+        let &[_, rank, out] = packed.shape() else {
+            panic!("expected an expert B bank")
+        };
+        assert_eq!(
+            packed.strides(),
+            &[rank as usize * out as usize, out as usize, 1]
+        );
+        Ok((
+            bank.forward(x, ids, false, None)?,
+            bank.forward_with_lora(x, ids, false, None, lora)?,
+        ))
+    }
+
+    pub(crate) fn push_adapter_arrays(&self, out: &mut Vec<Array>) {
+        self.for_each_shared_projection(&mut |p| p.push_adapter_arrays(out));
+        for lora in [&self.gate_up_lora, &self.down_lora].into_iter().flatten() {
+            out.extend([lora.a.clone(), lora.b.clone()]);
+        }
     }
 
     /// Whether gate and up are dispatched as one fused bank.
@@ -697,8 +809,16 @@ impl SparseMoe {
             || matches!(self.down, SwitchLinear::Source { .. });
         let swiglu =
             |x: &Array, idx: &Array, sorted: bool, offsets: Option<&[i32]>| -> Result<Array> {
-                let gated = self.gate_up.swiglu(x, idx, sorted, offsets, self.qwen4)?;
-                self.down.forward(&gated, idx, sorted, offsets)
+                let gated = self.gate_up.swiglu(
+                    x,
+                    idx,
+                    sorted,
+                    offsets,
+                    self.qwen4,
+                    self.gate_up_lora.as_ref(),
+                )?;
+                self.down
+                    .forward_with_lora(&gated, idx, sorted, offsets, self.down_lora.as_ref())
             };
         if has_source || t * k >= SORT_THRESHOLD {
             // Sort the (token, slot) pairs by expert so each expert's rows are contiguous, run
@@ -822,6 +942,22 @@ pub fn routed_offsets(ids: &Array, experts: usize) -> Result<Vec<i32>> {
 mod tests {
     use super::*;
     use crate::primitives::sampler::{SplitMix64, TokenRng};
+
+    #[test]
+    fn routed_peft_b_is_packed_once_in_expert_rank_output_order() {
+        crate::primitives::kv_cache::testing::on_cpu(|| {
+            let a = Array::from_slice(&[0f32; 8], &[4, 2]);
+            let b = Array::from_slice(&(0..12).map(|n| n as f32).collect::<Vec<_>>(), &[3, 4]);
+            let lora = ExpertLora::new(&a, &b, 2, 2, 1.0).unwrap();
+            lora.b.eval().unwrap();
+            assert_eq!(lora.b.shape(), &[2, 2, 3]);
+            assert_eq!(lora.b.strides(), &[6, 3, 1]);
+            assert_eq!(
+                lora.b.as_slice::<f32>(),
+                &[0., 4., 8., 2., 6., 10., 1., 5., 9., 3., 7., 11.]
+            );
+        });
+    }
 
     fn randn(shape: &[i32], rng: &mut SplitMix64) -> Array {
         let n: i32 = shape.iter().product();

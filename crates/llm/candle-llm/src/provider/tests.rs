@@ -7430,6 +7430,7 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
     };
 
     let geom = Qwen35BatchGeometry {
+        moe: Default::default(),
         recurrent_bytes_per_slot: 48 * (48 * 128 * 128 * 4 + 3 * 10_240 * 2),
         gdn_scratch_per_slot: 48 * 128 * 128 * 4,
         full_attn_layers: 16,
@@ -7494,6 +7495,22 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         "tight budget below 2 slots must clamp cleanly to B=1"
     );
     assert_eq!(select_qwen35_batch_concurrency(geom, &slots, 0), 1);
+
+    let mut bounded = geom;
+    bounded.moe = crate::primitives::moe::MoeWorkspace {
+        routed_per_row: 2 << 20,
+        gathered_per_row: 16 << 20,
+    };
+    let nine = vec![zero_ws_slots[0]; 9];
+    let base = qwen35_batch_peak_bytes(geom, &nine, 9).unwrap();
+    let plain_mlp = 9 * 3 * geom.intermediate_size * geom.kv_element_bytes;
+    let budget = base - plain_mlp + 8 * (16 << 20);
+    assert_eq!(qwen35_batch_peak_bytes(bounded, &nine, 9), Some(budget));
+    assert_eq!(select_qwen35_batch_concurrency(bounded, &nine, budget), 9);
+    assert_eq!(
+        select_qwen35_batch_concurrency(bounded, &nine, budget - 1),
+        8
+    );
 }
 
 #[test]
@@ -8495,6 +8512,7 @@ fn qwen35_batch_speculative_pricing_scales_monotonically_and_drops_cleanly() {
     let geom = Qwen35BatchGeometry {
         recurrent_bytes_per_slot: 48 * (16 * 128 * 128 * 4 + 3 * 10_240 * 2),
         gdn_scratch_per_slot: 16 << 20,
+        moe: Default::default(),
         index_bytes_per_slot: 0,
         index_bytes_per_token: 0,
         full_attn_layers: 16,

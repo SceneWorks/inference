@@ -9,7 +9,7 @@
 //! - [`Qwen4Moe`]: the settings of its sparse attention, residual streams, n-gram lookup table and
 //!   MTP head, refused by name when a config asks for something the reference does not define.
 //! - [`NgramHasher`] and [`NgramHistory`]: which table rows a token reads.
-//! - [`NgramTable`]: those rows, read from the checkpoint's own files through a memory map.
+//! - [`NgramTable`]: those rows, read from the checkpoint's own files with positioned reads.
 //! - [`Qwen4ChatTemplate`] and [`load_tokenizer`]: the chat format, whose control tokens can only
 //!   come from the format itself and never from a message.
 
@@ -19,9 +19,12 @@ mod chat;
 mod ngram;
 mod table;
 
-pub use chat::{load_tokenizer, Qwen4ChatTemplate};
+pub use chat::{load_tokenizer, Qwen4ChatTemplate, DEFAULT_REASONING_EFFORT};
 pub use ngram::{NgramHasher, NgramHistory};
-pub use table::{is_table_tensor, weight_shards, write_table, NgramTable, RowBlocks, WrittenTable};
+pub use table::{
+    is_table_tensor, table_read_totals, weight_shards, write_table, NgramTable, RowBlocks,
+    WrittenTable,
+};
 
 /// The seed the reference derives the hash multipliers from when a config names none. Published
 /// configs do not.

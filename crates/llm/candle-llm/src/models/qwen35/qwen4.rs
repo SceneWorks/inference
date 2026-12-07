@@ -1684,7 +1684,7 @@ impl Decoder {
     /// to the device as one `[B, S, embed_dim]` tensor.
     pub(super) fn step<'a>(
         &self,
-        mut states: Vec<&'a mut State>,
+        states: Vec<&'a mut State>,
         ids: &[&[u32]],
         keep: usize,
         dtype: DType,
@@ -1692,6 +1692,16 @@ impl Decoder {
     ) -> Result<Step<'a>> {
         let seen = states.iter().map(|state| &**state).collect::<Vec<_>>();
         let rows = self.table_rows(&seen, ids, dtype, device)?;
+        Ok(Self::step_from_rows(states, ids, keep, rows))
+    }
+
+    /// Advance each sequence using rows already read and uploaded in prompt-sized groups.
+    pub(super) fn step_from_rows<'a>(
+        mut states: Vec<&'a mut State>,
+        ids: &[&[u32]],
+        keep: usize,
+        rows: Vec<Tensor>,
+    ) -> Step<'a> {
         let (mut tails, mut indexes, mut ordinals) = (Vec::new(), Vec::new(), Vec::new());
         for (state, ids) in states.drain(..).zip(ids) {
             state.push(ids, keep);
@@ -1700,19 +1710,19 @@ impl Decoder {
             ordinals.push(&mut state.ordinals);
         }
         let rows = rows.into_iter().zip(by_layer(tails)).collect::<Vec<_>>();
-        Ok(Step {
+        Step {
             rows: rows.into_iter(),
             indexes: by_layer(indexes).into_iter(),
             ordinals,
             keep,
-        })
+        }
     }
 }
 
 impl Decoder {
     /// Every table's rows `[B, S, embed_dim]` for the tokens `ids` after the ones `states` have
     /// seen.
-    fn table_rows(
+    pub(super) fn table_rows(
         &self,
         states: &[&State],
         ids: &[&[u32]],
@@ -1726,7 +1736,10 @@ impl Decoder {
                 .flat_map(|(state, ids)| hasher.rows(&mut hasher.history_after(&state.recent), ids))
                 .collect::<Vec<_>>();
             let timed = part("n-gram table read from disk", device);
-            let values = table.read(&wanted).map_err(|e| Error::Msg(e.to_string()))?;
+            let values = table.read(&wanted).map_err(|e| match e {
+                core_llm::Error::FileUnreadable(e) => Error::FileUnreadable(e),
+                e => Error::Msg(e.to_string()),
+            })?;
             drop(timed);
             let _timed = part("n-gram rows upload", device);
             let shape = (ids.len(), ids[0].len(), ());

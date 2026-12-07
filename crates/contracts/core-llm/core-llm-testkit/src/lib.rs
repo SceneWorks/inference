@@ -34,12 +34,14 @@ pub mod defaults;
 pub mod draft_model;
 pub mod kv_compression;
 pub mod qwen4;
+pub mod qwen4_lora;
 pub mod speculative;
 pub use kv_compression::{
     check_kv_policy_conformance, kv_policy_cases, kv_policy_conformance, KvBackendDecision,
     KvCaseDecoder, KvPolicyCase, KvPolicyDecision, KvReader,
 };
 pub mod starvector;
+pub mod table_failure;
 pub use conversations::{run_conversations, run_reference_sequence, SequenceTrace};
 pub use defaults::check_speculative_default;
 pub use draft_model::{
@@ -70,6 +72,7 @@ pub use starvector::{
     check_starvector_streaming, check_starvector_validate, deterministic_svg_fixture,
     starvector_conformance, StarVectorFixture, StarVectorProfile,
 };
+pub use table_failure::run_table_failure;
 
 /// Configures the conformance run: the prompt, token budget, the sampling used for the determinism
 /// check, and an optional image for the multimodal check.

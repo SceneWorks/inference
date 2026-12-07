@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "kind": "qwen4-lora-qualification-fixture",
+  "base": {
+    "repository": "Qwen/Qwen4-35B-A3B",
+    "revision": "849378c8db0d4537b7c6731738147378729d8920"
+  },
+  "adapter": {
+    "repository": "HanaLLM/Qwen4-35B-A3B-Japanese-QLoRA",
+    "revision": "72703e4e917b71b8611a83891ed5806b4cd0cd3a",
+    "license": "Apache-2.0",
+    "files": {
+      "adapter_config.json": {
+        "bytes": 1292,
+        "sha256": "1094f8d9194ce95084167206c2a863bbc43e08361c9b7e336ef41c0ef4177249"
+      },
+      "adapter_model.safetensors": {
+        "bytes": 57052240,
+        "sha256": "5fb3e8aba0f876560eadc415fe339985da58a5691c66e4af032c288ebd051b01"
+      },
+      "LICENSE": {
+        "bytes": 11358,
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      ".gitattributes": {
+        "bytes": 1519,
+        "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+      },
+      "README.md": {
+        "bytes": 15167,
+        "sha256": "5cdf8929effd64e72d3195ab0588b76221485704abd3a2de000ed25c11510f2f"
+      },
+      "SHA256SUMS": {
+        "bytes": 412,
+        "sha256": "c568c73d4a9c35380ecea3d6b9a8cf997dac6e10661a874848f01bf5f62a2520"
+      },
+      "eval_results.json": {
+        "bytes": 5348,
+        "sha256": "a818e17069ff86ae3df11e6659dd61c99887962737561da45a7370cdd7118170"
+      }
+    },
+    "digest": "sha256:55e389a9f4da44857127eef860c37d6a5f542e1105d8cc9d0a99e9d3e9de0a59"
+  },
+  "tolerance": {
+    "basis": "Independent same-input BF16 eager vs SDPA rounding (full vocabulary, final prompt position)",
+    "multiplier": 4,
+    "minimum_rounding_error": 0.001
+  },
+  "vocab_size": 248320,
+  "reference_versions": {
+    "peft": "0.22.0",
+    "transformers": "5.26.0",
+    "torch": "2.15.0+cu132"
+  }
+}

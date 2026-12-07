@@ -12,6 +12,8 @@ use serde_json::json;
 use std::collections::HashMap;
 
 pub(crate) mod block_draft;
+#[cfg(feature = "model-inference-proof")]
+mod lora;
 
 /// The tiny checkpoint laid out as the official repository is: the tokenizer in a directory of its
 /// own, no chat template.
@@ -766,7 +768,7 @@ fn a_request_is_priced_linearly_in_its_context() {
         recurrent_bytes: 30 * 32 * 128 * 132 * 4,
     };
     let price = |prompt: usize, mtp| {
-        let contract = MlxWorkspaceContract::Qwen4(&cfg);
+        let contract = MlxWorkspaceContract::Qwen4(&cfg, 0);
         let bytes = estimate_mlx_request_bytes(prompt, 1024, geometry, 0, mtp, contract).unwrap();
         println!("{prompt} tokens, MTP {mtp}: {:.2} GiB", bytes as f64 / GIB);
         bytes
@@ -794,7 +796,7 @@ fn a_request_is_priced_linearly_in_its_context() {
 /// it stands for is priced at.
 #[test]
 fn a_load_leaves_room_to_describe_a_picture() {
-    let room = describe_bytes(&published_config(), true).unwrap() as f64 / GIB;
+    let room = describe_bytes(&published_config(), true, None).unwrap() as f64 / GIB;
     println!("{room:.2} GiB");
     // The encoder's workspace of 2 GiB is gone when the prompt runs, so it is not on top.
     assert!((3.0..4.0).contains(&room), "{room}");
@@ -1291,7 +1293,7 @@ fn a_head_that_does_not_fit_is_left_out() {
         all
     };
     // The head is loaded where the model with it leaves room to describe a picture.
-    let room = describe_bytes(&read_config_value(whole.path()).unwrap(), true).unwrap();
+    let room = describe_bytes(&read_config_value(whole.path()).unwrap(), true, None).unwrap();
     assert!(room > 0);
     let provider = load_in(with + room).unwrap();
     assert!(has_head(&provider));
@@ -1326,7 +1328,7 @@ fn a_head_that_does_not_fit_is_left_out() {
     let spec = LoadSpec::dense(text.path().display().to_string());
     let with = crate::load_memory::required_bytes(&spec).unwrap();
     let mut config = read_config_value(text.path()).unwrap();
-    let text_room = describe_bytes(&config, false).unwrap();
+    let text_room = describe_bytes(&config, false, None).unwrap();
     assert!(text_room < room);
     for vision in [config["vision_config"].clone(), serde_json::Value::Null] {
         config["vision_config"] = vision;

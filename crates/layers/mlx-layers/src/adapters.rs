@@ -1719,7 +1719,7 @@ impl AdaptableLinear {
     ///
     /// `candle-gen`'s `quant::adapt` carries the same defect at its own seam and is NOT fixed here
     /// (tracked as sc-15444).
-    fn apply_adapters_with_scales(
+    pub(crate) fn apply_adapters_with_scales(
         &self,
         x: &Array,
         mut out: Array,

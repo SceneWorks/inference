@@ -6594,3 +6594,10 @@ mod ltx25_depth_anchoring_tests {
         );
     }
 }
+
+// The runtime bundles already expose this training facade to consumers.
+pub use crate::training_clip::Ltx25ClipEncoder;
+pub use gen_core_ltx::training_clip::{
+    Ltx25ClipGeometry, Ltx25ClipInput, Ltx25ClipWorkflow, Ltx25PreparedReceipt,
+    LTX25_CLIP_AUDIO_CHANNELS, LTX25_CLIP_AUDIO_RATE,
+};

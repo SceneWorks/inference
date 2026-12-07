@@ -18,6 +18,7 @@ pub(crate) fn to_core(e: Error) -> core_llm::Error {
         Error::Config(m) => core_llm::Error::Load(m),
         Error::ResourceExhausted(evidence) => core_llm::Error::RequestResourceExhausted(evidence),
         Error::Io(e) => core_llm::Error::Io(e),
+        Error::FileUnreadable(e) => core_llm::Error::FileUnreadable(e),
         other => core_llm::Error::backend(other),
     }
 }
@@ -42,5 +43,24 @@ mod tests {
             to_core(Error::Canceled),
             core_llm::Error::Canceled
         ));
+    }
+
+    /// SW-7389: a model file that became unreadable mid-request reaches the contract typed, with
+    /// the file's path in its message.
+    #[test]
+    fn an_unreadable_model_file_stays_typed_and_named() {
+        let path = std::path::Path::new("/models/q/ngram-table-00001-of-00010.safetensors");
+        let unreadable = core_llm::FileUnreadable::new(
+            path,
+            &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+        );
+        match to_core(Error::from(unreadable.clone())) {
+            core_llm::Error::FileUnreadable(e) => {
+                assert_eq!(e, unreadable);
+                let message = core_llm::Error::FileUnreadable(e).to_string();
+                assert!(message.contains(&path.display().to_string()), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

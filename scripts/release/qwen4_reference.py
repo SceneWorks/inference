@@ -3,6 +3,7 @@
 # dependencies = [
 #     "accelerate==1.16.0",
 #     "numpy==2.5.5",
+#     "peft==0.22.0",
 #     "pillow==13.0.0",
 #     "psutil==7.2.2",
 #     "safetensors==0.8.0",
@@ -236,6 +237,72 @@ def reference(model, snapshot, conversation):
     return document, pixels, features
 
 
+@torch.no_grad()
+def lora_reference(model, snapshot, adapter_path, scenario, output):
+    """Capture independent PEFT/Transformers logits and its own BF16 rounding on identical inputs."""
+    import peft
+
+    from qwen4_lora import check_adapter, dump, fixture, reference_limits
+
+    adapter = check_adapter(adapter_path)
+    turn = scenario["logits"]["turns"][0]
+    pixels = decode_image(turn["images"][0], ImageReadMode.RGB)
+    processor = Qwen2VLImageProcessor.from_pretrained(snapshot)
+    processed = processor(images=[pixels], return_tensors="pt")
+    grid = processed["image_grid_thw"]
+    tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer-compat" / "tokenizer.json"))
+    ids = prompt(tokenizer, turn["text"], int(grid.prod()) // processor.merge_size**2)
+    inputs = model_inputs(model, ids, processed["pixel_values"], grid)
+
+    # The published adapter was trained against Qwen4MoeForCausalLM. In the upstream
+    # conditional-generation class the same decoder lives below model.language_model.
+    adapted = peft.PeftModel.from_pretrained(
+        model,
+        adapter_path,
+        key_mapping={r"^model\.layers\.": "model.language_model.layers."},
+        strict_adapter_check="error",
+    ).eval()
+    matched = [name for name, value in adapted.named_parameters() if ".lora_" in name and "default" in name
+               and value.numel()]
+    if len(matched) != 260 or any(".model.language_model.layers." not in name for name in matched):
+        raise RuntimeError("PEFT did not attach all 260 LoRA tensors to the Qwen 4 language decoder")
+
+    seen = {}
+    hook = model.model.language_model.register_forward_pre_hook(
+        lambda _m, _a, kwargs: seen.update(kwargs), with_kwargs=True)
+    try:
+        def pair():
+            result = {}
+            for attention in ("sdpa", "eager"):
+                model.set_attn_implementation(attention)
+                result[attention] = adapted(**inputs, use_cache=False).logits[0, -1].float().cpu().tolist()
+            return result
+
+        with adapted.disable_adapter():
+            base = pair()
+        active = pair()
+    finally:
+        hook.remove()
+    receipt = {
+        "schema_version": 1,
+        "source_sha": os.environ.get("GITHUB_SHA"),
+        "run_id": os.environ.get("GITHUB_RUN_ID"),
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        "adapter_digest": adapter["digest"],
+        "base_identity": fixture()["base"],
+        "dtype": "bfloat16",
+        "device": torch.cuda.get_device_name(model.device),
+        "device_peak_bytes": torch.cuda.max_memory_allocated(model.device),
+        "versions": {"torch": torch.__version__, "transformers": transformers.__version__, "peft": peft.__version__},
+        "ids": ids,
+        "positions": seen["position_ids"][-3:, 0].tolist(),
+        "base": base,
+        "adapted": active,
+    }
+    receipt["tolerance"] = reference_limits(receipt)
+    dump(output / "lora-reference.json", receipt)
+
+
 def host_memory():
     memory, swap = psutil.virtual_memory(), psutil.swap_memory()
     return {"total_bytes": memory.total, "available_bytes": memory.available, "swap_free_bytes": swap.free}
@@ -248,13 +315,15 @@ def main():
     parser.add_argument("--scenario", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--adapter", type=Path, help="Run the pinned Qwen 4 PEFT oracle")
     parser.add_argument("--dtype", default="bfloat16", help="float32 checks this script on the tiny checkpoint")
     args = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     DTYPE = getattr(torch, args.dtype)
-    conversation = next((c for c in read_json(args.scenario)["conversations"] if c["id"] == "describe"), None)
-    if conversation is None:
+    scenario = read_json(args.scenario)
+    conversation = next((c for c in scenario["conversations"] if c["id"] == "describe"), None)
+    if conversation is None and args.adapter is None:
         parser.error(f"{args.scenario} has no conversation `describe`")
 
     host = {"before_load": host_memory()}
@@ -263,6 +332,9 @@ def main():
     model = load(args.snapshot, args.device)
     print(f"loaded in {time.monotonic() - started:.0f} s", flush=True)
     host["after_load"] = host_memory()
+    if args.adapter:
+        lora_reference(model, args.snapshot, args.adapter, scenario, args.output)
+        return
     document, pixels, features = reference(model, args.snapshot, conversation)
     cuda = args.device.startswith("cuda")
     document |= {

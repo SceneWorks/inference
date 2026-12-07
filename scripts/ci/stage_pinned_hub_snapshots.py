@@ -253,8 +253,12 @@ def staging_lock(hub: Path, repository: str, revision: str, file: str, *, native
 
 def pinned_files(inventory: dict[str, dict], subfolder: str) -> dict[str, int]:
     """Every file of the pinned revision under `subfolder` -> its Hub size."""
-    prefix = subfolder + "/" if subfolder else ""
-    files = {name: sibling.get("size") for name, sibling in inventory.items() if name.startswith(prefix)}
+    # An exact asset pin needs only that file, not the unrelated weights alongside it.
+    if subfolder in inventory:
+        files = {subfolder: inventory[subfolder].get("size")}
+    else:
+        prefix = subfolder + "/" if subfolder else ""
+        files = {name: sibling.get("size") for name, sibling in inventory.items() if name.startswith(prefix)}
     if not files:
         raise ValueError(f"pinned revision has no files under {subfolder or '<root>'}")
     if any(type(size) is not int or size < 0 for size in files.values()):

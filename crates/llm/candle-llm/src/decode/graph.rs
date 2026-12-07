@@ -962,6 +962,10 @@ pub(crate) fn device_refusal(device: &Device) -> Option<&'static str> {
 impl<M: StepModel> StepModel for GraphRunner<'_, M> {
     type Cache = M::Cache;
 
+    fn single_row_target(&self) -> bool {
+        self.model.single_row_target()
+    }
+
     fn new_cache(&self) -> M::Cache {
         self.reset();
         self.model.new_cache()

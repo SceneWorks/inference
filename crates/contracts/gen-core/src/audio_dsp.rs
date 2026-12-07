@@ -17,6 +17,8 @@
 //!    oversampled true peak (dBTP) via a Hann-windowed-sinc polyphase interpolator. Silence and
 //!    too-short signals return the finite [`SILENCE_FLOOR_LUFS`], never `-inf`/`NaN`.
 
+pub mod spectral;
+
 use std::f64::consts::PI;
 
 use crate::error::{Error, Result};
